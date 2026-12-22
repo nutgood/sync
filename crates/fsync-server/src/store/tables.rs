@@ -1062,6 +1062,13 @@ tables! {
     idem_expiry: IdemExpiry, map(Empty), [at_ms: ms, scope: str, idem_key: str];
 }
 
+/// Application-owned rows. The embedding host defines the key and value encodings.
+pub mod host {
+    use super::*;
+    pub const TABLE: Table = Table::Host;
+    pub const T: RawTable = RawTable::new(TABLE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,6 +1078,7 @@ mod tests {
     #[test]
     fn handles_match_table_kinds() {
         let handles: Vec<(Table, TableKind)> = vec![
+            (host::T.table, TableKind::Map),
             (account::T.table, TableKind::Map),
             (identity::T.table, TableKind::Map),
             (identity_reset::T.table, TableKind::Map),

@@ -4,6 +4,7 @@
 mod assets;
 #[cfg(test)]
 mod browser_proof;
+mod host;
 mod identity;
 mod public;
 
@@ -58,6 +59,8 @@ struct Cli {
 enum Command {
     /// Print a new one-use registration URL, valid for 24 hours.
     Invite,
+    /// Copy local metadata into an empty PostgreSQL database while Drive is stopped.
+    MigratePostgres,
 }
 
 const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
@@ -155,19 +158,22 @@ async fn shutdown() {
 // store. Keep any protocol notices in the private data directory, out of logs.
 async fn local_services(
     cfg: &Config,
-    id: Arc<Identity>,
     clock: Arc<dyn Clock>,
-) -> Result<ServerDeps, Failure> {
+) -> Result<(Arc<Identity>, ServerDeps), Failure> {
     let (meta, blobs) = open_storage(cfg).await?;
+    let id = Arc::new(Identity::open(meta.clone(), &cfg.data_dir).await?);
     let mailer = DirMailer::new(cfg.mail_dir(), "sync@drive.invalid".into(), clock.clone());
-    Ok(ServerDeps {
-        clock,
-        meta: Arc::new(meta),
-        blobs: Arc::new(blobs),
-        id_tokens: id,
-        manifests: Arc::new(StaticManifestFetcher::new()),
-        mailer: Arc::new(mailer),
-    })
+    Ok((
+        id.clone(),
+        ServerDeps {
+            clock,
+            meta,
+            blobs: Arc::new(blobs),
+            id_tokens: id,
+            manifests: Arc::new(StaticManifestFetcher::new()),
+            mailer: Arc::new(mailer),
+        },
+    ))
 }
 
 fn drive_router(server: &Server, id: Arc<Identity>, web: axum::Router) -> axum::Router {
@@ -191,13 +197,35 @@ fn create_data(dir: &std::path::Path) -> std::io::Result<()> {
 
 async fn run(mut cli: Cli) -> Result<(), Failure> {
     create_data(&cli.data)?;
+    let mut database = fsync_server::store::DatabaseConfig::default();
+    database.apply_env(|k| std::env::var(k).ok())?;
+    if let Some(Command::MigratePostgres) = cli.command {
+        let lock = fs::File::create(cli.data.join("drive.lock"))?;
+        lock.try_lock().map_err(|_| "Stop Drive before migrating")?;
+        fsync_server::store::migrate_postgres(&Config {
+            data_dir: cli.data,
+            database,
+            ..Config::default()
+        })
+        .await?;
+        println!(
+            "Metadata migrated to PostgreSQL. Keep this data directory and database together."
+        );
+        return Ok(());
+    }
     if cli.command.is_some() {
-        let id = Identity::open(&cli.data)?;
+        let meta = fsync_server::open_metadata(&Config {
+            data_dir: cli.data.clone(),
+            database,
+            ..Config::default()
+        })
+        .await?;
+        let id = Identity::open(meta, &cli.data).await?;
         if cli.url.is_none() {
-            cli.url = id.last_origin()?;
+            cli.url = id.last_origin().await?;
         }
         let cfg = config(&cli, cli.listen)?;
-        if let Some(code) = id.invite(false, system_ms())? {
+        if let Some(code) = id.invite(false, system_ms()).await? {
             println!("{}/#setup={code}", cfg.public_url);
         }
         return Ok(());
@@ -207,13 +235,13 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         .map_err(|_| "Another Drive process holds this data directory")?;
     let web = assets(cli.web.as_deref())?;
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
-    let cfg = config(&cli, listener.local_addr()?)?;
+    let mut cfg = config(&cli, listener.local_addr()?)?;
+    cfg.database = database;
     let origin = cfg.public_url.clone();
-    let id = Arc::new(Identity::open(&cfg.data_dir)?);
-    let deps = local_services(&cfg, id.clone(), Arc::new(SystemClock)).await?;
+    let (id, deps) = local_services(&cfg, Arc::new(SystemClock)).await?;
     let server = Server::new(cfg, deps).await?;
     let app = drive_router(&server, id.clone(), web);
-    let previous = id.last_origin()?;
+    let previous = id.last_origin().await?;
     if let Some(old) = &previous
         && old != &origin
     {
@@ -223,11 +251,11 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         );
     }
     if previous.as_deref() != Some(origin.as_str()) {
-        id.remember_origin(&origin)?;
+        id.remember_origin(&origin).await?;
     }
     println!("Drive is listening at {origin}/");
     if !cli.no_setup
-        && let Some(code) = id.invite(true, system_ms())?
+        && let Some(code) = id.invite(true, system_ms()).await?
     {
         println!("Create your first account (private, single use, expires in 24 hours)");
         println!("{origin}/#setup={code}");
@@ -326,11 +354,8 @@ mod http_tests {
         fs::create_dir_all(&cli.data).unwrap();
         let cfg = config(&cli, listener.local_addr().unwrap()).unwrap();
         let base = cfg.public_url.clone();
-        let id = Arc::new(Identity::open(&cfg.data_dir).unwrap());
-        let code = id.invite(true, system_ms()).unwrap().unwrap();
-        let deps = local_services(&cfg, id.clone(), Arc::new(SystemClock))
-            .await
-            .unwrap();
+        let (id, deps) = local_services(&cfg, Arc::new(SystemClock)).await.unwrap();
+        let code = id.invite(true, system_ms()).await.unwrap().unwrap();
         let server = Server::new(cfg, deps).await.unwrap();
         let app = drive_router(&server, id, assets(Some(&web)).unwrap());
         let (stop, end) = tokio::sync::oneshot::channel();

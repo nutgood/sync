@@ -397,6 +397,11 @@
       "id": 65,
       "kind": "map",
       "name": "log_head"
+    },
+    {
+      "id": 66,
+      "kind": "map",
+      "name": "host"
     }
   ]
 }

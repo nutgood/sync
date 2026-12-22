@@ -35,6 +35,8 @@ docker compose -f compose.drive.yaml exec drive sh -c 'umask 077; exec drive inv
 
 Stop with `docker compose -f compose.drive.yaml down`. Keep the named volume. The native launcher and Compose use separate storage by default. See [installation, HTTPS and backups](drive/INSTALL.md) for access from a phone or another host.
 
+Drive uses SQLite by default. [Deploy with PostgreSQL 19](docs/postgresql.md) or migrate an existing installation while keeping its encrypted files and public URL.
+
 ## Try it end to end
 
 1. **Create and edit.** Choose **Add sample files** on the empty drive. Open **Field notes.txt**, choose **Edit**, save a new version and wait for **Synced**. Use the file menu to open **Version history** and restore an earlier draft. Try **Trip budget.csv** in table and text views.

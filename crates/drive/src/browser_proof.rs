@@ -41,15 +41,16 @@ async fn checkpoint_host() {
     let mut cfg = config(&cli, listener.local_addr().unwrap()).unwrap();
     cfg.workers.enabled = false; // deterministic, one maintenance pass below
     let origin = cfg.public_url.clone();
-    let id = Arc::new(Identity::open(&cli.data).unwrap());
     let clock = OffsetClock::new(0);
-    let deps = local_services(&cfg, id.clone(), clock.clone())
-        .await
-        .unwrap();
+    let (id, deps) = local_services(&cfg, clock.clone()).await.unwrap();
     let meta = deps.meta.clone();
     let server = Server::new(cfg, deps).await.unwrap();
     let workers = server.workers();
-    let code = id.invite(true, server.state().now_ms()).unwrap().unwrap();
+    let code = id
+        .invite(true, server.state().now_ms())
+        .await
+        .unwrap()
+        .unwrap();
     // Playwright launches the test executable from drive/.
     let web = assets(Some(std::path::Path::new("dist"))).unwrap();
     let app = drive_router(&server, id, web);

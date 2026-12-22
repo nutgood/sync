@@ -18,7 +18,19 @@ export class Instance {
   origin = "";
   setup = "";
   diagnostics = "";
-  constructor(private extra: string[] = []) {}
+  constructor(private extra: string[] = [], public environment: NodeJS.ProcessEnv = {}) {}
+
+  private env() {
+    // Tests that spawn servers must never inherit a deployment database,
+    // identity provider, administrator credential or public origin.
+    const env = Object.fromEntries(Object.entries(process.env)
+      .filter(([key]) => !/^(DRIVE_|FSYNC_)/.test(key)));
+    return { ...env, ...this.environment };
+  }
+
+  migratePostgres() {
+    execFileSync(bin, ["--data", this.data, "migrate-postgres"], { env: this.env(), stdio: "pipe" });
+  }
 
   async start(expectSetup = !this.origin, webRoot = web) {
     // Exercise the standalone executable away from the repository. Upgrade
@@ -27,7 +39,7 @@ export class Instance {
     const assets = bundled && webRoot === web ? [] : ["--web", webRoot];
     const child = spawn(bin, [...assets, "--data", this.data, "--listen", this.origin ? new URL(this.origin).host : "127.0.0.1:0", ...this.extra],
       { cwd:bundled ? this.data : undefined, stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, DRIVE_PUBLIC_URL: undefined, DRIVE_TRUST_PROXY: undefined } });
+        env: this.env() });
     this.server = child;
     this.diagnostics = "";
     this.setup = "";
@@ -47,7 +59,7 @@ export class Instance {
   }
   invite() {
     return execFileSync(bin, ["--data", this.data, "invite"], {
-      encoding: "utf-8", env: { ...process.env, DRIVE_PUBLIC_URL: undefined, DRIVE_TRUST_PROXY: undefined },
+      encoding: "utf-8", env: this.env(),
     }).trim();
   }
   async stop() {

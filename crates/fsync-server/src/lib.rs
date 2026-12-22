@@ -44,8 +44,8 @@ pub use mail::{DirMailer, Email, LogMailer, Mailer, MemoryMailer};
 pub use nsmanifest::{HttpsManifestFetcher, ManifestFetcher, StaticManifestFetcher};
 pub use state::{AppState, Effect};
 pub use store::{
-    Dir, KeyRange, MetaStore, ReadTx, SqliteOptions, SqliteStore, StoreError, Table, TableKind,
-    WriteTx, run_read, run_write,
+    DatabaseConfig, Dir, KeyRange, MetaStore, PostgresStore, ReadTx, SqliteOptions, SqliteStore,
+    StoreError, Table, TableKind, WriteTx, run_read, run_write,
 };
 pub use workers::{WorkReport, Worker, Workers};
 
@@ -102,7 +102,7 @@ pub fn dev_issuer_url(cfg: &Config) -> String {
 }
 
 impl ServerDeps {
-    /// SQLite at `<data_dir>/meta.sqlite3`, files at `<data_dir>/blobs`, `SystemClock`,
+    /// PostgreSQL or SQLite at `<data_dir>/meta.sqlite3`, files at `<data_dir>/blobs`, `SystemClock`,
     /// the mailer from config, the HTTPS manifest fetcher, and the JWKS verifier (with
     /// the in-process dev issuer when enabled) (S-1.3, S-15.3).
     pub async fn from_config(cfg: &Config) -> Result<Self, StartError> {
@@ -129,7 +129,7 @@ impl ServerDeps {
         };
         Ok(ServerDeps {
             clock,
-            meta: Arc::new(meta),
+            meta,
             blobs: Arc::new(blobs),
             mailer,
             manifests: Arc::new(HttpsManifestFetcher::new()?),
@@ -252,11 +252,33 @@ pub enum StorageOpenError {
     Blob(#[from] BlobError),
 }
 
+/// Open only the transactional database. Operator commands must never
+/// clear temporary files while the server is running.
+pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || -> Result<Arc<dyn MetaStore>, StoreError> {
+        cfg.database.validate()?;
+        if cfg.database.enabled() {
+            let db = PostgresStore::open(&cfg.database)?;
+            store::volume::attach(&cfg, &db, false)?;
+            Ok(Arc::new(db))
+        } else {
+            store::volume::check_sqlite(&cfg.data_dir)?;
+            Ok(Arc::new(SqliteStore::open(cfg.meta_path())?))
+        }
+    })
+    .await
+    .map_err(|e| StoreError::Backend(format!("open task failed: {e}")))?
+}
+
 /// Storage part of startup (server.md S-15.3): creates `data_dir`, empties
-/// `<data_dir>/tmp`, opens the SQLite store at `<data_dir>/meta.sqlite3` (creating the
-/// schema, S-5) and the file blob store at `<data_dir>/blobs` (emptying its `.tmp`, S-6.2).
-pub async fn open_storage(cfg: &Config) -> Result<(SqliteStore, FsBlobStore), StorageOpenError> {
+/// `<data_dir>/tmp`, opens PostgreSQL or the default SQLite metadata store
+/// and the file blob store at `<data_dir>/blobs` (emptying its `.tmp`, S-6.2).
+pub async fn open_storage(
+    cfg: &Config,
+) -> Result<(Arc<dyn MetaStore>, FsBlobStore), StorageOpenError> {
     tokio::fs::create_dir_all(&cfg.data_dir).await?;
+    let meta = open_metadata(cfg).await?;
     let tmp = cfg.tmp_dir();
     match tokio::fs::remove_dir_all(&tmp).await {
         Ok(()) => {}
@@ -264,10 +286,6 @@ pub async fn open_storage(cfg: &Config) -> Result<(SqliteStore, FsBlobStore), St
         Err(e) => return Err(e.into()),
     }
     tokio::fs::create_dir_all(&tmp).await?;
-    let meta_path = cfg.meta_path();
-    let meta = tokio::task::spawn_blocking(move || SqliteStore::open(meta_path))
-        .await
-        .map_err(|e| StoreError::Backend(format!("open task failed: {e}")))??;
     let blobs = FsBlobStore::open(cfg.blobs_dir()).await?;
     Ok((meta, blobs))
 }

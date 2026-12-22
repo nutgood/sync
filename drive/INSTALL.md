@@ -287,6 +287,10 @@ edits and keys. Change the address deliberately.
    profile to sync or export its files. Never run two servers on the same
    data directory.
 
+## PostgreSQL
+
+See [PostgreSQL 19](../docs/postgresql.md) for connection settings, offline migration and restore checks. The data directory remains required for encrypted objects.
+
 ## Backup and restore
 
 1. Let each browser finish syncing. Check **Sync details** and use
@@ -298,6 +302,7 @@ edits and keys. Change the address deliberately.
    Copy the **whole** data directory or snapshot the **whole** named volume
    while the service is stopped. Keep the identity database, Sync metadata,
    database journals and encrypted objects from the same instant together.
+   With PostgreSQL, also snapshot the database during this same pause.
    Keep the build revision, public URL and deployment configuration alongside
    the backup. Protect the copy like the original.
 3. To test recovery, restore to a separate, empty private directory or volume

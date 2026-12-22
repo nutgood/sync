@@ -2,9 +2,10 @@
 //! and session initiation. The Sync server still requires a device signature to
 //! establish a session, and only the client has the file decryption keys.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::host::{self, Db, INVITES, LoginToken, Registration, TEXT, TOKENS};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::{StatusCode, request::Parts};
@@ -14,8 +15,8 @@ use fsync_crypto::rng::random32;
 use fsync_server::auth::{IdTokenError, client_ip};
 use fsync_server::blob::BoxFut;
 use fsync_server::ratelimit::{Rate, RateLimiter};
+use fsync_server::store::{Dir, KeyRange, StoreError, Table, run_read, run_write};
 use fsync_server::{AppState, IdTokenVerifier, Ms, SystemClock, VerifiedIdentity};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -28,38 +29,23 @@ const INVITE_MS: Ms = 24 * 60 * 60 * 1000;
 const CLIENT_ID: &str = "drive-web";
 
 pub struct Identity {
-    db: PathBuf,
+    pub db: Db,
     salt: String,
     limiter: RateLimiter,
     hashes: Arc<Semaphore>,
 }
 
-fn digest(text: &str) -> [u8; 32] {
+pub fn digest(text: &str) -> [u8; 32] {
     *blake3::hash(text.as_bytes()).as_bytes()
 }
 
-fn token() -> Result<String, Failure> {
+pub fn token() -> Result<String, Failure> {
     Ok(hex::encode(random32()?))
 }
 
 impl Identity {
-    pub fn open(dir: &Path) -> Result<Self, Failure> {
-        let db = dir.join("drive.sqlite3");
-        let con = Connection::open(&db)?;
-        con.execute_batch(
-            "CREATE TABLE IF NOT EXISTS instance (id INTEGER PRIMARY KEY, salt TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS public_origin (id INTEGER PRIMARY KEY, origin TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, phc TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS invites (hash BLOB PRIMARY KEY, expires INTEGER NOT NULL,
-                 bootstrap INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS tokens (hash BLOB PRIMARY KEY, name TEXT NOT NULL,
-                 expires INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS token_expiry ON tokens(expires);",
-        )?;
-        con.execute("INSERT OR IGNORE INTO instance VALUES (1, ?)", [token()?])?;
-        let salt = con.query_row("SELECT salt FROM instance WHERE id = 1", [], |row| {
-            row.get(0)
-        })?;
+    pub async fn open(db: Db, dir: &Path) -> Result<Self, Failure> {
+        let salt = host::initialize(db.clone(), dir).await?;
         Ok(Self {
             db,
             salt,
@@ -68,44 +54,53 @@ impl Identity {
         })
     }
 
-    /// The last successfully started service, also used by a separate invite
-    /// command when the operator did not supply an origin.
-    pub fn last_origin(&self) -> Result<Option<String>, Failure> {
-        Ok(Connection::open(&self.db)?
-            .query_row("SELECT origin FROM public_origin WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .optional()?)
+    pub fn issuer(&self) -> String {
+        format!("urn:drive:{}", self.salt)
     }
 
-    /// Only the process holding the data directory lock updates this value.
-    pub fn remember_origin(&self, origin: &str) -> Result<(), Failure> {
-        Connection::open(&self.db)?.execute(
-            "INSERT OR REPLACE INTO public_origin VALUES (1, ?)",
-            [origin],
-        )?;
-        Ok(())
+    pub async fn last_origin(&self) -> Result<Option<String>, StoreError> {
+        run_read(self.db.clone(), |tx| TEXT.get(tx, b"origin")).await
     }
 
-    /// Only the operator can issue registration links. Restarting an unclaimed
-    /// instance replaces its original bootstrap link.
-    pub fn invite(&self, bootstrap: bool, now: Ms) -> Result<Option<String>, Failure> {
-        let mut db = Connection::open(&self.db)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if bootstrap && tx.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))? {
-            return Ok(None);
-        }
-        tx.execute(
-            "DELETE FROM invites WHERE expires <= ? OR (bootstrap AND ?)",
-            params![now, bootstrap],
-        )?;
+    pub async fn remember_origin(&self, origin: &str) -> Result<(), StoreError> {
+        let origin = origin.to_owned();
+        run_write(self.db.clone(), move |tx| TEXT.put(tx, b"origin", &origin)).await
+    }
+
+    /// Restarting an unclaimed instance replaces its original bootstrap link.
+    pub async fn invite(&self, bootstrap: bool, now: Ms) -> Result<Option<String>, Failure> {
         let code = token()?;
-        tx.execute(
-            "INSERT INTO invites VALUES (?, ?, ?)",
-            params![digest(&code), now + INVITE_MS, bootstrap],
-        )?;
-        tx.commit()?;
-        Ok(Some(code))
+        let hash = digest(&code);
+        let created = run_write::<_, StoreError, _>(self.db.clone(), move |tx| {
+            if bootstrap
+                && (!tx
+                    .scan(
+                        Table::Host,
+                        KeyRange::prefix(host::USERS, &mut vec![]),
+                        1,
+                        Dir::Asc,
+                    )?
+                    .is_empty()
+                    || !tx
+                        .scan(Table::Account, KeyRange::all(), 1, Dir::Asc)?
+                        .is_empty())
+            {
+                return Ok(false);
+            }
+            host::expire(tx, now)?;
+            host::save_invite(
+                tx,
+                &hash,
+                &Registration {
+                    issued: now,
+                    expires: now + INVITE_MS,
+                    bootstrap,
+                },
+            )?;
+            Ok(true)
+        })
+        .await?;
+        Ok(created.then_some(code))
     }
 
     pub fn router(self: Arc<Self>, server: &AppState) -> Router {
@@ -130,22 +125,18 @@ impl IdTokenVerifier for Identity {
                 return Err(IdTokenError::Malformed);
             }
             let id = digest(token);
-            let db = self.db.clone();
-            let (name, exp_ms) = tokio::task::spawn_blocking(move || {
-                Connection::open(db)?.query_row(
-                    "SELECT name, expires FROM tokens WHERE hash = ? AND expires > ?",
-                    params![id, now],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Ms>(1)?)),
-                )
+            let row = run_read(self.db.clone(), move |tx| {
+                TOKENS.get(tx, &host::login_key(&id))
             })
             .await
             .map_err(|_| IdTokenError::Fetch("identity unavailable".into()))?
-            .map_err(|_| IdTokenError::Invalid("sign in again".into()))?;
+            .filter(|row| row.expires > now)
+            .ok_or_else(|| IdTokenError::Invalid("sign in again".into()))?;
             Ok(VerifiedIdentity {
-                issuer: format!("urn:drive:{}", self.salt),
-                email: Some(format!("{name}@drive.invalid")),
-                subject: name,
-                exp_ms,
+                issuer: row.issuer,
+                email: row.email,
+                subject: row.subject,
+                exp_ms: row.expires,
                 audiences: vec![CLIENT_ID.into()],
                 azp: None,
             })
@@ -212,51 +203,47 @@ async fn login(
             (&format!("user:{}", req.username), Rate::per(10., 60., 10.)),
         ])
         .map_err(|_| LIMITED)?;
-    let slot = id.hashes.clone().try_acquire_owned().map_err(|_| LIMITED)?;
-    let access = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        authenticate(&id.db, req, server.now_ms())
-    })
-    .await
-    .map_err(|_| INTERNAL)??;
+    let access = authenticate(&id, req, server.now_ms()).await?;
     Ok(Json(json!({"token": access, "lifetime": TOKEN_MS})))
 }
 
-fn authenticate(path: &Path, req: Login, now: Ms) -> Result<String, Rejection> {
+async fn authenticate(id: &Identity, req: Login, now: Ms) -> Result<String, Rejection> {
     let name = req.username;
     let pass = Zeroizing::new(req.credential);
-    let mut db = Connection::open(path).map_err(|_| INTERNAL)?;
-    let argon = Argon2::default();
-    let mut new_account = None;
-    if let Some(invite) = req.invite {
-        let hash = digest(&invite);
-        if !valid_token(&invite)
-            || !db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM invites WHERE hash = ? AND expires > ?)",
-                    params![hash, now],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(|_| INTERNAL)?
+    let register = req.invite.as_deref().map(digest);
+    let user = host::user_key(&name);
+    let key = user.clone();
+    let phc = if let Some(hash) = register {
+        if !req.invite.as_deref().is_some_and(valid_token)
+            || run_read(id.db.clone(), move |tx| {
+                INVITES.get(tx, &host::invite_key(&hash))
+            })
+            .await
+            .map_err(|_| INTERNAL)?
+            .is_none_or(|invite| invite.expires <= now)
         {
             return Err(INVALID);
         }
-        let salt = SaltString::encode_b64(&random32().map_err(|_| INTERNAL)?[..16])
-            .map_err(|_| INTERNAL)?;
-        let phc = argon
-            .hash_password(pass.as_bytes(), &salt)
-            .map_err(|_| INTERNAL)?
-            .to_string();
-        new_account = Some((hash, phc));
+        None
     } else {
-        let phc: Option<String> = db
-            .query_row("SELECT phc FROM users WHERE name = ?", [&name], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(|_| INTERNAL)?;
+        run_read(id.db.clone(), move |tx| TEXT.get(tx, &key))
+            .await
+            .map_err(|_| INTERNAL)?
+    };
+    // Keep expensive password work off both the executor and database connections.
+    let slot = id.hashes.clone().try_acquire_owned().map_err(|_| LIMITED)?;
+    let phc = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let argon = Argon2::default();
+        if register.is_some() {
+            let salt = SaltString::encode_b64(&random32().map_err(|_| INTERNAL)?[..16])
+                .map_err(|_| INTERNAL)?;
+            return Ok(argon
+                .hash_password(pass.as_bytes(), &salt)
+                .map_err(|_| INTERNAL)?
+                .to_string());
+        }
         let Some(phc) = phc else {
-            // Keep the cost of a failed login similar for an unknown user.
             let salt = SaltString::encode_b64(&[0; 16]).map_err(|_| INTERNAL)?;
             let _ = argon.hash_password(pass.as_bytes(), &salt);
             return Err(DENIED);
@@ -265,43 +252,43 @@ fn authenticate(path: &Path, req: Login, now: Ms) -> Result<String, Rejection> {
         argon
             .verify_password(pass.as_bytes(), &hash)
             .map_err(|_| DENIED)?;
-    }
+        Ok(phc)
+    })
+    .await
+    .map_err(|_| INTERNAL)??;
     let access = token().map_err(|_| INTERNAL)?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| INTERNAL)?;
-    if let Some((hash, phc)) = new_account {
-        if tx
-            .execute(
-                "DELETE FROM invites WHERE hash = ? AND expires > ?",
-                params![hash, now],
-            )
-            .map_err(|_| INTERNAL)?
-            != 1
-        {
-            return Err(INVALID);
+    let access_hash = digest(&access);
+    let row = LoginToken {
+        issuer: id.issuer(),
+        email: Some(format!("{name}@drive.invalid")),
+        subject: name,
+        issued: now,
+        expires: now + TOKEN_MS,
+    };
+    run_write::<_, StoreError, _>(id.db.clone(), move |tx| {
+        let current = TEXT.get(tx, &user)?;
+        if let Some(hash) = register {
+            if INVITES
+                .get(tx, &host::invite_key(&hash))?
+                .is_none_or(|invite| invite.expires <= now)
+            {
+                return Ok(Err(INVALID));
+            }
+            if current.is_some() {
+                return Ok(Err((StatusCode::CONFLICT, "That username is taken.")));
+            }
+            host::remove_invite(tx, &hash)?;
+            host::clear_bootstrap(tx)?;
+            TEXT.put(tx, &user, &phc)?;
+        } else if current.as_ref() != Some(&phc) {
+            return Ok(Err(DENIED));
         }
-        if tx
-            .execute(
-                "INSERT OR IGNORE INTO users VALUES (?, ?)",
-                params![name, phc],
-            )
-            .map_err(|_| INTERNAL)?
-            != 1
-        {
-            return Err((StatusCode::CONFLICT, "That username is taken."));
-        }
-        tx.execute("DELETE FROM invites WHERE bootstrap", [])
-            .map_err(|_| INTERNAL)?;
-    }
-    tx.execute("DELETE FROM tokens WHERE expires <= ?", [now])
-        .map_err(|_| INTERNAL)?;
-    tx.execute(
-        "INSERT INTO tokens VALUES (?, ?, ?)",
-        params![digest(&access), name, now + TOKEN_MS],
-    )
-    .map_err(|_| INTERNAL)?;
-    tx.commit().map_err(|_| INTERNAL)?;
+        host::expire(tx, now)?;
+        host::save_token(tx, &access_hash, &row)?;
+        Ok(Ok(()))
+    })
+    .await
+    .map_err(|_| INTERNAL)??;
     Ok(access)
 }
 
@@ -315,18 +302,20 @@ async fn logout(
     Json(req): Json<Logout>,
 ) -> Result<StatusCode, Rejection> {
     let hash = digest(&req.token);
-    tokio::task::spawn_blocking(move || {
-        Connection::open(&id.db)?.execute("DELETE FROM tokens WHERE hash = ?", [hash])
-    })
-    .await
-    .map_err(|_| INTERNAL)?
-    .map_err(|_| INTERNAL)?;
+    run_write(id.db.clone(), move |tx| host::forget_token(tx, &hash))
+        .await
+        .map_err(|_| INTERNAL)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn open(dir: &Path) -> Identity {
+        let db = fsync_server::store::SqliteStore::open(dir.join("meta.sqlite3")).unwrap();
+        Identity::open(Arc::new(db), dir).await.unwrap()
+    }
 
     fn login_req(invite: Option<String>) -> Login {
         Login {
@@ -339,27 +328,32 @@ mod tests {
     #[tokio::test]
     async fn closed_registration_and_expiring_local_identity() {
         let tmp = tempfile::tempdir().unwrap();
-        let id = Identity::open(tmp.path()).unwrap();
-        let code = id.invite(true, 0).unwrap().unwrap();
-        let first = id.invite(true, 1).unwrap().unwrap();
-        assert_eq!(authenticate(&id.db, login_req(Some(code)), 2), Err(INVALID));
-        assert_eq!(authenticate(&id.db, login_req(None), 2), Err(DENIED));
-        let access = authenticate(&id.db, login_req(Some(first.clone())), 3).unwrap();
+        let id = open(tmp.path()).await;
+        let code = id.invite(true, 0).await.unwrap().unwrap();
+        let first = id.invite(true, 1).await.unwrap().unwrap();
         assert_eq!(
-            authenticate(&id.db, login_req(Some(first)), 4),
+            authenticate(&id, login_req(Some(code)), 2).await,
             Err(INVALID)
         );
-        assert!(id.invite(true, 4).unwrap().is_none());
+        assert_eq!(authenticate(&id, login_req(None), 2).await, Err(DENIED));
+        let access = authenticate(&id, login_req(Some(first.clone())), 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            authenticate(&id, login_req(Some(first)), 4).await,
+            Err(INVALID)
+        );
+        assert!(id.invite(true, 4).await.unwrap().is_none());
         let mut wrong = login_req(None);
         wrong.credential = "b".repeat(64);
-        assert_eq!(authenticate(&id.db, wrong, 5), Err(DENIED));
-        let restart = Identity::open(tmp.path()).unwrap();
+        assert_eq!(authenticate(&id, wrong, 5).await, Err(DENIED));
+        let restart = open(tmp.path()).await;
         let v = restart.verify(&access, 6).await.unwrap();
         assert_eq!(v.email.as_deref(), Some("alex@drive.invalid"));
         assert_eq!(v.issuer, format!("urn:drive:{}", id.salt));
         assert!(v.issued_to(CLIENT_ID));
         assert!(restart.verify(&access, 3 + TOKEN_MS).await.is_err());
-        let token = authenticate(&restart.db, login_req(None), 7).unwrap();
+        let token = authenticate(&restart, login_req(None), 7).await.unwrap();
         let restart = Arc::new(restart);
         logout(
             State(restart.clone()),
@@ -372,27 +366,102 @@ mod tests {
         assert!(restart.verify(&token, 8).await.is_err());
     }
 
-    #[test]
-    fn invite_consumption_is_atomic_and_expires() {
+    #[tokio::test]
+    async fn invite_consumption_is_atomic_and_expires() {
         let dir = tempfile::tempdir().unwrap();
-        let id = Identity::open(dir.path()).unwrap();
-        let code = id.invite(false, 10).unwrap().unwrap();
-        authenticate(&id.db, login_req(Some(code)), 11).unwrap();
-        let code = id.invite(false, 12).unwrap().unwrap();
+        let id = open(dir.path()).await;
+        let code = id.invite(false, 10).await.unwrap().unwrap();
+        authenticate(&id, login_req(Some(code)), 11).await.unwrap();
+        let code = id.invite(false, 12).await.unwrap().unwrap();
         assert_eq!(
-            authenticate(&id.db, login_req(Some(code.clone())), 13)
+            authenticate(&id, login_req(Some(code.clone())), 13)
+                .await
                 .unwrap_err()
                 .0,
             StatusCode::CONFLICT
         );
         let mut other = login_req(Some(code));
         other.username = "bob".into();
-        authenticate(&id.db, other, 14).unwrap();
-        let expired = id.invite(false, 15).unwrap().unwrap();
+        authenticate(&id, other, 14).await.unwrap();
+        let expired = id.invite(false, 15).await.unwrap().unwrap();
         assert_eq!(
-            authenticate(&id.db, login_req(Some(expired)), 15 + INVITE_MS),
+            authenticate(&id, login_req(Some(expired)), 15 + INVITE_MS).await,
             Err(INVALID)
         );
+    }
+
+    #[tokio::test]
+    async fn imports_the_previous_local_database_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = dir.path().join("drive.sqlite3");
+        let old = rusqlite::Connection::open(&filename).unwrap();
+        old.execute_batch(
+            "
+            CREATE TABLE instance (id INTEGER PRIMARY KEY, salt TEXT);
+            INSERT INTO instance VALUES (1,'original');
+            CREATE TABLE public_origin (id INTEGER PRIMARY KEY, origin TEXT);
+            INSERT INTO public_origin VALUES (1,'https://example.org');
+            CREATE TABLE users (name TEXT PRIMARY KEY, phc TEXT);
+            CREATE TABLE invites (hash BLOB PRIMARY KEY, expires INTEGER, bootstrap INTEGER);
+            CREATE TABLE tokens (hash BLOB PRIMARY KEY, name TEXT, expires INTEGER);
+        ",
+        )
+        .unwrap();
+        let login = login_req(None);
+        let salt = SaltString::encode_b64(&[42; 16]).unwrap();
+        let phc = Argon2::default()
+            .hash_password(login.credential.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        old.execute("INSERT INTO users VALUES ('alex', ?)", [phc])
+            .unwrap();
+        let code = token().unwrap();
+        let access = token().unwrap();
+        old.execute("INSERT INTO invites VALUES (?, 50, 0)", [digest(&code)])
+            .unwrap();
+        old.execute(
+            "INSERT INTO tokens VALUES (?, 'alex', 50)",
+            [digest(&access)],
+        )
+        .unwrap();
+        drop(old);
+        let id = open(dir.path()).await;
+        assert_eq!(
+            id.last_origin().await.unwrap().as_deref(),
+            Some("https://example.org")
+        );
+        assert_eq!(
+            id.verify(&access, 10).await.unwrap().issuer,
+            "urn:drive:original"
+        );
+        authenticate(&id, login, 11).await.unwrap();
+        let mut other = login_req(Some(code.clone()));
+        other.username = "drew".into();
+        authenticate(&id, other, 20).await.unwrap();
+        drop(id);
+        let id = open(dir.path()).await;
+        assert_eq!(
+            authenticate(&id, login_req(Some(code)), 21).await,
+            Err(INVALID)
+        );
+        assert!(filename.exists());
+    }
+
+    #[tokio::test]
+    async fn competing_registrations_consume_one_invite_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = open(dir.path()).await;
+        let code = id.invite(false, 1).await.unwrap().unwrap();
+        let mut second = login_req(Some(code.clone()));
+        second.username = "barry".into();
+        let (a, b) = tokio::join!(
+            authenticate(&id, login_req(Some(code)), 2),
+            authenticate(&id, second, 2)
+        );
+        assert!(matches!(
+            (a, b),
+            (Ok(_), Err(INVALID)) | (Err(INVALID), Ok(_))
+        ));
     }
 
     #[test]

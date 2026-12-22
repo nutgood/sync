@@ -1,0 +1,478 @@
+//! PostgreSQL storage for the same ordered binary keys as SQLite.
+//!
+//! The driver is synchronous, like the transaction callbacks. Call it from
+//! the blocking pool via run_read/run_write, never from an async executor.
+use super::{
+    CounterRows, Dir, KeyRange, MetaStore, ReadFn, ReadTx, Rows, StoreError, Table, TableKind,
+    WriteFn, WriteTx, check_limit, require_kind,
+};
+use postgres::{Config as PgConfig, IsolationLevel, Transaction, config::SslMode, error::SqlState};
+use r2d2_postgres::PostgresConnectionManager;
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+use std::path::{Path, PathBuf};
+use std::{ops::Bound, sync::Arc, time::Duration};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use zeroize::Zeroizing;
+
+type Manager = PostgresConnectionManager<MakeRustlsConnect>;
+type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseConfig {
+    /// libpq URI or connection string. Prefer a mounted secret in deployments.
+    #[serde(skip_serializing)]
+    pub url: Option<String>,
+    pub url_file: Option<PathBuf>,
+    pub password_file: Option<PathBuf>,
+    pub ca_file: Option<PathBuf>,
+    pub pool_size: u32,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            url_file: None,
+            password_file: None,
+            ca_file: None,
+            pool_size: 12,
+        }
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("postgres", &self.enabled())
+            .field("pool_size", &self.pool_size)
+            .field("custom_ca", &self.ca_file.is_some())
+            .finish()
+    }
+}
+
+fn failure(s: impl Into<String>) -> StoreError {
+    StoreError::Backend(s.into())
+}
+
+fn secret(path: &Path) -> Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|_| failure("cannot read database secret file"))?,
+    );
+    let n = bytes.trim_end_matches(['\r', '\n']).len();
+    bytes.truncate(n);
+    if bytes.is_empty() {
+        return Err(failure("empty database secret file"));
+    }
+    Ok(bytes)
+}
+
+impl DatabaseConfig {
+    pub fn enabled(&self) -> bool {
+        self.url.is_some() || self.url_file.is_some()
+    }
+
+    pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(v) = env("FSYNC_DATABASE_URL") {
+            self.url = Some(v);
+        }
+        if let Some(v) = env("FSYNC_DATABASE_URL_FILE") {
+            self.url_file = Some(v.into());
+        }
+        if let Some(v) = env("FSYNC_DATABASE_PASSWORD_FILE") {
+            self.password_file = Some(v.into());
+        }
+        if let Some(v) = env("FSYNC_DATABASE_CA_FILE") {
+            self.ca_file = Some(v.into());
+        }
+        if let Some(v) = env("FSYNC_DATABASE_POOL_SIZE") {
+            self.pool_size = v
+                .parse()
+                .map_err(|_| failure("invalid FSYNC_DATABASE_POOL_SIZE"))?;
+        }
+        self.validate()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.url.is_some() && self.url_file.is_some() {
+            return Err(failure("use only one of database url and url_file"));
+        }
+        if !self.enabled() && (self.password_file.is_some() || self.ca_file.is_some()) {
+            return Err(failure("database credentials require a PostgreSQL URL"));
+        }
+        if !(1..=128).contains(&self.pool_size) {
+            return Err(failure("database pool_size must be 1..=128"));
+        }
+        Ok(())
+    }
+
+    fn connection(&self) -> Result<Manager> {
+        self.validate()?;
+        let dsn = match &self.url_file {
+            Some(p) => secret(p)?,
+            None => Zeroizing::new(
+                self.url
+                    .clone()
+                    .ok_or_else(|| failure("missing PostgreSQL URL"))?,
+            ),
+        };
+        // The Rust driver spells authenticated TLS "require". The Rustls
+        // connector checks the host and chain even when no CA file is given.
+        let mut parsed: PgConfig = dsn.parse().map_err(|_| failure("invalid PostgreSQL URL"))?;
+        if parsed.get_hosts().is_empty() {
+            return Err(failure("PostgreSQL URL needs a host"));
+        }
+        if let Some(path) = &self.password_file {
+            if parsed.get_password().is_some() {
+                return Err(failure("password configured twice"));
+            }
+            parsed.password(secret(path)?.as_bytes());
+        }
+        if parsed.get_ssl_mode() == SslMode::Disable {
+            if self.ca_file.is_some() {
+                return Err(failure("sslmode=disable conflicts with a database CA"));
+            }
+        } else {
+            parsed.ssl_mode(SslMode::Require);
+        }
+        let options = format!(
+            "-c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000 {}",
+            parsed.get_options().unwrap_or("")
+        );
+        parsed
+            .options(&options)
+            .application_name("fsync")
+            .connect_timeout(Duration::from_secs(5));
+        let mut roots = RootCertStore::empty();
+        if let Some(path) = &self.ca_file {
+            for cert in CertificateDer::pem_file_iter(path)
+                .map_err(|_| failure("cannot open PostgreSQL CA file"))?
+            {
+                roots
+                    .add(cert.map_err(|_| failure("malformed PostgreSQL CA file"))?)
+                    .map_err(|_| failure("invalid PostgreSQL CA certificate"))?;
+            }
+            if roots.is_empty() {
+                return Err(failure("no certificates in PostgreSQL CA file"));
+            }
+        } else {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        let tls = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| failure("PostgreSQL TLS initialization failed"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(Manager::new(parsed, MakeRustlsConnect::new(tls)))
+    }
+}
+
+/// A bounded pool shared by HTTP handlers, the maintenance workers and the
+/// host identity service. Tables are segregated by their stable numeric id.
+pub struct PostgresStore {
+    pool: Option<r2d2::Pool<Manager>>,
+}
+
+fn db_error(err: postgres::Error) -> StoreError {
+    match err.code() {
+        Some(&SqlState::T_R_SERIALIZATION_FAILURE | &SqlState::T_R_DEADLOCK_DETECTED) => {
+            StoreError::Conflict
+        }
+        Some(code) => failure(format!(
+            "PostgreSQL statement failed (SQLSTATE {})",
+            code.code()
+        )),
+        None => failure("PostgreSQL connection or protocol error"),
+    }
+}
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS fsync_schema (
+      singleton boolean PRIMARY KEY CHECK (singleton), version integer NOT NULL
+    );
+    INSERT INTO fsync_schema VALUES (true, 1) ON CONFLICT DO NOTHING;
+    CREATE TABLE IF NOT EXISTS fsync_kv (
+      t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
+    );
+    CREATE TABLE IF NOT EXISTS fsync_counter (
+      t smallint NOT NULL, k bytea NOT NULL, n bigint NOT NULL, PRIMARY KEY (t,k)
+    );";
+
+impl PostgresStore {
+    /// Open and migrate in one transaction. Must be called on a blocking thread.
+    pub fn open(options: &DatabaseConfig) -> Result<Self> {
+        let pool = r2d2::Pool::builder()
+            .max_size(options.pool_size)
+            .min_idle(Some(1))
+            .connection_timeout(Duration::from_secs(10))
+            .error_handler(Box::new(r2d2::NopErrorHandler))
+            .build(options.connection()?)
+            .map_err(|_| {
+                failure(
+                    "cannot connect to PostgreSQL, check host, credentials and TLS configuration",
+                )
+            })?;
+        let store = Self { pool: Some(pool) };
+        {
+            let mut conn = store.get()?;
+            let mut tx = conn.transaction().map_err(db_error)?;
+            tx.batch_execute(
+                "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
+            )
+            .map_err(db_error)?;
+            tx.batch_execute(SCHEMA).map_err(db_error)?;
+            let version: i32 = tx
+                .query_one("SELECT version FROM fsync_schema WHERE singleton", &[])
+                .map_err(db_error)?
+                .get(0);
+            if version != 1 {
+                return Err(failure("unsupported PostgreSQL schema version"));
+            }
+            tx.commit().map_err(db_error)?;
+        }
+        Ok(store)
+    }
+
+    fn get(&self) -> Result<r2d2::PooledConnection<Manager>> {
+        self.pool
+            .as_ref()
+            .expect("live pool")
+            .get()
+            .map_err(|_| failure("PostgreSQL pool timed out"))
+    }
+
+    fn execute(&self, read: bool, f: impl FnOnce(&mut PgTx<'_>) -> Result<()>) -> Result<()> {
+        let mut conn = self.get()?;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::Serializable)
+            // Acquire a safe snapshot before invoking read callbacks. They
+            // execute once and never see a late serialization failure.
+            .deferrable(read)
+            .read_only(read)
+            .start()
+            .map_err(db_error)?;
+        let mut tx = PgTx {
+            transaction,
+            error: None,
+        };
+        let result = f(&mut tx);
+        // A callback may have mapped a storage conflict to a domain error.
+        // Always roll back failed transactions, even if the caller returned Ok.
+        if let Err(e) = tx.error.map_or(result, Err) {
+            let _ = tx.transaction.rollback();
+            return Err(e);
+        }
+        tx.transaction.commit().map_err(db_error)
+    }
+}
+
+impl Drop for PostgresStore {
+    fn drop(&mut self) {
+        // Closing a synchronous postgres Client drives its private runtime.
+        // The last Arc can be released inside the server's async runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let pool = self.pool.take();
+            let _ = std::thread::spawn(move || drop(pool)).join();
+        }
+    }
+}
+
+impl MetaStore for PostgresStore {
+    fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
+        self.execute(true, |tx| f(tx))
+    }
+    fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
+        self.execute(false, |tx| f(tx))
+    }
+}
+
+struct PgTx<'a> {
+    transaction: Transaction<'a>,
+    error: Option<StoreError>,
+}
+
+fn table(t: Table) -> &'static str {
+    match t.kind() {
+        TableKind::Map => "fsync_kv",
+        TableKind::Counter => "fsync_counter",
+    }
+}
+
+// Only constant identifiers, operators and parameter numbers reach SQL.
+// Keep bytea range predicates indexable, including arbitrary 0xff prefixes.
+fn bounds<'a>(t: Table, range: KeyRange<'a>) -> (String, Vec<&'a [u8]>) {
+    let mut sql = format!("{} WHERE t=$1", table(t));
+    let mut args = vec![];
+    for (b, op) in [(range.start, ">"), (range.end, "<")] {
+        if let Bound::Included(key) | Bound::Excluded(key) = b {
+            args.push(key);
+            let eq = if matches!(b, Bound::Included(_)) {
+                "="
+            } else {
+                ""
+            };
+            sql += &format!(" AND k{op}{eq}${}", args.len() + 1);
+        }
+    }
+    (sql, args)
+}
+
+impl PgTx<'_> {
+    fn op<T>(&mut self, f: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+        let r = f(&mut self.transaction);
+        if let Err(e) = &r
+            && (self.error.is_none() || e.is_retryable())
+        {
+            self.error = Some(e.clone());
+        }
+        r
+    }
+
+    fn range<T: postgres::types::FromSqlOwned>(
+        &mut self,
+        t: Table,
+        range: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+        kind: TableKind,
+    ) -> Result<Vec<(Vec<u8>, T)>> {
+        self.op(|tx| {
+            require_kind(t, kind)?;
+            check_limit(limit)?;
+            let (predicate, values) = bounds(t, range);
+            let column = if kind == TableKind::Map { "v" } else { "n" };
+            let order = match dir {
+                Dir::Asc => "ASC",
+                Dir::Desc => "DESC",
+            };
+            let id = i16::from(t.id());
+            let mut args: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&id];
+            for k in &values {
+                args.push(k);
+            }
+            let limit = limit as i64;
+            args.push(&limit);
+            let sql = format!(
+                "SELECT k,{column} FROM {predicate} ORDER BY k {order} LIMIT ${}",
+                args.len()
+            );
+            tx.query(&sql, &args)
+                .map_err(db_error)?
+                .iter()
+                .map(|row| {
+                    Ok((
+                        row.try_get(0).map_err(db_error)?,
+                        row.try_get(1).map_err(db_error)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+}
+
+impl ReadTx for PgTx<'_> {
+    fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.op(|tx| {
+            require_kind(t, TableKind::Map)?;
+            tx.query_opt(
+                "SELECT v FROM fsync_kv WHERE t=$1 AND k=$2",
+                &[&i16::from(t.id()), &key],
+            )
+            .map_err(db_error)?
+            .map(|r| r.try_get(0).map_err(db_error))
+            .transpose()
+        })
+    }
+    fn scan(&mut self, t: Table, r: KeyRange<'_>, limit: usize, dir: Dir) -> Result<Rows> {
+        self.range(t, r, limit, dir, TableKind::Map)
+    }
+    fn counter(&mut self, t: Table, key: &[u8]) -> Result<i64> {
+        self.op(|tx| {
+            require_kind(t, TableKind::Counter)?;
+            Ok(tx
+                .query_opt(
+                    "SELECT n FROM fsync_counter WHERE t=$1 AND k=$2",
+                    &[&i16::from(t.id()), &key],
+                )
+                .map_err(db_error)?
+                .map(|r| r.try_get(0).map_err(db_error))
+                .transpose()?
+                .unwrap_or(0))
+        })
+    }
+    fn scan_counters(
+        &mut self,
+        t: Table,
+        r: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+    ) -> Result<CounterRows> {
+        self.range(t, r, limit, dir, TableKind::Counter)
+    }
+}
+
+impl WriteTx for PgTx<'_> {
+    fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
+        self.op(|tx| {
+            require_kind(t, TableKind::Map)?;
+            tx.execute(
+                "INSERT INTO fsync_kv(t,k,v) VALUES($1,$2,$3)
+                 ON CONFLICT (t,k) DO UPDATE SET v=EXCLUDED.v",
+                &[&i16::from(t.id()), &key, &value],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+    fn delete(&mut self, t: Table, key: &[u8]) -> Result<()> {
+        self.op(|tx| {
+            tx.execute(
+                &format!("DELETE FROM {} WHERE t=$1 AND k=$2", table(t)),
+                &[&i16::from(t.id()), &key],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+    fn delete_range(&mut self, t: Table, r: KeyRange<'_>) -> Result<()> {
+        self.op(|tx| {
+            let (predicate, values) = bounds(t, r);
+            let id = i16::from(t.id());
+            let mut args: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&id];
+            for k in &values {
+                args.push(k);
+            }
+            tx.execute(&format!("DELETE FROM {predicate}"), &args)
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+    fn add(&mut self, t: Table, key: &[u8], delta: i64) -> Result<()> {
+        self.op(|tx| {
+            require_kind(t, TableKind::Counter)?;
+            let id = i16::from(t.id());
+            let n: i64 = tx
+                .query_one(
+                    "INSERT INTO fsync_counter(t,k,n) VALUES($1,$2,$3)
+                 ON CONFLICT (t,k) DO UPDATE SET n=fsync_counter.n + EXCLUDED.n RETURNING n",
+                    &[&id, &key, &delta],
+                )
+                .map_err(db_error)?
+                .get(0);
+            if n == 0 {
+                tx.execute(
+                    "DELETE FROM fsync_counter WHERE t=$1 AND k=$2",
+                    &[&id, &key],
+                )
+                .map_err(db_error)?;
+            }
+            Ok(())
+        })
+    }
+}

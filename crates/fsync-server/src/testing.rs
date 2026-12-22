@@ -120,7 +120,7 @@ impl TestServer {
         )?);
         let deps = ServerDeps {
             clock: clock.clone(),
-            meta: Arc::new(meta),
+            meta,
             blobs: Arc::new(blobs),
             mailer: mailer.clone(),
             manifests: manifests.clone(),

@@ -47,6 +47,12 @@ sha2.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
 tempfile = { workspace = true, optional = true }
+postgres = "0.19.15"
+r2d2 = "0.8.10"
+r2d2_postgres = "0.18.2"
+tokio-postgres-rustls = "0.14.0"
+rustls = "0.23.49"
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 serde_json.workspace = true

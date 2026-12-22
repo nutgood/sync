@@ -6,14 +6,18 @@
 //! against it; [`sqlite::SqliteStore`] is the single-node implementation (S-5).
 
 pub mod keys;
+pub mod postgres;
 pub mod sqlite;
 pub mod tables;
+pub(crate) mod volume;
+pub use volume::migrate_postgres;
 
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use keys::{K, KeyReader};
+pub use postgres::{DatabaseConfig, PostgresStore};
 pub use sqlite::{SqliteOptions, SqliteStore};
 
 /// Kind of a table (server.md S-3.2).
@@ -129,6 +133,8 @@ define_tables! {
     // Listed with their neighbours in S-4.4 for readability.
     MedgeRev = 64, "medge_rev", Counter;
     LogHead = 65, "log_head", Map;
+    // Instance-local state owned by the embedding application.
+    Host = 66, "host", Map;
 }
 
 /// Maximum rows per scan (server.md S-3.1: `limit` in 1..=10_000).
@@ -248,7 +254,7 @@ pub enum Dir {
 }
 
 /// Store errors (server.md S-3.1).
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum StoreError {
     /// Retryable: serialization failure, `SQLITE_BUSY`/`SQLITE_LOCKED`.
     #[error("transaction conflict")]
@@ -586,11 +592,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// server.md S-3.1/S-4.4: ids are the S-4.4 numbers 1..=65, unique, names unique,
+    /// server.md S-3.1/S-4.4: ids are the S-4.4 numbers 1..=65 and host extension 66, unique, names unique,
     /// `ALL` in id order, counter tables exactly the ones marked Counter.
     #[test]
     fn table_catalogue() {
-        assert_eq!(Table::ALL.len(), 65);
+        assert_eq!(Table::ALL.len(), 66);
         let mut names = HashSet::new();
         for (i, t) in Table::ALL.iter().enumerate() {
             assert_eq!(usize::from(t.id()), i + 1);
@@ -603,7 +609,7 @@ mod tests {
             );
         }
         assert_eq!(Table::from_id(0), None);
-        assert_eq!(Table::from_id(66), None);
+        assert_eq!(Table::from_id(67), None);
         let counters: Vec<&str> = Table::ALL
             .iter()
             .filter(|t| t.kind() == TableKind::Counter)

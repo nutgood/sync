@@ -47,6 +47,7 @@ pub struct Config {
     /// Discovery `api`; signed into sessions; stored without trailing slash.
     pub public_url: String,
     pub data_dir: PathBuf,
+    pub database: crate::store::DatabaseConfig,
     pub session: SessionConfig,
     pub oidc: OidcConfig,
     pub metering: MeteringConfig,
@@ -68,6 +69,7 @@ impl Default for Config {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             public_url: "http://127.0.0.1:8080".into(),
             data_dir: PathBuf::from("./data"),
+            database: Default::default(),
             session: SessionConfig::default(),
             oidc: OidcConfig::default(),
             metering: MeteringConfig::default(),
@@ -518,6 +520,9 @@ impl Config {
             }
             self.data_dir = PathBuf::from(v);
         }
+        self.database
+            .apply_env(&env)
+            .map_err(|e| invalid(e.to_string()))?;
         if let Some(v) = env(ENV_LOG) {
             self.log_filter = v;
         }
@@ -527,6 +532,9 @@ impl Config {
     /// Start-time validation and normalization (S-15.1).
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         self.public_url = normalize_public_url(&self.public_url)?;
+        self.database
+            .validate()
+            .map_err(|e| invalid(e.to_string()))?;
         if self.data_dir.as_os_str().is_empty() {
             return Err(invalid("data_dir must not be empty"));
         }
