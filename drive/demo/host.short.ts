@@ -1,10 +1,25 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Locator, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { add, button, dialog, field, heading, newFolder, open, sync } from "../tests/actions";
 import { credentials, expect, finishSetup, register, test } from "../tests/fixtures";
-import { chapter, close, enter, hit, home, out, pick, point, profile, shot, tap, type, wait } from "./film";
+import {
+  chapter,
+  concealed,
+  close,
+  enter,
+  hit,
+  home,
+  out,
+  pick,
+  point,
+  profile,
+  shot,
+  tap,
+  type,
+  wait,
+} from "./film";
 import { createStack } from "./host-stack";
 import { ConsoleView } from "./slate";
 
@@ -13,13 +28,6 @@ const login = chapter(2, "Sign in with OpenID Connect");
 const services = chapter(3, "An independent service client");
 const admin = chapter(4, "People and permissions");
 const recovery = chapter(5, "Backups and failover");
-
-async function concealed(input: Locator) {
-  const hidden = await input.evaluate(
-    (el) => getComputedStyle(el).webkitTextFillColor === "rgba(0, 0, 0, 0)",
-  );
-  if (!hidden) throw new Error("A private field is visible");
-}
 
 async function directory(page: Page) {
   await hit(page.getByRole("button", { name: /Account menu for/ }));

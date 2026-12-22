@@ -124,6 +124,13 @@ export async function prepare(page: Page) {
 }
 
 const cursors = new WeakMap<Page, { x: number; y: number }>();
+export async function concealed(input: Locator) {
+  const hidden = await input.evaluate(
+    (el) => getComputedStyle(el).webkitTextFillColor === "rgba(0, 0, 0, 0)",
+  );
+  if (!hidden) throw new Error("A private field is visible");
+}
+
 export async function point(target: Locator, portion = 0.5) {
   const p = target.page();
   await target.scrollIntoViewIfNeeded();

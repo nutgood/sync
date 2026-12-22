@@ -27,13 +27,15 @@ function execute(program: string, args: string[], cwd: string, input?: string, f
   return (failure ? result.stderr : result.stdout).trim();
 }
 
-export async function createStack() {
+export async function createStack(native = false) {
   const service = resolve(process.env.DRIVE_SERVICE_BIN || "../target/release/fsync-service");
   const image = process.env.DRIVE_DEMO_IMAGE || "sync-host:local";
   if (!/^[a-z0-9._/-]+:[\w.-]+$/.test(image)) throw new Error("Use a locally built repository:tag");
   const port = await loopbackPort();
   const authPort = await loopbackPort();
-  if (port === authPort) throw new Error("Could not allocate two distinct ports");
+  const callbackPort = await loopbackPort();
+  if (new Set([port, authPort, callbackPort]).size !== 3)
+    throw new Error("Could not allocate distinct ports");
   const origin = "http://127.0.0.1:" + port;
   const issuer = "http://127.0.0.1:" + authPort + "/dex";
   const project = "sync-recording-" + randomUUID();
@@ -68,6 +70,14 @@ export async function createStack() {
             secret: clientSecret,
             redirectURIs: [origin + "/drive/oidc/callback"],
           },
+          ...(native
+            ? ["Trails", "Books"].map((name) => ({
+                name,
+                id: name.toLowerCase() + "-cli",
+                public: true,
+                redirectURIs: ["http://127.0.0.1:" + callbackPort + "/fsync/oidc/callback"],
+              }))
+            : []),
         ],
         staticPasswords: [{ email, username: "Alex", userID: randomUUID(), hash }],
       }),
@@ -111,6 +121,7 @@ export async function createStack() {
       FSYNC_OIDC_CLIENT_ID: drive
       FSYNC_OIDC_CLIENT_SECRET_FILE: /run/oidc/client-secret
       FSYNC_OIDC_REGISTRATION: invite
+${native ? "      FSYNC_OIDC_SYNC_CLIENT_IDS: trails-cli,books-cli" : ""}
 `,
       { mode: 0o600 },
     );
@@ -129,5 +140,5 @@ export async function createStack() {
       rmSync(dir, { recursive: true, force: true });
     }
   };
-  return { dir, email, password, origin, compose, cli, denied, setup, cleanup };
+  return { dir, email, password, origin, issuer, callbackPort, compose, cli, denied, setup, cleanup };
 }

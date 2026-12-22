@@ -209,3 +209,43 @@ The MP4 and captions are in `$DRIVE_FILM/hosting/edit`. If a check fails,
 inspect its private log in `$DRIVE_FILM/hosting` before recording. The
 camera reads the test name and pass summary from each log. Keep the
 original logs, authentication material and raw scenes out of the repository.
+
+## Record native app pairing
+
+The [native app walkthrough](apps.short.ts) signs into the disposable
+Dex server with two public clients. The Rust CLI asks Drive to approve
+each device, writes separate files and downloads them after a restart.
+The admin console then verifies the user's three application namespaces.
+
+Use the same Linux Compose and `mkpasswd` prerequisites as the hosting film.
+This shorter recording needs no Kubernetes cluster or saved test logs.
+The CLI, provider and browser share a machine. Keep the recording directory
+private, and leave the narration environment active.
+
+```sh
+(
+  set -eu
+  cd "$root"
+  export DRIVE_APPS_DEMO=1
+  export DRIVE_DEMO_IMAGE=sync-host:local
+  export DRIVE_NATIVE_BIN="$CARGO_TARGET_DIR/release/fsync"
+  main="$DRIVE_FILM"
+  export DRIVE_FILM="$main/apps"
+  mkdir -p "$DRIVE_FILM"
+  for file in fonts kokoro-v1.0.onnx voices-v1.0.bin voice; do
+    ln -sfn "$main/$file" "$DRIVE_FILM/$file"
+  done
+  cargo build --locked --release -p fsync-client-native --features oidc --bin fsync
+  docker build -t "$DRIVE_DEMO_IMAGE" -f Dockerfile.drive .
+  cd "$root/drive"
+  ./node_modules/.bin/playwright test --config playwright.demo.ts --output="$DRIVE_FILM/results"
+  node demo/stage.mjs
+  cd "$DRIVE_FILM"
+  python "$root/drive/demo/narrate.py"
+  python "$root/drive/demo/finish.py" --jobs 3 --name apps-demo
+  python "$root/drive/demo/verify.py" --name apps-demo
+)
+```
+
+The output is in `$DRIVE_FILM/apps/edit`. To try the same flow with your own
+provider, follow [the CLI sign-in guide](../../docs/oidc.md#pair-a-rust-client-with-drive).
