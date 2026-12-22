@@ -4,7 +4,7 @@
 
 **Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. The host stores the encrypted changes. The clients reconcile them.
 
-[Start Drive](#start-the-demo) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
+[Start Drive](#start-the-demo) · [Self-host with PostgreSQL 19](#start-with-docker-and-postgresql-19) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
 
 Use test data. This proof of concept has not had a production security audit. A browser trusts the host that delivers its code.
 
@@ -12,7 +12,7 @@ Use test data. This proof of concept has not had a production security audit. A 
 
 ## Start the demo
 
-If you have a [bundled executable](drive/INSTALL.md#standalone-executable), run `./drive` from a private working directory. It includes the Svelte app, the WebAssembly client and the server.
+If you have a [bundled executable](drive/INSTALL.md#standalone-executable), run `./drive` from a private working directory. It includes the Svelte app, the WebAssembly client and the server. You can also [build Linux packages](drive/INSTALL.md#include-the-rust-clients) with both the native Sync app and the service client.
 
 To start from source, install Bash, stable Rust via rustup, a native C/C++ toolchain, Clang with WebAssembly support, LLVM tools and Node.js 24 with npm. See the [prerequisites](drive/INSTALL.md#host-prerequisites-and-commands) for details. From the repository root, run
 
@@ -37,7 +37,11 @@ Open [Sync admin](http://127.0.0.1:8080/admin/), sign in with the key and create
 
 For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions CloudNativePG with PostgreSQL 19 or connects to an existing database. The [Gateway](deploy/helm/gateway.yaml) and [Ingress](deploy/helm/ingress.yaml) examples configure HTTPS routing. Use [offline maintenance](charts/sync/README.md#back-up-both-stores) for a matched metadata and file backup.
 
-The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md). See [Sync admin](docs/admin.md) for managing access, quotas and namespaces. [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native Sync clients. New users need an invitation by default. [Pair the Rust CLI with Drive](docs/oidc.md#pair-a-rust-client-with-drive) to try a second app with its own key and storage totals.
+The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md).
+
+- [Manage users and namespaces](docs/admin.md) in Sync admin. Inspect storage and access, adjust quotas and revoke sessions.
+- [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native clients. New users need an invitation by default.
+- [Pair the Rust CLI with Drive](docs/oidc.md#pair-a-rust-client-with-drive) to try a second app with its own encryption key and storage totals.
 
 ## Try it end to end
 
@@ -45,7 +49,6 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 2. **Share one file.** Open the menu on **First light.jpg** and choose **Share → Create view-only link**. Paste the entire link into a private window. The photo opens without an account. Download it there, then use **Revoke link → Confirm removal** in the owner window. Refresh access with **Sync now** in the viewer.
 3. **Pair another browser.** Sign in to the same account in a separate browser profile. Choose **Pair with another device**. In the original profile, open **Devices**, compare both values and approve the request. Edit a file in one profile and watch it update in the other. Use **Sync details → Create checkpoint** to sign a snapshot of the current space.
 4. **Give a second account edit access.** Use `./drive.sh invite`, run `./drive invite` beside the standalone executable or create another invitation in Sync admin. Register a different user in another profile. In the owner's **Share** dialog, enter their local username or verified provider email, select **Can edit** and create an invitation. In the recipient's **Shared → Open invitation**, paste the private invitation, check it and accept. The owner must refresh access, review the request, compare the account ID with the recipient and grant access. Both accounts can now edit the shared item. Change the recipient to **Can view** or remove them to end write access.
-
 5. **Work offline.** Use **Make available offline** on a folder. Check **Offline files**, disconnect, open the downloaded files and add a note. Reconnect and watch it arrive in the second browser. Use [File views](docs/impl/views.md) to publish an encrypted index and verify it on the other device.
 6. **Write together.** Open a new collaborative document in both profiles. Format some text, name a version and edit on each device. [Documents](docs/impl/documents.md) describes merging, restore and plain-text exports.
 7. **Try the other APIs.** Connect a [service account](docs/impl/machines.md#connect-an-automation-client) for automation or try temporary folder access. Use [Developer tools](docs/impl/developer-tools.md) to inspect the signed log, merge edits to a shared mosaic and fetch a blob by its manifest ID.

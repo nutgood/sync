@@ -12,6 +12,8 @@ docker compose ps
 docker compose exec -T drive cat /run/sync/admin/token
 ```
 
+If you already have a trusted image archive for the same release, load it with `docker load -i sync-host-linux-amd64.tar.gz`. With `sync-host:local` available in Docker, use `docker compose up --no-build -d --wait` for the first command. The PostgreSQL 19 image must also be present or available to pull. Keep the source checkout or its exported files, including the scripts under `deploy/compose`.
+
 1. Open [Sync admin](http://127.0.0.1:8080/admin/) and enter the key printed by the third command. Keep that key private.
 2. Go to **Invitations**, create a one-use link, and open it in a browser. Alternatively, run `docker compose exec -T drive drive invite` to print a one-use link.
 3. Complete registration and save the recovery key outside Drive. Open [Drive](http://127.0.0.1:8080/) to sign in later.

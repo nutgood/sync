@@ -37,7 +37,7 @@ services:
       POSTGRES_PASSWORD_FILE: /run/sync/postgres/password
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --data-checksums
     volumes:
-      # PostgreSQL 18+ stores the major version beneath this directory.
+      # PostgreSQL 19 stores its versioned data directory inside this mount.
       - metadata:/var/lib/postgresql
       - db-owner:/run/sync/postgres:ro
       - db-client:/run/sync/app:ro
