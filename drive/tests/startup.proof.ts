@@ -101,7 +101,7 @@ async function visit(page: Page, site: Instance, phase: Phase, recovery = "") {
     }) as Record<string, number>),
   ]);
   const submitted = marks.origin + marks.submit;
-  const config = engine.find(e => e.path === "/drive/config");
+  const config = engine.find(e => e.path === "/drive/config" && e.start >= submitted);
   if (!config || !marks.submit || !marks["first-contentful-paint"]) throw new Error("Missing browser timings");
   const assets = new Map<string, Asset>();
   for (const entry of [...shell, ...engine]) {
@@ -119,7 +119,7 @@ async function visit(page: Page, site: Instance, phase: Phase, recovery = "") {
   const wasm = [...assets.values()].find(a => a.path.endsWith(".wasm"));
   if (script?.stage !== "auth" || wasm?.stage !== "auth") throw new Error("Expected deferred worker and Wasm");
   if (phase !== "warm" && (!script.wire || !wasm.wire)) throw new Error("Cold worker assets missing");
-  // The first config fetch is issued by signIn only after the worker awaits
+  // The worker repeats the configuration check after it awaits
   // Wasm initialization. This interval is already included in auth.
   const boot = config.start - submitted;
   const auth = (marks.challenge || marks.files) - marks.submit;

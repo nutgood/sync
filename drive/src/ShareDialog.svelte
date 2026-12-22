@@ -177,7 +177,7 @@
     {/if}
     <section class="vertical">
       <h3>Share by link</h3>
-      <p>Anyone with a link can view and download this item and future updates. Link keys can also unlock retained history and items in Trash. To exclude earlier versions, invite a local account instead.</p>
+      <p>Anyone with a link can view and download this item and future updates. Link keys can also unlock retained history and items in Trash. To exclude earlier versions, invite an account instead.</p>
       {#each links as link (link.id)}
         <div class="access-row">
           <Link2 size={17}/><span>Link {short(link.id)}</span>
@@ -193,12 +193,12 @@
       <p class="notice">Restore this item before sharing it with anyone new.</p>
     {:else}
     <section class="vertical">
-      <h3>Invite a local account</h3>
-      <p>You’ll verify the recipient before granting access.</p>
+      <h3>Invite an account</h3>
+      <p>Use a local username or a verified sign-in email. You’ll check the recipient’s account ID before granting access.</p>
       <form onsubmit={e => { e.preventDefault(); void run(() => create("invite")); }}>
         <div class="invite-inputs">
-          <input aria-label="Local username" placeholder="Username" bind:value={name} disabled={busy}
-            minlength={3} maxlength={40} autocapitalize="none" autocomplete="off" required/>
+          <input aria-label="Username or email" placeholder="Username or email" bind:value={name} disabled={busy}
+            minlength={3} maxlength={254} autocapitalize="none" autocomplete="off" required/>
           <select aria-label="Permission" bind:value={role} disabled={busy}>
             <option value="reader">Can view</option><option value="writer">Can edit</option>
           </select>

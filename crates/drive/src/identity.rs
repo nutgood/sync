@@ -1,4 +1,4 @@
-//! Closed, local identities for a standalone drive. An ID token permits onboarding
+//! Local and provider-backed identities for Drive. An ID token permits onboarding
 //! and session initiation. The Sync server still requires a device signature to
 //! establish a session, and only the client has the file decryption keys.
 
@@ -22,16 +22,17 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
-use crate::Failure;
+use crate::{Failure, oidc};
 
-const TOKEN_MS: Ms = 15 * 60 * 1000;
+pub const TOKEN_MS: Ms = 15 * 60 * 1000;
 const INVITE_MS: Ms = 24 * 60 * 60 * 1000;
 const CLIENT_ID: &str = "drive-web";
 
 pub struct Identity {
     pub db: Db,
+    pub login: oidc::Settings,
     salt: String,
-    limiter: RateLimiter,
+    pub limiter: RateLimiter,
     hashes: Arc<Semaphore>,
 }
 
@@ -48,6 +49,7 @@ impl Identity {
         let salt = host::initialize(db.clone(), dir).await?;
         Ok(Self {
             db,
+            login: Default::default(),
             salt,
             limiter: RateLimiter::new(&Default::default(), Arc::new(SystemClock)),
             hashes: Arc::new(Semaphore::new(4)),
@@ -109,8 +111,9 @@ impl Identity {
             .route("/drive/config", get(config))
             .route("/drive/login", post(login))
             .route("/drive/logout", post(logout))
-            .layer(Extension(server.clone()))
             .layer(DefaultBodyLimit::max(2048))
+            .merge(oidc::router())
+            .layer(Extension(server.clone()))
             .with_state(self)
     }
 }
@@ -123,7 +126,7 @@ impl IdTokenVerifier for Identity {
     ) -> BoxFut<'a, Result<VerifiedIdentity, IdTokenError>> {
         Box::pin(async move {
             if !valid_token(token) {
-                return Err(IdTokenError::Malformed);
+                return self.login.native(&self.db, token, now).await;
             }
             let id = digest(token);
             let row = run_read(self.db.clone(), move |tx| {
@@ -134,7 +137,7 @@ impl IdTokenVerifier for Identity {
             })
             .await
             .map_err(|_| IdTokenError::Fetch("identity unavailable".into()))?
-            .filter(|row| row.expires > now)
+            .filter(|row| row.expires > now && self.login.permits(&row.issuer, &self.issuer()))
             .ok_or_else(|| IdTokenError::Invalid("sign in again".into()))?;
             Ok(VerifiedIdentity {
                 issuer: row.issuer,
@@ -150,7 +153,9 @@ impl IdTokenVerifier for Identity {
 }
 
 async fn config(State(id): State<Arc<Identity>>) -> Json<Value> {
-    Json(json!({ "salt": id.salt }))
+    let mut config = id.login.public();
+    config["salt"] = json!(&id.salt);
+    Json(config)
 }
 
 #[derive(Deserialize)]
@@ -180,7 +185,7 @@ const LIMITED: Rejection = (
     "Too many attempts. Try again in a minute.",
 );
 
-fn valid_token(s: &str) -> bool {
+pub fn valid_token(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -197,6 +202,12 @@ async fn login(
     parts: Parts,
     Json(req): Json<Login>,
 ) -> Result<Json<Value>, Rejection> {
+    if !id.login.local {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Local sign-in is disabled. Use single sign-on.",
+        ));
+    }
     if !valid_name(&req.username) || !valid_token(&req.credential) {
         return Err((StatusCode::BAD_REQUEST, "Invalid username or credential."));
     }

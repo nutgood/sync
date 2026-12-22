@@ -627,7 +627,7 @@ test("links and people", async ({ page, drive, browser }) => {
       page,
       async () => {
         await more(page, folder, "Share");
-        await type(page, "Local username", "rowan", 99);
+        await type(page, "Username or email", "rowan", 99);
         await setPermission(page, "Permission", "writer");
         const history = field(page, "Include version history");
         await expect(history).toBeChecked();

@@ -1,0 +1,337 @@
+//! Browser OIDC sign-in. The code is bound to one browser tab as well as
+//! to PKCE, state and nonce. Only the short-lived Drive grant leaves the
+//! server. Neither provider tokens nor refresh tokens are stored.
+mod provider;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Extension, State},
+    http::{StatusCode, request::Parts},
+    routing::post,
+};
+use fsync_server::{
+    AppState, Config, Ms, Table,
+    auth::client_ip,
+    ratelimit::Rate,
+    store::{run_write, tables},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use crate::{
+    Failure,
+    host::{self, LoginToken},
+    identity::{Identity, TOKEN_MS, digest, token, valid_token},
+};
+use provider::{Challenge, Provider};
+
+const MAX_ATTEMPTS: usize = 512;
+const FLOW_MS: Ms = 5 * 60_000;
+type Denied = (StatusCode, &'static str);
+type Reply = Result<Json<Value>, Denied>;
+const DISABLED: Denied = (StatusCode::NOT_FOUND, "Single sign-on is disabled.");
+const UNAVAILABLE: Denied = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Could not reach or verify the identity provider. Try again later.",
+);
+const INVALID: Denied = (
+    StatusCode::UNAUTHORIZED,
+    "Could not verify your sign-in. Start again in the same tab.",
+);
+const LIMITED: Denied = (
+    StatusCode::TOO_MANY_REQUESTS,
+    "Too many sign-in attempts. Try again in a minute.",
+);
+const INVITE: Denied = (
+    StatusCode::FORBIDDEN,
+    "A valid setup link is required for your first sign-in.",
+);
+const STORAGE: Denied = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Could not open the account directory.",
+);
+
+struct Attempt {
+    created: Ms,
+    proof: blake3::Hash,
+    invitation: Option<[u8; 32]>,
+    challenge: Challenge,
+}
+
+pub struct Settings {
+    pub local: bool,
+    provider: Option<Provider>,
+    attempts: Mutex<HashMap<[u8; 32], Attempt>>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            local: true,
+            provider: None,
+            attempts: Mutex::default(),
+        }
+    }
+}
+impl Settings {
+    pub fn from_env(cfg: &Config) -> Result<Self, Failure> {
+        use std::env::{VarError::NotPresent, var};
+        let local = match var("FSYNC_LOCAL_LOGIN").as_deref() {
+            Ok("true") | Err(NotPresent) => true,
+            Ok("false") => false,
+            _ => return Err("FSYNC_LOCAL_LOGIN must be true or false".into()),
+        };
+        let provider = match var("FSYNC_OIDC_ISSUER") {
+            Ok(issuer) => Some(Provider::load(cfg, issuer)?),
+            Err(NotPresent)
+                if local
+                    && ![
+                        "CLIENT_ID",
+                        "CLIENT_SECRET_FILE",
+                        "NAME",
+                        "REGISTRATION",
+                        "CA_FILE",
+                        "SYNC_CLIENT_IDS",
+                    ]
+                    .iter()
+                    .any(|k| std::env::var_os(format!("FSYNC_OIDC_{k}")).is_some()) =>
+            {
+                None
+            }
+            _ => {
+                return Err("Set FSYNC_OIDC_ISSUER and FSYNC_OIDC_CLIENT_ID to enable OIDC".into());
+            }
+        };
+        Ok(Self {
+            local,
+            provider,
+            ..Default::default()
+        })
+    }
+    pub fn configure_sync(&self, cfg: &mut Config) {
+        if let Some(p) = self.provider.as_ref().filter(|p| !p.native_ids.is_empty()) {
+            cfg.oidc.issuers.push(fsync_server::config::OidcIssuer {
+                issuer: p.issuer.as_str().to_owned(),
+                audiences: Some(p.native_ids.clone()),
+            });
+        }
+    }
+
+    pub async fn native(
+        &self,
+        db: &host::Db,
+        token: &str,
+        now: Ms,
+    ) -> Result<fsync_server::VerifiedIdentity, fsync_server::auth::IdTokenError> {
+        use fsync_server::{auth::IdTokenError, store::run_read};
+        let invalid = || IdTokenError::Invalid("Sign in with an authorized Sync app".into());
+        let p = self.provider.as_ref().ok_or_else(invalid)?;
+        let id = p.native(token, now).await.map_err(|_| invalid())?;
+        let open = p.open;
+        let user = LoginToken {
+            issuer: id.issuer.clone(),
+            subject: id.subject.clone(),
+            email: None,
+            issued: id.issued_ms,
+            expires: id.exp_ms,
+        };
+        let allowed = run_read(db.clone(), move |tx| {
+            if !host::allowed(tx, &user)? {
+                return Ok::<_, fsync_server::StoreError>(false);
+            }
+            let key = tables::identity::key(&user.issuer, &user.subject);
+            if open || tables::identity::T.get(tx, &key)?.is_some() {
+                return Ok(true);
+            }
+            let enrollment = format!("oidc/{}", blake3::hash(&key).to_hex());
+            Ok(tx.get(Table::Host, enrollment.as_bytes())?.is_some())
+        })
+        .await
+        .map_err(|_| IdTokenError::Fetch("Account directory unavailable".into()))?;
+        if !allowed {
+            return Err(invalid());
+        }
+        Ok(id)
+    }
+    pub fn public(&self) -> Value {
+        json!({"local":self.local,"oidc":self.provider.as_ref().map(|p|json!({
+            "name":p.name,"issuer":p.issuer.as_str(),"syncClients":p.native_ids.len(),"registration":if p.open{"open"}else{"invite"}
+        }))})
+    }
+    pub fn permits(&self, issuer: &str, local: &str) -> bool {
+        (self.local && issuer == local)
+            || self
+                .provider
+                .as_ref()
+                .is_some_and(|p| p.issuer.as_str() == issuer)
+    }
+    fn remove(&self, state: &str, proof: &str, now: Ms) -> Result<Attempt, Denied> {
+        let mut attempts = self.attempts.lock().map_err(|_| UNAVAILABLE)?;
+        let key = digest(state);
+        let attempt = attempts.get(&key).ok_or(INVALID)?;
+        if attempt.proof != blake3::hash(proof.as_bytes()) {
+            return Err(INVALID);
+        }
+        attempts
+            .remove(&key)
+            .filter(|a| a.created + FLOW_MS > now)
+            .ok_or(INVALID)
+    }
+}
+
+pub fn router() -> Router<Arc<Identity>> {
+    Router::new()
+        .route("/drive/oidc/start", post(start))
+        .route("/drive/oidc/finish", post(finish))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    invite: Option<String>,
+}
+
+async fn start(
+    State(id): State<Arc<Identity>>,
+    Extension(server): Extension<AppState>,
+    parts: Parts,
+    Json(input): Json<Start>,
+) -> Reply {
+    let p = id.login.provider.as_ref().ok_or(DISABLED)?;
+    let ip = client_ip(&server, &parts.headers, &parts.extensions);
+    id.limiter.sweep_idle();
+    id.limiter
+        .check(&format!("oidc:{ip}"), Rate::per(30., 60., 30.))
+        .map_err(|_| LIMITED)?;
+    let invitation = if let Some(code) = input.invite {
+        if !valid_token(&code) {
+            return Err(INVITE);
+        }
+        Some(digest(&code))
+    } else {
+        None
+    };
+    let (url, state, challenge) = p.begin().await?;
+    let browser = token().map_err(|_| UNAVAILABLE)?;
+    let now = server.now_ms();
+    let mut attempts = id.login.attempts.lock().map_err(|_| UNAVAILABLE)?;
+    attempts.retain(|_, v| v.created + FLOW_MS > now);
+    if attempts.len() >= MAX_ATTEMPTS {
+        return Err(LIMITED);
+    }
+    attempts.insert(
+        digest(&state),
+        Attempt {
+            created: now,
+            proof: blake3::hash(browser.as_bytes()),
+            invitation,
+            challenge,
+        },
+    );
+    Ok(Json(
+        json!({"url":url.as_str(),"state":state,"browser":browser}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finish {
+    code: String,
+    state: String,
+    browser: String,
+    iss: Option<String>,
+}
+
+async fn finish(
+    State(id): State<Arc<Identity>>,
+    Extension(server): Extension<AppState>,
+    Json(input): Json<Finish>,
+) -> Reply {
+    let p = id.login.provider.as_ref().ok_or(DISABLED)?;
+    if input.code.is_empty()
+        || !valid_token(&input.browser)
+        || input
+            .iss
+            .as_ref()
+            .is_some_and(|issuer| issuer != p.issuer.as_str())
+    {
+        return Err(INVALID);
+    }
+    let attempt = id
+        .login
+        .remove(&input.state, &input.browser, server.now_ms())?;
+    let principal = p
+        .exchange(
+            attempt.challenge,
+            input.code,
+            attempt.created,
+            server.now_ms(),
+        )
+        .await?;
+    let issued = server.now_ms();
+    if issued >= attempt.created + FLOW_MS {
+        return Err(INVALID);
+    }
+    let issuer = p.issuer.as_str().to_owned();
+    // Separate the local replica namespace from every allowed local username.
+    // Only issuer/subject identify this account. An email change is harmless.
+    let key = tables::identity::key(&issuer, &principal.subject);
+    let fingerprint = blake3::hash(&key).to_hex();
+    let replica = format!("oidc:{fingerprint}");
+    let name = principal
+        .email
+        .clone()
+        .unwrap_or_else(|| format!("SSO {}", &fingerprint[..10]));
+    let open = p.open;
+    let row = LoginToken {
+        issuer,
+        subject: principal.subject,
+        email: principal.email,
+        issued,
+        expires: issued + TOKEN_MS,
+    };
+    let access = token().map_err(|_| UNAVAILABLE)?;
+    let access_hash = digest(&access);
+    let enrollment = format!("oidc/{fingerprint}");
+    let outcome = run_write(id.db.clone(), move |tx| {
+        host::expire(tx, issued)?;
+        if !host::allowed(tx, &row)? {
+            return Ok::<_, fsync_server::StoreError>(Err((
+                StatusCode::FORBIDDEN,
+                "This account is suspended.",
+            )));
+        }
+        // Preserve admission across a lost response or an interrupted recovery
+        // ceremony. Consume an invitation only for a genuinely new identity.
+        let known = tables::identity::T.get(tx, &key)?.is_some()
+            || tx.get(Table::Host, enrollment.as_bytes())?.is_some();
+        if !known {
+            if let Some(hash) = attempt.invitation {
+                if host::INVITES
+                    .get(tx, &host::invite_key(&hash))?
+                    .is_none_or(|i| i.expires <= issued)
+                {
+                    return Ok(Err(INVITE));
+                }
+                host::remove_invite(tx, &hash)?;
+            } else if !open {
+                return Ok(Err(INVITE));
+            }
+            tx.put(Table::Host, enrollment.as_bytes(), &[])?;
+            host::clear_bootstrap(tx)?;
+        }
+        host::save_token(tx, &access_hash, &row)?;
+        Ok(Ok(()))
+    })
+    .await
+    .map_err(|_| STORAGE)?;
+    outcome?;
+    Ok(Json(
+        json!({"token":access,"lifetime":TOKEN_MS,"replica":replica,"username":name,"provider":p.name}),
+    ))
+}

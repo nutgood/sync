@@ -116,7 +116,7 @@ test("a reader can inspect a shared space but cannot publish, paint or upload a 
     await add(page,"Palette.txt","Deep blue");
     await page.getByRole("navigation").getByRole("button",{name:"My drive"}).click();
     await action(page,"Sketchbook","Share");
-    await field(page,"Local username").fill("reese");
+    await field(page,"Username or email").fill("reese");
     await field(page,"Permission").selectOption("reader");
     await button(page,"Create invitation").click();
     const url = await field(page,"Private invitation").inputValue();

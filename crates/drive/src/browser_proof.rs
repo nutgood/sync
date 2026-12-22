@@ -42,7 +42,9 @@ async fn checkpoint_host() {
     cfg.workers.enabled = false; // deterministic, one maintenance pass below
     let origin = cfg.public_url.clone();
     let clock = OffsetClock::new(0);
-    let (id, deps) = local_services(&cfg, clock.clone()).await.unwrap();
+    let (id, deps) = local_services(&cfg, clock.clone(), Default::default())
+        .await
+        .unwrap();
     let meta = deps.meta.clone();
     let server = Server::new(cfg, deps).await.unwrap();
     let workers = server.workers();

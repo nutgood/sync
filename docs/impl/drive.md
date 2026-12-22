@@ -105,11 +105,11 @@ The production bundle includes fonts, icons, [sample artwork](../../drive/src/ar
 
 ## Sign-in and recovery
 
-The standalone host uses [local accounts](../../crates/drive/src/identity.rs) and one-use registration links. Usernames are case-insensitive, 3–40 ASCII characters, and start with a letter or digit. The remaining characters can also include underscores and hyphens. Invitation addresses ending in `@drive.invalid` identify accounts on this instance. Drive does not deliver email or depend on an external identity service.
+The standalone host uses [local accounts](../../crates/drive/src/identity.rs) and one-use registration links. Usernames are case-insensitive, 3–40 ASCII characters, and start with a letter or digit. The remaining characters can also include underscores and hyphens. Invitation addresses ending in `@drive.invalid` identify accounts on this instance. Drive does not deliver email. [OpenID Connect](../oidc.md) can be enabled alongside local sign-in or used on its own. Provider accounts use a separate, local browser password to protect their replica.
 
 The [browser store](../../drive/src/store.ts) uses separate PBKDF2-SHA256 derivations for the login credential and the local device key. The login credential is password-equivalent for signing in and must travel over a trusted connection. The host uses Argon2id to verify it. The device key includes a random device salt and protects IndexedDB rows and blobs with AES-GCM. Keys for the space name and tree overlay tables can contain names, so they are also encrypted. Other index identifiers, record counts and lengths remain observable.
 
-The worker keeps the short-lived login token in memory. A signed device challenge can renew an unlocked session during the host's 30-day device proof window. A fresh sign-in challenge prompts for the password. Signing out stops the worker and leaves the encrypted local replica on that browser. Web Locks permit a single writer per account and browser profile.
+The worker keeps the short-lived login token in memory. A signed device challenge can renew an unlocked session during the host's 30-day device proof window. A fresh sign-in challenge prompts for a local account password or opens a provider sign-in window. Signing out stops the worker and leaves the encrypted local replica on that browser. Web Locks permit a single writer per account and browser profile.
 
 The worker retries a failed fetch once during startup for GET requests and POST requests carrying an idempotency key. The original timeout still applies. It never automatically resubmits a one-use setup link. If registration was interrupted, sign in again in the same browser profile to [continue with the original account keys](decisions/client.md#implementation-note-client-24-resuming-account-and-root-creation). The [registration tests](../../drive/tests/auth.spec.ts) lose real server replies before checking retries and recovery.
 
@@ -127,11 +127,11 @@ already contains a mount cannot be promoted. Share the outer folder first
 if the whole subtree should have the same audience. Parent members retain
 inherited access.
 
-### Invite a local account
+### Invite an account
 
 1. Register another account with a [new setup link](../../drive/INSTALL.md#first-account)
    in a separate browser profile. Registration alone grants no access.
-2. As owner, choose **Share** on the item, enter the local username and
+2. As owner, choose **Share** on the item, enter the local username or verified provider email and
    choose **Can view** or **Can edit**. **Include version history** is on
    by default. Clear it to share the current contents at approval and
    future updates. Existing grants and links stay unchanged. Choose

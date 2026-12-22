@@ -28,6 +28,7 @@ export interface Detail {
 export interface Invitation { id:string; label:string; created:number; expires:number; bootstrap:boolean }
 export interface Audit { id:string; at:number; actor:string; action:string; account:string|null; detail:string }
 export interface Host {
+  login:import("../oidc").LoginOptions;
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
   workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
 }

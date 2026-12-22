@@ -8,6 +8,7 @@ mod browser_proof;
 mod health;
 mod host;
 mod identity;
+mod oidc;
 mod public;
 
 use std::fs;
@@ -165,15 +166,18 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-// This host has no external identity provider, manifest service or email
-// delivery. Construct only the local services, even on images without a CA
-// store. Keep any protocol notices in the private data directory, out of logs.
+// Drive issues short-lived, opaque sign-in grants after either local or
+// OpenID Connect authentication. Keep protocol notices in the private data
+// directory, out of logs.
 async fn local_services(
     cfg: &Config,
     clock: Arc<dyn Clock>,
+    login: oidc::Settings,
 ) -> Result<(Arc<Identity>, ServerDeps), Failure> {
     let (meta, blobs) = open_storage(cfg).await?;
-    let id = Arc::new(Identity::open(meta.clone(), &cfg.data_dir).await?);
+    let mut identity = Identity::open(meta.clone(), &cfg.data_dir).await?;
+    identity.login = login;
+    let id = Arc::new(identity);
     let mailer = DirMailer::new(cfg.mail_dir(), "sync@drive.invalid".into(), clock.clone());
     Ok((
         id.clone(),
@@ -273,10 +277,12 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let mut cfg = config(&cli, listener.local_addr()?)?;
     cfg.database = database;
     let origin = cfg.public_url.clone();
-    let (id, deps) = local_services(&cfg, Arc::new(SystemClock)).await?;
+    let login = oidc::Settings::from_env(&cfg)?;
+    login.configure_sync(&mut cfg);
+    let (id, deps) = local_services(&cfg, Arc::new(SystemClock), login).await?;
     let server = Server::new(cfg, deps).await?;
     if let Some(key) = key {
-        web = web.merge(admin::router(server.state(), key));
+        web = web.merge(admin::router(server.state(), key, id.login.public()));
     }
     let app = drive_router(&server, id.clone(), web);
     let previous = id.last_origin().await?;
@@ -392,7 +398,9 @@ mod http_tests {
         fs::create_dir_all(&cli.data).unwrap();
         let cfg = config(&cli, listener.local_addr().unwrap()).unwrap();
         let base = cfg.public_url.clone();
-        let (id, deps) = local_services(&cfg, Arc::new(SystemClock)).await.unwrap();
+        let (id, deps) = local_services(&cfg, Arc::new(SystemClock), Default::default())
+            .await
+            .unwrap();
         let code = id.invite(true, system_ms()).await.unwrap().unwrap();
         let server = Server::new(cfg, deps).await.unwrap();
         let app = drive_router(&server, id, assets(Some(&web)).unwrap());

@@ -972,7 +972,7 @@ test("12 · Offline and private · A grant without history", async ({ page, driv
       "Before that tablet reconnects, the owner invites Cora to view the trip. Turn off version history for this invitation.",
       page,
       async () => {
-        await type(page, "Local username", "cora", 105);
+        await type(page, "Username or email", "cora", 105);
         await expect(field(page, "Permission")).toHaveValue("reader");
         const history = field(page, "Include version history");
         await expect(history).toBeChecked();

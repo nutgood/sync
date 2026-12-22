@@ -121,7 +121,7 @@ async function inviteWriter(drive: Instance, page: Page, browser: Browser, withH
   await newFolder(page,"Group");
   if (!withHistory) await seedHistory(page);
   await action(page,"Group","Share");
-  await field(page,"Local username").fill("rowan");
+  await field(page,"Username or email").fill("rowan");
   await field(page,"Permission").selectOption("writer");
   const history = field(page,"Include version history");
   const terms = withHistory ? "Includes retained version history" : "Current contents and future updates only";

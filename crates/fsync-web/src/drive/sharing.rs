@@ -90,16 +90,36 @@ impl Drive {
                 with_history,
             } => {
                 validate_role(role)?;
-                if !(3..=40).contains(&username.len())
-                    || !username.as_bytes()[0].is_ascii_alphanumeric()
-                    || !username.bytes().all(|c| {
+                let to_email = if username.contains('@') {
+                    // A provider's verified address can be invited directly.
+                    // The user still checks the account ID before granting keys.
+                    if username.len() > 254
+                        || username
+                            .chars()
+                            .any(|c| c.is_control() || c.is_whitespace())
+                        || !username.split_once('@').is_some_and(|(local, domain)| {
+                            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                        })
+                    {
+                        return Err(Error::InvalidArgument(
+                            "Enter a username or verified email address.".into(),
+                        ));
+                    }
+                    username.clone()
+                } else if (3..=40).contains(&username.len())
+                    && username.as_bytes()[0].is_ascii_alphanumeric()
+                    && username.bytes().all(|c| {
                         c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-')
                     })
                 {
-                    return Err(Error::InvalidArgument("Enter a local username.".into()));
-                }
+                    format!("{username}@drive.invalid")
+                } else {
+                    return Err(Error::InvalidArgument(
+                        "Enter a username or verified email address.".into(),
+                    ));
+                };
                 let me = sync.me().await?;
-                if me.subject == username {
+                if me.email.eq_ignore_ascii_case(&to_email) {
                     return Err(Error::InvalidArgument(
                         "Choose someone else's account.".into(),
                     ));
@@ -108,7 +128,7 @@ impl Drive {
                     .node(space, node)
                     .await?
                     .share(ShareOptions {
-                        to_email: format!("{username}@drive.invalid"),
+                        to_email,
                         role,
                         with_history,
                         delivery: Delivery::SelfDelivered,

@@ -148,13 +148,16 @@ type Target = { space: Id; node: Id };
 type InSpace = { space: Id };
 type WithInvite = { space: Id; invite: Id };
 type None = Record<never, never>;
-export type Login = { username: string; password: string; invite?: string; label: string };
+export type OidcGrant = {
+  token:string; lifetime:number; expires:number; replica:string; provider:string; username:string;
+};
+export type Login = { username: string; password: string; invite?: string; label: string; oidc?:OidcGrant };
 type ShareURL = { space: Id; url: string };
 export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
 export type CallMap = {
   sql: [InSpace & {action: import("./database/api").Action}, unknown];
   login: [Login, Phase];
-  renew: [{password:string}, void];
+  renew: [{password:string; oidc?:OidcGrant}, void];
   defer: [None, void];
   link: [{url: string}, void];
   begin: [None, Phase];

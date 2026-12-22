@@ -1,6 +1,8 @@
 <script lang="ts">
   import { numberedGroups, recoveryFile, restoreText } from "./recovery";
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { hasBrowserPassword } from "./store";
   import { ArrowLeft, ArrowRight, Download, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
   import AuthFrame from "./ui/AuthFrame.svelte";
   import RemovedDevice from "./RemovedDevice.svelte";
@@ -11,13 +13,23 @@
   import { saveBlob } from "./common";
   import ReloadDrive from "./ReloadDrive.svelte";
   import { Bridge, WorkerStartError, message } from "./bridge";
-  import type { Phase } from "./types";
+  import type { Phase, OidcGrant } from "./types";
 
-  let {invite = $bindable(),join,notice,onReady}: {
+  let {invite = $bindable(),join,notice,onReady,takeHandoff}: {
     invite:string; join:string | null; notice:string;
-    onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>) => Promise<void>;
+    takeHandoff:()=>URL|null;
+    onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>,provider?:string) => Promise<void>;
   } = $props();
+  let options=$state.raw<ServerConfig>();
+  let provider=$derived(options?.oidc);
+  let oidc=$state.raw<OidcGrant>();
+  let known=$state(false);
+  let repeat=$state("");
+  let loading=$state(true);
+  let returned=$state(false);
+  let popup=$state.raw<AbortController>();
   const setup = $derived(!!invite);
+  const showSetup=$derived(options?.local || provider?.registration==="invite");
   let phase = $state.raw<Phase>();
   const backup = $derived(phase?.phase === "backup" ? phase : undefined);
   let username = $state("");
@@ -38,24 +50,68 @@
   let client = $state.raw<Bridge | null>(null);
   let handingOff = false;
   let attempt = 0;
-  onDestroy(() => { if (!handingOff) client?.stop(); });
+  onDestroy(() => {
+    popup?.abort();
+    if (!handingOff) {
+      client?.stop();
+      if (oidc) discardGrant(oidc);
+    }
+  });
+  async function prepare(grant:OidcGrant) {
+    known=await hasBrowserPassword(options!.salt,grant.replica);
+    invite=retryInvite=repeat=password="";
+    username=grant.username;
+    oidc=grant;
+  }
+  async function load(url:URL|null) {
+    error="";
+    loading=true;
+    try {
+      if (url?.pathname==="/drive/oidc/connect") {
+        await connectWindow(url.hash.slice(1));
+        return;
+      }
+      options=await configuration();
+      if (url) {
+        const grant=await finishSignIn(url.searchParams);
+        if (grant) await prepare(grant);
+        else returned=true;
+      }
+    } catch(e){ error=message(e); }
+    finally { loading=false; }
+  }
+  onMount(()=>{void load(takeHandoff());});
+  async function startProvider() {
+    error=password="";
+    busy=true;
+    try {
+      if (join) {
+        popup=new AbortController();
+        await prepare(await connectInWindow(popup.signal));
+      } else {
+        await redirectToProvider(invite);
+      }
+    } catch(e) {error=message(e);}
+    finally {popup=undefined;busy=false;}
+  }
 
   function back() {
     attempt++;
     client?.stop();
     client = null;
     phase = undefined;
-    key = password = error = "";
+    if (oidc) {discardGrant(oidc);oidc=undefined;username="";}
+    key = repeat = password = error = "";
     recovering = busy = check = handingOff = false;
   }
 
   async function finish(b: Bridge, result: Phase, id: number) {
     if (b !== client || id !== attempt) return;
     phase = result;
-    password = key = "";
+    password = repeat = key = "";
     if (result.phase === "ready") {
       handingOff = true;
-      try { await onReady(b,username.trim().toLowerCase(),result); }
+      try { await onReady(b,oidc?.username ?? username.trim().toLowerCase(),result,oidc?.provider); }
       catch (err) { handingOff = false; back(); error = message(err); }
     } else if (result.phase === "pairing") {
       await finish(b,await b.call("wait"),id);
@@ -64,6 +120,9 @@
 
   async function action(op: "login" | "pair" | "recover" | "confirm" | "cancelPair", answers?: [number,string][]) {
     if (busy && op !== "cancelPair") return;
+    if (op==="login" && oidc && !known && password!==repeat) {
+      error="The browser passwords don’t match."; return;
+    }
     const id = ++attempt;
     error = ""; busy = true;
     if (op === "login") {
@@ -91,7 +150,7 @@
           }
         }) : undefined;
         result = await b.call("login",{
-          username:username.trim().toLowerCase(),password,invite:submitted || undefined,
+          username:username.trim().toLowerCase(),password,oidc,invite:submitted || undefined,
           label:label.trim() || browser + (mobile ? " on mobile" : " on desktop"),
         }).finally(off);
         retryInvite = "";
@@ -109,6 +168,10 @@
           if (next.phase === "backup") { phase = next; check = false; }
           else back();
         } catch { back(); }
+      } else if (op==="login" && oidc) {
+        client?.stop(); client=null;
+        password=repeat="";
+        known=await hasBrowserPassword(options!.salt,oidc.replica).catch(()=>known);
       } else if (op !== "recover") back();
       error = message(err);
     } finally {
@@ -134,7 +197,15 @@
 {/snippet}
 
 <AuthFrame>
-  {#if stale}
+  {#if loading}
+    <p class="inline"><Spinner/>Connecting to Drive…</p>
+  {:else if returned}
+    <h1>Return to Drive</h1><p>Go back to the original window to continue.</p>
+  {:else if !options}
+    <h1>Drive is unavailable</h1>
+    {@render feedback()}
+    <Button class="primary wide" onclick={()=>void load(null)}>Try again</Button>
+  {:else if stale}
     <ReloadDrive path={join ?? (invite ? "/#setup=" + encodeURIComponent(invite) : "/")}/>
   {:else if phase?.phase === "removed" && client}
     <RemovedDevice bridge={client} {back}/>
@@ -161,7 +232,7 @@
         <button type="button" class="text-button" onclick={() => check = false} disabled={busy}>Show key again</button>
       </form>
     {:else}
-      <p>Keep this key somewhere private, outside Drive. You’ll need it if you lose access to every signed-in device. Your password alone can’t decrypt your files.</p>
+      <p>Keep this key somewhere private, outside Drive. You’ll need it if you lose access to every signed-in device. {oidc?"Signing in with your provider":"Your password"} alone can’t decrypt your files.</p>
       <div class="recovery" role="group" aria-label="Recovery key">
         <div class="key-grid">
           {#each numberedGroups(backup.text) as group (group.number)}
@@ -208,6 +279,36 @@
     {/if}
   {:else if phase?.phase === "ready"}
     <p class="inline"><Spinner/>Verifying your drive…</p>
+  {:else if oidc}
+    <div class="symbol"><ShieldCheck/></div>
+    <h1>{known?"Unlock this browser":"Protect this browser"}</h1>
+    <p>Signed in as <strong><bdi>{oidc.username}</bdi></strong> through <bdi>{oidc.provider}</bdi>.</p>
+    <p>{known?"Enter the browser password you chose on this device.":"Choose a password for the encrypted copy on this browser. Use a different password from your sign-in provider."} It stays on this device.</p>
+    <form onsubmit={e=>{e.preventDefault();void action("login");}}>
+      <label>Browser password
+        <input type="password" required minlength={known?1:12} maxlength={256} id="browser-password"
+          autocomplete={known?"current-password":"new-password"} bind:value={password}
+          placeholder={known?"Browser password":"At least 12 characters"}/>
+      </label>
+      {#if !known}
+        <label>Confirm browser password
+          <input type="password" required minlength={12} maxlength={256} autocomplete="new-password" bind:value={repeat}/>
+        </label>
+        <details class="device-name">
+          <summary>Name this browser <span>Optional</span></summary>
+          <input aria-label="Device name" autocomplete="off" maxlength={32} placeholder="Example: Home laptop" bind:value={label}/>
+        </details>
+      {/if}
+      {@render feedback()}
+      <Button class="primary wide" type="submit" disabled={busy}>
+        {#if busy}<Spinner/>{:else}{known?"Unlock Drive":"Continue"}<ArrowRight size={17}/>{/if}
+      </Button>
+    </form>
+    {@render goBack()}
+  {:else if popup}
+    <h1>Continue signing in</h1>
+    <p class="inline"><Spinner/>Finish signing in with {provider?.name} in the other window.</p>
+    <Button onclick={()=>popup?.abort()}>Cancel</Button>
   {:else if settingUp}
     <h1>Set up an account</h1><p>Registration is by invitation. Paste the one-time setup link from your host.</p>
     <form onsubmit={e => {e.preventDefault(); parseSetupLink();}}>
@@ -219,8 +320,16 @@
   {:else}
     <h1>{setup ? "Create your drive" : "Sign in to Drive"}</h1>
     <p>{join ? "Sign in to the account invited to this shared item." : setup ?
+      provider?"Use your sign-in provider"+(options.local?" or choose a local username and password.":".") :
       "Choose a username and password for this server." : "Use your account on this server to access your files."}</p>
     {#if notice && !error}<div class="notice">{notice}</div>{/if}
+    {#if provider}
+      <Button class={options.local?"wide":"primary wide"} icon={ShieldCheck} disabled={busy} onclick={startProvider}>
+        Continue with {provider.name}
+      </Button>
+      {#if options.local}<div class="login-divider">or use a local account</div>{:else}{@render feedback()}{/if}
+    {/if}
+    {#if options.local}
     <form onsubmit={e => { e.preventDefault(); void action("login"); }}>
       <label>Username<input type="text" autocomplete="username" autocapitalize="none" autocorrect="off" bind:value={username} placeholder="Username"
         required minlength={3} maxlength={40} spellcheck="false" pattern={"[a-zA-Z0-9][a-zA-Z0-9_\\-]{2,39}"}
@@ -241,12 +350,20 @@
       <Button class="primary wide" type="submit" disabled={busy}>
         {#if busy}<Spinner/>{:else}{setup ? "Create account" : "Sign in"} <ArrowRight size={17}/>{/if}
       </Button>
+    </form>
+    {/if}
+    {#if showSetup}
       <button type="button" class="text-button login-switch" disabled={busy} onclick={() => {
         if (setup) invite = "";
         else if (retryInvite) { invite = retryInvite; retryInvite = ""; }
         else settingUp = true;
         password = error = "";
       }}>{setup ? "Sign in to an existing account" : retryInvite ? "Return to setup" : "Use a setup link"}</button>
-    </form>
+    {/if}
   {/if}
 </AuthFrame>
+
+<style>
+  .login-divider { display:flex; gap:12px; align-items:center; color:var(--muted); font-size:12px }
+  .login-divider::before,.login-divider::after { content:""; flex:1; height:1px; background:var(--line) }
+</style>

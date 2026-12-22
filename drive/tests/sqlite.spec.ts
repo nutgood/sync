@@ -307,7 +307,7 @@ async function grantTrip(page:Page, guest:Page, drive:Instance, role:"reader"|"w
     await page.getByRole("navigation").getByRole("button",{name:"My drive"}).click();
     await beforeGrant?.();
     await action(page,"Excursions","Share");
-    await field(page,"Local username").fill("cora");
+    await field(page,"Username or email").fill("cora");
     await field(page,"Permission").selectOption(role);
     await field(page,"Include version history").uncheck();
     await button(page,"Create invitation").click();

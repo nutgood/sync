@@ -56,15 +56,20 @@ async function auth(path: string, data?: object) {
 
 async function signIn(input: Login) {
   if (engine || db) throw new Error("Sign out before changing accounts.");
-  const { username, label, invite } = input;
+  const { label, invite, oidc } = input;
+  const username = oidc?.replica ?? input.username;
   const { salt } = await auth("config");
   if (typeof salt !== "string" || !/^[0-9a-f]{64}$/.test(salt)) throw new Error("Invalid host configuration.");
   const password = await passwordKey(input.password);
   input.password = "";
-  const proof = await credential(password, salt, username);
-  const { token, lifetime } = await auth("login", { username, credential: proof, invite });
+  if (oidc && (oidc.expires<=Date.now() || !/^oidc:[a-f0-9]{64}$/.test(username))) {
+    throw new Error("Your sign-in has expired. Sign in again with your provider.");
+  }
+  const { token, lifetime } = oidc ?? await auth("login", {
+    username, credential: await credential(password,salt,username), invite,
+  });
   identity = { username, salt };
-  loginToken = { value: token, expires: Date.now() + lifetime - 5000 };
+  loginToken = { value: token, expires: oidc?.expires ?? (Date.now() + lifetime - 5000) };
   if (invite) event({ type: "registered" });
   db = await Replica.open(password, salt, username);
   engine = await Drive.open(origin, label);
@@ -75,14 +80,24 @@ async function signIn(input: Login) {
 
 // The local replica stays open over a session refresh. Never cache a password
 // or persistent login proof for silent sign-in, even inside the worker.
-async function renew(input: {password:string}) {
+async function renew(input: Pick<Login,"password"|"oidc">) {
   if (closing || !identity || !running) throw new Error("Sign in again to reconnect.");
   const {username,salt} = identity;
-  const password = await passwordKey(input.password);
-  input.password = "";
-  const proof = await credential(password, salt, username);
-  const {token,lifetime} = await auth("login",{username,credential:proof});
-  loginToken = { value:token, expires:Date.now() + lifetime - 5000 };
+  if (input.oidc) {
+    const {replica,token,expires}=input.oidc;
+    if (replica!==username || expires<=Date.now()) {
+      await auth("logout",{token}).catch(()=>{});
+      throw new Error("Choose the same account that opened this drive.");
+    }
+    loginToken = {value:token,expires};
+  } else {
+    if (username.startsWith("oidc:")) throw new Error("Reconnect with your sign-in provider.");
+    const password = await passwordKey(input.password);
+    input.password = "";
+    const proof = await credential(password, salt, username);
+    const {token,lifetime} = await auth("login",{username,credential:proof});
+    loginToken = { value:token, expires:Date.now() + lifetime - 5000 };
+  }
   paused = false;
   event({ type:"resumed" });
 }

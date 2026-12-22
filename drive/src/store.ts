@@ -101,6 +101,17 @@ async function exclusive(name: string) {
   });
 }
 
+async function databaseName(instance:string,user:string) {
+  const id = await crypto.subtle.digest("SHA-256", text.encode(JSON.stringify([instance, user])));
+  return "drive-v1-" + hex(new Uint8Array(id));
+}
+
+export async function hasBrowserPassword(instance:string,user:string) {
+  const db=await openDatabase(await databaseName(instance,user));
+  try { return !!await read<Bytes>(db,"salt","unlock"); }
+  finally { db.close(); }
+}
+
 export class Replica {
   private index = new Map<string, string>();
   private tail: Promise<unknown> = Promise.resolve();
@@ -108,8 +119,7 @@ export class Replica {
   private constructor(private db: IDBDatabase, private key: CryptoKey) {}
 
   static async open(password: CryptoKey, instance: string, user: string) {
-    const id = await crypto.subtle.digest("SHA-256", text.encode(JSON.stringify([instance, user])));
-    const name = "drive-v1-" + hex(new Uint8Array(id));
+    const name = await databaseName(instance,user);
     await exclusive(name);
     const db = await openDatabase(name);
     let salt = await read<string>(db, "salt", "device");
@@ -123,6 +133,25 @@ export class Replica {
     }
     const key = await crypto.subtle.deriveKey(derivation("device", instance, user, salt), password,
       { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    if (user.startsWith("oidc:")) {
+      // A local unlock phrase is never presented to the identity provider.
+      // Verify it before opening the replica, including an interrupted setup.
+      const check = await read<Bytes>(db,"salt","unlock");
+      if (check) {
+        try { await unseal(key,"browser-unlock",check); }
+        catch {
+          db.close();
+          throw new Error("Couldn’t unlock this browser. Check your browser password. You can also recover on a different browser with your recovery key.");
+        }
+      } else {
+        if (await result(db.transaction("rows").objectStore("rows").count())) {
+          db.close();
+          throw new Error("Missing unlock record. Keep your data and recover on another browser.");
+        }
+        const encrypted=await seal(key,"browser-unlock",crypto.getRandomValues(new Uint8Array(32)));
+        await write(db,"salt",store=>store.add(encrypted,"unlock"));
+      }
+    }
     const replica = new Replica(db, key);
     for (const prefix of privateTables) {
       const names = await result(db.transaction("rows").objectStore("rows").getAllKeys(

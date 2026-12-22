@@ -74,6 +74,7 @@ fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
 
 struct Admin {
     state: AppState,
+    login: Value,
     key: blake3::Hash,
     limiter: RateLimiter,
     sessions: Mutex<HashMap<Id, Session>>,
@@ -102,9 +103,10 @@ pub fn read_key(path: &Path) -> std::result::Result<blake3::Hash, Failure> {
     Ok(blake3::hash(key.as_bytes()))
 }
 
-pub fn router(state: &AppState, key: blake3::Hash) -> Router {
+pub fn router(state: &AppState, key: blake3::Hash, config: Value) -> Router {
     let admin = Arc::new(Admin {
         state: state.clone(),
+        login: config,
         key,
         limiter: RateLimiter::new(&Default::default(), state.clock.clone()),
         sessions: Mutex::new(HashMap::new()),

@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { ShieldAlert } from "@lucide/svelte";
   import Auth from "./Auth.svelte";
+  import { connectInWindow } from "./oidc";
   import AuthFrame from "./ui/AuthFrame.svelte";
   import Button from "./ui/Button.svelte";
   import CopyButton from "./ui/CopyButton.svelte";
@@ -20,11 +21,13 @@
   const url = new URL(location.href);
   // Do not retain setup tokens or link secrets in the URL or history.
   if (url.hash || url.pathname !== "/" || url.search) history.replaceState(null,"","/");
+  let handoff = url.pathname==="/drive/oidc/callback" || url.pathname==="/drive/oidc/connect" ? new URL(url.href) : null;
+  function takeHandoff() { const value=handoff; handoff=null; return value; }
   let invite = $state(url.pathname === "/" ? new URLSearchParams(url.hash.slice(1)).get("setup") ?? "" : "");
   let link = url.pathname.startsWith("/link/") ? url.href : null;
   const viewing = !!link;
   let join = $state(url.pathname.startsWith("/join/") ? url.href : null);
-  url.hash = "";
+  url.hash = url.search = "";
   let bridge: Bridge | null = null;
   let session = $state.raw<Session | null>(null);
   let notice = $state("");
@@ -34,6 +37,7 @@
   let refresh = $state(false);
   let password = $state("");
   let renewing = $state(false);
+  let popup:AbortController | undefined;
   let failure = $state("");
   let rescued = $state.raw<Draft | null>(null);
   let discarding = $state(false);
@@ -44,6 +48,9 @@
   });
 
   function reset(text = "") {
+    popup?.abort();
+    popup = undefined;
+    renewing = false;
     bridge?.stop();
     bridge = null;
     join = null;
@@ -63,10 +70,10 @@
     catch { reset("This browser is locked. The host could not confirm sign-out, so its session may remain until expiry."); }
   }
 
-  async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>) {
+  async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>, provider?:string) {
     const home = await client.call("home");
     bridge = client;
-    session = {bridge:client,home,username,account:phase.account,viewer:false,join};
+    session = {bridge:client,home,username,provider,account:phase.account,viewer:false,join};
     join = null;
   }
 
@@ -118,14 +125,22 @@
   async function renew() {
     if (renewing || !session) return;
     renewing = true;
+    const current=session;
+    const controller=new AbortController();
+    popup=controller;
     try {
-      await session.bridge.call("renew",{password});
+      const oidc=current.provider ? await connectInWindow(controller.signal) : undefined;
+      if (popup!==controller) return;
+      await current.bridge.call("renew",{password,oidc});
       refresh = false;
       failure = "";
-    } catch (err) { failure = message(err); }
-    finally { renewing = false; password = ""; }
+    } catch (err) { if(popup===controller) failure = message(err); }
+    finally { if(popup===controller){popup=undefined;renewing = false; password = "";} }
   }
   function defer() {
+    popup?.abort();
+    popup=undefined;
+    renewing=false;
     password = ""; failure = ""; refresh = false;
     void bridge?.call("defer").catch(() => {});
   }
@@ -172,6 +187,15 @@
   <Files {session} onLock={signOut} onRenew={() => refresh = true}/>
   {#if refresh}
     <Modal title="Reconnect to Drive" onClose={defer} busy={renewing}>
+      {#if session.provider}
+        <p>Sign in to <strong>{session.provider}</strong> as <bdi>{session.username}</bdi> to continue syncing. Your work will stay open here.</p>
+        {#if failure}<div role="alert" class="notice error">{failure}</div>{/if}
+        {#if renewing}<p class="inline"><Spinner/>Waiting for sign-in in another window…</p>{/if}
+        <div class="modal-actions">
+          <Button onclick={defer}>{renewing?"Cancel":"Later"}</Button>
+          <Button disabled={renewing} class="primary" onclick={renew}>Continue with {session.provider}</Button>
+        </div>
+      {:else}
       <p>Enter the password for <strong>{session.username}</strong> to continue syncing. This window will keep your work open.</p>
       <form onsubmit={e => {e.preventDefault(); void renew();}}>
         <label>Password<input type="password" autocomplete="current-password" required bind:value={password} data-focus/></label>
@@ -181,8 +205,9 @@
           <Button disabled={renewing} type="submit" class="primary">Reconnect</Button>
         </div>
       </form>
+      {/if}
     </Modal>
   {/if}
 {:else}
-  <Auth bind:invite {join} {notice} onReady={ready}/>
+  <Auth {takeHandoff} bind:invite {join} {notice} onReady={ready}/>
 {/if}

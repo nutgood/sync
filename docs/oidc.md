@@ -1,0 +1,57 @@
+# Sign in with OpenID Connect
+
+Drive can use a single external issuer alongside local accounts or as its only sign-in method. The administrator console uses a [separate operator key](admin.md). Changing the issuer or its subject identifiers creates different identities. An email change alone keeps the same Sync account.
+
+## Connect a provider
+
+1. Register a web client for the **authorization code** flow. Enable PKCE with S256, the `openid` and `email` scopes, and signed ID tokens. Register the exact redirect URI `https://drive.example.org/drive/oidc/callback`, replacing the origin with your own. Allow query response mode. Do not register a wildcard redirect.
+2. Use the provider's exact issuer identifier, including any realm path. The Drive process must reach the issuer's discovery document, key set and token endpoint. The user's browser must reach its authorization endpoint. Use HTTPS. Plain HTTP is supported only with a loopback issuer and a loopback Drive origin for local development.
+3. For a confidential client put its secret in a private, single-line file readable by Drive. Use `client_secret_basic` or a provider that advertises `client_secret_post` alone. For a public client omit the secret file.
+4. Configure the Drive service and restart it. For a native installation behind a TLS reverse proxy, the following example keeps the default invitation requirement.
+
+```sh
+export DRIVE_PUBLIC_URL=https://drive.example.org
+export FSYNC_OIDC_ISSUER=https://id.example.org/realms/team
+export FSYNC_OIDC_CLIENT_ID=drive
+export FSYNC_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc-client
+export FSYNC_OIDC_NAME="Team sign-in"
+export FSYNC_ADMIN_TOKEN_FILE=/run/secrets/admin-token
+./drive --data /srv/drive --no-setup
+```
+
+Keep query strings for `/drive/oidc/callback` out of access logs. Forward the public Host header, preserve the callback path and use the [HTTPS deployment guidance](../drive/INSTALL.md#https-and-other-devices).
+
+| Setting | Effect |
+| --- | --- |
+| `FSYNC_OIDC_ISSUER` and `FSYNC_OIDC_CLIENT_ID` | Enable browser sign-in. Both are required. |
+| `FSYNC_OIDC_CLIENT_SECRET_FILE` | Optional confidential client secret. Changing the file requires a restart. |
+| `FSYNC_OIDC_NAME` | Button label. Defaults to “Single sign-on”. |
+| `FSYNC_OIDC_CA_FILE` | Additional PEM certificate authorities for server-to-provider requests. Browsers need to trust the provider separately. |
+| `FSYNC_OIDC_REGISTRATION` | `invite` by default. Set `open` only if **everyone who can authenticate to this client** should be allowed to create an account. Local sign-ups still require an invitation. |
+| `FSYNC_LOCAL_LOGIN` | Defaults to `true`. Set `false` to disable local registration and password login. Requires an OIDC provider. |
+| `FSYNC_OIDC_SYNC_CLIENT_IDS` | Comma-separated list of up to 32 additional trusted application client IDs. Empty by default. Omit the variable when unused. |
+
+## First sign-in
+
+In **Sync admin → Invitations**, create a link. Open it in the browser that will use Drive and choose **Continue with** your provider. Choose a separate browser password after the provider returns you to Drive. The new account flow offers a recovery key. Save it somewhere outside Drive and complete the two-group check.
+
+A password for the encrypted browser replica is local to that profile. Drive never sends it to the identity provider or the host. On a different device, sign in through the same issuer, choose a local password, then pair with an existing device or enter the recovery key. If you forget the browser password, preserve the original profile and recover in a new one. Unsynced edits in the locked profile still require the original password.
+
+Registration is keyed by the exact issuer and subject. Local accounts and provider identities stay separate, even with matching names. For sharing, enter a local username or the recipient's verified provider email. Only an ID token with a verified email supplies a new sharing address. The owner still verifies the recipient's account ID before granting keys.
+
+## Native Sync applications
+
+By default Drive accepts its own short-lived browser grants. To let a trusted native application present an ID token directly to the Sync API, register **its own** OIDC client with the same issuer and add that client ID to `FSYNC_OIDC_SYNC_CLIENT_IDS`. For example, set it to `org.example.trails,org.example.library`. Never include the browser client ID or the reserved `drive-web` name. Sync then advertises the issuer at `/.well-known/fsync.json`.
+
+The native client runs its own provider flow and verifies its own state, PKCE and nonce. Provide the ID token and its exact client ID to the Sync SDK. The native host's [ID token source](../crates/fsync-client-native/src/handle.rs) can obtain a fresh token when required. Use an ID token with a single audience equal to that application's client ID. Access tokens and ID tokens for unlisted clients are not accepted as login grants. The protocol still requires device proofs and signed session requests. Invited users must first enroll through Drive. For the same account across apps, configure the provider to issue the same subject to these trusted clients.
+
+Allowlisting an app trusts it for the protocol's ID-token operations, including recovery and enrollment requests. Restrict this list to applications you control or trust. It is separate from application namespaces and the signed permissions on each space. For unattended automation, use a [service account](impl/machines.md#connect-an-automation-client) with limited grants instead.
+
+## Operation and troubleshooting
+
+- **Instance** in the console shows the configured issuer and registration policy. The provider is contacted on demand. Successful discovery and signing keys are cached for five minutes. During a provider outage, enabled local sign-in and administrator access remain available.
+- Start and finish provider login in the same tab within five minutes. Restarting Drive cancels pending sign-ins. Reauthentication with open edits and sign-in for a shared invitation use a separate window. Allow pop-ups for this host.
+- Drive exchanges the browser's authorization code on the server. It checks the original tab binding, state, nonce, issuer, signature, audience, authorized party, token times and any supplied access token hash. The browser gets a 15-minute Drive grant in memory. The server retains its digest and account metadata. It does not save provider access or refresh tokens. See [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation) and [OAuth security best practices](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1).
+- Signing out of Drive locks that replica. Your provider may keep its own login session. Existing unlocked devices can renew Sync sessions using a device proof for up to 30 days. To remove access immediately, **suspend the account in Sync admin** in addition to disabling it at the provider. A service account uses separate keys.
+- With `FSYNC_LOCAL_LOGIN=false`, existing local users cannot sign in again. Test provider sign-in and recovery before changing that setting. Keep the operator key available independently.
+- The [browser tests](../drive/tests/oidc.spec.ts) use a loopback provider with disposable credentials. Run `./drive.sh test tests/oidc.spec.ts` to exercise enrollment, recovery, reconnection, native application policy and rejection cases.

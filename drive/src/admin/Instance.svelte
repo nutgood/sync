@@ -46,7 +46,13 @@
 <section class="op-panel">
   <div class="op-panel-head"><h2><ShieldCheck size={18}/>Access</h2></div>
   <dl class="op-details">
-    <div><dt>Local registration</dt><dd>Invitation only</dd></div>
+    <div><dt>Local sign-in</dt><dd>{host.login.local?"Enabled · Invitation only":"Disabled"}</dd></div>
+    <div><dt>OpenID Connect</dt><dd>{host.login.oidc?.name??"Disabled"}</dd></div>
+    {#if host.login.oidc}
+      <div><dt>Issuer</dt><dd>{host.login.oidc.issuer}</dd></div>
+      <div><dt>Additional Sync clients</dt><dd>{host.login.oidc.syncClients}</dd></div>
+      <div><dt>Provider registration</dt><dd>{host.login.oidc.registration==="open"?"All provider users":"Invitation only"}</dd></div>
+    {/if}
     <div><dt>Sync session lifetime</dt><dd>{host.sessionSeconds/60} min</dd></div>
     <div><dt>Forwarded client addresses</dt><dd>{host.proxy?"Trusted proxy":"Ignored"}</dd></div>
     <div><dt>Administrator session</dt><dd>30 min idle · 8 hours maximum</dd></div>

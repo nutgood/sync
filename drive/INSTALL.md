@@ -291,6 +291,10 @@ edits and keys. Change the address deliberately.
 
 See [PostgreSQL 19](../docs/postgresql.md) for connection settings, offline migration and restore checks. The data directory remains required for encrypted objects.
 
+## OpenID Connect
+
+[Set up OIDC sign-in](../docs/oidc.md) with a public or confidential client. Use the exact public origin plus `/drive/oidc/callback` as the redirect URI. Local login remains enabled by default.
+
 ## Sync admin
 
 Run `./drive admin-key --out admin-token` in a private directory and set `FSYNC_ADMIN_TOKEN_FILE` to the full path of the new file before starting Drive. Open `/admin/` on the same origin. See [Sync admin](../docs/admin.md) for access control, key rotation, API endpoints and monitoring.

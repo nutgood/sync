@@ -1,0 +1,110 @@
+import type { OidcGrant } from "./types";
+
+export interface LoginOptions {
+  local:boolean;
+  oidc:{name:string; issuer:string; syncClients:number; registration:"invite"|"open"}|null;
+}
+export interface ServerConfig extends LoginOptions {salt:string}
+type Pending = {state:string; browser:string; channel?:string};
+type Result = {grant:OidcGrant} | {error:string};
+const storageKey="drive.oidc.pending";
+const ownHost={mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"same-origin"} as const;
+
+async function request<T>(path:string,data?:unknown) {
+  const res=await fetch("/drive/"+path,{
+    ...ownHost,method:data?"POST":"GET",signal:AbortSignal.timeout(35_000),
+    headers:data?{"Content-Type":"application/json"}:{},body:data?JSON.stringify(data):undefined,
+  }).catch(()=>{ throw new Error("Couldn’t contact Drive. Check your connection and try again."); });
+  if (!res.ok) {
+    if (res.headers.get("Content-Type")?.startsWith("text/plain")) throw new Error((await res.text()).slice(0,200));
+    throw new Error("Sign-in is unavailable. Try again later.");
+  }
+  return await res.json() as T;
+}
+
+export function configuration() { return request<ServerConfig>("config"); }
+
+export async function redirectToProvider(invite?:string,channel?:string) {
+  const {url,state,browser}=await request<Pending & {url:string}>("oidc/start",{invite:invite||undefined});
+  const target=new URL(url);
+  if (!["http:","https:"].includes(target.protocol) || !state || target.searchParams.get("state")!==state) {
+    throw new Error("Invalid sign-in provider configuration.");
+  }
+  // The binding lives only across this one navigation. Do not store an
+  // invitation, join URL, provider token, password or Drive login grant.
+  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel}));
+  location.replace(target.href);
+}
+
+function deliver(channel:string,result:Result) {
+  const sender=new BroadcastChannel("drive.oidc."+channel);
+  sender.postMessage(result);
+  sender.close();
+  window.close();
+}
+
+export async function connectWindow(channel:string) {
+  if (!/^[a-f0-9]{64}$/.test(channel)) throw new Error("Start sign-in from Drive.");
+  window.opener=null;
+  try { await redirectToProvider(undefined,channel); }
+  catch (e) { deliver(channel,{error:e instanceof Error?e.message:"Couldn’t reach the provider."}); throw e; }
+}
+
+export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|null> {
+  const saved=sessionStorage.getItem(storageKey);
+  sessionStorage.removeItem(storageKey);
+  if (!saved) throw new Error("This sign-in has expired. Start again in the same tab.");
+  const {state,browser,channel}:Pending=JSON.parse(saved);
+  try {
+    if (params.getAll("state").length!==1 || params.get("state")!==state || params.getAll("iss").length>1) {
+      throw new Error("This response doesn’t match your sign-in. Please start again.");
+    }
+    if (params.has("error") || params.getAll("code").length!==1) {
+      throw new Error("Sign-in was cancelled or declined by your provider.");
+    }
+    const grant=await request<OidcGrant>("oidc/finish",{code:params.get("code"),state,browser,iss:params.get("iss")});
+    grant.expires=Date.now()+grant.lifetime-5000;
+    if (!channel) return grant;
+    deliver(channel,{grant});
+    return null;
+  } catch(e) {
+    if (!channel) throw e;
+    deliver(channel,{error:e instanceof Error?e.message:"Couldn’t complete sign-in."});
+    return null;
+  }
+}
+
+// Keep the original page and worker alive when renewing a grant or opening
+// an encrypted invitation. Only the receiving tab knows this random name.
+// COOP on the callback deliberately severs cross-origin window references.
+export function connectInWindow(signal:AbortSignal):Promise<OidcGrant> {
+  return new Promise((resolve,reject)=>{
+    const channel=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
+    const receiver=new BroadcastChannel("drive.oidc."+channel);
+    const timer=setTimeout(cancel,5*60_000);
+    function close() {
+      signal.removeEventListener("abort",cancel);
+      clearTimeout(timer);
+      receiver.close();
+    }
+    function cancel() {
+      close();
+      reject(new Error("Sign-in was cancelled or expired. Try again."));
+    }
+    signal.addEventListener("abort",cancel,{once:true});
+    receiver.onmessage=(event:MessageEvent<Result>)=>{
+      close();
+      if ("error" in event.data) reject(new Error(event.data.error));
+      else resolve(event.data.grant);
+    };
+    if (!window.open("/drive/oidc/connect#"+channel,"_blank","popup,width=620,height=760")) {
+      close();
+      reject(new Error("Allow pop-ups for this site to finish signing in."));
+    }
+  });
+}
+
+export function discardGrant(grant:OidcGrant) {
+  void fetch("/drive/logout",{...ownHost,method:"POST",keepalive:true,
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({token:grant.token})}).catch(()=>{});
+}
