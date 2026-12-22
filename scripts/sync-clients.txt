@@ -1,0 +1,25 @@
+Native Sync clients
+
+The two other executables can run on a different machine of the same
+architecture. Both keep private data locally. Use a dedicated directory
+per account and per application. Run only one process per directory.
+
+For unattended file transfers, choose Account menu, Service accounts,
+Connect service in Drive. Run the suggested command on the machine that
+will perform the transfers. Use ./fsync-service if running it from here.
+Bring only the public request file back to Drive. Compare the service
+account ID on both machines before granting access. Inspect permissions
+from the service machine with
+
+    ./fsync-service --data ./service-data status
+
+To pair a native app through OpenID Connect, register a public client with
+the provider. Configure Drive to trust the client ID. Follow the sign-in
+guide, replacing the build path with ./fsync. These commands list the
+options and operations available in each program.
+
+    ./fsync --help
+    ./fsync-service --help
+
+    https://github.com/nutgood/sync/blob/@REVISION@/docs/oidc.md#pair-a-rust-client-with-drive
+    https://github.com/nutgood/sync/blob/@REVISION@/docs/impl/machines.md#connect-an-automation-client

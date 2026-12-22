@@ -118,6 +118,17 @@ Linux server. The server uses the same web assets as the native build.
 docker build -f Dockerfile.drive --target arm64-binary --output type=local,dest=./target/drive-arm64 .
 ```
 
+### Include the Rust clients
+
+The optional `sync-binaries` target exports three Linux programs together. It builds the same bundled `drive` server, the `fsync` command-line app with browser OIDC sign-in and the independent `fsync-service` automation client. These clients run on the device that holds their keys. Keep their data directories separate from the server volume.
+
+```sh
+docker build -f Dockerfile.drive --target sync-binaries --output type=local,dest=./target/sync-linux .
+docker build -f Dockerfile.drive --target arm64-sync-binaries --output type=local,dest=./target/sync-arm64 .
+```
+
+Use the first command for the builder’s architecture. The second cross-compiles the suite for ARM64 on x86-64. For application sign-in, [pair the native CLI](../docs/oidc.md#pair-a-rust-client-with-drive). For unattended transfers, [connect a service](../docs/impl/machines.md#connect-an-automation-client).
+
 The standard Compose image runs the builder's native executable. Use the Docker build
 when passing a Linux binary to someone else. Rust diagnostics can include
 build paths, and the container builds under `/src` without your home directory.
@@ -131,7 +142,7 @@ and third-party notices, run the following from the **same source revision** tha
 produced the executables. Use Python 3.10 or later and the matching Rust
 toolchain with its `rust-docs` component. The packager reads the Cargo dependency
 trees and the locally installed browser packages. It may download missing
-crates. It takes only the executable from each output directory and reads the
+crates. It takes only the named executables from each output directory and reads the
 sample from Git, so local edits to the database stay out of the archive.
 
 ```sh
@@ -143,6 +154,16 @@ python3 scripts/package-drive.py aarch64 target/drive-arm64/drive
 Use the first command after `npm ci` for a native x86-64 Docker build. Only run
 the last command if you also built the ARM64 executable. The archives are
 `target/drive-linux-x86_64.tar.gz` and `target/drive-linux-aarch64.tar.gz`.
+
+For the three-program exports, use the same prerequisites with `--include-clients`.
+
+```sh
+python3 scripts/package-drive.py x86_64 target/sync-linux/drive --include-clients
+python3 scripts/package-drive.py aarch64 target/sync-arm64/drive --include-clients
+```
+
+The `sync-linux-x86_64.tar.gz` and `sync-linux-aarch64.tar.gz` archives include the two clients, their notices and setup steps.
+
 Unpack into a fresh private directory, change to the extracted folder and run
 `sha256sum -c SHA256SUMS`. The checksums catch damage. They do not authenticate
 the download. Use a trusted copy.

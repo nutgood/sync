@@ -39,6 +39,30 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM scratch AS arm64-binary
 COPY --from=arm64-build --chmod=0755 /src/drive-arm64 /drive
 
+# Optional operator downloads. The self-hosted image never needs access
+# to the command-line clients or their private replicas.
+FROM build AS clients
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --locked --release -p fsync-client-native --features oidc --bins \
+    && cp target/release/fsync target/release/fsync-service /src/ \
+    && strip --strip-unneeded /src/fsync /src/fsync-service
+
+FROM binary AS sync-binaries
+COPY --from=clients --chmod=0755 /src/fsync /src/fsync-service /
+
+FROM arm64-build AS arm64-clients
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --locked --release -p fsync-client-native --features oidc --bins \
+      --target aarch64-unknown-linux-gnu \
+    && cd target/aarch64-unknown-linux-gnu/release \
+    && cp fsync fsync-service /src/ \
+    && aarch64-linux-gnu-strip --strip-unneeded /src/fsync /src/fsync-service
+
+FROM arm64-binary AS arm64-sync-binaries
+COPY --from=arm64-clients --chmod=0755 /src/fsync /src/fsync-service /
+
 FROM debian:bookworm-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

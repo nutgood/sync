@@ -50,9 +50,30 @@ browser. If no account was created, return to setup or reopen the original
 link. To add another account, run ./drive invite in a second
 private terminal from this directory.
 
-The default server data directory is ./drive-data. Wait for Synced, stop
-the server and back up the entire directory. Keep your recovery key and
-password separately. Pending changes may exist only in your browser.
+To try Sync admin, stop Drive. Create the operator key once, then run
+the server with this setting on each start.
+
+    umask 077
+    mkdir -p secrets
+    ./drive admin-key --out secrets/admin-token
+    FSYNC_ADMIN_TOKEN_FILE="$PWD/secrets/admin-token" ./drive --no-setup
+
+Open http://127.0.0.1:8080/admin/ and enter the contents of the private
+key file. Select Users to inspect an account's application namespaces.
+Use Invitations to add people. Instance shows live storage readings.
+
+By default SQLite and the encrypted objects live in ./drive-data.
+Wait for Synced, stop the server and back up the entire directory.
+Keep your recovery key, password and operator key separately.
+Pending changes may exist only in your browser.
+
+For PostgreSQL 19, use a dedicated database and keep the encrypted
+file volume. Existing SQLite installations need an offline migration.
+Back up both stores together. The matching deployment guides are
+
+    https://github.com/nutgood/sync/blob/@REVISION@/docs/postgresql.md
+    https://github.com/nutgood/sync/blob/@REVISION@/docs/oidc.md
+    https://github.com/nutgood/sync/blob/@REVISION@/docs/admin.md
 
 Use test data. This proof of concept has not had a production security
 audit. The browser trusts the server delivering the app. Keep the default
