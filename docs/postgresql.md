@@ -1,5 +1,7 @@
 # PostgreSQL 19
 
+For a new single-host installation with automatic provisioning, use [Docker Compose](../deploy/compose/README.md).
+
 Drive and the standalone Sync API use SQLite by default. Set a database URL to put the account directory, invitations, login grants, sessions, encrypted metadata, namespace usage and protocol logs in PostgreSQL. Both backends implement the same ordered transactions and counters. This choice is independent of SQLite databases synced **by** client applications.
 
 Encrypted chunks still live on a writable, persistent filesystem. Run **one Sync process** per database and volume. The process owns the local chunk locks, workers and live connections. A replicated database improves database availability without making the application horizontally scalable.

@@ -3,23 +3,10 @@ import type { Browser, Request, Response } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { createServer } from "node:net";
+import { loopbackPort } from "./ports";
 import { setTimeout as delay } from "node:timers/promises";
 import { credentials, expect, register, test } from "./fixtures";
 import { action, button, bytes, dialog, edit, field, heading, open, screenshot, sync } from "./actions";
-
-// Choose a free loopback port independently of the user's service or .env.
-async function loopbackPort() {
-  const listener = createServer();
-  await new Promise<void>((done,fail) => {
-    listener.once("error",fail);
-    listener.listen(0,"127.0.0.1",done);
-  });
-  const address = listener.address();
-  await new Promise<void>(done => listener.close(() => done()));
-  if (!address || typeof address === "string") throw new Error("Missing loopback address");
-  return String(address.port);
-}
 
 for (const tls of [false,true]) {
   test.describe(tls ? "HTTPS via Caddy" : "Direct HTTP",() => {

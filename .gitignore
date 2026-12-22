@@ -6,6 +6,8 @@
 /drive-data/
 /sync-data/
 /secrets/
+/backups/
+/admin-token
 *.key
 *.pem
 *.sqlite3

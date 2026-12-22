@@ -41,9 +41,14 @@ COPY --from=arm64-build --chmod=0755 /src/drive-arm64 /drive
 
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN install -d -m 0700 -o 10001 -g 10001 /app/drive-data
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10001 -g 10001 /app/drive-data /run/sync/admin \
+    && install -d -m 0711 -o 10001 -g 10001 /run/sync/app /run/sync/postgres
 COPY --from=binary /drive /usr/local/bin/drive
 USER 10001:10001
 ENV DRIVE_PUBLIC_URL=http://127.0.0.1:8080
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=6s --start-period=15s --retries=3 CMD ["drive","healthcheck"]
 ENTRYPOINT ["sh", "-c", "umask 077; exec drive \"$@\"", "drive"]
 CMD ["--listen", "0.0.0.0:8080", "--no-setup"]

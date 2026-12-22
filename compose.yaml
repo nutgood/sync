@@ -1,0 +1,106 @@
+# First run: docker compose up --build -d --wait
+# Operator access: docker compose exec -T drive cat /run/sync/admin/token
+name: sync-host
+
+x-drive: &drive
+  image: ${SYNC_IMAGE:-sync-host:local}
+  build:
+    context: .
+    dockerfile: Dockerfile.drive
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  init:
+    <<: *drive
+    network_mode: none
+    restart: "no"
+    entrypoint: ["/bin/sh", "/init.sh"]
+    command: ["init"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ./deploy/compose/init.sh:/init.sh:ro
+      - db-owner:/run/sync/postgres
+      - db-client:/run/sync/app
+      - operator:/run/sync/admin
+
+  postgres:
+    image: ${SYNC_POSTGRES_IMAGE:-postgres:19}
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/sync/postgres/password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --data-checksums
+    volumes:
+      # PostgreSQL 18+ stores the major version beneath this directory.
+      - metadata:/var/lib/postgresql
+      - db-owner:/run/sync/postgres:ro
+      - db-client:/run/sync/app:ro
+      - ./deploy/compose/postgres.sh:/docker-entrypoint-initdb.d/10-sync.sh:ro
+    networks: [database]
+    shm_size: 256mb
+    stop_grace_period: 60s
+    healthcheck:
+      # Require a working application credential and a completed initdb.
+      test: ["CMD-SHELL", "PGPASSWORD=$$(cat /run/sync/app/password) psql -h 127.0.0.1 -U sync -d sync -XAtqc 'SELECT 1' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+
+  drive:
+    <<: *drive
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      DRIVE_PUBLIC_URL: ${DRIVE_PUBLIC_URL:-http://127.0.0.1:${DRIVE_PORT:-8080}}
+      DRIVE_TRUST_PROXY: ${DRIVE_TRUST_PROXY:-false}
+      FSYNC_DATABASE_URL: postgresql://sync@postgres:5432/sync?sslmode=disable
+      FSYNC_DATABASE_PASSWORD_FILE: /run/sync/app/password
+      FSYNC_DATABASE_POOL_SIZE: ${FSYNC_DATABASE_POOL_SIZE:-12}
+      FSYNC_ADMIN_TOKEN_FILE: /run/sync/admin/token
+      FSYNC_LOCAL_LOGIN: ${FSYNC_LOCAL_LOGIN:-true}
+      FSYNC_OIDC_ISSUER:
+      FSYNC_OIDC_NAME:
+      FSYNC_OIDC_CLIENT_ID:
+      FSYNC_OIDC_REGISTRATION:
+      FSYNC_OIDC_SYNC_CLIENT_IDS:
+      FSYNC_OIDC_CLIENT_SECRET_FILE:
+      FSYNC_OIDC_CA_FILE:
+    command: ["--listen", "0.0.0.0:8080", "--no-setup", "--quota", "${SYNC_QUOTA:-100GiB}"]
+    ports:
+      - "127.0.0.1:${DRIVE_PORT:-8080}:8080"
+    networks: [default, database]
+    volumes:
+      - objects:/app/drive-data
+      - operator:/run/sync/admin:ro
+      - db-client:/run/sync/app:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "drive", "healthcheck"]
+      interval: 10s
+      timeout: 6s
+      start_period: 20s
+      retries: 4
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  db-owner:
+  db-client:
+  operator:
+  metadata:
+  objects:

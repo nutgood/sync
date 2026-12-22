@@ -1,6 +1,6 @@
 # Self-host Drive
 
-Drive serves the Svelte app, Rust WebAssembly client, local accounts and
+Drive serves the Svelte app, Rust WebAssembly client, sign-in service and
 Sync API from one process. Pick one way to run it. All three use
 `http://127.0.0.1:8080` by default. Only one can use that port at a time.
 
@@ -8,7 +8,7 @@ Sync API from one process. Pick one way to run it. All three use
 | --- | --- | --- |
 | [Standalone executable](#standalone-executable) for your host | Run `./drive` in a private working directory. | `drive-data` in that directory |
 | [Source checkout](#host-prerequisites-and-commands) with Rust, Node.js and LLVM | Run `./drive.sh` from the repository root. The first build needs network access. | `drive-data` in the repository |
-| [Docker Compose](#docker-compose) with a source checkout | Build and start the service, then run the invite command below. | Separate named Docker volume |
+| [Docker Compose](#docker-compose) with a source checkout | Build and start the service, then run the invite command below. | PostgreSQL 19 and named Docker volumes |
 
 ## First account
 
@@ -200,6 +200,10 @@ not reserve free disk space. Monitor the filesystem separately. The Drive
 process takes an exclusive lock on the data directory for its lifetime.
 
 ## Docker Compose
+
+For a new installation, follow the [PostgreSQL 19 Compose guide](../deploy/compose/README.md). It includes Sync admin, optional OIDC sign-in and commands to back up and restore both stores.
+
+### SQLite alternative
 
 Use Docker with BuildKit and Compose v2. Run from the repository root.
 The first build fetches base images, build tools and dependencies. The

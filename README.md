@@ -24,22 +24,18 @@ The first source build downloads dependencies. **Open the private setup link pri
 
 Return to [http://127.0.0.1:8080](http://127.0.0.1:8080) to sign in. Ctrl-C stops the server. Run the same command to reopen the files in `drive-data/`.
 
-### Start with Docker instead
+### Start with Docker and PostgreSQL 19
 
-Docker with Compose can build and run the whole application. Use the second command to issue a setup link privately after startup.
+From the repository root, build the server and retrieve the private administrator key.
 
 ```sh
-docker compose -f compose.drive.yaml up --build -d
-docker compose -f compose.drive.yaml exec drive sh -c 'umask 077; exec drive invite'
+docker compose up --build -d --wait
+docker compose exec -T drive cat /run/sync/admin/token
 ```
 
-Stop with `docker compose -f compose.drive.yaml down`. Keep the named volume. The native launcher and Compose use separate storage by default. See [installation, HTTPS and backups](drive/INSTALL.md) for access from a phone or another host.
+Open [Sync admin](http://127.0.0.1:8080/admin/), sign in with the key and create an invitation for the first account. The [Compose guide](deploy/compose/README.md) covers TLS, secrets, updates and paired database and file backups. Stop with `docker compose down` and keep the volumes.
 
-Drive uses SQLite by default. [Deploy with PostgreSQL 19](docs/postgresql.md) or migrate an existing installation while keeping its encrypted files and public URL.
-
-Enable [Sync admin](docs/admin.md) at `/admin/` to inspect per-user namespaces, manage quotas and access, issue invitations and review operator activity.
-
-[Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native Sync clients. New users need an invitation by default.
+The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md). See [Sync admin](docs/admin.md) for managing access, quotas and namespaces. [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native Sync clients. New users need an invitation by default.
 
 ## Try it end to end
 

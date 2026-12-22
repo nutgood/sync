@@ -1,0 +1,110 @@
+# Self-host with Docker Compose
+
+This stack runs one Drive process, PostgreSQL 19 and the [Sync admin console](../../docs/admin.md). The browser client and the protocol API come from the same executable. The first build needs Docker with BuildKit, a recent Compose implementation and network access. The host does not need Rust or Node.js.
+
+## Start
+
+From a source checkout, run the following in a private terminal.
+
+```sh
+docker compose up --build -d --wait
+docker compose ps
+docker compose exec -T drive cat /run/sync/admin/token
+```
+
+1. Open [Sync admin](http://127.0.0.1:8080/admin/) and enter the key printed by the third command. Keep that key private.
+2. Go to **Invitations**, create a one-use link, and open it in a browser. Alternatively, run `docker compose exec -T drive drive invite` to print a one-use link.
+3. Complete registration and save the recovery key outside Drive. Open [Drive](http://127.0.0.1:8080/) to sign in later.
+
+The stack binds the web port to host loopback. PostgreSQL is on a separate, internal Docker network and has no published host port. For access over a network use a trusted TLS reverse proxy with WebSocket support. See [HTTPS and other devices](../../drive/INSTALL.md#https-and-other-devices). Keep the same public URL, including the port, across upgrades and restores.
+
+The default Compose project is `sync-host`. Running the older [SQLite Compose file](../../compose.drive.yaml) or the native launcher uses separate storage. Follow the [PostgreSQL migration guide](../../docs/postgresql.md) before switching the storage backend of an existing installation.
+
+## Configure
+
+Compose looks for `.env` in the checkout. This example assumes a proxy accepting HTTPS on the public host and forwarding to loopback port 9090.
+
+```dotenv
+DRIVE_PUBLIC_URL=https://drive.example.org
+DRIVE_PORT=9090
+DRIVE_TRUST_PROXY=false
+SYNC_QUOTA=100GiB
+FSYNC_DATABASE_POOL_SIZE=12
+```
+
+The proxy must preserve Host. Set `DRIVE_TRUST_PROXY=true` only if it overwrites the forwarded client IP header and is the only route to Drive. Restrict `/admin` and `/admin/*` at the proxy. Do not log authorization headers, request bodies or OIDC callback queries.
+
+The application image is built locally as `sync-host:local`. Set `SYNC_IMAGE` for a different tag. Pin an approved PostgreSQL 19 image with `SYNC_POSTGRES_IMAGE` if needed. For a routine application upgrade, back up first, update the checkout, run `docker compose up --build -d --wait` again and check **Instance** in the console. Use `docker compose down` to stop. **Do not run `down -v` on data you want to keep.**
+
+### OpenID Connect
+
+First start the default stack, then follow [the provider setup](../../docs/oidc.md). Set the following in `.env`, using values for your registered client.
+
+```dotenv
+FSYNC_OIDC_ISSUER=https://id.example.org/realms/team
+FSYNC_OIDC_CLIENT_ID=drive
+FSYNC_OIDC_NAME=Team
+FSYNC_OIDC_REGISTRATION=invite
+FSYNC_OIDC_CLIENT_SECRET_FILE=/run/sync/admin/oidc-secret
+```
+
+For a confidential client, import its secret without passing its contents in arguments or environment variables.
+
+```sh
+docker compose run --rm --no-deps -T init oidc-secret < /private/oidc-secret
+docker compose up -d --force-recreate --no-deps --wait drive
+```
+
+For a public client, omit the file setting and import step. For a private CA, import a PEM bundle with `docker compose run --rm --no-deps -T init oidc-ca < /private/ca.crt` and set `FSYNC_OIDC_CA_FILE=/run/sync/admin/oidc-ca`. Keep the source files in a secret store. Optional settings include `FSYNC_LOCAL_LOGIN=false` and `FSYNC_OIDC_SYNC_CLIENT_IDS`. Verify enrollment and recovery before disabling local sign-in.
+
+## Data and credentials
+
+| Volume | Contents | Mounted by |
+| --- | --- | --- |
+| `objects` | Encrypted objects and installation identity | Drive |
+| `metadata` | PostgreSQL 19 data under `/var/lib/postgresql` | PostgreSQL |
+| `operator` | Administrator key and optional OIDC files | Init, Drive (read-only) |
+| `db-client` | Password for the unprivileged `sync` role | Init, Drive and PostgreSQL (read-only) |
+| `db-owner` | PostgreSQL bootstrap password | Init, PostgreSQL (read-only) |
+
+Init has no network access. It generates separate credentials on the first run and reuses them later. Database password files are readable across the different container UIDs in the containers mounting each secret volume. Protect access to the Docker daemon and its volume storage. The connection to PostgreSQL uses SCRAM on the private single-host bridge. For an external database configure [verified TLS](../../docs/postgresql.md).
+
+Rotate the admin key and invalidate active operator sessions with
+
+```sh
+docker compose run --rm --no-deps -T init rotate-admin
+docker compose restart drive
+docker compose exec -T drive cat /run/sync/admin/token
+```
+
+Changing a database password file by itself does not change the PostgreSQL role. Keep all five volumes when replacing containers. The [official image](https://github.com/docker-library/docs/blob/master/postgres/README.md) runs database initialization scripts on an empty volume only.
+
+## Back up and restore
+
+Use a trusted host and private storage. The backup script stops Drive briefly, takes a PostgreSQL custom-format dump and archives the matching object volume. It resumes Drive before checksumming the two files. Budget space for both stores. Metadata, identity records and operational labels are sensitive even though object contents are encrypted.
+
+```sh
+./deploy/compose/storage.sh backup /private/sync-snapshot
+```
+
+Use a **new** destination directory each time. Keep the whole directory, `.env`, OIDC settings and the deployed image versions. Keep copies of external secrets separately. Checksums detect damage and do not authenticate a backup. Restore only trusted archives. A server backup cannot replace user recovery keys.
+
+Restore to an empty Compose project. Use a separate host or stop the source before reusing its public origin. Keep the source volumes until the restore has been tested.
+
+```sh
+export COMPOSE_PROJECT_NAME=sync-restored
+docker compose build
+./deploy/compose/storage.sh restore /private/sync-snapshot
+# Import any OIDC files again before starting Drive.
+docker compose up -d --wait
+docker compose exec -T drive cat /run/sync/admin/token
+```
+
+This creates new database and administrator credentials. The script refuses a running Drive, a populated destination or a damaged backup. Test access in a fresh browser profile, recover an account and compare a downloaded file with the original. Pin the new project name for future operations.
+
+## Troubleshoot
+
+- `docker compose ps --all` should show a successful, exited init service and healthy Drive and PostgreSQL services.
+- Use `docker compose logs --tail=100 drive postgres` for startup diagnostics. Keep logs private. `docker compose exec -T drive drive healthcheck` checks the local readiness endpoint.
+- If the origin check fails, verify `DRIVE_PUBLIC_URL`, the forwarded Host header and the public port. If storage identity checks fail, stop and restore a matching pair of stores.
+- Run `./drive.sh test-compose tests/compose-postgres.smoke.ts` to exercise initialization, admin rotation, snapshot safeguards, full restore and a byte-for-byte download using disposable projects.
