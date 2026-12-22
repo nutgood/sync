@@ -1,0 +1,31 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sync.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sync.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.egress }}
+    - Egress
+    {{- end }}
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: http
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: test
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+  {{- with .Values.networkPolicy.egress }}
+  egress: {{ toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

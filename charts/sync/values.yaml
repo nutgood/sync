@@ -1,0 +1,121 @@
+# Build Dockerfile.drive and push it to a registry accessible to your cluster.
+# For a local cluster, load the image built by docker compose build.
+image:
+  repository: sync-host
+  tag: local
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Keep this exact origin stable. The loopback default is for port-forward.
+publicUrl: http://127.0.0.1:8080
+trustProxy: false
+# Pause all requests and mount only the data PVC for offline backups or restore.
+maintenance: false
+quota: 100GiB
+admin:
+  enabled: true
+  # Empty generates one key on the private volume during first start.
+  existingSecret: ""
+  key: token
+
+oidc:
+  enabled: false
+  issuer: ""
+  clientId: ""
+  name: Single sign-on
+  localLogin: true
+  registration: invite
+  syncClientIds: []
+  # Leave empty for a public client with PKCE.
+  existingSecret: ""
+  clientSecretKey: client-secret
+  caSecret: ""
+  caKey: ca.crt
+
+database:
+  # cnpg provisions a Cluster using an installed CloudNativePG operator.
+  # external uses an existing PostgreSQL Secret. sqlite uses the object PVC.
+  mode: cnpg
+  poolSize: 12
+  cnpg:
+    instances: 3
+    image: ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie
+    # By default require one synchronous standby with three or more instances.
+    # Set to preferred to allow writes with no standby, or off for async only.
+    synchronous: required
+    storage:
+      size: 20Gi
+      storageClass: ""
+    retain: true
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 2Gi
+    parameters: {}
+    # Pass operator-native backup or plugin settings here, e.g. Barman Cloud.
+    plugins: []
+    backup: {}
+    # When set, provide a six-field schedule, method and method-specific values.
+    scheduledBackup: {}
+    monitoring: {}
+  external:
+    existingSecret: ""
+    # Contains the complete connection URI or driver configuration string.
+    urlKey: url
+    # Set if the password is stored in its own key in the same Secret.
+    passwordKey: ""
+    caSecret: ""
+    caKey: ca.crt
+
+# One Drive pod owns this volume. Recreate deployment strategy is intentional.
+persistence:
+  existingClaim: ""
+  size: 100Gi
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  retain: true
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# Both optional routing methods derive the host from publicUrl.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  tlsSecret: ""
+httpRoute:
+  enabled: false
+  parentRefs: []
+  annotations: {}
+  timeouts: {}
+
+# Applies only to the Drive pod. Supply ingress sources for your gateway.
+networkPolicy:
+  enabled: false
+  ingressFrom: []
+  # Leave empty for unrestricted egress. Include DNS, database, OIDC and
+  # any other required destinations when defining egress rules.
+  egress: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    memory: 1Gi
+nodeSelector: {}
+affinity: {}
+tolerations: []
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+terminationGracePeriodSeconds: 60

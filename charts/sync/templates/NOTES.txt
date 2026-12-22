@@ -1,0 +1,25 @@
+{{ if .Values.maintenance -}}
+Drive is offline. Only the maintenance container can access the data volume.
+Check the database and file backup together before setting maintenance=false.
+{{ else -}}
+Drive and Sync share {{ .Values.publicUrl }}/
+{{ if hasPrefix "http://" .Values.publicUrl }}
+For local access, run
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "sync.fullname" . }} {{ default "80" (trimPrefix ":" (regexFind ":[0-9]+$" .Values.publicUrl)) }}:{{ .Values.service.port }}
+{{ end }}
+{{ if .Values.admin.enabled }}
+Open {{ .Values.publicUrl }}/admin/ to create invitations.
+{{ if .Values.admin.existingSecret -}}
+Use the key in Secret {{ .Values.admin.existingSecret }}, field {{ .Values.admin.key }}.
+{{ else -}}
+Read the administrator key in a private terminal with
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "sync.fullname" . }} -c drive -- cat /data/operator/token
+{{ end -}}
+{{ else }}
+For a private one-use invitation, run
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "sync.fullname" . }} -c drive -- drive --data /data/sync invite
+{{ end }}
+Check readiness with
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+Keep the encrypted object volume and metadata together when backing up or restoring.
+{{- end }}

@@ -1,0 +1,278 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Sync",
+  "definitions": {
+    "name": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?)?$",
+      "maxLength": 253
+    },
+    "override": {
+      "type": "string",
+      "pattern": "^([a-z]([a-z0-9-]*[a-z0-9])?)?$",
+      "maxLength": 46
+    },
+    "key": {
+      "type": "string",
+      "pattern": "^[-._a-zA-Z0-9]+$"
+    },
+    "optionalKey": {
+      "type": "string",
+      "pattern": "^[-._a-zA-Z0-9]*$"
+    },
+    "size": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(\\.[0-9]+)?([EPTGMK]i|[EPTGMk])?$"
+    },
+    "stringMap": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "objectList": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "publicUrl", "trustProxy", "maintenance", "quota", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
+  "properties": {
+    "global": { "type": "object" },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "pullPolicy"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$"
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:[0-9a-f]{64})?$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "nameOverride": { "$ref": "#/definitions/override" },
+    "fullnameOverride": { "$ref": "#/definitions/override" },
+    "publicUrl": {
+      "type": "string",
+      "pattern": "^(https://([a-zA-Z0-9.-]+|\\[[a-fA-F0-9:]+\\])|http://(localhost|127\\.0\\.0\\.1|\\[::1\\]))(:[1-9][0-9]{0,4})?$"
+    },
+    "trustProxy": { "type": "boolean" },
+    "maintenance": { "type": "boolean" },
+    "quota": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)$"
+    },
+    "admin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "key"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "existingSecret": { "$ref": "#/definitions/name" },
+        "key": { "$ref": "#/definitions/key" }
+      }
+    },
+    "oidc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "localLogin", "registration", "clientSecretKey", "caKey"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "issuer": { "type": "string" },
+        "clientId": { "type": "string" },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "localLogin": { "type": "boolean" },
+        "registration": {
+          "type": "string",
+          "enum": ["invite", "open"]
+        },
+        "syncClientIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^,\\s]+$"
+          },
+          "uniqueItems": true
+        },
+        "existingSecret": { "$ref": "#/definitions/name" },
+        "clientSecretKey": { "$ref": "#/definitions/key" },
+        "caSecret": { "$ref": "#/definitions/name" },
+        "caKey": { "$ref": "#/definitions/key" }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "poolSize", "cnpg", "external"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["cnpg", "external", "sqlite"]
+        },
+        "poolSize": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "cnpg": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["image", "instances", "storage", "synchronous", "retain"],
+          "properties": {
+            "instances": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "image": {
+              "type": "string",
+              "minLength": 1
+            },
+            "synchronous": {
+              "type": "string",
+              "enum": ["required", "preferred", "off"]
+            },
+            "storage": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["size"],
+              "properties": {
+                "size": { "$ref": "#/definitions/size" },
+                "storageClass": { "$ref": "#/definitions/name" }
+              }
+            },
+            "retain": { "type": "boolean" },
+            "resources": { "type": "object" },
+            "parameters": { "$ref": "#/definitions/stringMap" },
+            "plugins": { "$ref": "#/definitions/objectList" },
+            "backup": { "type": "object" },
+            "scheduledBackup": { "type": "object" },
+            "monitoring": { "type": "object" }
+          }
+        },
+        "external": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["urlKey", "caKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/definitions/name" },
+            "urlKey": { "$ref": "#/definitions/key" },
+            "passwordKey": { "$ref": "#/definitions/optionalKey" },
+            "caSecret": { "$ref": "#/definitions/name" },
+            "caKey": { "$ref": "#/definitions/key" }
+          }
+        }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "accessModes", "retain"],
+      "properties": {
+        "existingClaim": { "$ref": "#/definitions/name" },
+        "size": { "$ref": "#/definitions/size" },
+        "storageClass": { "$ref": "#/definitions/name" },
+        "accessModes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "annotations": { "$ref": "#/definitions/stringMap" },
+        "retain": { "type": "boolean" }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "port"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["ClusterIP", "LoadBalancer", "NodePort"]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "annotations": { "$ref": "#/definitions/stringMap" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "$ref": "#/definitions/name" },
+        "annotations": { "$ref": "#/definitions/stringMap" },
+        "tlsSecret": { "$ref": "#/definitions/name" }
+      }
+    },
+    "httpRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "parentRefs": { "$ref": "#/definitions/objectList" },
+        "annotations": { "$ref": "#/definitions/stringMap" },
+        "timeouts": { "type": "object" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressFrom": { "$ref": "#/definitions/objectList" },
+        "egress": { "$ref": "#/definitions/objectList" }
+      }
+    },
+    "resources": { "type": "object" },
+    "nodeSelector": { "$ref": "#/definitions/stringMap" },
+    "affinity": { "type": "object" },
+    "tolerations": { "$ref": "#/definitions/objectList" },
+    "podAnnotations": { "$ref": "#/definitions/stringMap" },
+    "podLabels": { "$ref": "#/definitions/stringMap" },
+    "priorityClassName": { "$ref": "#/definitions/name" },
+    "terminationGracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400
+    }
+  }
+}

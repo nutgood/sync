@@ -1,0 +1,9 @@
+# The Ingress controller needs to support WebSockets and encrypted uploads.
+image:
+  repository: registry.example.org/apps/sync
+  tag: "0.1.0"
+publicUrl: https://drive.example.org
+ingress:
+  enabled: true
+  className: public
+  tlsSecret: drive-tls

@@ -1,0 +1,9 @@
+# Existing PostgreSQL. Supply the credentials through the named Secrets.
+database:
+  mode: external
+  external:
+    existingSecret: sync-postgres
+    urlKey: url
+    passwordKey: password
+    caSecret: sync-postgres-ca
+    caKey: ca.crt

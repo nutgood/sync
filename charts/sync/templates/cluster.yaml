@@ -1,0 +1,75 @@
+{{- if eq .Values.database.mode "cnpg" }}
+{{- $db := .Values.database.cnpg }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "sync.database" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  {{- if $db.retain }}
+  annotations:
+    helm.sh/resource-policy: keep
+  {{- end }}
+spec:
+  instances: {{ $db.instances }}
+  imageName: {{ $db.image | quote }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  enableSuperuserAccess: false
+  enablePDB: true
+  primaryUpdateStrategy: unsupervised
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: preferred
+  bootstrap:
+    initdb:
+      database: sync
+      owner: sync
+      dataChecksums: true
+  postgresql:
+    {{- if and (ge (int $db.instances) 3) (ne $db.synchronous "off") }}
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: {{ $db.synchronous | quote }}
+      failoverQuorum: {{ eq $db.synchronous "required" }}
+    {{- end }}
+    pg_hba:
+      - hostnossl all all all reject
+    {{- with $db.parameters }}
+    parameters: {{ toYaml . | nindent 6 }}
+    {{- end }}
+  storage:
+    size: {{ $db.storage.size | quote }}
+    {{- with $db.storage.storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+  resources: {{ toYaml $db.resources | nindent 4 }}
+  {{- with $db.plugins }}
+  plugins: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $db.backup }}
+  backup: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $db.monitoring }}
+  monitoring: {{ toYaml . | nindent 4 }}
+  {{- end }}
+{{- with $db.scheduledBackup }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ include "sync.database" $ }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "sync.labels" $ | nindent 4 }}
+spec:
+  cluster:
+    name: {{ include "sync.database" $ }}
+  {{- omit . "cluster" | toYaml | nindent 2 }}
+{{- end }}
+{{- end }}

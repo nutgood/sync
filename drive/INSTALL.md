@@ -1,7 +1,7 @@
 # Self-host Drive
 
 Drive serves the Svelte app, Rust WebAssembly client, sign-in service and
-Sync API from one process. Pick one way to run it. All three use
+Sync API from one process. Pick one way to run it. The local examples use
 `http://127.0.0.1:8080` by default. Only one can use that port at a time.
 
 | Starting point | First launch | Default server storage |
@@ -9,12 +9,14 @@ Sync API from one process. Pick one way to run it. All three use
 | [Standalone executable](#standalone-executable) for your host | Run `./drive` in a private working directory. | `drive-data` in that directory |
 | [Source checkout](#host-prerequisites-and-commands) with Rust, Node.js and LLVM | Run `./drive.sh` from the repository root. The first build needs network access. | `drive-data` in the repository |
 | [Docker Compose](#docker-compose) with a source checkout | Build and start the service, then run the invite command below. | PostgreSQL 19 and named Docker volumes |
+| [Kubernetes with Helm](../charts/sync/README.md) | Install the chart, port-forward and open Sync admin. | PostgreSQL 19 via CloudNativePG and a separate file PVC |
 
 ## First account
 
 1. Start the server in a private terminal. Open the one-use setup link
-   printed on first launch. For Compose, run the
-   [container invite command](#docker-compose) to print the link.
+   printed on first launch. For Compose or Kubernetes, create a link in
+   [Sync admin](../docs/admin.md) or run the invitation command from the
+   relevant installation guide.
    Use the exact host and port printed. To connect from a phone, set up
    [HTTPS](#https-and-other-devices) before registering.
 2. Choose a local username and a password of at least 12 characters.

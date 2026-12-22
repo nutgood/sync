@@ -1,0 +1,42 @@
+# Replace the registry, host, Gateway, namespace and identity settings.
+# Supply the two credentials as Secrets in the release namespace.
+image:
+  repository: registry.example.org/apps/sync
+  tag: "0.1.0"
+
+publicUrl: https://drive.example.org
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: edge
+      namespace: gateways
+      sectionName: https
+
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateways
+
+admin:
+  existingSecret: sync-admin
+oidc:
+  enabled: true
+  issuer: https://id.example.org/realms/team
+  clientId: drive
+  name: Team sign-in
+  existingSecret: sync-oidc
+  registration: invite
+  localLogin: true
+  # Add only the IDs of native Sync clients that you manage.
+  syncClientIds: []
+
+persistence:
+  size: 500Gi
+database:
+  cnpg:
+    instances: 3
+    storage:
+      size: 50Gi
+    synchronous: required

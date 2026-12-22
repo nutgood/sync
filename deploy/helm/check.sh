@@ -1,0 +1,87 @@
+#!/bin/sh
+# Offline render tests. No kubectl, cluster access or actual credentials.
+set -eu
+cd "$(dirname "$0")/../.."
+chart=charts/sync
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+render() {
+    helm template team "$chart" --namespace files "$@" >"$out"
+}
+accept() {
+    grep -Fq -- "$1" "$out" || { echo "Missing $1" >&2; exit 1; }
+}
+reject() {
+    if grep -Fq -- "$1" "$out"; then echo "Unexpected $1" >&2; exit 1; fi
+}
+invalid() {
+    if render "$@" 2>/dev/null; then echo "Accepted invalid settings $*" >&2; exit 1; fi
+}
+
+helm lint --strict "$chart"
+render
+accept 'kind: Cluster'
+accept 'postgresql:19.0-system-trixie'
+accept 'postgresql://sync@team-sync-db-rw.files.svc:5432/sync?sslmode=require'
+accept 'failoverQuorum: true'
+accept 'dataDurability: "required"'
+accept 'key: "ca.crt"'
+reject 'ca.key'
+accept 'type: Recreate'
+accept 'helm.sh/resource-policy: keep'
+accept 'readOnlyRootFilesystem: true'
+reject 'kind: Secret'
+reject 'FSYNC_OIDC_'
+render -f deploy/helm/gateway.yaml
+accept 'kind: HTTPRoute'
+accept 'kind: NetworkPolicy'
+accept 'FSYNC_OIDC_CLIENT_SECRET_FILE'
+accept 'drive.example.org'
+reject 'kind: Ingress'
+reject 'name: admin-key'
+render -f deploy/helm/ingress.yaml -f deploy/helm/external.yaml
+accept 'kind: Ingress'
+accept 'host: "drive.example.org"'
+accept 'secretName: "drive-tls"'
+accept 'FSYNC_DATABASE_URL_FILE'
+accept 'secretName: "sync-postgres"'
+reject 'kind: Cluster'
+render --set database.mode=sqlite --set persistence.existingClaim=drive-data --set admin.enabled=false
+reject 'kind: Cluster'
+reject 'kind: PersistentVolumeClaim'
+reject 'FSYNC_DATABASE'
+reject 'FSYNC_ADMIN'
+accept 'claimName: "drive-data"'
+render --set maintenance=true
+accept 'name: maintenance'
+accept 'sync-serving: "false"'
+reject 'FSYNC_DATABASE'
+reject 'FSYNC_ADMIN'
+reject 'secretName:'
+reject 'helm.sh/hook: test'
+render --set database.cnpg.instances=1
+reject 'synchronous:'
+render --set database.cnpg.synchronous=preferred
+accept 'failoverQuorum: false'
+render --set-string 'database.cnpg.scheduledBackup.schedule=0 0 2 * * *' --set database.cnpg.scheduledBackup.method=volumeSnapshot
+accept 'kind: ScheduledBackup'
+accept 'name: team-sync-db'
+
+invalid --set replicas=2
+invalid --set database.mode=postgresql
+invalid --set database.mode=external
+invalid --set database.poolSize=0
+invalid --set database.poolSize=129
+invalid --set database.cnpg.scheduledBackup.method=volumeSnapshot
+invalid --set publicUrl=http://drive.example.org
+invalid --set publicUrl=https://drive.example.org/share
+invalid --set ingress.enabled=true
+invalid --set httpRoute.enabled=true --set publicUrl=https://drive.example.org
+invalid -f deploy/helm/gateway.yaml --set ingress.enabled=true
+invalid --set networkPolicy.enabled=true
+invalid --set oidc.localLogin=false
+invalid --set oidc.enabled=true
+invalid -f deploy/helm/gateway.yaml --set 'oidc.syncClientIds[0]=drive'
+invalid -f deploy/helm/gateway.yaml --set oidc.clientSecret=inline
+invalid -f deploy/helm/external.yaml --set database.external.password=inline
+echo "Sync chart render checks passed."

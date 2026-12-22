@@ -1,0 +1,257 @@
+{{- include "sync.validate" . -}}
+{{- $v := .Values -}}
+{{- $pg := eq $v.database.mode "cnpg" -}}
+{{- $external := eq $v.database.mode "external" -}}
+{{- $db := $v.database.external -}}
+{{- $cluster := include "sync.database" . -}}
+{{- $oidc := $v.oidc -}}
+{{- $admin := $v.admin -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sync.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    sync-database: {{ $v.database.mode | quote }}
+    {{- include "sync.labels" . | nindent 4 }}
+    {{- include "sync.selectorLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sync.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        sync-serving: {{ not $v.maintenance | quote }}
+        {{- include "sync.selectorLabels" . | nindent 8 }}
+        {{- with $v.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $v.podAnnotations }}
+      annotations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ $v.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "sync.podSecurity" . | nindent 8 }}
+      {{- with $v.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $v.maintenance }}
+      containers:
+        - name: maintenance
+          image: {{ include "sync.image" . | quote }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          # Handle SIGTERM as PID 1 so resuming Drive needn't wait out the grace period.
+          command: ["/bin/sh", "-ec"]
+          args: ["trap 'exit 0' TERM INT; sleep infinity & wait"]
+          securityContext:
+            {{- include "sync.security" . | nindent 12 }}
+          resources: {{ toYaml $v.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      {{- else }}
+      {{- if and $admin.enabled (not $admin.existingSecret) }}
+      initContainers:
+        - name: admin-key
+          image: {{ include "sync.image" . | quote }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          securityContext:
+            {{- include "sync.security" . | nindent 12 }}
+          resources: {{ toYaml $v.resources | nindent 12 }}
+          command: ["/bin/sh","-ec"]
+          args:
+            - |
+              umask 077
+              mkdir -p /data/operator
+              if [ ! -e /data/operator/token ]; then
+                temporary=$(mktemp -d /data/operator/new.XXXXXX)
+                drive admin-key --out "$temporary/token"
+                mv "$temporary/token" /data/operator/token
+                rmdir "$temporary"
+              fi
+              test -s /data/operator/token
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      {{- end }}
+      containers:
+        - name: drive
+          image: {{ include "sync.image" . | quote }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          securityContext:
+            {{- include "sync.security" . | nindent 12 }}
+          args:
+            - --listen
+            - 0.0.0.0:8080
+            - --data
+            - /data/sync
+            - --no-setup
+            {{- if or $pg $external }}
+            - --wait-for-database
+            - "240"
+            {{- end }}
+            - --quota
+            - {{ $v.quota | quote }}
+          env:
+            - name: DRIVE_PUBLIC_URL
+              value: {{ $v.publicUrl | quote }}
+            - name: DRIVE_TRUST_PROXY
+              value: {{ $v.trustProxy | quote }}
+            {{- if $admin.enabled }}
+            - name: FSYNC_ADMIN_TOKEN_FILE
+              value: {{ ternary "/run/credentials/operator/token" "/data/operator/token" (not (empty $admin.existingSecret)) | quote }}
+            {{- end }}
+            {{- if or $pg $external }}
+            - name: FSYNC_DATABASE_POOL_SIZE
+              value: {{ $v.database.poolSize | quote }}
+            {{- end }}
+            {{- if $pg }}
+            - name: FSYNC_DATABASE_URL
+              value: {{ printf "postgresql://sync@%s-rw.%s.svc:5432/sync?sslmode=require" $cluster .Release.Namespace | quote }}
+            {{- else if $external }}
+            - name: FSYNC_DATABASE_URL_FILE
+              value: /run/credentials/database/url
+            {{- end }}
+            {{- if or $pg (and $external $db.passwordKey) }}
+            - name: FSYNC_DATABASE_PASSWORD_FILE
+              value: /run/credentials/db-password/password
+            {{- end }}
+            {{- if or $pg (and $external $db.caSecret) }}
+            - name: FSYNC_DATABASE_CA_FILE
+              value: /run/credentials/db-ca/ca.crt
+            {{- end }}
+            {{- if $oidc.enabled }}
+            - name: FSYNC_LOCAL_LOGIN
+              value: {{ $oidc.localLogin | quote }}
+            - name: FSYNC_OIDC_ISSUER
+              value: {{ $oidc.issuer | quote }}
+            - name: FSYNC_OIDC_CLIENT_ID
+              value: {{ $oidc.clientId | quote }}
+            - name: FSYNC_OIDC_NAME
+              value: {{ $oidc.name | quote }}
+            - name: FSYNC_OIDC_REGISTRATION
+              value: {{ $oidc.registration | quote }}
+            {{- with $oidc.syncClientIds }}
+            - name: FSYNC_OIDC_SYNC_CLIENT_IDS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if $oidc.existingSecret }}
+            - name: FSYNC_OIDC_CLIENT_SECRET_FILE
+              value: /run/credentials/oidc/secret
+            {{- end }}
+            {{- if $oidc.caSecret }}
+            - name: FSYNC_OIDC_CA_FILE
+              value: /run/credentials/oidc-ca/ca.crt
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 60
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            timeoutSeconds: 4
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            timeoutSeconds: 3
+            periodSeconds: 15
+            failureThreshold: 4
+          resources: {{ toYaml $v.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- if and $admin.enabled $admin.existingSecret }}
+            - name: operator
+              mountPath: /run/credentials/operator
+              readOnly: true
+            {{- end }}
+            {{- if $external }}
+            - name: database
+              mountPath: /run/credentials/database
+              readOnly: true
+            {{- end }}
+            {{- if or $pg (and $external $db.passwordKey) }}
+            - name: db-password
+              mountPath: /run/credentials/db-password
+              readOnly: true
+            {{- end }}
+            {{- if or $pg (and $external $db.caSecret) }}
+            - name: db-ca
+              mountPath: /run/credentials/db-ca
+              readOnly: true
+            {{- end }}
+            {{- if and $oidc.enabled $oidc.existingSecret }}
+            - name: oidc
+              mountPath: /run/credentials/oidc
+              readOnly: true
+            {{- end }}
+            {{- if and $oidc.enabled $oidc.caSecret }}
+            - name: oidc-ca
+              mountPath: /run/credentials/oidc-ca
+              readOnly: true
+            {{- end }}
+      {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
+        {{- if not $v.maintenance }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if and $admin.enabled $admin.existingSecret }}
+        {{- include "sync.secretVolume" (dict "name" "operator" "secret" $admin.existingSecret "key" $admin.key "file" "token") | nindent 8 }}
+        {{- end }}
+        {{- if $pg }}
+        {{- include "sync.secretVolume" (dict "name" "db-password" "secret" (printf "%s-app" $cluster) "key" "password" "file" "password") | nindent 8 }}
+        {{- include "sync.secretVolume" (dict "name" "db-ca" "secret" (printf "%s-ca" $cluster) "key" "ca.crt" "file" "ca.crt") | nindent 8 }}
+        {{- else if $external }}
+        {{- include "sync.secretVolume" (dict "name" "database" "secret" $db.existingSecret "key" $db.urlKey "file" "url") | nindent 8 }}
+        {{- if $db.passwordKey }}
+        {{- include "sync.secretVolume" (dict "name" "db-password" "secret" $db.existingSecret "key" $db.passwordKey "file" "password") | nindent 8 }}
+        {{- end }}
+        {{- if $db.caSecret }}
+        {{- include "sync.secretVolume" (dict "name" "db-ca" "secret" $db.caSecret "key" $db.caKey "file" "ca.crt") | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- if and $oidc.enabled $oidc.existingSecret }}
+        {{- include "sync.secretVolume" (dict "name" "oidc" "secret" $oidc.existingSecret "key" $oidc.clientSecretKey "file" "secret") | nindent 8 }}
+        {{- end }}
+        {{- if and $oidc.enabled $oidc.caSecret }}
+        {{- include "sync.secretVolume" (dict "name" "oidc-ca" "secret" $oidc.caSecret "key" $oidc.caKey "file" "ca.crt") | nindent 8 }}
+        {{- end }}
+        {{- end }}
+      {{- with $v.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}

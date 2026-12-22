@@ -161,6 +161,15 @@ case "${1:-}" in
         test_wasm
         exit 0
         ;;
+    test-helm)
+        [[ "${DRIVE_TEST_KIND_CONTEXT:-}" == kind-?* ]] || die 'Set DRIVE_TEST_KIND_CONTEXT to your disposable kind context.'
+        check_node
+        shift
+        cd drive
+        ensure_packages
+        ensure_browser
+        exec npm test -- --config playwright.helm.ts "$@"
+        ;;
     test-compose)
         if ! command -v docker >/dev/null || ! docker compose version >/dev/null; then
             die 'Install Docker with Compose and grant your account access to the daemon.'

@@ -81,6 +81,8 @@ Changing a database password file by itself does not change the PostgreSQL role.
 
 ## Back up and restore
 
+A matching build of the [CloudNativePG chart](../../charts/sync/README.md#back-up-both-stores) uses the same archive format. Keep the original public URL and stop writers on the source before moving between deployments. Supply the operator key and OIDC configuration separately.
+
 Use a trusted host and private storage. The backup script stops Drive briefly, takes a PostgreSQL custom-format dump and archives the matching object volume. It resumes Drive before checksumming the two files. Budget space for both stores. Metadata, identity records and operational labels are sensitive even though object contents are encrypted.
 
 ```sh
