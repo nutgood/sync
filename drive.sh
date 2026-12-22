@@ -195,8 +195,9 @@ case "${1:-}" in
         build_bundle
         cargo test --locked --release -p drive
         test_wasm
-        cargo build --locked --release -p fsync-client-native --bin fsync-service
+        cargo build --locked --release -p fsync-client-native --features oidc --bins
         export DRIVE_SERVICE_BIN="$CARGO_TARGET_DIR/release/fsync-service"
+        export DRIVE_NATIVE_BIN="$CARGO_TARGET_DIR/release/fsync"
         cd drive
         export DRIVE_BIN="$bundle" DRIVE_TEST_BUNDLE=1
         ensure_browser

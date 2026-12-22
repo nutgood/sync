@@ -30,13 +30,14 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [Automation client](../../drive/tests/service-client.spec.ts) | Register a native service, verify upload limits and read access, remove grants and revoke access after restart. |
 | [Sync admin](../../drive/tests/admin.spec.ts) | Exercise separate operator sessions, account and namespace views, invitations, quotas, device holds and audit events. |
 | [OpenID Connect](../../drive/tests/oidc.spec.ts) | Use a local test issuer to exercise provider login, recovery, renewal, invitation acceptance and trusted native clients. |
+| [Native OIDC apps](../../drive/tests/native-app.ts) | Enroll two CLI clients through browser sign-in, approve their separate keys, compare downloaded bytes and verify all three app namespaces in Sync admin. |
 | [Migration](../../drive/tests/postgres.spec.ts) | Copy metadata to PostgreSQL, recover from a new browser, and reject an unrelated object volume. |
 
 ## Exercise PostgreSQL
 
 By default the browser suite runs on SQLite and skips the PostgreSQL migration.
-To include it and run the admin and provider scenarios against PostgreSQL,
-create **three separate empty disposable databases**. Give the test role
+To include it and run the admin, provider and multi-app scenarios against PostgreSQL,
+create **four separate empty disposable databases**. Give the test role
 permission to create tables in each. Put each connection URL in its own
 private file, using [the server connection settings](../postgresql.md).
 Use absolute paths. The browser fixtures remove their temporary directories
@@ -46,6 +47,7 @@ and leave the databases populated. Discard the databases after the run.
 DRIVE_TEST_MIGRATION_URL_FILE="$HOME/test-db/migration" \
 DRIVE_TEST_ADMIN_URL_FILE="$HOME/test-db/admin" \
 DRIVE_TEST_OIDC_URL_FILE="$HOME/test-db/oidc" \
+DRIVE_TEST_NATIVE_URL_FILE="$HOME/test-db/native" \
 ./drive.sh test tests/postgres.spec.ts tests/admin.spec.ts tests/oidc.spec.ts
 ```
 

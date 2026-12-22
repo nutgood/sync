@@ -37,7 +37,7 @@ Open [Sync admin](http://127.0.0.1:8080/admin/), sign in with the key and create
 
 For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions CloudNativePG with PostgreSQL 19 or connects to an existing database. The [Gateway](deploy/helm/gateway.yaml) and [Ingress](deploy/helm/ingress.yaml) examples configure HTTPS routing. Use [offline maintenance](charts/sync/README.md#back-up-both-stores) for a matched metadata and file backup.
 
-The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md). See [Sync admin](docs/admin.md) for managing access, quotas and namespaces. [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native Sync clients. New users need an invitation by default.
+The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md). See [Sync admin](docs/admin.md) for managing access, quotas and namespaces. [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native Sync clients. New users need an invitation by default. [Pair the Rust CLI with Drive](docs/oidc.md#pair-a-rust-client-with-drive) to try a second app with its own key and storage totals.
 
 ## Try it end to end
 

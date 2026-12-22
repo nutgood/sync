@@ -971,9 +971,9 @@ dependencies = [
  "blake3",
  "clap",
  "fsync-crypto",
+ "fsync-oidc",
  "fsync-server",
  "hex",
- "openidconnect",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1279,6 +1279,7 @@ dependencies = [
  "clap",
  "fsync-client",
  "fsync-crypto",
+ "fsync-oidc",
  "fsync-proto",
  "futures-util",
  "hex",
@@ -1345,6 +1346,21 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "fsync-oidc"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "http",
+ "openidconnect",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

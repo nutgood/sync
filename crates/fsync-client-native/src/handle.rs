@@ -22,6 +22,12 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 pub trait IdTokenSourceSend: Send + 'static {
     /// See `fsync_client::IdTokenSource::id_token`.
     fn id_token(&self, fresh: bool) -> LocalBoxFuture<'_, Result<String, HostError>>;
+
+    /// As in [`IdTokenSource::session_id_token`], return None to try the
+    /// existing device proof before requesting an interactive login.
+    fn session_id_token(&self) -> LocalBoxFuture<'_, Result<Option<String>, HostError>> {
+        Box::pin(async { self.id_token(false).await.map(Some) })
+    }
 }
 
 struct IdAdapter(Box<dyn IdTokenSourceSend>);
@@ -29,6 +35,10 @@ struct IdAdapter(Box<dyn IdTokenSourceSend>);
 impl IdTokenSource for IdAdapter {
     async fn id_token(&self, fresh: bool) -> Result<String, HostError> {
         self.0.id_token(fresh).await
+    }
+
+    async fn session_id_token(&self) -> Result<Option<String>, HostError> {
+        self.0.session_id_token().await
     }
 }
 

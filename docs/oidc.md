@@ -47,6 +47,45 @@ The native client runs its own provider flow and verifies its own state, PKCE an
 
 Allowlisting an app trusts it for the protocol's ID-token operations, including recovery and enrollment requests. Restrict this list to applications you control or trust. It is separate from application namespaces and the signed permissions on each space. For unattended automation, use a [service account](impl/machines.md#connect-an-automation-client) with limited grants instead.
 
+### Pair a Rust client with Drive
+
+The [native CLI](../crates/fsync-client-native/src/bin/fsync.rs) can run a browser sign-in for a public client. The following example uses the application namespace `org.example.trails` and a client ID of `trails-cli`.
+
+1. Register `trails-cli` with your provider as a **public native application** using the authorization code flow, PKCE with S256, and the `openid` and `email` scopes. Use the redirect URI `http://127.0.0.1:41921/fsync/oidc/callback`. The browser and CLI must run on the same machine. Keep your Drive web client’s credentials on the server.
+2. Add `trails-cli` to the server’s `FSYNC_OIDC_SYNC_CLIENT_IDS` and restart Drive. Sign in through the provider in Drive and finish setting up the account.
+3. From the repository root, build the CLI. Replace both HTTPS addresses below with the server origin and the issuer you registered. Keep the local directory private. It contains the replica and device keys. Use a separate directory for each account and app.
+
+```sh
+cargo build --release --locked -p fsync-client-native --features oidc --bin fsync
+umask 077
+mkdir -p "$HOME/.local/share/trails"
+trails_sync() {
+  ./target/release/fsync --instance https://drive.example.org \
+    --oidc-issuer https://id.example.org/realms/team --oidc-port 41921 \
+    --client-id trails-cli --namespace org.example.trails --label Trails \
+    --data-dir "$HOME/.local/share/trails" "$@"
+}
+trails_sync enroll --own-key
+```
+
+Open the printed URL in your browser within five minutes. Return to the terminal for the code and fingerprint. In Drive, open **Devices**, check the client ID and namespace and compare both values. Approve only when they match. `--own-key` gives the client a new, recoverable key for its own data. It cannot use that key to open existing Drive files. A holder of the primary key can recover the app key.
+
+If a client requests the primary key, choose **App’s own data** to keep access separate. Selecting **Full account access** and confirming the primary key grants access across apps, including device management. A namespace identifies the application. The account keys determine which encrypted data the device can read. Decline requests you did not start.
+
+After approval, use the same shell and replica directory to transfer a file.
+
+```sh
+printf '%s\n' 'Meet at the trailhead at nine.' > route.txt
+trails_sync put route.txt /route.txt
+trails_sync ls
+trails_sync get /route.txt downloaded-route.txt
+cmp route.txt downloaded-route.txt
+```
+
+In **Sync admin → Users**, open the account. The namespace table now lists Drive and Trails separately. Follow a namespace link to see other users of the same app.
+
+The [loopback login adapter](../crates/fsync-client-native/src/oidc.rs) binds only to IPv4 loopback during sign-in. Omit `--oidc-port` when your provider supports a dynamically selected [loopback port](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3). A fresh device login uses PKCE, state and a nonce. The client keeps the ID token in memory. Later commands try the enrolled device proof first. When the server requires a fresh login, the CLI prints a new private sign-in URL. Protect terminal output and avoid logging provider redirects.
+
 ## Operation and troubleshooting
 
 - **Instance** in the console shows the configured issuer and registration policy. The provider is contacted on demand. Successful discovery and signing keys are cached for five minutes. During a provider outage, enabled local sign-in and administrator access remain available.

@@ -20,6 +20,8 @@ pub mod conformance;
 mod dev_oidc;
 mod error;
 mod handle;
+#[cfg(feature = "oidc")]
+mod oidc;
 mod realtime;
 pub mod store;
 mod transport;
@@ -31,6 +33,8 @@ pub use clock::NativeClock;
 pub use dev_oidc::DevIssuerTokens;
 pub use error::NativeError;
 pub use handle::{IdTokenSourceSend, NativeHandle};
+#[cfg(feature = "oidc")]
+pub use oidc::LoopbackLogin;
 pub use realtime::{DEFAULT_MAX_MESSAGE_BYTES, SUBPROTOCOL, WsConnection};
 pub use store::{FileStore, FileStoreOptions, FileStoreStats};
 pub use transport::{

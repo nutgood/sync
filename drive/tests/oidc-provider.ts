@@ -18,6 +18,7 @@ export class Provider {
   email="alex@example.org";
   verified=true;
   confidential=true;
+  readonly publicApps=new Set<string>();
   override:Record<string,unknown>={};
   discovery:Record<string,unknown>={};
   badSignature=false;
@@ -80,9 +81,12 @@ export class Provider {
     if(path==="/realm/keys") return json({keys:[{kid:"test",alg:"RS256",use:"sig",...this.keys.publicKey.export({format:"jwk"})}]});
     if(path==="/realm/authorize") {
       const q=url.searchParams;
-      if (q.get("client_id")!==this.id || q.get("response_type")!=="code" || !q.get("state") || !q.get("nonce") ||
+      const client=q.get("client_id") ?? "";
+      const app=this.publicApps.has(client);
+      const redirect=app?/^http:\/\/127\.0\.0\.1:\d+\/fsync\/oidc\/callback$/:/^http:\/\/127\.0\.0\.1:\d+\/drive\/oidc\/callback$/;
+      if ((!app && client!==this.id) || q.get("response_type")!=="code" || !q.get("state") || !q.get("nonce") ||
           q.get("code_challenge_method")!=="S256" || !q.get("code_challenge") || !q.get("scope")?.split(" ").includes("openid")
-          || q.has("client_secret") || !/^http:\/\/127\.0\.0\.1:\d+\/drive\/oidc\/callback$/.test(q.get("redirect_uri")??"")) return invalid();
+          || q.has("client_secret") || !redirect.test(q.get("redirect_uri")??"")) return invalid();
       this.authorizations++;
       const code=random();
       this.codes.set(code,q);
@@ -101,9 +105,10 @@ export class Provider {
       const code=q.get("code")??"";
       const initial=this.codes.get(code);
       this.codes.delete(code);
-      const auth=this.confidential?
+      const client=initial?.get("client_id");
+      const auth=this.confidential && client===this.id?
         req.headers.authorization==="Basic "+Buffer.from(this.id+":"+this.secret).toString("base64"):
-        !req.headers.authorization && q.get("client_id")===this.id && !q.has("client_secret");
+        !req.headers.authorization && q.get("client_id")===client && !q.has("client_secret");
       if (!initial || !auth || q.get("grant_type")!=="authorization_code" ||
           initial.get("redirect_uri")!==q.get("redirect_uri") ||
           initial.get("code_challenge")!==createHash("sha256").update(q.get("code_verifier")??"").digest("base64url")) return invalid();
@@ -112,7 +117,7 @@ export class Provider {
       const access=random();
       const header=encoded({alg:"RS256",typ:"JWT",kid:"test"});
       const payload=encoded({
-        iss:this.issuer,aud:this.id,sub:this.subject,iat:now,exp:now+300,azp:this.id,
+        iss:this.issuer,aud:client,sub:this.subject,iat:now,exp:now+300,azp:client,
         email:this.email,email_verified:this.verified,nonce:initial.get("nonce"),
         at_hash:createHash("sha256").update(access).digest().subarray(0,16).toString("base64url"),
         ...this.override,

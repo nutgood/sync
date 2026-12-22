@@ -1,4 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { nativeApp } from "./native-app";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { action, add, button, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
 import { diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
@@ -7,14 +11,23 @@ import { Provider } from "./oidc-provider";
 const phrase=randomUUID();
 const authButton=(page:Page)=>button(page,"Continue with Northwind");
 
-async function start(options:{public?:boolean;open?:boolean;only?:boolean;postgres?:boolean;apps?:string}={}) {
+async function start(options:{public?:boolean;open?:boolean;only?:boolean;postgres?:boolean;apps?:string;operator?:string}={}) {
   const drive=new Instance();
   const provider=new Provider();
   try {
     await provider.start();
     provider.confidential=!options.public;
     provider.configure(drive);
-    if (options.apps) drive.environment.FSYNC_OIDC_SYNC_CLIENT_IDS=options.apps;
+    if (options.apps) {
+      drive.environment.FSYNC_OIDC_SYNC_CLIENT_IDS=options.apps;
+      for (const id of options.apps.split(",")) provider.publicApps.add(id.trim());
+    }
+    if (options.operator) {
+      if (process.env.DRIVE_TEST_NATIVE_URL_FILE) drive.environment.FSYNC_DATABASE_URL_FILE=process.env.DRIVE_TEST_NATIVE_URL_FILE;
+      const path=join(drive.data,"operator");
+      writeFileSync(path,options.operator+"\n",{mode:0o600});
+      drive.environment.FSYNC_ADMIN_TOKEN_FILE=path;
+    }
     if (options.open) drive.environment.FSYNC_OIDC_REGISTRATION="open";
     if (options.only) drive.environment.FSYNC_LOCAL_LOGIN="false";
     if (options.postgres && process.env.DRIVE_TEST_OIDC_URL_FILE) {
@@ -280,4 +293,156 @@ test("untrusted discovery metadata is rejected without breaking local login",asy
     await register(page,drive.setup,"alex");
     expect(provider.exchanges).toBe(0);
   } finally { await close(); }
+});
+
+test("two native OIDC apps pair with Drive and appear under one user in Sync admin",async({page,browser,request})=>{
+  test.skip(!process.env.DRIVE_NATIVE_BIN,"requires fsync with the oidc feature");
+  const operator=randomBytes(32).toString("hex");
+  const {drive,provider,close}=await start({operator,apps:"trails-cli,books-cli"});
+  const dir=mkdtempSync(join(tmpdir(),"sync-native-"));
+  const admin=await browser.newPage();
+  try {
+    await enroll(page,drive.setup);
+    await add(page,"Private.txt","Visible to Drive");
+    await sync(page);
+    const base={dir,origin:drive.origin,issuer:provider.issuer};
+    for (const label of ["Trails","Books"]) {
+      const client=label.toLowerCase()+"-cli";
+      const namespace="org.example."+label.toLowerCase();
+      const app={...base,label,client,namespace};
+      // Trails asks for an account key. Choose a separate key instead.
+      // Books only asks for an independent key in the first place.
+      const cli=nativeApp(app,"enroll",...(label==="Books"?["--own-key"]:[]));
+      try {
+        const login=await cli.login();
+        const auth=await request.get(login,{maxRedirects:0});
+        expect(auth.status()).toBe(302);
+        const url=new URL(auth.headers().location);
+        expect(url.pathname).toBe("/fsync/oidc/callback");
+        expect(url.hostname).toBe("127.0.0.1");
+        for (const key of ["iss","state","code"]) {
+          const invalid=new URL(url);
+          invalid.searchParams.append(key,"duplicate");
+          expect((await request.get(invalid.href)).status()).toBe(400);
+        }
+        for (const key of ["iss","state"]) {
+          const invalid=new URL(url);
+          invalid.searchParams.set(key,"mismatch");
+          expect((await request.get(invalid.href)).status()).toBe(400);
+        }
+        const response=await request.get(url.href);
+        expect(response.status()).toBe(200);
+        expect(response.headers()["cache-control"]).toBe("no-store");
+        expect((await response.text()).includes(url.searchParams.get("code")!)).toBe(false);
+        const values=await cli.pairing();
+        await button(page,"Devices").click();
+        const prompt=page.getByRole("region",{name:"Pairing request"});
+        await expect(prompt).toContainText(namespace);
+        await expect(prompt).toContainText(client);
+        const received=await prompt.locator(".pair-values strong").allInnerTexts();
+        expect(values.length===2 && values.every((v,i)=>v.length>0 && v===received[i])).toBe(true);
+        const approve=button(page,"Approve device");
+        const match=field(page,"Both values match my other device");
+        const choice=page.getByRole("combobox",{name:"App access"});
+        if (label==="Trails") {
+          await expect(choice).toHaveValue("own");
+          await choice.selectOption("primary");
+          await match.check();
+          await expect(approve).toBeDisabled();
+          await field(page,"Give this app my primary key").check();
+          await expect(approve).toBeEnabled();
+          await choice.selectOption("own");
+          await expect(match).not.toBeChecked();
+        } else await expect(choice).toHaveCount(0);
+        await expect(approve).toBeDisabled();
+        await match.check();
+        await approve.click();
+        await expect(prompt).toHaveCount(0);
+        // The binary output includes the private comparison values.
+        expect((await cli.finish()).includes("approved (own data")).toBe(true);
+        await expect(dialog(page)).toContainText(client);
+        await button(page,"Close").click();
+      } finally {await cli.stop();}
+      const bytes=randomBytes(label==="Trails"?48000:32000);
+      writeFileSync(join(dir,"input"),bytes);
+      await nativeApp(app,"put","input","/sample.bin").finish();
+      await nativeApp(app,"get","/sample.bin",client+".bin").finish();
+      expect(bytes.equals(readFileSync(join(dir,client+".bin")))).toBe(true);
+      expect(await nativeApp(app,"ls").finish()).toContain("sample.bin");
+    }
+    // The two apps have separate keys, namespaces and stores. Reopening
+    // the CLI uses a device proof without another issuer interaction.
+    expect(provider.exchanges).toBe(3);
+    await expect(open(page,"Private.txt")).toBeVisible();
+    await expect(open(page,"sample.bin")).toHaveCount(0);
+    await admin.goto(drive.origin+"/admin/");
+    await field(admin,"Administrator key").fill(operator);
+    await button(admin,"Sign in to admin").click();
+    await admin.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
+    await admin.getByRole("link",{name:"Details for "+provider.email}).click();
+    const spaces=admin.getByRole("table",{name:"Account namespaces"});
+    await expect(spaces.locator("tbody tr")).toHaveCount(3);
+    for (const ns of ["org.fsync.drive","org.example.trails","org.example.books"]) {
+      await expect(spaces.getByRole("link",{name:ns,exact:true})).toBeVisible();
+    }
+    await spaces.scrollIntoViewIfNeeded();
+    await screenshot(admin,"admin-native-apps");
+    await spaces.getByRole("link",{name:"org.example.books"}).click();
+    await expect(admin.getByRole("table",{name:"Users"})).toContainText(provider.email);
+
+    // The operator can invalidate the device-only sign-in window. The app
+    // now needs fresh provider authentication without a new pairing.
+    await admin.getByRole("link",{name:"Details for "+provider.email}).click();
+    await button(admin,"End sessions").click();
+    await dialog(admin).getByRole("button",{name:"End sessions",exact:true}).click();
+    await expect(heading(admin,"Active sessions").locator("..")).toContainText("0");
+    // The issuer expresses iat in whole seconds. Do not let the new
+    // grant predate the operator's millisecond cutoff.
+    const ended=Math.floor(Date.now()/1000);
+    await expect.poll(()=>Math.floor(Date.now()/1000)).toBeGreaterThan(ended);
+    const cli=nativeApp({...base,client:"books-cli",namespace:"org.example.books",label:"Books"},"ls");
+    try {
+      const url=await cli.login();
+      expect(new URL(url).searchParams.get("prompt")).toBe("login");
+      expect((await request.get(url)).status()).toBe(200);
+      expect((await cli.finish()).includes("sample.bin")).toBe(true);
+      expect(provider.exchanges).toBe(4);
+    } finally {await cli.stop();}
+  } finally {
+    await admin.close();
+    await close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test("the native login rejects a denied request and invalid provider responses before pairing",async({page,request})=>{
+  test.skip(!process.env.DRIVE_NATIVE_BIN,"requires fsync with the oidc feature");
+  const {drive,provider,close}=await start({apps:"trails-cli"});
+  const dir=mkdtempSync(join(tmpdir(),"sync-native-reject-"));
+  try {
+    await enroll(page,drive.setup);
+    const app={dir,origin:drive.origin,issuer:provider.issuer,client:"trails-cli",namespace:"org.example.trails",label:"Trails"};
+    for (const override of [
+      {nonce:"mismatch"}, {at_hash:"mismatch"}, {azp:"other-app"}, {aud:"other-app"},
+      {nbf:Math.floor(Date.now()/1000)+600}, {exp:Math.floor(Date.now()/1000)-600}, {}, null,
+    ]) {
+      provider.deny=override===null;
+      provider.badSignature=!!override && !Object.keys(override).length;
+      provider.override=override??{};
+      const cli=nativeApp(app,"enroll","--own-key");
+      try {
+        const url=await cli.login();
+        expect((await request.get(url)).status()).toBe(200);
+        const failure=await cli.finish(false);
+        expect(failure.includes(provider.deny?"cancelled":"Could not verify")).toBe(true);
+        expect(failure.includes(provider.secret)||failure.includes("eyJ")).toBe(false);
+      } finally {await cli.stop();}
+    }
+    await button(page,"Devices").click();
+    await expect(dialog(page)).toContainText("Sign in on another device");
+    await expect(dialog(page).locator(".pair-values")).toHaveCount(0);
+  } finally {
+    await close();
+    rmSync(dir,{recursive:true,force:true});
+  }
 });

@@ -18,7 +18,12 @@ path = "src/bin/fsync.rs"
 name = "fsync-service"
 path = "src/bin/fsync-service.rs"
 
+[features]
+oidc = ["dep:fsync-oidc", "dep:axum"]
+
 [dependencies]
+fsync-oidc = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
 fsync-client.workspace = true
 fsync-proto.workspace = true
 fsync-crypto.workspace = true

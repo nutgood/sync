@@ -34,6 +34,14 @@ Use **Refresh data** for a new snapshot. Ordinary directory queries reuse a snap
 
 Server holds cannot retract previously downloaded copies, remove signed devices or recover encrypted keys. Use the account's own device and sharing controls for cryptographic revocation. The console displays operational metadata, including device and service labels. It has no file browser, password recovery or decryption key.
 
+### Inspect one user’s namespaces
+
+Open **Users**, search for a name, email or account ID, then select the account. The **Namespaces** table separates owned spaces from access granted by others. The counts cover active spaces. Select a namespace to filter the user directory to that application. Use **Refresh data** after a new app’s first write.
+
+![One PostgreSQL-backed user with separate storage for Books, Trails and Drive](impl/drive/admin-namespaces.png)
+
+To reproduce this view, [pair a native app with Drive](oidc.md#pair-a-rust-client-with-drive) and write at least one file in the app. A client ID identifies a sign-in client. A namespace groups spaces. Several devices can use the same namespace.
+
 ## Operator access and recovery
 
 The console exchanges its operator key for a random session kept in memory in the current tab. Closing or reloading the document requires another sign-in. Sessions expire after 30 minutes idle or eight hours total. Sign out explicitly on shared machines. Rotate a key by generating a new file, updating the configuration, and restarting the process. Restarting invalidates every operator session. Removing the setting and restarting disables the operator API.
@@ -56,4 +64,4 @@ The same-origin JSON endpoints are under `/admin/api`. Send the administrator ke
 | `GET /audit` | Read up to 50 entries, newest first. Use `before` with the last event ID to continue. |
 | `DELETE /session` | Revoke this operator session. |
 
-For monitoring, unauthenticated `GET /healthz` reports process health. `GET /readyz` checks for the object directory and an accessible metadata store. Both return empty bodies. The executable also provides `./drive healthcheck --listen 127.0.0.1:8080` for container probes.
+For monitoring, unauthenticated `GET /healthz` reports process health. `GET /readyz` checks for the object directory and an accessible metadata store. Both return empty bodies. The executable also provides `./drive healthcheck --connect 127.0.0.1:8080` for container probes.

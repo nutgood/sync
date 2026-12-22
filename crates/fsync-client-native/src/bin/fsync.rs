@@ -1,8 +1,8 @@
 //! `fsync`: a small command-line client (client.md C-19.6).
 //!
 //! Runs the client core on a current-thread tokio runtime inside a `LocalSet` (C-2.9) over
-//! the native host (`ReqwestTransport`, `FileStore`, `NativeClock`). ID tokens come from the
-//! single-node server's dev issuer (`--dev-email`).
+//! the native host (`ReqwestTransport`, `FileStore`, `NativeClock`). Sign in with a
+//! public OIDC client (`--features oidc`) or the local test issuer (`--dev-email`).
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
@@ -46,6 +46,14 @@ struct Cli {
     /// Issuer URL for --dev-email (default: <instance>/oidc).
     #[arg(long)]
     issuer: Option<String>,
+    /// Sign in through this trusted OpenID issuer using the system browser.
+    #[cfg(feature = "oidc")]
+    #[arg(long, conflicts_with_all = ["dev_email", "issuer"])]
+    oidc_issuer: Option<String>,
+    /// Loopback port registered with the provider (omit for a free port).
+    #[cfg(feature = "oidc")]
+    #[arg(long, requires = "oidc_issuer")]
+    oidc_port: Option<u16>,
     /// OAuth client ID.
     #[arg(long, default_value = DEFAULT_CLIENT_ID)]
     client_id: String,
@@ -160,6 +168,12 @@ fn ceremony_answers(c: &MasterKeyCeremony) -> Vec<(u8, String)> {
                 .map(|s| (*g, s.to_string()))
         })
         .collect()
+}
+
+/// Keep the protocol's secret-group indexes out of the UI. The recovery
+/// string and Drive download both include the prefix as display group one.
+fn display_group(index: u8) -> u16 {
+    u16::from(index) + 1
 }
 
 fn kind_label(k: &NodeKind) -> &'static str {
@@ -282,10 +296,7 @@ async fn approve(
         }
         println!("key:         {}", key_label(key));
     }
-    sync.devices()
-        .approve(&req.enrollment_id, key)
-        .await
-        .map_err(e)?;
+    sync.devices().approve_request(&req, key).await.map_err(e)?;
     println!("approved {}", req.enrollment_id);
     Ok(())
 }
@@ -370,14 +381,18 @@ async fn confirm_ceremony(sync: &Sync, auto_confirm: bool) -> Result<(), String>
     let Some(c) = sync.master_key_ceremony() else {
         return Ok(());
     };
-    println!("Master key (write it down and keep it safe; it is shown once):");
+    println!("Save the master key in a private place. It is shown once.");
     println!("  {}", c.text);
     let answers = if auto_confirm {
         ceremony_answers(&c)
     } else {
         let mut a = Vec::new();
+        for (i, value) in c.text.split('-').enumerate() {
+            println!("Group {:<2}  {value}", i + 1);
+        }
         for g in c.ask_groups {
-            a.push((g, read_line(format!("Re-enter group {g}: ")).await?));
+            let number = display_group(g);
+            a.push((g, read_line(format!("Re-enter group {number}: ")).await?));
         }
         a
     };
@@ -405,9 +420,12 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
             println!("enrollment {}", p.enrollment_id);
             println!("code:        {}", p.code);
             println!("fingerprint: {}", p.fingerprint);
-            println!("approve on an existing device with `fsync approve`; waiting...");
+            println!(
+                "Compare both values in Drive → Devices or on a paired client. Waiting for approval..."
+            );
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
             match sync.await_enrollment().await.map_err(e)? {
-                EnrollmentOutcome::Approved { .. } => println!("approved"),
+                EnrollmentOutcome::Approved { key } => println!("approved ({})", key_label(key)),
                 EnrollmentOutcome::Declined => return Err("the enrollment was declined".into()),
                 EnrollmentOutcome::Expired => return Err("the enrollment expired".into()),
             }
@@ -560,6 +578,34 @@ async fn main_async(cli: Cli) -> Result<(), String> {
             DevIssuerTokens::new(&issuer, email, &cli.client_id).map_err(|e| e.to_string())?,
         );
     }
+    #[cfg(feature = "oidc")]
+    if let Some(issuer) = cli.oidc_issuer {
+        let local = url::Url::parse(&cli.instance)
+            .ok()
+            .is_some_and(|url| match url.host() {
+                Some(url::Host::Domain(name)) => name == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            });
+        if cli.allow_http && !local {
+            return Err(
+                "OpenID sign-in requires an HTTPS instance or loopback development.".into(),
+            );
+        }
+        host = host.with_id_tokens(fsync_client_native::LoopbackLogin::new(
+            issuer,
+            cli.client_id,
+            cli.oidc_port.unwrap_or(0),
+            cli.allow_http && local,
+            |url| {
+                println!("Open this link in a browser on this device to sign in:\n{url}");
+                std::io::stdout()
+                    .flush()
+                    .map_err(|_| fsync_client::HostError::Cancelled)
+            },
+        ));
+    }
     let sync = Sync::open(config, host).await.map_err(|e| e.to_string())?;
     let run = tokio::task::spawn_local(sync.run());
     let r = run_cmd(&sync, cli.cmd, &cli.space).await;
@@ -693,6 +739,8 @@ mod tests {
             qr_payload: vec![],
             ask_groups: [3, 1],
         };
+        assert_eq!(c.ask_groups.map(display_group), [4, 2]);
+        assert_eq!(display_group(15), 16);
         assert_eq!(
             ceremony_answers(&c),
             vec![(3, "CCCC".to_string()), (1, "AAAA".to_string())]
