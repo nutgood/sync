@@ -199,6 +199,74 @@ pub(super) fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    const COMPACT: &str = include_str!("../../../docs/impl/benchmarks/drive-compact.json");
+    const INCREMENTAL: &str = include_str!("../../../docs/impl/benchmarks/drive-incremental.json");
+
+    fn recorded(report: &Value, shape: ShapeKind, nodes: u64) -> &Value {
+        report["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|run| run["shape"] == shape.as_str() && run["nodes"] == nodes)
+            .expect("missing stored benchmark")
+    }
+
+    fn same_base(expected: &Value, actual: &Value) {
+        assert_eq!(expected["verified"], true);
+        for field in [
+            "shape",
+            "nodes",
+            "target",
+            "verified",
+            "folders",
+            "files",
+            "documents",
+            "mounts",
+            "node_entries",
+            "listing_entries",
+            "root_hash",
+            "by_map",
+            "total",
+        ] {
+            assert_eq!(expected[field], actual[field], "{field}");
+        }
+    }
+
+    #[test]
+    fn published_measurements_share_the_same_base() -> Result<(), BenchError> {
+        let compact = serde_json::from_str(COMPACT)?;
+        let incremental = serde_json::from_str(INCREMENTAL)?;
+        for (shape, nodes) in [
+            (ShapeKind::Drive, 1_000_000),
+            (ShapeKind::Drive, 1_000_000_000),
+            (ShapeKind::Music, 1_000_000),
+        ] {
+            same_base(
+                recorded(&compact, shape, nodes),
+                recorded(&incremental, shape, nodes),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "rebuilds two million-node trees and writes temporary encrypted pages"]
+    fn replay_million_node_reports() -> Result<(), BenchError> {
+        let incremental = serde_json::from_str(INCREMENTAL)?;
+        let tmp = tempfile::tempdir()?;
+        for shape in [ShapeKind::Drive, ShapeKind::Music] {
+            let nodes = 1_000_000;
+            let expected = recorded(&incremental, shape, nodes);
+            let points = vec![1, 2, 10, 100, 1_000, 10_000];
+            let actual =
+                serde_json::to_value(measure(shape, nodes, 4096, true, points, tmp.path())?)?;
+            same_base(expected, &actual);
+            assert_eq!(expected["changes"], actual["changes"]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn checkpoints_are_independent_of_other_measurement_points() -> Result<(), BenchError> {

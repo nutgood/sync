@@ -15,45 +15,45 @@
       "verified": true,
       "node_entries": 1000000,
       "listing_entries": 969802,
-      "root_hash": "0ecf6337f528be76fd2c9edf4f2f645ca74789b0094583b24d1666c974c54b2a",
+      "root_hash": "b02f736a73bbd422a14107ed42194c253939d0f1c1b5f03048aa58a2f8a59ed3",
       "by_map": {
         "node": {
-          "pages": 71870,
-          "entries": 999993,
-          "pages_shrunk": 69027,
-          "v1_sealed_bytes": 293242588,
-          "compact_sealed_bytes": 257544860
+          "pages": 71788,
+          "entries": 999999,
+          "pages_shrunk": 68790,
+          "v1_sealed_bytes": 293238168,
+          "compact_sealed_bytes": 257451032
         },
         "listing": {
-          "pages": 13121,
-          "entries": 969721,
-          "pages_shrunk": 13121,
-          "v1_sealed_bytes": 54735890,
-          "compact_sealed_bytes": 29487794
+          "pages": 13234,
+          "entries": 969774,
+          "pages_shrunk": 13233,
+          "v1_sealed_bytes": 54733060,
+          "compact_sealed_bytes": 29511300
         },
         "mixed": {
           "pages": 1,
-          "entries": 88,
+          "entries": 29,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 6162,
-          "compact_sealed_bytes": 4114
+          "v1_sealed_bytes": 1938,
+          "compact_sealed_bytes": 1298
         },
         "branch": {
-          "pages": 3264,
-          "entries": 88255,
-          "pages_shrunk": 1191,
-          "v1_sealed_bytes": 13533152,
-          "compact_sealed_bytes": 13113696
+          "pages": 3346,
+          "entries": 88368,
+          "pages_shrunk": 1142,
+          "v1_sealed_bytes": 13545908,
+          "compact_sealed_bytes": 13140852
         }
       },
       "total": {
-        "pages": 88256,
-        "entries": 2058057,
-        "pages_shrunk": 83340,
-        "v1_sealed_bytes": 361517792,
-        "compact_sealed_bytes": 300150464
+        "pages": 88369,
+        "entries": 2058170,
+        "pages_shrunk": 83166,
+        "v1_sealed_bytes": 361519074,
+        "compact_sealed_bytes": 300104482
       },
-      "saved_bytes_per_node": 61.367328,
+      "saved_bytes_per_node": 61.414592,
       "changes": [
         {
           "items": 1,
@@ -63,8 +63,8 @@
           "new_pages": 0,
           "new_sealed_bytes": 0,
           "verify_pages": 1,
-          "verify_bytes": 882,
-          "root_hash": "0ecf6337f528be76fd2c9edf4f2f645ca74789b0094583b24d1666c974c54b2a"
+          "verify_bytes": 722,
+          "root_hash": "b02f736a73bbd422a14107ed42194c253939d0f1c1b5f03048aa58a2f8a59ed3"
         },
         {
           "items": 2,
@@ -72,61 +72,61 @@
           "no_effect": 0,
           "overlay_keys": 3,
           "new_pages": 9,
-          "new_sealed_bytes": 43650,
+          "new_sealed_bytes": 52898,
           "verify_pages": 16,
-          "verify_bytes": 81632,
-          "root_hash": "d9e5347adf161beb3e7618dd8293ad6cc6387fec9a3dfc2b48fe51eaf173aa57"
+          "verify_bytes": 101856,
+          "root_hash": "8ad7ab296f0d177a51c2adaa4abe1bc441a794a417b55f2be2e6d6dc88a2afb1"
         },
         {
           "items": 10,
           "inputs": 13,
           "no_effect": 0,
           "overlay_keys": 16,
-          "new_pages": 51,
-          "new_sealed_bytes": 272982,
-          "verify_pages": 84,
-          "verify_bytes": 460040,
-          "root_hash": "96f69e9d62850794572d020be780dfa5ecaf12433c52b2d734313620eaca1375"
+          "new_pages": 49,
+          "new_sealed_bytes": 318850,
+          "verify_pages": 83,
+          "verify_bytes": 570902,
+          "root_hash": "096e11a7ca3bca2195231b0d6bf445303c639715c5aa1c886f3d287ac400ef9d"
         },
         {
           "items": 100,
           "inputs": 131,
           "no_effect": 0,
           "overlay_keys": 180,
-          "new_pages": 409,
-          "new_sealed_bytes": 1995810,
-          "verify_pages": 637,
-          "verify_bytes": 3230282,
-          "root_hash": "0854346486fb51689a0bc425e517c4940b5248f4ee04db0f616d1f210f40f7a9"
+          "new_pages": 410,
+          "new_sealed_bytes": 2130276,
+          "verify_pages": 646,
+          "verify_bytes": 3489324,
+          "root_hash": "470c5eb3952d29b536bc2072f36d2da3cc87a97af2956edfd8bd59be11d5398b"
         },
         {
           "items": 1000,
           "inputs": 1291,
           "no_effect": 0,
           "overlay_keys": 1715,
-          "new_pages": 2559,
-          "new_sealed_bytes": 12373806,
-          "verify_pages": 3637,
-          "verify_bytes": 18018458,
-          "root_hash": "e9c58123612a905218ba92e1873a9a672ec7ff9fb6efc4eef8bd1f725e498a2d"
+          "new_pages": 2605,
+          "new_sealed_bytes": 12767250,
+          "verify_pages": 3713,
+          "verify_bytes": 18549738,
+          "root_hash": "0e414291675e16a773733b8607bfc75168ee8a746c7af5861a4f9f535030fa4b"
         },
         {
           "items": 10000,
           "inputs": 12713,
           "no_effect": 9,
           "overlay_keys": 17045,
-          "new_pages": 14384,
-          "new_sealed_bytes": 64977472,
-          "verify_pages": 17316,
-          "verify_bytes": 77455304,
-          "root_hash": "0770868acd63bc6e7e959658921b137f1d673d911868108dfba2bb026ec6c089"
+          "new_pages": 14495,
+          "new_sealed_bytes": 65665110,
+          "verify_pages": 17498,
+          "verify_bytes": 78144620,
+          "root_hash": "0961c4fb2783b5b397e732f98e04e28e03bc44a64306898aadf1dc2fbfdcb506"
         }
       ],
-      "elapsed_secs": 5.645718769,
+      "elapsed_secs": 6.909361896,
       "process": {
         "threads": 16,
-        "wall_sec": 7.12,
-        "rss_kib": 740076
+        "wall_sec": 6.96,
+        "rss_kib": 725000
       }
     },
     {
@@ -140,45 +140,45 @@
       "verified": true,
       "node_entries": 10000000,
       "listing_entries": 9699004,
-      "root_hash": "b6090f96fe653fbb17386e7a5f9abe06643e29768b48d96ad3a34809a5f04c88",
+      "root_hash": "f0f02a965fd39652f412a0d23defbabd4ecd48aff42df9c6b3fe3f879a4d2296",
       "by_map": {
         "node": {
-          "pages": 720678,
-          "entries": 9999992,
-          "pages_shrunk": 688375,
-          "v1_sealed_bytes": 2932043116,
-          "compact_sealed_bytes": 2606653836
+          "pages": 719498,
+          "entries": 9999985,
+          "pages_shrunk": 687036,
+          "v1_sealed_bytes": 2932179188,
+          "compact_sealed_bytes": 2606663412
         },
         "listing": {
-          "pages": 130743,
-          "entries": 9698923,
-          "pages_shrunk": 130743,
-          "v1_sealed_bytes": 547586814,
-          "compact_sealed_bytes": 293833678
+          "pages": 131472,
+          "entries": 9698976,
+          "pages_shrunk": 131471,
+          "v1_sealed_bytes": 547487744,
+          "compact_sealed_bytes": 293998880
         },
         "mixed": {
           "pages": 1,
-          "entries": 89,
+          "entries": 43,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 6930,
-          "compact_sealed_bytes": 4626
+          "v1_sealed_bytes": 6418,
+          "compact_sealed_bytes": 4882
         },
         "branch": {
-          "pages": 32569,
-          "entries": 883990,
-          "pages_shrunk": 13093,
-          "v1_sealed_bytes": 135483826,
-          "compact_sealed_bytes": 130977074
+          "pages": 32682,
+          "entries": 883652,
+          "pages_shrunk": 12985,
+          "v1_sealed_bytes": 135466596,
+          "compact_sealed_bytes": 130943396
         }
       },
       "total": {
-        "pages": 883991,
-        "entries": 20582994,
-        "pages_shrunk": 832212,
-        "v1_sealed_bytes": 3615120686,
-        "compact_sealed_bytes": 3031469214
+        "pages": 883653,
+        "entries": 20582656,
+        "pages_shrunk": 831493,
+        "v1_sealed_bytes": 3615139946,
+        "compact_sealed_bytes": 3031610570
       },
-      "saved_bytes_per_node": 58.3651472,
+      "saved_bytes_per_node": 58.3529376,
       "changes": [
         {
           "items": 1,
@@ -186,72 +186,72 @@
           "no_effect": 0,
           "overlay_keys": 1,
           "new_pages": 6,
-          "new_sealed_bytes": 38076,
+          "new_sealed_bytes": 38716,
           "verify_pages": 11,
-          "verify_bytes": 68710,
-          "root_hash": "1553758a35a428813be67780a272bd58a452cf7495d9860d0bb7eaff7b284634"
+          "verify_bytes": 69990,
+          "root_hash": "97af7b7e20636938c94210880e7a1fbd532c0b94dfcc7a43b5ff860b297c5e6f"
         },
         {
           "items": 2,
           "inputs": 2,
           "no_effect": 0,
           "overlay_keys": 3,
-          "new_pages": 16,
-          "new_sealed_bytes": 87120,
-          "verify_pages": 28,
-          "verify_bytes": 155704,
-          "root_hash": "b87da654cdd85b6379326e7f7f56130da1543590c9883e3c4e9a84c881fee389"
+          "new_pages": 14,
+          "new_sealed_bytes": 77996,
+          "verify_pages": 25,
+          "verify_bytes": 146050,
+          "root_hash": "f483d51c2c50f203c170ed54e3ab6674c87d9973396d87b8958efe27611ad70a"
         },
         {
           "items": 10,
           "inputs": 13,
           "no_effect": 1,
           "overlay_keys": 14,
-          "new_pages": 60,
-          "new_sealed_bytes": 324648,
-          "verify_pages": 102,
-          "verify_bytes": 574252,
-          "root_hash": "ea2364091320e3362665e0084bbea653c36826e168a8cd3c329f37e7e1a8e719"
+          "new_pages": 57,
+          "new_sealed_bytes": 318770,
+          "verify_pages": 100,
+          "verify_bytes": 582984,
+          "root_hash": "d8f2a91b1643bfa1acc005cb43486245a9073d074cb6fc893d51f7ac081de6d7"
         },
         {
           "items": 100,
           "inputs": 131,
           "no_effect": 1,
           "overlay_keys": 180,
-          "new_pages": 544,
-          "new_sealed_bytes": 2768720,
-          "verify_pages": 906,
-          "verify_bytes": 4731572,
-          "root_hash": "2fd9f47234b1b91607c0b63200892a3cb8316964f06c5b9c633da28eca61fe87"
+          "new_pages": 535,
+          "new_sealed_bytes": 2763534,
+          "verify_pages": 890,
+          "verify_bytes": 4720372,
+          "root_hash": "36869ee2591ab706dcd22b12cfe448df8271631c11bacd6e65cb7f7a1f289014"
         },
         {
           "items": 1000,
           "inputs": 1291,
           "no_effect": 3,
           "overlay_keys": 1704,
-          "new_pages": 3864,
-          "new_sealed_bytes": 19415968,
-          "verify_pages": 6087,
-          "verify_bytes": 31360222,
-          "root_hash": "e3f6fd738ee87e9310dfcdc538b7976e87039ca1f99bc0d51c0c30fe67e64658"
+          "new_pages": 3887,
+          "new_sealed_bytes": 19627358,
+          "verify_pages": 6125,
+          "verify_bytes": 31764586,
+          "root_hash": "4f72ba9adf1206df0687990116b18a378e3e39e36465fa3c500502d7c55d64e4"
         },
         {
           "items": 10000,
           "inputs": 12713,
           "no_effect": 16,
           "overlay_keys": 17087,
-          "new_pages": 25712,
-          "new_sealed_bytes": 125467760,
-          "verify_pages": 36640,
-          "verify_bytes": 182820032,
-          "root_hash": "e2ac7e3da4e072d66b8d30dd54354347fa7e94ddc478913e7e57080d2af669d9"
+          "new_pages": 25654,
+          "new_sealed_bytes": 125020460,
+          "verify_pages": 36538,
+          "verify_bytes": 182067172,
+          "root_hash": "762d4ea1c795e466d2037e4c1227506d4554f6c0ecb69ef858258726e1fa4273"
         }
       ],
-      "elapsed_secs": 18.127837679,
+      "elapsed_secs": 21.041211319,
       "process": {
         "threads": 20,
-        "wall_sec": 18.35,
-        "rss_kib": 1386208
+        "wall_sec": 21.14,
+        "rss_kib": 1402932
       }
     },
     {
@@ -265,45 +265,45 @@
       "verified": true,
       "node_entries": 1000000000,
       "listing_entries": 970005141,
-      "root_hash": "3f1d0d48fc7b904f5ae50047fba9aa7916724a74a91067e48559440430b7d747",
+      "root_hash": "ee8bc5394195ca65a67b7ae6017ecaf1f482fcc293d5e1109ce501c64cb76c51",
       "by_map": {
         "node": {
-          "pages": 72086632,
-          "entries": 999999997,
-          "pages_shrunk": 68920888,
-          "v1_sealed_bytes": 293226954256,
-          "compact_sealed_bytes": 261059047696
+          "pages": 72081148,
+          "entries": 999999998,
+          "pages_shrunk": 68913775,
+          "v1_sealed_bytes": 293226465080,
+          "compact_sealed_bytes": 261058778904
         },
         "listing": {
-          "pages": 13125178,
-          "entries": 970005060,
-          "pages_shrunk": 13125178,
-          "v1_sealed_bytes": 54760153044,
-          "compact_sealed_bytes": 29388062964
+          "pages": 13125270,
+          "entries": 970005113,
+          "pages_shrunk": 13125270,
+          "v1_sealed_bytes": 54761019660,
+          "compact_sealed_bytes": 29387990316
         },
         "mixed": {
           "pages": 1,
-          "entries": 84,
+          "entries": 30,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 5394,
-          "compact_sealed_bytes": 3346
+          "v1_sealed_bytes": 2194,
+          "compact_sealed_bytes": 1490
         },
         "branch": {
-          "pages": 3261116,
-          "entries": 88472926,
-          "pages_shrunk": 1546661,
-          "v1_sealed_bytes": 13561183800,
-          "compact_sealed_bytes": 13054159928
+          "pages": 3261487,
+          "entries": 88467905,
+          "pages_shrunk": 1545805,
+          "v1_sealed_bytes": 13560427918,
+          "compact_sealed_bytes": 13053397134
         }
       },
       "total": {
-        "pages": 88472927,
-        "entries": 2058478067,
-        "pages_shrunk": 83592728,
-        "v1_sealed_bytes": 361548296494,
-        "compact_sealed_bytes": 303501273934
+        "pages": 88467906,
+        "entries": 2058473046,
+        "pages_shrunk": 83584851,
+        "v1_sealed_bytes": 361547914852,
+        "compact_sealed_bytes": 303500167844
       },
-      "saved_bytes_per_node": 58.04702256,
+      "saved_bytes_per_node": 58.047747008,
       "changes": [
         {
           "items": 1,
@@ -311,21 +311,21 @@
           "no_effect": 0,
           "overlay_keys": 1,
           "new_pages": 7,
-          "new_sealed_bytes": 32318,
+          "new_sealed_bytes": 32766,
           "verify_pages": 13,
-          "verify_bytes": 58730,
-          "root_hash": "678f43233170e8ee96beb79b1dcf0e91aeb7547e51631b5ce388089bc98e4846"
+          "verify_bytes": 60650,
+          "root_hash": "98f91787e61e586b99f8d68e54bbe0a3666734b92b1d223c9a3134c6fbd1a1bb"
         },
         {
           "items": 2,
           "inputs": 2,
           "no_effect": 0,
           "overlay_keys": 3,
-          "new_pages": 18,
-          "new_sealed_bytes": 85892,
-          "verify_pages": 33,
-          "verify_bytes": 154834,
-          "root_hash": "35ab04b533759e852a525a97a1da8e93ff29da957b3c51e2ec8b77b34cd3efe0"
+          "new_pages": 19,
+          "new_sealed_bytes": 104982,
+          "verify_pages": 35,
+          "verify_bytes": 197750,
+          "root_hash": "6c6a79dccfb9139c131825b141d72235f7aaf5c707d92a4800782a90fc962136"
         },
         {
           "items": 10,
@@ -333,50 +333,50 @@
           "no_effect": 0,
           "overlay_keys": 16,
           "new_pages": 88,
-          "new_sealed_bytes": 502704,
+          "new_sealed_bytes": 447664,
           "verify_pages": 159,
-          "verify_bytes": 926830,
-          "root_hash": "25d3f1d70f4173d38ac7313ce4faccc47a42b27f241c802f7268d16f0a797754"
+          "verify_bytes": 826350,
+          "root_hash": "10e8f67b258b53bda1bb598c238333d11fd8a03d8bd0112784860fdbf1948833"
         },
         {
           "items": 100,
           "inputs": 131,
           "no_effect": 0,
           "overlay_keys": 182,
-          "new_pages": 802,
-          "new_sealed_bytes": 4393508,
-          "verify_pages": 1419,
-          "verify_bytes": 7965830,
-          "root_hash": "c6359a3269f747eefbf361c1e1489f74db0d8a166b848a446bec864d18a140d4"
+          "new_pages": 795,
+          "new_sealed_bytes": 4285670,
+          "verify_pages": 1400,
+          "verify_bytes": 7799216,
+          "root_hash": "17c92c54ff264839f571b17ca8a3d105522ea7eb23d26204f5502c0682988405"
         },
         {
           "items": 1000,
           "inputs": 1291,
           "no_effect": 2,
           "overlay_keys": 1705,
-          "new_pages": 6266,
-          "new_sealed_bytes": 33987380,
-          "verify_pages": 10826,
-          "verify_bytes": 60305556,
-          "root_hash": "fdae1dc0dbf36ef48a7cb9b1633f57256333a471c6b0b26252a40ef11fe3f975"
+          "new_pages": 6273,
+          "new_sealed_bytes": 34399282,
+          "verify_pages": 10825,
+          "verify_bytes": 60972290,
+          "root_hash": "477a3224254f4d245b08a2e6ee891e714fb3249d80d1cae5ecff2f66177dba36"
         },
         {
           "items": 10000,
           "inputs": 12713,
           "no_effect": 16,
           "overlay_keys": 17074,
-          "new_pages": 51115,
-          "new_sealed_bytes": 269470150,
-          "verify_pages": 85231,
-          "verify_bytes": 461553166,
-          "root_hash": "605a23559f9bc9bf18aa906beede2bc88bf2c43a40e25e2359b99a9c74d289d3"
+          "new_pages": 51004,
+          "new_sealed_bytes": 269404248,
+          "verify_pages": 84970,
+          "verify_bytes": 461402644,
+          "root_hash": "d87f52ff23135cb0bde1f484ab182a6aff43188130e1374cf6f3d263887b2174"
         }
       ],
-      "elapsed_secs": 987.221033599,
+      "elapsed_secs": 1076.863113711,
       "process": {
         "threads": 22,
-        "wall_sec": 988.09,
-        "rss_kib": 47437312
+        "wall_sec": 1077.84,
+        "rss_kib": 47441096
       }
     },
     {
@@ -390,45 +390,45 @@
       "verified": true,
       "node_entries": 1000000,
       "listing_entries": 999999,
-      "root_hash": "bc6c9f9ff24f1cad80ef250bd147cff69705dd640a252a921dd2224bc9e96f4a",
+      "root_hash": "4152b15b7088e062201a195a602760bbc0320bbdbda5644f2ce951114d068116",
       "by_map": {
         "node": {
-          "pages": 96916,
-          "entries": 999993,
-          "pages_shrunk": 96878,
-          "v1_sealed_bytes": 389882152,
-          "compact_sealed_bytes": 302553832
+          "pages": 96897,
+          "entries": 999999,
+          "pages_shrunk": 96856,
+          "v1_sealed_bytes": 389872850,
+          "compact_sealed_bytes": 302546354
         },
         "listing": {
-          "pages": 15600,
-          "entries": 999917,
-          "pages_shrunk": 15600,
-          "v1_sealed_bytes": 64782560,
-          "compact_sealed_bytes": 39021024
+          "pages": 15439,
+          "entries": 999983,
+          "pages_shrunk": 15439,
+          "v1_sealed_bytes": 64757806,
+          "compact_sealed_bytes": 38991118
         },
         "mixed": {
           "pages": 1,
-          "entries": 89,
+          "entries": 17,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 8210,
-          "compact_sealed_bytes": 5394
+          "v1_sealed_bytes": 1426,
+          "compact_sealed_bytes": 1106
         },
         "branch": {
-          "pages": 4336,
-          "entries": 116852,
-          "pages_shrunk": 1319,
-          "v1_sealed_bytes": 17992576,
-          "compact_sealed_bytes": 17627840
+          "pages": 4348,
+          "entries": 116684,
+          "pages_shrunk": 1240,
+          "v1_sealed_bytes": 17951032,
+          "compact_sealed_bytes": 17602104
         }
       },
       "total": {
-        "pages": 116853,
-        "entries": 2116851,
-        "pages_shrunk": 113798,
-        "v1_sealed_bytes": 472665498,
-        "compact_sealed_bytes": 359208090
+        "pages": 116685,
+        "entries": 2116683,
+        "pages_shrunk": 113536,
+        "v1_sealed_bytes": 472583114,
+        "compact_sealed_bytes": 359140682
       },
-      "saved_bytes_per_node": 113.457408,
+      "saved_bytes_per_node": 113.442432,
       "changes": [
         {
           "items": 1,
@@ -436,72 +436,72 @@
           "no_effect": 0,
           "overlay_keys": 1,
           "new_pages": 5,
-          "new_sealed_bytes": 26490,
+          "new_sealed_bytes": 22106,
           "verify_pages": 9,
-          "verify_bytes": 50978,
-          "root_hash": "ac24878c838eb33a45ca02ba361289eb2bd596fc413b78c44140cf20b5c6cf67"
+          "verify_bytes": 34466,
+          "root_hash": "1a2658b5858c6fa21e802a4afbbfba744608e32f870d57f5c667e4688976804c"
         },
         {
           "items": 2,
           "inputs": 3,
           "no_effect": 0,
           "overlay_keys": 3,
-          "new_pages": 12,
-          "new_sealed_bytes": 58232,
-          "verify_pages": 21,
-          "verify_bytes": 106106,
-          "root_hash": "f06f514a74b2750a952e8854ebb3c571f2f5a49d21cf3e644ef4a153ecbcf117"
+          "new_pages": 13,
+          "new_sealed_bytes": 74730,
+          "verify_pages": 23,
+          "verify_bytes": 125598,
+          "root_hash": "476f12014266c4d87b3a256f2d966743c367f8f0c170d6011d2e871d7d841b34"
         },
         {
           "items": 10,
           "inputs": 13,
           "no_effect": 0,
           "overlay_keys": 13,
-          "new_pages": 43,
-          "new_sealed_bytes": 217894,
-          "verify_pages": 73,
-          "verify_bytes": 389730,
-          "root_hash": "d8e6fd269b5e1ced7d7750ddaf403fe4a4b8156e78c4ea4a32518fc94c843fdb"
+          "new_pages": 41,
+          "new_sealed_bytes": 271522,
+          "verify_pages": 69,
+          "verify_bytes": 462426,
+          "root_hash": "015b9429a8ba961a3e9ad97bc7bc97bc66c7badd0262205c314d39ddcdc722e1"
         },
         {
           "items": 100,
           "inputs": 124,
           "no_effect": 0,
           "overlay_keys": 137,
-          "new_pages": 353,
-          "new_sealed_bytes": 1779346,
-          "verify_pages": 565,
-          "verify_bytes": 2974042,
-          "root_hash": "d8a83a08f3d1283b7048126b8fa43a4163a619b5d1cba8c3506af445ac67ae20"
+          "new_pages": 365,
+          "new_sealed_bytes": 1952138,
+          "verify_pages": 592,
+          "verify_bytes": 3218048,
+          "root_hash": "aa2f2e04abfb14d3a52ac59520c63774fe5029bf03d592da4579cc352718d8b6"
         },
         {
           "items": 1000,
           "inputs": 1198,
           "no_effect": 0,
           "overlay_keys": 1343,
-          "new_pages": 2562,
-          "new_sealed_bytes": 12264324,
-          "verify_pages": 3780,
-          "verify_bytes": 18880200,
-          "root_hash": "a69e4a5521bf8cd1a5ed19a1a702fe3efae5e7e0e6b1f0add09c8f884464d6fc"
+          "new_pages": 2555,
+          "new_sealed_bytes": 12156134,
+          "verify_pages": 3765,
+          "verify_bytes": 18606394,
+          "root_hash": "145905d3c4cf1c31f865afa97275bd6ba9dc9b4df590402a3a9b858c97466d0f"
         },
         {
           "items": 10000,
           "inputs": 12034,
           "no_effect": 0,
           "overlay_keys": 13492,
-          "new_pages": 16183,
-          "new_sealed_bytes": 68191166,
-          "verify_pages": 19954,
-          "verify_bytes": 84621380,
-          "root_hash": "1003bb980785740673668e1d6e5cecb33cc8845359970b922021e6abeea9d027"
+          "new_pages": 16155,
+          "new_sealed_bytes": 68696678,
+          "verify_pages": 19879,
+          "verify_bytes": 84977918,
+          "root_hash": "7a5bbfbb00971115e90da22ef4de5a4667cab778b43b1f97f649fd410a116af3"
         }
       ],
-      "elapsed_secs": 8.490475119,
+      "elapsed_secs": 8.115738358,
       "process": {
         "threads": 8,
-        "wall_sec": 8.68,
-        "rss_kib": 919036
+        "wall_sec": 8.17,
+        "rss_kib": 912948
       }
     }
   ]

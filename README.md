@@ -120,7 +120,7 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh storage --shape drive --nodes 1e6 --verify` | Builds a million-node tree, seals every page and checks the recovered bytes. |
 | `./drive.sh storage --shape drive --nodes 1e6 --verify --changes 10,100,1000` | Measures extra encrypted pages for a second checkpoint. Temporarily stores the original tree and index. |
 
-A one-billion-node synthetic Drive tree used **282.66 GiB** of compact encrypted checkpoint pages, down from **336.72 GiB**. That includes directory entries, folders and retained deleted nodes. Keeping the original checkpoint and a second one after 1,000 mixed operations added **32.41 MiB** of encrypted pages. File contents, manifests and additional history are separate. The [storage report](docs/impl/drive-storage.md) explains the cost per node and includes reproducible commands and raw measurements.
+A one-billion-node synthetic Drive tree used **282.66 GiB** of compact encrypted checkpoint pages, down from **336.72 GiB**. That includes directory entries, folders and retained deleted nodes. Keeping the original checkpoint and a second one after 1,000 mixed operations added **32.81 MiB** of encrypted pages. File contents, manifests and additional history are separate. The [storage report](docs/impl/drive-storage.md) explains the cost per node and includes reproducible commands and raw measurements.
 
 ## Source map
 

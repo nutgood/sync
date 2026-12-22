@@ -14,46 +14,46 @@
       "verified": true,
       "node_entries": 1000000,
       "listing_entries": 969802,
-      "root_hash": "0ecf6337f528be76fd2c9edf4f2f645ca74789b0094583b24d1666c974c54b2a",
+      "root_hash": "b02f736a73bbd422a14107ed42194c253939d0f1c1b5f03048aa58a2f8a59ed3",
       "by_map": {
         "node": {
-          "pages": 71870,
-          "entries": 999993,
-          "pages_shrunk": 69027,
-          "v1_sealed_bytes": 293242588,
-          "compact_sealed_bytes": 257544860
+          "pages": 71788,
+          "entries": 999999,
+          "pages_shrunk": 68790,
+          "v1_sealed_bytes": 293238168,
+          "compact_sealed_bytes": 257451032
         },
         "listing": {
-          "pages": 13121,
-          "entries": 969721,
-          "pages_shrunk": 13121,
-          "v1_sealed_bytes": 54735890,
-          "compact_sealed_bytes": 29487794
+          "pages": 13234,
+          "entries": 969774,
+          "pages_shrunk": 13233,
+          "v1_sealed_bytes": 54733060,
+          "compact_sealed_bytes": 29511300
         },
         "mixed": {
           "pages": 1,
-          "entries": 88,
+          "entries": 29,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 6162,
-          "compact_sealed_bytes": 4114
+          "v1_sealed_bytes": 1938,
+          "compact_sealed_bytes": 1298
         },
         "branch": {
-          "pages": 3264,
-          "entries": 88255,
-          "pages_shrunk": 1191,
-          "v1_sealed_bytes": 13533152,
-          "compact_sealed_bytes": 13113696
+          "pages": 3346,
+          "entries": 88368,
+          "pages_shrunk": 1142,
+          "v1_sealed_bytes": 13545908,
+          "compact_sealed_bytes": 13140852
         }
       },
       "total": {
-        "pages": 88256,
-        "entries": 2058057,
-        "pages_shrunk": 83340,
-        "v1_sealed_bytes": 361517792,
-        "compact_sealed_bytes": 300150464
+        "pages": 88369,
+        "entries": 2058170,
+        "pages_shrunk": 83166,
+        "v1_sealed_bytes": 361519074,
+        "compact_sealed_bytes": 300104482
       },
-      "saved_bytes_per_node": 61.367328,
-      "elapsed_secs": 0.77251669
+      "saved_bytes_per_node": 61.414592,
+      "elapsed_secs": 0.783581853
     },
     {
       "shape": "drive",
@@ -66,50 +66,50 @@
       "verified": true,
       "node_entries": 1000000000,
       "listing_entries": 970005141,
-      "root_hash": "3f1d0d48fc7b904f5ae50047fba9aa7916724a74a91067e48559440430b7d747",
+      "root_hash": "ee8bc5394195ca65a67b7ae6017ecaf1f482fcc293d5e1109ce501c64cb76c51",
       "by_map": {
         "node": {
-          "pages": 72086632,
-          "entries": 999999997,
-          "pages_shrunk": 68920888,
-          "v1_sealed_bytes": 293226954256,
-          "compact_sealed_bytes": 261059047696
+          "pages": 72081148,
+          "entries": 999999998,
+          "pages_shrunk": 68913775,
+          "v1_sealed_bytes": 293226465080,
+          "compact_sealed_bytes": 261058778904
         },
         "listing": {
-          "pages": 13125178,
-          "entries": 970005060,
-          "pages_shrunk": 13125178,
-          "v1_sealed_bytes": 54760153044,
-          "compact_sealed_bytes": 29388062964
+          "pages": 13125270,
+          "entries": 970005113,
+          "pages_shrunk": 13125270,
+          "v1_sealed_bytes": 54761019660,
+          "compact_sealed_bytes": 29387990316
         },
         "mixed": {
           "pages": 1,
-          "entries": 84,
+          "entries": 30,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 5394,
-          "compact_sealed_bytes": 3346
+          "v1_sealed_bytes": 2194,
+          "compact_sealed_bytes": 1490
         },
         "branch": {
-          "pages": 3261116,
-          "entries": 88472926,
-          "pages_shrunk": 1546661,
-          "v1_sealed_bytes": 13561183800,
-          "compact_sealed_bytes": 13054159928
+          "pages": 3261487,
+          "entries": 88467905,
+          "pages_shrunk": 1545805,
+          "v1_sealed_bytes": 13560427918,
+          "compact_sealed_bytes": 13053397134
         }
       },
       "total": {
-        "pages": 88472927,
-        "entries": 2058478067,
-        "pages_shrunk": 83592728,
-        "v1_sealed_bytes": 361548296494,
-        "compact_sealed_bytes": 303501273934
+        "pages": 88467906,
+        "entries": 2058473046,
+        "pages_shrunk": 83584851,
+        "v1_sealed_bytes": 361547914852,
+        "compact_sealed_bytes": 303500167844
       },
-      "saved_bytes_per_node": 58.04702256,
-      "elapsed_secs": 789.407308906,
+      "saved_bytes_per_node": 58.047747008,
+      "elapsed_secs": 882.872707444,
       "process": {
         "threads": 24,
-        "rss_kib": 43451332,
-        "wall_sec": 790.07
+        "wall_sec": 884.04,
+        "rss_kib": 43435544
       }
     },
     {
@@ -123,46 +123,46 @@
       "verified": true,
       "node_entries": 1000000,
       "listing_entries": 999999,
-      "root_hash": "bc6c9f9ff24f1cad80ef250bd147cff69705dd640a252a921dd2224bc9e96f4a",
+      "root_hash": "4152b15b7088e062201a195a602760bbc0320bbdbda5644f2ce951114d068116",
       "by_map": {
         "node": {
-          "pages": 96916,
-          "entries": 999993,
-          "pages_shrunk": 96878,
-          "v1_sealed_bytes": 389882152,
-          "compact_sealed_bytes": 302553832
+          "pages": 96897,
+          "entries": 999999,
+          "pages_shrunk": 96856,
+          "v1_sealed_bytes": 389872850,
+          "compact_sealed_bytes": 302546354
         },
         "listing": {
-          "pages": 15600,
-          "entries": 999917,
-          "pages_shrunk": 15600,
-          "v1_sealed_bytes": 64782560,
-          "compact_sealed_bytes": 39021024
+          "pages": 15439,
+          "entries": 999983,
+          "pages_shrunk": 15439,
+          "v1_sealed_bytes": 64757806,
+          "compact_sealed_bytes": 38991118
         },
         "mixed": {
           "pages": 1,
-          "entries": 89,
+          "entries": 17,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 8210,
-          "compact_sealed_bytes": 5394
+          "v1_sealed_bytes": 1426,
+          "compact_sealed_bytes": 1106
         },
         "branch": {
-          "pages": 4336,
-          "entries": 116852,
-          "pages_shrunk": 1319,
-          "v1_sealed_bytes": 17992576,
-          "compact_sealed_bytes": 17627840
+          "pages": 4348,
+          "entries": 116684,
+          "pages_shrunk": 1240,
+          "v1_sealed_bytes": 17951032,
+          "compact_sealed_bytes": 17602104
         }
       },
       "total": {
-        "pages": 116853,
-        "entries": 2116851,
-        "pages_shrunk": 113798,
-        "v1_sealed_bytes": 472665498,
-        "compact_sealed_bytes": 359208090
+        "pages": 116685,
+        "entries": 2116683,
+        "pages_shrunk": 113536,
+        "v1_sealed_bytes": 472583114,
+        "compact_sealed_bytes": 359140682
       },
-      "saved_bytes_per_node": 113.457408,
-      "elapsed_secs": 1.036318895
+      "saved_bytes_per_node": 113.442432,
+      "elapsed_secs": 1.043477581
     },
     {
       "shape": "music",
@@ -175,50 +175,50 @@
       "verified": true,
       "node_entries": 1000000000,
       "listing_entries": 999999999,
-      "root_hash": "3e49ad79b6a990f963f5aadeaa4c56613052ee87cb5199bb72157fb4bf8a7fdc",
+      "root_hash": "3920a58e29c7824d0564f413ed1db2975f15053998b3eb4b5c08be78ba35f01a",
       "by_map": {
         "node": {
-          "pages": 97913255,
-          "entries": 999999997,
-          "pages_shrunk": 97889124,
-          "v1_sealed_bytes": 394345732734,
-          "compact_sealed_bytes": 305705767614
+          "pages": 97909630,
+          "entries": 999999998,
+          "pages_shrunk": 97885384,
+          "v1_sealed_bytes": 394345971292,
+          "compact_sealed_bytes": 305708716956
         },
         "listing": {
-          "pages": 15561985,
-          "entries": 999999965,
-          "pages_shrunk": 15561984,
-          "v1_sealed_bytes": 64860839922,
-          "compact_sealed_bytes": 38907291698
+          "pages": 15566799,
+          "entries": 999999990,
+          "pages_shrunk": 15566799,
+          "v1_sealed_bytes": 64861437950,
+          "compact_sealed_bytes": 38908462638
         },
         "mixed": {
           "pages": 1,
-          "entries": 37,
+          "entries": 11,
           "pages_shrunk": 1,
-          "v1_sealed_bytes": 3218,
-          "compact_sealed_bytes": 2194
+          "v1_sealed_bytes": 1490,
+          "compact_sealed_bytes": 1170
         },
         "branch": {
-          "pages": 4350303,
-          "entries": 117825543,
-          "pages_shrunk": 1865879,
-          "v1_sealed_bytes": 18135609006,
-          "compact_sealed_bytes": 17630121838
+          "pages": 4350595,
+          "entries": 117827024,
+          "pages_shrunk": 1866461,
+          "v1_sealed_bytes": 18136023030,
+          "compact_sealed_bytes": 17630370038
         }
       },
       "total": {
-        "pages": 117825544,
-        "entries": 2117825542,
-        "pages_shrunk": 115316988,
-        "v1_sealed_bytes": 477342184880,
-        "compact_sealed_bytes": 362243183344
+        "pages": 117827025,
+        "entries": 2117827023,
+        "pages_shrunk": 115318645,
+        "v1_sealed_bytes": 477343433762,
+        "compact_sealed_bytes": 362247550802
       },
-      "saved_bytes_per_node": 115.099001536,
-      "elapsed_secs": 1251.432162121,
+      "saved_bytes_per_node": 115.09588296,
+      "elapsed_secs": 1445.397842574,
       "process": {
         "threads": 24,
-        "rss_kib": 52539708,
-        "wall_sec": 1253.018
+        "wall_sec": 1446.66,
+        "rss_kib": 52490780
       }
     }
   ]
