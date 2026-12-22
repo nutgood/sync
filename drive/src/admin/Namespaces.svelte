@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Boxes, Search } from "@lucide/svelte";
-  import { readable } from "../common";
+  import { binarySize } from "../common";
   import type { Summary } from "./api";
 
   let {summary}:{summary:Summary}=$props();
@@ -24,8 +24,8 @@
           </div></td>
           <td>{#if ns.people}<a class="op-link" href={"#users/"+name}>{ns.people} {ns.people===1?"user":"users"}</a>{:else}0{/if}</td>
           <td>{#if ns.services}<a class="op-link" href={"#services/"+name}>{ns.services} {ns.services===1?"service":"services"}</a>{:else}0{/if}</td>
-          <td>{ns.spaces}</td><td>{readable(ns.used)}</td><td>{readable(ns.reserved)}</td>
-          <td>{ns.metered?"Account quota":"Unmetered"}{#if ns.cap!==null}<p>{readable(ns.cap)} limit</p>{/if}</td>
+          <td>{ns.spaces}</td><td>{binarySize(ns.used)}</td><td>{binarySize(ns.reserved)}</td>
+          <td>{ns.metered?"Account quota":"Unmetered"}{#if ns.cap!==null}<p>{binarySize(ns.cap)} limit</p>{/if}</td>
         </tr>
       {/each}
     </tbody>

@@ -1,4 +1,4 @@
-import { readable } from "../common";
+import { binarySize } from "../common";
 
 export type Section = "overview" | "users" | "services" | "namespaces" | "invitations" | "audit" | "instance";
 export interface User {
@@ -32,6 +32,15 @@ export interface Host {
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
   workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
 }
+export interface StorageSample {
+  at:number;
+  volume:{total:number; available:number}|null;
+  database:
+    | {kind:"sqlite"; version:string; bytes:number}
+    | {kind:"postgres"; version:string; bytes:number|null; writable:boolean; tls:string|null;
+        poolOpen:number; poolIdle:number}
+    | null;
+}
 export interface Summary {
   at:number; namespaces:Record<string,Namespace>; largest:User[]; audit:Audit[]; host:Host;
   totals:{people:number; services:number; suspended:number; sessions:number; spaces:number; used:number; reserved:number; stored:number; namespaces:number};
@@ -58,7 +67,7 @@ export const percent = (n:number,limit:number) => limit>0 ? Math.min(100,Math.ro
 export const palette = ["#315ddf","#10a28a","#835cd8","#d98a28","#508fbf","#cc6083"];
 export function describe(event:Audit) {
   const quota=event.action==="Changed quota" && /^(\d+) bytes$/.exec(event.detail);
-  return quota ? readable(Number(quota[1]))+" storage limit" : event.detail;
+  return quota ? binarySize(Number(quota[1]))+" storage limit" : event.detail;
 }
 export function initials(value:string) {
   const parts=value.split("@",1)[0].split(/[\s_.-]+/u).filter(Boolean);

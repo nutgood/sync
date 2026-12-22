@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { credentials, diagnose, expect, Instance, register, test } from "./fixtures";
 import { action, add, button, field, heading, newFolder, screenshot, sync } from "./actions";
-import type { Detail, Summary, UserPage } from "../src/admin/api";
+import type { Detail, StorageSample, Summary, UserPage } from "../src/admin/api";
 
 const auth = (token:string) => ({Authorization:"Bearer "+token});
 function instance() {
@@ -37,6 +37,7 @@ test("admin is opt-in and the public probes expose no account data",async ({driv
   }
   expect((await request.post(drive.origin+"/admin/api/login")).status()).toBe(404);
   expect((await request.get(drive.origin+"/admin/api/summary")).status()).toBe(404);
+  expect((await request.get(drive.origin+"/admin/api/storage")).status()).toBe(404);
 });
 
 test("operator login is separate, short lived, origin pinned and revocable",async({request,page})=>{
@@ -44,7 +45,7 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
   try{
     await drive.start();
     const api=drive.origin+"/admin/api";
-    for (const path of ["/summary","/users","/invitations","/audit"]) {
+    for (const path of ["/summary","/storage","/users","/invitations","/audit"]) {
       expect((await request.get(api+path)).status()).toBe(401);
       expect((await request.get(api+path,{headers:auth(key)})).status()).toBe(401);
     }
@@ -57,7 +58,30 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     const summary:Summary=await res.json();
     expect(summary.totals.people).toBe(0);
     expect(summary.host.backend).toBe("SQLite");
+    const storage=await request.get(api+"/storage",{headers});
+    expect(storage.headers()["cache-control"]).toBe("no-store");
+    const sample:StorageSample=await storage.json();
+    expect(sample.database?.kind).toBe("sqlite");
+    expect(sample.database?.bytes).toBeGreaterThan(0);
+    expect(sample.volume?.available).toBeGreaterThan(0);
+    expect(sample.volume!.total).toBeGreaterThanOrEqual(sample.volume!.available);
+    expect(JSON.stringify(sample).includes(drive.data)).toBe(false);
     await admin(page,drive,key);
+    await page.getByRole("navigation").getByRole("link",{name:"Instance"}).click();
+    await expect(page.getByText(/^SQLite 3\./)).toBeVisible();
+    const bar=page.getByRole("progressbar",{name:"Space available to Drive"});
+    await expect(bar).toBeVisible();
+    await page.route("**/admin/api/storage",route=>route.fulfill({json:{at:Date.now(),database:null,volume:sample.volume}}),{times:1});
+    await button(page,"Refresh data").click();
+    await expect(page.getByText(/Database details unavailable/)).toBeVisible();
+    await expect(bar).toBeVisible();
+    await page.route("**/admin/api/storage",route=>route.fulfill({status:503,json:{error:"Unavailable"}}),{times:1});
+    await button(page,"Refresh data").click();
+    await expect(page.getByText(/Volume details unavailable/)).toBeVisible();
+    await expect(bar).toHaveCount(0);
+    await button(page,"Refresh data").click();
+    await expect(bar).toBeVisible();
+    await expect(page.getByText(/^SQLite 3\./)).toBeVisible();
     const persisted=await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage,document.cookie]));
     expect(persisted.includes(key)).toBe(false);
     await page.reload();
@@ -147,7 +171,7 @@ test("admin manages per-user namespaces, quotas, invitations, services and devic
     await button(page,"Edit quota").click();
     await field(page,"Use the plan quota").uncheck();
     await field(page,"Storage limit").fill("2");
-    await page.getByRole("combobox",{name:"Unit",exact:true}).selectOption({label:"MB"});
+    await page.getByRole("combobox",{name:"Unit",exact:true}).selectOption({label:"MiB"});
     await button(page,"Save quota").click();
     await expect(page.getByText(/Custom quota/)).toBeVisible();
     await expect(page.getByRole("table",{name:"Account namespaces"})).toContainText("org.fsync.drive");
@@ -200,7 +224,19 @@ test("admin manages per-user namespaces, quotas, invitations, services and devic
     await screenshot(page,"admin-audit");
     await nav.getByRole("link",{name:"Instance"}).click();
     await expect(page.getByText("Ready",{exact:true})).toBeVisible();
-    await expect(page.getByText(process.env.DRIVE_TEST_ADMIN_URL_FILE?/PostgreSQL/:/SQLite/).last()).toBeVisible();
+    const postgres=!!process.env.DRIVE_TEST_ADMIN_URL_FILE;
+    await expect(page.getByText(postgres?/^PostgreSQL \d+\./:/^SQLite 3\./)).toBeVisible();
+    await expect(page.getByRole("progressbar",{name:"Space available to Drive"})).toBeVisible();
+    if (postgres) {
+      await expect(page.getByText("Writable",{exact:true})).toBeVisible();
+      await expect(page.getByText(/open · \d+ idle · \d+ max/)).toBeVisible();
+    }
+    if (process.env.DRIVE_SCREENSHOTS) await expect(page.locator(".op-toast")).toHaveCount(0);
+    await screenshot(page,"admin-instance");
+    await page.setViewportSize({width:390,height:844});
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    await screenshot(page,"admin-instance-mobile");
+    await page.setViewportSize({width:1440,height:920});
     await button(page,"Sign out").click();
     await expect(heading(page,"Administrator sign-in")).toBeVisible();
   } finally {

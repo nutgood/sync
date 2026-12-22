@@ -171,7 +171,7 @@
             {:else if section==="audit"}
               <AuditLog {api} {summary}/>
             {:else if section==="instance"}
-              <Instance {summary}/>
+              <Instance {api} {summary}/>
             {/if}
           {/key}
         {:else if busy}<div class="op-loading"><Spinner/>Reading server data…</div>{/if}

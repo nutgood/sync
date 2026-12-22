@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 fsync-server.workspace = true
+fs4 = { version = "1.1.1", default-features = false }
 fsync-crypto.workspace = true
 argon2.workspace = true
 axum.workspace = true

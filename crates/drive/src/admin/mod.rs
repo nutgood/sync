@@ -79,6 +79,7 @@ struct Admin {
     limiter: RateLimiter,
     sessions: Mutex<HashMap<Id, Session>>,
     directory: directory::Cache,
+    storage_checks: Arc<tokio::sync::Semaphore>,
     started: Ms,
 }
 struct Session {
@@ -111,11 +112,13 @@ pub fn router(state: &AppState, key: blake3::Hash, config: Value) -> Router {
         limiter: RateLimiter::new(&Default::default(), state.clock.clone()),
         sessions: Mutex::new(HashMap::new()),
         directory: directory::Cache::default(),
+        storage_checks: Arc::new(tokio::sync::Semaphore::new(2)),
         started: state.now_ms(),
     });
     let protected = Router::new()
         .route("/session", delete(logout))
         .route("/summary", get(directory::summary))
+        .route("/storage", get(storage))
         .route("/users", get(directory::list))
         .route("/users/{id}", get(directory::detail).patch(actions::update))
         .route("/invitations", get(actions::invites).post(actions::invite))
@@ -205,6 +208,30 @@ async fn authorize(State(admin): State<Service>, mut req: Request, next: Next) -
     req.headers_mut().remove(header::AUTHORIZATION);
     req.extensions_mut().insert(operator);
     Ok(next.run(req).await)
+}
+
+// Query storage only when the operator opens Instance. No recursive walk of
+// encrypted objects or database catalog access on the normal request path.
+async fn storage(State(admin): State<Service>) -> Reply {
+    let permit = admin
+        .storage_checks
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| UNAVAILABLE)?;
+    let sample = tokio::task::spawn_blocking(move || {
+        // Keep the permit until the blocking work finishes, even on timeout.
+        let _permit = permit;
+        let volume = fs4::statvfs(admin.state.cfg.blobs_dir())
+            .ok()
+            .filter(|v| v.total_space() > 0)
+            .map(|v| json!({"total":v.total_space(),"available":v.available_space()}));
+        let database = admin.state.meta.stats().ok().flatten();
+        Json(json!({"database":database, "volume":volume, "at":admin.state.now_ms()}))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), sample)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)
 }
 
 async fn logout(

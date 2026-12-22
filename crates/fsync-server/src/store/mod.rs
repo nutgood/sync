@@ -329,8 +329,40 @@ pub type ReadFn<'a> = dyn FnMut(&mut dyn ReadTx) -> Result<(), StoreError> + 'a;
 /// Closure type of a write transaction.
 pub type WriteFn<'a> = dyn FnMut(&mut dyn WriteTx) -> Result<(), StoreError> + 'a;
 
+/// Live operator measurements. Avoid identifying information such as database
+/// names, server addresses, paths and connection strings.
+#[derive(Debug, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum StoreStats {
+    Sqlite {
+        version: &'static str,
+        /// Logical main database size, including pages currently in the WAL.
+        bytes: u64,
+    },
+    Postgres {
+        version: String,
+        /// Total size of the connected database, if the role can inspect it.
+        bytes: Option<u64>,
+        /// The sampled connection's transaction mode, without a test write.
+        writable: bool,
+        /// Negotiated TLS version, "off" or unknown when statistics are restricted.
+        tls: Option<String>,
+        pool_open: u32,
+        pool_idle: u32,
+    },
+}
+
 /// A transactional ordered key-value store (spec 3.1, server.md S-3.1).
 pub trait MetaStore: Send + Sync + 'static {
+    /// Best-effort diagnostics for authenticated operators on a blocking thread.
+    fn stats(&self) -> Result<Option<StoreStats>, StoreError> {
+        Ok(None)
+    }
+
     /// One serializable read-only transaction (a consistent snapshot). If any operation
     /// in it returned `Conflict`, returns `Conflict` whatever `f` returned.
     fn read(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError>;

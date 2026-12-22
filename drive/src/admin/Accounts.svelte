@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Bot, ChevronLeft, ChevronRight, MailPlus, Search, Users } from "@lucide/svelte";
-  import { readable, short } from "../common";
+  import { binarySize, short } from "../common";
   import { count, errorText, status, timestamp, type AdminApi, type Summary, type UserPage } from "./api";
   import Avatar from "./Avatar.svelte";
   import Button from "../ui/Button.svelte";
@@ -65,7 +65,7 @@
               <td><span class={["op-status",{good:status(u)==="Active",warn:status(u).includes("uspended")}]}>{status(u)}</span></td>
               <td>
                 {#if services}{#if u.owner}<a class="op-link" href={"#users/"+u.owner}>{short(u.owner)}</a>{/if}
-                {:else}<div class="op-meter"><strong>{readable(u.used)}</strong> / {readable(u.quota)}<progress max={Math.max(1,u.quota)} value={u.used} aria-label={u.name+" quota"}></progress></div>{/if}
+                {:else}<div class="op-meter"><strong>{binarySize(u.used)}</strong> / {binarySize(u.quota)}<progress max={Math.max(1,u.quota)} value={u.used} aria-label={u.name+" quota"}></progress></div>{/if}
               </td>
               <td>{u.namespaces}</td><td>{timestamp(u.lastSeen)}</td>
               <td><a class="op-open" href={"#"+section+"/"+u.id} aria-label={"Details for "+u.name}><ChevronRight size={17}/></a></td>

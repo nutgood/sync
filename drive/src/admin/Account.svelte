@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowLeft, Ban, Bot, Boxes, ChevronRight, HardDrive, KeyRound, Laptop, LogOut, ShieldCheck, SlidersHorizontal } from "@lucide/svelte";
-  import { readable, short } from "../common";
+  import { binarySize, short } from "../common";
   import { errorText, percent, status, timestamp, type Change, type Controls, type Detail, type Section } from "./api";
   import Button from "../ui/Button.svelte";
   import CopyButton from "../ui/CopyButton.svelte";
@@ -19,7 +19,7 @@
   let isDefault=$state(true);
   let quota=$state<number|undefined>();
   let unit=$state(1024**3);
-  const choices=[{name:"MB",size:1024**2},{name:"GB",size:1024**3},{name:"TB",size:1024**4}] as const;
+  const choices=[{name:"MiB",size:1024**2},{name:"GiB",size:1024**3},{name:"TiB",size:1024**4}] as const;
   const desired=$derived(isDefault ? (data?.user.planQuota??0) : Math.round((quota??0)*unit));
   const person=$derived(data?.user.kind==="person");
   const locked=$derived(data?.user.revoked||data?.user.status==="reset");
@@ -93,18 +93,18 @@
         <Button icon={SlidersHorizontal} class="small" disabled={locked} onclick={editQuota}>Edit quota</Button>
       </div>
       <div class="op-quota">
-        <div class="op-flex"><div><strong>{readable(u.used)}</strong><span> of {readable(u.quota)}</span></div>
+        <div class="op-flex"><div><strong>{binarySize(u.used)}</strong><span> of {binarySize(u.quota)}</span></div>
           <span>{percent(u.used,u.quota)}% used</span>
         </div>
         <progress class={{over:u.used>=u.quota}} value={u.used} max={Math.max(u.quota,1)} aria-label="Storage quota"></progress>
-        <div class="op-flex"><span>{u.plan} plan · {u.customQuota?"Custom quota":"Plan quota"}</span><span>{readable(u.reserved)} reserved · {readable(u.stored)} total stored</span></div>
+        <div class="op-flex"><span>{u.plan} plan · {u.customQuota?"Custom quota":"Plan quota"}</span><span>{binarySize(u.reserved)} reserved · {binarySize(u.stored)} total stored</span></div>
         {#if u.used+u.reserved>=u.quota}<p class="op-warning">At or above quota. New writes may be blocked.</p>{/if}
         {#if summary.host.plans.length>1}
           <label>Storage plan<select value={u.plan} disabled={locked} onchange={e=>{
             const name=e.currentTarget.value;
             e.currentTarget.value=u.plan;
             if (name!==u.plan) prompt={title:"Change plan",description:"Apply the "+name+" plan. A custom quota takes precedence.",confirm:"Change plan",change:{action:"plan",name}};
-          }}>{#each summary.host.plans as plan}<option value={plan.name}>{plan.name} · {readable(plan.quota)}</option>{/each}</select></label>
+          }}>{#each summary.host.plans as plan}<option value={plan.name}>{plan.name} · {binarySize(plan.quota)}</option>{/each}</select></label>
         {/if}
       </div>
     </section>
@@ -118,8 +118,8 @@
         <tbody>{#each data.namespaces as item (item.name)}
           <tr><td><a class="op-link" href={"#"+(person?"users":"services")+"/"+item.name}>{item.name}</a>
             <p>{item.metered?"Account quota":"Unmetered"}{item.verified?" · Verified":""}</p></td>
-            <td>{item.owned}</td><td>{item.shared}</td><td>{readable(item.used)}</td><td>{readable(item.reserved)}</td>
-            <td>{item.limit===null?"—":readable(item.limit)}</td>
+            <td>{item.owned}</td><td>{item.shared}</td><td>{binarySize(item.used)}</td><td>{binarySize(item.reserved)}</td>
+            <td>{item.limit===null?"—":binarySize(item.limit)}</td>
           </tr>
         {/each}</tbody>
       </table></div>
@@ -135,7 +135,7 @@
           <thead><tr><th>Space</th><th>Role</th><th>Writer limit</th><th>Checkpoint</th><th>Expires</th></tr></thead>
           <tbody>{#each data.grants as grant (grant.space)}
             <tr><td><code title={grant.space}>{short(grant.space)}</code><p>{grant.namespace}</p></td><td>{grant.role}{grant.inherited?" · Inherited":""}</td>
-              <td>{readable(grant.limit)}</td><td>{grant.checkpoint?"Yes":"No"}</td><td>{timestamp(grant.expires)}</td></tr>
+              <td>{binarySize(grant.limit)}</td><td>{grant.checkpoint?"Yes":"No"}</td><td>{timestamp(grant.expires)}</td></tr>
           {/each}</tbody>
         </table></div>
       {:else}<div class="op-empty">No current grants.</div>{/if}
@@ -200,7 +200,7 @@
     </Modal>
   {:else if setting}
     <Modal title="Edit storage quota" onClose={close} busy={work}>
-      <p><strong><bdi>{u.name}</bdi></strong> currently uses {readable(u.used)}. The {u.plan} plan includes {readable(u.planQuota)}.</p>
+      <p><strong><bdi>{u.name}</bdi></strong> currently uses {binarySize(u.used)}. The {u.plan} plan includes {binarySize(u.planQuota)}.</p>
       <form class="op-form" onsubmit={e=>{e.preventDefault();void submit({action:"quota",bytes:isDefault?null:desired});}}>
         <label><input type="checkbox" bind:checked={isDefault} disabled={work}/>Use the plan quota</label>
         {#if !isDefault}

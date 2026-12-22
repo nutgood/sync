@@ -1,7 +1,15 @@
 import type { Entry, Id } from "./types";
 export function readable(bytes: number | null | undefined) {
+  return formatBytes(bytes, ["B", "KB", "MB", "GB", "TB", "PB"]);
+}
+
+// Operator-facing values use the same binary units as deployment settings.
+export function binarySize(bytes: number | null | undefined) {
+  return formatBytes(bytes, ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]);
+}
+
+function formatBytes(bytes: number | null | undefined, units: string[]) {
   if (bytes == null) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let i = 0;
   while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: i ? 1 : 0 }).format(bytes) + " " + units[i];

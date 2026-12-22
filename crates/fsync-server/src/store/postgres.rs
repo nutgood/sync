@@ -318,6 +318,48 @@ impl Drop for PostgresStore {
 }
 
 impl MetaStore for PostgresStore {
+    fn stats(&self) -> Result<Option<super::StoreStats>> {
+        // Sample the live connection before setting a read-only transaction.
+        // A read-only transaction would hide a writable primary.
+        let mut conn = self.get()?;
+        let status = conn
+            .query_one(
+                "SELECT current_setting('server_version_num')::int4,
+                    NOT (pg_is_in_recovery() OR current_setting('transaction_read_only')::boolean)",
+                &[],
+            )
+            .map_err(db_error)?;
+        let n: i32 = status.get(0);
+        let version = format!("{}.{}", n / 10000, n % 10000);
+        let writable = status.get(1);
+
+        // A managed service can restrict statistics. Keep reporting version
+        // and transaction mode even if one of the optional queries is denied.
+        let tls = conn
+            .query_one(
+                "SELECT CASE WHEN ssl THEN coalesce(version, 'TLS') WHEN NOT ssl THEN 'off' END
+             FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .ok()
+            .and_then(|row| row.get(0));
+        let bytes = conn
+            .query_one("SELECT pg_database_size(current_database())", &[])
+            .ok()
+            .and_then(|row| row.get::<_, Option<i64>>(0))
+            .and_then(|bytes| bytes.try_into().ok());
+        drop(conn);
+        let pool = self.pool.as_ref().expect("live pool").state();
+        Ok(Some(super::StoreStats::Postgres {
+            version,
+            bytes,
+            writable,
+            tls,
+            pool_open: pool.connections,
+            pool_idle: pool.idle_connections,
+        }))
+    }
+
     fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
         self.execute(true, |tx| f(tx))
     }

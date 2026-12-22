@@ -25,6 +25,9 @@ export class Instance {
     // identity provider, administrator credential or public origin.
     const env = Object.fromEntries(Object.entries(process.env)
       .filter(([key]) => !/^(DRIVE_|FSYNC_)/.test(key)));
+    if (this.environment.FSYNC_DATABASE_URL_FILE && process.env.DRIVE_TEST_DATABASE_CA_FILE) {
+      env.FSYNC_DATABASE_CA_FILE=process.env.DRIVE_TEST_DATABASE_CA_FILE;
+    }
     return { ...env, ...this.environment };
   }
 

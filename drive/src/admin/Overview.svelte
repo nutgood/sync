@@ -1,13 +1,13 @@
 <script lang="ts">
   import { ArrowRight, Boxes, ChevronRight, Database, HardDrive, Link2, MailPlus, Users } from "@lucide/svelte";
-  import { readable } from "../common";
+  import { binarySize } from "../common";
   import { count, palette, describe, timestamp, type Summary } from "./api";
   import Avatar from "./Avatar.svelte";
   let {summary}:{summary:Summary}=$props();
   const totals = $derived(summary.totals);
   const cards=$derived([
     {label:"Users",value:count(totals.people),note:count(totals.sessions)+" active session"+(totals.sessions===1?"":"s"),icon:Users,href:"#users"},
-    {label:"Storage used",value:readable(totals.stored),note:readable(totals.reserved)+" reserved",icon:HardDrive,href:"#namespaces"},
+    {label:"Storage used",value:binarySize(totals.stored),note:binarySize(totals.reserved)+" reserved",icon:HardDrive,href:"#namespaces"},
     {label:"Namespaces",value:count(totals.namespaces),note:count(totals.spaces)+" owned space"+(totals.spaces===1?"":"s"),icon:Boxes,href:"#namespaces"},
     {label:"Service accounts",value:count(totals.services),note:"Managed by users",icon:Link2,href:"#services"},
   ]);
@@ -51,17 +51,17 @@
               {#if slice.size}
                 <circle cx="60" cy="60" r="50" fill="none" stroke={slice.color} stroke-width="13" pathLength="100"
                   stroke-dasharray={slice.size+" "+(100-slice.size)} stroke-dashoffset={-slice.start} transform="rotate(-90 60 60)">
-                  <title>{slice.name} · {readable(slice.bytes)}</title>
+                  <title>{slice.name} · {binarySize(slice.bytes)}</title>
                 </circle>
               {/if}
             {/each}
           </svg>
-          <div><strong>{readable(totals.stored)}</strong><span>Total used</span></div>
+          <div><strong>{binarySize(totals.stored)}</strong><span>Total used</span></div>
         </div>
         <div class="op-legend">
           {#each slices as slice}
             <div><svg width="10" height="10" aria-hidden="true"><circle cx="5" cy="5" r="5" fill={slice.color}/></svg>
-              <span>{slice.name}</span><strong>{readable(slice.bytes)}</strong>
+              <span>{slice.name}</span><strong>{binarySize(slice.bytes)}</strong>
             </div>
           {/each}
         </div>
@@ -75,7 +75,7 @@
         <a href={"#users/"+user.id}>
           <Avatar {user}/>
           <div class="op-grow"><strong><bdi>{user.name}</bdi></strong><span>{user.namespaces} namespace{user.namespaces===1?"":"s"}</span></div>
-          <strong>{readable(user.stored)}</strong><ChevronRight size={15}/>
+          <strong>{binarySize(user.stored)}</strong><ChevronRight size={15}/>
         </a>
       {:else}<div class="op-empty"><Users size={25}/>Create a one-use invitation to get started.</div>{/each}
     </div>

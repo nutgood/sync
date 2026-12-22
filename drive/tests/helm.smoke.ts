@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { action, add, button, bytes, field, heading, open, screenshot, sync } from "./actions";
 import { credentials, expect, register, test } from "./fixtures";
 import { loopbackPort } from "./ports";
+import { checkStorage } from "./storage-probe";
 
 test("PostgreSQL 19 cold start, primary replacement, restore and Drive recovery", async ({browser,request}) => {
   const context = process.env.DRIVE_TEST_KIND_CONTEXT;
@@ -58,6 +59,8 @@ test("PostgreSQL 19 cold start, primary replacement, restore and Drive recovery"
       await expect.poll(online,{timeout:30_000}).toBe(true);
     }
     await connect("drive-sync");
+    const operatorKey=()=>inDrive("cat","/data/operator/token");
+    await checkStorage(request,origin,operatorKey(),true);
     const invite = inDrive("drive","--data","/data/sync","invite");
     expect(invite.startsWith(origin+"/#setup=")).toBe(true);
     const page = await browser.newPage();
@@ -76,6 +79,7 @@ test("PostgreSQL 19 cold start, primary replacement, restore and Drive recovery"
     kubectl("wait","--for=condition=Ready",cluster,"--timeout=5m");
     await expect.poll(online,{timeout:90_000}).toBe(true);
     expect(app()).toBe(original);
+    await checkStorage(request,origin,operatorKey(),true);
     await add(page,"After failover.txt","Recorded on the new primary.");
     await sync(page);
     await page.close();

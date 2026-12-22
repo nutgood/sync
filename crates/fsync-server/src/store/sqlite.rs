@@ -280,6 +280,27 @@ impl Drop for TxGuard<'_> {
 }
 
 impl MetaStore for SqliteStore {
+    fn stats(&self) -> Result<Option<super::StoreStats>, StoreError> {
+        let lease = self.take_reader();
+        let conn = lease
+            .conn
+            .as_ref()
+            .ok_or_else(|| StoreError::Backend("reader lease without connection".into()))?;
+        let bytes = conn
+            .query_row(
+                "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(map_err)?
+            .try_into()
+            .map_err(|_| StoreError::Backend("invalid database size".into()))?;
+        Ok(Some(super::StoreStats::Sqlite {
+            version: rusqlite::version(),
+            bytes,
+        }))
+    }
+
     fn read(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError> {
         let lease = self.take_reader();
         let Some(conn) = lease.conn.as_ref() else {

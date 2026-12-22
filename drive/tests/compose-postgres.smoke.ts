@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { action, add, button, bytes, field, heading, open, sync } from "./actions";
 import { credentials, expect, register, test } from "./fixtures";
 import { loopbackPort } from "./ports";
+import { checkStorage } from "./storage-probe";
 
 test("PostgreSQL 19, private admin rotation and a paired volume restore",async({browser,request})=>{
   const root=resolve("..");
@@ -40,7 +41,7 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
     up(source);
     const operator=key(source);
     expect(/^[a-f0-9]{64}$/.test(operator)).toBe(true);
-    expect(await admin(operator)).toBe(200);
+    await checkStorage(request,origin,operator,false);
     expect(compose(source,"exec","-T","drive","id","-u")).toBe("10001");
     compose(source,"exec","-T","drive","test","!","-r","/run/sync/postgres/password");
     const sql=(query:string)=>compose(source,"exec","-T","--user","postgres","postgres","psql","-XAtq","-d","sync","-c",query);
@@ -73,7 +74,7 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
     storage(target,"restore");
     up(target);
     expect(await admin(current)).toBe(401);
-    expect(await admin(key(target))).toBe(200);
+    await checkStorage(request,origin,key(target),false);
     const fresh=await browser.newPage();
     await fresh.goto(origin);
     await credentials(fresh,"casey",false);

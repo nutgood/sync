@@ -124,13 +124,15 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
     await launch(
       3,
       "Check the instance",
-      "The instance page confirms the storage backend, the identity provider and the invitation policy. The readiness check verifies both application stores.",
+      "The live check shows PostgreSQL nineteen is writable and how much room is left for files. The access panel shows the provider and invitation policy.",
       desk,
       async () => {
         await op("Instance");
         await expect(desk.getByText("Ready", { exact: true })).toBeVisible();
         await expect(desk.getByText("Dex", { exact: true })).toBeVisible();
-        await expect(desk.getByText(/PostgreSQL/).last()).toBeVisible();
+        await expect(desk.getByText(/^PostgreSQL 19\./)).toBeVisible();
+        await expect(desk.getByText("Writable", { exact: true })).toBeVisible();
+        await expect(desk.getByRole("progressbar", { name: "Space available to Drive" })).toBeVisible();
         await wait(1050);
       },
     );
@@ -493,7 +495,7 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
         await tap(desk, "Edit quota");
         await hit(field(desk, "Use the plan quota"));
         await field(desk, "Storage limit").fill("20");
-        await choose(desk, "Unit", "MB");
+        await choose(desk, "Unit", "MiB");
         await tap(desk, "Save quota");
         await expect(desk.getByText(/Custom quota/)).toBeVisible();
         await wait(760);

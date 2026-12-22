@@ -42,6 +42,8 @@ permission to create tables in each. Put each connection URL in its own
 private file, using [the server connection settings](../postgresql.md).
 Use absolute paths. The browser fixtures remove their temporary directories
 and leave the databases populated. Discard the databases after the run.
+For a private PostgreSQL CA, also set `DRIVE_TEST_DATABASE_CA_FILE` to
+the absolute path of the test cluster’s CA certificate.
 
 ```sh
 DRIVE_TEST_MIGRATION_URL_FILE="$HOME/test-db/migration" \
@@ -57,7 +59,7 @@ DRIVE_TEST_NATIVE_URL_FILE="$HOME/test-db/native" \
 | --- | --- |
 | `./drive.sh test-compose` | Replaces containers over loopback HTTP and proxied HTTPS. Tests PostgreSQL 19, operator key rotation and recovery from a paired backup in a fresh project. |
 | [`deploy/helm/check.sh`](../../deploy/helm/check.sh) | Lints the chart and checks valid and invalid configurations offline. |
-| `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Starts a three-instance PostgreSQL 19 cluster, checks TLS, replaces the primary, writes again, restores to another release and verifies downloaded bytes. |
+| `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Starts a three-instance PostgreSQL 19 cluster, checks the operator’s live database and TLS readings, replaces the primary, writes again, restores to another release and verifies downloaded bytes. |
 
 Follow the [kind setup instructions](../../charts/sync/README.md#reproduce-the-checks)
 before the Helm test. Use a disposable cluster. The
