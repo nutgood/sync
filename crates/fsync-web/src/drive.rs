@@ -3,9 +3,9 @@
 use std::cell::RefCell;
 
 use fsync_client::{
-    AccountId, AccountStatus, AutoComplete, DeviceId, Directory, EnrollmentOutcome, Error, Event,
-    Host, InviteId, KeyChoice, LinkSpace, MemberId, MemoryStore, Node, NodeId, Role, SignUpOutcome,
-    Space, SpaceId, Status, Sync, SyncConfig, VersionId,
+    AccountId, AccountStatus, AutoComplete, DeviceId, Directory, EnrollmentOutcome,
+    EnrollmentRequest, Error, Event, Host, InviteId, KeyChoice, LinkSpace, MemberId, MemoryStore,
+    Node, NodeId, Role, SignUpOutcome, Space, SpaceId, Status, Sync, SyncConfig, VersionId,
 };
 use fsync_tree::ROOT;
 use futures::future::{Either, select};
@@ -253,9 +253,8 @@ enum Command {
     },
     Devices,
     Approve {
-        request: String,
-        code: String,
-        fingerprint: String,
+        request: Box<EnrollmentRequest>,
+        key: KeyChoice,
     },
     Decline {
         request: String,
@@ -626,33 +625,21 @@ impl Drive {
                     .list()
                     .await?
                     .iter()
-                    .map(|d| json!({"id":d.device_id,"label":d.label,"current":d.this_device}))
+                    .map(|d| json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device}))
                     .collect();
-                let pending: Vec<_> = devices
-                    .pending()
-                    .await?
-                    .iter()
-                    .filter(|d| {
-                        d.client_id == CLIENT
-                            && d.namespace == NAMESPACE
-                            && d.requested_key == KeyChoice::Primary
-                    })
-                    .map(|d| {
-                        json!({"request":d.enrollment_id, "label":d.device_label,
-                        "code":d.code, "fingerprint":d.fingerprint})
-                    })
-                    .collect();
+                let pending = devices.pending().await?;
                 return Ok(json!({"known":known,"pending":pending,
                     "revoking":devices.revocation_pending().await?}));
             }
-            Approve {
-                request,
-                code,
-                fingerprint,
-            } => {
+            Approve { request, key } => {
+                if request.requested_key == KeyChoice::Own && key != KeyChoice::Own {
+                    return Err(Error::InvalidArgument(
+                        "This app only requested a key of its own.".into(),
+                    ));
+                }
                 self.device()?
                     .devices()
-                    .approve_checked(&request, KeyChoice::Primary, &code, &fingerprint)
+                    .approve_request(&request, key)
                     .await?
             }
             Decline { request } => self.device()?.devices().decline(&request).await?,

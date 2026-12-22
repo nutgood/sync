@@ -574,12 +574,18 @@ pub(crate) async fn pending_enrollments(inner: &Inner) -> Result<Vec<EnrollmentR
     Ok(out)
 }
 
+/// Information compared by the user before the host requested approval.
+pub(crate) enum Compared<'a> {
+    Values(&'a str, &'a str),
+    Request(&'a EnrollmentRequest),
+}
+
 /// C-18.2 step 7: approve with `enroll-device` signed by this device.
 pub(crate) async fn approve(
     inner: &Inner,
     enrollment_id: &str,
     key: KeyChoice,
-    expected: Option<(&str, &str)>,
+    expected: Option<Compared<'_>>,
 ) -> Result<(), Error> {
     let _g = inner.account_lock.lock().await;
     let id = inner.ready_identity()?;
@@ -590,12 +596,25 @@ pub(crate) async fn approve(
         .into_iter()
         .find(|e| e.enrollment_id == enrollment_id)
         .ok_or(Error::NotFound)?;
-    if let Some((code, fingerprint)) = expected
-        && (req.status != EnrollmentStatus::Pending
-            || req.code != code
+    let changed = expected.is_some_and(|expected| {
+        let (code, fingerprint) = match expected {
+            Compared::Values(code, fingerprint) => (code, fingerprint),
+            Compared::Request(shown) => {
+                if req.client_id != shown.client_id
+                    || req.namespace != shown.namespace
+                    || req.device_label != shown.device_label
+                    || req.requested_key != shown.requested_key
+                {
+                    return true;
+                }
+                (shown.code.as_str(), shown.fingerprint.as_str())
+            }
+        };
+        req.code != code
             || pairing_fingerprint(&req.device_id, &req.dkem_public.0, &req.dsig_public.0).1
-                != fingerprint)
-    {
+                != fingerprint
+    });
+    if req.status != EnrollmentStatus::Pending || changed {
         return Err(Error::InvalidArgument(
             "pairing details changed, compare them again".into(),
         ));

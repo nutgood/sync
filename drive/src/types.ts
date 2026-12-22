@@ -56,10 +56,14 @@ export interface SyncStatus {
 }
 export interface Snapshot { spaces: Space[]; status: SyncStatus | null }
 export interface Usage { used: number; reserved: number; quota: number }
-export interface PairRequest { request: string; label: string; fingerprint: string; code: string }
+export type PairKey = "own" | "primary";
+export interface PairRequest {
+  enrollmentId: string; deviceLabel: string | null; fingerprint: string; code: string;
+  namespace: string; clientId: string; requestedKey: PairKey; preselect: PairKey;
+}
 export interface Devices {
   revoking: boolean;
-  known: { id: Id; label: string; current: boolean }[];
+  known: { id: Id; label: string; clientId: string; current: boolean }[];
   pending: PairRequest[];
 }
 export interface Version {
@@ -168,7 +172,7 @@ export type CallMap = {
   wait: [None, Phase];
   recover: [{ key: string }, Phase];
   devices: [None, Devices];
-  approve: [{ request: string; code: string; fingerprint: string }, void];
+  approve: [{ request: PairRequest; key: PairKey }, void];
   decline: [{ request: string }, void];
   revoke: [{ device: Id }, { unrotated: number; incomplete: number }];
   home: [None, Id];

@@ -263,13 +263,27 @@ fn enrollment_and_second_device() {
             .is_err()
         );
     }
-    block_on(a.devices().approve_checked(
-        &pe.enrollment_id,
-        KeyChoice::Primary,
-        &pe.code,
-        &pe.fingerprint,
-    ))
-    .unwrap();
+    // A refreshed request may have the same keys and code but describe a
+    // different application. No signed entry should be created in that case.
+    let original = &pending[0];
+    let mismatches: [fn(&mut crate::EnrollmentRequest); 6] = [
+        |r| r.client_id.push_str("-other"),
+        |r| r.namespace.push_str(".other"),
+        |r| r.device_label = Some("different label".into()),
+        |r| r.requested_key = KeyChoice::Own,
+        |r| r.code.clear(),
+        |r| r.fingerprint.clear(),
+    ];
+    for change in mismatches {
+        let mut stale = original.clone();
+        change(&mut stale);
+        assert!(matches!(
+            block_on(a.devices().approve_request(&stale, KeyChoice::Primary)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(block_on(a.devices().pending()).unwrap(), pending);
+    block_on(a.devices().approve_request(original, KeyChoice::Primary)).unwrap();
     assert_eq!(
         block_on(b.await_enrollment()).unwrap(),
         EnrollmentOutcome::Approved {

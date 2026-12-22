@@ -1069,7 +1069,20 @@ impl Devices {
         code: &str,
         fingerprint: &str,
     ) -> Result<(), Error> {
-        account::onboard::approve(&self.inner, enrollment_id, key, Some((code, fingerprint))).await
+        let expected = account::onboard::Compared::Values(code, fingerprint);
+        account::onboard::approve(&self.inner, enrollment_id, key, Some(expected)).await
+    }
+
+    /// Approve exactly the pending request presented to the user. Recheck the
+    /// application, label, requested key, code and fingerprint under the account
+    /// lock before signing. The user's explicit key choice overrides the hint.
+    pub async fn approve_request(
+        &self,
+        request: &EnrollmentRequest,
+        key: KeyChoice,
+    ) -> Result<(), Error> {
+        let expected = account::onboard::Compared::Request(request);
+        account::onboard::approve(&self.inner, &request.enrollment_id, key, Some(expected)).await
     }
 
     /// Declines a request.

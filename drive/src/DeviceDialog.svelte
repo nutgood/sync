@@ -10,7 +10,7 @@
   import { DialogTask } from "./dialogTask.svelte";
   import { short } from "./common";
   import { message } from "./bridge";
-  import type { Devices, PairRequest } from "./types";
+  import type { Devices, PairKey, PairRequest } from "./types";
   import type { SheetProps } from "./content";
 
   let { bridge, account, close, success, changed }: SheetProps & { account: string } = $props();
@@ -32,11 +32,11 @@
     });
   });
 
-  function approve({request, code, fingerprint}: PairRequest, yes: boolean) {
+  function approve(request: PairRequest, key?: PairKey) {
     void task.run(async () => {
-      if (yes) await bridge.call("approve", {request, code, fingerprint});
-      else await bridge.call("decline", {request});
-      success(yes ? "Device approved" : "Request declined");
+      if (key) await bridge.call("approve", {request, key});
+      else await bridge.call("decline", {request: request.enrollmentId});
+      success(key ? "Device approved" : "Request declined");
       changed();
       await load();
     });
@@ -70,7 +70,7 @@
     </div>
     {#if !devices && task.busy}<Spinner/>{/if}
     {#if devices?.pending.length === 0}<p>Sign in on another device, then choose “Pair with another device”.</p>{/if}
-    {#each devices?.pending ?? [] as d (JSON.stringify([d.request, d.code, d.fingerprint]))}
+    {#each devices?.pending ?? [] as d (JSON.stringify(d))}
       <Pairing req={d} disabled={task.busy} act={approve}/>
     {/each}
     {#if devices?.revoking}
@@ -81,7 +81,9 @@
     <h3>Connected devices</h3>
     {#each devices?.known ?? [] as d (d.id)}
       <div class="activity-row">
-        <Laptop size={20}/><div class="grow"><strong><bdi>{d.label}</bdi></strong><p>{short(d.id)}</p></div>
+        <Laptop size={20}/><div class="grow"><strong><bdi>{d.label || d.clientId}</bdi></strong>
+          <p>{#if d.clientId !== "drive-web"}<bdi>{d.clientId}</bdi> · {/if}{short(d.id)}</p>
+        </div>
         {#if d.current}
           <span class="muted">This device</span>
         {:else}

@@ -150,7 +150,8 @@ pub struct DeviceInfo {
 }
 
 /// An enrollment request seen by an existing device (C-3.3).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnrollmentRequest {
     /// Enrollment ID.
     pub enrollment_id: String,
