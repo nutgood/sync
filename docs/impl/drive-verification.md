@@ -28,12 +28,44 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [SQLite](../../drive/tests/sqlite.spec.ts) | Reconcile competing changes, resolve hidden rows, test migrations and recover pending writes. |
 | [Service accounts](../../drive/tests/machines.spec.ts) | Limit delegated access to a folder and test revocation. |
 | [Automation client](../../drive/tests/service-client.spec.ts) | Register a native service, verify upload limits and read access, remove grants and revoke access after restart. |
+| [Sync admin](../../drive/tests/admin.spec.ts) | Exercise separate operator sessions, account and namespace views, invitations, quotas, device holds and audit events. |
+| [OpenID Connect](../../drive/tests/oidc.spec.ts) | Use a local test issuer to exercise provider login, recovery, renewal, invitation acceptance and trusted native clients. |
+| [Migration](../../drive/tests/postgres.spec.ts) | Copy metadata to PostgreSQL, recover from a new browser, and reject an unrelated object volume. |
 
-## Deployment and portability
+## Exercise PostgreSQL
 
-Run `./drive.sh test-compose` with Docker Compose to exercise a fresh volume
-and container replacement over HTTP and proxied HTTPS. Run
-[`scripts/portable-check.sh`](../../scripts/portable-check.sh) for the native
+By default the browser suite runs on SQLite and skips the PostgreSQL migration.
+To include it and run the admin and provider scenarios against PostgreSQL,
+create **three separate empty disposable databases**. Give the test role
+permission to create tables in each. Put each connection URL in its own
+private file, using [the server connection settings](../postgresql.md).
+Use absolute paths. The browser fixtures remove their temporary directories
+and leave the databases populated. Discard the databases after the run.
+
+```sh
+DRIVE_TEST_MIGRATION_URL_FILE="$HOME/test-db/migration" \
+DRIVE_TEST_ADMIN_URL_FILE="$HOME/test-db/admin" \
+DRIVE_TEST_OIDC_URL_FILE="$HOME/test-db/oidc" \
+./drive.sh test tests/postgres.spec.ts tests/admin.spec.ts tests/oidc.spec.ts
+```
+
+## Self-hosted deployments
+
+| Check | What it does |
+| --- | --- |
+| `./drive.sh test-compose` | Replaces containers over loopback HTTP and proxied HTTPS. Tests PostgreSQL 19, operator key rotation and recovery from a paired backup in a fresh project. |
+| [`deploy/helm/check.sh`](../../deploy/helm/check.sh) | Lints the chart and checks valid and invalid configurations offline. |
+| `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Starts a three-instance PostgreSQL 19 cluster, checks TLS, replaces the primary, writes again, restores to another release and verifies downloaded bytes. |
+
+Follow the [kind setup instructions](../../charts/sync/README.md#reproduce-the-checks)
+before the Helm test. Use a disposable cluster. The
+[hosting walkthrough](../../drive/demo/README.md#record-the-self-hosting-walkthrough)
+adds an end-to-end sign-in through Dex and exercises the command-line service
+client against Compose.
+
+## Portability
+
+Run [`scripts/portable-check.sh`](../../scripts/portable-check.sh) for the native
 and mobile target checks. See [portability](portability.md) for the distinction
 between running a client and type-checking its target.
 

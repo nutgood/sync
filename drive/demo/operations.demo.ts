@@ -344,6 +344,7 @@ test("delegate an inventory to two services with different permissions", async (
     "Give a separate service permission to write. Set a one megabyte limit and explicitly allow it to sign checkpoints.",
     page,
     async () => {
+      await select(page, "Service account", "Temporary folder inventory");
       await expect(field(page, "Service name")).toHaveValue("Folder inventory");
       await select(page, "Access", "Can write");
       await select(page, "Expires in", "1 hour");
@@ -413,7 +414,7 @@ test("delegate an inventory to two services with different permissions", async (
     page,
     async () => {
       await account(page, "Service accounts");
-      const writer = dialog(page).locator(".activity-row").filter({ hasText: "Folder inventory" });
+      const writer = dialog(page).locator(".account").filter({ hasText: "Folder inventory" });
       await expect(writer).toContainText("Running here");
       await hit(writer.getByRole("button", { name: "Revoke account" }), 920);
       await masked(dialog(page).locator(".verify-code"));

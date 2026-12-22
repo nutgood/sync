@@ -9,7 +9,12 @@ if (!process.env.DRIVE_FILM || !process.env.DRIVE_BIN || process.env.DRIVE_TEST_
 }
 export default defineConfig({
   testDir: "demo",
-  testMatch: process.env.DRIVE_MUSIC_DEMO === "1" ? "**/music.short.ts" : "**/*.demo.ts",
+  testMatch:
+    process.env.DRIVE_HOST_DEMO === "1"
+      ? "**/host.short.ts"
+      : process.env.DRIVE_MUSIC_DEMO === "1"
+        ? "**/music.short.ts"
+        : "**/*.demo.ts",
   workers: 1,
   reporter: "list",
   preserveOutput: "never",

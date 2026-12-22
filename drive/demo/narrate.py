@@ -16,6 +16,10 @@ from kokoro_onnx import Kokoro
 
 def audio_text(sentence):
     words = {
+        "PostgreSQL": "post gress cue ell",
+        "CloudNativePG": "Cloud Native P G",
+        "OpenID": "Open I D",
+        "OIDC": "O I D C",
         "SQLite": "sequel lite",
         "SQL": "sequel",
         "Svelte": "svelt",

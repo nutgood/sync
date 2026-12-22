@@ -151,3 +151,61 @@ active. Keep the two sets of scenes in separate directories.
 The video and subtitle files are in `$DRIVE_FILM/music/edit`. The
 [step-by-step exercise](../../docs/impl/sqlite-example.md#continue-in-drive)
 includes both update statements.
+
+## Record the self-hosting walkthrough
+
+The [hosting suite](host.short.ts) creates a disposable Compose project
+with PostgreSQL 19 and Dex, signs into Drive through OpenID Connect,
+connects an independent service client and exercises the admin console.
+The last two scenes summarize successful backup and failover checks from
+the same build. Record those checks first.
+
+Use a Linux host with Docker Compose supporting `!reset`, the
+`mkpasswd` utility with bcrypt support, kind, kubectl and Helm. Prepare a
+[disposable kind cluster and CloudNativePG operator](../../charts/sync/README.md#first-installation).
+Replace `my-cluster` below with the disposable cluster name. The chart test
+replaces a database primary inside a new test namespace.
+
+Run in the same shell with the Python environment active. Keep Docker
+and the local browser on the same machine. The
+[test stack](host-stack.ts) uses loopback HTTP, a random test password
+and a temporary provider configuration. It removes its own containers,
+volumes and service credentials on exit.
+
+```sh
+(
+  set -eu
+  cd "$root"
+  cluster=my-cluster
+  export DRIVE_HOST_DEMO=1
+  export DRIVE_DEMO_IMAGE=sync-host:local
+  export DRIVE_SERVICE_BIN="$CARGO_TARGET_DIR/release/fsync-service"
+  main="$DRIVE_FILM"
+  export DRIVE_FILM="$main/hosting"
+  mkdir -p "$DRIVE_FILM"
+  for file in fonts kokoro-v1.0.onnx voices-v1.0.bin voice; do
+    ln -sfn "$main/$file" "$DRIVE_FILM/$file"
+  done
+
+  cargo build --locked --release -p fsync-client-native --bin fsync-service
+  docker build -t "$DRIVE_DEMO_IMAGE" -f Dockerfile.drive .
+  kind load docker-image "$DRIVE_DEMO_IMAGE" --name "$cluster"
+  ./drive.sh test-compose tests/compose-postgres.smoke.ts --reporter=list \
+    >"$DRIVE_FILM/compose-test.log" 2>&1
+  DRIVE_TEST_KIND_CONTEXT="kind-$cluster" DRIVE_TEST_HELM_IMAGE="$DRIVE_DEMO_IMAGE" \
+    ./drive.sh test-helm --reporter=list >"$DRIVE_FILM/helm-test.log" 2>&1
+
+  cd "$root/drive"
+  ./node_modules/.bin/playwright test --config playwright.demo.ts --output="$DRIVE_FILM/results"
+  node demo/stage.mjs
+  cd "$DRIVE_FILM"
+  python "$root/drive/demo/narrate.py"
+  python "$root/drive/demo/finish.py" --jobs 3 --name host-demo
+  python "$root/drive/demo/verify.py" --name host-demo
+)
+```
+
+The MP4 and captions are in `$DRIVE_FILM/hosting/edit`. If a check fails,
+inspect its private log in `$DRIVE_FILM/hosting` before recording. The
+camera reads the test name and pass summary from each log. Keep the
+original logs, authentication material and raw scenes out of the repository.

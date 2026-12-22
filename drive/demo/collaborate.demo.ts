@@ -141,7 +141,8 @@ test("offline files and file views", async ({ page, drive, browser, context }) =
         await close(page);
         await upload(page, ferry, note);
         await tap(page, "Sync details");
-        await expect(dialog(page)).toContainText(/Waiting to sync|Waiting for confirmation/);
+        await expect(dialog(page).getByRole("status")).toHaveText("Offline");
+        await expect(dialog(page)).toContainText("Saved locally · waiting for connection");
         await expect(open(tablet, ferry)).toHaveCount(0);
       },
     );

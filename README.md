@@ -109,7 +109,8 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh test` | Builds the standalone executable, runs native and WebAssembly tests, then exercises fresh instances in Chromium. |
 | `./drive.sh test-wasm` | Runs portable Rust tests under Node.js without a browser. |
 | `DRIVE_BROWSER=firefox ./drive.sh test` | Runs the same browser scenarios in Firefox. Use `webkit` for WebKit. |
-| `./drive.sh test-compose` | Replaces the Drive container and verifies edits and links over loopback HTTP and proxied HTTPS. |
+| `./drive.sh test-compose` | Checks container replacement, HTTP and HTTPS, PostgreSQL 19, operator key rotation and backup recovery. |
+| `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Verifies database failover and a full restore in a [disposable kind cluster](charts/sync/README.md#reproduce-the-checks). |
 | `./drive.sh proof` | Advances a test clock, truncates logs, recovers a cold device and replaces a released checkpoint on a returning device. |
 | `./drive.sh proof-web` | Removes the original log on a disposable host and verifies recovery, a 1 MiB download and a later write through a new browser profile. |
 | `cargo test --workspace --locked` | Runs the native workspace tests, including protocol, persistence and multi-device flows. |

@@ -225,7 +225,7 @@ test("Open a Rust app's SQLite file in Drive and read the merged export with sql
     await scene(
       9,
       "Verify outside Drive",
-      "The SQLite command line reads the merged result. Its integrity and foreign key checks pass. You can try this with the sample in the Linux download.",
+      "The SQLite command line reads the merged result. Its integrity and foreign key checks pass. You can try this with the sample in the repository.",
       board(terminal),
       async () => {
         const cmd = "sqlite3 -readonly -header -column Music.sqlite";

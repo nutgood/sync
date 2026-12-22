@@ -17,6 +17,7 @@ import soundfile as sf
 CHAPTER_LENGTHS = {
     "full-demo": [7, 21, 14, 8, 8, 8, 8, 8, 8, 10, 14, 10, 12, 9, 11],
     "music-demo": [9],
+    "host-demo": [4, 5, 10, 14, 4],
 }
 FPS = 25
 RATE = 24000
@@ -68,6 +69,21 @@ def sublines(line):
     if max(pos, len(line) - pos) > 105:
         raise ValueError("Break up this sentence for readability: " + line)
     return line[:pos] + "\n" + line[pos + 1 :]
+
+
+def blank_transition(path):
+    # Chromium may emit a pure white frame between two different origins.
+    # A flat JPEG is small. Decode candidates to distinguish an empty surface
+    # from real content such as the sparse layouts on a pairing screen.
+    if path.stat().st_size >= 24 * 1024:
+        return False
+    pixels = subprocess.check_output(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path,
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+        ]
+    )
+    return bool(pixels) and pixels.count(b"\xff") == len(pixels)
 
 
 def compose(scene):
@@ -138,7 +154,12 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         # FFmpeg image demuxers use a 1/25 time base here. Quantize by
         # absolute clock so rounding cannot accumulate on a two-device take.
         frames = {}
-        for item in screen["frames"]:
+        shots = screen["frames"]
+        for index, item in enumerate(shots):
+            # Hold the previous image for the blank's duration. Keep both
+            # endpoints and the original timestamps of all other frames.
+            if 0 < index < len(shots) - 1 and blank_transition(scene / item["file"]):
+                continue
             ms = item["ms"]
             tick = round(ms / 1000 * FPS * scale)
             frames[tick] = item["file"]
@@ -265,7 +286,10 @@ def mux(parts, basename):
         f"{len(parts)} scenes, {len(chapters)} chapter{'s' if len(chapters) != 1 else ''}, {clock(tick / FPS, 'chapter')}",
         flush=True,
     )
-    title = "SQLite across apps" if basename == "music-demo" else "A self-hosted sync walkthrough"
+    title = {
+        "music-demo": "SQLite across apps",
+        "host-demo": "Hosting, sign-in and service accounts",
+    }.get(basename, "A self-hosted sync walkthrough")
     meta = [";FFMETADATA1", "title=Drive | " + title, "artist=Sync"]
     for i, (no, title, start) in enumerate(chapters):
         end = chapters[i + 1][2] if i + 1 < len(chapters) else tick / FPS
@@ -303,7 +327,10 @@ def mux(parts, basename):
             "-c:v",
             "copy",
             "-filter:a",
-            "highpass=f=55,loudnorm=I=-16:LRA=9:TP=-1.5",
+            # loudnorm can return a partial block with a rounded timestamp.
+            # Trim to the frame boundary and timestamp the exact sample count.
+            "highpass=f=55,loudnorm=I=-16:LRA=9:TP=-1.5,aresample=48000,"
+            f"apad=whole_len={tick * 48000 // FPS},atrim=end_sample={tick * 48000 // FPS},asetpts=N/SR/TB",
             "-ar",
             "48000",
             "-c:a",
@@ -335,7 +362,7 @@ if __name__ == "__main__":
         raise RuntimeError("No scenes match this selection")
     if not args.only:
         if args.name not in CHAPTER_LENGTHS:
-            parser.error("Use full-demo or music-demo for a complete export")
+            parser.error("Choose a complete export from " + ", ".join(CHAPTER_LENGTHS))
         expected = [
             f"{ch:02d}-{n:02d}"
             for ch, count in enumerate(CHAPTER_LENGTHS[args.name], 1)

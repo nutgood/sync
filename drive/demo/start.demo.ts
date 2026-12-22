@@ -25,7 +25,7 @@ test("registration and the first encrypted files", async ({ drive, page }) => {
   await begin(
     4,
     "Save the recovery key",
-    "Save the recovery key outside Drive and confirm two groups. A new device needs that key or approval from a trusted browser. We’ve hidden the private values.",
+    "Save the recovery key outside Drive. Group one is the prefix. Use the matching numbers in the download to confirm two private groups. We’ve hidden the values.",
     page,
     async () => {
       await point(button(page, "Save key"));

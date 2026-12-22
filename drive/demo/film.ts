@@ -55,13 +55,13 @@ export async function prepare(page: Page) {
       const style = new CSSStyleSheet();
       style.replaceSync(
         [
-          ".key-grid span, .key-grid small, .pair-values strong, .verify-code, .verify-code code,",
-          "input[type=password], .answer-row input, input[aria-label='Private invitation'],",
+          ".pair-values strong, .verify-code, .verify-code code,",
+          "input[type=password], input[readonly], .answer-row input, input[aria-label='Private invitation'],",
           "input[aria-label='View-only link'], input[data-focus][spellcheck=false]:not([aria-label]),",
           ".key-grid code, textarea[placeholder^='Paste your key'], [data-private] {",
           " color:transparent!important;-webkit-text-fill-color:transparent!important;caret-color:transparent!important;",
           " text-shadow:none!important;background:#c9d6ea!important;border-radius:8px; }",
-          ".key-grid span{border:3px solid #eff4ff!important}",
+          ".key-grid code{display:inline-block;padding-inline:4px}",
           ".pair-values strong{margin:5px auto;max-width:75%}",
           "::selection{color:inherit;background:#99beff70}",
         ].join("\n"),

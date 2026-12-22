@@ -12,7 +12,8 @@ test("a cold browser recovers a compact checkpoint after full log truncation",as
   const executable = process.env.DRIVE_PROOF_HOST;
   if (!executable) throw new Error("Run ./drive.sh proof-web from the repository root.");
   const host = spawn(executable,["--exact","browser_proof::checkpoint_host","--ignored","--nocapture"],{
-    stdio:["pipe","pipe","inherit"], env:{...process.env,DRIVE_PUBLIC_URL:undefined,DRIVE_TRUST_PROXY:undefined}
+    stdio:["pipe","pipe","inherit"],
+    env:Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DRIVE_|FSYNC_)/.test(name)))
   });
   const exited = once(host,"exit");
   const lines = createInterface({input:host.stdout})[Symbol.asyncIterator]();
@@ -83,7 +84,9 @@ test("a cold browser recovers a compact checkpoint after full log truncation",as
       await expect(open(cold,"Packing list.txt")).toBeVisible();
       await button(cold,"Sync details").click();
       await expect(dialog(cold).getByText("Revision "+seq,{exact:true})).toBeVisible();
-      await expect(dialog(cold)).toContainText("Synced through revision "+(seq+1)+" ·");
+      const activity = dialog(cold).getByRole("region",{name:"Sync activity"});
+      await expect(activity.getByRole("status")).toHaveText("Synced");
+      await expect(dialog(cold)).toContainText("Last verified revision "+(seq+1)+" ·");
       await screenshot(cold,"recovered-tail");
       console.log("Reopened the recovered profile and verified the original folder and a later write.");
     } finally { await cold.close(); }
