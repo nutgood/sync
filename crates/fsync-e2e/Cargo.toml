@@ -1,0 +1,29 @@
+[package]
+name = "fsync-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Sync end-to-end tests: real in-process server, real native clients (client.md C-20)"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+fsync-client = { workspace = true, features = ["test-hooks"] }
+fsync-client-native.workspace = true
+fsync-server = { workspace = true, features = ["testing"] }
+fsync-proto.workspace = true
+fsync-crypto.workspace = true
+fsync-tree.workspace = true
+tokio = { workspace = true }
+tempfile.workspace = true
+futures = { workspace = true }
+serde_json.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+fsync-sqlite.workspace = true
+blake3.workspace = true
+reqwest.workspace = true

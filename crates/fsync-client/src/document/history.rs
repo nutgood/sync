@@ -1,0 +1,394 @@
+//! A grant without history cuts all Loro dependencies at the signed log
+//! anchor. Only the old members applying the log see the input to this step.
+//! New members bootstrap from a checkpoint of the fresh images.
+use std::collections::{BTreeMap, BTreeSet};
+
+use fsync_document::Replica;
+use fsync_proto::codec::Bytes;
+use fsync_proto::ids::Hash32;
+use fsync_tree::{MetaOp, NodeRecord, ROOT, TreeState, kind};
+
+use super::{snapshot, tags};
+use crate::inner::{Inner, SpaceCell};
+use crate::keyring::keys::Deriver;
+use crate::store::{PlainOp, put_rec, table};
+use crate::tree::{ClientPages, terr};
+use crate::{DeviceId, Error, NodeId, SpaceId, StoreError, WriteBatch};
+
+pub(super) struct Boundary {
+    epoch: u32,
+    author: DeviceId,
+    space: SpaceId,
+}
+
+/// At most one reset per log position, including consecutive changes of
+/// membership between batches. Only inspect epochs anchored at seq - 1.
+pub(super) fn boundary(cell: &SpaceCell, seq: u64, epoch: u32) -> Option<Boundary> {
+    let view = cell.view()?;
+    for e in (1..=epoch).rev() {
+        let n = view.state.epoch_entry(e)?;
+        let entry = view.entries.get(n as usize)?;
+        if entry.log_seq.checked_add(1) != Some(seq) {
+            break;
+        }
+        if view.state.is_history_break(e) {
+            return Some(Boundary {
+                epoch: e,
+                space: cell.id,
+                author: entry.device_id,
+            });
+        }
+    }
+    None
+}
+
+pub(super) fn needs_cut(record: &NodeRecord) -> bool {
+    record.kind == kind::DOCUMENT
+        && (record.doc.is_some() || record.meta.keys().any(|k| k.starts_with(tags::PREFIX)))
+}
+
+/// The keyring can arrive before the first batch of its epoch. Until that
+/// batch is verified, editors must use the identical content-only replica
+/// the fold will construct, without mutating the verified tree.
+pub(super) fn at_tip(cell: &SpaceCell) -> Option<Boundary> {
+    let epoch = cell.view()?.state.current_epoch()?;
+    boundary(cell, cell.rec.borrow().seq.checked_add(1)?, epoch)
+}
+
+/// If keyring discovery succeeded but fetching its anchor failed, the
+/// content to copy is still unknown. Never accept a draft against a partial
+/// old history under the newly observed epoch.
+pub(super) fn require_anchor(cell: &SpaceCell) -> Result<(), Error> {
+    if snapshot::last_break(cell).is_some_and(|seq| cell.rec.borrow().seq < seq) {
+        return Err(Error::InvalidArgument(
+            "Sync the document's new sharing settings before editing.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn marker_op() -> PlainOp {
+    crate::log::build::plain_meta(&MetaOp {
+        node: ROOT,
+        set: BTreeMap::from([("fsync.document.boundary".into(), None)]),
+    })
+}
+
+/// A tag can be the first local action after the grant. A snapshot must
+/// cover an earlier *post-cut* position even if the document is still empty.
+/// Queue that position before preparing its snapshot, including offline.
+pub(super) async fn before_tag(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    require_anchor(cell)?;
+    if at_tip(cell).is_none() {
+        return Ok(());
+    }
+    let op = marker_op();
+    if !crate::outbox::active_intents(inner, &cell.id)
+        .await?
+        .iter()
+        .any(|intent| intent.ops.contains(&op))
+    {
+        crate::outbox::enqueue(
+            inner,
+            &cell.id,
+            "Start a new document history".into(),
+            vec![op],
+            vec![],
+            0,
+            |_| WriteBatch::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// With no regular file rewraps, a metadata deletion on a reserved absent
+/// field supplies the first batch. It carries no content or previous tags.
+pub(crate) async fn marker(
+    cell: &SpaceCell,
+    state: &TreeState<ClientPages>,
+) -> Result<Option<PlainOp>, Error> {
+    if snapshot::last_break(cell) != Some(cell.rec.borrow().seq) {
+        return Ok(None);
+    }
+    let mut after = None;
+    loop {
+        let page = state.records(after, 256).await.map_err(terr)?;
+        let Some((last, _)) = page.last() else {
+            return Ok(None);
+        };
+        after = Some(*last);
+        // An untouched document has no DocState yet. Its first update or
+        // named snapshot still needs a position after this signed anchor.
+        if page.iter().any(|(_, record)| record.kind == kind::DOCUMENT) {
+            return Ok(Some(marker_op()));
+        }
+    }
+}
+
+fn image_key(space: SpaceId, node: NodeId, epoch: u32) -> Vec<u8> {
+    [&space.0[..], &node.0, &[0], &epoch.to_be_bytes()].concat()
+}
+
+fn label_prefix(space: SpaceId, node: NodeId) -> Vec<u8> {
+    [&space.0[..], &node.0, &[1]].concat()
+}
+
+fn parent_key(space: SpaceId, node: NodeId) -> Vec<u8> {
+    [&space.0[..], &node.0, &[2]].concat()
+}
+
+struct Parent {
+    node: NodeId,
+    epoch: u32,
+    space: SpaceId,
+}
+crate::store::cbor_record!(Parent {
+    node: "node",
+    epoch: "epoch",
+    space: "space"
+});
+
+/// The verified parent log is the only place where a previous reader sees
+/// both the private versions and the new child ID. The parent emits moves
+/// breadth first. A node whose parent did not move becomes the child's ROOT.
+pub(super) async fn promotion(
+    out: &mut WriteBatch,
+    inner: &Inner,
+    cell: &SpaceCell,
+    state: &TreeState<ClientPages>,
+    moved: &fsync_tree::VersionInput,
+    epoch: u32,
+    changed: Option<&Replica>,
+) -> Result<(), Error> {
+    let Some(child) = moved.dest else {
+        return Ok(());
+    };
+    let node = moved.node;
+    let Some(record) = state
+        .record(node)
+        .await
+        .map_err(terr)?
+        .filter(|r| r.kind == kind::DOCUMENT && r.moved_to == Some(child))
+    else {
+        return Ok(());
+    };
+    let descendant = if let Some(id) = record.parent {
+        state
+            .record(id)
+            .await
+            .map_err(terr)?
+            .is_some_and(|p| p.moved_to == Some(child))
+    } else {
+        false
+    };
+    let target = if descendant { node } else { ROOT };
+    put_rec(
+        out,
+        table::DOCUMENT_ARCHIVE,
+        parent_key(child, target),
+        &Parent {
+            node,
+            space: cell.id,
+            epoch,
+        },
+    );
+    if record.meta.keys().any(|k| k.starts_with(tags::PREFIX)) {
+        let fetched;
+        let previous = if let Some(r) = changed {
+            r
+        } else {
+            fetched = match &record.doc {
+                Some(doc) => snapshot::verified(inner, cell, node, doc).await?.0,
+                None => Replica::default(),
+            };
+            &fetched
+        };
+        // Epoch zero cannot be a history break. Reserve that slot for
+        // the final tagged state of this node in its original space.
+        save_archive(out, cell.id, node, 0, &record, previous, true);
+    }
+    Ok(())
+}
+
+impl Boundary {
+    pub(super) fn copy(&self, node: NodeId, source: &Replica) -> Result<Replica, Error> {
+        let peer = fsync_crypto::hash::hash(
+            fsync_crypto::ctx::DOCUMENT_HISTORY_BREAK,
+            &[&self.space.0, &node.0, &self.epoch.to_be_bytes()],
+        );
+        let mut seed = [0; 8];
+        seed.copy_from_slice(&peer[..8]);
+        let (replica, _) = source
+            .fresh_copy(self.author, Some(u64::from_be_bytes(seed)))
+            .map_err(super::engine)?;
+        Ok(replica)
+    }
+
+    /// One prior verified image per tagged or hidden document, never a
+    /// second copy for each name. These rows are excluded from checkpoints.
+    pub(super) fn archive(
+        &self,
+        out: &mut WriteBatch,
+        node: NodeId,
+        record: &NodeRecord,
+        previous: &Replica,
+        live: bool,
+    ) {
+        save_archive(out, self.space, node, self.epoch, record, previous, live);
+    }
+}
+
+fn save_archive(
+    out: &mut WriteBatch,
+    space: SpaceId,
+    node: NodeId,
+    epoch: u32,
+    record: &NodeRecord,
+    previous: &Replica,
+    live: bool,
+) {
+    let mut prefix = label_prefix(space, node);
+    prefix.extend_from_slice(&epoch.to_be_bytes());
+    let mut saved = false;
+    for (key, value) in &record.meta {
+        if let Some(label) = key.strip_prefix(tags::PREFIX)
+            && !label.is_empty()
+            && tags::epoch(value).is_some()
+        {
+            let key = [&prefix[..], label.as_bytes()].concat();
+            out.put(table::DOCUMENT_ARCHIVE, key, value.clone());
+            saved = true;
+        }
+    }
+    if !live && record.doc.is_some() {
+        // A trashed document must not reappear in the new shared
+        // checkpoint. Keep its latest content as a local restore point.
+        out.put(table::DOCUMENT_ARCHIVE, prefix, Vec::new());
+        saved = true;
+    }
+    if saved {
+        put_rec(
+            out,
+            table::DOCUMENT_ARCHIVE,
+            image_key(space, node, epoch),
+            &snapshot::Stored {
+                state: Hash32(previous.state_hash()),
+                snapshot: Bytes(previous.snapshot()),
+            },
+        );
+    }
+}
+
+pub(super) struct Archive {
+    pub(super) node: NodeId,
+    pub(super) space: SpaceId,
+    pub(super) epoch: u32,
+    pub(super) tag: Vec<u8>,
+}
+
+fn corrupt() -> Error {
+    Error::Store(StoreError::Corrupt("Invalid local document archive".into()))
+}
+
+/// Current shared names win. Preserve access to an older local copy if a
+/// later participant independently chooses the same label.
+pub(super) async fn archived(
+    inner: &Inner,
+    cell: &SpaceCell,
+    node: NodeId,
+    record: &NodeRecord,
+) -> Result<BTreeMap<String, Archive>, Error> {
+    let mut result = BTreeMap::new();
+    let mut space = cell.id;
+    let mut node = node;
+    let mut through = u32::MAX;
+    let mut seen = BTreeSet::new();
+    let keys = Deriver::new(inner);
+    while seen.insert(space) {
+        let prefix = label_prefix(space, node);
+        let rows = inner
+            .db
+            .scan_prefix(table::DOCUMENT_ARCHIVE, &prefix)
+            .await?;
+        for (key, tag) in rows.into_iter().rev() {
+            let key = &key[prefix.len()..];
+            let epoch = u32::from_be_bytes(
+                key.get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(corrupt)?,
+            );
+            if epoch > through
+                || (epoch == 0 && cell.id == space)
+                || (epoch > 0 && keys.epoch_keys(&space, epoch - 1).is_none())
+            {
+                continue;
+            }
+            let name = std::str::from_utf8(&key[4..]).map_err(|_| corrupt())?;
+            let base = if name.is_empty() {
+                format!("Before sharing (epoch {epoch})")
+            } else {
+                name.to_owned()
+            };
+            let mut name = base.clone();
+            let mut n = 0;
+            while record.meta.contains_key(&format!("{}{name}", tags::PREFIX))
+                || result.contains_key(&name)
+            {
+                n += 1;
+                name = if epoch == 0 && n == 1 {
+                    format!("{base} (before promotion)")
+                } else if n == 1 {
+                    format!("{base} (before share {epoch})")
+                } else {
+                    format!("{base} (before share {epoch}, {n})")
+                };
+            }
+            result.insert(
+                name,
+                Archive {
+                    node,
+                    space,
+                    epoch,
+                    tag,
+                },
+            );
+        }
+        let Some(parent) = inner
+            .db
+            .get_rec::<Parent>(table::DOCUMENT_ARCHIVE, &parent_key(space, node))
+            .await?
+        else {
+            break;
+        };
+        // A moved payload alone is not authoritative about another space. Check
+        // the child's signed parent and this device's original epoch access.
+        if inner
+            .space_cell(&space)
+            .and_then(|c| c.view())
+            .and_then(|v| v.state.parent())
+            != Some(parent.space)
+            || keys.epoch_keys(&parent.space, parent.epoch).is_none()
+        {
+            break;
+        }
+        space = parent.space;
+        node = parent.node;
+        through = parent.epoch;
+    }
+    Ok(result)
+}
+
+pub(super) async fn archived_replica(
+    inner: &Inner,
+    space: SpaceId,
+    node: NodeId,
+    epoch: u32,
+) -> Result<Replica, Error> {
+    let prior = inner
+        .db
+        .get_rec::<snapshot::Stored>(table::DOCUMENT_ARCHIVE, &image_key(space, node, epoch))
+        .await?
+        .ok_or_else(corrupt)?;
+    Replica::restore(&prior.snapshot, prior.state.0).map_err(|_| corrupt())
+}

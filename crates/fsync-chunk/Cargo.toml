@@ -1,0 +1,27 @@
+[package]
+name = "fsync-chunk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Sync keyed content-defined chunker, chunk containers and manifests (chunker.md)"
+
+[lints]
+workspace = true
+
+[dependencies]
+fsync-crypto = { workspace = true }
+fsync-proto = { workspace = true }
+aes = { workspace = true, features = ["zeroize"] }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[dev-dependencies]
+# Test-data generator of chunker.md C-17 only; no protocol hashing or key derivation.
+blake3 = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }

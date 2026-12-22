@@ -1,0 +1,492 @@
+{
+  "description": "fsync-server storage rules (server.md S-9.6.2 retention evaluation, S-10.6.3 upload framing)",
+  "retention": [
+    {
+      "desc": "default: all kept for 30 days",
+      "now_ms": 1769731200000,
+      "policy": {
+        "trash_days": 30,
+        "versions": [
+          {
+            "for_days": 30,
+            "keep": "all"
+          },
+          {
+            "for_days": 365,
+            "keep": "daily"
+          },
+          {
+            "for_days": null,
+            "keep": "monthly"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767225601000,
+          "kind": "version",
+          "op": 0,
+          "seq": 2,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767225602000,
+          "kind": "version",
+          "op": 0,
+          "seq": 3,
+          "superseded": false
+        }
+      ],
+      "removed": []
+    },
+    {
+      "desc": "default: one per UTC day after 30 days",
+      "now_ms": 1770681600000,
+      "policy": {
+        "trash_days": 30,
+        "versions": [
+          {
+            "for_days": 30,
+            "keep": "all"
+          },
+          {
+            "for_days": 365,
+            "keep": "daily"
+          },
+          {
+            "for_days": null,
+            "keep": "monthly"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767225601000,
+          "kind": "version",
+          "op": 1,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767312000005,
+          "kind": "version",
+          "op": 0,
+          "seq": 2,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767398400000,
+          "kind": "version",
+          "op": 0,
+          "seq": 3,
+          "superseded": false
+        }
+      ],
+      "removed": [
+        0
+      ]
+    },
+    {
+      "desc": "default: one per month after 395 days",
+      "now_ms": 1806105600000,
+      "policy": {
+        "trash_days": 30,
+        "versions": [
+          {
+            "for_days": 30,
+            "keep": "all"
+          },
+          {
+            "for_days": 365,
+            "keep": "daily"
+          },
+          {
+            "for_days": null,
+            "keep": "monthly"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767484800000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1768953600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 2,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1770681600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 3,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1810425600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 4,
+          "superseded": false
+        }
+      ],
+      "removed": [
+        0
+      ]
+    },
+    {
+      "desc": "default: trash kept 30 days",
+      "now_ms": 1769817600000,
+      "policy": {
+        "trash_days": 30,
+        "versions": [
+          {
+            "for_days": 30,
+            "keep": "all"
+          },
+          {
+            "for_days": 365,
+            "keep": "daily"
+          },
+          {
+            "for_days": null,
+            "keep": "monthly"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767312000000,
+          "kind": "tombstone",
+          "op": 0,
+          "seq": 2,
+          "superseded": false
+        }
+      ],
+      "removed": []
+    },
+    {
+      "desc": "default: trash emptied after 30 days",
+      "now_ms": 1769904000000,
+      "policy": {
+        "trash_days": 30,
+        "versions": [
+          {
+            "for_days": 30,
+            "keep": "all"
+          },
+          {
+            "for_days": 365,
+            "keep": "daily"
+          },
+          {
+            "for_days": null,
+            "keep": "monthly"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767312000000,
+          "kind": "tombstone",
+          "op": 0,
+          "seq": 2,
+          "superseded": false
+        }
+      ],
+      "removed": [
+        0,
+        1
+      ]
+    },
+    {
+      "desc": "moved heads follow the version policy",
+      "now_ms": 1769904000000,
+      "policy": {
+        "trash_days": 30,
+        "versions": [
+          {
+            "for_days": 30,
+            "keep": "all"
+          },
+          {
+            "for_days": 365,
+            "keep": "daily"
+          },
+          {
+            "for_days": null,
+            "keep": "monthly"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767312000000,
+          "kind": "moved",
+          "op": 0,
+          "seq": 2,
+          "superseded": false
+        }
+      ],
+      "removed": []
+    },
+    {
+      "desc": "bounded rules: older than the last phase removed, heads kept",
+      "now_ms": 1767571200000,
+      "policy": {
+        "trash_days": 1,
+        "versions": [
+          {
+            "for_days": 1,
+            "keep": "all"
+          },
+          {
+            "for_days": 2,
+            "keep": "daily"
+          }
+        ]
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767312000001,
+          "kind": "version",
+          "op": 0,
+          "seq": 2,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767398400001,
+          "kind": "version",
+          "op": 0,
+          "seq": 3,
+          "superseded": false
+        }
+      ],
+      "removed": [
+        0
+      ]
+    },
+    {
+      "desc": "versions none: superseded removed at once",
+      "now_ms": 1767225600000,
+      "policy": {
+        "trash_days": 0,
+        "versions": "none"
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 2,
+          "superseded": false
+        }
+      ],
+      "removed": [
+        0
+      ]
+    },
+    {
+      "desc": "versions none: deleted node removed at once",
+      "now_ms": 1767225600000,
+      "policy": {
+        "trash_days": 0,
+        "versions": "none"
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": true
+        },
+        {
+          "committed_ms": 1767225600000,
+          "kind": "tombstone",
+          "op": 0,
+          "seq": 2,
+          "superseded": false
+        }
+      ],
+      "removed": [
+        0,
+        1
+      ]
+    },
+    {
+      "desc": "conflict with a tombstone head is not deleted",
+      "now_ms": 1853625600000,
+      "policy": {
+        "trash_days": 0,
+        "versions": "none"
+      },
+      "records": [
+        {
+          "committed_ms": 1767225600000,
+          "kind": "version",
+          "op": 0,
+          "seq": 1,
+          "superseded": false
+        },
+        {
+          "committed_ms": 1767225600000,
+          "kind": "tombstone",
+          "op": 0,
+          "seq": 2,
+          "superseded": false
+        }
+      ],
+      "removed": []
+    }
+  ],
+  "upload_framing": [
+    {
+      "body": "835820fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf765820101010101010101010101010101010101010101010101010101010101010101044010102038358203eee11bc882e5c82671ef6dd87349cb62ae9a09fa08ea570c1820444241aa37e5820101010101010101010101010101010101010101010101010101010101010101059012c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b",
+      "budget": 1000,
+      "desc": "two items",
+      "result": {
+        "body_hash": "7c28fcc92d51669167220002ac7f09807c9786bc258bf51fb7239e6706eb6d4e",
+        "failed": null,
+        "verified": [
+          "fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76",
+          "3eee11bc882e5c82671ef6dd87349cb62ae9a09fa08ea570c1820444241aa37e"
+        ]
+      }
+    },
+    {
+      "body": "835820fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76582010101010101010101010101010101010101010101010101010101010101010104401010202",
+      "budget": 1000,
+      "desc": "tampered ciphertext",
+      "result": {
+        "body_hash": "bf7ec1420e97e6615fb0dd6a60ba3c0a922c25f6e29db7eace91df3c7fe30a95",
+        "failed": {
+          "chunk_id": "fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76",
+          "code": "bad_chunk_id"
+        },
+        "verified": []
+      }
+    },
+    {
+      "body": "835820fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf765820101010101010101010101010101010101010101010101010101010101010101044010102038358203eee11bc882e5c82671ef6dd87349cb62ae9a09fa08ea570c1820444241aa37e5820101010101010101010101010101010101010101010101010101010101010101059012c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b",
+      "budget": 100,
+      "desc": "over the reservation",
+      "result": {
+        "body_hash": "7c28fcc92d51669167220002ac7f09807c9786bc258bf51fb7239e6706eb6d4e",
+        "failed": {
+          "chunk_id": "3eee11bc882e5c82671ef6dd87349cb62ae9a09fa08ea570c1820444241aa37e",
+          "code": "reservation_exceeded"
+        },
+        "verified": [
+          "fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76"
+        ]
+      }
+    },
+    {
+      "body": "835820fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf7658201010101010101010101010101010101010101010101010101010101010101010580401010203",
+      "budget": 1000,
+      "desc": "non-canonical length head",
+      "result": {
+        "body_hash": "ba9903d2df9b9a5656f35957ca2e8da38fd74771d8d77b77287bcbd5b28c576d",
+        "failed": {
+          "chunk_id": "fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76",
+          "code": "invalid_request"
+        },
+        "verified": []
+      }
+    },
+    {
+      "body": "835820fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76582010101010101010101010101010101010101010101010101010101010101010105f4401010203ff",
+      "budget": 1000,
+      "desc": "indefinite-length ciphertext",
+      "result": {
+        "body_hash": "0746bc9d9c66209a9b1ec84c2be5541d1ed53c9df7bdf3587a71b91c6087392d",
+        "failed": {
+          "chunk_id": "fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76",
+          "code": "invalid_request"
+        },
+        "verified": []
+      }
+    },
+    {
+      "body": "835820fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf765820101010101010101010101010101010101010101010101010101010101010101044010102038358203eee11bc882e5c82671ef6dd87349cb62ae9a09fa08ea570c1820444241aa37e5820101010101010101010101010101010101010101010101010101010101010101059012c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a",
+      "budget": 1000,
+      "desc": "truncated",
+      "result": {
+        "body_hash": "73a733fd0d880b76faf9181cf545a27018d8ad231463ee99f6698047a9f13378",
+        "failed": {
+          "chunk_id": "3eee11bc882e5c82671ef6dd87349cb62ae9a09fa08ea570c1820444241aa37e",
+          "code": "invalid_request"
+        },
+        "verified": [
+          "fd66e721b0c3d4cb34d4c3b9b0ed1592f055d7190b20b30000fbfab0a57dbf76"
+        ]
+      }
+    },
+    {
+      "body": "",
+      "budget": 1000,
+      "desc": "empty body",
+      "result": {
+        "body_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "failed": null,
+        "verified": []
+      }
+    }
+  ]
+}

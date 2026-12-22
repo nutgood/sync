@@ -1,0 +1,38 @@
+[package]
+name = "fsync-client-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Sync native host glue: reqwest transport, WebSocket realtime, file-backed store (client.md C-19)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fsync"
+path = "src/bin/fsync.rs"
+
+[dependencies]
+fsync-client.workspace = true
+fsync-proto.workspace = true
+fsync-crypto.workspace = true
+# client.md C-1.2: rustls (aws-lc-rs provider, platform verifier) + http2.
+reqwest = { workspace = true, features = ["http2"] }
+tokio = { workspace = true }
+# client.md C-1.2: rustls with webpki roots for wss://.
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { workspace = true, features = ["sink", "std"] }
+thiserror.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+clap = { workspace = true, features = ["env"] }
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,182 @@
+//! Test support: a virtual clock, ID tokens, fixtures and an in-memory fake server
+//! implementing the protocol over the [`Transport`](crate::host::Transport) trait.
+
+pub(crate) mod fake;
+pub(crate) mod fixtures;
+pub(crate) mod flows;
+pub(crate) mod smoke;
+
+use core::cell::Cell;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::rc::Rc;
+
+use crate::host::{Clock, HostError, IdTokenSource};
+
+/// A virtual clock: `sleep_ms` advances time and yields once.
+#[derive(Clone)]
+pub(crate) struct TestClock {
+    pub now: Rc<Cell<u64>>,
+}
+
+impl TestClock {
+    pub(crate) fn new(start_ms: u64) -> Self {
+        TestClock {
+            now: Rc::new(Cell::new(start_ms)),
+        }
+    }
+
+    pub(crate) fn advance(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
+}
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// Yields to the executor once.
+pub(crate) async fn yield_now() {
+    YieldOnce(false).await
+}
+
+impl Clock for TestClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.now.get()
+    }
+
+    async fn sleep_ms(&self, ms: u64) {
+        self.advance(ms);
+        yield_now().await;
+    }
+}
+
+/// ID tokens `idtok:<email>`, understood by the fake server.
+#[derive(Clone)]
+pub(crate) struct TestIdTokens {
+    pub email: String,
+    pub fresh_calls: Rc<Cell<u32>>,
+}
+
+impl TestIdTokens {
+    pub(crate) fn new(email: &str) -> Self {
+        TestIdTokens {
+            email: email.to_string(),
+            fresh_calls: Rc::new(Cell::new(0)),
+        }
+    }
+}
+
+impl IdTokenSource for TestIdTokens {
+    async fn id_token(&self, fresh: bool) -> Result<String, HostError> {
+        if fresh {
+            self.fresh_calls.set(self.fresh_calls.get() + 1);
+        }
+        Ok(format!("idtok:{}", self.email))
+    }
+}
+
+/// Default test config against the fake server.
+pub(crate) fn config(label: &str) -> crate::SyncConfig {
+    let mut c = crate::SyncConfig::new(fake::ORIGIN, "org.example.app", "client.example", label);
+    c.allow_http = false;
+    c.policy.use_realtime = false;
+    c
+}
+
+/// A [`MemoryStore`](crate::store::memory::MemoryStore) that counts `OUTBOX` and
+/// `PENDING_OBJ` scans and `Cache` blob reads (cost regressions, PORT-2/3/4).
+#[derive(Clone, Default)]
+pub(crate) struct CountingStore {
+    pub inner: crate::store::memory::MemoryStore,
+    pub outbox_scans: Rc<Cell<u32>>,
+    pub pending_scans: Rc<Cell<u32>>,
+    pub cache_gets: Rc<Cell<u32>>,
+    pub commit_quota: Rc<Cell<bool>>,
+    pub cache_put_error: Rc<std::cell::RefCell<Option<crate::host::StoreError>>>,
+}
+
+impl crate::host::LocalStore for CountingStore {
+    async fn get(
+        &self,
+        table: crate::host::TableId,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, crate::host::StoreError> {
+        self.inner.get(table, key).await
+    }
+
+    async fn scan(
+        &self,
+        table: crate::host::TableId,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::host::StoreError> {
+        if table == crate::store::table::OUTBOX {
+            self.outbox_scans.set(self.outbox_scans.get() + 1);
+        }
+        if table == crate::store::table::PENDING_OBJ {
+            self.pending_scans.set(self.pending_scans.get() + 1);
+        }
+        self.inner.scan(table, start, end, limit).await
+    }
+
+    async fn commit(&self, batch: crate::host::WriteBatch) -> Result<(), crate::host::StoreError> {
+        if self.commit_quota.get() {
+            return Err(crate::host::StoreError::QuotaExceeded);
+        }
+        self.inner.commit(batch).await
+    }
+
+    async fn blob_put(
+        &self,
+        kind: crate::host::BlobKind,
+        id: &[u8; 32],
+        bytes: &[u8],
+    ) -> Result<(), crate::host::StoreError> {
+        if kind == crate::host::BlobKind::Cache
+            && let Some(err) = self.cache_put_error.borrow().clone()
+        {
+            return Err(err);
+        }
+        self.inner.blob_put(kind, id, bytes).await
+    }
+
+    async fn blob_get(
+        &self,
+        kind: crate::host::BlobKind,
+        id: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, crate::host::StoreError> {
+        if kind == crate::host::BlobKind::Cache {
+            self.cache_gets.set(self.cache_gets.get() + 1);
+        }
+        self.inner.blob_get(kind, id).await
+    }
+
+    async fn blob_delete(
+        &self,
+        kind: crate::host::BlobKind,
+        id: &[u8; 32],
+    ) -> Result<(), crate::host::StoreError> {
+        self.inner.blob_delete(kind, id).await
+    }
+
+    async fn blob_list(
+        &self,
+        kind: crate::host::BlobKind,
+    ) -> Result<Vec<[u8; 32]>, crate::host::StoreError> {
+        self.inner.blob_list(kind).await
+    }
+}

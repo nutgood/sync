@@ -1,0 +1,331 @@
+//! `Idempotency-Key` (API Conventions; server.md S-7.10).
+//!
+//! Applies to any `POST` or `DELETE` under `/v1/` that carries the header, except the
+//! calls idempotent by content (`.../log`, `.../chunks`, `.../edges`, `.../chunks/have`,
+//! `.../chunks/read`) and `/v1/sessions*`, where the header is ignored.
+//!
+//! The scope is the authenticated principal (`a:<account>`, `i:<issuer>|<subject>`,
+//! `l:<token hash>`, `p:<ip>`). The middleware authenticates the request itself before
+//! consulting the store (a stored response is never replayed to a caller that could not
+//! have made the request); a request that does not authenticate passes through to the
+//! handler, which rejects it. A per-(scope, key) async mutex serializes concurrent
+//! duplicates. Responses with status 429 or ≥ 500 are not stored.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use http_body_util::BodyExt;
+
+use crate::auth::request_mac::{AuthScheme, H_ID_TOKEN, auth_scheme};
+use crate::auth::{
+    client_ip, lookup_link, read_body, request_target, route_body_limit, session_from_headers,
+    verify_id_token,
+};
+use crate::clock::{DAY, Ms};
+use crate::error::ApiError;
+use crate::state::AppState;
+use crate::store::tables::{self, IdemRow};
+use crate::store::{run_read, run_write};
+
+pub const HEADER: &str = "idempotency-key";
+/// Largest response stored for replay.
+pub const MAX_STORED_RESPONSE: usize = 16 << 20;
+
+type LockMap = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+
+/// Per-(scope, key) async mutexes.
+#[derive(Default)]
+pub struct IdemLocks(Mutex<LockMap>);
+
+impl IdemLocks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn lock(&self, scope: &str, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = {
+            let mut g = match self.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.retain(|_, w| w.strong_count() > 0);
+            let k = (scope.to_string(), key.to_string());
+            match g.get(&k).and_then(Weak::upgrade) {
+                Some(m) => m,
+                None => {
+                    let m = Arc::new(tokio::sync::Mutex::new(()));
+                    g.insert(k, Arc::downgrade(&m));
+                    m
+                }
+            }
+        };
+        m.lock_owned().await
+    }
+}
+
+/// Whether the S-7.10 rule applies to `method path`.
+pub fn applies(method: &Method, path: &str) -> bool {
+    if method != Method::POST && method != Method::DELETE {
+        return false;
+    }
+    if !path.starts_with("/v1/") || path.starts_with("/v1/sessions") {
+        return false;
+    }
+    !(path.ends_with("/log")
+        || path.ends_with("/chunks")
+        || path.ends_with("/edges")
+        || path.ends_with("/chunks/have")
+        || path.ends_with("/chunks/read"))
+}
+
+/// 1..=255 visible ASCII characters.
+pub fn valid_key(k: &[u8]) -> bool {
+    (1..=255).contains(&k.len()) && k.iter().all(|b| (0x21..=0x7e).contains(b))
+}
+
+/// `req_hash = BLAKE3(method || 0x00 || path_and_query || 0x00 || body)` (S-7.10).
+pub fn req_hash(method: &str, path_and_query: &str, body: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(method.as_bytes());
+    h.update(&[0]);
+    h.update(path_and_query.as_bytes());
+    h.update(&[0]);
+    h.update(body);
+    *h.finalize().as_bytes()
+}
+
+/// The authenticated scope of a buffered request, or `None` if it does not authenticate
+/// (then the handler produces the error and nothing is stored).
+async fn scope_of(
+    state: &AppState,
+    parts: &axum::http::request::Parts,
+    body: &Bytes,
+) -> Option<String> {
+    match auth_scheme(&parts.headers) {
+        AuthScheme::Session(_) => {
+            let p = session_from_headers(state, parts).await.ok()?;
+            let ctx = p.finish(&fsync_crypto::session::body_hash(body)).ok()?;
+            Some(format!("a:{}", hex::encode(ctx.account_id)))
+        }
+        AuthScheme::Link(b) => {
+            let (_, _, th) = lookup_link(state, &b).await.ok()??;
+            Some(format!("l:{}", hex::encode(th)))
+        }
+        AuthScheme::Other => None,
+        AuthScheme::None => {
+            let token = match parts.headers.get(H_ID_TOKEN) {
+                Some(v) => Some(v.to_str().ok()?.to_string()),
+                None if is_json(&parts.headers) => {
+                    serde_json::from_slice::<serde_json::Value>(body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("id_token")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_string)
+                        })
+                }
+                None => None,
+            };
+            match token {
+                Some(t) => {
+                    let id = verify_id_token(state, &t).await.ok()?;
+                    Some(format!("i:{}|{}", id.issuer, id.subject))
+                }
+                None => Some(format!(
+                    "p:{}",
+                    client_ip(state, &parts.headers, &parts.extensions)
+                )),
+            }
+        }
+    }
+}
+
+/// Whether the request's media type is `application/json` (the only body an `id_token`
+/// member is looked for in).
+fn is_json(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn stored_response(row: &IdemRow) -> Response {
+    let status = StatusCode::from_u16(row.status).unwrap_or(StatusCode::OK);
+    let mut r = (status, Body::from(row.body.clone())).into_response();
+    if !row.content_type.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&row.content_type)
+    {
+        r.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    r
+}
+
+/// The S-7.10 middleware.
+pub async fn middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(key_hdr) = req.headers().get(HEADER) else {
+        return next.run(req).await;
+    };
+    if !applies(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+    if !valid_key(key_hdr.as_bytes()) {
+        return ApiError::invalid("Idempotency-Key must be 1 to 255 visible ASCII characters")
+            .into_response();
+    }
+    let key = String::from_utf8_lossy(key_hdr.as_bytes()).into_owned();
+    let (parts, body) = req.into_parts();
+    // The route's own S-7.2 limit (from Content-Length before reading, then while
+    // reading), so the middleware never buffers more than the handler would accept.
+    let limit = route_body_limit(&parts.method, parts.uri.path());
+    // DOS-4: the large routes are Session-only; without a session credential the handler
+    // refuses the request before buffering, so the middleware must not buffer either.
+    if limit.max > crate::auth::MIB
+        && !matches!(auth_scheme(&parts.headers), AuthScheme::Session(_))
+    {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    let body = match read_body(&parts.headers, body, limit).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    let Some(scope) = scope_of(&state, &parts, &body).await else {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    };
+    let rh = req_hash(parts.method.as_str(), &request_target(&parts), &body);
+    let _guard = state.idem.lock(&scope, &key).await;
+    let now = state.now_ms();
+    let (s2, k2) = (scope.clone(), key.clone());
+    let existing = run_read(state.meta.clone(), move |tx| {
+        Ok::<_, ApiError>(tables::idem::T.get(tx, &tables::idem::key(&s2, &k2))?)
+    })
+    .await;
+    let existing = match existing {
+        Ok(e) => e,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(row) = existing.as_ref().filter(|r| r.at_ms + DAY > now) {
+        if row.req_hash == rh {
+            return stored_response(row);
+        }
+        return ApiError::invalid("Idempotency-Key reused with a different request")
+            .into_response();
+    }
+    let resp = next.run(Request::from_parts(parts, Body::from(body))).await;
+    let status = resp.status().as_u16();
+    if status == 429 || status >= 500 {
+        return resp;
+    }
+    let (rparts, rbody) = resp.into_parts();
+    let bytes = match http_body_util::Limited::new(rbody, MAX_STORED_RESPONSE)
+        .collect()
+        .await
+    {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            tracing::warn!("idempotent response not buffered: {e}");
+            return ApiError::internal("response body").into_response();
+        }
+    };
+    let content_type = rparts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let row = IdemRow {
+        req_hash: rh,
+        status,
+        content_type,
+        body: bytes.to_vec(),
+        at_ms: now,
+    };
+    let old_at: Option<Ms> = existing.map(|r| r.at_ms);
+    if let Err(e) = run_write(state.meta.clone(), move |tx| {
+        if let Some(at) = old_at {
+            tables::idem_expiry::T.delete(tx, &tables::idem_expiry::key(at, &scope, &key))?;
+        }
+        tables::idem::T.put(tx, &tables::idem::key(&scope, &key), &row)?;
+        tables::idem_expiry::T.put(
+            tx,
+            &tables::idem_expiry::key(row.at_ms, &scope, &key),
+            &tables::Empty {},
+        )?;
+        Ok::<_, ApiError>(())
+    })
+    .await
+    {
+        tracing::warn!("storing idempotent response failed: {e}");
+    }
+    Response::from_parts(rparts, Body::from(bytes))
+}
+
+/// Housekeeping (S-12.1): deletes `idem` rows older than 24 h. Returns how many.
+pub fn sweep_tx(
+    tx: &mut dyn crate::store::WriteTx,
+    now: Ms,
+    limit: usize,
+) -> Result<usize, crate::store::StoreError> {
+    let end = tables::idem_expiry::prefix1(now - DAY + 1);
+    let keys = tables::idem_expiry::T.scan_keys(
+        tx,
+        crate::store::KeyRange::all().with_end(std::ops::Bound::Excluded(end.as_slice())),
+        limit,
+        crate::store::Dir::Asc,
+    )?;
+    for k in &keys {
+        let d = tables::idem_expiry::decode_key(k)?;
+        tables::idem::T.delete(tx, &tables::idem::key(&d.scope, &d.idem_key))?;
+        tables::idem_expiry::T.delete(tx, k)?;
+    }
+    Ok(keys.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// server.md S-7.10: which calls the key applies to.
+    #[test]
+    fn applies_to_non_content_idempotent_calls() {
+        assert!(applies(&Method::POST, "/v1/accounts"));
+        assert!(applies(&Method::DELETE, "/v1/me/reset"));
+        assert!(applies(&Method::POST, "/v1/keyring"));
+        assert!(!applies(&Method::GET, "/v1/me"));
+        assert!(!applies(&Method::PUT, "/v1/me/master-blob"));
+        assert!(!applies(&Method::POST, "/v1/sessions"));
+        assert!(!applies(&Method::POST, "/v1/sessions/s_x/prove"));
+        assert!(!applies(&Method::DELETE, "/v1/sessions/current"));
+        for p in [
+            "/v1/spaces/00/log",
+            "/v1/spaces/00/chunks",
+            "/v1/spaces/00/manifests/11/edges",
+            "/v1/spaces/00/chunks/have",
+            "/v1/spaces/00/chunks/read",
+        ] {
+            assert!(!applies(&Method::POST, p), "{p}");
+        }
+        assert!(!applies(&Method::POST, "/oidc/token"));
+    }
+
+    #[test]
+    fn key_syntax_and_hash() {
+        assert!(valid_key(b"a"));
+        assert!(valid_key(&[b'~'; 255]));
+        assert!(!valid_key(b""));
+        assert!(!valid_key(&[b'a'; 256]));
+        assert!(!valid_key(b"a b"));
+        assert!(!valid_key("é".as_bytes()));
+        let h = req_hash("POST", "/v1/x", b"{}");
+        assert_ne!(h, req_hash("POST", "/v1/x?", b"{}"));
+        assert_ne!(h, req_hash("DELETE", "/v1/x", b"{}"));
+        // Field separation: method/path boundary is unambiguous.
+        assert_ne!(req_hash("POS", "T/v1/x", b"{}"), h);
+    }
+}

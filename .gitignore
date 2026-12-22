@@ -1,0 +1,27 @@
+# Local apps, deployment secrets and state
+/notes/
+.env
+.env.*
+!.env.example
+/drive-data/
+/sync-data/
+/secrets/
+*.key
+*.pem
+*.sqlite3
+*.sqlite3-*
+*.sqlite-*
+*.log
+
+# Rust, browser builds and local test output
+/target/
+**/*.rs.bk
+/bench-data/
+/drive/node_modules/
+/drive/dist/
+/drive/src/wasm/
+/drive/test-results/
+/drive/playwright-report/
+__pycache__/
+.ruff_cache/
+.DS_Store

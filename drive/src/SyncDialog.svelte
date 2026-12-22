@@ -1,0 +1,170 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { Check, RotateCw, ShieldCheck } from "@lucide/svelte";
+  import Modal from "./ui/Modal.svelte";
+  import SyncActivity from "./SyncActivity.svelte";
+  import { writeStage, type Transfers } from "./transfers";
+  import Button from "./ui/Button.svelte";
+  import Spinner from "./ui/Spinner.svelte";
+  import { DialogTask } from "./dialogTask.svelte";
+  import { date, readable } from "./common";
+  import PendingExport from "./PendingExport.svelte";
+  import { message } from "./bridge";
+  import { writable } from "./model";
+  import type { Checkpoint, Pending, Space, SyncStatus } from "./types";
+  import type { SheetProps } from "./content";
+
+  let { bridge, close, space, status, changed, success, paused, summary, traffic }: SheetProps & {
+    space: Space; status: SyncStatus | null; paused: boolean; summary: string; traffic: Transfers;
+  } = $props();
+  let queue = $state.raw<Pending[]>();
+  let cancel = $state.raw<Pending>();
+  let snapshots = $state.raw<Checkpoint[]>();
+  let checkpointError = $state("");
+  let loadNumber = 0;
+  let persistence = $state("Checking…");
+  const task = new DialogTask();
+
+  function pendingReason(p: Pending) {
+    switch (p.blocked) {
+      case "not_member": return "You no longer have access";
+      case "not_writer": return "You now have view-only access";
+      case "not_admin": return "Only an admin can make this change";
+      case "quota_exceeded": return "The owner’s storage is full";
+      case "destination_unreachable": case "not_found": return "Destination moved or deleted";
+      case "document_conflict": return "The document or its base revision is unavailable";
+      case "write_conflict": return "This change could not be applied. Export a copy to keep it";
+      case "history_changed": return "Membership changed without sharing history. Export this change before discarding it";
+      case "key_not_held": case "stale_keyring": return "Waiting for a new encryption key";
+      case "batch_too_large": return "Change exceeds the server’s size limit";
+      case "signin_required": case "unauthorized": return "Sign in again to continue";
+      case "rate_limited": return "Waiting for the server";
+      case null: {
+        const previous = queue?.find(other => other.space === p.space && other.intent < p.intent);
+        return writeStage(p, previous, status, paused, traffic);
+      }
+      default: return "Couldn’t sync this change";
+    }
+  }
+
+  async function checkStorage() {
+    try {
+      const granted = await navigator.storage?.persisted?.();
+      persistence = granted === undefined ? "Unknown" : granted ? "Granted" : "Not granted";
+    } catch { persistence = "Unknown"; }
+  }
+
+  let queueRequest = 0;
+  async function loadQueue() {
+    const request = ++queueRequest;
+    const items = await bridge.call("pending");
+    if (request !== queueRequest) return;
+    queue = items;
+    if (cancel) {
+      const selected = cancel;
+      cancel = items.find(p => p.space === selected.space && p.intent === selected.intent && p.state !== "sent");
+    }
+  }
+
+  async function load() {
+    const id = ++loadNumber;
+    await loadQueue();
+    // Reading local writes must work even if the checkpoint server is offline.
+    void bridge.call("checkpoints", {space:space.id}).then(list => {
+      if (id === loadNumber) { snapshots = list; checkpointError = ""; }
+    }).catch(e => { if (id === loadNumber) checkpointError = message(e); });
+  }
+
+  onMount(() => {
+    void checkStorage();
+    void task.run(load);
+    // An upload can finish or lose permission while this dialog is open.
+    // Refresh local writes independently of the network checkpoint list.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const off = bridge.on(e => {
+      if (e.type !== "changed" && e.type !== "status" && e.type !== "alert") return;
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        void loadQueue().catch(err => task.error = message(err));
+      }, 150);
+    });
+    return () => { off(); clearTimeout(timer); };
+  });
+
+  async function discard() {
+    if (!cancel) return;
+    await bridge.call("cancel", {space:cancel.space, intent:cancel.intent});
+    cancel = undefined;
+    changed();
+    await load();
+  }
+
+  async function retry() {
+    try {
+      await bridge.call("retry");
+      await bridge.call("sync");
+    } finally {
+      changed();
+      await load();
+    }
+  }
+
+  async function checkpoint() {
+    const seq = await bridge.call("checkpoint", {space:space.id});
+    success("Created checkpoint at revision " + seq);
+    changed();
+    await load();
+  }
+</script>
+
+<Modal title="Sync details" onClose={close} busy={task.busy} class="manage-dialog">
+  {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
+  {#if cancel}
+    <p>Discard the unsynced change “<bdi>{cancel.label}</bdi>”? Its local data may be lost.</p>
+    <div class="modal-actions">
+      <Button disabled={task.busy} onclick={() => cancel = undefined}>Keep</Button>
+      <Button class="danger" disabled={task.busy} onclick={() => task.run(discard)}>Discard change</Button>
+    </div>
+  {:else}
+    <SyncActivity {summary} {traffic} {status} {paused}/>
+    <div class="section-line"><h3>On this device</h3>
+      <Button icon={RotateCw} class="small" disabled={task.busy || paused || !!traffic.checking} onclick={() => task.run(retry)}>Retry sync</Button>
+    </div>
+    <p>Persistent storage · {persistence}</p>
+    {#if persistence === "Unknown" || persistence === "Not granted"}
+      <p class="notice">Your browser may delete unsynced changes when storage runs low. Keep a separate copy until sync finishes.</p>
+    {/if}
+    {#if status?.faults}<div class="notice error">Sync is paused in {status.faults} spaces after a verification problem.</div>{/if}
+    {#if queue?.length === 0}<p class="inline"><Check size={17}/>No pending changes</p>{/if}
+    {#each queue ?? [] as p (p.space + p.intent)}
+      <div class="activity-row">
+        <div>
+          <strong><bdi>{p.label}</bdi></strong>
+          <p>{pendingReason(p)}{p.bytes ? " · " + readable(p.bytes) + " remaining" : ""}</p>
+          {#if p.staged && p.blocked}<p>Export a copy before discarding this change.</p>{/if}
+        </div>
+        <div class="button-group">
+          <PendingExport {bridge} {task} {p}/>
+          <Button class="small red" disabled={task.busy || p.state === "sent"} onclick={() => cancel = p}>Discard</Button>
+        </div>
+      </div>
+    {/each}
+    <section class="vertical">
+      <h3>Checkpoints for {space.root?.name || "this drive"}</h3>
+      <p>A signed snapshot helps new devices open this drive after older sync records expire. A checkpoint covers this space only. Shared items have separate checkpoints.</p>
+      <p>Last verified revision {space.seq} · Keyring {space.keyring}</p>
+      {#if checkpointError}<p class="notice">Could not refresh checkpoints. {checkpointError}</p>{/if}
+      {#if snapshots?.length === 0}<p>No checkpoints yet.</p>{/if}
+      {#each snapshots ?? [] as c (c.seq)}
+        <div class="activity-row">
+          <div><strong>Revision {c.seq}</strong><p>{date(c.signed, true)}</p></div>
+          {#if c.objections}<span class="red">{c.objections} objections</span>{:else}<ShieldCheck size={18}/>{/if}
+        </div>
+      {/each}
+      {#if writable(space)}
+        <Button icon={ShieldCheck} disabled={task.busy} onclick={() => task.run(checkpoint)}>Create checkpoint</Button>
+      {/if}
+    </section>
+    {#if task.busy}<div class="inline"><Spinner/>Checking sync…</div>{/if}
+  {/if}
+</Modal>

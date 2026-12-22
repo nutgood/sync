@@ -1,0 +1,37 @@
+[package]
+name = "fsync-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Tree-at-scale benchmarks (spec 16, prolly-tree.md PT-11)"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fsync-bench"
+path = "src/main.rs"
+
+[dependencies]
+fsync-tree = { workspace = true }
+fsync-prolly = { workspace = true }
+fsync-chunk = { workspace = true }
+fsync-crypto = { workspace = true }
+fsync-proto = { workspace = true }
+fsync-server = { workspace = true, features = ["testing"] }
+rayon = { workspace = true }
+clap = { workspace = true }
+pollster = { workspace = true }
+hdrhistogram = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+base64 = { workspace = true }
+zeroize = { workspace = true }
+blake3 = { workspace = true }
+tempfile = { workspace = true }

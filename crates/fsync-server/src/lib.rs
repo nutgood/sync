@@ -1,0 +1,310 @@
+//! Sync single-node server (server.md).
+//!
+//! - Storage: [`store`] (the transactional [`store::MetaStore`] of spec 3.1, keyspace
+//!   S-4, SQLite S-5), [`blob`] (spec 3.1 blob store, local files S-6), [`clock`] (S-2.1),
+//!   [`ids`] (S-2.2), [`config`] (S-15).
+//! - HTTP core: [`http`] (router S-10.0, CORS, `Date`, rate limits, idempotency),
+//!   [`auth`] (principals, request MAC, sessions, ID tokens, links), [`error`] (Problem
+//!   documents), [`oidc_dev`] (bundled dev issuer), [`nsmanifest`] (namespaces), [`mail`],
+//!   [`hub`] (sequencers, buses, connections), [`workers`] (S-12), [`domain`] (S-9).
+//! - [`Server`] / [`ServerDeps`] (S-1.3); [`testing`] behind `feature = "testing"`.
+#![forbid(unsafe_code)]
+
+pub mod blob;
+pub mod clock;
+pub mod config;
+pub mod ids;
+pub mod store;
+
+pub mod auth;
+pub mod domain;
+pub mod error;
+pub mod http;
+pub mod hub;
+pub mod idempotency;
+pub mod mail;
+pub mod nsmanifest;
+pub mod oidc_dev;
+pub mod ratelimit;
+pub mod state;
+pub mod workers;
+
+#[cfg(feature = "testing")]
+pub mod testing;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+pub use auth::{IdTokenVerifier, JwksVerifier, Principal, SessionCtx, VerifiedIdentity};
+pub use blob::{BlobError, BlobKey, BlobStore, ChunkLocks, FsBlobStore};
+pub use clock::{Clock, DAY, ManualClock, Ms, OffsetClock, SystemClock};
+pub use config::{Config, ConfigError};
+pub use error::{ApiError, ApiResult};
+pub use mail::{DirMailer, Email, LogMailer, Mailer, MemoryMailer};
+pub use nsmanifest::{HttpsManifestFetcher, ManifestFetcher, StaticManifestFetcher};
+pub use state::{AppState, Effect};
+pub use store::{
+    Dir, KeyRange, MetaStore, ReadTx, SqliteOptions, SqliteStore, StoreError, Table, TableKind,
+    WriteTx, run_read, run_write,
+};
+pub use workers::{WorkReport, Worker, Workers};
+
+/// Failure to start (S-1.3, S-15.3).
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Storage(#[from] StorageOpenError),
+    #[error(transparent)]
+    DevIssuer(#[from] oidc_dev::DevIssuerError),
+    #[error("ID token verifier: {0}")]
+    IdTokens(#[from] auth::IdTokenError),
+    #[error("manifest fetcher: {0}")]
+    Fetcher(#[from] nsmanifest::FetchError),
+}
+
+/// The injected dependencies (S-1.3).
+pub struct ServerDeps {
+    pub clock: Arc<dyn Clock>,
+    pub meta: Arc<dyn MetaStore>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub mailer: Arc<dyn Mailer>,
+    pub manifests: Arc<dyn ManifestFetcher>,
+    pub id_tokens: Arc<dyn IdTokenVerifier>,
+}
+
+/// `fsync@<host of public_url>`.
+fn mail_from(cfg: &Config) -> String {
+    let rest = cfg
+        .public_url
+        .split_once("://")
+        .map_or(cfg.public_url.as_str(), |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("localhost");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once(':')
+            .map_or(authority, |(h, _)| h)
+            .to_string()
+    };
+    format!("fsync@{host}")
+}
+
+/// The dev issuer's URL (S-13.1).
+pub fn dev_issuer_url(cfg: &Config) -> String {
+    format!("{}/oidc", cfg.public_url)
+}
+
+impl ServerDeps {
+    /// SQLite at `<data_dir>/meta.sqlite3`, files at `<data_dir>/blobs`, `SystemClock`,
+    /// the mailer from config, the HTTPS manifest fetcher, and the JWKS verifier (with
+    /// the in-process dev issuer when enabled) (S-1.3, S-15.3).
+    pub async fn from_config(cfg: &Config) -> Result<Self, StartError> {
+        let mut cfg = cfg.clone();
+        cfg.validate()?;
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let (meta, blobs) = open_storage(&cfg).await?;
+        let mailer: Arc<dyn Mailer> = match cfg.mail.kind {
+            config::MailKind::Log => Arc::new(LogMailer),
+            config::MailKind::Dir => Arc::new(DirMailer::new(
+                cfg.mail_dir(),
+                mail_from(&cfg),
+                clock.clone(),
+            )),
+        };
+        let dev = if cfg.oidc.dev_issuer {
+            Some(Arc::new(oidc_dev::DevIssuer::load_or_create(
+                &cfg.dev_issuer_key_path(),
+                dev_issuer_url(&cfg),
+                clock.clone(),
+            )?))
+        } else {
+            None
+        };
+        Ok(ServerDeps {
+            clock,
+            meta: Arc::new(meta),
+            blobs: Arc::new(blobs),
+            mailer,
+            manifests: Arc::new(HttpsManifestFetcher::new()?),
+            id_tokens: Arc::new(JwksVerifier::new(&cfg.oidc, dev)?),
+        })
+    }
+}
+
+/// The server (S-1.3).
+#[derive(Clone)]
+pub struct Server {
+    state: AppState,
+}
+
+impl Server {
+    /// Builds the application state. Loads (or creates) the dev issuer key when enabled.
+    pub async fn new(mut cfg: Config, deps: ServerDeps) -> Result<Server, StartError> {
+        cfg.validate()?;
+        let dev_issuer = if cfg.oidc.dev_issuer {
+            if !cfg.public_url_is_loopback() {
+                tracing::warn!(
+                    "the bundled dev OIDC issuer is enabled on a non-loopback public_url;                      anyone can sign in as any email (server.md S-13.1)"
+                );
+            }
+            Some(Arc::new(oidc_dev::DevIssuer::load_or_create(
+                &cfg.dev_issuer_key_path(),
+                dev_issuer_url(&cfg),
+                deps.clock.clone(),
+            )?))
+        } else {
+            None
+        };
+        let inner = state::AppInner {
+            rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),
+            metering: Arc::new(nsmanifest::MeteringKeys::from_config(&cfg.metering)),
+            cfg,
+            clock: deps.clock,
+            meta: deps.meta,
+            blobs: deps.blobs,
+            mailer: deps.mailer,
+            manifests: deps.manifests,
+            id_tokens: deps.id_tokens,
+            dev_issuer,
+            hub: hub::Hub::new(),
+            idem: idempotency::IdemLocks::new(),
+            chunk_locks: ChunkLocks::new(),
+            chains: domain::state::ChainCache::default(),
+            keyrings: domain::state::KeyringCache::default(),
+            kicks: workers::Kicks::default(),
+        };
+        Ok(Server {
+            state: AppState(Arc::new(inner)),
+        })
+    }
+
+    /// The complete app, including `/oidc` when the dev issuer is enabled.
+    pub fn router(&self) -> axum::Router {
+        http::router(self.state.clone())
+    }
+
+    /// The worker scheduler (cheap clone).
+    pub fn workers(&self) -> Workers {
+        Workers::new(self.state.clone())
+    }
+
+    /// The shared state (for in-process callers such as `testing`).
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Serves on `listener` until `shutdown` resolves (S-1.3). Starts the periodic
+    /// workers iff `workers.enabled`. Realtime connections are closed at shutdown.
+    pub async fn serve(
+        self,
+        listener: tokio::net::TcpListener,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let router = self.router();
+        self.serve_router(router, listener, shutdown).await
+    }
+
+    /// Like [`Self::serve`], for hosts adding their own UI and identity routes to
+    /// [`Self::router`]. Keeps worker and connection shutdown under the same lifecycle.
+    pub async fn serve_router(
+        self,
+        app: axum::Router,
+        listener: tokio::net::TcpListener,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let handles = if self.state.cfg.workers.enabled {
+            self.workers().spawn_periodic()
+        } else {
+            Vec::new()
+        };
+        let hub = self.state.hub.clone();
+        let res = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            hub.kill(hub::KillSelector::All);
+        })
+        .await;
+        for h in handles {
+            h.abort();
+        }
+        res
+    }
+}
+
+/// Failure to prepare the data directory (server.md S-15.3).
+#[derive(Debug, thiserror::Error)]
+pub enum StorageOpenError {
+    #[error("data directory: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("metadata store: {0}")]
+    Store(#[from] StoreError),
+    #[error("blob store: {0}")]
+    Blob(#[from] BlobError),
+}
+
+/// Storage part of startup (server.md S-15.3): creates `data_dir`, empties
+/// `<data_dir>/tmp`, opens the SQLite store at `<data_dir>/meta.sqlite3` (creating the
+/// schema, S-5) and the file blob store at `<data_dir>/blobs` (emptying its `.tmp`, S-6.2).
+pub async fn open_storage(cfg: &Config) -> Result<(SqliteStore, FsBlobStore), StorageOpenError> {
+    tokio::fs::create_dir_all(&cfg.data_dir).await?;
+    let tmp = cfg.tmp_dir();
+    match tokio::fs::remove_dir_all(&tmp).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    tokio::fs::create_dir_all(&tmp).await?;
+    let meta_path = cfg.meta_path();
+    let meta = tokio::task::spawn_blocking(move || SqliteStore::open(meta_path))
+        .await
+        .map_err(|e| StoreError::Backend(format!("open task failed: {e}")))??;
+    let blobs = FsBlobStore::open(cfg.blobs_dir()).await?;
+    Ok((meta, blobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// server.md S-15.3: startup creates data_dir, empties tmp/, creates blobs/ and the
+    /// SQLite database.
+    #[tokio::test]
+    async fn open_storage_prepares_data_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: d.path().join("data"),
+            ..Config::default()
+        };
+        let (meta, blobs) = open_storage(&cfg).await.unwrap();
+        assert!(cfg.meta_path().is_file());
+        assert!(cfg.blobs_dir().is_dir());
+        std::fs::write(cfg.tmp_dir().join("upload-1"), b"partial").unwrap();
+        meta.write(&mut |tx| tx.put(Table::Blob, b"k", b"v"))
+            .unwrap();
+        blobs
+            .put(BlobKey([1; 32]), bytes::Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        drop((meta, blobs));
+        let (meta, blobs) = open_storage(&cfg).await.unwrap();
+        assert_eq!(std::fs::read_dir(cfg.tmp_dir()).unwrap().count(), 0);
+        let mut v = None;
+        meta.read(&mut |tx| {
+            v = tx.get(Table::Blob, b"k")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v, Some(b"v".to_vec()));
+        assert_eq!(blobs.len(BlobKey([1; 32])).await.unwrap(), Some(1));
+    }
+}

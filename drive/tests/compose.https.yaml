@@ -1,0 +1,9 @@
+# Test-only local CA and reverse proxy. No external DNS or certificates.
+services:
+  proxy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    command: ["caddy", "reverse-proxy", "--from", "https://localhost", "--to", "drive:8080", "--internal-certs", "--disable-redirects"]
+    ports:
+      - "127.0.0.1:${TEST_TLS_PORT:?missing test port}:443"
+    depends_on:
+      - drive

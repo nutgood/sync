@@ -1,0 +1,1159 @@
+//! The durable offline queue (client.md C-16): records, lifecycle, ordering, blocking,
+//! cancelling, and sending with the retry rules of C-17.
+
+use fsync_proto::ErrorCode;
+use fsync_proto::codec::Bytes;
+use fsync_proto::ids::{ManifestId, SpaceId};
+
+use crate::error::{Error, TamperCheck, TamperReport};
+use crate::events::Event;
+use crate::host::WriteBatch;
+use crate::inner::{Inner, SpaceCell, SpaceStatus, Wake};
+use crate::keyring::keys::Deriver;
+use crate::log::build::build_batch;
+use crate::retry::Backoff;
+use crate::store::{
+    Intent, IntentState, OwnBatch, PlainOp, SignedBatch, outbox_key, own_batch_key, put_rec, table,
+    version_key,
+};
+
+/// A pending write as shown to the host (C-3.5 `Space::pending`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingWrite {
+    /// Intent ID.
+    pub intent: u64,
+    /// UI label.
+    pub label: String,
+    /// Lifecycle state (`queued`, `uploading`, `ready`, `sent`, `blocked`).
+    pub state: String,
+    /// Code when blocked.
+    pub blocked: Option<ErrorCode>,
+    /// Ciphertext bytes still to upload.
+    pub pending_bytes: u64,
+    /// Staged files that can be exported, even after the byte counter reaches zero.
+    pub staged_files: usize,
+    /// Creation time (ms).
+    pub created_ms: u64,
+}
+
+impl From<&Intent> for PendingWrite {
+    fn from(i: &Intent) -> Self {
+        PendingWrite {
+            intent: i.id,
+            label: i.label.clone(),
+            state: i.state.as_str().to_string(),
+            blocked: i.blocked.as_deref().map(ErrorCode::parse),
+            pending_bytes: i.pending_bytes,
+            // A view also has upload jobs, but its derived pages aren't files.
+            staged_files: i
+                .ops
+                .iter()
+                .filter(|op| op.kind == "version")
+                .count()
+                .min(i.uploads.len())
+                + usize::from(crate::document::has_draft(i))
+                + usize::from(crate::streams::pending::has_draft(i)),
+            created_ms: i.created_ms,
+        }
+    }
+}
+
+impl crate::Sync {
+    /// All local writes in space and intent order, including unfollowed spaces.
+    pub async fn pending_writes(&self) -> Result<Vec<(SpaceId, PendingWrite)>, Error> {
+        let mut writes = Vec::new();
+        for (key, bytes) in self
+            .inner
+            .db
+            .scan(table::OUTBOX, &[], None, usize::MAX)
+            .await?
+        {
+            let space = key.get(..16).and_then(SpaceId::from_bytes).ok_or_else(|| {
+                Error::Store(crate::host::StoreError::Corrupt("outbox key".into()))
+            })?;
+            let intent: Intent = fsync_proto::from_slice(&bytes).map_err(|e| {
+                Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}")))
+            })?;
+            writes.push((space, PendingWrite::from(&intent)));
+        }
+        Ok(writes)
+    }
+
+    /// Cancel a local write, including after membership loss. Unknown outcomes are refused.
+    pub async fn discard_pending_write(&self, space: SpaceId, intent: u64) -> Result<(), Error> {
+        let cell = self.inner.space_cell(&space).ok_or(Error::NotFound)?;
+        cancel(&self.inner, &cell, intent).await
+    }
+
+    /// Read staged uploads in operation order as (original basename, plaintext).
+    /// A document edit yields its visible content as `<name>.document.json`.
+    /// Event data and immutable blob uploads yield `unsynced-change.bin`
+    /// and `unsynced-blob.bin`, respectively.
+    /// Metadata and versions referencing existing objects have no staged upload.
+    /// This buffers the entire result and never consumes the write.
+    pub async fn export_pending_files(
+        &self,
+        space: SpaceId,
+        intent: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let files = self
+            .stream_pending_files(space, intent, async |index, data| {
+                if index == chunks.len() {
+                    chunks.push(Vec::new());
+                }
+                chunks[index].extend_from_slice(data);
+                Ok(())
+            })
+            .await?;
+        Ok(files
+            .into_iter()
+            .zip(chunks)
+            .map(|((name, _), data)| (name, data))
+            .collect())
+    }
+
+    /// Stream staged plaintext in operation order, returning name and length for
+    /// each file. The sink receives the zero-based file index and at least one
+    /// chunk per file (possibly empty). It must discard output on error and
+    /// must not re-enter this space. No membership or network is required.
+    pub async fn stream_pending_files(
+        &self,
+        space: SpaceId,
+        intent: u64,
+        mut sink: impl AsyncFnMut(usize, &[u8]) -> Result<(), Error>,
+    ) -> Result<Vec<(String, u64)>, Error> {
+        use crate::objects::read::{Reader, open_object};
+        let inner = &self.inner;
+        let cell = inner.space_cell(&space).ok_or(Error::NotFound)?;
+        let _guard = cell.state.lock().await;
+        let row = load_intent(inner, &space, intent)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let mut files = Vec::new();
+        if crate::streams::pending::has_draft(&row) {
+            let file = crate::streams::pending::export(inner, &cell, &row, sink).await?;
+            return Ok(vec![file]);
+        }
+        if crate::document::has_draft(&row) {
+            let (name, bytes) = crate::document::export_draft(inner, &space, intent).await?;
+            sink(0, &bytes).await?;
+            files.push((name, bytes.len() as u64));
+        }
+        for (idx, op) in row.ops.iter().enumerate() {
+            let ("version", Some(node)) = (op.kind.as_str(), op.node_id) else {
+                continue;
+            };
+            // Address the staged record directly. A concurrent version can replace the index.
+            let key = version_key(&space, &node, crate::objects::local_seq(intent), idx as u32);
+            let v = inner
+                .db
+                .get_rec::<crate::store::VersionRecord>(table::VERSION, &key)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let manifest_id = v.manifest_id.ok_or(Error::NotFound)?;
+            if !row.uploads.contains(&manifest_id) {
+                continue;
+            }
+            let m = crate::objects::Material {
+                version_id: v.version_id,
+                manifest_id,
+                edges_hash: v.edges_hash.ok_or(Error::NotFound)?,
+                fk: fsync_crypto::secret::FileKey::from_bytes(v.fk.ok_or(Error::KeyUnavailable)?),
+                name: v.name,
+                size: v.size,
+                mtime: v.mtime_ms as i64,
+                media_type: v.media_type,
+            };
+            let opened = open_object(inner, &space, cell.base(), &m).await?;
+            let mut reader = Reader::new(space, cell.base(), opened, (0, m.size));
+            let inline = reader.inline().unwrap_or_default();
+            let mut size = inline.len() as u64;
+            sink(files.len(), inline).await?;
+            while !reader.done() {
+                for piece in reader.next_group(inner).await? {
+                    size += piece.len() as u64;
+                    sink(files.len(), &piece).await?;
+                }
+            }
+            if size != m.size {
+                return Err(Error::Protocol("pending file size mismatch".into()));
+            }
+            files.push((m.name, m.size));
+        }
+        Ok(files)
+    }
+}
+
+/// Promotions and manual checkpoints require a settled local queue for the
+/// affected space. Limit repeated attempts on one intent, not the batch size.
+pub(crate) async fn settle(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    let mut backoff = Backoff::new();
+    let mut previous = None;
+    let mut attempts = 0;
+    loop {
+        let Some(head) = active_intents(inner, &cell.id).await?.into_iter().next() else {
+            return Ok(());
+        };
+        if previous != Some(head.id) {
+            previous = Some(head.id);
+            attempts = 0;
+        }
+        if attempts >= 16 {
+            return Err(Error::Offline);
+        }
+        attempts += 1;
+        // Only background workers schedule transport retries. A scoped caller
+        // needs the original failure while the intent stays durable.
+        let result = flush_space(inner, cell, &mut backoff).await;
+        if matches!(result, Err(Error::Offline)) {
+            inner.set_online(false);
+        }
+        match result? {
+            Flushed::RetryAfter(ms) => inner.host.clock.sleep_ms(ms).await,
+            Flushed::Blocked => {
+                return Err(Error::InvalidArgument(
+                    "a blocked write must be retried or cancelled first".into(),
+                ));
+            }
+            _ => crate::sync_loop::catch_up(inner, cell).await?,
+        }
+    }
+}
+
+fn needs_validation(intent: &Intent) -> bool {
+    crate::streams::guarded_intent(intent)
+        || intent.ops.iter().any(|op| {
+            matches!(op.kind.as_str(), "tree" | "version" | "doc")
+                || crate::document::is_snapshot(op)
+                || crate::document::is_tag(op)
+        })
+}
+
+/// Replay just this intent. Later queued restores must not make an earlier write look safe.
+async fn destinations_live(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut crate::inner::SpaceState,
+    intent: &Intent,
+) -> Result<bool, Error> {
+    use crate::tree::terr;
+    use fsync_tree::{Input, OpPos, TreeOp};
+    if !crate::log::ensure_tree(inner, cell, st).await? {
+        return Err(Error::KeyUnavailable);
+    }
+    let mut tree = st.tree.as_ref().ok_or(Error::KeyUnavailable)?.state.fork();
+    let seq = cell.rec().seq.max(
+        tree.last_applied()
+            .max(tree.base_pos())
+            .map_or(0, |p| p.seq),
+    ) + 1;
+    let mut restored = std::collections::BTreeSet::new();
+    for (idx, op) in intent.ops.iter().enumerate() {
+        if crate::document::is_snapshot(op)
+            && !crate::document::snapshot_allowed(cell, &tree, intent, op).await?
+        {
+            return Ok(false);
+        }
+        let Some(input) = crate::tree::plain_input(op) else {
+            continue;
+        };
+        let target = match &input {
+            Input::Tree(TreeOp::Create { parent, .. } | TreeOp::Move { parent, .. }) => {
+                Some(*parent)
+            }
+            Input::Tree(TreeOp::Rename { node, .. }) => Some(*node),
+            Input::Version(v) if op.kind == "version" => Some(v.node),
+            // Trash recovery may immediately move a restored orphan to the root.
+            Input::Tree(TreeOp::Restore { node }) => {
+                restored.insert(*node);
+                None
+            }
+            Input::Tree(TreeOp::Delete { node }) => {
+                restored.remove(node);
+                None
+            }
+            _ => None,
+        };
+        if let Some(node) = target
+            && tree.path(node).await.map_err(terr)?.is_none()
+        {
+            return Ok(false);
+        }
+        if (crate::document::has_draft(intent) || crate::document::is_tag(op))
+            && !crate::document::can_sign(inner, cell, &tree, op, &input).await?
+        {
+            return Ok(false);
+        }
+        tree.apply(
+            OpPos {
+                seq,
+                idx: idx as u32,
+            },
+            input,
+        )
+        .await
+        .map_err(terr)?;
+    }
+    for node in restored {
+        if tree.path(node).await.map_err(terr)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Every intent of a space, in `id` order (C-16.3).
+pub(crate) async fn intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, Error> {
+    let mut v = Vec::new();
+    for (_, b) in inner.db.scan_prefix(table::OUTBOX, &s.0).await? {
+        v.push(
+            fsync_proto::from_slice::<Intent>(&b).map_err(|e| {
+                Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}")))
+            })?,
+        );
+    }
+    Ok(v)
+}
+
+/// An acknowledged write that could not take effect keeps its staged data
+/// for local export. It consumed a device sequence and must never be resent.
+pub(crate) const WRITE_CONFLICT: &str = "write_conflict";
+
+/// Conflicts are recovery records, not dependencies of later edits or of
+/// checkpoint duties. Ordinary errors (quota, access, etc.) still stop the queue.
+fn recovery_only(i: &Intent) -> bool {
+    i.state == IntentState::Blocked
+        && i.signed.is_none()
+        && matches!(
+            i.blocked.as_deref(),
+            Some(WRITE_CONFLICT | crate::document::CONFLICT | crate::streams::HISTORY_CHANGED)
+        )
+}
+
+pub(crate) async fn active_intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, Error> {
+    let mut rows = intents(inner, s).await?;
+    rows.retain(|i| !recovery_only(i));
+    Ok(rows)
+}
+
+/// Enqueues one intent (one future batch, spec 13.2) together with the `extra` writes
+/// (built from the new intent's ID) in one commit (C-10.1 step 6). Returns its ID.
+pub(crate) async fn enqueue(
+    inner: &Inner,
+    s: &SpaceId,
+    label: String,
+    ops: Vec<PlainOp>,
+    uploads: Vec<ManifestId>,
+    pending_bytes: u64,
+    extra: impl FnOnce(u64) -> WriteBatch,
+) -> Result<u64, Error> {
+    if ops.is_empty() {
+        return Err(Error::InvalidArgument(
+            "an intent needs at least one op".into(),
+        ));
+    }
+    let (id, mut b) = inner.db.next_intent(1).await?;
+    let intent = Intent {
+        id,
+        ops,
+        label,
+        state: if uploads.is_empty() {
+            IntentState::Ready
+        } else {
+            IntentState::Queued
+        },
+        signed: None,
+        blocked: None,
+        uploads,
+        attempts: 0,
+        created_ms: inner.now_ms(),
+        pending_bytes,
+    };
+    put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
+    b.extend(extra(id));
+    inner.db.commit(b).await?;
+    if let Some(c) = inner.space_cell(s) {
+        crate::tree::invalidate(&c);
+    }
+    // A new intent is never blocked: the counts grow by it, with no outbox scan per write.
+    inner.update_status(|st| {
+        st.pending_batches += 1;
+        st.pending_bytes += pending_bytes;
+    });
+    inner.wake(Wake::Outbox(*s));
+    Ok(id)
+}
+
+/// Enqueues several intents (consecutive IDs, in order) and the `extra` writes built from
+/// their IDs in one commit (C-5.3 item 5: rewrap intents with their duty). No intents
+/// still commits `extra`.
+pub(crate) async fn enqueue_many(
+    inner: &Inner,
+    s: &SpaceId,
+    intents: Vec<(String, Vec<PlainOp>)>,
+    extra: impl FnOnce(Vec<u64>) -> WriteBatch,
+) -> Result<Vec<u64>, Error> {
+    let (first, mut b) = inner.db.next_intent(intents.len() as u64).await?;
+    let mut ids = Vec::with_capacity(intents.len());
+    for (k, (label, ops)) in intents.into_iter().enumerate() {
+        if ops.is_empty() {
+            return Err(Error::InvalidArgument(
+                "an intent needs at least one op".into(),
+            ));
+        }
+        let id = first + k as u64;
+        let intent = Intent {
+            id,
+            ops,
+            label,
+            state: IntentState::Ready,
+            signed: None,
+            blocked: None,
+            uploads: Vec::new(),
+            attempts: 0,
+            created_ms: inner.now_ms(),
+            pending_bytes: 0,
+        };
+        put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
+        ids.push(id);
+    }
+    b.extend(extra(ids.clone()));
+    inner.db.commit(b).await?;
+    if let Some(c) = inner.space_cell(s) {
+        crate::tree::invalidate(&c);
+    }
+    refresh_counts(inner).await?;
+    inner.wake(Wake::Outbox(*s));
+    Ok(ids)
+}
+
+/// Recomputes `Status.pending_batches/pending_bytes/blocked` from the outbox.
+pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    let mut blocked = Vec::new();
+    for (k, v) in inner.db.scan(table::OUTBOX, &[], None, usize::MAX).await? {
+        let i: Intent = fsync_proto::from_slice(&v)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}"))))?;
+        n += 1;
+        bytes += i.pending_bytes;
+        if i.state == IntentState::Blocked
+            && let Some(s) = SpaceId::from_bytes(&k[..16])
+        {
+            blocked.push((
+                s,
+                i.id,
+                ErrorCode::parse(i.blocked.as_deref().unwrap_or("internal")),
+            ));
+        }
+    }
+    inner.update_status(|s| {
+        s.pending_batches = n;
+        s.pending_bytes = bytes;
+        s.blocked = blocked;
+    });
+    Ok(())
+}
+
+async fn put_intent(inner: &Inner, s: &SpaceId, i: &Intent) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    put_rec(&mut b, table::OUTBOX, outbox_key(s, i.id), i);
+    inner.db.commit(b).await?;
+    Ok(())
+}
+
+async fn load_intent(inner: &Inner, s: &SpaceId, id: u64) -> Result<Option<Intent>, Error> {
+    Ok(inner.db.get_rec(table::OUTBOX, &outbox_key(s, id)).await?)
+}
+
+/// Blocks an intent (C-16.4) and emits `WriteBlocked`.
+pub(crate) async fn block(
+    inner: &Inner,
+    s: &SpaceId,
+    mut i: Intent,
+    code: ErrorCode,
+) -> Result<(), Error> {
+    i.state = IntentState::Blocked;
+    i.blocked = Some(code.as_str().to_string());
+    put_intent(inner, s, &i).await?;
+    if recovery_only(&i)
+        && let Some(cell) = inner.space_cell(s)
+    {
+        crate::tree::invalidate(&cell);
+    }
+    refresh_counts(inner).await?;
+    inner.emit(Event::WriteBlocked {
+        space: *s,
+        intent: i.id,
+        code,
+    });
+    Ok(())
+}
+
+/// C-9.5 steps 1–6: builds and signs the batch of intent `id` and commits the signed form,
+/// the `own_batch` row and `space.device_seq` (C-5.3 item 3) before anything is sent.
+pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(), Error> {
+    let s = cell.id;
+    let mut st = cell.state.lock().await;
+    cell.check_not_faulted()?;
+    let Some(mut intent) = load_intent(inner, &s, id).await? else {
+        return Ok(());
+    };
+    if intent.signed.is_some() || recovery_only(&intent) {
+        return Ok(());
+    }
+    if crate::streams::stale(cell, &intent)? {
+        return block(
+            inner,
+            &s,
+            intent,
+            ErrorCode::Other(crate::streams::HISTORY_CHANGED.into()),
+        )
+        .await;
+    }
+    if matches!(*cell.status.borrow(), SpaceStatus::KeyUnavailable) {
+        // C-9.7 case 3: queued but not signed meanwhile.
+        return Err(Error::KeyUnavailable);
+    }
+    let mut b = WriteBatch::default();
+    if needs_validation(&intent) && !destinations_live(inner, cell, &mut st, &intent).await?
+        || !crate::document::reapply(inner, cell, &st, &mut intent, &mut b).await?
+    {
+        let reason = if crate::document::has_draft(&intent)
+            || intent.ops.iter().any(crate::document::is_snapshot)
+        {
+            crate::document::CONFLICT
+        } else {
+            "destination_unreachable"
+        };
+        return block(inner, &s, intent, ErrorCode::Other(reason.into())).await;
+    }
+    let identity = inner.ready_identity()?;
+    let view = cell
+        .view()
+        .ok_or_else(|| Error::Protocol("space keyring not verified".into()))?;
+    let epoch = view
+        .state
+        .current_epoch()
+        .ok_or_else(|| Error::Protocol("keyring without an epoch".into()))?;
+    let keys = Deriver::new(inner)
+        .epoch_keys(&s, epoch)
+        .ok_or(Error::KeyUnavailable)?;
+    let mut rec = cell.rec();
+    let max = inner.api.instance()?.limits.max_batch_bytes;
+    let built = match build_batch(&s, &view, &keys, &identity, &rec, &intent.ops, max) {
+        Ok(b) => b,
+        Err(Error::TxTooLarge) => {
+            block(inner, &s, intent, ErrorCode::BatchTooLarge).await?;
+            return Err(Error::TxTooLarge);
+        }
+        Err(e) => return Err(e),
+    };
+    let device_seq = built.batch.device_seq;
+    intent.signed = Some(SignedBatch {
+        bytes: Bytes(built.bytes),
+        epoch: built.epoch,
+        device_seq,
+        keyring_len: built.batch.keyring_len,
+    });
+    intent.state = IntentState::Sent;
+    rec.device_seq = device_seq;
+    let reapplied = !b.ops.is_empty();
+    put_rec(&mut b, table::OUTBOX, outbox_key(&s, id), &intent);
+    put_rec(
+        &mut b,
+        table::OWN_BATCH,
+        own_batch_key(&s, device_seq),
+        &OwnBatch {
+            batch_id: built.batch.id(),
+            intent_id: id,
+        },
+    );
+    put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    if reapplied {
+        crate::tree::invalidate(cell);
+    }
+    Ok(())
+}
+
+/// Re-signing (C-9.5): deletes the `own_batch` row, sets `space.device_seq` back to
+/// `signed.device_seq - 1` (or to `device_seq_floor` when the server is ahead), clears
+/// `signed`, in one commit. Only for definitive rejections.
+pub(crate) async fn unsign(
+    inner: &Inner,
+    cell: &SpaceCell,
+    id: u64,
+    device_seq_floor: Option<u64>,
+) -> Result<(), Error> {
+    let s = cell.id;
+    let _g = cell.state.lock().await;
+    let Some(mut intent) = load_intent(inner, &s, id).await? else {
+        return Ok(());
+    };
+    let Some(signed) = intent.signed.take() else {
+        return Ok(());
+    };
+    let mut rec = cell.rec();
+    rec.device_seq = match device_seq_floor {
+        Some(f) => f,
+        None => signed.device_seq.saturating_sub(1),
+    };
+    intent.state = IntentState::Ready;
+    let mut b = WriteBatch::default();
+    b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
+    put_rec(&mut b, table::OUTBOX, outbox_key(&s, id), &intent);
+    put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    Ok(())
+}
+
+/// C-16.5: deletes an intent that is not sent (or sent and definitively rejected), its
+/// upload jobs and local version records, in one commit.
+pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(), Error> {
+    let s = cell.id;
+    let _g = cell.state.lock().await;
+    let Some(intent) = load_intent(inner, &s, id).await? else {
+        return Err(Error::NotFound);
+    };
+    if intent.state == IntentState::Sent {
+        return Err(Error::InvalidArgument(
+            "the intent was sent; its outcome is not known yet".into(),
+        ));
+    }
+    let mut b = WriteBatch::default();
+    b.delete(table::OUTBOX, outbox_key(&s, id));
+    if crate::document::has_draft(&intent) {
+        b.delete(table::DOCUMENT_DRAFT, outbox_key(&s, id));
+    }
+    let mut rolled_back = None;
+    if let Some(signed) = &intent.signed {
+        b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
+        // A definitively rejected batch consumed no server `device_seq`: give it back, as
+        // `unsign` does, or the next batch leaves a gap (`bad_device_seq`, C-16.3).
+        let mut rec = cell.rec();
+        if rec.device_seq == signed.device_seq {
+            rec.device_seq = signed.device_seq.saturating_sub(1);
+            put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+            rolled_back = Some(rec);
+        }
+    }
+    for m in &intent.uploads {
+        b.delete(table::PENDING_OBJ, crate::store::pending_obj_key(&s, m));
+    }
+    let seq = crate::objects::local_seq(intent.id);
+    for (i, op) in intent.ops.iter().enumerate() {
+        if let (Some(n), "version" | "tombstone" | "moved") = (op.node_id, op.kind.as_str()) {
+            b.delete(table::VERSION, version_key(&s, &n, seq, i as u32));
+            if let Some(v) = crate::store::plain_version_id(op) {
+                // A verified record can already supersede this local index,
+                // including the acknowledged version of a hidden file.
+                let key = crate::store::version_idx_key(&s, &v);
+                if inner.db.get(table::VERSION_IDX, &key).await?
+                    == Some(crate::store::version_idx_value(&n, seq, i as u32))
+                {
+                    b.delete(table::VERSION_IDX, key);
+                }
+            }
+        }
+    }
+    // Pending blobs of the cancelled jobs go after their rows (C-2.4 rule).
+    let mut blobs = Vec::new();
+    for m in &intent.uploads {
+        if let Some(j) = inner
+            .db
+            .get_rec::<crate::store::UploadJob>(
+                table::PENDING_OBJ,
+                &crate::store::pending_obj_key(&s, m),
+            )
+            .await?
+        {
+            blobs.extend(j.chunks.iter().map(|c| c.0));
+        }
+    }
+    inner.db.commit(b).await?;
+    if let Some(rec) = rolled_back {
+        *cell.rec.borrow_mut() = rec;
+    }
+    let referenced = crate::objects::upload::pending_referenced_set(inner).await?;
+    for c in blobs {
+        if !referenced.contains(&c) {
+            inner
+                .db
+                .blob_delete(crate::host::BlobKind::Pending, &c.0)
+                .await?;
+        }
+    }
+    crate::tree::invalidate(cell);
+    refresh_counts(inner).await?;
+    inner.wake(Wake::Outbox(s));
+    Ok(())
+}
+
+/// After `cancel` deleted `intent` while its uploads ran (C-16.5): removes any upload job
+/// row the worker wrote back and the `Pending` blobs no other job lists.
+async fn drop_cancelled_jobs(inner: &Inner, s: &SpaceId, intent: &Intent) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    let mut blobs = Vec::new();
+    for m in &intent.uploads {
+        let k = crate::store::pending_obj_key(s, m);
+        if let Some(j) = inner
+            .db
+            .get_rec::<crate::store::UploadJob>(table::PENDING_OBJ, &k)
+            .await?
+        {
+            blobs.extend(j.chunks.iter().map(|c| c.0));
+            b.delete(table::PENDING_OBJ, k);
+        }
+    }
+    inner.db.commit(b).await?;
+    let referenced = crate::objects::upload::pending_referenced_set(inner).await?;
+    for c in blobs {
+        if !referenced.contains(&c) {
+            inner
+                .db
+                .blob_delete(crate::host::BlobKind::Pending, &c.0)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// What [`flush_space`] reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flushed {
+    /// No intent left.
+    Empty,
+    /// The first intent was sent; waiting for it to appear in the log.
+    Waiting,
+    /// The queue is blocked (C-16.4).
+    Blocked,
+    /// Retry after this many ms (repeated conflicts or redirects).
+    RetryAfter(u64),
+}
+
+/// The outbox worker of one space (C-16.3): strictly in `id` order, at most one intent sent
+/// and unverified at a time.
+pub(crate) async fn flush_space(
+    inner: &Inner,
+    cell: &SpaceCell,
+    backoff: &mut Backoff,
+) -> Result<Flushed, Error> {
+    let s = cell.id;
+    let mut retries = Retries::default();
+    // C-16.3: one worker per space at a time.
+    let _worker = cell.outbox.lock().await;
+    loop {
+        cell.check_not_faulted()?;
+        let list = active_intents(inner, &s).await?;
+        let Some(first) = list.into_iter().next() else {
+            return Ok(Flushed::Empty);
+        };
+        if matches!(*cell.status.borrow(), SpaceStatus::KeyUnavailable) {
+            return Err(Error::KeyUnavailable);
+        }
+        // Background workers and promotion can flush without a preceding pull.
+        // Check guarded objects before uploading chunks and again
+        // before signing. A grant can occur during a long upload.
+        if first.state == IntentState::Ready && needs_validation(&first)
+            || matches!(first.state, IntentState::Queued | IntentState::Uploading)
+                && crate::streams::guarded_intent(&first)
+        {
+            match crate::sync_loop::catch_up(inner, cell).await {
+                Ok(()) => {}
+                Err(Error::Server {
+                    code: code @ (ErrorCode::NotMember | ErrorCode::NotFound),
+                    ..
+                }) => {
+                    // A revoked space can refuse the pull before we ever append.
+                    // Cancellation may have won while the pull was in flight.
+                    let _guard = cell.state.lock().await;
+                    if let Some(current) = load_intent(inner, &s, first.id).await? {
+                        block(inner, &s, current, code).await?;
+                        return Ok(Flushed::Blocked);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match first.state {
+            IntentState::Blocked => return Ok(Flushed::Blocked),
+            IntentState::Queued | IntentState::Uploading => {
+                // C-16.5: `cancel` runs under the space mutex and may delete the intent while
+                // its uploads run (they do not hold the mutex). Every write of the intent
+                // here re-reads it under the mutex, so a cancelled intent is never put back.
+                {
+                    let _st = cell.state.lock().await;
+                    let Some(mut i) = load_intent(inner, &s, first.id).await? else {
+                        continue;
+                    };
+                    if crate::streams::stale(cell, &i)? {
+                        block(
+                            inner,
+                            &s,
+                            i,
+                            ErrorCode::Other(crate::streams::HISTORY_CHANGED.into()),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    if i.state == IntentState::Queued {
+                        i.state = IntentState::Uploading;
+                        put_intent(inner, &s, &i).await?;
+                    }
+                }
+                let r = crate::objects::upload::run_uploads(inner, cell, &first).await;
+                let _st = cell.state.lock().await;
+                let Some(mut cur) = load_intent(inner, &s, first.id).await? else {
+                    drop_cancelled_jobs(inner, &s, &first).await?;
+                    continue;
+                };
+                match r {
+                    Ok(()) => {}
+                    Err(e) if e.outcome_unknown() => return Err(e),
+                    Err(
+                        e @ Error::Server {
+                            code: ErrorCode::RateLimited | ErrorCode::LeaseHeld,
+                            ..
+                        },
+                    ) => return Err(e),
+                    Err(Error::Server { code, .. }) => {
+                        // C-16.4: quota_exceeded, not_writer, missing_chunk after retries...
+                        block(inner, &s, cur, code).await?;
+                        return Ok(Flushed::Blocked);
+                    }
+                    Err(Error::Protocol(m)) => {
+                        // C-17.4 bad_chunk_id with a corrupt local blob: block.
+                        let _ = m;
+                        block(inner, &s, cur, ErrorCode::Other("protocol".into())).await?;
+                        return Ok(Flushed::Blocked);
+                    }
+                    Err(e) => return Err(e),
+                }
+                cur.state = IntentState::Ready;
+                cur.pending_bytes = 0;
+                put_intent(inner, &s, &cur).await?;
+                refresh_counts(inner).await?;
+                continue;
+            }
+            IntentState::Ready => {
+                sign_intent(inner, cell, first.id).await?;
+                continue;
+            }
+            IntentState::Sent => {}
+        }
+        let Some(signed) = first.signed.clone() else {
+            return Err(Error::Protocol("sent intent without a signed batch".into()));
+        };
+        let r = inner
+            .api
+            .log_append(&s, signed.bytes.0.clone(), cell.base())
+            .await;
+        match r {
+            Ok(_) => {
+                inner.set_online(true);
+                // C-9.6: the response is not trusted; fetch and verify.
+                crate::sync_loop::catch_up(inner, cell).await?;
+                backoff.reset();
+                if load_intent(inner, &s, first.id)
+                    .await?
+                    .is_some_and(|i| !recovery_only(&i))
+                {
+                    return Ok(Flushed::Waiting);
+                }
+            }
+            Err(e) => {
+                if let Some(f) =
+                    handle_append_error(inner, cell, first, &signed, e, &mut retries, backoff)
+                        .await?
+                {
+                    return Ok(f);
+                }
+            }
+        }
+    }
+}
+
+/// Per-flush retry counters of one space's outbox worker.
+#[derive(Default)]
+struct Retries {
+    /// `stale_keyring` re-signs.
+    stale: u32,
+    /// `wrong_region` redirects followed.
+    redirects: u32,
+}
+
+/// C-17.4 rows for log appends. `Ok(None)` = loop again.
+async fn handle_append_error(
+    inner: &Inner,
+    cell: &SpaceCell,
+    intent: Intent,
+    signed: &SignedBatch,
+    e: Error,
+    retries: &mut Retries,
+    backoff: &mut Backoff,
+) -> Result<Option<Flushed>, Error> {
+    let s = cell.id;
+    if e.outcome_unknown() {
+        // C-17.1: resend the same bytes after backoff.
+        return Err(e);
+    }
+    let Error::Server { code, problem } = &e else {
+        return Err(e);
+    };
+    inner.set_online(true);
+    match code {
+        ErrorCode::StaleKeyring => {
+            retries.stale += 1;
+            {
+                let _g = cell.state.lock().await;
+                crate::keyring::fetch_keyring(inner, cell).await?;
+            }
+            unsign(inner, cell, intent.id, None).await?;
+            if retries.stale >= crate::config::STALE_KEYRING_RETRIES {
+                return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
+            }
+            Ok(None)
+        }
+        ErrorCode::BadDeviceSeq => {
+            let server = problem.seq.unwrap_or(0);
+            // Catch up first: if the log holds this intent's exact batch, it committed
+            // (whatever the server answered). With `server >= device_seq` the local store
+            // may have been restored from a copy, so a different batch of this device at
+            // this `device_seq` is adopted instead of being a collision (Implementation
+            // note e2e-8, replacing e2e-2); the bytes decide, not the server's claim.
+            if server >= signed.device_seq {
+                cell.restored_seq.set(Some(signed.device_seq));
+            }
+            let r = crate::sync_loop::catch_up(inner, cell).await;
+            cell.restored_seq.set(None);
+            r?;
+            if load_intent(inner, &s, intent.id)
+                .await?
+                .is_none_or(|i| recovery_only(&i))
+            {
+                return Ok(None); // it was committed
+            }
+            if server >= signed.device_seq {
+                // Local store behind the server: re-sign above everything known.
+                let floor = server.max(cell.rec().device_seq);
+                unsign(inner, cell, intent.id, Some(floor)).await?;
+                return Ok(None);
+            }
+            if server + 1 < signed.device_seq {
+                let r = TamperReport::space(
+                    s,
+                    TamperCheck::DeviceSeq,
+                    format!(
+                        "server device_seq {server} is below this device's {}",
+                        signed.device_seq - 1
+                    ),
+                );
+                crate::log::fault_space(inner, cell, r.clone()).await?;
+                Err(Error::Tamper(r))
+            } else {
+                Ok(Some(Flushed::RetryAfter(backoff.next_delay())))
+            }
+        }
+        ErrorCode::LeaseHeld | ErrorCode::RateLimited => Err(e),
+        ErrorCode::WrongRegion => {
+            // C-17.4: store the override and resend, once per flush; a second redirect
+            // waits for backoff (a server alternating bases must not spin the worker).
+            if retries.redirects >= 1 {
+                return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
+            }
+            retries.redirects += 1;
+            crate::sync_loop::set_region(inner, cell, problem.api.clone()).await?;
+            Ok(None)
+        }
+        ErrorCode::MissingChunk if crate::streams::pending::is_blob_rewrap(&intent) => {
+            // The grant's checkpoint depends on a current catalogue row
+            // for every immutable blob. Keep this duty pending on failure.
+            block(inner, &s, intent, code.clone()).await?;
+            Ok(Some(Flushed::Blocked))
+        }
+        ErrorCode::MissingChunk if intent.uploads.is_empty() => {
+            // Restore/rewrap of a removed manifest: drop with VersionGone.
+            let _ = cancel_sent(inner, cell, &intent).await;
+            inner.emit(Event::WriteBlocked {
+                space: s,
+                intent: intent.id,
+                code: code.clone(),
+            });
+            Ok(None)
+        }
+        ErrorCode::MissingChunk => {
+            // C-17.4: reset the jobs and redo have/upload/edges, at most 3 times.
+            if intent.attempts >= 3 {
+                block(inner, &s, intent, code.clone()).await?;
+                return Ok(Some(Flushed::Blocked));
+            }
+            unsign(inner, cell, intent.id, None).await?;
+            let mut b = WriteBatch::default();
+            for m in &intent.uploads {
+                let key = crate::store::pending_obj_key(&s, m);
+                if let Some(mut j) = inner
+                    .db
+                    .get_rec::<crate::store::UploadJob>(table::PENDING_OBJ, &key)
+                    .await?
+                {
+                    j.uploaded = 0;
+                    j.edges_done = false;
+                    put_rec(&mut b, table::PENDING_OBJ, key, &j);
+                }
+            }
+            if let Some(mut i) = load_intent(inner, &s, intent.id).await? {
+                i.attempts += 1;
+                i.state = IntentState::Queued;
+                put_rec(&mut b, table::OUTBOX, outbox_key(&s, i.id), &i);
+            }
+            inner.db.commit(b).await?;
+            Ok(None)
+        }
+        ErrorCode::NotMember
+        | ErrorCode::KeyNotHeld
+        | ErrorCode::NotWriter
+        | ErrorCode::NotAdmin => {
+            {
+                let _g = cell.state.lock().await;
+                let _ = crate::keyring::fetch_keyring(inner, cell).await;
+            }
+            block(inner, &s, intent, code.clone()).await?;
+            Ok(Some(Flushed::Blocked))
+        }
+        ErrorCode::QuotaExceeded | ErrorCode::BatchTooLarge | ErrorCode::InvalidRequest => {
+            block(inner, &s, intent, code.clone()).await?;
+            Ok(Some(Flushed::Blocked))
+        }
+        _ => {
+            block(inner, &s, intent, code.clone()).await?;
+            Ok(Some(Flushed::Blocked))
+        }
+    }
+}
+
+async fn cancel_sent(inner: &Inner, cell: &SpaceCell, intent: &Intent) -> Result<(), Error> {
+    unsign(inner, cell, intent.id, None).await?;
+    cancel(inner, cell, intent.id).await
+}
+
+/// `Sync::retry_blocked` (C-16.4): blocked intents become ready again.
+pub(crate) async fn unblock_all(inner: &Inner) -> Result<(), Error> {
+    unblock(inner, false).await
+}
+
+/// The periodic automatic retry (C-16.4): only `quota_exceeded` intents are retried; the
+/// other blocking codes (C-17.4, e.g. `invalid_request`) wait for `retry_blocked()`.
+pub(crate) async fn unblock_quota(inner: &Inner) -> Result<(), Error> {
+    unblock(inner, true).await
+}
+
+async fn unblock(inner: &Inner, quota_only: bool) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    let mut spaces = Vec::new();
+    for (k, v) in inner.db.scan(table::OUTBOX, &[], None, usize::MAX).await? {
+        let mut i: Intent = fsync_proto::from_slice(&v)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}"))))?;
+        if i.state == IntentState::Blocked
+            && !recovery_only(&i)
+            && (!quota_only || i.blocked.as_deref() == Some(ErrorCode::QuotaExceeded.as_str()))
+        {
+            i.state = if i.signed.is_some() {
+                IntentState::Sent
+            } else if i.uploads.is_empty() {
+                IntentState::Ready
+            } else {
+                IntentState::Queued
+            };
+            i.blocked = None;
+            put_rec(&mut b, table::OUTBOX, k.clone(), &i);
+            if let Some(s) = SpaceId::from_bytes(&k[..16]) {
+                spaces.push(s);
+            }
+        }
+    }
+    inner.db.commit(b).await?;
+    refresh_counts(inner).await?;
+    for s in spaces {
+        inner.wake(Wake::Outbox(s));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_write_view() {
+        let i = Intent {
+            id: 3,
+            ops: vec![],
+            label: "l".into(),
+            state: IntentState::Blocked,
+            signed: None,
+            blocked: Some("quota_exceeded".into()),
+            uploads: vec![],
+            attempts: 0,
+            created_ms: 5,
+            pending_bytes: 7,
+        };
+        let p = PendingWrite::from(&i);
+        assert_eq!(p.state, "blocked");
+        assert_eq!(p.blocked, Some(ErrorCode::QuotaExceeded));
+    }
+
+    /// client.md C-16.4 / C-17.4: the periodic retry unblocks only `quota_exceeded`
+    /// intents; `retry_blocked()` unblocks every blocked intent.
+    #[test]
+    fn periodic_retry_only_quota() {
+        let inner =
+            crate::testing::fixtures::test_inner(crate::api::testing::ScriptedTransport::new());
+        let s = SpaceId([1; 16]);
+        let mk = |id: u64, code: &str| Intent {
+            id,
+            ops: vec![],
+            label: "l".into(),
+            state: IntentState::Blocked,
+            signed: None,
+            blocked: Some(code.into()),
+            uploads: vec![],
+            attempts: 0,
+            created_ms: 5,
+            pending_bytes: 0,
+        };
+        let mut b = WriteBatch::default();
+        put_rec(
+            &mut b,
+            table::OUTBOX,
+            outbox_key(&s, 1),
+            &mk(1, "quota_exceeded"),
+        );
+        put_rec(
+            &mut b,
+            table::OUTBOX,
+            outbox_key(&s, 2),
+            &mk(2, "invalid_request"),
+        );
+        pollster::block_on(inner.db.commit(b)).unwrap();
+        let state = |id: u64| {
+            let i: Intent =
+                pollster::block_on(inner.db.get_rec(table::OUTBOX, &outbox_key(&s, id)))
+                    .unwrap()
+                    .unwrap();
+            i.state
+        };
+        pollster::block_on(unblock_quota(&inner)).unwrap();
+        assert_eq!(state(1), IntentState::Ready);
+        assert_eq!(state(2), IntentState::Blocked);
+        pollster::block_on(unblock_all(&inner)).unwrap();
+        assert_eq!(state(2), IntentState::Ready);
+    }
+}
+
+#[cfg(test)]
+mod recovery;

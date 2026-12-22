@@ -1,0 +1,135 @@
+//! The `fsync-server` binary (server.md S-15.4): metering keys, grant signing, and
+//! `serve` with a config file.
+
+use std::process::Command;
+use std::time::Duration;
+
+const BIN: &str = env!("CARGO_BIN_EXE_fsync-server");
+
+/// S-15.4: `metering-key generate` writes a key file and prints the config entry;
+/// `grant sign` prints a grant that the instance verifies (spec 14.5, E-14.6).
+#[tokio::test]
+async fn metering_key_and_grant_sign() {
+    let d = tempfile::tempdir().unwrap();
+    let key = d.path().join("op.key");
+    let out = Command::new(BIN)
+        .args(["metering-key", "generate", "--key-id", "op-2026", "--out"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let cfg_text = format!("[metering]\n{printed}");
+    let mut cfg = fsync_server::Config::from_toml_str(&cfg_text).unwrap();
+    cfg.validate().unwrap();
+    // Refuses to overwrite.
+    let again = Command::new(BIN)
+        .args(["metering-key", "generate", "--key-id", "x", "--out"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+
+    let out = Command::new(BIN)
+        .args(["grant", "sign", "--key"])
+        .arg(&key)
+        .args([
+            "--namespace",
+            "org.example.music",
+            "--metering",
+            "none",
+            "--quota",
+            "50GiB",
+            "--expires",
+            "2999-12-31",
+            "--trusted",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    m["name"] = serde_json::json!("Music");
+    let keys = fsync_server::nsmanifest::MeteringKeys::from_config(&cfg.metering);
+    let row = fsync_server::store::tables::NsRow {
+        fetched_ms: Some(0),
+        attempt_ms: 0,
+        manifest_json: Some(m.to_string()),
+        verified: true,
+        grant_sig_ok: true,
+    };
+    let p = fsync_server::nsmanifest::policy_from_row(&keys, "org.example.music", Some(&row), 0);
+    assert!(p.verified && p.trusted);
+    assert_eq!(p.metering, fsync_proto::api::Metering::None);
+    // `none` without a quota is refused (spec 14.5).
+    let out = Command::new(BIN)
+        .args(["grant", "sign", "--key"])
+        .arg(&key)
+        .args([
+            "--namespace",
+            "org.example.music",
+            "--metering",
+            "none",
+            "--expires",
+            "2999-12-31",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+/// S-15.3 / S-15.4: `serve --config` starts, serves discovery with the configured
+/// `public_url`, and creates the data directory, database and dev issuer key.
+#[tokio::test]
+async fn serve_with_config() {
+    let d = tempfile::tempdir().unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let data = d.path().join("data");
+    let cfg = d.path().join("server.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "listen = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}/\"\ndata_dir = {:?}\n[workers]\nenabled = true\n",
+            data.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env_remove("FSYNC_CONFIG")
+        .env_remove("FSYNC_LISTEN")
+        .env_remove("FSYNC_PUBLIC_URL")
+        .env_remove("FSYNC_DATA_DIR")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/.well-known/fsync.json");
+    let mut doc = None;
+    for _ in 0..100 {
+        if let Ok(r) = reqwest::get(&url).await {
+            doc = Some(r.json::<serde_json::Value>().await.unwrap());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let doc = doc.expect("server did not come up");
+    assert_eq!(
+        doc["api"],
+        format!("http://127.0.0.1:{port}"),
+        "trailing slash removed"
+    );
+    assert!(data.join("meta.sqlite3").is_file());
+    assert!(data.join("oidc-es256.der").is_file());
+    child.kill().await.unwrap();
+}

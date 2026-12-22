@@ -1,0 +1,621 @@
+{
+  "description": "fsync-bench generator (prolly-tree.md PT-11.2, PT-11.3): splitmix64, rnd(tag, i), node IDs, shapes, records and hash-only state hashes",
+  "keys": {
+    "dk": "2222222222222222222222222222222222222222222222222222222222222222",
+    "sek": "3333333333333333333333333333333333333333333333333333333333333333",
+    "stk": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "node_ids": [
+    {
+      "i": 1,
+      "id": "70d228f06e2ca2d3252ccbad503b08f6"
+    },
+    {
+      "i": 2,
+      "id": "085213a1588f81749ba9368a33c7b3e1"
+    },
+    {
+      "i": 1000000000,
+      "id": "0cb4ecb8d60ef23ae19339191720319d"
+    }
+  ],
+  "rnd": [
+    {
+      "i": 0,
+      "out": "0x7411c461bee0e594",
+      "tag": 1
+    },
+    {
+      "i": 1,
+      "out": "0xa4f4eb6435e1ab3a",
+      "tag": 1
+    },
+    {
+      "i": 123456789,
+      "out": "0xafec6d0ce24f0d10",
+      "tag": 5
+    },
+    {
+      "i": 18446744073709551615,
+      "out": "0x431cce922f16b40d",
+      "tag": 22
+    }
+  ],
+  "seed": "0xf0705eed",
+  "shapes": [
+    {
+      "folders": 247,
+      "largest_folder": [
+        63,
+        2650
+      ],
+      "nodes": 3000,
+      "roots": [
+        {
+          "count": 5913,
+          "hash": "7788a61d5894b38e1f170b637581222b4b2b9b2602cd46b04134621fa041f343",
+          "level": 2,
+          "target": 4096
+        },
+        {
+          "count": 5913,
+          "hash": "248e8d1e18d3480c66ee0de48e6a86707ce8decd70b98f67f88f93925a464b5f",
+          "level": 2,
+          "target": 8192
+        }
+      ],
+      "sample": [
+        {
+          "deleted": false,
+          "index": 0,
+          "name": "",
+          "node_id": "00000000000000000000000000000000",
+          "ops": [],
+          "parent": null,
+          "record": "a10200",
+          "role": 0
+        },
+        {
+          "deleted": false,
+          "index": 1,
+          "name": "monka bar",
+          "node_id": "70d228f06e2ca2d3252ccbad503b08f6",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6400646e616d65696d6f6e6b6120626172646e6f64655070d228f06e2ca2d3252ccbad503b08f666706172656e745000000000000000000000000000000000"
+              },
+              "seq": 2
+            }
+          ],
+          "parent": 0,
+          "record": "a300500000000000000000000000000000000001696d6f6e6b61206261720200",
+          "role": 1
+        },
+        {
+          "deleted": false,
+          "index": 2,
+          "name": "del dracone (6).txt",
+          "node_id": "085213a1588f81749ba9368a33c7b3e1",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d657364656c20647261636f6e65202836292e747874646e6f646550085213a1588f81749ba9368a33c7b3e166706172656e745000000000000000000000000000000000"
+              },
+              "seq": 4
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "6b179eb38e617fe0bade61078969b913275c5c3822cd18ee4d31a6bf806819dc",
+                  "fk": "01fb02cfb3b31c7bd0733358b23076ef1c5bdb5a29df0bf71d7120e90c5cb6b7d2dd7044a223f9fa07a26abc3dfa35bfb0c65ad552cef365c46eb807f10254efcad2715f0d43bb6d1e",
+                  "fk_epoch": 0,
+                  "manifest_id": "0d113db8c791bba4c3fea3a5e1eed2409e9fbd13754e57df8c005ba8fe4c2fdb",
+                  "media_type": "text/plain",
+                  "mtime": 1694230679087,
+                  "node": "085213a1588f81749ba9368a33c7b3e1",
+                  "size": 253480499,
+                  "version_id": "f31349f17604da39bb95e7bdbf25894ee46e812bdf3e26347479046dfa952eee"
+                }
+              },
+              "seq": 4
+            }
+          ],
+          "parent": 0,
+          "record": "a4005000000000000000000000000000000000017364656c20647261636f6e65202836292e74787402010781aa005820f31349f17604da39bb95e7bdbf25894ee46e812bdf3e26347479046dfa952eee0182040102000358200d113db8c791bba4c3fea3a5e1eed2409e9fbd13754e57df8c005ba8fe4c2fdb0458206b179eb38e617fe0bade61078969b913275c5c3822cd18ee4d31a6bf806819dc050006584901fb02cfb3b31c7bd0733358b23076ef1c5bdb5a29df0bf71d7120e90c5cb6b7d2dd7044a223f9fa07a26abc3dfa35bfb0c65ad552cef365c46eb807f10254efcad2715f0d43bb6d1e071a0f1bce33081b0000018a78048e2f096a746578742f706c61696e",
+          "role": 2
+        },
+        {
+          "deleted": true,
+          "index": 998,
+          "name": "tenbe bar.html",
+          "node_id": "49f01453d9dca2e96024729dbcc11184",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d656e74656e6265206261722e68746d6c646e6f64655049f01453d9dca2e96024729dbcc1118466706172656e74500188fda8ad00db23ab5e754a9f371a29"
+              },
+              "seq": 1996
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "2fe4aa2bfe52bc51cda36c54410d0c970f6975796fd0e557568e02eed5f98437",
+                  "fk": "01d5b52d55f37e0294238bb3c76a48c1817d31d54702a877ef639de011215c5d154d70e4b93e88cf6c1f9028bc245e6c0b39df011de3ddc10c28408abaddc4d585a5e04f3292b11303",
+                  "fk_epoch": 0,
+                  "manifest_id": "3bfc51c12a3c3adb2416742b174ad425d511e1c027af2fdd2554e9913e9f9e47",
+                  "media_type": "text/html",
+                  "mtime": 1723449859686,
+                  "node": "49f01453d9dca2e96024729dbcc11184",
+                  "size": 9088,
+                  "version_id": "ed7c3899d1fac69f61a1d3e3d982acb9cbba1119bba4a948b6c84c1270a91b75"
+                }
+              },
+              "seq": 1996
+            },
+            {
+              "idx": 2,
+              "input": {
+                "tree": "a2626f706664656c657465646e6f64655049f01453d9dca2e96024729dbcc11184"
+              },
+              "seq": 1996
+            }
+          ],
+          "parent": 63,
+          "record": "a500500188fda8ad00db23ab5e754a9f371a29016e74656e6265206261722e68746d6c020103f50781aa005820ed7c3899d1fac69f61a1d3e3d982acb9cbba1119bba4a948b6c84c1270a91b7501821907cc0102000358203bfc51c12a3c3adb2416742b174ad425d511e1c027af2fdd2554e9913e9f9e470458202fe4aa2bfe52bc51cda36c54410d0c970f6975796fd0e557568e02eed5f98437050006584901d5b52d55f37e0294238bb3c76a48c1817d31d54702a877ef639de011215c5d154d70e4b93e88cf6c1f9028bc245e6c0b39df011de3ddc10c28408abaddc4d585a5e04f3292b1130307192380081b00000191459dde660969746578742f68746d6c",
+          "role": 2
+        },
+        {
+          "deleted": false,
+          "index": 1995,
+          "name": "vo elpipi tolodra.csv",
+          "node_id": "223fc19a4049afa340cc526c2bc5171f",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d6575766f20656c7069706920746f6c6f6472612e637376646e6f646550223fc19a4049afa340cc526c2bc5171f66706172656e74500188fda8ad00db23ab5e754a9f371a29"
+              },
+              "seq": 3990
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "cb7fafd8125fae3ba52744fac178853026264b653c44bcf2957aa0b9df3281ee",
+                  "fk": "01174a28f22349457b3faca2e26c4f0ef37b96df029f3e987231a5ac0bb1049ced157914461bdab65eb92d48c67808f38d859b88d9e7ad94a75a669105588ef11b2665e475778af942",
+                  "fk_epoch": 0,
+                  "manifest_id": "cc8c66aff72ce02eadae03aa078982c11c915ae6960746c9aea1d96afa724775",
+                  "media_type": "text/csv",
+                  "mtime": 1772065911122,
+                  "node": "223fc19a4049afa340cc526c2bc5171f",
+                  "size": 7674,
+                  "version_id": "9a9ecb30cf614b97cac14ee63528b34bef1cb72597f5e7acc77bd4febd3a125f"
+                }
+              },
+              "seq": 3990
+            }
+          ],
+          "parent": 63,
+          "record": "a400500188fda8ad00db23ab5e754a9f371a290175766f20656c7069706920746f6c6f6472612e63737602010781aa0058209a9ecb30cf614b97cac14ee63528b34bef1cb72597f5e7acc77bd4febd3a125f0182190f96010200035820cc8c66aff72ce02eadae03aa078982c11c915ae6960746c9aea1d96afa724775045820cb7fafd8125fae3ba52744fac178853026264b653c44bcf2957aa0b9df3281ee050006584901174a28f22349457b3faca2e26c4f0ef37b96df029f3e987231a5ac0bb1049ced157914461bdab65eb92d48c67808f38d859b88d9e7ad94a75a669105588ef11b2665e475778af94207191dfa081b0000019c975bf1520968746578742f637376",
+          "role": 2
+        },
+        {
+          "deleted": false,
+          "index": 2992,
+          "name": "monpisa nebar han.csv",
+          "node_id": "8356cf7a0e020f246d2d5f2d7b3d14cc",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d65756d6f6e70697361206e656261722068616e2e637376646e6f6465508356cf7a0e020f246d2d5f2d7b3d14cc66706172656e74500188fda8ad00db23ab5e754a9f371a29"
+              },
+              "seq": 5984
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "3cc38364b0a75695f35663fbd2447f97177ee81d948bfbe7fbd1a4b5cf4768d0",
+                  "fk": "01724592318cefc251056bbc9b8f5b959e9f6c4e696f844ded211fee5da63a4ef913b442f21f7b57081aba49e10adaeebdc51a521245c44c8957f058f9e4ff134fccac7ced2347f3a7",
+                  "fk_epoch": 0,
+                  "manifest_id": "066879b5a6728f98ecb9516767583f148c06a165c7ea677b0cb254f4b56f6967",
+                  "media_type": "text/csv",
+                  "mtime": 1545130518223,
+                  "node": "8356cf7a0e020f246d2d5f2d7b3d14cc",
+                  "size": 6180412,
+                  "version_id": "de61a6f383943a2a19e0a5f226783542488be01dc7e3c5aebce6efbeb1b44e9f"
+                }
+              },
+              "seq": 5984
+            }
+          ],
+          "parent": 63,
+          "record": "a400500188fda8ad00db23ab5e754a9f371a2901756d6f6e70697361206e656261722068616e2e63737602010781aa005820de61a6f383943a2a19e0a5f226783542488be01dc7e3c5aebce6efbeb1b44e9f0182191760010200035820066879b5a6728f98ecb9516767583f148c06a165c7ea677b0cb254f4b56f69670458203cc38364b0a75695f35663fbd2447f97177ee81d948bfbe7fbd1a4b5cf4768d0050006584901724592318cefc251056bbc9b8f5b959e9f6c4e696f844ded211fee5da63a4ef913b442f21f7b57081aba49e10adaeebdc51a521245c44c8957f058f9e4ff134fccac7ced2347f3a7071a005e4e3c081b00000167c0f4a6cf0968746578742f637376",
+          "role": 2
+        }
+      ],
+      "shape": "drive",
+      "structure_blake3": "9210cee5612dd4819980efe34df0aefb4ed1ae8b2ce7c76eac2d9200168d547f"
+    },
+    {
+      "folders": 291,
+      "largest_folder": [
+        1,
+        63
+      ],
+      "nodes": 3000,
+      "roots": [
+        {
+          "count": 5999,
+          "hash": "a43aa1d4d9a293c4cec043026ec9dbd211dc68ab59033b2ba07338893fe2fcba",
+          "level": 2,
+          "target": 4096
+        },
+        {
+          "count": 5999,
+          "hash": "f84f28e86866800bf0c1112ca8d9bfd51da8794ce03a48e3b95198d330a093f3",
+          "level": 2,
+          "target": 8192
+        }
+      ],
+      "sample": [
+        {
+          "deleted": false,
+          "index": 0,
+          "name": "",
+          "node_id": "00000000000000000000000000000000",
+          "ops": [],
+          "parent": null,
+          "record": "a10200",
+          "role": 0
+        },
+        {
+          "deleted": false,
+          "index": 1,
+          "name": "Music",
+          "node_id": "70d228f06e2ca2d3252ccbad503b08f6",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6400646e616d65654d75736963646e6f64655070d228f06e2ca2d3252ccbad503b08f666706172656e745000000000000000000000000000000000"
+              },
+              "seq": 2
+            }
+          ],
+          "parent": 0,
+          "record": "a300500000000000000000000000000000000001654d757369630200",
+          "role": 4
+        },
+        {
+          "deleted": false,
+          "index": 2,
+          "name": "Playlists",
+          "node_id": "085213a1588f81749ba9368a33c7b3e1",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6400646e616d6569506c61796c69737473646e6f646550085213a1588f81749ba9368a33c7b3e166706172656e745000000000000000000000000000000000"
+              },
+              "seq": 4
+            }
+          ],
+          "parent": 0,
+          "record": "a30050000000000000000000000000000000000169506c61796c697374730200",
+          "role": 5
+        },
+        {
+          "deleted": false,
+          "index": 3,
+          "name": "Pen Ka",
+          "node_id": "bfbac7577fed42beb39c71602413cf7f",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6400646e616d656650656e204b61646e6f646550bfbac7577fed42beb39c71602413cf7f66706172656e745070d228f06e2ca2d3252ccbad503b08f6"
+              },
+              "seq": 6
+            }
+          ],
+          "parent": 1,
+          "record": "a3005070d228f06e2ca2d3252ccbad503b08f6016650656e204b610200",
+          "role": 6
+        },
+        {
+          "deleted": false,
+          "index": 66,
+          "name": "Playlist 00001",
+          "node_id": "8a671d31e4f8402c2bafd3a3308c6afd",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6402646e616d656e506c61796c697374203030303031646e6f6465508a671d31e4f8402c2bafd3a3308c6afd66706172656e7450085213a1588f81749ba9368a33c7b3e1"
+              },
+              "seq": 132
+            },
+            {
+              "idx": 1,
+              "input": {
+                "doc": {
+                  "engine": "loro",
+                  "engine_version": 1,
+                  "node": "8a671d31e4f8402c2bafd3a3308c6afd",
+                  "payload": "37a31c8d606152f3d5f263f3fe9e206a5725f878b0cd5291b7521bf228643415ab19f8bfb1471a13643b101e0115ec05a20f632c70820a7fe51c904f90bb5256479f030e19d42c406ef9ea33cc80ad0928b67a849897ef31d2c6c2ab9320bb84"
+                }
+              },
+              "seq": 132
+            },
+            {
+              "idx": 0,
+              "input": {
+                "snapshot": {
+                  "at_seq": 132,
+                  "fk": "017cf8cd6f650ee750077afdef0a8367772546494c79c2d8e5c22c4e9917c3a931fb68d4a3cd98a7cf94f015f322d40cdbd8e4806249faaf79b50bbc48b9fc6d2eb1e114adbe61a090",
+                  "fk_epoch": 0,
+                  "manifest_id": "372b007867a93f6294124e18e8afe19ab207c6d1b2389776680c8fd7fe2f1363",
+                  "node": "8a671d31e4f8402c2bafd3a3308c6afd",
+                  "state": "8aa3c8bace11029bcb985776cf53393cb2095446916244e2685203ceb5b1a487"
+                }
+              },
+              "seq": 133
+            }
+          ],
+          "parent": 2,
+          "record": "a40050085213a1588f81749ba9368a33c7b3e1016e506c61796c697374203030303031020208a600646c6f726f01010258208aa3c8bace11029bcb985776cf53393cb2095446916244e2685203ceb5b1a4870301048218840105a5005820372b007867a93f6294124e18e8afe19ab207c6d1b2389776680c8fd7fe2f136301188402821885000300045849017cf8cd6f650ee750077afdef0a8367772546494c79c2d8e5c22c4e9917c3a931fb68d4a3cd98a7cf94f015f322d40cdbd8e4806249faaf79b50bbc48b9fc6d2eb1e114adbe61a090",
+          "role": 10
+        },
+        {
+          "deleted": false,
+          "index": 68,
+          "name": "Fo Ka",
+          "node_id": "019e4ac4ee7df84e2573b52748ea5b55",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6400646e616d6565466f204b61646e6f646550019e4ac4ee7df84e2573b52748ea5b5566706172656e7450bfbac7577fed42beb39c71602413cf7f"
+              },
+              "seq": 136
+            }
+          ],
+          "parent": 3,
+          "record": "a30050bfbac7577fed42beb39c71602413cf7f0165466f204b610200",
+          "role": 7
+        },
+        {
+          "deleted": false,
+          "index": 293,
+          "name": "01 Zu Ly Drama Verel Han.flac",
+          "node_id": "a5c57e7e0216f64dbae947c5b9dea63a",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d65781d3031205a75204c79204472616d6120566572656c2048616e2e666c6163646e6f646550a5c57e7e0216f64dbae947c5b9dea63a66706172656e7450019e4ac4ee7df84e2573b52748ea5b55"
+              },
+              "seq": 586
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "b412a9d1413d603974c48fef0c67e4924f14848b0e7f37f841e4eee5948ee0bb",
+                  "fk": "017ee634ee0bd6f75c7e38db44c6ce35288badb060d8da695b2da347e86ba7463da8f471c6c783bd0d7c82ea62f90e82aa0ea9836da8e63852ba15c79dd1ab309624e9e503e48a2015",
+                  "fk_epoch": 0,
+                  "manifest_id": "13e8551c94a9206a11f6344611130e895167969d98be8d04f0ee716f4a4131ea",
+                  "media_type": "audio/flac",
+                  "mtime": 1713206933490,
+                  "node": "a5c57e7e0216f64dbae947c5b9dea63a",
+                  "size": 33723608,
+                  "version_id": "0694e698941db0deb6757c54dc2b55c2c4b91022b9cb8ff27c60aef58cbb927c"
+                }
+              },
+              "seq": 586
+            },
+            {
+              "idx": 2,
+              "input": {
+                "meta": "a263736574a76479656172431907bc65616c62756d4665466f204b616567656e72654a69436c6173736963616c657469746c6556755a75204c79204472616d6120566572656c2048616e65747261636b410166617274697374476650656e204b61686475726174696f6e4218f3646e6f646550a5c57e7e0216f64dbae947c5b9dea63a"
+              },
+              "seq": 586
+            }
+          ],
+          "parent": 68,
+          "record": "a50050019e4ac4ee7df84e2573b52748ea5b5501781d3031205a75204c79204472616d6120566572656c2048616e2e666c6163020106a76479656172431907bc65616c62756d4665466f204b616567656e72654a69436c6173736963616c657469746c6556755a75204c79204472616d6120566572656c2048616e65747261636b410166617274697374476650656e204b61686475726174696f6e4218f30781aa0058200694e698941db0deb6757c54dc2b55c2c4b91022b9cb8ff27c60aef58cbb927c018219024a01020003582013e8551c94a9206a11f6344611130e895167969d98be8d04f0ee716f4a4131ea045820b412a9d1413d603974c48fef0c67e4924f14848b0e7f37f841e4eee5948ee0bb0500065849017ee634ee0bd6f75c7e38db44c6ce35288badb060d8da695b2da347e86ba7463da8f471c6c783bd0d7c82ea62f90e82aa0ea9836da8e63852ba15c79dd1ab309624e9e503e48a2015071a020294d8081b0000018ee31737f2096a617564696f2f666c6163",
+          "role": 8
+        },
+        {
+          "deleted": false,
+          "index": 313,
+          "name": "cover.jpg",
+          "node_id": "ce6ee74ed0081a16805f981e13dd043c",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d6569636f7665722e6a7067646e6f646550ce6ee74ed0081a16805f981e13dd043c66706172656e7450e492bb3729fc32ecd61e53e202bf78f3"
+              },
+              "seq": 626
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "4519f27ea5e4df7233d4d96674d3a3e922963420b82dbb53cce5c85e5194aff2",
+                  "fk": "014e847e358bd0f3f0adc7aec2c7c7721a0211ba902321ed4503933197e99334f2b80e6d48c624f30e735ab5482357abb547c9ef95826af1ae4ee306f840905a0b922fedfaa31f9d80",
+                  "fk_epoch": 0,
+                  "manifest_id": "f70e7824d2fe34003dd19fd21a84ad95d37d27934bf94e1760dee66e6ab68227",
+                  "media_type": "image/jpeg",
+                  "mtime": 1725131654665,
+                  "node": "ce6ee74ed0081a16805f981e13dd043c",
+                  "size": 720302,
+                  "version_id": "915d1d71462891f44376131090cdca782291bbb4832fbc19eee824262d216646"
+                }
+              },
+              "seq": 626
+            }
+          ],
+          "parent": 69,
+          "record": "a40050e492bb3729fc32ecd61e53e202bf78f30169636f7665722e6a706702010781aa005820915d1d71462891f44376131090cdca782291bbb4832fbc19eee824262d2166460182190272010200035820f70e7824d2fe34003dd19fd21a84ad95d37d27934bf94e1760dee66e6ab682270458204519f27ea5e4df7233d4d96674d3a3e922963420b82dbb53cce5c85e5194aff20500065849014e847e358bd0f3f0adc7aec2c7c7721a0211ba902321ed4503933197e99334f2b80e6d48c624f30e735ab5482357abb547c9ef95826af1ae4ee306f840905a0b922fedfaa31f9d80071a000afdae081b00000191a9dc0609096a696d6167652f6a706567",
+          "role": 9
+        },
+        {
+          "deleted": false,
+          "index": 998,
+          "name": "03 Tenbe Nevo Lu.flac",
+          "node_id": "49f01453d9dca2e96024729dbcc11184",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d657530332054656e6265204e65766f204c752e666c6163646e6f64655049f01453d9dca2e96024729dbcc1118466706172656e7450b577aa344214c4b8b99da9c04979915a"
+              },
+              "seq": 1996
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "2fe4aa2bfe52bc51cda36c54410d0c970f6975796fd0e557568e02eed5f98437",
+                  "fk": "01d5b52d55f37e0294238bb3c76a48c1817d31d54702a877ef639de011215c5d154d70e4b93e88cf6c1f9028bc245e6c0b39df011de3ddc10c28408abaddc4d585a5e04f3292b11303",
+                  "fk_epoch": 0,
+                  "manifest_id": "3bfc51c12a3c3adb2416742b174ad425d511e1c027af2fdd2554e9913e9f9e47",
+                  "media_type": "audio/flac",
+                  "mtime": 1723449859686,
+                  "node": "49f01453d9dca2e96024729dbcc11184",
+                  "size": 41513034,
+                  "version_id": "ed7c3899d1fac69f61a1d3e3d982acb9cbba1119bba4a948b6c84c1270a91b75"
+                }
+              },
+              "seq": 1996
+            },
+            {
+              "idx": 2,
+              "input": {
+                "meta": "a263736574a76479656172431907d465616c62756d4766447261204c6f6567656e72654564466f6c6b657469746c654e6d54656e6265204e65766f204c7565747261636b410366617274697374476654656e204d61686475726174696f6e43190102646e6f64655049f01453d9dca2e96024729dbcc11184"
+              },
+              "seq": 1996
+            }
+          ],
+          "parent": 124,
+          "record": "a50050b577aa344214c4b8b99da9c04979915a017530332054656e6265204e65766f204c752e666c6163020106a76479656172431907d465616c62756d4766447261204c6f6567656e72654564466f6c6b657469746c654e6d54656e6265204e65766f204c7565747261636b410366617274697374476654656e204d61686475726174696f6e431901020781aa005820ed7c3899d1fac69f61a1d3e3d982acb9cbba1119bba4a948b6c84c1270a91b7501821907cc0102000358203bfc51c12a3c3adb2416742b174ad425d511e1c027af2fdd2554e9913e9f9e470458202fe4aa2bfe52bc51cda36c54410d0c970f6975796fd0e557568e02eed5f98437050006584901d5b52d55f37e0294238bb3c76a48c1817d31d54702a877ef639de011215c5d154d70e4b93e88cf6c1f9028bc245e6c0b39df011de3ddc10c28408abaddc4d585a5e04f3292b11303071a0279704a081b00000191459dde66096a617564696f2f666c6163",
+          "role": 8
+        },
+        {
+          "deleted": false,
+          "index": 1995,
+          "name": "08 Vo Elpipi Tolodra Verhandel Beta.flac",
+          "node_id": "223fc19a4049afa340cc526c2bc5171f",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d657828303820566f20456c7069706920546f6c6f6472612056657268616e64656c20426574612e666c6163646e6f646550223fc19a4049afa340cc526c2bc5171f66706172656e7450b7c451ddc018dff163af48e8c722873b"
+              },
+              "seq": 3990
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "cb7fafd8125fae3ba52744fac178853026264b653c44bcf2957aa0b9df3281ee",
+                  "fk": "01174a28f22349457b3faca2e26c4f0ef37b96df029f3e987231a5ac0bb1049ced157914461bdab65eb92d48c67808f38d859b88d9e7ad94a75a669105588ef11b2665e475778af942",
+                  "fk_epoch": 0,
+                  "manifest_id": "cc8c66aff72ce02eadae03aa078982c11c915ae6960746c9aea1d96afa724775",
+                  "media_type": "audio/flac",
+                  "mtime": 1772065911122,
+                  "node": "223fc19a4049afa340cc526c2bc5171f",
+                  "size": 43339049,
+                  "version_id": "9a9ecb30cf614b97cac14ee63528b34bef1cb72597f5e7acc77bd4febd3a125f"
+                }
+              },
+              "seq": 3990
+            },
+            {
+              "idx": 2,
+              "input": {
+                "meta": "a263736574a76479656172431907ab65616c62756d476648616e2053756567656e726548674869702d486f70657469746c6558227820566f20456c7069706920546f6c6f6472612056657268616e64656c204265746165747261636b4108666172746973744c6b4c7920526973204b616c6f686475726174696f6e431901f8646e6f646550223fc19a4049afa340cc526c2bc5171f"
+              },
+              "seq": 3990
+            }
+          ],
+          "parent": 201,
+          "record": "a50050b7c451ddc018dff163af48e8c722873b017828303820566f20456c7069706920546f6c6f6472612056657268616e64656c20426574612e666c6163020106a76479656172431907ab65616c62756d476648616e2053756567656e726548674869702d486f70657469746c6558227820566f20456c7069706920546f6c6f6472612056657268616e64656c204265746165747261636b4108666172746973744c6b4c7920526973204b616c6f686475726174696f6e431901f80781aa0058209a9ecb30cf614b97cac14ee63528b34bef1cb72597f5e7acc77bd4febd3a125f0182190f96010200035820cc8c66aff72ce02eadae03aa078982c11c915ae6960746c9aea1d96afa724775045820cb7fafd8125fae3ba52744fac178853026264b653c44bcf2957aa0b9df3281ee050006584901174a28f22349457b3faca2e26c4f0ef37b96df029f3e987231a5ac0bb1049ced157914461bdab65eb92d48c67808f38d859b88d9e7ad94a75a669105588ef11b2665e475778af942071a02954d29081b0000019c975bf152096a617564696f2f666c6163",
+          "role": 8
+        },
+        {
+          "deleted": false,
+          "index": 2992,
+          "name": "04 Monpisa Nebar Han.flac",
+          "node_id": "8356cf7a0e020f246d2d5f2d7b3d14cc",
+          "ops": [
+            {
+              "idx": 0,
+              "input": {
+                "tree": "a5626f7066637265617465646b696e6401646e616d6578193034204d6f6e70697361204e656261722048616e2e666c6163646e6f6465508356cf7a0e020f246d2d5f2d7b3d14cc66706172656e7450936850f8a318e5139b470b85c3037c21"
+              },
+              "seq": 5984
+            },
+            {
+              "idx": 1,
+              "input": {
+                "version": {
+                  "edges_hash": "3cc38364b0a75695f35663fbd2447f97177ee81d948bfbe7fbd1a4b5cf4768d0",
+                  "fk": "01724592318cefc251056bbc9b8f5b959e9f6c4e696f844ded211fee5da63a4ef913b442f21f7b57081aba49e10adaeebdc51a521245c44c8957f058f9e4ff134fccac7ced2347f3a7",
+                  "fk_epoch": 0,
+                  "manifest_id": "066879b5a6728f98ecb9516767583f148c06a165c7ea677b0cb254f4b56f6967",
+                  "media_type": "audio/flac",
+                  "mtime": 1545130518223,
+                  "node": "8356cf7a0e020f246d2d5f2d7b3d14cc",
+                  "size": 49703737,
+                  "version_id": "de61a6f383943a2a19e0a5f226783542488be01dc7e3c5aebce6efbeb1b44e9f"
+                }
+              },
+              "seq": 5984
+            },
+            {
+              "idx": 2,
+              "input": {
+                "meta": "a263736574a76479656172431907b165616c62756d4b6a5269732044656c20566f6567656e726545644a617a7a657469746c6552714d6f6e70697361204e656261722048616e65747261636b4104666172746973744c6b4d6f6e204c752054616c6f686475726174696f6e431901b9646e6f6465508356cf7a0e020f246d2d5f2d7b3d14cc"
+              },
+              "seq": 5984
+            }
+          ],
+          "parent": 280,
+          "record": "a50050936850f8a318e5139b470b85c3037c210178193034204d6f6e70697361204e656261722048616e2e666c6163020106a76479656172431907b165616c62756d4b6a5269732044656c20566f6567656e726545644a617a7a657469746c6552714d6f6e70697361204e656261722048616e65747261636b4104666172746973744c6b4d6f6e204c752054616c6f686475726174696f6e431901b90781aa005820de61a6f383943a2a19e0a5f226783542488be01dc7e3c5aebce6efbeb1b44e9f0182191760010200035820066879b5a6728f98ecb9516767583f148c06a165c7ea677b0cb254f4b56f69670458203cc38364b0a75695f35663fbd2447f97177ee81d948bfbe7fbd1a4b5cf4768d0050006584901724592318cefc251056bbc9b8f5b959e9f6c4e696f844ded211fee5da63a4ef913b442f21f7b57081aba49e10adaeebdc51a521245c44c8957f058f9e4ff134fccac7ced2347f3a7071a02f66b39081b00000167c0f4a6cf096a617564696f2f666c6163",
+          "role": 8
+        }
+      ],
+      "shape": "music",
+      "structure_blake3": "f26f5b2a03a725588690ec2143542932005bf6009ded381b1441093f8315ac1b"
+    }
+  ],
+  "splitmix64": [
+    {
+      "in": "0x0",
+      "out": "0xe220a8397b1dcdaf"
+    },
+    {
+      "in": "0x1",
+      "out": "0x910a2dec89025cc1"
+    },
+    {
+      "in": "0x9e3779b97f4a7c15",
+      "out": "0x6e789e6aa1b965f4"
+    },
+    {
+      "in": "0xffffffffffffffff",
+      "out": "0xe4d971771b652c20"
+    }
+  ]
+}

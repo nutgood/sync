@@ -1,0 +1,30 @@
+[package]
+name = "fsync-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Local SQL transactions replicated as encrypted, convergent logical changes over Sync"
+
+[lints]
+workspace = true
+
+[dependencies]
+fsync-client.workspace = true
+fsync-crypto.workspace = true
+fsync-document.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "limits", "extra_check", "serialize", "functions"] }
+ciborium.workspace = true
+blake3.workspace = true
+serde_bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rusqlite = { workspace = true, features = ["wasm-bindgen"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true

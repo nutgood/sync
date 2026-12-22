@@ -1,0 +1,152 @@
+{
+  "derived": {
+    "k_aes": "cabe0a836d832801c7acf10a4bc473e9ada69098d95904d4f5746514ec30e51c",
+    "tk_a": "e0654d7a1eb4f4741c24f533748ad3d9b8a23548837cc92b18ccfb341ac6e7b9b4b03519788af64d52ad01433924206005962ad14b56578f043de283173af21c096cb31c57537956",
+    "tk_b": "127dbe49fa105828b0385bd9c616db2b31e03029874e4d35d59a19cd401b30fef95a237eb0e34b523e4d95e18cb032a39d48ab72cd2d48281c4dd549d369d4fc6aee7a308295c4d4"
+  },
+  "description": "chunker.md C-17.1: keyed CDC under DK = 00..1f. tv(label, n) = first n bytes of the BLAKE3 XOF of label (test data only). h_a/h_b are u64 in big-endian hex; aes_out is the 16-byte AES-256 block; cut iff u32_le(aes_out[0..4]) & 0xFFFFF == 0.",
+  "dk": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "streams": [
+    {
+      "blake3": "a4981186d0ea58fabd2fd238aef24664b17a03af3a390b24004d0c08df1fd891",
+      "chunk_lengths": [
+        443146,
+        1014501,
+        730003,
+        630336,
+        410959,
+        494737,
+        596508,
+        1561389,
+        1070511,
+        1450745,
+        435587,
+        933426,
+        2323206,
+        1009523,
+        606629,
+        898683,
+        449549,
+        3775674,
+        1198488,
+        662082,
+        275838
+      ],
+      "data": {
+        "tv": "fsync tv random 20MiB"
+      },
+      "len": 20971520
+    },
+    {
+      "blake3": "bea89379ccc6ac7c6e1a2924643665501a7a6427877f2c6764f9813f8c9330b4",
+      "chunk_lengths": [
+        4194304,
+        4194304,
+        4194304,
+        4194304,
+        4194304
+      ],
+      "data": {
+        "zeros": 20971520
+      },
+      "len": 20971520
+    },
+    {
+      "blake3": "b2cd823728700882eeee3eaa67c7efe2bffcde64f7ea6d79fe569d99f3e9c2b3",
+      "chunk_lengths": [
+        102400
+      ],
+      "data": {
+        "tv": "fsync tv random 100KiB"
+      },
+      "len": 102400
+    },
+    {
+      "blake3": "7e6b298e66e350f768ea3b138c5c3becf75651999ac268a15207bc1413518abf",
+      "chunk_lengths": [
+        262145
+      ],
+      "data": {
+        "tv": "fsync tv min+1"
+      },
+      "len": 262145
+    },
+    {
+      "blake3": "454c4ed41607859307a719c6e5cdac13be7f790eddfe1000c143a6e9b310cc2a",
+      "chunk_lengths": [
+        443146,
+        1014501,
+        730003,
+        630336,
+        410959,
+        494737,
+        596508,
+        1561390,
+        1070511,
+        1450745,
+        435587,
+        933426,
+        2323206,
+        1009523,
+        606629,
+        898683,
+        449549,
+        3775674,
+        1198488,
+        662082,
+        275838
+      ],
+      "data": {
+        "insert": {
+          "byte": "5a",
+          "offset": 5000000
+        },
+        "tv": "fsync tv random 20MiB"
+      },
+      "len": 20971521
+    }
+  ],
+  "windows": [
+    {
+      "aes_out": "6506b8e7e278348ac0143ba9c018ee3e",
+      "cut": false,
+      "h_a": "0000000000000000",
+      "h_b": "0000000000000000",
+      "label": "00 x 64",
+      "window": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "aes_out": "e0ed3d0da4549824ce7b48982b419dc4",
+      "cut": false,
+      "h_a": "c309458e44abf14e",
+      "h_b": "a8e8f9afae871daf",
+      "label": "ff x 64",
+      "window": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "aes_out": "f7eb6941e04b3078799f1b389b9d3a5b",
+      "cut": false,
+      "h_a": "8a2b3933c672e931",
+      "h_b": "0c3b07cdbb507b71",
+      "label": "00 01 .. 3f",
+      "window": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    {
+      "aes_out": "3d4f83da09ae15cb598a6844444d70dd",
+      "cut": false,
+      "h_a": "10cdccb0e036f58c",
+      "h_b": "ae1127b077b68f06",
+      "label": "tv(\"fsync tv window\", 64)",
+      "window": "03fc238d19e8958d88ef4596ce04bcc6e56fd0b6bae3b97e1cb02e0b0aaf0cde06d9132ac43bb483e076b7384e79a91e328fce8ad9aab188e96dd82e1b47648a"
+    },
+    {
+      "aes_out": "0000b031435c9b89dfc791a137a08849",
+      "cut": true,
+      "end_offset": 443146,
+      "h_a": "645e9e4a403d8101",
+      "h_b": "727674edef1e0bbd",
+      "label": "first cutting window of random 20MiB",
+      "window": "3c78c1a92f0945fb9949db4c47f21d385c5ed6576b393625c2c5cebf7d0a0a79ba239c5f09dca8fa8c7959fe75e8aa0f2597495910abc65a0371088224a3349c"
+    }
+  ]
+}

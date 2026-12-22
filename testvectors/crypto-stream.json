@@ -1,0 +1,63 @@
+{
+  "ad": "0101",
+  "cases": [
+    {
+      "ciphertext": "c644340455590ebfc7c10a49511f938960",
+      "ciphertext_blake3": "bb7d5bb840f1f3be8a5db10d0ef7841e8325c98f57c9638edd3507f398345644",
+      "ciphertext_head_64": "c644340455590ebfc7c10a49511f938960",
+      "ciphertext_len": 17,
+      "ciphertext_tail_64": "c644340455590ebfc7c10a49511f938960",
+      "plaintext_len": 1,
+      "segments": 1
+    },
+    {
+      "ciphertext_blake3": "6b8aa72f018bfffd6c2ad5bb5d5a620255f5a571923646b05abf15d070967a46",
+      "ciphertext_head_64": "c60c77f726f03457b5379f1bc52d3c5d9b8990da16c6c234cca15722848100b34c3bba78b8f818fbab831ccfe9e2b1d2497ed1bd4fbf4232d353bbf460366643",
+      "ciphertext_len": 65551,
+      "ciphertext_tail_64": "3c8f12351c2c347a856bd975aee5c943d1eb48dd4c65fb4dd240e09a01450cd358da6b80ca4c6e29a8614394936aef5b653e6477cca82038142398f026074c62",
+      "plaintext_len": 65535,
+      "segments": 1
+    },
+    {
+      "ciphertext_blake3": "17ecee01533a7b8a436bb20efaed523793ea7d20daf915adb2a4883ec4207385",
+      "ciphertext_head_64": "c60c77f726f03457b5379f1bc52d3c5d9b8990da16c6c234cca15722848100b34c3bba78b8f818fbab831ccfe9e2b1d2497ed1bd4fbf4232d353bbf460366643",
+      "ciphertext_len": 65552,
+      "ciphertext_tail_64": "8f12351c2c347a856bd975aee5c943d1eb48dd4c65fb4dd240e09a01450cd358da6b80ca4c6e29a8614394936aef5ba4fc7e969a4948067ad5680ffaa2a46ca1",
+      "plaintext_len": 65536,
+      "segments": 1
+    },
+    {
+      "ciphertext_blake3": "23763f2f379ba0550bce119f0d95c901c04b7cd724375f9a57763d386e606302",
+      "ciphertext_head_64": "fb9c88f439dc28426297cf9e2c00700c79d525976b081e59ae850e2c2cc7f2df23685797a1938e4de1b48a098ade4702b6674d543f4a5114d986fd123d674020",
+      "ciphertext_len": 65569,
+      "ciphertext_tail_64": "5a956b205ef5617564ace413b8e7a03ac84ba55df450c6075812dec9f92c3efc5fe691353e9c13355c8b71b1e7b4ed2d5ff3f70a5844959154f39c1f63db5302",
+      "first_two_segments_swapped": "DecryptFailed",
+      "plaintext_len": 65537,
+      "segments": 2,
+      "truncated_to_whole_segments": "DecryptFailed"
+    },
+    {
+      "ciphertext_blake3": "88cd93265ba02156437e5f809cbf1bd6dcb468b5a0449897cc48eb91e26e77cc",
+      "ciphertext_head_64": "fb9c88f439dc28426297cf9e2c00700c79d525976b081e59ae850e2c2cc7f2df23685797a1938e4de1b48a098ade4702b6674d543f4a5114d986fd123d674020",
+      "ciphertext_len": 131104,
+      "ciphertext_tail_64": "10939d44789ebe380be00bc9c2e95b5c0c96fbd7a8dda9172d94a96db5dc7bb8a4ff0db21f7cdfad504176ad9ab84077c2cd1f59ea0785ebc49d05439d9a2cb6",
+      "first_two_segments_swapped": "DecryptFailed",
+      "plaintext_len": 131072,
+      "segments": 2,
+      "truncated_to_whole_segments": "DecryptFailed"
+    },
+    {
+      "ciphertext_blake3": "44ca0c141561f8d298a83cac9749eae6b88d48e5e470f9c5b9acfd6ee750b44b",
+      "ciphertext_head_64": "fb9c88f439dc28426297cf9e2c00700c79d525976b081e59ae850e2c2cc7f2df23685797a1938e4de1b48a098ade4702b6674d543f4a5114d986fd123d674020",
+      "ciphertext_len": 4326432,
+      "ciphertext_tail_64": "6bd6e4a3e016db509589f9269b522ef529ef693b2dd658ec10da7ba797f14221ee69780667dc3ad7b2e4584fd55a4302623d7b63398a10ee6163af51d3f20aaf",
+      "first_two_segments_swapped": "DecryptFailed",
+      "plaintext_len": 4325376,
+      "segments": 66,
+      "truncated_to_whole_segments": "DecryptFailed"
+    }
+  ],
+  "description": "crypto.md C-9: STREAM over XChaCha20-Poly1305, 64 KiB segments, nonce = prefix || u32_be(i) || last; plaintext byte i = i mod 251; ad = chunk header 0101",
+  "key": "1111111111111111111111111111111111111111111111111111111111111111",
+  "prefix": "22222222222222222222222222222222222222"
+}

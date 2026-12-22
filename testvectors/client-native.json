@@ -1,0 +1,254 @@
+{
+  "description": "client.md C-19.3 FileStore kv.log: magic \"FSKVLOG1\", records u32le(len) || payload || H(\"fsync local record v1\"; payload)[0..16], payload = deterministic CBOR [* [table, key, value / null]] sorted by (table, key); DeleteRange expanded; no-op commits write nothing. replay: what open yields (torn final record truncated; a failed check followed by more data is corrupt).",
+  "kv_log": [
+    {
+      "commits": [],
+      "file": "46534b564c4f4731",
+      "name": "empty",
+      "rows": []
+    },
+    {
+      "commits": [
+        [
+          {
+            "key": "00010203",
+            "op": "put",
+            "table": 1,
+            "value": "1011121314151617"
+          }
+        ]
+      ],
+      "file": "46534b564c4f4731110000008183014400010203481011121314151617b7282f489052bd793c9cc419bc7ed1b4",
+      "name": "single_put",
+      "rows": [
+        {
+          "key": "00010203",
+          "table": 1,
+          "value": "1011121314151617"
+        }
+      ]
+    },
+    {
+      "commits": [
+        [
+          {
+            "key": "20",
+            "op": "put",
+            "table": 2,
+            "value": "000102"
+          },
+          {
+            "key": "3031",
+            "op": "put",
+            "table": 1,
+            "value": ""
+          },
+          {
+            "key": "30",
+            "op": "put",
+            "table": 1,
+            "value": "4041"
+          },
+          {
+            "key": "",
+            "op": "put",
+            "table": 255,
+            "value": "ff"
+          }
+        ],
+        [
+          {
+            "key": "30",
+            "op": "put",
+            "table": 1,
+            "value": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374757677"
+          }
+        ]
+      ],
+      "file": "46534b564c4f47311c000000848301413042404183014230314083024120430001028318ff4041ff27c71e3ec392d74be141788a4798e3cd2f00000081830141305828505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374757677772e037550a2be202ab4ec2d7d41890c",
+      "name": "ordering_and_overwrite",
+      "rows": [
+        {
+          "key": "30",
+          "table": 1,
+          "value": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374757677"
+        },
+        {
+          "key": "3031",
+          "table": 1,
+          "value": ""
+        },
+        {
+          "key": "20",
+          "table": 2,
+          "value": "000102"
+        },
+        {
+          "key": "",
+          "table": 255,
+          "value": "ff"
+        }
+      ]
+    },
+    {
+      "commits": [
+        [
+          {
+            "key": "01",
+            "op": "put",
+            "table": 1,
+            "value": "01"
+          },
+          {
+            "key": "02",
+            "op": "put",
+            "table": 1,
+            "value": "02"
+          },
+          {
+            "key": "03",
+            "op": "put",
+            "table": 1,
+            "value": "03"
+          },
+          {
+            "key": "02",
+            "op": "put",
+            "table": 2,
+            "value": "02"
+          }
+        ],
+        [
+          {
+            "key": "09",
+            "op": "delete",
+            "table": 1
+          },
+          {
+            "end": "04",
+            "op": "delete_range",
+            "start": "02",
+            "table": 1
+          },
+          {
+            "key": "0300",
+            "op": "put",
+            "table": 1,
+            "value": "33"
+          }
+        ],
+        [
+          {
+            "key": "01",
+            "op": "delete",
+            "table": 1
+          }
+        ]
+      ],
+      "file": "46534b564c4f473119000000848301410141018301410241028301410341038302410241023e67116bb20805a12f43307f7ddb32c7120000008383014102f683014103f6830142030041335f7c589bb67cb15d93569d1cab5e2957060000008183014101f6b504c642f62877986a62f974d78ef88d",
+      "name": "deletes_and_ranges",
+      "rows": [
+        {
+          "key": "0300",
+          "table": 1,
+          "value": "33"
+        },
+        {
+          "key": "02",
+          "table": 2,
+          "value": "02"
+        }
+      ]
+    },
+    {
+      "commits": [
+        [
+          {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "op": "put",
+            "table": 1,
+            "value": "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132"
+          }
+        ]
+      ],
+      "file": "46534b564c4f4731540100008183015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f59012c0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031329d36d671959909641aba98cebe0652dd",
+      "name": "long_value",
+      "rows": [
+        {
+          "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "table": 1,
+          "value": "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132"
+        }
+      ]
+    }
+  ],
+  "replay": [
+    {
+      "file": "46534b564c4f47310700000081830141a141013a8c5f631d264581bd8936dfa21ef1160c00000082830141a1f6830241b241029661dc80d5a00375e39719c4368d1892",
+      "kept_len": 67,
+      "name": "clean",
+      "result": "ok",
+      "rows": [
+        {
+          "key": "b2",
+          "table": 2,
+          "value": "02"
+        }
+      ]
+    },
+    {
+      "file": "46534b564c4f47310700000081830141a141013a8c5f631d264581bd8936dfa21ef1160c00000082830141a1f6830241b241029661dc80d5a00375e39719",
+      "kept_len": 35,
+      "name": "torn_tail",
+      "result": "ok",
+      "rows": [
+        {
+          "key": "a1",
+          "table": 1,
+          "value": "01"
+        }
+      ]
+    },
+    {
+      "file": "46534b564c4f47310700000081830141a141013a8c5f631d264581bd8936dfa21ef1160c00000082830141a1f6830241b241029661dc80d5a00375e39719c4368d1893",
+      "kept_len": 35,
+      "name": "bad_check_last",
+      "result": "ok",
+      "rows": [
+        {
+          "key": "a1",
+          "table": 1,
+          "value": "01"
+        }
+      ]
+    },
+    {
+      "file": "46534b564c4f47310700000080830141a141013a8c5f631d264581bd8936dfa21ef1160c00000082830141a1f6830241b241029661dc80d5a00375e39719c4368d1892",
+      "name": "bad_check_middle",
+      "result": "corrupt"
+    },
+    {
+      "file": "46534b564c4f47310700000081830141a141013a8c5f631d264581bd8936dfa21ef1161000",
+      "kept_len": 35,
+      "name": "partial_length_prefix",
+      "result": "ok",
+      "rows": [
+        {
+          "key": "a1",
+          "table": 1,
+          "value": "01"
+        }
+      ]
+    },
+    {
+      "file": "46534b564c4f4731060000008183180140f6d10fb7587c77dba5a95c8515bff46c38",
+      "name": "checked_noncanonical_payload",
+      "result": "corrupt"
+    },
+    {
+      "file": "46534b564c4f4730",
+      "name": "bad_magic",
+      "result": "corrupt"
+    }
+  ]
+}

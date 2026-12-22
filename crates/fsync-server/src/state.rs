@@ -1,0 +1,119 @@
+//! Shared application state and post-commit effects (server.md S-1.3, S-2.3).
+//!
+//! [`AppState`] is the axum router state: cheap to clone, it holds the configuration, the
+//! injected dependencies (S-1.3 `ServerDeps`), the hub, the rate limiter, the caches of
+//! verified account chains and keyrings (S-8) and the worker kick handles.
+//!
+//! **Effects after commit (S-2.3).** A write closure never performs I/O other than the
+//! store; it returns `(T, Vec<Effect>)` and the caller runs [`AppState::apply_effects`]
+//! after the commit, in order (and, for space-log operations, before releasing the
+//! sequencer guard).
+
+use std::ops::Deref;
+use std::sync::Arc;
+
+use crate::auth::idtoken::IdTokenVerifier;
+use crate::blob::{BlobStore, ChunkLocks};
+use crate::clock::Clock;
+use crate::config::Config;
+use crate::domain::state::{ChainCache, KeyringCache};
+use crate::hub::{Hub, KillSelector, Notify, NotifyKind, SpaceEvent};
+use crate::idempotency::IdemLocks;
+use crate::mail::{Email, Mailer};
+use crate::nsmanifest::{ManifestFetcher, MeteringKeys};
+use crate::oidc_dev::DevIssuer;
+use crate::ratelimit::RateLimiter;
+use crate::store::MetaStore;
+use crate::workers::{Kicks, Worker};
+
+/// Everything a handler needs.
+pub struct AppInner {
+    pub cfg: Config,
+    pub clock: Arc<dyn Clock>,
+    pub meta: Arc<dyn MetaStore>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub mailer: Arc<dyn Mailer>,
+    pub manifests: Arc<dyn ManifestFetcher>,
+    pub id_tokens: Arc<dyn IdTokenVerifier>,
+    /// The bundled dev issuer (S-13.1), when enabled.
+    pub dev_issuer: Option<Arc<DevIssuer>>,
+    pub hub: Hub,
+    pub rate: RateLimiter,
+    pub idem: IdemLocks,
+    pub chunk_locks: ChunkLocks,
+    pub chains: ChainCache,
+    pub keyrings: KeyringCache,
+    pub metering: Arc<MeteringKeys>,
+    pub kicks: Kicks,
+}
+
+/// The router state (`Router<AppState>`).
+#[derive(Clone)]
+pub struct AppState(pub Arc<AppInner>);
+
+impl Deref for AppState {
+    type Target = AppInner;
+    fn deref(&self) -> &AppInner {
+        &self.0
+    }
+}
+
+/// Something to do after a transaction committed (S-2.3).
+#[derive(Clone, Debug)]
+pub enum Effect {
+    /// Publish a space event (realtime pushes, long-poll wakeups).
+    Space([u8; 16], SpaceEvent),
+    /// `NOTIFY` to an account's connections.
+    Notify([u8; 32], Notify),
+    /// Close matching realtime connections (4401).
+    Kill(KillSelector),
+    /// Matching realtime connections re-authorize their subscriptions (AUTHZ-2).
+    Reauth(KillSelector),
+    /// Send an email (best effort).
+    Mail(Email),
+    /// Wake a background worker early.
+    Kick(Worker),
+}
+
+impl Effect {
+    /// Shorthand for a notification.
+    pub fn notify(account: [u8; 32], kind: NotifyKind, r#ref: impl Into<String>) -> Effect {
+        Effect::Notify(
+            account,
+            Notify {
+                kind,
+                r#ref: r#ref.into(),
+            },
+        )
+    }
+}
+
+impl AppState {
+    /// Runs effects in order. Mail failures are logged, never returned (S-14).
+    pub async fn apply_effects(&self, effects: Vec<Effect>) {
+        for e in effects {
+            match e {
+                Effect::Space(s, ev) => self.hub.publish_space(s, ev),
+                Effect::Notify(a, n) => self.hub.notify(a, n),
+                Effect::Kill(sel) => {
+                    self.hub.kill(sel);
+                }
+                Effect::Reauth(sel) => {
+                    self.hub.reauth(sel);
+                }
+                Effect::Mail(m) => {
+                    let to = m.to.clone();
+                    if let Err(err) = self.mailer.send(m).await {
+                        tracing::warn!(%to, "sending mail failed: {err}");
+                    }
+                }
+                Effect::Kick(w) => self.kicks.kick(w),
+            }
+        }
+    }
+
+    /// Current time (S-2.1).
+    pub fn now_ms(&self) -> crate::clock::Ms {
+        self.clock.now_ms()
+    }
+}

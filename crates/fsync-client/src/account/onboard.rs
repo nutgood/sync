@@ -1,0 +1,984 @@
+//! Account flows (client.md C-18.1–C-18.4, C-3.2–C-3.4): discovery, sign-up, master key
+//! ceremony, enrollment (request, approve, await), self-enrollment, recovery, master key
+//! replacement and reset.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use fsync_crypto::device::DeviceKeys;
+use fsync_crypto::kem::{KemKeyPair, KemPublicKey};
+use fsync_crypto::master::{MasterBlobHeader, open_blob, seal_blob};
+use fsync_crypto::secret::{KeySeed, MasterKey};
+use fsync_proto::ErrorCode;
+use fsync_proto::api::{
+    AccountCreateRequest, EnrollmentCreateRequest, EnrollmentStatus, InstanceDocument,
+    NamespaceInfo, ResetInfo,
+};
+use fsync_proto::codec::{Bytes, Encode, from_slice};
+use fsync_proto::ids::{self, AccountId, DeviceId};
+use fsync_proto::json::B64;
+use zeroize::Zeroizing;
+
+use super::build::{
+    EntrySigner, add_own_key_body, append_entry, build_create, chain_device, enroll_body,
+    key_grant, master_key_body,
+};
+use super::chain::{fetch_chain, load_chain};
+use super::{
+    EnrollmentOutcome, EnrollmentRequest, KeyChoice, MasterKeyCeremony, PendingEnrollment,
+    Recovery, SignUpOutcome, ceremony, check_answers, device_from_seeds, devices_of,
+    install_identity, pairing_fingerprint, pick_groups, put_akey, put_device, put_identity,
+    refresh_holdings, wipe_identity,
+};
+use crate::api::Auth;
+use crate::config::{DISCOVERY_MAX_AGE_MS, ENROLLMENT_POLL_MS};
+use crate::error::{Error, TamperCheck, TamperReport};
+use crate::host::WriteBatch;
+use crate::inner::{Inner, Wake};
+use crate::retry::idempotency_key;
+use crate::store::{
+    ChainPinRecord, EnrollmentRecord, IdentityRecord, IdentityState, InstanceRecord, PendingSignup,
+    chain_key, meta_key, put_rec, put_secret, secret_key, table,
+};
+
+// ------------------------------------------------------------------ discovery
+
+/// C-3.1 / C-18.1 step 1: discovery from the store unless missing or older than 24 h;
+/// requires protocol version `"1"` and suite 1. Never requires network when cached.
+pub(crate) async fn ensure_discovery(inner: &Inner) -> Result<(), Error> {
+    let cached: Option<InstanceRecord> = inner.db.get_rec(table::META, meta_key::INSTANCE).await?;
+    let now = inner.now_ms();
+    if let Some(c) = &cached
+        && c.origin == inner.config.origin()
+        && let Ok(doc) = serde_json::from_slice::<InstanceDocument>(&c.doc)
+    {
+        *inner.api.discovery.borrow_mut() = Some(Rc::new(doc));
+        if now.saturating_sub(c.fetched_ms) < DISCOVERY_MAX_AGE_MS {
+            return Ok(());
+        }
+        // Stale: refresh opportunistically; offline keeps the cached document.
+        match fetch_discovery(inner).await {
+            Ok(()) | Err(Error::Offline) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    fetch_discovery(inner).await
+}
+
+async fn fetch_discovery(inner: &Inner) -> Result<(), Error> {
+    let raw = inner.api.fetch_discovery().await?;
+    let doc: InstanceDocument = serde_json::from_slice(&raw)
+        .map_err(|e| Error::Protocol(format!("discovery document: {e}")))?;
+    if !doc.versions.iter().any(|v| v == "1") {
+        return Err(Error::Protocol(
+            "instance does not speak protocol version 1".into(),
+        ));
+    }
+    if !doc.suites.iter().any(|s| s.id == 1) {
+        return Err(Error::Protocol("instance does not support suite 1".into()));
+    }
+    let mut b = WriteBatch::default();
+    put_rec(
+        &mut b,
+        table::META,
+        meta_key::INSTANCE,
+        &InstanceRecord {
+            doc: Bytes(raw),
+            origin: inner.config.origin().to_string(),
+            fetched_ms: inner.now_ms(),
+        },
+    );
+    inner.db.commit(b).await?;
+    *inner.api.discovery.borrow_mut() = Some(Rc::new(doc));
+    Ok(())
+}
+
+// ------------------------------------------------------------------ sign-up (C-18.1)
+
+/// C-18.1. Resumes a sign-up interrupted after step 6.
+pub(crate) async fn sign_up(inner: &Inner) -> Result<SignUpOutcome, Error> {
+    let _g = inner.account_lock.lock().await;
+    if let Some(rec) = inner.identity_rec.borrow().as_ref()
+        && rec.state != IdentityState::PendingEnrollment
+    {
+        return Err(Error::InvalidArgument(
+            "this device already has an account".into(),
+        ));
+    }
+    // Step 2.
+    let id_token = inner.api.id_token(false).await?;
+    let pending: PendingSignup = match inner.db.secret(secret_key::PENDING_SIGNUP).await? {
+        Some(r) => from_slice(&r.data)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("signup: {e}"))))?,
+        None => {
+            // Step 3.
+            let (_, device) = DeviceKeys::generate()?;
+            let primary = KemKeyPair::generate()?;
+            let master = MasterKey::generate()?;
+            let msig = master.signing_key_pair();
+            let mkem = master.kem_key_pair();
+            // Step 4.
+            let entry0 = build_create(
+                &device,
+                &inner.config.device_label,
+                &primary,
+                msig.public_key().as_bytes(),
+                mkem.public_key().as_bytes(),
+            )?;
+            let account_id = ids::account_id(&entry0);
+            let key_id = ids::key_id(primary.public_key().as_bytes());
+            // Step 5.
+            let blob = seal_blob(
+                mkem.public_key(),
+                &MasterBlobHeader {
+                    account_id: account_id.0,
+                    key_id: key_id.0,
+                    generation: 0,
+                },
+                primary.seed(),
+            )?;
+            let p = PendingSignup {
+                blob: Bytes(blob),
+                idem: idempotency_key()?,
+                entry: Bytes(entry0.to_cbor()),
+                device: super::seeds_of(&device),
+                master: master.to_display_string().to_string(),
+                primary: *primary.seed().expose_secret(),
+            };
+            // Step 6.
+            let mut b = WriteBatch::default();
+            put_secret(
+                &mut b,
+                secret_key::PENDING_SIGNUP,
+                "pending-signup",
+                p.to_cbor(),
+            );
+            inner.db.commit(b).await?;
+            p
+        }
+    };
+    let account_id = ids::account_id_of_bytes(&pending.entry);
+    // Step 7.
+    let req = AccountCreateRequest::Person {
+        id_token,
+        entry: B64(pending.entry.0.clone()),
+        master_blob: B64(pending.blob.0.clone()),
+    };
+    match inner.api.account_create(&req, &pending.idem).await {
+        Ok(r) => {
+            if r.account_id != account_id {
+                return Err(Error::tamper(TamperReport::account(
+                    account_id,
+                    TamperCheck::ServerResponse,
+                    "POST /v1/accounts returned another account ID",
+                )));
+            }
+        }
+        Err(Error::Server { code, problem })
+            if code == ErrorCode::InvalidRequest && problem.account_id.is_some() =>
+        {
+            let mut b = WriteBatch::default();
+            b.delete(table::SECRETS, secret_key::PENDING_SIGNUP);
+            inner.db.commit(b).await?;
+            return Ok(SignUpOutcome::AccountExists {
+                account_id: problem.account_id,
+            });
+        }
+        Err(e) => return Err(e),
+    }
+    // Step 8: one commit.
+    let (state, _) = fsync_proto::chain::state::AccountState::genesis(&pending.entry)
+        .map_err(|e| Error::Protocol(format!("own entry 0: {e}")))?;
+    let device = device_from_seeds(&pending.device);
+    let device_id = DeviceId(device.device_id());
+    let primary = KemKeyPair::from_seed(&KeySeed::from_bytes(pending.primary));
+    let key_id = ids::key_id(primary.public_key().as_bytes());
+    let rec = IdentityRecord {
+        email: None,
+        state: IdentityState::Unconfirmed,
+        device_id,
+        account_id,
+    };
+    let mut b = WriteBatch::default();
+    put_identity(&mut b, &rec);
+    b.put(
+        table::CHAIN,
+        chain_key(&account_id, 0),
+        pending.entry.0.clone(),
+    );
+    put_rec(
+        &mut b,
+        table::CHAIN_PIN,
+        account_id.0.to_vec(),
+        &ChainPinRecord {
+            n: 0,
+            hash: state.head_hash(),
+        },
+    );
+    put_device(&mut b, &device);
+    put_akey(&mut b, &key_id, 0, &primary);
+    put_secret(
+        &mut b,
+        secret_key::MASTER_PENDING,
+        "master-pending",
+        pending.master.as_bytes().to_vec(),
+    );
+    b.delete(table::SECRETS, secret_key::PENDING_SIGNUP);
+    b.delete(table::META, meta_key::ENROLLMENT);
+    inner.db.commit(b).await?;
+    inner
+        .chains
+        .borrow_mut()
+        .insert(account_id, std::sync::Arc::new(state));
+    let mut akeys = BTreeMap::new();
+    akeys.insert((key_id, 0), Rc::new(primary));
+    *inner.master_pending.borrow_mut() = Some(Zeroizing::new(pending.master.clone()));
+    inner.ceremony_groups.set(None);
+    install_identity(inner, rec, device, akeys);
+    // Step 9.
+    finish_session(inner).await?;
+    // Step 10.
+    Ok(SignUpOutcome::Created { account_id })
+}
+
+/// Opens a session and stores the verified email (`GET /v1/me`, C-18.1 step 9).
+async fn finish_session(inner: &Inner) -> Result<(), Error> {
+    let me = inner.api.me().await?;
+    let mut rec = inner
+        .identity_rec
+        .borrow()
+        .clone()
+        .ok_or(Error::NoAccount)?;
+    if me.account_id != rec.account_id {
+        return Err(Error::tamper(TamperReport::account(
+            rec.account_id,
+            TamperCheck::ServerResponse,
+            "GET /v1/me returned another account",
+        )));
+    }
+    *inner.reset_at_ms.borrow_mut() = me.reset.map(|r| r.effective_at.0 * 1000);
+    rec.email = Some(me.email);
+    let mut b = WriteBatch::default();
+    put_identity(&mut b, &rec);
+    inner.db.commit(b).await?;
+    *inner.identity_rec.borrow_mut() = Some(rec);
+    Ok(())
+}
+
+/// C-6.8: the pending ceremony, if the master key is not confirmed yet. The two groups
+/// are drawn once and asked again on every call until a confirmation fails.
+pub(crate) fn master_key_ceremony(inner: &Inner) -> Option<MasterKeyCeremony> {
+    let t = inner.master_pending.borrow();
+    let t = t.as_ref()?;
+    let groups = match inner.ceremony_groups.get() {
+        Some(g) => g,
+        None => {
+            let g = pick_groups().ok()?;
+            inner.ceremony_groups.set(Some(g));
+            g
+        }
+    };
+    ceremony(t, groups).ok()
+}
+
+/// C-6.8: checks re-entered groups; success deletes `"master-pending"` and sets `ready`.
+pub(crate) async fn confirm_master_key(
+    inner: &Inner,
+    answers: &[(u8, String)],
+) -> Result<(), Error> {
+    let text = inner
+        .master_pending
+        .borrow()
+        .clone()
+        .ok_or_else(|| Error::InvalidArgument("no master key ceremony pending".into()))?;
+    let asked = inner
+        .ceremony_groups
+        .get()
+        .ok_or_else(|| Error::InvalidArgument("show the master key ceremony first".into()))?;
+    if let Err(e) = check_answers(&text, &asked, answers) {
+        // A failed attempt asks for two new groups next time.
+        inner.ceremony_groups.set(None);
+        return Err(e);
+    }
+    inner.ceremony_groups.set(None);
+    let mut rec = inner
+        .identity_rec
+        .borrow()
+        .clone()
+        .ok_or(Error::NoAccount)?;
+    rec.state = IdentityState::Ready;
+    let mut b = WriteBatch::default();
+    b.delete(table::SECRETS, secret_key::MASTER_PENDING);
+    put_identity(&mut b, &rec);
+    inner.db.commit(b).await?;
+    *inner.master_pending.borrow_mut() = None;
+    *inner.identity_rec.borrow_mut() = Some(rec);
+    inner.wake(Wake::Refresh);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ enrollment (C-18.2)
+
+/// C-18.2 steps 1–3 on the new device.
+pub(crate) async fn request_enrollment(
+    inner: &Inner,
+    want: KeyChoice,
+) -> Result<PendingEnrollment, Error> {
+    let _g = inner.account_lock.lock().await;
+    if inner
+        .identity_rec
+        .borrow()
+        .as_ref()
+        .is_some_and(|r| r.state != IdentityState::PendingEnrollment)
+    {
+        return Err(Error::InvalidArgument(
+            "this device already has an account".into(),
+        ));
+    }
+    let id_token = inner.api.id_token(false).await?;
+    // Reuse the keys of an earlier request on this device.
+    let device = match inner.db.secret(secret_key::DEVICE).await? {
+        Some(r) => device_from_seeds(
+            &from_slice(&r.data)
+                .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("{e}"))))?,
+        ),
+        None => DeviceKeys::generate()?.1,
+    };
+    let device_id = DeviceId(device.device_id());
+    let dkem = device.kem.public_key().as_bytes().to_vec();
+    let dsig = device.sig.public_key().as_bytes().to_vec();
+    let req = EnrollmentCreateRequest {
+        id_token,
+        device_id,
+        dkem_public: B64(dkem.clone()),
+        dsig_public: B64(dsig.clone()),
+        client_id: inner.config.client_id.clone(),
+        namespace: inner.config.namespace.clone(),
+        requested_key: want,
+        device_label: Some(inner.config.device_label.clone()),
+    };
+    let r = inner
+        .api
+        .enrollment_create(&req, idempotency_key()?)
+        .await?;
+    let (_, fingerprint) = pairing_fingerprint(&device_id, &dkem, &dsig);
+    let en = EnrollmentRecord {
+        code: r.code.clone(),
+        want: match want {
+            KeyChoice::Own => "own".into(),
+            KeyChoice::Primary => "primary".into(),
+        },
+        account_id: r.account_id,
+        expires_ms: r.expires_at.0 * 1000,
+        enrollment_id: r.enrollment_id.clone(),
+    };
+    let rec = IdentityRecord {
+        email: None,
+        state: IdentityState::PendingEnrollment,
+        device_id,
+        account_id: r.account_id.unwrap_or_default(),
+    };
+    let mut b = WriteBatch::default();
+    put_device(&mut b, &device);
+    put_identity(&mut b, &rec);
+    put_rec(&mut b, table::META, meta_key::ENROLLMENT, &en);
+    inner.db.commit(b).await?;
+    *inner.enrollment.borrow_mut() = Some(en);
+    install_identity(inner, rec, device, BTreeMap::new());
+    Ok(PendingEnrollment {
+        enrollment_id: r.enrollment_id,
+        code: r.code,
+        fingerprint,
+        expires_at_ms: r.expires_at.0 * 1000,
+    })
+}
+
+/// C-18.2 steps 4, 8–10 on the new device.
+pub(crate) async fn await_enrollment(inner: &Inner) -> Result<EnrollmentOutcome, Error> {
+    let en = inner
+        .enrollment
+        .borrow()
+        .clone()
+        .ok_or_else(|| Error::InvalidArgument("no enrollment pending".into()))?;
+    let status = loop {
+        if !is_pending(inner, &en.enrollment_id) {
+            return Ok(EnrollmentOutcome::Declined);
+        }
+        if inner.now_ms() >= en.expires_ms {
+            break None;
+        }
+        let tok = inner.api.id_token(false).await?;
+        match inner.api.enrollment_get(&en.enrollment_id, tok).await {
+            Ok(e) if e.status == EnrollmentStatus::Pending => {
+                inner.host.clock.sleep_ms(ENROLLMENT_POLL_MS).await;
+            }
+            Ok(e) => break Some(e),
+            Err(Error::Server {
+                code: ErrorCode::NotFound,
+                ..
+            }) => break None,
+            Err(e) => return Err(e),
+        }
+    };
+    let _g = inner.account_lock.lock().await;
+    if !is_pending(inner, &en.enrollment_id) {
+        return Ok(EnrollmentOutcome::Declined);
+    }
+    let Some(e) = status else {
+        clear_enrollment(inner).await?;
+        return Ok(EnrollmentOutcome::Expired);
+    };
+    if e.status == EnrollmentStatus::Declined {
+        clear_enrollment(inner).await?;
+        return Ok(EnrollmentOutcome::Declined);
+    }
+    let account_id = e
+        .account_id
+        .or(en.account_id)
+        .ok_or_else(|| Error::Protocol("approved enrollment without account_id".into()))?;
+    // Step 8: chain from entry 0 with the ID token (C-23.5 item 5).
+    let tok = inner.api.id_token(false).await?;
+    let chain = fetch_chain(inner, &account_id, Auth::IdTokenHeader(tok)).await?;
+    let id = inner.identity()?;
+    let device_id = id.device_id();
+    if !chain.device_current(&device_id) {
+        return Err(Error::Protocol(
+            "approved, but this device is not in the account chain".into(),
+        ));
+    }
+    let mut rec = inner
+        .identity_rec
+        .borrow()
+        .clone()
+        .ok_or(Error::NoAccount)?;
+    rec.account_id = account_id;
+    rec.state = IdentityState::Ready;
+    let device = DeviceKeys::from_seeds(id.creds.keys.kem.seed(), id.creds.keys.sig.seed());
+    install_identity(inner, rec.clone(), device, BTreeMap::new());
+    let id = inner.identity()?;
+    refresh_holdings(inner, &id, &chain).await?;
+    let mut b = WriteBatch::default();
+    put_identity(&mut b, &rec);
+    b.delete(table::META, meta_key::ENROLLMENT);
+    inner.db.commit(b).await?;
+    *inner.enrollment.borrow_mut() = None;
+    // Step 9: open a session; own key when no grant came.
+    let granted = id
+        .akeys
+        .borrow()
+        .keys()
+        .any(|(k, _)| *k == chain.primary_key_id());
+    let key = if granted {
+        KeyChoice::Primary
+    } else {
+        add_own_key(inner, Auth::Session).await?;
+        KeyChoice::Own
+    };
+    // Step 10.
+    finish_session(inner).await?;
+    inner.wake(Wake::Refresh);
+    Ok(EnrollmentOutcome::Approved { key })
+}
+
+fn is_pending(inner: &Inner, id: &str) -> bool {
+    inner
+        .enrollment
+        .borrow()
+        .as_ref()
+        .is_some_and(|en| en.enrollment_id == id)
+}
+
+/// Abandon the local keys and request. Only an already enrolled device can
+/// explicitly decline the remote request, which also expires on its own.
+pub(crate) async fn cancel_enrollment(inner: &Inner) -> Result<(), Error> {
+    let _g = inner.account_lock.lock().await;
+    if inner.enrollment.borrow().is_none() {
+        return Err(Error::InvalidArgument("no enrollment pending".into()));
+    }
+    clear_enrollment(inner).await
+}
+
+async fn clear_enrollment(inner: &Inner) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    b.delete(table::META, meta_key::ENROLLMENT);
+    b.delete(table::META, meta_key::IDENTITY);
+    b.delete(table::SECRETS, secret_key::DEVICE);
+    inner.db.commit(b).await?;
+    *inner.enrollment.borrow_mut() = None;
+    *inner.identity_rec.borrow_mut() = None;
+    *inner.identity.borrow_mut() = None;
+    inner.api.sessions.set_creds(None);
+    Ok(())
+}
+
+/// `add-key` of a fresh own key held by this device (C-18.2 step 9, C-18.3 step 4).
+async fn add_own_key(inner: &Inner, auth: Auth) -> Result<(), Error> {
+    let id = inner.identity()?;
+    let own = KemKeyPair::generate()?;
+    let key_id = ids::key_id(own.public_key().as_bytes());
+    let device_id = id.device_id();
+    let dkem = id.creds.keys.kem.public_key().clone();
+    let label = inner.config.client_id.clone();
+    let chain = append_entry(
+        inner,
+        &id.account_id(),
+        auth,
+        &EntrySigner::Device(device_id, &id.creds.keys.sig),
+        |c| add_own_key_body(c, &own, &label, &device_id, &dkem),
+    )
+    .await?;
+    if !chain.holds_key(&device_id, &key_id) {
+        return Err(Error::Protocol("own key missing from the chain".into()));
+    }
+    let mut b = WriteBatch::default();
+    put_akey(&mut b, &key_id, 0, &own);
+    inner.db.commit(b).await?;
+    id.akeys.borrow_mut().insert((key_id, 0), Rc::new(own));
+    Ok(())
+}
+
+/// C-18.2 steps 5–6 on an existing device: pending requests with locally computed
+/// fingerprints and the spec 4.2 preselection.
+pub(crate) async fn pending_enrollments(inner: &Inner) -> Result<Vec<EnrollmentRequest>, Error> {
+    inner.ready_identity()?;
+    let mut out = Vec::new();
+    for e in inner.api.enrollments_list().await? {
+        if e.status != EnrollmentStatus::Pending {
+            continue;
+        }
+        let (_, fingerprint) =
+            pairing_fingerprint(&e.device_id, &e.dkem_public.0, &e.dsig_public.0);
+        let ns: Option<NamespaceInfo> = inner.api.namespace(&e.namespace).await.ok();
+        let preselect = if e.requested_key == KeyChoice::Primary
+            && ns.as_ref().is_some_and(|i| {
+                i.trusted
+                    && i.manifest
+                        .as_ref()
+                        .is_some_and(|m| m.key == Some(KeyChoice::Primary))
+            }) {
+            KeyChoice::Primary
+        } else {
+            KeyChoice::Own
+        };
+        out.push(EnrollmentRequest {
+            enrollment_id: e.enrollment_id,
+            code: e.code,
+            fingerprint,
+            requested_key: e.requested_key,
+            preselect,
+            device_label: e.device_label,
+            client_id: e.client_id,
+            namespace: e.namespace,
+        });
+    }
+    Ok(out)
+}
+
+/// C-18.2 step 7: approve with `enroll-device` signed by this device.
+pub(crate) async fn approve(
+    inner: &Inner,
+    enrollment_id: &str,
+    key: KeyChoice,
+    expected: Option<(&str, &str)>,
+) -> Result<(), Error> {
+    let _g = inner.account_lock.lock().await;
+    let id = inner.ready_identity()?;
+    let req = inner
+        .api
+        .enrollments_list()
+        .await?
+        .into_iter()
+        .find(|e| e.enrollment_id == enrollment_id)
+        .ok_or(Error::NotFound)?;
+    if let Some((code, fingerprint)) = expected
+        && (req.status != EnrollmentStatus::Pending
+            || req.code != code
+            || pairing_fingerprint(&req.device_id, &req.dkem_public.0, &req.dsig_public.0).1
+                != fingerprint)
+    {
+        return Err(Error::InvalidArgument(
+            "pairing details changed, compare them again".into(),
+        ));
+    }
+    if req.device_id != ids::device_id(&req.dsig_public.0, &req.dkem_public.0) {
+        let _ = inner.api.enrollment_delete(enrollment_id).await;
+        return Err(Error::InvalidArgument(
+            "the request's device ID does not match its keys; declined".into(),
+        ));
+    }
+    let dkem = KemPublicKey::from_bytes(&req.dkem_public.0)
+        .map_err(|_| Error::InvalidArgument("invalid device KEM key".into()))?;
+    fsync_crypto::sig::SigPublicKey::from_bytes(&req.dsig_public.0)
+        .map_err(|_| Error::InvalidArgument("invalid device signature key".into()))?;
+    let account = id.account_id();
+    let device = fsync_proto::chain::DeviceKeys {
+        label: req
+            .device_label
+            .clone()
+            .unwrap_or_default()
+            .chars()
+            .take(64)
+            .collect(),
+        device_id: req.device_id,
+        dkem_public: Bytes(req.dkem_public.0.clone()),
+        dsig_public: Bytes(req.dsig_public.0.clone()),
+    };
+    let new_id = req.device_id;
+    let client_id = req.client_id.clone();
+    append_entry(
+        inner,
+        &account,
+        Auth::Session,
+        &EntrySigner::Device(id.device_id(), &id.creds.keys.sig),
+        |c| {
+            let grants = match key {
+                KeyChoice::Own => Vec::new(),
+                KeyChoice::Primary => {
+                    let pk = c.primary_key_id();
+                    let g = c
+                        .current_generation(&pk)
+                        .ok_or_else(|| Error::Protocol("no primary key".into()))?
+                        .generation;
+                    let kp = id.akey(&pk, g).ok_or_else(|| {
+                        Error::InvalidArgument("this device does not hold the primary key".into())
+                    })?;
+                    vec![key_grant(
+                        &account,
+                        &pk,
+                        g,
+                        kp.seed().expose_secret(),
+                        &new_id,
+                        &dkem,
+                    )?]
+                }
+            };
+            if !c.is_primary_holder(&id.device_id()) {
+                return Err(Error::InvalidArgument(
+                    "only a primary key holder can approve devices".into(),
+                ));
+            }
+            Ok(enroll_body(device.clone(), grants, &client_id))
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// `DELETE /v1/enrollments/{id}`.
+pub(crate) async fn decline(inner: &Inner, enrollment_id: &str) -> Result<(), Error> {
+    inner.ready_identity()?;
+    inner.api.enrollment_delete(enrollment_id).await
+}
+
+// ------------------------------------------------------------------ self-enrollment (C-18.3)
+
+/// C-18.3: enroll with a key of its own, no approval.
+pub(crate) async fn self_enroll(inner: &Inner, account_id: AccountId) -> Result<(), Error> {
+    let _g = inner.account_lock.lock().await;
+    if inner
+        .identity_rec
+        .borrow()
+        .as_ref()
+        .is_some_and(|r| r.state != IdentityState::PendingEnrollment)
+    {
+        return Err(Error::InvalidArgument(
+            "this device already has an account".into(),
+        ));
+    }
+    let tok = inner.api.id_token(false).await?;
+    fetch_chain(inner, &account_id, Auth::IdTokenHeader(tok.clone())).await?;
+    let (_, device) = DeviceKeys::generate()?;
+    let device_id = DeviceId(device.device_id());
+    let rec = IdentityRecord {
+        email: None,
+        state: IdentityState::Ready,
+        device_id,
+        account_id,
+    };
+    // Persist the keys first so a crash after the append can resume with them.
+    let mut b = WriteBatch::default();
+    put_device(&mut b, &device);
+    put_identity(
+        &mut b,
+        &IdentityRecord {
+            state: IdentityState::PendingEnrollment,
+            ..rec.clone()
+        },
+    );
+    inner.db.commit(b).await?;
+    let cd = chain_device(&device, &inner.config.device_label);
+    let client_id = inner.config.client_id.clone();
+    append_entry(
+        inner,
+        &account_id,
+        Auth::IdTokenHeader(tok.clone()),
+        &EntrySigner::Device(device_id, &device.sig),
+        |_| Ok(enroll_body(cd.clone(), Vec::new(), &client_id)),
+    )
+    .await?;
+    install_identity(inner, rec.clone(), device, BTreeMap::new());
+    add_own_key(inner, Auth::IdTokenHeader(tok)).await?;
+    let mut b = WriteBatch::default();
+    put_identity(&mut b, &rec);
+    inner.db.commit(b).await?;
+    finish_session(inner).await?;
+    inner.wake(Wake::Refresh);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ recovery (C-18.4)
+
+/// C-18.4 steps 1–6.
+pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery, Error> {
+    let _g = inner.account_lock.lock().await;
+    // Step 1.
+    let tok = inner.api.id_token(false).await?;
+    let mk = MasterKey::parse(master_text)
+        .map_err(|_| Error::InvalidArgument("not a valid master key".into()))?;
+    let msig = mk.signing_key_pair();
+    let mkem = mk.kem_key_pair();
+    // Step 2.
+    let blob = inner.api.recovery_master_blob(tok.clone()).await?;
+    let account_id = blob
+        .account_id
+        .ok_or_else(|| Error::Protocol("master blob without account_id".into()))?;
+    // Step 3.
+    let chain = fetch_chain(inner, &account_id, Auth::IdTokenHeader(tok.clone())).await?;
+    if chain.master_public() != Some(msig.public_key())
+        || chain.master_kem_public() != Some(mkem.public_key())
+    {
+        return Err(Error::InvalidArgument("wrong master key".into()));
+    }
+    // Step 4.
+    let (h, seed) = open_blob(&mk, &blob.blob.0)
+        .map_err(|_| Error::InvalidArgument("wrong master key".into()))?;
+    let pk = chain.primary_key_id();
+    let cur = chain
+        .current_generation(&pk)
+        .ok_or_else(|| Error::Protocol("no primary key".into()))?;
+    if h.account_id != account_id.0 || h.key_id != pk.0 || h.generation != cur.generation {
+        return Err(Error::Protocol(
+            "master blob is not for the current primary key".into(),
+        ));
+    }
+    let primary = KemKeyPair::from_seed(&seed);
+    if primary.public_key() != &cur.public {
+        return Err(Error::Protocol(
+            "master blob seed does not match the primary key".into(),
+        ));
+    }
+    let pgen = cur.generation;
+    // Step 5.
+    let (_, device) = DeviceKeys::generate()?;
+    let device_id = DeviceId(device.device_id());
+    let rec = IdentityRecord {
+        email: None,
+        state: IdentityState::Ready,
+        device_id,
+        account_id,
+    };
+    let mut b = WriteBatch::default();
+    put_device(&mut b, &device);
+    put_identity(
+        &mut b,
+        &IdentityRecord {
+            state: IdentityState::PendingEnrollment,
+            ..rec.clone()
+        },
+    );
+    inner.db.commit(b).await?;
+    let cd = chain_device(&device, &inner.config.device_label);
+    let client_id = inner.config.client_id.clone();
+    let dkem = device.kem.public_key().clone();
+    let chain = append_entry(
+        inner,
+        &account_id,
+        Auth::IdTokenHeader(tok),
+        &EntrySigner::Master(&msig),
+        |_| {
+            let g = key_grant(
+                &account_id,
+                &pk,
+                pgen,
+                primary.seed().expose_secret(),
+                &device_id,
+                &dkem,
+            )?;
+            Ok(enroll_body(cd.clone(), vec![g], &client_id))
+        },
+    )
+    .await?;
+    let mut b = WriteBatch::default();
+    put_identity(&mut b, &rec);
+    inner.db.commit(b).await?;
+    install_identity(inner, rec, device, BTreeMap::new());
+    let id = inner.identity()?;
+    refresh_holdings(inner, &id, &chain).await?;
+    // Step 6.
+    finish_session(inner).await?;
+    inner.wake(Wake::Refresh);
+    Ok(Recovery {
+        other_devices: devices_of(&chain, None)
+            .into_iter()
+            .filter(|d| d.device_id != device_id)
+            .collect(),
+    })
+}
+
+/// `recovery().replace_master_key()` (C-3.4, C-22 SI-17): a `master-key` entry and a new
+/// master blob for the current primary key; returns the new ceremony.
+pub(crate) async fn replace_master_key(inner: &Inner) -> Result<MasterKeyCeremony, Error> {
+    let _g = inner.account_lock.lock().await;
+    let id = inner.ready_identity()?;
+    let account = id.account_id();
+    let master = MasterKey::generate()?;
+    let msig = master.signing_key_pair();
+    let mkem = master.kem_key_pair();
+    let chain = append_entry(
+        inner,
+        &account,
+        Auth::Session,
+        &EntrySigner::Device(id.device_id(), &id.creds.keys.sig),
+        |c| {
+            if !c.is_primary_holder(&id.device_id()) {
+                return Err(Error::InvalidArgument(
+                    "only a primary key holder can replace the master key".into(),
+                ));
+            }
+            Ok(master_key_body(
+                msig.public_key().as_bytes(),
+                mkem.public_key().as_bytes(),
+            ))
+        },
+    )
+    .await?;
+    let pk = chain.primary_key_id();
+    let g = chain
+        .current_generation(&pk)
+        .ok_or_else(|| Error::Protocol("no primary key".into()))?
+        .generation;
+    let kp = id.akey(&pk, g).ok_or_else(|| {
+        Error::InvalidArgument("this device does not hold the primary key".into())
+    })?;
+    let blob = seal_blob(
+        mkem.public_key(),
+        &MasterBlobHeader {
+            account_id: account.0,
+            key_id: pk.0,
+            generation: g,
+        },
+        kp.seed(),
+    )?;
+    inner.api.master_blob_put(blob).await?;
+    let text = master.to_display_string().to_string();
+    let mut rec = inner
+        .identity_rec
+        .borrow()
+        .clone()
+        .ok_or(Error::NoAccount)?;
+    rec.state = IdentityState::Unconfirmed;
+    let mut b = WriteBatch::default();
+    put_secret(
+        &mut b,
+        secret_key::MASTER_PENDING,
+        "master-pending",
+        text.as_bytes().to_vec(),
+    );
+    put_identity(&mut b, &rec);
+    inner.db.commit(b).await?;
+    *inner.identity_rec.borrow_mut() = Some(rec);
+    *inner.master_pending.borrow_mut() = Some(Zeroizing::new(text.clone()));
+    inner.ceremony_groups.set(None);
+    master_key_ceremony(inner)
+        .ok_or_else(|| Error::Protocol("master key ceremony unavailable".into()))
+}
+
+/// `POST /v1/me/reset` (C-18.11).
+pub(crate) async fn start_reset(inner: &Inner) -> Result<ResetInfo, Error> {
+    let tok = inner.api.id_token(false).await?;
+    let r = inner.api.reset_start(tok).await?;
+    let info = ResetInfo {
+        requested_at: r.requested_at,
+        effective_at: r.effective_at,
+    };
+    *inner.reset_at_ms.borrow_mut() = Some(info.effective_at.0 * 1000);
+    Ok(info)
+}
+
+/// `DELETE /v1/me/reset` (C-18.11).
+pub(crate) async fn cancel_reset(inner: &Inner) -> Result<(), Error> {
+    inner.ready_identity()?;
+    inner.api.reset_cancel().await?;
+    *inner.reset_at_ms.borrow_mut() = None;
+    Ok(())
+}
+
+/// C-7.1: `unauthorized` when opening a session → re-read the own chain; if this device
+/// was removed, wipe secrets and go to `NoAccount`.
+pub(crate) async fn check_removed(inner: &Inner) -> Result<(), Error> {
+    let Ok(id) = inner.identity() else {
+        return Ok(());
+    };
+    let account = id.account_id();
+    // An unauthorized session is different from a request for a fresh
+    // login. Do not let an expired login defer the lock, and never infer
+    // removal or wipe local data from the session failure alone.
+    let unverified = || inner.emit(crate::Event::DeviceVerificationRequired);
+    let Some(source) = &inner.host.id_tokens else {
+        unverified();
+        return Ok(());
+    };
+    let Ok(Some(tok)) = source.session_id_token().await else {
+        unverified();
+        return Ok(());
+    };
+    let chain = match fetch_chain(inner, &account, Auth::IdTokenHeader(tok)).await {
+        Ok(c) => c,
+        Err(Error::Server {
+            code: ErrorCode::NotFound,
+            ..
+        }) => {
+            wipe_identity(inner).await?;
+            return Ok(());
+        }
+        // C-18.11: after a reset took effect the identity is no longer bound to this
+        // account, so even its own chain is `unauthorized` with a valid ID token.
+        Err(Error::Server {
+            code: ErrorCode::Unauthorized,
+            ..
+        }) if inner
+            .reset_at_ms
+            .borrow()
+            .is_some_and(|at| inner.host.now_ms() >= at) =>
+        {
+            wipe_identity(inner).await?;
+            *inner.reset_at_ms.borrow_mut() = None;
+            return Ok(());
+        }
+        Err(Error::Tamper(_)) | Err(Error::Offline) | Err(Error::Server { .. }) => {
+            unverified();
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if !chain.device_current(&id.device_id()) {
+        wipe_identity(inner).await?;
+    }
+    Ok(())
+}
+
+/// The own chain, fetched and holdings refreshed (C-3.3 `Devices::list`).
+pub(crate) async fn own_chain(
+    inner: &Inner,
+) -> Result<std::sync::Arc<fsync_proto::chain::state::AccountState>, Error> {
+    let id = inner.identity()?;
+    let chain = match fetch_chain(inner, &id.account_id(), Auth::Session).await {
+        Ok(c) => c,
+        Err(Error::Offline) => load_chain(inner, &id.account_id())
+            .await?
+            .ok_or(Error::Offline)?,
+        Err(e) => return Err(e),
+    };
+    refresh_holdings(inner, &id, &chain).await?;
+    Ok(chain)
+}

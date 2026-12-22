@@ -1,0 +1,127 @@
+# Sync and Drive
+
+**Sync** is a portable Rust client and single-node server for [Draft 0.3](PROTOCOL.md). It supports files and versions, collaborative documents, typed metadata, indexes, application event streams, blobs and end-to-end encrypted SQLite data.
+
+**Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. The host stores the encrypted changes. The clients reconcile them.
+
+[Start Drive](#start-the-demo) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
+
+Use test data. This proof of concept has not had a production security audit. A browser trusts the host that delivers its code.
+
+![My drive with four folders, two photographs, a text file and a budget](docs/impl/drive/library.png)
+
+## Start the demo
+
+If you have a [bundled executable](drive/INSTALL.md#standalone-executable), run `./drive` from a private working directory. It includes the Svelte app, the WebAssembly client and the server.
+
+To start from source, install Bash, stable Rust via rustup, a native C/C++ toolchain, Clang with WebAssembly support, LLVM tools and Node.js 24 with npm. See the [prerequisites](drive/INSTALL.md#host-prerequisites-and-commands) for details. From the repository root, run
+
+```sh
+./drive.sh
+```
+
+The first source build downloads dependencies. **Open the private setup link printed in the terminal.** It expires in 24 hours and can be used once. Choose a username and a password of at least 12 characters. Save the recovery key outside Drive and confirm the two requested groups. Groups 1–16 appear on screen and in the saved file. The first group is the fixed key prefix. Keep both your password and your key.
+
+Return to [http://127.0.0.1:8080](http://127.0.0.1:8080) to sign in. Ctrl-C stops the server. Run the same command to reopen the files in `drive-data/`.
+
+### Start with Docker instead
+
+Docker with Compose can build and run the whole application. Use the second command to issue a setup link privately after startup.
+
+```sh
+docker compose -f compose.drive.yaml up --build -d
+docker compose -f compose.drive.yaml exec drive sh -c 'umask 077; exec drive invite'
+```
+
+Stop with `docker compose -f compose.drive.yaml down`. Keep the named volume. The native launcher and Compose use separate storage by default. See [installation, HTTPS and backups](drive/INSTALL.md) for access from a phone or another host.
+
+## Try it end to end
+
+1. **Create and edit.** Choose **Add sample files** on the empty drive. Open **Field notes.txt**, choose **Edit**, save a new version and wait for **Synced**. Use the file menu to open **Version history** and restore an earlier draft. Try **Trip budget.csv** in table and text views.
+2. **Share one file.** Open the menu on **First light.jpg** and choose **Share → Create view-only link**. Paste the entire link into a private window. The photo opens without an account. Download it there, then use **Revoke link → Confirm removal** in the owner window. Refresh access with **Sync now** in the viewer.
+3. **Pair another browser.** Sign in to the same account in a separate browser profile. Choose **Pair with another device**. In the original profile, open **Devices**, compare both values and approve the request. Edit a file in one profile and watch it update in the other. Use **Sync details → Create checkpoint** to sign a snapshot of the current space.
+4. **Give a second account edit access.** Use `./drive.sh invite`, run `./drive invite` beside the standalone executable or repeat the Compose invite command. Register a different user in another profile. In the owner's **Share** dialog, enter that local username, select **Can edit** and create an invitation. In the recipient's **Shared → Open invitation**, paste the private invitation, check it and accept. The owner must refresh access, review the request, compare the account ID with the recipient and grant access. Both accounts can now edit the shared item. Change the recipient to **Can view** or remove them to end write access.
+
+5. **Work offline.** Use **Make available offline** on a folder. Check **Offline files**, disconnect, open the downloaded files and add a note. Reconnect and watch it arrive in the second browser. Use [File views](docs/impl/views.md) to publish an encrypted index and verify it on the other device.
+6. **Write together.** Open a new collaborative document in both profiles. Format some text, name a version and edit on each device. [Documents](docs/impl/documents.md) describes merging, restore and plain-text exports.
+7. **Try the other APIs.** Grant a [service account](docs/impl/machines.md) temporary access to a folder. Use [Developer tools](docs/impl/developer-tools.md) to inspect the signed log, merge edits to a shared mosaic and fetch a blob by its manifest ID.
+
+See the [two-browser guide](docs/impl/drive.md) for detailed steps, including what recipients can see after an access change.
+
+<p>
+  <img src="docs/impl/drive/mobile.png" width="29%" alt="Mobile file browser">
+  <img src="docs/impl/drive/database-mobile.png" width="29%" alt="The trip planner with six votes and a packing list on a phone">
+  <img src="docs/impl/drive/shared-mobile.png" width="29%" alt="A photo opened through a view-only link on a phone">
+</p>
+
+## Try SQLite sync
+
+Open **App data → Try trip planner**. Have each browser edit the same stop while disconnected. Add votes, change tags and edit the note. On reconnect, check the combined result in both the planner and the SQL console. **Try a merge → Run merge** also demonstrates a conflict using two local copies on a single device.
+
+![Competing changes to the same SQLite row and the merged result](docs/impl/drive/database-merge.png)
+
+**New database** accepts application-defined schemas. **Import SQLite** reads a standalone snapshot. Use a stable primary key, including composite keys, and choose how each column merges. Counters add, sets merge membership, collaborative text merges edits, and ordinary values retain competing versions for review. Review hidden rows, resolve duplicate inserts or key moves, and compare a historical snapshot with what its author saw. Test a schema migration on a copy before applying it.
+
+To start with an existing file, [download the sample music database](drive/tests/data/Music.sqlite) and [follow the two-browser exercise](docs/impl/sqlite-example.md#continue-in-drive). Two offline updates turn 13 plays into 18, and you can verify the export with the SQLite command line.
+
+The [SQLite integration guide](docs/impl/sqlite.md) covers supported SQL, triggers, limits, migrations, history and permissions. Direct writes through a separate SQLite connection stay outside Sync. Use the SDK for every replicated write. **Upload** treats a database as a regular file. **Export SQLite** creates a plaintext copy.
+
+## Run the Rust examples
+
+Each example starts a temporary loopback server with its own test accounts and checks the result. No Drive account or persistent server is required.
+
+```sh
+cargo run --locked --release -p fsync-e2e --example sqlite
+cargo run --locked --release -p fsync-e2e --example application
+cargo run --locked --release -p fsync-e2e --example documents
+cargo run --locked --release -p fsync-e2e --example protocol -- --routes
+cargo run --locked --release -p fsync-e2e --example sqlite_bench
+```
+
+| Example | What to look for |
+| --- | --- |
+| [SQLite music library](docs/impl/sqlite-example.md) | Disconnect two clients, restart one, reconcile a song and load the result on a new tablet after pruning the log. |
+| [Application](crates/fsync-e2e/examples/application.rs) | Define [typed metadata](docs/impl/typed-metadata.md), subscribe to an index, register a reducer, read by cursor and retrieve a blob. |
+| [Documents](crates/fsync-e2e/examples/documents.rs) | Edit a document, tag a version and restore it with a new change. |
+| [Protocol](docs/impl/api-coverage.md) | Count successful responses for all 39 HTTP routes and a WebSocket welcome. The guide maps every route and the separate section 13 client API to source and tests. |
+| [SQLite benchmark](docs/impl/sqlite-example.md#measure-a-single-edit) | Compare local seed, edit and replay times with encrypted upload sizes and plaintext export sizes. |
+
+## Before using your own files
+
+- **Trust the host that serves the app.** It supplies the JavaScript and WebAssembly that handle your keys. Use HTTPS outside loopback. The server knows account and device information, access relationships, traffic timing and ciphertext sizes. Search and previews run in the browser.
+- **Keep the entire share link private.** Its fragment contains key material. A link grants access to future updates and can cover retained history and trashed items within that share. Moving a share to Trash does not revoke access. Revocation cannot recall copies or keys already obtained.
+- **Watch sync status before leaving.** An unlocked browser can stage changes during an outage. Pending writes live in that browser profile until uploaded. Use **Sync details** to export a stalled file before clearing site data. A fresh sign-in needs the server, and only one tab per account can hold a profile's local replica.
+- **Keep separate backups.** Checkpoints help a new device reconstruct the tree after log truncation. They do not back up lost server data. Device approval or the recovery key unlocks a new browser after password sign-in. There is no email password reset.
+
+Keep the same browser address when upgrading. Read [moving to a different origin](drive/INSTALL.md#moving-to-a-different-origin) before changing host, port or scheme. See [Drive design and limits](docs/impl/drive.md) for storage, sharing and compatibility details.
+
+## Verify the implementation
+
+See the [verification guide](docs/impl/drive-verification.md) for reproducible checks and [record a walkthrough](drive/demo/README.md) with disposable accounts.
+
+| Command | What it checks |
+| --- | --- |
+| `./drive.sh bundle` | Builds a standalone executable under `target/drive-bundle/` for the build machine's platform. |
+| `./drive.sh test` | Builds the standalone executable, runs native and WebAssembly tests, then exercises fresh instances in Chromium. |
+| `./drive.sh test-wasm` | Runs portable Rust tests under Node.js without a browser. |
+| `DRIVE_BROWSER=firefox ./drive.sh test` | Runs the same browser scenarios in Firefox. Use `webkit` for WebKit. |
+| `./drive.sh test-compose` | Replaces the Drive container and verifies edits and links over loopback HTTP and proxied HTTPS. |
+| `./drive.sh proof` | Advances a test clock, truncates logs, recovers a cold device and replaces a released checkpoint on a returning device. |
+| `./drive.sh proof-web` | Removes the original log on a disposable host and verifies recovery, a 1 MiB download and a later write through a new browser profile. |
+| `cargo test --workspace --locked` | Runs the native workspace tests, including protocol, persistence and multi-device flows. |
+| `./drive.sh storage --shape drive --nodes 1e6 --verify` | Builds a million-node tree, seals every page and checks the recovered bytes. |
+| `./drive.sh storage --shape drive --nodes 1e6 --verify --changes 10,100,1000` | Measures extra encrypted pages for a second checkpoint. Temporarily stores the original tree and index. |
+
+A one-billion-node synthetic Drive tree used **282.66 GiB** of compact encrypted checkpoint pages, down from **336.72 GiB**. That includes directory entries, folders and retained deleted nodes. Keeping the original checkpoint and a second one after 1,000 mixed operations added **32.41 MiB** of encrypted pages. File contents, manifests and additional history are separate. The [storage report](docs/impl/drive-storage.md) explains the cost per node and includes reproducible commands and raw measurements.
+
+## Source map
+
+- [Portable Rust architecture](docs/impl/architecture.md), [target checks](docs/impl/portability.md), [protocol decisions](docs/impl/decisions/) and [open specification questions](docs/impl/spec-issues.md)
+- [Sync client](crates/fsync-client/), [browser adapter](crates/fsync-web/), [native adapter](crates/fsync-client-native/) and [Svelte application](drive/src/)
+- [SQLite SDK](crates/fsync-sqlite/), [document engine](crates/fsync-document/), [application streams and blobs](docs/impl/streams.md) and [live presence](docs/impl/live.md)
+- [Drive host and local identities](crates/drive/), [Sync server](crates/fsync-server/) and [end-to-end tests](crates/fsync-e2e/)
+- [Original tree benchmarks](docs/impl/benchmarks.md), [browser tests](drive/tests/) and [sample artwork and prompts](drive/src/art/README.md)
+
+## License
+
+The [Source First License](LICENSE.md) applies to this project. Third-party dependencies retain their own terms.

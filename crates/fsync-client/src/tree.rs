@@ -1,0 +1,575 @@
+//! Tree integration (client.md C-11): the client's Prolly page store (C-11.1), the
+//! verified tree with its persisted overlay (C-11.2), the provisional layer (outbox intents
+//! applied over the verified tree, C-11.2), paths (C-11.3), space names (C-11.4) and mount
+//! routing (C-11.5).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::{Rc, Weak};
+
+use fsync_prolly::{PARAMS_V1, PageCache, PageStore, Reader, StoreError as PageError};
+use fsync_proto::api::{ChunkRead, ReadChunk, ReadRequest};
+use fsync_proto::codec::{Decoder, from_seq};
+use fsync_proto::ids::{ChunkId, ManifestId, NodeId, SpaceId};
+use fsync_proto::op::{OpPlain, PayloadBody};
+use fsync_tree::{
+    HeadKind, Input, MountInput, OpPos, Overlay, StateParts, TreeState, VersionInput, payload,
+    tree_keys,
+};
+
+use crate::config::PAGE_CACHE_BYTES;
+use crate::error::Error;
+use crate::host::{BlobKind, WriteBatch};
+use crate::inner::{Inner, SpaceCell, SpaceState};
+use crate::keyring::keys::EpochKeys;
+use crate::store::{
+    OpPosRecord, PlainOp, SpaceRecord, decode_overlay_value, encode_overlay_value, table,
+    tree_overlay_key,
+};
+
+/// C-11.1: `Page` blob, else `Cache` blob, else one `chunks/read` via the parent page or
+/// `CheckpointRoot`; fetched pages are stored as `Cache`. Returns ciphertext; the tree
+/// crate opens and checks it.
+pub(crate) struct ClientPages {
+    inner: Weak<Inner>,
+    space: SpaceId,
+}
+
+pub(crate) fn page_error(e: Error) -> PageError {
+    PageError::Backend(Box::new(e))
+}
+
+impl ClientPages {
+    pub(crate) fn new(inner: &Inner, space: SpaceId) -> Self {
+        ClientPages {
+            inner: inner.me.clone(),
+            space,
+        }
+    }
+
+    /// The client, while it is open.
+    pub(crate) fn inner(&self) -> Option<Rc<Inner>> {
+        self.inner.upgrade()
+    }
+}
+
+impl PageStore for ClientPages {
+    async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, PageError> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| PageError::Transport("client closed".into()))?;
+        let terr = |e: crate::host::StoreError| page_error(e.into());
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for id in ids {
+            let mut v = inner
+                .db
+                .blob_get(BlobKind::Page, &id.0)
+                .await
+                .map_err(terr)?;
+            if v.is_none() {
+                v = crate::objects::cache::get(&inner, &id.0)
+                    .await
+                    .map_err(page_error)?;
+            }
+            if v.is_none() {
+                missing.push(*id);
+            }
+            out.push(v);
+        }
+        if !missing.is_empty() {
+            let base = inner
+                .space_cell(&self.space)
+                .and_then(|c| c.page_fetch_base());
+            let req = ReadRequest {
+                manifest_id: ManifestId(via.0),
+                via: None,
+                chunks: missing
+                    .iter()
+                    .map(|c| ReadChunk {
+                        chunk_id: *c,
+                        first_segment: None,
+                        last_segment: None,
+                    })
+                    .collect(),
+            };
+            let body = inner
+                .api
+                .chunks_read(&self.space, &req, base)
+                .await
+                .map_err(|e| match e {
+                    Error::Server { ref code, .. } if *code == fsync_proto::ErrorCode::NotFound => {
+                        PageError::NotFound(missing[0])
+                    }
+                    other => page_error(other),
+                })?;
+            let mut got: HashMap<ChunkId, Vec<u8>> = HashMap::new();
+            for r in from_seq::<ChunkRead>(&body) {
+                let r = r.map_err(|e| PageError::Transport(format!("chunks/read: {e}")))?;
+                got.insert(r.chunk_id, r.ciphertext.0);
+            }
+            for (slot, id) in out.iter_mut().zip(ids) {
+                if slot.is_none() {
+                    let v = got.remove(id).ok_or(PageError::NotFound(*id))?;
+                    // Pages are opened (ID, tags) by the tree crate before use; a chunk
+                    // whose ID does not match is never cached.
+                    if fsync_chunk::chunk_id(&v) != *id {
+                        return Err(PageError::Transport("chunks/read: wrong page".into()));
+                    }
+                    crate::objects::cache::put(&inner, &id.0, &v)
+                        .await
+                        .map_err(page_error)?;
+                    *slot = Some(v);
+                }
+            }
+        }
+        out.into_iter()
+            .zip(ids)
+            .map(|(v, id)| v.ok_or(PageError::NotFound(*id)))
+            .collect()
+    }
+}
+
+/// The verified tree of a space (C-11.2).
+pub(crate) struct VerifiedTree {
+    pub state: TreeState<ClientPages>,
+}
+
+impl VerifiedTree {
+    /// Overlay rows changed since the last call, as table 19 writes (C-5.3 item 2).
+    pub(crate) fn persist_dirty(&mut self, space: &SpaceId, b: &mut WriteBatch) {
+        for (k, v) in self.state.take_dirty() {
+            b.put(
+                table::TREE_OVERLAY,
+                tree_overlay_key(space, &k),
+                encode_overlay_value(v.as_deref()),
+            );
+        }
+    }
+
+    /// The last applied position as stored in `SpaceRecord.tree_last`.
+    pub(crate) fn last_record(&self) -> Option<OpPosRecord> {
+        self.state.last_applied().map(|p| OpPosRecord(p.seq, p.idx))
+    }
+
+    pub(crate) fn pending_docs(&self) -> Vec<NodeId> {
+        self.state.pending_documents().iter().copied().collect()
+    }
+}
+
+/// Loads (or initializes) the verified tree of a space from `SpaceRecord.tree_base`, table
+/// 19 and `tree_last` (C-11.2). `keys` supplies STK (any epoch's; STK never rotates).
+pub(crate) async fn load_tree(
+    inner: &Inner,
+    space: &SpaceId,
+    rec: &SpaceRecord,
+    keys: &EpochKeys,
+) -> Result<VerifiedTree, Error> {
+    let store = ClientPages::new(inner, *space);
+    let tk = tree_keys(&keys.stk);
+    let cache = PageCache::new(PAGE_CACHE_BYTES);
+    let rows = inner.db.scan_prefix(table::TREE_OVERLAY, &space.0).await?;
+    if rows.is_empty() && rec.tree_last.is_none() && rec.tree_base.is_none() {
+        return Ok(VerifiedTree {
+            state: TreeState::initial(store, tk, cache),
+        });
+    }
+    let mut overlay = BTreeMap::new();
+    for (k, v) in rows {
+        let key = k[16..].to_vec();
+        let val = decode_overlay_value(&v)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("overlay: {e}"))))?;
+        overlay.insert(key, val);
+    }
+    let parts = StateParts {
+        base_pos: None,
+        overlay: Overlay(overlay),
+        last: rec.tree_last.map(|p| OpPos { seq: p.0, idx: p.1 }),
+        pending_documents: rec.pending_docs.iter().copied().collect::<BTreeSet<_>>(),
+    };
+    if let Some(base) = &rec.tree_base {
+        // C-12.3: the checkpoint base, read through its `CheckpointRoot`.
+        return crate::checkpoint::load_base(inner, space, base, parts).await;
+    }
+    let reader = Reader::empty(store, tk, PARAMS_V1, cache);
+    let state = TreeState::from_parts(reader, parts)
+        .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("tree: {e}"))))?;
+    Ok(VerifiedTree { state })
+}
+
+/// Reads a text metadata field of the space root from the verified tree (C-11.4
+/// `fsync.space.name`). Values are deterministic CBOR (C-3.5 `MetaValue`).
+pub(crate) async fn root_meta_text(
+    tree: &VerifiedTree,
+    field: &str,
+) -> Result<Option<String>, Error> {
+    let rec = tree
+        .state
+        .record(fsync_tree::ROOT)
+        .await
+        .map_err(|e| Error::Protocol(format!("tree: {e}")))?;
+    let Some(rec) = rec else {
+        return Ok(None);
+    };
+    let Some(v) = rec.meta.get(field) else {
+        return Ok(None);
+    };
+    Ok(match crate::meta::MetaValue::decode_bytes(v) {
+        Some(crate::meta::MetaValue::Text(t)) => Some(t),
+        _ => None,
+    })
+}
+
+// ------------------------------------------------------------------ provisional layer (C-11.2)
+
+/// The provisional layer (C-11.2): a fork of the verified tree with every outbox intent's
+/// ops applied in intent order at `OpPos { seq: space.seq + k, idx }` for the k-th intent.
+/// Reads, path resolution, `versions`, `conflicts` and `list` use it.
+pub(crate) struct ProvTree {
+    pub state: TreeState<ClientPages>,
+    /// The provisional seq a new (staged) intent would get.
+    pub next_seq: u64,
+}
+
+/// The reducer input of one of this client's own plaintext ops (C-11.2), or `None` for ops
+/// without a visible tree effect here (`rewrap`, `objection`, ...). The `fk` of a local
+/// version is not wrapped yet (C-9.5), so its head carries none; reads take the file key
+/// from the local `VersionRecord` (C-10.4 step 1).
+pub(crate) fn plain_input(op: &PlainOp) -> Option<Input> {
+    let kind = crate::log::build::parse_kind(&op.kind)?;
+    let plain = OpPlain::from_plain_bytes(kind, &op.plain).ok()?;
+    let mut d = Decoder::new(&op.body);
+    let body = PayloadBody::decode_kind(kind, &mut d).ok()?;
+    d.finish().ok()?;
+    match (plain, body) {
+        (OpPlain::Tree, PayloadBody::Tree(raw)) => {
+            payload::decode_tree(raw.as_bytes()).ok().map(Input::Tree)
+        }
+        (OpPlain::Meta, PayloadBody::Meta(raw)) => {
+            payload::decode_meta(raw.as_bytes()).ok().map(Input::Meta)
+        }
+        (OpPlain::Doc, body @ PayloadBody::Doc(_)) => {
+            let header = crate::log::build::header(kind, op.node_id);
+            Some(Input::Doc(fsync_tree::DocInput {
+                node: header.doc_id?,
+                payload: fsync_proto::op::payload_bytes(&header, &body),
+                engine: header.engine,
+                engine_version: header.engine_version,
+            }))
+        }
+        (OpPlain::Version(p), PayloadBody::Version(b)) => Some(Input::Version(VersionInput {
+            node: b.node_id,
+            version_id: p.version_id.0,
+            parents: p.parents.iter().map(|x| x.0).collect(),
+            kind: HeadKind::Version,
+            manifest_id: Some(p.manifest_id.0),
+            edges_hash: Some(p.edges_hash.0),
+            fk_epoch: None,
+            fk: None,
+            size: Some(b.size),
+            mtime: Some(b.mtime),
+            media_type: Some(b.media_type),
+            dest: None,
+        })),
+        (OpPlain::Tombstone(p), PayloadBody::Tombstone(b)) => Some(Input::Version(marker_input(
+            b.node_id,
+            p.version_id.0,
+            &p.parents,
+            HeadKind::Tombstone,
+            None,
+        ))),
+        (OpPlain::Moved(p), PayloadBody::Moved(b)) => Some(Input::Version(marker_input(
+            b.node_id,
+            p.version_id.0,
+            &p.parents,
+            HeadKind::Moved,
+            Some(b.dest_space),
+        ))),
+        (OpPlain::Mount(_), PayloadBody::Mount(b)) => Some(Input::Mount(MountInput {
+            node: b.node_id,
+            parent: b.parent,
+            name: b.name,
+            space: b.child_space,
+        })),
+        _ => None,
+    }
+}
+
+fn marker_input(
+    node: NodeId,
+    version_id: [u8; 32],
+    parents: &[fsync_proto::ids::VersionId],
+    kind: HeadKind,
+    dest: Option<SpaceId>,
+) -> VersionInput {
+    VersionInput {
+        node,
+        version_id,
+        parents: parents.iter().map(|x| x.0).collect(),
+        kind,
+        manifest_id: None,
+        edges_hash: None,
+        fk_epoch: None,
+        fk: None,
+        size: None,
+        mtime: None,
+        media_type: None,
+        dest,
+    }
+}
+
+fn tree_err(e: fsync_tree::TreeError) -> Error {
+    match e {
+        fsync_tree::TreeError::Prolly(fsync_prolly::ProllyError::Store(PageError::NotFound(_))) => {
+            Error::VersionGone
+        }
+        fsync_tree::TreeError::Prolly(fsync_prolly::ProllyError::Store(PageError::Backend(
+            source,
+        ))) => match source.downcast::<Error>() {
+            Ok(e) => *e,
+            Err(e) => Error::Protocol(format!("tree backend: {e}")),
+        },
+        other => Error::Protocol(format!("tree: {other}")),
+    }
+}
+
+/// Maps a tree error (C-11).
+pub(crate) fn terr(e: fsync_tree::TreeError) -> Error {
+    tree_err(e)
+}
+
+/// Builds the provisional layer from the verified tree and the outbox (C-11.2). Called with
+/// the space mutex held; `None` when no epoch key is obtainable yet.
+pub(crate) async fn build_prov(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut SpaceState,
+) -> Result<Option<Rc<ProvTree>>, Error> {
+    if !crate::log::ensure_tree(inner, cell, st).await? {
+        return Ok(None);
+    }
+    let Some(t) = st.tree.as_ref() else {
+        return Ok(None);
+    };
+    let mut state = t.state.fork();
+    let rec = cell.rec();
+    let floor = t
+        .state
+        .last_applied()
+        .max(t.state.base_pos())
+        .map(|p| p.seq)
+        .unwrap_or(0);
+    let mut seq = rec.seq.max(floor);
+    for intent in crate::outbox::active_intents(inner, &cell.id).await? {
+        seq += 1;
+        for (i, op) in intent.ops.iter().enumerate() {
+            if let Some(input) = plain_input(op) {
+                // Ops without effect (spec 7.1) leave the layer unchanged.
+                state
+                    .apply(OpPos { seq, idx: i as u32 }, input)
+                    .await
+                    .map_err(tree_err)?;
+            }
+        }
+    }
+    let p = Rc::new(ProvTree {
+        state,
+        next_seq: seq + 1,
+    });
+    *cell.prov.borrow_mut() = Some(p.clone());
+    Ok(Some(p))
+}
+
+/// Drops the cached provisional layer; the next read rebuilds it (after a verified commit,
+/// a new or cancelled intent, a rebase).
+pub(crate) fn invalidate(cell: &SpaceCell) {
+    *cell.prov.borrow_mut() = None;
+    cell.prov_gen.set(cell.prov_gen.get().wrapping_add(1));
+    cell.views.invalidate();
+}
+
+/// The last committed provisional layer, built (under the space mutex) if there is none.
+pub(crate) async fn prov(inner: &Inner, cell: &SpaceCell) -> Result<Rc<ProvTree>, Error> {
+    if let Some(p) = cell.prov.borrow().clone() {
+        return Ok(p);
+    }
+    let mut st = cell.state.lock().await;
+    prov_locked(inner, cell, &mut st).await
+}
+
+/// As [`prov`] for callers already holding the space mutex.
+pub(crate) async fn prov_locked(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut SpaceState,
+) -> Result<Rc<ProvTree>, Error> {
+    if let Some(p) = cell.prov.borrow().clone() {
+        return Ok(p);
+    }
+    build_prov(inner, cell, st)
+        .await?
+        .ok_or(Error::KeyUnavailable)
+}
+
+// ------------------------------------------------------------------ paths (C-11.3)
+
+/// Parses a path (C-11.3): UTF-8, starts with `/`, `/`-separated, no empty component, no
+/// `.` or `..`, no NUL; `"/"` is the root (no components). Names compare byte for byte.
+pub(crate) fn parse_path(path: &str) -> Result<Vec<&str>, Error> {
+    let bad = |m: &str| Error::InvalidArgument(format!("invalid path {path:?}: {m}"));
+    let rest = path
+        .strip_prefix('/')
+        .ok_or_else(|| bad("must start with /"))?;
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let comps: Vec<&str> = rest.split('/').collect();
+    for c in &comps {
+        if c.is_empty() {
+            return Err(bad("empty component"));
+        }
+        if *c == "." || *c == ".." {
+            return Err(bad("`.` and `..` are not allowed"));
+        }
+        if c.as_bytes().contains(&0) {
+            return Err(bad("NUL in a name"));
+        }
+        if !fsync_tree::keys::valid_name(c) {
+            return Err(bad("invalid name"));
+        }
+    }
+    Ok(comps)
+}
+
+/// Where a path walk stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Walk {
+    /// Every component resolved; the final node.
+    Found(NodeId),
+    /// Component `at` is missing under `parent`.
+    Missing { parent: NodeId, at: usize },
+    /// Component `at - 1` is a mount node of `child`; the rest continues in the child space.
+    Mount {
+        node: NodeId,
+        child: SpaceId,
+        at: usize,
+    },
+}
+
+/// Resolves `comps` from ROOT (C-11.3): each component is the listed (non-deleted) child
+/// with that exact name, the lowest `node_id` among duplicates (`TreeState::lookup`).
+/// Stops at a mount node (C-11.5).
+pub(crate) async fn walk(state: &TreeState<ClientPages>, comps: &[&str]) -> Result<Walk, Error> {
+    let mut cur = fsync_tree::ROOT;
+    for (i, name) in comps.iter().enumerate() {
+        match state.lookup(cur, name).await.map_err(tree_err)? {
+            None => return Ok(Walk::Missing { parent: cur, at: i }),
+            Some(id) => cur = id,
+        }
+        let r = state
+            .record(cur)
+            .await
+            .map_err(tree_err)?
+            .ok_or_else(|| Error::Protocol("listed node without record".into()))?;
+        if r.kind == fsync_tree::kind::MOUNT
+            && let Some(child) = r.mount
+        {
+            return Ok(Walk::Mount {
+                node: cur,
+                child,
+                at: i + 1,
+            });
+        }
+    }
+    Ok(Walk::Found(cur))
+}
+
+/// The first listed child of `parent` named `name` whose kind is `kind` (lowest `node_id`).
+pub(crate) async fn child_of_kind(
+    state: &TreeState<ClientPages>,
+    parent: NodeId,
+    name: &str,
+    kind: u64,
+) -> Result<Option<NodeId>, Error> {
+    let Some(first) = state.lookup(parent, name).await.map_err(tree_err)? else {
+        return Ok(None);
+    };
+    let mut cand = first;
+    loop {
+        let r = state.record(cand).await.map_err(tree_err)?;
+        if r.as_ref().is_some_and(|r| r.kind == kind) {
+            return Ok(Some(cand));
+        }
+        let next = state
+            .children(parent, Some((name, cand)), 1)
+            .await
+            .map_err(tree_err)?;
+        match next.first() {
+            Some((n, id)) if n == name => cand = *id,
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// Every listed child of `parent` in key order (paged, C-11.3).
+pub(crate) async fn all_children(
+    state: &TreeState<ClientPages>,
+    parent: NodeId,
+) -> Result<Vec<(String, NodeId)>, Error> {
+    let mut out: Vec<(String, NodeId)> = Vec::new();
+    loop {
+        let after = out.last().map(|(n, id)| (n.as_str(), *id));
+        let page = state
+            .children(parent, after, 1000)
+            .await
+            .map_err(tree_err)?;
+        let done = page.len() < 1000;
+        out.extend(page);
+        if done {
+            return Ok(out);
+        }
+    }
+}
+
+/// Every live node below (and excluding) `root`, parents before children.
+pub(crate) async fn live_descendants(
+    state: &TreeState<ClientPages>,
+    root: NodeId,
+) -> Result<Vec<(NodeId, fsync_tree::NodeRecord)>, Error> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(p) = queue.pop_front() {
+        for (_, id) in all_children(state, p).await? {
+            if let Some(r) = state.record(id).await.map_err(tree_err)? {
+                if r.kind != fsync_tree::kind::MOUNT {
+                    queue.push_back(id);
+                }
+                out.push((id, r));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The kind of a record as the API shows it (C-3.5).
+pub(crate) fn node_kind(k: u64) -> crate::NodeKind {
+    match k {
+        fsync_tree::kind::FOLDER => crate::NodeKind::Folder,
+        fsync_tree::kind::FILE => crate::NodeKind::File,
+        fsync_tree::kind::DOCUMENT => crate::NodeKind::Document,
+        fsync_tree::kind::MOUNT => crate::NodeKind::Mount,
+        other => crate::NodeKind::Other(other),
+    }
+}
+
+/// The path of a node (C-11.3): `None` if unknown or effectively deleted.
+pub(crate) async fn path_of(
+    state: &TreeState<ClientPages>,
+    id: NodeId,
+) -> Result<Option<String>, Error> {
+    Ok(state
+        .path(id)
+        .await
+        .map_err(tree_err)?
+        .map(|names| format!("/{}", names.join("/"))))
+}

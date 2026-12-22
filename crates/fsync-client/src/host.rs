@@ -1,0 +1,545 @@
+//! Host interface (client.md C-2): HTTP and realtime transports, the local store, the
+//! clock and ID tokens, and their type erasure into [`Host`].
+//!
+//! Every trait uses native `async fn` without `Send` bounds (C-2.1): the core is
+//! single-threaded and never spawns tasks.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use futures::future::{FutureExt, LocalBoxFuture, Shared, poll_fn};
+
+/// HTTP method (C-2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `POST`.
+    Post,
+    /// `PUT`.
+    Put,
+    /// `DELETE`.
+    Delete,
+}
+
+impl Method {
+    /// The method token (as covered by the request MAC, C-7.2).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        }
+    }
+}
+
+/// One HTTP request (C-2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    /// Method.
+    pub method: Method,
+    /// Absolute URL.
+    pub url: String,
+    /// Headers in order; names lowercase.
+    pub headers: Vec<(String, String)>,
+    /// Body.
+    pub body: Vec<u8>,
+    /// Per-request timeout.
+    pub timeout_ms: u64,
+}
+
+impl HttpRequest {
+    /// The first header named `name` (lowercase).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// One HTTP response (C-2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// Status code.
+    pub status: u16,
+    /// Headers; names lowercased by the transport.
+    pub headers: Vec<(String, String)>,
+    /// Body.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// The first header named `name` (lowercase).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Transport failure (C-2.2). Any HTTP status is a response, not an error.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    /// Connect failure, DNS, offline.
+    #[error("network unavailable: {0}")]
+    Unavailable(String),
+    /// Timed out.
+    #[error("timed out")]
+    Timeout,
+    /// Reset mid-request: outcome unknown.
+    #[error("connection broken: {0}")]
+    Broken(String),
+    /// Not supported by this host (e.g. no realtime).
+    #[error("not supported")]
+    Unsupported,
+}
+
+/// HTTP and realtime transport (C-2.2).
+pub trait Transport {
+    /// One HTTP exchange. Any HTTP status is `Ok(response)`; only transport failures are
+    /// `Err`. Transports MUST NOT follow redirects for anything but `GET` and MUST surface
+    /// `307` to the core.
+    async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// The realtime connection type.
+    type Realtime: RealtimeConnection + 'static;
+
+    /// Opens a WebSocket to `url` (`ws://` or `wss://`) with subprotocol `fsync.v1`.
+    /// Hosts without realtime return `Err(Unsupported)`; the core then long-polls.
+    async fn connect_realtime(&self, url: &str) -> Result<Self::Realtime, TransportError>;
+}
+
+/// A realtime WebSocket connection (C-2.3).
+pub trait RealtimeConnection {
+    /// Sends one binary message. Concurrent with `recv()`.
+    async fn send(&self, frame: Vec<u8>) -> Result<(), TransportError>;
+    /// Next binary message; `Ok(None)` when the peer closed. Text messages are `Broken`.
+    async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError>;
+    /// Idempotent; a pending `recv()` resolves `Ok(None)`.
+    async fn close(&self);
+}
+
+/// A table of the local store (C-2.4, C-5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TableId(pub u8);
+
+/// Blob areas (C-2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BlobKind {
+    /// Downloaded chunks; evictable.
+    Cache = 1,
+    /// Encrypted chunks not yet uploaded; never evicted by the store.
+    Pending = 2,
+    /// Locally built Prolly pages (C-11.1).
+    Page = 3,
+    /// Verified encrypted file containers and tree pages kept for offline use.
+    /// Only the pin manager releases these. Cache eviction never touches them.
+    Pinned = 4,
+}
+
+/// One write of a [`WriteBatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOp {
+    /// Insert or replace.
+    Put {
+        /// Table.
+        table: TableId,
+        /// Key.
+        key: Vec<u8>,
+        /// Value.
+        value: Vec<u8>,
+    },
+    /// Delete one key.
+    Delete {
+        /// Table.
+        table: TableId,
+        /// Key.
+        key: Vec<u8>,
+    },
+    /// Deletes keys `k` with `start <= k < end` in `table`.
+    DeleteRange {
+        /// Table.
+        table: TableId,
+        /// Inclusive start.
+        start: Vec<u8>,
+        /// Exclusive end.
+        end: Vec<u8>,
+    },
+}
+
+/// An atomic group of writes (C-2.4, C-5.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteBatch {
+    /// Writes, applied in order.
+    pub ops: Vec<WriteOp>,
+}
+
+impl WriteBatch {
+    /// Adds a put.
+    pub fn put(&mut self, table: TableId, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
+        self.ops.push(WriteOp::Put {
+            table,
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+
+    /// Adds a delete.
+    pub fn delete(&mut self, table: TableId, key: impl Into<Vec<u8>>) {
+        self.ops.push(WriteOp::Delete {
+            table,
+            key: key.into(),
+        });
+    }
+
+    /// Adds a range delete `[start, end)`.
+    pub fn delete_range(
+        &mut self,
+        table: TableId,
+        start: impl Into<Vec<u8>>,
+        end: impl Into<Vec<u8>>,
+    ) {
+        self.ops.push(WriteOp::DeleteRange {
+            table,
+            start: start.into(),
+            end: end.into(),
+        });
+    }
+
+    /// Appends another batch.
+    pub fn extend(&mut self, other: WriteBatch) {
+        self.ops.extend(other.ops);
+    }
+
+    /// No writes.
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// Local store failure (C-2.4).
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// I/O failure.
+    #[error("io: {0}")]
+    Io(String),
+    /// The host exhausted its local storage quota.
+    #[error("local storage quota exceeded")]
+    QuotaExceeded,
+    /// Corrupt or unsupported content.
+    #[error("corrupt: {0}")]
+    Corrupt(String),
+    /// Another process holds the store.
+    #[error("locked by another process")]
+    Locked,
+}
+
+/// The local replica: an ordered KV store with atomic commits plus a blob area (C-2.4).
+pub trait LocalStore {
+    /// One value.
+    async fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Ascending by key bytes; keys `k` with `start <= k < end` (`end` None = to the end of
+    /// the table), at most `limit`.
+    async fn scan(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError>;
+    /// Atomic and durable when it returns `Ok`. Ops apply in order.
+    async fn commit(&self, batch: WriteBatch) -> Result<(), StoreError>;
+    /// Durable when it returns `Ok`. Overwriting with the same bytes is a no-op.
+    async fn blob_put(&self, kind: BlobKind, id: &[u8; 32], bytes: &[u8])
+    -> Result<(), StoreError>;
+    /// One blob.
+    async fn blob_get(&self, kind: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Deletes a blob (absent is not an error).
+    async fn blob_delete(&self, kind: BlobKind, id: &[u8; 32]) -> Result<(), StoreError>;
+    /// Every blob ID of a kind.
+    async fn blob_list(&self, kind: BlobKind) -> Result<Vec<[u8; 32]>, StoreError>;
+}
+
+/// Time source (C-2.5).
+pub trait Clock {
+    /// Milliseconds since the Unix epoch, UTC. May jump.
+    fn now_unix_ms(&self) -> u64;
+    /// Resolves after about `ms` milliseconds.
+    async fn sleep_ms(&self, ms: u64);
+}
+
+/// Failure of a host callback.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum HostError {
+    /// The person cancelled an interactive step (e.g. sign-in).
+    #[error("cancelled")]
+    Cancelled,
+    /// Any other failure.
+    #[error("{0}")]
+    Other(String),
+}
+
+/// OIDC ID tokens (C-2.6). Sign-in is host work.
+pub trait IdTokenSource {
+    /// A currently valid ID token. `fresh = true` after `signin_required`: the host MUST
+    /// run a new interactive sign-in.
+    async fn id_token(&self, fresh: bool) -> Result<String, HostError>;
+
+    /// Token for a normal session open. Hosts with short-lived credentials
+    /// can return `None` to try a device proof within the server's sign-in
+    /// window. A `signin_required` challenge still calls `id_token(true)`.
+    async fn session_id_token(&self) -> Result<Option<String>, HostError> {
+        self.id_token(false).await.map(Some)
+    }
+}
+
+/// A byte source for streaming puts (C-3.5).
+pub trait ByteSource {
+    /// Reads up to `buf.len()` bytes; 0 = end.
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> LocalBoxFuture<'a, Result<usize, HostError>>;
+}
+
+// ------------------------------------------------------------------ type erasure (C-2.8)
+
+pub(crate) trait DynTransport {
+    fn http<'a>(
+        &'a self,
+        req: HttpRequest,
+    ) -> LocalBoxFuture<'a, Result<HttpResponse, TransportError>>;
+    fn connect_realtime<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn DynRealtime>, TransportError>>;
+}
+
+impl<T: Transport> DynTransport for T {
+    fn http<'a>(
+        &'a self,
+        req: HttpRequest,
+    ) -> LocalBoxFuture<'a, Result<HttpResponse, TransportError>> {
+        Box::pin(Transport::http(self, req))
+    }
+
+    fn connect_realtime<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn DynRealtime>, TransportError>> {
+        Box::pin(async move {
+            let c = Transport::connect_realtime(self, url).await?;
+            Ok(Rc::new(c) as Rc<dyn DynRealtime>)
+        })
+    }
+}
+
+pub(crate) trait DynRealtime {
+    fn send(&self, frame: Vec<u8>) -> LocalBoxFuture<'_, Result<(), TransportError>>;
+    fn recv(&self) -> LocalBoxFuture<'_, Result<Option<Vec<u8>>, TransportError>>;
+    fn close(&self) -> LocalBoxFuture<'_, ()>;
+}
+
+impl<R: RealtimeConnection> DynRealtime for R {
+    fn send(&self, frame: Vec<u8>) -> LocalBoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(RealtimeConnection::send(self, frame))
+    }
+    fn recv(&self) -> LocalBoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(RealtimeConnection::recv(self))
+    }
+    fn close(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(RealtimeConnection::close(self))
+    }
+}
+
+/// Result of a scan.
+pub(crate) type ScanResult = Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError>;
+
+pub(crate) trait DynStore {
+    fn get<'a>(
+        &'a self,
+        table: TableId,
+        key: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<Option<Vec<u8>>, StoreError>>;
+    fn scan<'a>(
+        &'a self,
+        table: TableId,
+        start: &'a [u8],
+        end: Option<&'a [u8]>,
+        limit: usize,
+    ) -> LocalBoxFuture<'a, ScanResult>;
+    fn commit(&self, batch: WriteBatch) -> LocalBoxFuture<'_, Result<(), StoreError>>;
+    fn blob_put<'a>(
+        &'a self,
+        kind: BlobKind,
+        id: &'a [u8; 32],
+        bytes: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+    fn blob_get<'a>(
+        &'a self,
+        kind: BlobKind,
+        id: &'a [u8; 32],
+    ) -> LocalBoxFuture<'a, Result<Option<Vec<u8>>, StoreError>>;
+    fn blob_delete<'a>(
+        &'a self,
+        kind: BlobKind,
+        id: &'a [u8; 32],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+    fn blob_list(&self, kind: BlobKind) -> LocalBoxFuture<'_, Result<Vec<[u8; 32]>, StoreError>>;
+}
+
+impl<S: LocalStore> DynStore for S {
+    fn get<'a>(
+        &'a self,
+        table: TableId,
+        key: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(LocalStore::get(self, table, key))
+    }
+    fn scan<'a>(
+        &'a self,
+        table: TableId,
+        start: &'a [u8],
+        end: Option<&'a [u8]>,
+        limit: usize,
+    ) -> LocalBoxFuture<'a, ScanResult> {
+        Box::pin(LocalStore::scan(self, table, start, end, limit))
+    }
+    fn commit(&self, batch: WriteBatch) -> LocalBoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(LocalStore::commit(self, batch))
+    }
+    fn blob_put<'a>(
+        &'a self,
+        kind: BlobKind,
+        id: &'a [u8; 32],
+        bytes: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(LocalStore::blob_put(self, kind, id, bytes))
+    }
+    fn blob_get<'a>(
+        &'a self,
+        kind: BlobKind,
+        id: &'a [u8; 32],
+    ) -> LocalBoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(LocalStore::blob_get(self, kind, id))
+    }
+    fn blob_delete<'a>(
+        &'a self,
+        kind: BlobKind,
+        id: &'a [u8; 32],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(LocalStore::blob_delete(self, kind, id))
+    }
+    fn blob_list(&self, kind: BlobKind) -> LocalBoxFuture<'_, Result<Vec<[u8; 32]>, StoreError>> {
+        Box::pin(LocalStore::blob_list(self, kind))
+    }
+}
+
+pub(crate) trait DynClock {
+    fn now_unix_ms(&self) -> u64;
+    fn sleep_ms(&self, ms: u64) -> LocalBoxFuture<'_, ()>;
+}
+
+impl<C: Clock> DynClock for C {
+    fn now_unix_ms(&self) -> u64 {
+        Clock::now_unix_ms(self)
+    }
+    fn sleep_ms(&self, ms: u64) -> LocalBoxFuture<'_, ()> {
+        Box::pin(Clock::sleep_ms(self, ms))
+    }
+}
+
+pub(crate) trait DynIdTokenSource {
+    fn session_id_token(&self) -> LocalBoxFuture<'_, Result<Option<String>, HostError>>;
+    fn id_token(&self, fresh: bool) -> LocalBoxFuture<'_, Result<String, HostError>>;
+}
+
+impl<I: IdTokenSource> DynIdTokenSource for I {
+    fn session_id_token(&self) -> LocalBoxFuture<'_, Result<Option<String>, HostError>> {
+        Box::pin(IdTokenSource::session_id_token(self))
+    }
+    fn id_token(&self, fresh: bool) -> LocalBoxFuture<'_, Result<String, HostError>> {
+        Box::pin(IdTokenSource::id_token(self, fresh))
+    }
+}
+
+type ReadCancel = Shared<LocalBoxFuture<'static, ()>>;
+
+/// Everything the host provides, type-erased once (C-2.8). Cheap to clone.
+#[derive(Clone)]
+pub struct Host {
+    pub(crate) transport: Rc<dyn DynTransport>,
+    pub(crate) store: Rc<dyn DynStore>,
+    pub(crate) clock: Rc<dyn DynClock>,
+    pub(crate) id_tokens: Option<Rc<dyn DynIdTokenSource>>,
+    read_cancel: Rc<RefCell<Option<ReadCancel>>>,
+}
+
+impl core::fmt::Debug for Host {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Host")
+            .field("id_tokens", &self.id_tokens.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Host {
+    /// Erases the host's implementations.
+    pub fn new<T, S, C>(transport: T, store: S, clock: C) -> Host
+    where
+        T: Transport + 'static,
+        S: LocalStore + 'static,
+        C: Clock + 'static,
+    {
+        Host {
+            transport: Rc::new(transport),
+            store: Rc::new(store),
+            clock: Rc::new(clock),
+            id_tokens: None,
+            read_cancel: Rc::default(),
+        }
+    }
+
+    /// Adds an ID token source (persons; machine accounts have none).
+    pub fn with_id_tokens<I: IdTokenSource + 'static>(mut self, source: I) -> Host {
+        self.id_tokens = Some(Rc::new(source));
+        self
+    }
+
+    /// Let a preview interrupt its outstanding or subsequent chunk downloads,
+    /// including tree page lookups, once `cancel` resolves. Only HTTP reads made
+    /// by `work` through this host or its clones can return [`HostError::Cancelled`].
+    /// Cache hits, session updates, writes and eviction run to completion.
+    pub async fn with_cancellable_reads<T>(
+        &self,
+        cancel: impl Future<Output = ()> + 'static,
+        work: impl Future<Output = T>,
+    ) -> T {
+        // The client polls local futures on one thread. Scope the signal to
+        // each synchronous poll, restoring the enclosing value before yielding
+        // (or unwinding) so concurrent downloads and sync never inherit it.
+        struct Restore<'a>(&'a RefCell<Option<ReadCancel>>, Option<ReadCancel>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.replace(self.1.take());
+            }
+        }
+        let signal = cancel.boxed_local().shared();
+        futures::pin_mut!(work);
+        poll_fn(|cx| {
+            let previous = self.read_cancel.replace(Some(signal.clone()));
+            let _restore = Restore(&self.read_cancel, previous);
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    pub(crate) fn read_cancel(&self) -> Option<ReadCancel> {
+        self.read_cancel.borrow().clone()
+    }
+
+    /// The clock's current time.
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_unix_ms()
+    }
+}

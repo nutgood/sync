@@ -1,0 +1,147 @@
+//! The blob store (spec 3.1 "Put, ranged get and delete of immutable objects",
+//! server.md S-6) and the chunk stripe locks (S-2.3).
+
+pub mod fs;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use bytes::Bytes;
+use tokio::sync::{Mutex, MutexGuard};
+
+pub use fs::FsBlobStore;
+
+/// A boxed `Send` future (server.md S-6.1).
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Key of a blob. M1: the chunk id (no packs, `min_pack_bytes = 0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlobKey(pub [u8; 32]);
+
+impl BlobKey {
+    /// Lowercase hex of the key.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BlobError {
+    #[error("not found")]
+    NotFound,
+    #[error("range out of bounds")]
+    Range,
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Immutable-object store (S-6.1).
+pub trait BlobStore: Send + Sync + 'static {
+    /// Store immutable bytes. Idempotent: if the key exists with the same length, Ok.
+    fn put(&self, key: BlobKey, data: Bytes) -> BoxFut<'_, Result<(), BlobError>>;
+    /// Bytes `[offset, offset+len)`. A range beyond the object is `BlobError::Range`.
+    fn get_range(
+        &self,
+        key: BlobKey,
+        offset: u64,
+        len: u64,
+    ) -> BoxFut<'_, Result<Bytes, BlobError>>;
+    /// Length of the object, `None` if absent.
+    fn len(&self, key: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>>;
+    /// Idempotent: deleting a missing key is Ok.
+    fn delete(&self, key: BlobKey) -> BoxFut<'_, Result<(), BlobError>>;
+}
+
+/// Number of chunk stripe locks (S-2.3).
+pub const STRIPES: usize = 256;
+
+/// 256 async mutexes indexed by `chunk_id[0]` (server.md S-2.3). Held across "blob file
+/// write + transaction" on upload and "transaction + file delete" in GC, so a delete can
+/// never remove a file that a concurrent upload just re-created.
+pub struct ChunkLocks {
+    stripes: Box<[Mutex<()>]>,
+}
+
+impl Default for ChunkLocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkLocks {
+    pub fn new() -> Self {
+        ChunkLocks {
+            stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+        }
+    }
+
+    /// Stripe index of a chunk.
+    pub fn stripe(chunk_id: &[u8; 32]) -> usize {
+        usize::from(chunk_id[0])
+    }
+
+    /// Locks the stripe of `chunk_id`.
+    pub async fn lock(&self, chunk_id: &[u8; 32]) -> MutexGuard<'_, ()> {
+        self.stripes[Self::stripe(chunk_id)].lock().await
+    }
+
+    /// Locks the stripes of several chunks in ascending stripe order (deadlock-free);
+    /// each stripe once.
+    pub async fn lock_many(&self, chunk_ids: &[[u8; 32]]) -> Vec<MutexGuard<'_, ()>> {
+        let mut idx: Vec<usize> = chunk_ids.iter().map(Self::stripe).collect();
+        idx.sort_unstable();
+        idx.dedup();
+        let mut guards = Vec::with_capacity(idx.len());
+        for i in idx {
+            guards.push(self.stripes[i].lock().await);
+        }
+        guards
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// server.md S-2.3: one stripe per first byte; the same stripe excludes, different
+    /// stripes do not.
+    #[tokio::test]
+    async fn stripe_locks_exclude_per_first_byte() {
+        let locks = Arc::new(ChunkLocks::new());
+        let mut a = [0u8; 32];
+        a[0] = 7;
+        let mut b = [9u8; 32];
+        b[0] = 7;
+        let mut c = [0u8; 32];
+        c[0] = 8;
+        assert_eq!(ChunkLocks::stripe(&a), 7);
+        let g = locks.lock(&a).await;
+        // Different stripe: immediately available.
+        let _gc = tokio::time::timeout(Duration::from_millis(100), locks.lock(&c))
+            .await
+            .expect("other stripe free");
+        // Same stripe: blocked until `g` is dropped.
+        let l2 = Arc::clone(&locks);
+        let t = tokio::spawn(async move {
+            let _g = l2.lock(&b).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t.is_finished());
+        drop(g);
+        tokio::time::timeout(Duration::from_secs(5), t)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_many_dedups_and_orders() {
+        let locks = ChunkLocks::new();
+        let mut ids = vec![[3u8; 32], [1u8; 32], [3u8; 32]];
+        ids[2][1] = 5;
+        let g = locks.lock_many(&ids).await;
+        assert_eq!(g.len(), 2);
+    }
+}

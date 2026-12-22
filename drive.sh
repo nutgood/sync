@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+die() { printf 'Drive: %s\n' "$*" >&2; exit 1; }
+target=${CARGO_TARGET_DIR:-}
+if [[ -n $target && $target != /* ]]; then target="$PWD/$target"; fi
+cd -- "$(dirname -- "$0")"
+export CARGO_TARGET_DIR="${target:-$PWD/target}"
+export PATH="$HOME/.cargo/bin:$PATH"
+server="$CARGO_TARGET_DIR/release/drive"
+bundle="$CARGO_TARGET_DIR/drive-bundle/drive"
+wasm=wasm32-unknown-unknown
+
+check_rust() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+        die 'Install stable Rust with rustup and a native C/C++ build toolchain.'
+    fi
+    rustc -V | awk -F '[ .]' '$2 > 1 || ($2 == 1 && $3 >= 90) { ok=1 } END { exit !ok }' ||
+        die 'Rust 1.90 or later required. Update stable with rustup update stable.'
+}
+
+check_node() {
+    command -v npm >/dev/null || die "Install npm with Node.js 24."
+    node -e '
+        const [major, minor] = process.versions.node.split(".").map(Number);
+        if (!(major > 22 || major === 22 && minor >= 12 || major === 20 && minor >= 19)) process.exit(1)
+    ' || die 'Install Node.js 24 with npm.'
+}
+
+ensure_packages() {
+    # Reuse an existing npm install, including one made outside the launcher.
+    if ! npm ls --depth=0 --include=dev >/dev/null 2>&1 || ! node -e '
+        const locked = require("./package-lock.json").packages;
+        const installed = require("./node_modules/.package-lock.json").packages;
+        for (const [path, pkg] of Object.entries(installed))
+            if (locked[path]?.version !== pkg.version) process.exit(1);
+    ' 2>/dev/null; then
+        npm ci --include=dev --no-audit --no-fund
+    fi
+}
+
+ensure_browser() {
+    local browser
+    browser="${DRIVE_BROWSER:-chromium}"
+    case "$browser" in chromium|firefox|webkit) ;; *) die 'Use chromium, firefox or webkit in DRIVE_BROWSER.' ;; esac
+    if [[ -z ${DRIVE_BROWSER_PATH:-} && ( $browser != chromium || -z ${CHROMIUM_PATH:-} ) ]]; then
+        ./node_modules/.bin/playwright install "$browser"
+    fi
+}
+
+ensure_wasm_cc() {
+    # sqlite-wasm-rs builds its bundled SQLite using the Wasm target of Clang.
+    # Honour explicit cross-toolchains, then try the system and finally Nix.
+    local cc=${CC_wasm32_unknown_unknown:-clang} ar=${AR_wasm32_unknown_unknown:-llvm-ar}
+    if command -v "$cc" >/dev/null && command -v "$ar" >/dev/null; then return; fi
+    if command -v nix >/dev/null && [[ $cc == clang && $ar == llvm-ar ]]; then
+        local d="$CARGO_TARGET_DIR/drive-tools"
+        mkdir -p "$d"
+        if [[ ! -x $d/wasm-clang/bin/clang ]]; then
+            nix build --out-link "$d/wasm-clang" nixpkgs#llvmPackages.clang-unwrapped
+        fi
+        if [[ ! -x $d/wasm-llvm/bin/llvm-ar ]]; then
+            nix build --out-link "$d/wasm-llvm" nixpkgs#llvmPackages.llvm
+        fi
+        export PATH="$d/wasm-clang/bin:$d/wasm-llvm/bin:$PATH"
+        return
+    fi
+    die 'Install Clang with the WebAssembly target and llvm-ar (on Debian, clang and llvm).'
+}
+
+ensure_wasm() {
+    local tool=$1 version
+    check_node
+    ensure_wasm_cc
+    if ! compgen -G "$(rustc --print target-libdir --target "$wasm")/libstd-*.rlib" >/dev/null; then
+        command -v rustup >/dev/null || die "Install the Rust standard library for $wasm."
+        rustup target add "$wasm"
+    fi
+    version=$(awk -F '"' '/^name = "wasm-bindgen"$/ { getline; print $2; exit }' Cargo.lock)
+    [[ -n $version ]] || die 'Missing wasm-bindgen version in Cargo.lock.'
+    if [[ $("$tool" --version 2>/dev/null || true) == "$tool $version" ]]; then return; fi
+    # Use a bare command name for Cargo's test runner so a target directory
+    # containing spaces also works. Never replace the user's global tools.
+    export PATH="$CARGO_TARGET_DIR/drive-tools/bin:$PATH"
+    if [[ $("$tool" --version 2>/dev/null || true) != "$tool $version" ]]; then
+        cargo install --locked --root "$CARGO_TARGET_DIR/drive-tools" \
+            --version "=$version" --bin wasm-bindgen --bin wasm-bindgen-test-runner wasm-bindgen-cli
+    fi
+}
+
+test_wasm() {
+    ensure_wasm wasm-bindgen-test-runner
+    CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+        cargo test --locked --target "$wasm" -p fsync-client -p fsync-document -p fsync-sqlite -p fsync-prolly -p fsync-tree
+}
+
+build_web() {
+    ensure_wasm wasm-bindgen
+    cargo build --locked --profile drive-web --target "$wasm" -p fsync-web
+    wasm-bindgen --target web --remove-name-section --out-name sync --out-dir drive/src/wasm \
+        "$CARGO_TARGET_DIR/$wasm/drive-web/fsync_web.wasm"
+    (
+        cd drive
+        ensure_packages
+        npm run build
+    )
+}
+
+build_bundle() {
+    build_web
+    DRIVE_EMBED_WEB="$PWD/drive/dist" cargo rustc --locked --release \
+        -p drive --bin drive -- -C strip=symbols
+    # Keep a distinct executable. A later workspace build can replace the
+    # ordinary release binary with a development build that loads from disk.
+    mkdir -p -- "$(dirname -- "$bundle")"
+    local staging
+    staging=$(mktemp "$bundle.XXXXXX")
+    cp -- "$server" "$staging"
+    chmod 0755 "$staging"
+    mv -f -- "$staging" "$bundle"
+    printf 'Bundled Drive executable in %s\n' "$bundle"
+}
+
+case "${1:-}" in
+    proof)
+        [[ $# == 1 ]] || die 'Usage: drive.sh proof'
+        check_rust
+        exec cargo test --locked -p fsync-e2e --test e2e -- \
+            drive_checkpoint_proof returning_device_released_checkpoint --nocapture --test-threads=1
+        ;;
+    proof-web)
+        [[ $# == 1 ]] || die 'Usage: drive.sh proof-web'
+        check_rust
+        build_web
+        # Run a private test process with a controllable clock. Cargo reports
+        # the actual path even when the target directory has moved.
+        host=$(cargo test --locked --release --no-run -p drive --message-format=json | node -e '
+            const lines = require("node:readline").createInterface({input:process.stdin, crlfDelay:Infinity});
+            lines.on("line", line => {
+                const msg = JSON.parse(line);
+                if (msg.message?.rendered) process.stderr.write(msg.message.rendered);
+                if (msg.executable && msg.profile.test && msg.target.name === "drive")
+                    console.log(msg.executable);
+            });
+        ')
+        [[ -x "$host" ]] || die 'Missing Drive test executable.'
+        export DRIVE_PROOF_HOST="$host"
+        cd drive
+        ensure_browser
+        exec npm test -- --config playwright.proof.ts
+        ;;
+    storage)
+        shift
+        check_rust
+        exec cargo run --release --locked -p fsync-bench -- storage "$@"
+        ;;
+    test-wasm)
+        [[ $# == 1 ]] || die 'Usage: drive.sh test-wasm'
+        check_rust
+        test_wasm
+        exit 0
+        ;;
+    test-compose)
+        if ! command -v docker >/dev/null || ! docker compose version >/dev/null; then
+            die 'Install Docker with Compose and grant your account access to the daemon.'
+        fi
+        check_node
+        shift
+        cd drive
+        ensure_packages
+        ensure_browser
+        exec npm test -- --config playwright.compose.ts "$@"
+        ;;
+esac
+
+check_rust
+case "${1:-}" in
+    bundle)
+        [[ $# == 1 ]] || die 'Usage: drive.sh bundle'
+        build_bundle
+        exit 0
+        ;;
+    test)
+        shift
+        build_bundle
+        cargo test --locked --release -p drive
+        test_wasm
+        cd drive
+        export DRIVE_BIN="$bundle" DRIVE_TEST_BUNDLE=1
+        ensure_browser
+        exec npm test -- "$@"
+        ;;
+esac
+
+cargo build --locked --release -p drive
+case "${1:-}" in
+    invite|--help|-h|--version|-V) exec "$server" "$@" ;;
+    build) [[ $# == 1 ]] || die 'Usage: drive.sh build'; build_web ;;
+    *)
+        if [[ ${1:-} == run ]]; then shift; fi
+        build_web >&2
+        exec "$server" "$@"
+        ;;
+esac

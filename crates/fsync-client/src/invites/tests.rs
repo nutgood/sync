@@ -1,0 +1,471 @@
+//! Invitation flows against the fake server (client.md C-13, C-14.1, C-18.8).
+
+use pollster::block_on;
+
+use crate::error::{Error, TamperCheck};
+use crate::events::Event;
+use crate::objects::tests::setup;
+use crate::store::memory::MemoryStore;
+use crate::testing::fake::FakeServer;
+use crate::testing::flows::{open, signed_up};
+use crate::{Delivery, PutOptions, PutSource, Role, ShareOptions, Space, Sync};
+
+pub(crate) fn opts(email: &str, history: bool, delivery: Delivery) -> ShareOptions {
+    ShareOptions {
+        to_email: email.into(),
+        role: Role::Writer,
+        with_history: history,
+        delivery,
+        expires_in_ms: None,
+    }
+}
+
+/// An invitee account, aged past the new-account warning unless `fresh`.
+pub(crate) fn invitee(srv: &FakeServer, email: &str, fresh: bool) -> Sync {
+    let b = open(srv, &MemoryStore::new(), email, "bob-laptop");
+    signed_up(&b);
+    if !fresh {
+        let a = b.account_status();
+        if let crate::AccountStatus::Ready { account_id, .. } = a {
+            srv.state.borrow_mut().created_at.insert(account_id, 0);
+        }
+    }
+    b
+}
+
+/// Drains an event stream.
+pub(crate) fn events(ev: &mut crate::EventStream) -> Vec<Event> {
+    let mut v = Vec::new();
+    while let Some(e) = ev.try_next() {
+        v.push(e);
+    }
+    v
+}
+
+/// Invite (self-delivered, with history), accept, auto-complete; the invitee follows the
+/// space, reads history and writes.
+pub(crate) fn join(srv: &FakeServer, a: &Sync, s: &Space, email: &str) -> (Sync, Space) {
+    let inv = block_on(s.share("/", opts(email, true, Delivery::SelfDelivered))).unwrap();
+    let b = invitee(srv, email, false);
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    block_on(a.flush()).unwrap();
+    block_on(b.flush()).unwrap();
+    let bs = block_on(b.space_by_id(inv.space_id)).unwrap();
+    (b, bs)
+}
+
+/// client.md C-18.8 / spec 7.4 with a self-delivered secret: the link carries `I`; the
+/// acceptance MAC verifies on the admin device and the default policy completes it
+/// automatically (no new-account warning); the member entry carries the history wraps, so
+/// the invitee reads what was written before and can write.
+#[test]
+fn self_delivered_invite_with_history() {
+    let (srv, a, s) = setup("alice@example.org");
+    block_on(s.put(
+        "/old.txt",
+        PutSource::Bytes(b"before".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let inv =
+        block_on(s.share("/", opts("bob@example.org", true, Delivery::SelfDelivered))).unwrap();
+    assert!(inv.link.starts_with("https://sync.test/invite/"));
+    assert!(inv.link.contains('#'), "C-13.1 step 5: secret fragment");
+    assert_eq!(
+        block_on(s.invite_link(inv.invite_id)).unwrap().as_deref(),
+        Some(inv.link.as_str())
+    );
+    let b = invitee(&srv, "bob@example.org", false);
+    let p = block_on(b.inspect_invite(&inv.link)).unwrap();
+    assert_eq!(p.role, Role::Writer);
+    assert_eq!(block_on(b.invitations()).unwrap().len(), 1);
+    assert_eq!(block_on(b.accept_invite(&inv.link, None)).unwrap(), s.id());
+    let views = block_on(s.invites()).unwrap();
+    assert_eq!(views[0].status, "accepted");
+    assert!(views[0].completable_here);
+    // C-13.4 step 5: VerifiedOnly completes a verified MAC without warning.
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    block_on(a.flush()).unwrap();
+    assert_eq!(block_on(s.members()).unwrap().len(), 2);
+    assert_eq!(block_on(s.invites()).unwrap()[0].status, "completed");
+    block_on(b.flush()).unwrap();
+    let bs = block_on(b.space_by_id(s.id())).unwrap();
+    let n = block_on(bs.node("/old.txt")).unwrap().unwrap();
+    assert_eq!(block_on(n.read_all()).unwrap(), b"before");
+    block_on(bs.put(
+        "/new.txt",
+        PutSource::Bytes(b"from bob".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(b.flush()).unwrap();
+    block_on(a.flush()).unwrap();
+    let n = block_on(s.node("/new.txt")).unwrap().unwrap();
+    assert_eq!(block_on(n.read_all()).unwrap(), b"from bob");
+    // A completed invitation cannot be accepted again.
+    assert!(block_on(b.accept_invite(&inv.link, None)).is_err());
+}
+
+/// An approving second device must display the signed policy even when
+/// its local keyring predates the invitation and the server listing lies.
+#[test]
+fn admin_views_use_verified_invitation_terms() {
+    use fsync_proto::api::{InviteAdmin, Page};
+
+    let (srv, a, s) = setup("alice@example.org");
+    let other = crate::testing::flows::second_device(&srv, &a, "alice@example.org");
+    let stale = block_on(other.space_by_id(s.id())).unwrap();
+    let inv =
+        block_on(s.share("/", opts("bob@example.org", false, Delivery::SelfDelivered))).unwrap();
+    srv.set_tamper(|req, resp| {
+        if req.url.contains("/spaces/") && req.url.contains("/invites") && resp.status == 200 {
+            let mut page: Page<InviteAdmin> = serde_json::from_slice(&resp.body).unwrap();
+            let hint = &mut page.items[0];
+            hint.email = "someone@example.org".into();
+            hint.role = Role::Reader;
+            hint.with_history = true;
+            resp.body = serde_json::to_vec(&page).unwrap();
+        }
+    });
+    let listed = block_on(stale.invites()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].invite_id, inv.invite_id);
+    assert_eq!(listed[0].email, "bob@example.org");
+    assert_eq!(listed[0].role, Role::Writer);
+    assert!(!listed[0].with_history);
+    assert!(listed[0].completable_here);
+}
+
+/// C-13.4 steps 4–5 / C-18.8 item 5: instance delivery (`POST .../send`, no MAC) waits for
+/// `complete_invite(id, true)`; a new account raises the safety-number warning.
+#[test]
+fn instance_delivered_waits_for_confirmation() {
+    let (srv, a, s) = setup("carl@example.org");
+    let inv = block_on(s.share("/", opts("dana@example.org", true, Delivery::Instance))).unwrap();
+    assert!(!inv.link.contains('#'));
+    assert_eq!(srv.state.borrow().invites_sent, vec![inv.invite_id]);
+    let b = invitee(&srv, "dana@example.org", true);
+    block_on(b.accept_invite(&inv.invite_id.to_hex(), None)).unwrap();
+    let mut ev = a.events();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    let evs = events(&mut ev);
+    let w = evs
+        .iter()
+        .find_map(|e| match e {
+            Event::InviteAwaitingConfirmation { warning, .. } => Some(warning.clone()),
+            _ => None,
+        })
+        .expect("awaiting confirmation");
+    let w = w.expect("a new account warns (spec 7.4)");
+    assert_eq!(
+        w.safety_number.len(),
+        crate::safety_number(&crate::AccountId::default(), &crate::AccountId::default()).len()
+    );
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+    // Only once per invitation.
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    assert!(events(&mut ev).is_empty());
+    // Without confirm the policy still waits.
+    block_on(s.complete_invite(inv.invite_id, false)).unwrap();
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+    let account = block_on(s.invite_recipient(inv.invite_id)).unwrap();
+    assert_eq!(account, block_on(b.me()).unwrap().account_id);
+    assert!(block_on(s.complete_invite_for(inv.invite_id, crate::AccountId::default())).is_err());
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+    block_on(s.complete_invite_for(inv.invite_id, account)).unwrap();
+    assert_eq!(block_on(s.members()).unwrap().len(), 2);
+}
+
+/// C-13.4 step 3 / C-22 SI-15: an acceptance whose MAC does not verify is never completed,
+/// whatever the caller says, and is reported as tamper (possible substitution).
+#[test]
+fn wrong_mac_is_not_completed() {
+    let (srv, a, s) = setup("erin@example.org");
+    let inv =
+        block_on(s.share("/", opts("fred@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let b = invitee(&srv, "fred@example.org", false);
+    // The invitee accepts without the secret (as if the server swapped the link).
+    block_on(b.accept_invite(&inv.invite_id.to_hex(), None)).unwrap();
+    let mut ev = a.events();
+    let r = block_on(s.complete_invite(inv.invite_id, true));
+    assert!(matches!(r, Err(Error::Tamper(ref t)) if t.check == TamperCheck::ServerResponse));
+    assert!(
+        events(&mut ev)
+            .iter()
+            .any(|e| matches!(e, Event::Tamper { .. }))
+    );
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+}
+
+/// C-13.4 step 2: a substituted acceptance (signed by another device than it names) is
+/// rejected.
+#[test]
+fn substituted_acceptance_rejected() {
+    let (srv, _a, s) = setup("gail@example.org");
+    let inv =
+        block_on(s.share("/", opts("hank@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let b = invitee(&srv, "hank@example.org", false);
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    // The server rewrites the stored acceptance's signature.
+    {
+        let mut st = srv.state.borrow_mut();
+        let acc = st.acceptances.get_mut(&inv.invite_id).unwrap();
+        let mut a: fsync_proto::invite::Acceptance = fsync_proto::from_slice(&acc.raw).unwrap();
+        let mut sig = a.sig.0.clone();
+        let l = sig.len();
+        sig[l - 1] ^= 1;
+        a.sig = fsync_proto::codec::Bytes(sig);
+        acc.raw = fsync_proto::codec::Encode::to_cbor(&a);
+    }
+    assert!(matches!(
+        block_on(s.complete_invite(inv.invite_id, true)),
+        Err(Error::Tamper(_))
+    ));
+}
+
+/// C-13.5: a cancelled invitation cannot be accepted; C-13.3: the email must match.
+#[test]
+fn cancel_and_email_mismatch() {
+    let (srv, _a, s) = setup("ivy@example.org");
+    let inv =
+        block_on(s.share("/", opts("jack@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let other = invitee(&srv, "kate@example.org", false);
+    assert!(block_on(other.accept_invite(&inv.link, None)).is_err());
+    block_on(s.cancel_invite(inv.invite_id)).unwrap();
+    assert_eq!(block_on(s.invites()).unwrap()[0].status, "cancelled");
+    let b = invitee(&srv, "jack@example.org", false);
+    assert!(block_on(b.accept_invite(&inv.link, None)).is_err());
+    assert!(matches!(
+        block_on(s.cancel_invite(inv.invite_id)),
+        Err(Error::InvalidArgument(_))
+    ));
+    // Malformed links.
+    assert!(matches!(
+        block_on(b.accept_invite("https://sync.test/nothing", None)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(crate::invites::parse("https://x/invite/00#!!").is_err());
+    // A reader cannot invite.
+    let _ = s;
+}
+
+/// C-14.1 without history / C-9.7 case 3 / C-5.3 item 5: the grant is a history-less add
+/// and a history-break epoch; this device writes the rewraps and the post-break checkpoint;
+/// the new member starts from that checkpoint and reads current content, but cannot open
+/// older epochs.
+#[test]
+fn invite_without_history() {
+    let (srv, a, s) = setup("lena@example.org");
+    block_on(s.put(
+        "/doc.txt",
+        PutSource::Bytes(b"current".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let inv = block_on(s.share(
+        "/",
+        opts("mike@example.org", false, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let b = invitee(&srv, "mike@example.org", false);
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    // The break epoch is verified, the duty writes rewraps; flush drives the checkpoint.
+    block_on(a.flush()).unwrap();
+    block_on(a.flush()).unwrap();
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    let v = c.view().unwrap();
+    let e = v.state.current_epoch().unwrap();
+    assert!(v.state.is_history_break(e));
+    assert!(
+        block_on(
+            a.inner
+                .db
+                .scan_prefix(crate::store::table::BREAK_DUTY, &s.id().0)
+        )
+        .unwrap()
+        .is_empty(),
+        "duty settled by the post-break checkpoint"
+    );
+    assert!(c.rec().tree_base.is_some());
+    block_on(b.flush()).unwrap();
+    let bs = block_on(b.space_by_id(s.id())).unwrap();
+    assert_eq!(
+        crate::keyring::keys::Deriver::new(&b.inner).first_obtainable(&s.id()),
+        Some(e)
+    );
+    let n = block_on(bs.node("/doc.txt")).unwrap().unwrap();
+    assert_eq!(block_on(n.read_all()).unwrap(), b"current");
+    assert!(
+        crate::keyring::keys::Deriver::new(&b.inner)
+            .epoch_keys(&s.id(), e - 1)
+            .is_none()
+    );
+}
+
+/// C-23.7: an admin added after a secret-bearing invite was signed holds no wrap of
+/// `K_inv` and cannot complete it (`completable_here: false`, `KeyUnavailable`).
+#[test]
+fn later_admin_cannot_complete_old_invite() {
+    let (srv, a, s) = setup("nina@example.org");
+    let inv =
+        block_on(s.share("/", opts("omar@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let (p, ps) = join(&srv, &a, &s, "pete@example.org");
+    let pid = match p.account_status() {
+        crate::AccountStatus::Ready { account_id, .. } => account_id,
+        _ => panic!(),
+    };
+    block_on(s.set_role(pid, Role::Admin)).unwrap();
+    block_on(p.flush()).unwrap();
+    let o = invitee(&srv, "omar@example.org", false);
+    block_on(o.accept_invite(&inv.link, None)).unwrap();
+    let mine = block_on(ps.invites()).unwrap();
+    let it = mine.iter().find(|i| i.invite_id == inv.invite_id).unwrap();
+    assert!(!it.completable_here);
+    assert!(matches!(
+        block_on(ps.complete_invite(inv.invite_id, true)),
+        Err(Error::KeyUnavailable)
+    ));
+    // The original admin can.
+    block_on(s.complete_invite(inv.invite_id, true)).unwrap();
+    assert_eq!(block_on(s.members()).unwrap().len(), 3);
+}
+
+/// C-13.2: `InviteCreate.secret` wraps `K_inv` to every person admin and the owner (sorted
+/// by member) and to nobody else; instance delivery has no secret.
+#[test]
+fn secret_recipients_are_the_admins() {
+    let (srv, a, s) = setup("quin@example.org");
+    let (r, _) = join(&srv, &a, &s, "rita@example.org");
+    let (w, _) = join(&srv, &a, &s, "walt@example.org");
+    let wid = match w.account_status() {
+        crate::AccountStatus::Ready { account_id, .. } => account_id,
+        _ => panic!(),
+    };
+    block_on(s.set_role(wid, Role::Admin)).unwrap();
+    let inv =
+        block_on(s.share("/", opts("zed@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    let v = c.view().unwrap();
+    let info = v.state.invite_at(v.state.len(), &inv.invite_id).unwrap();
+    let wraps = info.invite.secret.unwrap();
+    let mut want = vec![
+        fsync_proto::ids::MemberId::from(match a.account_status() {
+            crate::AccountStatus::Ready { account_id, .. } => account_id,
+            _ => panic!(),
+        }),
+        fsync_proto::ids::MemberId::from(wid),
+    ];
+    want.sort();
+    assert_eq!(wraps.iter().map(|w| w.member).collect::<Vec<_>>(), want);
+    let inv2 = block_on(s.share("/", opts("zed2@example.org", true, Delivery::Instance))).unwrap();
+    let v = c.view().unwrap();
+    assert!(
+        v.state
+            .invite_at(v.state.len(), &inv2.invite_id)
+            .unwrap()
+            .invite
+            .secret
+            .is_none()
+    );
+    let _ = r;
+}
+
+/// C-13.1 step 5 / C-13.3 step 1: link format and parsing round-trip; a bare hex ID works.
+#[test]
+fn link_format() {
+    let id = fsync_proto::ids::InviteId([0xab; 16]);
+    let i = fsync_crypto::secret::InviteSecret::from_bytes([3; 32]);
+    let l = crate::invites::link("https://sync.test/", &id, Some(&i));
+    assert_eq!(
+        l,
+        fsync_proto::invite::invite_url("sync.test", &id, Some(&i))
+    );
+    let (pid, ps) = crate::invites::parse(&l).unwrap();
+    assert_eq!(pid, id);
+    assert!(ps.unwrap().ct_eq(&i));
+    assert_eq!(crate::invites::parse(&id.to_hex()).unwrap().0, id);
+    let plain = crate::invites::link("http://local:8080", &id, None);
+    assert_eq!(plain, format!("http://local:8080/invite/{}", id.to_hex()));
+    assert!(crate::invites::parse("https://sync.test/invite/abc").is_err());
+    assert!(crate::invites::parse(&format!("{l}x")).is_err());
+}
+
+/// C-13.4 step 2 regression: the admin pinned the invitee's chain through an earlier shared
+/// space; the invitee then enrolled a second device, which accepts a new invitation. The
+/// admin fetches the chain again instead of reading the stale pin, so this is no tamper and
+/// the invitation completes.
+#[test]
+fn acceptance_from_device_enrolled_after_pin() {
+    let (srv, a, s) = setup("alice2@example.org");
+    let (b, _bs) = join(&srv, &a, &s, "bob2@example.org");
+    let b2 = crate::testing::flows::second_device(&srv, &b, "bob2@example.org");
+    let s2 = block_on(a.create_space("second")).unwrap();
+    block_on(a.flush()).unwrap();
+    let inv =
+        block_on(s2.share("/", opts("bob2@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let mut ev = a.events();
+    block_on(b2.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    block_on(a.flush()).unwrap();
+    assert!(
+        !events(&mut ev)
+            .iter()
+            .any(|e| matches!(e, Event::Tamper { .. })),
+        "a device enrolled after the pin is not a substitution"
+    );
+    assert_eq!(block_on(s2.members()).unwrap().len(), 2);
+    assert_eq!(block_on(s2.invites()).unwrap()[0].status, "completed");
+}
+
+/// INT-2 regression (server.md S-9.3.1 `invite`: email with exactly one `@`, `now < expiry
+/// <= now + 90 days` in server time): bad input is refused locally before anything is
+/// signed or sent, and the expiry is computed from the server-corrected clock, so a device
+/// whose clock runs ahead still creates a 90-day invitation.
+#[test]
+fn invite_input_checked_locally() {
+    let (srv, _a, s) = setup("ic-a@example.org");
+    let posts = || {
+        srv.state
+            .borrow()
+            .log
+            .iter()
+            .filter(|(m, p)| *m == crate::host::Method::Post && p == "/v1/keyring")
+            .count()
+    };
+    let before = posts();
+    let bad = |email: &str, exp: Option<u64>| {
+        let mut o = opts(email, true, Delivery::SelfDelivered);
+        o.expires_in_ms = exp;
+        block_on(s.share("/", o))
+    };
+    assert!(matches!(bad("alice", None), Err(Error::InvalidArgument(_))));
+    assert!(matches!(bad("a@b@c", None), Err(Error::InvalidArgument(_))));
+    assert!(matches!(
+        bad("x@example.org", Some(91 * 86_400_000)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bad("x@example.org", Some(0)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(posts(), before, "nothing signed or sent");
+    // A device whose clock runs an hour ahead of the server.
+    let ahead = crate::testing::TestClock::new(srv.clock.now.get() + 3_600_000);
+    let b = crate::testing::flows::open_with(
+        &srv,
+        &MemoryStore::new(),
+        "ic-b@example.org",
+        "fast",
+        ahead,
+    );
+    signed_up(&b);
+    let bs = block_on(b.create_space("files")).unwrap();
+    block_on(b.flush()).unwrap();
+    let mut o = opts("y@example.org", true, Delivery::SelfDelivered);
+    o.expires_in_ms = Some(90 * 86_400_000);
+    block_on(bs.share("/", o)).unwrap();
+}

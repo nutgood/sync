@@ -1,0 +1,429 @@
+//! Protocol state the server keeps (server.md S-8): loading verified `AccountState` and
+//! `KeyringState` snapshots through caches, the space authorization helper, and the
+//! space-deletion marking shared by `DELETE /v1/spaces/{id}` and account resets.
+//!
+//! Both snapshots are re-read inside each transaction: the snapshot row is the source of
+//! truth; the caches are keyed by `(id, length, head hash)` so a stale entry is never used.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use fsync_proto::chain::state::AccountState;
+use fsync_proto::json::Time;
+use fsync_proto::keyring::state::KeyringState;
+
+use crate::auth::Principal;
+use crate::clock::Ms;
+use crate::error::ApiError;
+use crate::store::tables::{self, HeadRow, MemberRow, SpaceRow};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, Table, WriteTx};
+use fsync_proto::ErrorCode;
+
+/// Cache capacity (S-8: LRU of 1,024 entries).
+pub const CACHE_CAPACITY: usize = 1024;
+
+/// A wire `Time` from milliseconds (truncated toward the past, clamped at 0).
+pub fn wire_time(ms: Ms) -> Time {
+    Time(u64::try_from(ms.div_euclid(1000)).unwrap_or(0))
+}
+
+struct Lru<K, V> {
+    map: HashMap<K, (u64, V)>,
+    tick: u64,
+}
+
+impl<K: std::hash::Hash + Eq + Copy, V: Clone> Lru<K, V> {
+    fn new() -> Self {
+        Lru {
+            map: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, k: &K) -> Option<V> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(k).map(|(used, v)| {
+            *used = t;
+            v.clone()
+        })
+    }
+
+    fn put(&mut self, k: K, v: V) {
+        self.tick += 1;
+        if self.map.len() >= CACHE_CAPACITY
+            && !self.map.contains_key(&k)
+            && let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (u, _))| *u)
+                .map(|(k, _)| *k)
+        {
+            self.map.remove(&oldest);
+        }
+        self.map.insert(k, (self.tick, v));
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// `(account, len, head) → AccountState` (S-8).
+type ChainKey = ([u8; 32], u32, [u8; 32]);
+
+pub struct ChainCache(Mutex<Lru<ChainKey, Arc<AccountState>>>);
+
+impl Default for ChainCache {
+    fn default() -> Self {
+        ChainCache(Mutex::new(Lru::new()))
+    }
+}
+
+impl ChainCache {
+    /// The verified chain state of `account` as stored in `tx`; `None` if the account has
+    /// no chain.
+    pub fn load(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        account: &[u8; 32],
+    ) -> Result<Option<Arc<AccountState>>, StoreError> {
+        let Some(row) = tables::chain_state::T.get(tx, &tables::chain_state::key(account))? else {
+            return Ok(None);
+        };
+        let key = (*account, row.len, row.head);
+        if let Some(s) = lock(&self.0).get(&key) {
+            return Ok(Some(s));
+        }
+        let st = AccountState::from_snapshot(&row.state)
+            .map_err(|e| StoreError::corrupt(Table::ChainState, e.to_string()))?;
+        if st.len() != row.len || st.head_hash().0 != row.head || st.account_id().0 != *account {
+            return Err(StoreError::corrupt(
+                Table::ChainState,
+                "snapshot does not match its row",
+            ));
+        }
+        let st = Arc::new(st);
+        lock(&self.0).put(key, st.clone());
+        Ok(Some(st))
+    }
+
+    /// Writes `chain_state` for `st` and primes the cache.
+    pub fn store(
+        &self,
+        tx: &mut (impl WriteTx + ?Sized),
+        st: &AccountState,
+    ) -> Result<(), StoreError> {
+        let account = st.account_id().0;
+        let row = tables::ChainStateRow {
+            len: st.len(),
+            head: st.head_hash().0,
+            state: st.to_snapshot(),
+        };
+        tables::chain_state::T.put(tx, &tables::chain_state::key(&account), &row)?;
+        lock(&self.0).put((account, row.len, row.head), Arc::new(st.clone()));
+        Ok(())
+    }
+}
+
+/// `(space, len, hash) → KeyringState` (S-8).
+type KeyringKey = ([u8; 16], u32, [u8; 32]);
+
+pub struct KeyringCache(Mutex<Lru<KeyringKey, Arc<KeyringState>>>);
+
+impl Default for KeyringCache {
+    fn default() -> Self {
+        KeyringCache(Mutex::new(Lru::new()))
+    }
+}
+
+impl KeyringCache {
+    /// The verified keyring state of `space` as stored in `tx` (`space_head` gives the
+    /// length and newest hash); `None` if the space has none.
+    pub fn load(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        space: &[u8; 16],
+    ) -> Result<Option<Arc<KeyringState>>, StoreError> {
+        let Some(head) = tables::space_head::T.get(tx, &tables::space_head::key(space))? else {
+            return Ok(None);
+        };
+        let key = (*space, head.keyring_len, head.keyring_hash);
+        if let Some(s) = lock(&self.0).get(&key) {
+            return Ok(Some(s));
+        }
+        let Some(raw) = tables::keyring_state::T.get(tx, &tables::keyring_state::key(space))?
+        else {
+            return Ok(None);
+        };
+        let st = KeyringState::from_snapshot(&raw)
+            .map_err(|e| StoreError::corrupt(Table::KeyringState, e.to_string()))?;
+        if st.len() != head.keyring_len || st.head_hash().0 != head.keyring_hash {
+            return Err(StoreError::corrupt(
+                Table::KeyringState,
+                "snapshot does not match space_head",
+            ));
+        }
+        let st = Arc::new(st);
+        lock(&self.0).put(key, st.clone());
+        Ok(Some(st))
+    }
+
+    /// Writes `keyring_state` for `st` (the caller updates `space_head`) and primes the
+    /// cache.
+    pub fn store(
+        &self,
+        tx: &mut (impl WriteTx + ?Sized),
+        space: &[u8; 16],
+        st: &KeyringState,
+    ) -> Result<(), StoreError> {
+        tables::keyring_state::T.put(tx, &tables::keyring_state::key(space), &st.to_snapshot())?;
+        lock(&self.0).put((*space, st.len(), st.head_hash().0), Arc::new(st.clone()));
+        Ok(())
+    }
+}
+
+/// What a space call needs (S-8 `authorize_space`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Need {
+    Read,
+    Write,
+    Admin,
+    Owner,
+}
+
+/// The result of [`authorize_space`].
+#[derive(Clone, Debug)]
+pub struct SpaceAuth {
+    pub space_id: [u8; 16],
+    pub space: SpaceRow,
+    pub head: Option<HeadRow>,
+    /// `reader | writer | admin | owner` (a link reads as `reader`).
+    pub role: String,
+    /// Role admin/owner or the member's checkpointer flag (spec 7.2); false for links.
+    pub checkpointer: bool,
+    /// The caller's member row (`None` for links).
+    pub member: Option<MemberRow>,
+}
+
+/// Role rank for comparisons.
+pub fn role_rank(role: &str) -> u8 {
+    match role {
+        "reader" => 1,
+        "writer" => 2,
+        "admin" => 3,
+        "owner" => 4,
+        _ => 0,
+    }
+}
+
+/// The authorization helper used by every space-scoped call (server.md S-8):
+/// 1. space missing or deleted → `not_found`;
+/// 2. link: must be this space's link member, `Need::Read` only (else `not_found`);
+/// 3. session: member row missing → `not_member`; machine member expired → `not_member`;
+/// 4. the session device must hold the membership's `key_id` at its current generation
+///    → else `key_not_held`;
+/// 5. `Write`: writer/admin/owner else `not_writer`; `Admin`: admin/owner else
+///    `not_admin`; `Owner`: the genesis owner else `not_admin`.
+pub fn authorize_space(
+    chains: &ChainCache,
+    tx: &mut (impl ReadTx + ?Sized),
+    p: &Principal,
+    space_id: [u8; 16],
+    need: Need,
+    now: Ms,
+) -> Result<SpaceAuth, ApiError> {
+    let space = tables::space::T
+        .get(tx, &tables::space::key(&space_id))?
+        .filter(|s| s.status == "active")
+        .ok_or_else(ApiError::not_found)?;
+    let head = tables::space_head::T.get(tx, &tables::space_head::key(&space_id))?;
+    match p {
+        Principal::Link {
+            space_id: ls,
+            link_id,
+            ..
+        } => {
+            if *ls != space_id || need != Need::Read {
+                return Err(ApiError::not_found());
+            }
+            let m = tables::member::T.get(tx, &tables::member::key(&space_id, link_id))?;
+            if !m.is_some_and(|m| m.kind == "link") {
+                return Err(ApiError::not_found());
+            }
+            Ok(SpaceAuth {
+                space_id,
+                space,
+                head,
+                role: "reader".into(),
+                checkpointer: false,
+                member: None,
+            })
+        }
+        Principal::Session { session, .. } => {
+            let member = tables::member::T
+                .get(tx, &tables::member::key(&space_id, &session.account_id))?
+                .filter(|m| m.kind != "link")
+                .ok_or_else(|| ApiError::new(ErrorCode::NotMember))?;
+            if member.kind == "machine" && member.expiry_ms.is_some_and(|e| e <= now) {
+                return Err(ApiError::new(ErrorCode::NotMember));
+            }
+            let chain = chains
+                .load(tx, &session.account_id)?
+                .ok_or_else(ApiError::unauthorized)?;
+            let holds = member.key_id.is_some_and(|k| {
+                chain.holds_key(
+                    &fsync_proto::ids::DeviceId(session.device_id),
+                    &fsync_proto::ids::KeyId(k),
+                )
+            });
+            if !holds {
+                return Err(ApiError::new(ErrorCode::KeyNotHeld));
+            }
+            let role = if space.owner == session.account_id {
+                "owner".to_string()
+            } else {
+                member.role.clone()
+            };
+            let rank = role_rank(&role);
+            match need {
+                Need::Read => {}
+                Need::Write if rank < 2 => return Err(ApiError::new(ErrorCode::NotWriter)),
+                Need::Admin if rank < 3 => return Err(ApiError::new(ErrorCode::NotAdmin)),
+                Need::Owner if space.owner != session.account_id => {
+                    return Err(ApiError::new(ErrorCode::NotAdmin));
+                }
+                _ => {}
+            }
+            let checkpointer = rank >= 3 || member.checkpointer;
+            Ok(SpaceAuth {
+                space_id,
+                space,
+                head,
+                role,
+                checkpointer,
+                member: Some(member),
+            })
+        }
+        _ => Err(ApiError::unauthorized()),
+    }
+}
+
+/// Whether `space` is listed for this device (S-10.5.2): active, the account is a
+/// person/machine member, the device holds the membership key, and (machine) not
+/// expired.
+pub fn space_visible_to_device(
+    chain: &AccountState,
+    tx: &mut (impl ReadTx + ?Sized),
+    account: &[u8; 32],
+    device: &[u8; 16],
+    space_id: &[u8; 16],
+    now: Ms,
+) -> Result<Option<SpaceRow>, StoreError> {
+    let Some(space) = tables::space::T
+        .get(tx, &tables::space::key(space_id))?
+        .filter(|s| s.status == "active")
+    else {
+        return Ok(None);
+    };
+    let Some(m) = tables::member::T.get(tx, &tables::member::key(space_id, account))? else {
+        return Ok(None);
+    };
+    if m.kind == "link" || (m.kind == "machine" && m.expiry_ms.is_some_and(|e| e <= now)) {
+        return Ok(None);
+    }
+    let holds = m.key_id.is_some_and(|k| {
+        chain.holds_key(
+            &fsync_proto::ids::DeviceId(*device),
+            &fsync_proto::ids::KeyId(k),
+        )
+    });
+    Ok(holds.then_some(space))
+}
+
+/// Every space id in the mount tree rooted at `root` (root first, breadth-first).
+pub fn space_tree(
+    tx: &mut (impl ReadTx + ?Sized),
+    root: [u8; 16],
+) -> Result<Vec<[u8; 16]>, StoreError> {
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let parent = out[i];
+        let prefix = tables::space_child::prefix1(&parent);
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let mut buf = Vec::new();
+            let mut r = KeyRange::prefix(&prefix, &mut buf);
+            if let Some(a) = &after {
+                r = r.with_start(std::ops::Bound::Excluded(a.as_slice()));
+            }
+            let keys = tables::space_child::T.scan_keys(tx, r, 1000, Dir::Asc)?;
+            for k in &keys {
+                let c = tables::space_child::decode_key(k)?.child_id;
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            if keys.len() < 1000 {
+                break;
+            }
+            after = keys.last().cloned();
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Marks `root` and every descendant deleted (S-9.13): `status = deleted`,
+/// `deleted_ms = now`, `ns_spaces -= 1` for each space that was active. Returns the spaces
+/// that changed (publish `SpaceEvent::Deleted` for each after commit).
+pub fn mark_space_tree_deleted(
+    tx: &mut (impl WriteTx + ?Sized),
+    root: [u8; 16],
+    now: Ms,
+) -> Result<Vec<[u8; 16]>, StoreError> {
+    let mut changed = Vec::new();
+    for s in space_tree(tx, root)? {
+        let k = tables::space::key(&s);
+        let Some(mut row) = tables::space::T.get(tx, &k)? else {
+            continue;
+        };
+        if row.status != "active" {
+            continue;
+        }
+        row.status = "deleted".into();
+        row.deleted_ms = Some(now);
+        tables::space::T.put(tx, &k, &row)?;
+        tables::ns_spaces::T.add(tx, &tables::ns_spaces::key(&row.namespace), -1)?;
+        changed.push(s);
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_time_truncates() {
+        assert_eq!(wire_time(1_999).0, 1);
+        assert_eq!(wire_time(-5).0, 0);
+    }
+
+    #[test]
+    fn lru_evicts_oldest() {
+        let mut l: Lru<u32, u32> = Lru::new();
+        for i in 0..CACHE_CAPACITY as u32 {
+            l.put(i, i);
+        }
+        assert_eq!(l.get(&0), Some(0)); // touch 0
+        l.put(9999, 1);
+        assert_eq!(l.map.len(), CACHE_CAPACITY);
+        assert!(l.get(&0).is_some());
+        assert!(l.get(&1).is_none(), "least recently used evicted");
+    }
+}

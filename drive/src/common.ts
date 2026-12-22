@@ -1,0 +1,41 @@
+import type { Entry, Id } from "./types";
+export function readable(bytes: number | null | undefined) {
+  if (bytes == null) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: i ? 1 : 0 }).format(bytes) + " " + units[i];
+}
+
+export function date(ms: number | null, time = false) {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: time ? "short" : undefined });
+}
+
+export function short(id: Id) { return id.slice(0, 6) + "…" + id.slice(-5); }
+
+export function saveBlob(data: Blob, name: string) {
+  const a = document.createElement("a");
+  const url = URL.createObjectURL(data);
+  a.href = url;
+  a.download = name.replace(/[\\/\0-\x1f\u202a-\u202e\u2066-\u2069]/g, "_");
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+export function fileType(item: Pick<Entry, "kind" | "media" | "name">) {
+  if (item.kind === "folder") return "folder";
+  if (item.kind === "document") return "document";
+  const type = item.media?.split(";")[0].toLowerCase() || "";
+  if (/^image\/(jpeg|png|gif|webp|avif|bmp)$/.test(type)) return "image";
+  if (/^video\/(mp4|webm|ogg|quicktime)$/.test(type)) return "video";
+  if (/^audio\/(mpeg|ogg|webm|aac|flac|wav|x-wav|mp4)$/.test(type)) return "audio";
+  if (type === "application/pdf") return "pdf";
+  if (type === "text/csv" || /\.(csv|xlsx?|numbers|ods)$/i.test(item.name)) return "sheet";
+  if (/\.(zip|tar|gz|bz2|7z|rar|xz)$/i.test(item.name)) return "archive";
+  if (/\.(json|html?|xml|svg|css|tsx?|jsx?|rs|py|sh|toml|ya?ml|go|c|cpp|java)$/i.test(item.name)) return "code";
+  if (type.startsWith("text/") || /\.(log|md|txt|rtf)$/i.test(item.name)) return "text";
+  return "file";
+}

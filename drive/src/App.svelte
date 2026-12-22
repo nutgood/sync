@@ -1,0 +1,188 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { ShieldAlert } from "@lucide/svelte";
+  import Auth from "./Auth.svelte";
+  import AuthFrame from "./ui/AuthFrame.svelte";
+  import Button from "./ui/Button.svelte";
+  import CopyButton from "./ui/CopyButton.svelte";
+  import Modal from "./ui/Modal.svelte";
+  import Spinner from "./ui/Spinner.svelte";
+  import Files from "./Files.svelte";
+  import LinkUnavailable from "./LinkUnavailable.svelte";
+  import ReloadDrive from "./ReloadDrive.svelte";
+  import { Bridge, WorkerStartError, message } from "./bridge";
+  import { saveBlob } from "./common";
+  import { provideDraft, type Draft, type ReadDraft } from "./draft";
+  import type { Phase } from "./types";
+  import type { Session } from "./session";
+
+  const secure = isSecureContext && !!globalThis.crypto?.subtle && !!navigator.locks && !!globalThis.WebAssembly;
+  const url = new URL(location.href);
+  // Do not retain setup tokens or link secrets in the URL or history.
+  if (url.hash || url.pathname !== "/" || url.search) history.replaceState(null,"","/");
+  let invite = $state(url.pathname === "/" ? new URLSearchParams(url.hash.slice(1)).get("setup") ?? "" : "");
+  let link = url.pathname.startsWith("/link/") ? url.href : null;
+  const viewing = !!link;
+  let join = $state(url.pathname.startsWith("/join/") ? url.href : null);
+  url.hash = "";
+  let bridge: Bridge | null = null;
+  let session = $state.raw<Session | null>(null);
+  let notice = $state("");
+  let viewerError = $state("");
+  let retryLink = $state("");
+  let locking = $state(false);
+  let refresh = $state(false);
+  let password = $state("");
+  let renewing = $state(false);
+  let failure = $state("");
+  let rescued = $state.raw<Draft | null>(null);
+  let discarding = $state(false);
+  let draft: ReadDraft | undefined;
+  provideDraft(read => {
+    draft = read;
+    return () => { if (draft === read) draft = undefined; };
+  });
+
+  function reset(text = "") {
+    bridge?.stop();
+    bridge = null;
+    join = null;
+    notice = text;
+    session = null;
+    if (viewing && text) viewerError = text;
+    locking = false;
+    refresh = false;
+    password = "";
+    failure = "";
+  }
+
+  async function signOut() {
+    if (!session || locking) return;
+    locking = true;
+    try { await session.bridge.signOut(); reset(); }
+    catch { reset("This browser is locked. The host could not confirm sign-out, so its session may remain until expiry."); }
+  }
+
+  async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>) {
+    const home = await client.call("home");
+    bridge = client;
+    session = {bridge:client,home,username,account:phase.account,viewer:false,join};
+    join = null;
+  }
+
+  async function view(secret: string) {
+    const client = new Bridge();
+    link = null;
+    viewerError = retryLink = "";
+    bridge = client;
+    try {
+      await client.call("link",{url:secret});
+      const home = await client.call("home");
+      session = {bridge:client,home,username:"",account:"",viewer:true,join:null};
+    } catch (e) {
+      client.stop();
+      retryLink = secret;
+      if (!(e instanceof WorkerStartError)) viewerError = message(e);
+    }
+  }
+  onMount(() => {
+    if (link && secure) void view(link);
+    function hide() { bridge?.stop(); }
+    function restore(e: PageTransitionEvent) { if (e.persisted) location.reload(); }
+    function capture() {
+      const token = new URLSearchParams(location.hash.slice(1)).get("setup");
+      if (!token) return;
+      history.replaceState(null,"","/");
+      if (!bridge && !rescued) invite = token;
+    }
+    addEventListener("hashchange",capture);
+    addEventListener("pagehide",hide);
+    addEventListener("pageshow",restore);
+    return () => {
+      removeEventListener("hashchange",capture);
+      removeEventListener("pagehide",hide);
+      removeEventListener("pageshow",restore);
+      hide();
+    };
+  });
+  $effect(() => session?.bridge.on(e => {
+    if (e.type === "fatal") {
+      // Lock immediately on revocation, even when a draft needs saving.
+      rescued = draft?.() ?? null;
+      discarding = false;
+      reset(e.message);
+    }
+    if (e.type === "reauth") refresh = true;
+  }));
+
+  async function renew() {
+    if (renewing || !session) return;
+    renewing = true;
+    try {
+      await session.bridge.call("renew",{password});
+      refresh = false;
+      failure = "";
+    } catch (err) { failure = message(err); }
+    finally { renewing = false; password = ""; }
+  }
+  function defer() {
+    password = ""; failure = ""; refresh = false;
+    void bridge?.call("defer").catch(() => {});
+  }
+
+  function downloadDraft() {
+    if (!rescued) return;
+    const name = rescued.name || "Draft.txt";
+    saveBlob(new Blob([rescued.contents],{type:"text/plain"}),/\.txt$/i.test(name) ? name : name + ".txt");
+  }
+</script>
+
+<svelte:window onbeforeunload={e => {if (rescued) { e.preventDefault(); e.returnValue = true; }}}/>
+{#if !secure}
+  <AuthFrame><ShieldAlert size={28}/><h1>Use a secure connection</h1>
+    <p>Open Drive in a current browser over HTTPS or on localhost. It needs Web Crypto, Web Locks and WebAssembly.</p>
+  </AuthFrame>
+{:else if rescued}
+  <AuthFrame>
+    <ShieldAlert size={28}/><h1>Save your draft</h1>
+    <p class="notice" role="alert">{notice}</p>
+    <p>Drive is locked. This draft is available only in this tab. Save a copy before leaving.</p>
+    <label>Unsaved text<textarea readonly rows="7" value={rescued.contents}></textarea></label>
+    <div class="button-group">
+      <Button class="primary" onclick={downloadDraft}>Download draft</Button>
+      <CopyButton text={rescued.contents} label="Copy text"/>
+    </div>
+    {#if discarding}
+      <p>Clear this draft and return to sign in?</p>
+      <div class="button-group">
+        <Button onclick={() => discarding = false}>Keep draft</Button>
+        <Button class="danger" onclick={() => rescued = null}>Clear draft</Button>
+      </div>
+    {:else}
+      <button class="text-button" onclick={() => discarding = true}>Return to sign in</button>
+    {/if}
+  </AuthFrame>
+{:else if viewerError}
+  <LinkUnavailable problem={viewerError} retry={retryLink ? () => view(retryLink) : undefined}/>
+{:else if retryLink}
+  <AuthFrame><ReloadDrive path={retryLink}/></AuthFrame>
+{:else if locking || (!session && viewing)}
+  <AuthFrame><div class="inline"><Spinner/>{locking ? "Signing out…" : "Opening encrypted link…"}</div></AuthFrame>
+{:else if session}
+  <Files {session} onLock={signOut} onRenew={() => refresh = true}/>
+  {#if refresh}
+    <Modal title="Reconnect to Drive" onClose={defer} busy={renewing}>
+      <p>Enter the password for <strong>{session.username}</strong> to continue syncing. This window will keep your work open.</p>
+      <form onsubmit={e => {e.preventDefault(); void renew();}}>
+        <label>Password<input type="password" autocomplete="current-password" required bind:value={password} data-focus/></label>
+        {#if failure}<div role="alert" class="notice error">{failure}</div>{/if}
+        <div class="modal-actions">
+          <Button disabled={renewing} onclick={defer}>Later</Button>
+          <Button disabled={renewing} type="submit" class="primary">Reconnect</Button>
+        </div>
+      </form>
+    </Modal>
+  {/if}
+{:else}
+  <Auth bind:invite {join} {notice} onReady={ready}/>
+{/if}

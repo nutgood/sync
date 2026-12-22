@@ -1,0 +1,36 @@
+[package]
+name = "fsync-prolly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Sync content-defined Prolly tree over an async page store (prolly-tree.md PT-3, PT-4)"
+
+[lints]
+workspace = true
+
+[dependencies]
+fsync-crypto = { workspace = true }
+fsync-chunk = { workspace = true }
+fsync-proto = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+lru = { workspace = true }
+miniz_oxide = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = { workspace = true, features = ["fork", "timeout"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+pollster = { workspace = true }
+ciborium = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }

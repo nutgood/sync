@@ -1,0 +1,252 @@
+# Collaborative documents
+
+Drive uses a portable Loro 1.x document profile for Draft 0.3 §§6.6–6.8,
+8.4 and 13.1. A collaborative document is a distinct node kind. Ordinary
+text files keep their byte and file-version semantics.
+
+## Try it in Drive
+
+1. In a writable folder choose **New document**. On a narrow screen, open
+   **More upload options → Collaborative document** instead. Enter a
+   **Document name** and choose **Create document**.
+2. Type a few lines, select a phrase and choose **Bold**. A selection supports
+   bold, italic, underline, inline code and highlight. The first three also
+   support Ctrl or Cmd with B, I or U. In **Fields and list**, add a field
+   such as `location` and a list item. Use the up arrow to reorder items.
+3. Open **Document versions**, enter a **Version name** and choose
+   **Save version**. Edit the document, then select the saved name to preview
+   its contents. **Back to current** closes the preview. **Restore version →
+   Confirm restore** applies the old contents as a new shared edit.
+4. Pair a second browser through **Devices** and open the same document on
+   both. With realtime connected, look for **2 editing** and collaborator
+   cursors. Disconnect one browser with its unlocked tab open. Type in
+   different places on both devices. Wait for **Offline · Saved locally**
+   on the disconnected device, reconnect and let both devices sync.
+5. Use **Share → Create view-only link** to try the read-only viewer.
+   **Download plain text** in the editor, **Download** in the viewer and
+   folder ZIPs export UTF-8 text including the fields and list. The text
+   export omits styles and revision history.
+
+To reopen a document while disconnected, choose **Make available offline**
+from its file menu before disconnecting, or select its containing folder.
+Check **Offline files** for readiness. This keeps the current verified replica
+available across ordinary cache eviction. A named version can still need its
+own snapshot. See [offline selection and storage limits](offline.md).
+
+## Run two real clients
+
+From the workspace root, run the [executable example](../../crates/fsync-e2e/examples/documents.rs).
+
+```sh
+cargo run --locked -p fsync-e2e --example documents
+```
+
+The test harness starts a temporary local server and pairs a laptop and phone.
+Both clients use the normal SDK and their own local stores. The example checks
+that edits made against one revision merge after the phone reconnects, then
+checks a named restore on both devices. Expect this output after compilation.
+
+```text
+Saved Itinerary: Sunrise 🌅
+Phone offline: Sunrise 🌅 at 7
+Laptop online: Watch Sunrise 🌅
+Both devices: Watch Sunrise 🌅 at 7 (Mount Bonnell)
+Restored as a new change: Sunrise 🌅
+```
+
+## Rust API
+
+```rust
+use fsync_client::{Error, Space, document::{Edit, Style}};
+
+async fn begin(space: &Space) -> Result<(), Error> {
+    let doc = space.doc("/Day one/Field notes").await?;
+    let displayed = doc.read().await?;
+    let next = doc.edit_at(&displayed.frontier, &[
+        Edit::Splice { at: 0, delete: 0, insert: "Sunrise 🌅".into() },
+        Edit::Format { start: 0, end: 7, style: Style::Bold, enabled: true },
+        Edit::Field { key: "location".into(), value: Some("Mount Bonnell".into()) },
+        Edit::InsertItem { at: 0, value: "Bring binoculars".into() },
+    ]).await?;
+    doc.edit_at(&next, &[Edit::Splice { at: 9, delete: 0, insert: "!".into() }]).await?;
+    doc.tag("Itinerary").await?;
+    doc.node().space().flush().await?;
+    assert!(doc.tags().await?.iter().any(|t| t == "Itinerary"));
+    println!("{}", doc.at_tag("Itinerary").await?.text());
+    Ok(())
+}
+```
+
+- `Space::doc` opens or creates a path, including missing folders. It can
+  cross known mounts. Flush the document's own space after editing.
+  `folder.create_document(name)` requires an unused name. `node.document()`
+  opens an existing document. `link.document(id)` opens a read-only link
+  document. `doc.node()` returns the stable handle for moves, renames and
+  metadata within that space. When sharing promotes a document to a child
+  space, resolve the path again. Removing a node or an ancestor hides it.
+- `read` returns styled runs, a sorted string map, an ordered string list and
+  a frontier. Use `text()` to join the runs. Each group of edits is atomic
+  and applied in order. Text offsets count Unicode scalar values. For example,
+  `"Sunrise 🌅".chars().count()` is 9. Formatting uses a half-open range.
+  `Field { value: None, .. }` removes a key. `DeleteItem` removes by index.
+- `edit` uses the latest locally visible revision. Use `edit_at` when offsets
+  refer to a previously displayed revision. Its returned frontier describes
+  the edited base plus this local change. It is safe to pass directly into the
+  next keystroke. Call `read` for the merged result, including intervening
+  remote edits. An unknown or causally incomplete base fails. Refresh on
+  `Event::SpaceUpdated` from `sync.events()` for the matching space.
+- Local success means the change is durable on this device. Use `flush` to
+  wait for synchronization. A read can require the network when a verified
+  document snapshot has never been fetched on this device.
+
+## Ephemeral cursors
+
+Drive sends both ends of a selection, preserving its direction. The focus
+is the moving end. Each reader draws the selection only when the plain
+text revision matches its own. The peer remains visible while edits merge.
+Signed device labels are resolved on the receiving account. A different
+account sees a short device identifier. Presence never includes a name.
+
+The encrypted application payload starts with ASCII FDC1. A zero byte
+after the tag means viewing. A one byte precedes the first 16 bytes of
+SHA-256 of the UTF-8 plain text, then the anchor and focus as big-endian
+32-bit Unicode scalar offsets. The separate FMD1 format uses a Markdown
+source revision and UTF-16 offsets in rendered text. The client also accepts
+legacy four-byte scalar carets in a document. The editor shows at most 24
+peers and refreshes every two seconds while visible,
+connected to realtime and open for editing. It stops advertising a cursor
+when hidden, offline, closed or viewing a named version. Delivery is
+best effort. Remote presence expires after six seconds without a refresh.
+
+```rust
+let node = doc.node();
+let space = node.space();
+let cursor = 3_u32;
+let queued = space.set_presence(node.id(), Some(cursor.to_be_bytes().to_vec())).await?;
+let peers = space.presence(node.id())?;
+space.set_presence(node.id(), None).await?;
+```
+
+`set_presence` returns `false` when it cannot enqueue a message. The SDK
+allows readers to send presence too. `presence` omits the local device.
+Read it again after `Event::LiveChanged` for that space. Presence carries
+no durable edit, and a remote cursor can refer to an older revision. The
+client persists replay counters, never the cursor bytes. See
+[encrypted live updates](live.md) for delivery limits and why a device ID
+in a presence message is only a hint.
+
+## Merge and verification
+
+The client serializes each read or edit with the space's verified state.
+It loads a matching local replica or opens the encrypted snapshot identified
+by the verified tree. An unedited document starts empty. Local reads also
+replay queued updates in outbox order so changes survive an offline restart.
+
+A frontier maps unsigned 64-bit peer IDs to exclusive Loro counters.
+Each peer belongs to one device. A fresh random peer is allocated when
+the stored counter cannot be used at the editor's frontier. Each update
+must be contiguous, with all dependencies available and all changes owned
+by the signing device. A fresh bounded engine evaluates the candidate.
+A malformed remote operation emits `Event::FaultyOp` and leaves the document
+unchanged while the log advances. Transport, local store and missing key
+errors stop verification for retry.
+
+The verified digest uses the `fsync doc state v1` domain over deterministic
+CBOR. Its four arrays contain maximal text runs with ordered style codes,
+UTF-8 sorted key/value pairs, list values in order, and triples of peer ID,
+exclusive counter and owning device sorted by peer ID. This commits to the
+visible data and owner-bound vector. A verified fold and the local replica
+row commit together. Checkpoint creation snapshots outstanding changes before
+signing. A fresh device can recover from that checkpoint after log truncation.
+
+## Named versions and sharing
+
+`tag` stages an independent encrypted snapshot and a metadata operation in
+one signed batch. The metadata key is `fsync.document.tag.<name>`. Its value
+commits to a frontier and state digest and carries the snapshot reference,
+epoch, wrapped file key and source sequence. A later checkpoint can replace
+the current snapshot while the tag continues to name its own object.
+`at_tag` first verifies the local historical revision if available. Otherwise
+it opens the named snapshot and checks both digest and frontier.
+`restore` writes the saved visible contents as a new edit. Existing versions
+remain available. Duplicate local names are rejected. Concurrent use of a
+name follows normal metadata ordering.
+
+A grant without history starts fresh Loro histories from the visible live
+documents. Old peers, deleted text and version labels stay out of the new
+checkpoint. Devices applying the transition keep a private local archive
+of old named versions and hidden document contents when available. Promoting
+a document or folder also starts fresh histories. Devices that process the
+parent's move retain the prior names and versions locally, even when a
+recipient gets the entire history of the new child space. This
+archive is device-local and excluded from checkpoints. A newly paired device
+cannot reconstruct it solely from the current checkpoint. `tags()` combines
+accessible local and shared names in UTF-8 order. A current shared name takes
+precedence on collision. The client adds a suffix such as `(before promotion)`
+or `(before share 3)` to the older label. Restoring a private version
+explicitly shares its visible contents with current members.
+See [Document verification and history boundaries](document-checkpoints.md)
+for the checkpoint procedure, the grant transition and archive lifetime.
+
+## Stale writes and recovery
+
+The local store keeps the verified image in table 24, the device's next peer
+counter in 25, a recovery draft per queued edit in 26, and private historical
+images and labels in 28. Enqueuing an edit, reserving its counters and saving
+its recovery draft form one local transaction. Each draft records the edit
+program, base frontier and digest, epoch, sequence and a full copy of the
+resulting visible content. Offline storage therefore grows with both document
+size and the number of pending edit groups.
+
+When an unsigned edit predates the retained log, the client validates the
+old base against the checkpoint before regenerating the update. A later
+queued edit or tag can refer to the original operation IDs, so the client
+preserves them when required and checks the regenerated result. Otherwise
+it can allocate a new peer. A signed batch keeps its identity until the
+server gives a definitive response.
+
+The SDK marks a draft `document_conflict` if a dependency disappeared,
+the target was removed or the update belongs to an older history. A queued
+snapshot or tag cannot carry a pre-grant history across that boundary.
+If a signed batch arrives after a concurrent promotion or its merged image
+exceeds a document limit, the server can accept the batch even though the
+edit is missing from the live tree. Verification reports `write_conflict`
+through `Event::WriteBlocked` and preserves the local draft or staged file.
+The signed device counter stays consumed.
+
+Both kinds of conflict stay in the pending list for recovery. Retrying blocked
+writes skips them. Reads show the current document and new edits, uploads and
+checkpoints can proceed while the conflict waits. `Space::flush` still reports
+an error while a blocked item remains in that space.
+Use **Sync details → Export** for a blocked edit. The JSON includes runs,
+fields, list and frontier. In Rust, save a visible conflict copy before
+discarding anything.
+
+```rust
+let draft = sync.pending_document(space.id(), intent).await?;
+let copy = recovery_folder.create_document("Conflict copy").await?;
+copy.edit(&draft.copy_edits()).await?;
+```
+
+Choose a writable destination and confirm the copy
+was saved, then use `sync.discard_pending_write(space.id(), intent).await?` for
+the blocked intent. A pending named snapshot has no standalone edit draft.
+
+## Limits and checks
+
+The current profile is for notes and other bounded documents. It retains
+the current Loro history in full. Updates and canonical visible state each
+have a 512 KiB cap. Snapshots fit in 4,000,000 bytes. Additional limits
+include 4,096 peers, 100,000 changes, 8 million operations and 16,384 runs,
+fields or list items per collection. The Loro memory budget is 96 MiB
+per engine and runs inside the process. Tag names including the prefix fit
+in 255 bytes. Individual encoded metadata values fit in 16 KiB and the full
+node record in 64 KiB, so large vectors can reduce the number of tags.
+The server's batch size limits also apply.
+
+```sh
+cargo test --locked -p fsync-document
+cargo test --locked -p fsync-client --lib -- document:: live::
+cargo test --locked -p fsync-e2e --test e2e -- documents:: document_grants:: live::
+./drive.sh test documents.spec.ts offline.spec.ts
+```

@@ -1,0 +1,315 @@
+//! ID-based file manager operations. Keep a single provisional snapshot while
+//! paging, even if a sync tick commits another batch between two calls.
+use std::rc::Rc;
+
+use fsync_tree::{NodeRecord, ROOT, TreeOp, kind};
+
+use crate::tree::{ProvTree, terr};
+use crate::{
+    Error, LinkSpace, MetaValue, Node, NodeId, NodeKind, PutOptions, PutSource, ReadStream,
+    SPACE_NAME_FIELD, Space, SpaceId, VersionId, check_name, objects, tree,
+};
+
+/// Metadata for browsing and building local views. Never includes key material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeInfo {
+    /// Stable ID in this space.
+    pub id: NodeId,
+    /// Absent at the root.
+    pub parent: Option<NodeId>,
+    /// Display name. The root gets the space name.
+    pub name: String,
+    /// A mount's target is in `mount`.
+    pub kind: NodeKind,
+    /// Directly deleted (a child of a deleted folder can still be live).
+    pub deleted: bool,
+    /// No longer in this space after promotion or a move.
+    pub moved_out: bool,
+    /// Mounted child space, if any.
+    pub mount: Option<SpaceId>,
+    /// Active version's plaintext length.
+    pub size: Option<u64>,
+    /// ID of the displayed head. Use it to bind an edit to what the user read.
+    pub version: Option<VersionId>,
+    /// Active version's modification time.
+    pub mtime_ms: Option<i64>,
+    /// Active version's declared type. Untrusted.
+    pub media_type: Option<String>,
+    /// More than one live version.
+    pub conflict: bool,
+    /// Application metadata, including only fields the app can decode.
+    pub meta: std::collections::BTreeMap<String, MetaValue>,
+}
+
+impl NodeInfo {
+    pub(crate) fn new(id: NodeId, mut r: NodeRecord) -> Self {
+        let winner = r.winner();
+        let size = winner.and_then(|h| h.size);
+        let version = winner.map(|h| VersionId(h.version_id));
+        let mtime_ms = winner.and_then(|h| h.mtime);
+        let media_type = winner.and_then(|h| h.media_type.clone());
+        let conflict = r.in_conflict();
+        let meta: std::collections::BTreeMap<_, _> = r
+            .meta
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, MetaValue::decode_bytes(&v)?)))
+            .collect();
+        let name = r
+            .name
+            .take()
+            .unwrap_or_else(|| match meta.get(SPACE_NAME_FIELD) {
+                Some(MetaValue::Text(name)) => name.clone(),
+                _ => String::new(),
+            });
+        Self {
+            id,
+            parent: r.parent,
+            name,
+            kind: tree::node_kind(r.kind),
+            deleted: r.deleted,
+            moved_out: r.moved_to.is_some(),
+            mount: r.mount,
+            size,
+            version,
+            mtime_ms,
+            media_type,
+            conflict,
+            meta,
+        }
+    }
+}
+
+/// A read-only snapshot of the verified tree and local pending writes in a space.
+/// A single folder lookup only fetches the paths and records it needs.
+#[derive(Clone)]
+pub struct Directory(Rc<ProvTree>);
+
+impl Directory {
+    /// Look up a node, including a trashed one.
+    pub async fn entry(&self, id: NodeId) -> Result<NodeInfo, Error> {
+        let r = self
+            .0
+            .state
+            .record(id)
+            .await
+            .map_err(terr)?
+            .ok_or(Error::NotFound)?;
+        Ok(NodeInfo::new(id, r))
+    }
+
+    /// Read a folder in name/ID order. Pass the last entry's name and ID to continue.
+    pub async fn children(
+        &self,
+        parent: NodeId,
+        after: Option<(&str, NodeId)>,
+        limit: usize,
+    ) -> Result<Vec<NodeInfo>, Error> {
+        let state = &self.0.state;
+        let folder = self.entry(parent).await?;
+        if folder.kind != NodeKind::Folder || folder.deleted || folder.moved_out {
+            return Err(Error::InvalidArgument("not a live folder".into()));
+        }
+        let mut out = Vec::new();
+        for (name, id) in state.children(parent, after, limit).await.map_err(terr)? {
+            let info = self.entry(id).await?;
+            if info.parent != Some(parent) || info.name != name || info.deleted || info.moved_out {
+                return Err(Error::Protocol("directory and node record disagree".into()));
+            }
+            out.push(info);
+        }
+        Ok(out)
+    }
+
+    /// Page the node map to build a local view (spec 9.2). Includes trash and moved
+    /// nodes. Never traverses mounts. Pass the last returned ID to continue.
+    pub async fn records(
+        &self,
+        after: Option<NodeId>,
+        limit: usize,
+    ) -> Result<Vec<NodeInfo>, Error> {
+        Ok(self
+            .0
+            .state
+            .records(after, limit)
+            .await
+            .map_err(terr)?
+            .into_iter()
+            .map(|(id, r)| NodeInfo::new(id, r))
+            .collect())
+    }
+}
+
+impl Space {
+    /// A snapshot for paged browsing and local views.
+    pub async fn directory(&self) -> Result<Directory, Error> {
+        Ok(Directory(
+            tree::prov(&self.inner, self.cell()?.as_ref()).await?,
+        ))
+    }
+}
+
+impl LinkSpace {
+    /// The shared space only. Links never inherit access to child spaces.
+    pub async fn directory(&self) -> Result<Directory, Error> {
+        self.space.directory().await
+    }
+
+    /// Stream a file by ID, without following a mount or resolving ambiguous names.
+    pub async fn read_node(&self, id: NodeId) -> Result<ReadStream, Error> {
+        let n = self.space.node_by_id(id).await?.ok_or(Error::NotFound)?;
+        if n.kind().await? != (NodeKind::File, false) || n.path().await?.is_none() {
+            return Err(Error::NotFound);
+        }
+        Ok(n.read(None))
+    }
+}
+
+pub(crate) async fn check_target(
+    st: &objects::Stage,
+    parent: NodeId,
+    name: &str,
+    except: Option<NodeId>,
+) -> Result<(), Error> {
+    check_name(name)?;
+    let r = st.record(parent).await?.ok_or(Error::NotFound)?;
+    if r.kind != kind::FOLDER || st.state.path(parent).await.map_err(terr)?.is_none() {
+        return Err(Error::InvalidArgument(
+            "destination is not a live folder".into(),
+        ));
+    }
+    if let Some(id) = st.state.lookup(parent, name).await.map_err(terr)?
+        && Some(id) != except
+    {
+        return Err(Error::InvalidArgument(
+            "an item with that name already exists".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl Node {
+    /// Restore a trashed item, returning true if a hidden ancestor required
+    /// moving it to this space's root. A name collision leaves it in Trash.
+    pub async fn restore_from_trash(&self) -> Result<bool, Error> {
+        self.restore_named(None).await
+    }
+
+    /// Restore with a new name in the same staged write as the content. A
+    /// collision at the final destination leaves both existing items alone.
+    pub async fn restore_from_trash_as(&self, name: &str) -> Result<bool, Error> {
+        self.restore_named(Some(name)).await
+    }
+
+    async fn restore_named(&self, name: Option<&str>) -> Result<bool, Error> {
+        self.space
+            .staged("undelete".into(), async |inner, _, st| {
+                crate::versions::restore_from_trash(inner, st, self.id, name).await
+            })
+            .await
+    }
+
+    /// Creates a child folder. Refuses a local name collision instead of silently
+    /// opening another folder or resolving the name through a mount.
+    pub async fn create_folder(&self, name: &str) -> Result<Node, Error> {
+        let parent = self.id;
+        let node = objects::new_node_id()?;
+        self.space
+            .staged(format!("new folder {name}"), async |_, _, st| {
+                check_target(st, parent, name, None).await?;
+                st.tree(TreeOp::Create {
+                    node,
+                    parent,
+                    name: name.to_owned(),
+                    kind: kind::FOLDER,
+                })
+                .await
+            })
+            .await?;
+        Ok(self.space.node_handle(node))
+    }
+
+    /// Creates a new file under this folder by ID. Use [`Node::write`] to
+    /// explicitly replace an existing file. Check again after reading the stream.
+    pub async fn create_file(
+        &self,
+        name: &str,
+        data: PutSource,
+        opts: PutOptions,
+    ) -> Result<Node, Error> {
+        check_name(name)?;
+        let parent = self.id;
+        let cell = self.space.check_writable()?;
+        if self
+            .prov()
+            .await?
+            .state
+            .lookup(parent, name)
+            .await
+            .map_err(terr)?
+            .is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "an item with that name already exists".into(),
+            ));
+        }
+        let data = objects::prechunk(&self.space.inner, &cell, data, &opts).await?;
+        let node = objects::new_node_id()?;
+        self.space
+            .staged(format!("upload {name}"), async |inner, c, st| {
+                check_target(st, parent, name, None).await?;
+                st.tree(TreeOp::Create {
+                    node,
+                    parent,
+                    name: name.to_owned(),
+                    kind: kind::FILE,
+                })
+                .await?;
+                st.write_version(inner, c, node, name, data, opts).await
+            })
+            .await?;
+        Ok(self.space.node_handle(node))
+    }
+
+    /// Move and/or rename by ID in this space. Reject a local collision or
+    /// cycle before queueing. Concurrent moves still follow spec 7.1.
+    pub async fn relocate(&self, parent: NodeId, name: &str) -> Result<(), Error> {
+        let node = self.id;
+        if node == ROOT {
+            return Err(Error::InvalidArgument("cannot move the root".into()));
+        }
+        self.space
+            .staged(format!("move to {name}"), async |_, _, st| {
+                check_target(st, parent, name, Some(node)).await?;
+                let r = st.record(node).await?.ok_or(Error::NotFound)?;
+                if !r.listed(node) {
+                    return Err(Error::NotFound);
+                }
+                if node == parent
+                    || st
+                        .state
+                        .ancestors(parent)
+                        .await
+                        .map_err(terr)?
+                        .is_some_and(|chain| chain.contains(&node))
+                {
+                    return Err(Error::InvalidArgument(
+                        "a folder cannot contain itself".into(),
+                    ));
+                }
+                let op = if r.parent == Some(parent) {
+                    TreeOp::Rename {
+                        node,
+                        name: name.to_owned(),
+                    }
+                } else {
+                    TreeOp::Move {
+                        node,
+                        parent,
+                        name: (r.name.as_deref() != Some(name)).then(|| name.to_owned()),
+                    }
+                };
+                st.tree(op).await
+            })
+            .await
+    }
+}

@@ -1,0 +1,1616 @@
+//! The background loop (client.md C-15): followed spaces, HTTP catch-up, realtime and
+//! long-poll modes, notifications and periodic work.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use fsync_proto::ErrorCode;
+use fsync_proto::api::SpaceSummary;
+use fsync_proto::codec::{Encode, split_seq};
+use fsync_proto::ids::{Head, SpaceId};
+use fsync_proto::log::split_log_record;
+use fsync_proto::realtime::{Frame, Message, Subscribe, SubscribeSpace};
+use futures::StreamExt;
+use futures::future::{Either, LocalBoxFuture, select};
+use futures::stream::FuturesUnordered;
+
+use crate::api::realtime::{RtConn, realtime_url};
+use crate::config::{
+    LOG_PAGE_LIMIT, LONG_POLL_WAIT_S, QUOTA_RETRY_MS, RT_DEAD_AFTER_MS, RT_PING_INTERVAL_MS,
+    SPACE_LIST_REFRESH_MS, SPACE_PAGE_LIMIT, SUBSCRIBE_PER_CONNECTION, SUBSCRIBE_PER_MESSAGE,
+    TICK_MS,
+};
+use crate::error::{Error, TamperCheck, TamperReport};
+use crate::events::Event;
+use crate::host::WriteBatch;
+use crate::inner::{Inner, SpaceCell, SpaceStatus, Wake};
+use crate::log::{Applied, apply_records, guard};
+use crate::outbox::{Flushed, flush_space};
+use crate::retry::Backoff;
+use crate::store::{SpaceRecord, put_rec, table};
+
+/// Stores a `wrong_region` override (C-17.4) for the space.
+pub(crate) async fn set_region(
+    inner: &Inner,
+    cell: &SpaceCell,
+    api: Option<String>,
+) -> Result<(), Error> {
+    let Some(api) = api else {
+        return Err(Error::Protocol("wrong_region without api".into()));
+    };
+    // The override receives session-authenticated requests: same scheme rule as the
+    // configured instance (C-1, `allow_http` only in tests).
+    let api = api.trim_end_matches('/').to_string();
+    if !(api.starts_with("https://") || (inner.config.allow_http && api.starts_with("http://"))) {
+        return Err(Error::Protocol(
+            "wrong_region names a base URL that is not https".into(),
+        ));
+    }
+    let mut rec = cell.rec();
+    if rec.api.as_deref() == Some(api.as_str()) {
+        return Err(Error::Protocol("wrong_region loop".into()));
+    }
+    rec.api = Some(api);
+    let mut b = WriteBatch::default();
+    put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    Ok(())
+}
+
+/// Parses a log response (CBOR sequence of `LogRecord`) into `(seq, head, batch bytes)`.
+/// Undecodable framing is tamper (`NonCanonical`); the batch itself is checked by C-9.2.
+pub(crate) fn parse_log(s: &SpaceId, body: &[u8]) -> Result<Vec<(u64, Head, Vec<u8>)>, Error> {
+    let items = split_seq(body).map_err(|e| {
+        Error::tamper(TamperReport::space(
+            *s,
+            TamperCheck::NonCanonical,
+            format!("log response: {e}"),
+        ))
+    })?;
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let (seq, head, b) = split_log_record(it).map_err(|e| {
+            Error::tamper(TamperReport::space(
+                *s,
+                TamperCheck::NonCanonical,
+                format!("log record: {e}"),
+            ))
+        })?;
+        out.push((seq, head, b.to_vec()));
+    }
+    Ok(out)
+}
+
+/// C-15.3: catches one space up over HTTP (rollback checks, keyring, log pages).
+pub(crate) async fn catch_up(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    cell.check_not_faulted()?;
+    let mut st = cell.state.lock().await;
+    let r = catch_up_locked(inner, cell, &mut st).await;
+    drop(st);
+    guard(inner, cell, r).await
+}
+
+async fn space_summary(inner: &Inner, cell: &SpaceCell) -> Result<SpaceSummary, Error> {
+    match inner.api.space_get(&cell.id, cell.base()).await {
+        Err(Error::Server {
+            code: ErrorCode::WrongRegion,
+            problem,
+        }) => {
+            set_region(inner, cell, problem.api.clone()).await?;
+            inner.api.space_get(&cell.id, cell.base()).await
+        }
+        r => r,
+    }
+}
+
+async fn catch_up_locked(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut crate::inner::SpaceState,
+) -> Result<(), Error> {
+    let s = cell.id;
+    // Step 1: position and rollback checks (C-8.1 step 3, C-9.4).
+    let summary = space_summary(inner, cell).await?;
+    let rec = cell.rec();
+    crate::keyring::check_summary_keyring(&s, &rec, summary.keyring_n, &summary.keyring_hash)?;
+    if summary.seq < rec.seq {
+        return Err(Error::tamper(
+            TamperReport::space(
+                s,
+                TamperCheck::LogRollback,
+                format!("server seq {} below the verified {}", summary.seq, rec.seq),
+            )
+            .at_seq(rec.seq),
+        ));
+    }
+    if summary.seq == rec.seq && summary.head != rec.head && rec.seq >= rec.base_seq {
+        return Err(Error::tamper(
+            TamperReport::space(
+                s,
+                TamperCheck::NotExtending,
+                "server head differs from the verified head at the same seq",
+            )
+            .at_seq(rec.seq),
+        ));
+    }
+    // Step 2: keyring.
+    if rec.keyring_n < 0 || i64::from(summary.keyring_n) > rec.keyring_n {
+        crate::keyring::fetch_keyring(inner, cell).await?;
+    }
+    if cell.view().is_none() {
+        return Ok(());
+    }
+    // Step 3: bootstrap (C-9.7) or log pages.
+    let rec = cell.rec();
+    let fresh = rec.seq == 0 && rec.tree_base.is_none() && rec.tree_last.is_none();
+    // A promoted space starts from its seq-0 checkpoint (C-14.2 step 3, PT-8.7): its
+    // structure is in that tree, not in the log.
+    let seq0 = cell
+        .view()
+        .is_some_and(|v| v.state.checkpoints().any(|(_, b)| b.seq == 0));
+    if fresh && seq0 {
+        let f = crate::keyring::keys::Deriver::new(inner).first_obtainable(&s);
+        match f {
+            Some(f) => {
+                if !crate::checkpoint::bootstrap(inner, cell, st, f).await? {
+                    return Ok(());
+                }
+            }
+            None => {
+                *cell.status.borrow_mut() = SpaceStatus::KeyUnavailable;
+                return Ok(());
+            }
+        }
+    }
+    let rec = cell.rec();
+    if let Some(base) = rec.tree_base
+        && base.seq.saturating_add(1) < summary.oldest_seq
+        && summary.oldest_seq <= rec.seq.saturating_add(1)
+    {
+        crate::checkpoint::recover_base(inner, cell, st, base, &summary).await?;
+    }
+    let rec = cell.rec();
+    if rec.seq < summary.seq {
+        let f = crate::keyring::keys::Deriver::new(inner).first_obtainable(&s);
+        let fresh = rec.seq == 0 && rec.tree_base.is_none();
+        let truncated = summary.oldest_seq > rec.seq + 1;
+        // Case 3: a fresh replica whose first obtainable epoch is above 0 never replays
+        // from genesis.
+        let key_limited = fresh && f.is_some_and(|f| f > 0);
+        if f.is_none() {
+            *cell.status.borrow_mut() = SpaceStatus::KeyUnavailable;
+            return Ok(());
+        }
+        if (truncated || key_limited)
+            && !crate::checkpoint::bootstrap(inner, cell, st, f.unwrap_or(0)).await?
+        {
+            return Ok(());
+        }
+    }
+    let mut redirected = false;
+    loop {
+        let rec = cell.rec();
+        if rec.seq >= summary.seq {
+            break;
+        }
+        let body = match inner
+            .api
+            .log_get(&s, rec.seq, LOG_PAGE_LIMIT, None, cell.base())
+            .await
+        {
+            // C-17.4: `wrong_region` on any space call → store the override and repeat,
+            // at most once per catch-up (a server alternating between two bases must not
+            // keep the client looping without backoff).
+            Err(Error::Server {
+                code: ErrorCode::WrongRegion,
+                problem,
+            }) => {
+                if redirected {
+                    return Err(Error::Protocol(
+                        "wrong_region again after a redirect".into(),
+                    ));
+                }
+                redirected = true;
+                set_region(inner, cell, problem.api.clone()).await?;
+                continue;
+            }
+            Err(Error::Server {
+                code: ErrorCode::SeqTruncated,
+                ..
+            }) => {
+                let f = crate::keyring::keys::Deriver::new(inner)
+                    .first_obtainable(&s)
+                    .unwrap_or(0);
+                if crate::checkpoint::bootstrap(inner, cell, st, f).await?
+                    && cell.rec().seq > rec.seq
+                {
+                    continue;
+                }
+                return Ok(());
+            }
+            r => r?,
+        };
+        let records = parse_log(&s, &body)?;
+        if records.is_empty() {
+            break;
+        }
+        match apply_records(inner, cell, st, records).await? {
+            Applied::Done | Applied::Gap => {}
+            Applied::Stopped(_) => break,
+        }
+        if cell.rec().seq == rec.seq {
+            // No progress (only known records served); avoid spinning.
+            break;
+        }
+    }
+    // C-12.4: verify checkpoints the log now covers (and rebase onto them).
+    crate::checkpoint::process(inner, cell, st).await?;
+    // C-5.3 item 5: rewrap intents of this device's verified history breaks.
+    crate::membership::run_duties_for(inner, cell, st).await?;
+    Ok(())
+}
+
+/// C-13.4 trigger "on each space-list refresh": completes accepted invitations of spaces
+/// this account administers. Only store errors are returned.
+async fn complete_invites(inner: &Inner) -> Result<(), Error> {
+    match crate::invites::complete_pending(inner).await {
+        Err(Error::Store(e)) => Err(Error::Store(e)),
+        _ => Ok(()),
+    }
+}
+
+/// After records arrived by push or long poll: a history-break duty of this space whose
+/// rewraps are now verified writes its checkpoint immediately (C-14.1 "When a space's
+/// rewraps are verified it immediately writes a checkpoint"), not at the next tick. Only
+/// store errors are returned.
+async fn after_push(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
+    if let Some(c) = inner.space_cell(s)
+        && let Err(Error::Store(e)) = crate::checkpoint::tick(inner, &c).await
+    {
+        return Err(Error::Store(e));
+    }
+    if inner
+        .db
+        .scan_prefix(table::BREAK_DUTY, &s.0)
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    match crate::membership::run_duties(inner).await {
+        Err(Error::Store(e)) => Err(Error::Store(e)),
+        _ => Ok(()),
+    }
+}
+
+/// C-12.1 "evaluated after each verified commit": the cadence check of every followed
+/// space. Only store errors are returned.
+async fn checkpoint_ticks(inner: &Inner) -> Result<(), Error> {
+    for c in followed(inner) {
+        if let Err(Error::Store(e)) = crate::checkpoint::tick(inner, &c).await {
+            return Err(Error::Store(e));
+        }
+    }
+    Ok(())
+}
+
+/// Periodic work of `run()` (C-15.6), every `TICK_MS`: checkpoint cadence (C-12.1),
+/// history-break duties (C-5.3 item 5), an unfinished revocation and pending admin
+/// rotations (C-14.4), invite
+/// completion (C-13.4) and cache eviction (C-5.5). Only store errors are returned.
+pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
+    fn keep(r: Result<(), Error>) -> Result<(), Error> {
+        match r {
+            Err(Error::Store(e)) => Err(Error::Store(e)),
+            _ => Ok(()),
+        }
+    }
+    if inner.ready_identity().is_err() {
+        return Ok(());
+    }
+    for c in followed(inner) {
+        keep(crate::checkpoint::tick(inner, &c).await)?;
+    }
+    keep(crate::membership::run_duties(inner).await)?;
+    keep(crate::membership::resume_revocation(inner).await)?;
+    keep(crate::membership::run_rotations(inner).await)?;
+    keep(crate::machine::maintain(inner).await.map(|_| ()))?;
+    keep(crate::invites::complete_pending(inner).await)?;
+    inner.pins.wake();
+    keep(crate::objects::cache::evict(inner).await)
+}
+
+/// C-15.1: pages through `GET /v1/spaces` and follows what is listed.
+pub(crate) async fn refresh_spaces(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
+    // Space creations with an unknown outcome are finished first (C-17.3).
+    crate::resume_creates(inner, None).await?;
+    list_and_follow(inner).await
+}
+
+/// Read the space list after pending creates have been handled.
+pub(crate) async fn list_and_follow(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
+    let ns = match inner.config.policy.follow {
+        crate::config::Follow::Namespace => Some(inner.config.namespace.clone()),
+        crate::config::Follow::All => None,
+    };
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = inner
+            .api
+            .spaces_page(ns.as_deref(), after.as_deref(), SPACE_PAGE_LIMIT)
+            .await?;
+        all.extend(page.items);
+        match page.next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    let listed: BTreeSet<SpaceId> = all.iter().map(|s| s.space_id).collect();
+    let mut b = WriteBatch::default();
+    let mut added = Vec::new();
+    let mut newly_followed = false;
+    for sum in &all {
+        match inner.space_cell(&sum.space_id) {
+            Some(c) => {
+                if !c.rec.borrow().followed {
+                    newly_followed = true;
+                    let mut r = c.rec();
+                    r.followed = true;
+                    put_rec(&mut b, table::SPACE, sum.space_id.0.to_vec(), &r);
+                    *c.rec.borrow_mut() = r;
+                }
+            }
+            None => {
+                let r = SpaceRecord::new(sum.namespace.clone(), sum.owner, sum.parent);
+                put_rec(&mut b, table::SPACE, sum.space_id.0.to_vec(), &r);
+                let c = SpaceCell::new(sum.space_id, r);
+                inner.spaces.borrow_mut().insert(sum.space_id, c);
+                added.push(sum.space_id);
+            }
+        }
+    }
+    let cells: Vec<Rc<SpaceCell>> = inner.spaces.borrow().values().cloned().collect();
+    for c in cells {
+        let in_ns = ns.as_deref().is_none_or(|n| c.rec.borrow().namespace == n);
+        if in_ns
+            && !listed.contains(&c.id)
+            && c.rec.borrow().followed
+            && c.rec.borrow().keyring_n >= 0
+        {
+            // No longer listed: stop following; local data stays readable (C-15.1).
+            let mut r = c.rec();
+            r.followed = false;
+            put_rec(&mut b, table::SPACE, c.id.0.to_vec(), &r);
+            *c.rec.borrow_mut() = r;
+        }
+    }
+    inner.db.commit(b).await?;
+    inner.pins.wake();
+    inner.live.prune(inner);
+    if !added.is_empty() || newly_followed {
+        // C-15.1: the running loop subscribes or long-polls the new spaces.
+        inner.wake(Wake::Followed);
+    }
+    for s in added {
+        inner.emit(Event::SpaceAdded { space: s });
+    }
+    Ok(all)
+}
+
+/// Loads every space of the local store at open (records, keyring views, epoch keys).
+pub(crate) async fn load_spaces(inner: &Inner) -> Result<(), Error> {
+    for (k, v) in inner.db.scan(table::SPACE, &[], None, usize::MAX).await? {
+        let Some(s) = SpaceId::from_bytes(&k) else {
+            continue;
+        };
+        let rec: SpaceRecord = fsync_proto::from_slice(&v)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("space: {e}"))))?;
+        let cell = SpaceCell::new(s, rec);
+        if let Some(view) = crate::keyring::load_view(inner, &s).await? {
+            *cell.view.borrow_mut() = Some(Rc::new(view));
+        }
+        inner.spaces.borrow_mut().insert(s, cell.clone());
+        crate::keyring::load_epoch_keys(inner, &cell).await?;
+        if cell.is_faulted() {
+            let id = cell.id;
+            inner.update_status(|st| {
+                if !st.faulted.contains(&id) {
+                    st.faulted.push(id);
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+fn followed(inner: &Inner) -> Vec<Rc<SpaceCell>> {
+    inner
+        .spaces
+        .borrow()
+        .values()
+        .filter(|c| c.rec.borrow().followed && !c.is_faulted())
+        .cloned()
+        .collect()
+}
+
+/// Catch up the other spaces even if one backend asks for a retry. Surface
+/// transport failures, including a rate limit's retry hint, to explicit flushes.
+async fn catch_up_all(inner: &Inner) -> Result<(), Error> {
+    let mut retry = None;
+    for c in followed(inner) {
+        match catch_up(inner, &c).await {
+            Ok(()) => {}
+            Err(Error::Store(e)) => return Err(Error::Store(e)),
+            Err(Error::Offline) => return Err(Error::Offline),
+            Err(e) if crate::membership::transient(&e) => {
+                retry.get_or_insert(e);
+            }
+            Err(_) => {}
+        }
+    }
+    retry.map_or(Ok(()), Err)
+}
+
+// A wake for another space must not bypass Retry-After or reset this space's backoff.
+type FlushRetries = BTreeMap<SpaceId, (u64, Backoff)>;
+
+/// Flushes every space with intents; returns the soonest retry delay requested.
+async fn flush_all(inner: &Inner, retries: &mut FlushRetries) -> Result<Option<u64>, Error> {
+    Ok(flush_all_settled(inner, retries).await?.retry)
+}
+
+#[derive(Default)]
+struct FlushPass {
+    retry: Option<u64>,
+    waiting: bool,
+    // Keep processing independent spaces before reporting a stopped queue.
+    stopped: Option<Error>,
+}
+
+async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<FlushPass, Error> {
+    let mut pass = FlushPass::default();
+    let spaces: BTreeSet<SpaceId> = inner
+        .db
+        .scan(table::OUTBOX, &[], None, usize::MAX)
+        .await?
+        .iter()
+        .filter_map(|(k, _)| SpaceId::from_bytes(&k[..16]))
+        .collect();
+    retries.retain(|s, _| spaces.contains(s));
+    for s in spaces {
+        if retries
+            .get(&s)
+            .is_some_and(|(until, _)| *until > inner.now_ms())
+        {
+            continue;
+        }
+        let (_, mut backoff) = retries.remove(&s).unwrap_or_default();
+        let Some(cell) = inner.space_cell(&s) else {
+            continue;
+        };
+        let delay = match flush_space(inner, &cell, &mut backoff).await {
+            Ok(Flushed::RetryAfter(ms)) => ms,
+            Ok(Flushed::Empty | Flushed::Blocked) => continue,
+            Ok(Flushed::Waiting) => {
+                pass.waiting = true;
+                continue;
+            }
+            Err(Error::Store(e)) => return Err(Error::Store(e)),
+            // Includes pulls before signing and after an accepted append.
+            Err(e) if crate::membership::transient(&e) => {
+                if matches!(e, Error::Offline) {
+                    inner.set_online(false);
+                }
+                e.problem()
+                    .and_then(|p| p.retry_after)
+                    .map(|seconds| seconds.saturating_mul(1000))
+                    .unwrap_or_else(|| backoff.next_delay())
+            }
+            Err(e) => {
+                pass.stopped.get_or_insert(e);
+                continue;
+            }
+        };
+        retries.insert(s, (inner.now_ms().saturating_add(delay), backoff));
+    }
+    pass.retry = retries
+        .values()
+        .map(|(until, _)| until.saturating_sub(inner.now_ms()))
+        .min();
+    Ok(pass)
+}
+
+/// `Sync::flush` (C-3.1): drives catch-up and the outbox until every followed space is
+/// caught up with the position read at call time and the outbox is empty or blocked.
+pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
+    if inner.ready_identity().is_err() {
+        return Ok(());
+    }
+    refresh_spaces(inner).await?;
+    // A foreground sync just reached the server, even if there was nothing
+    // to upload. Resume a disconnected loop without waiting out its old
+    // backoff. Do this only on the transition, never on every manual flush.
+    if !inner.status.borrow().online {
+        inner.set_online(true);
+        if inner.config.policy.use_realtime && inner.wake_rx.borrow().is_none() {
+            inner.wake(Wake::Refresh);
+        }
+    }
+    let mut retries = FlushRetries::new();
+    for pass_index in 0..64 {
+        catch_up_all(inner).await?;
+        // Reconcile delegates once per explicit flush. A new history break
+        // may enqueue rewraps, which this same pass must also settle.
+        if pass_index == 0
+            && let Err(Error::Store(e)) = crate::machine::maintain(inner).await
+        {
+            return Err(Error::Store(e));
+        }
+        if let Err(Error::Store(e)) = crate::membership::run_duties(inner).await {
+            return Err(Error::Store(e));
+        }
+        let pass = flush_all_settled(inner, &mut retries).await?;
+        // Done when nothing is pending beyond blocked intents, or when every queue is
+        // empty or stopped at a blocked intent (intents queued behind it wait, C-16.4).
+        let pending = crate::outbox::refresh_counts(inner).await.map(|_| {
+            let st = inner.status.borrow();
+            st.pending_batches > st.blocked.len() as u64
+        })? && (pass.waiting || pass.retry.is_some());
+        if !pending {
+            catch_up_all(inner).await?;
+            // A history-break checkpoint must follow the final committed rewrap
+            // batch. A foreground-only caller may have no periodic tick to do it.
+            if let Err(Error::Store(e)) = crate::membership::run_duties(inner).await {
+                return Err(Error::Store(e));
+            }
+            // C-12.1: the checkpoint condition is evaluated after verified commits.
+            checkpoint_ticks(inner).await?;
+            // C-14.4: an interrupted revocation, then due epoch rotations after another
+            // member's `account-key` (step 5).
+            crate::membership::resume_revocation(inner).await?;
+            if let Err(Error::Store(e)) = crate::membership::run_rotations(inner).await {
+                return Err(Error::Store(e));
+            }
+            // A failed download is reflected by PinState. It cannot undo a
+            // successful write or turn a settled outbox into a sync failure.
+            let _ = crate::pins::refresh(inner).await;
+            return pass.stopped.map_or(Ok(()), Err);
+        }
+        if let Some(ms) = pass.retry {
+            inner.host.clock.sleep_ms(ms).await;
+        }
+    }
+    Err(Error::Protocol("flush did not converge".into()))
+}
+
+// ------------------------------------------------------------------ notifications
+
+/// C-15.5. Notifications are hints only; nothing is trusted from them.
+pub(crate) async fn handle_notify(inner: &Inner, kind: &str, r: &str) -> Result<(), Error> {
+    match kind {
+        "enrollment_requested" => {
+            for e in inner.api.enrollments_list().await? {
+                inner.emit(Event::EnrollmentRequested {
+                    enrollment_id: e.enrollment_id,
+                });
+            }
+        }
+        "invite_received" => {
+            for i in inner.api.my_invites().await? {
+                inner.emit(Event::InviteReceived {
+                    invite: i.invite_id,
+                });
+            }
+        }
+        "invite_accepted" => {
+            crate::invites::complete_pending(inner).await?;
+        }
+        "space_added" => {
+            refresh_spaces(inner).await?;
+            if let Some(s) = SpaceId::from_hex(r)
+                && let Some(c) = inner.space_cell(&s)
+            {
+                let _ = catch_up(inner, &c).await;
+            }
+        }
+        "reset_started" => {
+            let me = inner.api.me().await?;
+            if let Some(reset) = me.reset {
+                let at = reset.effective_at.0 * 1000;
+                *inner.reset_at_ms.borrow_mut() = Some(at);
+                inner.emit(Event::ResetStarted {
+                    effective_at_ms: at,
+                });
+            }
+        }
+        "master_blob_fetched" => {
+            let _ = inner.api.me().await?;
+            inner.emit(Event::MasterBlobFetched);
+        }
+        "checkpoint_objection" => {
+            if let Some(s) = SpaceId::from_hex(r)
+                && let Some(c) = inner.space_cell(&s)
+            {
+                let cps = inner.api.checkpoints(&s, c.base()).await?;
+                for cp in cps.checkpoints {
+                    if !cp.objections.is_empty() {
+                        inner.emit(Event::CheckpointObjection {
+                            space: s,
+                            keyring_n: cp.keyring_n,
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ run()
+
+enum Tick {
+    Frame(Result<Option<Message>, Error>),
+    Wake(Option<Wake>),
+    Timer,
+    Poll(SpaceId, Result<Vec<u8>, Error>),
+    /// The realtime loop's outbox flush ended (C-15.2 step 4).
+    Flushed(Result<Option<u64>, Error>, FlushRetries),
+}
+
+/// `Sync::run` (C-3.1, C-15): returns on shutdown or a fatal store error.
+pub(crate) async fn run(inner: Rc<Inner>) -> Result<(), Error> {
+    let Some(mut wake_rx) = inner.wake_rx.borrow_mut().take() else {
+        return Err(Error::InvalidArgument("run() is already running".into()));
+    };
+    let mut backoff = Backoff::new();
+    let r = {
+        let main = run_loop(&inner, &mut wake_rx, &mut backoff);
+        let pins = crate::pins::run(&inner);
+        futures::pin_mut!(main, pins);
+        match select(main, pins).await {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => Ok(()),
+        }
+    };
+    *inner.wake_rx.borrow_mut() = Some(wake_rx);
+    r
+}
+
+async fn run_loop(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+) -> Result<(), Error> {
+    loop {
+        if inner.shutdown.get() {
+            return Ok(());
+        }
+        if inner.ready_identity().is_err() {
+            // Nothing to sync yet; wait for a wake-up (sign-up, confirmation) or a tick.
+            if wait(inner, wake_rx, TICK_MS).await {
+                return Ok(());
+            }
+            continue;
+        }
+        let r = if inner.config.policy.use_realtime {
+            match realtime_session(inner, wake_rx, backoff).await {
+                Err(Error::Server { code, .. })
+                    if code == ErrorCode::Other("unsupported".into()) =>
+                {
+                    long_poll(inner, wake_rx, backoff).await
+                }
+                r => r,
+            }
+        } else {
+            long_poll(inner, wake_rx, backoff).await
+        };
+        match r {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                // C-15.2 step 5: disconnected; back off before reconnecting.
+                let d = backoff.next_delay();
+                if wait(inner, wake_rx, d).await {
+                    return Ok(());
+                }
+            }
+            Err(Error::Store(e)) => return Err(Error::Store(e)),
+            Err(Error::Server {
+                code: ErrorCode::Unauthorized,
+                ..
+            }) => {
+                // C-7.1: the device may have been removed.
+                crate::account::onboard::check_removed(inner).await?;
+                if inner.ready_identity().is_ok() {
+                    let d = backoff.next_delay();
+                    if wait(inner, wake_rx, d).await {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(e, Error::Offline) {
+                    inner.set_online(false);
+                }
+                let d = backoff.next_delay();
+                if wait(inner, wake_rx, d).await {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Wait for the timer or a change to the account or connection. Return true on shutdown.
+async fn wait(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    ms: u64,
+) -> bool {
+    let mut sleep = inner.host.clock.sleep_ms(ms);
+    while !inner.shutdown.get() {
+        match select(wake_rx.next(), &mut sleep).await {
+            // Both transports drain the outbox on connect. Starting a new
+            // attempt per keystroke would burn through the backoff in seconds.
+            // Keep polling the original timer while edits arrive.
+            Either::Left((Some(Wake::Outbox(_) | Wake::Live), _)) => continue,
+            Either::Left((Some(Wake::Shutdown) | None, _)) => return true,
+            Either::Left((Some(Wake::Refresh | Wake::Followed), _)) | Either::Right(_) => {
+                return inner.shutdown.get();
+            }
+        }
+    }
+    true
+}
+
+/// One realtime connection (C-15.2). `Ok(true)` = shutdown; `Ok(false)` = reconnect.
+/// A host without realtime surfaces as `Error::Server(Other("unsupported"))`.
+async fn realtime_session(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+) -> Result<bool, Error> {
+    // 1. Session and connection.
+    let session = inner.api.sessions.current(&inner.api).await?;
+    let url = realtime_url(&inner.api.instance()?.realtime);
+    let conn = match inner.host.transport.connect_realtime(&url).await {
+        Ok(c) => c,
+        Err(crate::host::TransportError::Unsupported) => {
+            return Err(Error::server(fsync_proto::Problem::new(
+                ErrorCode::Other("unsupported".into()),
+                "no realtime on this host",
+            )));
+        }
+        Err(_) => return Err(Error::Offline),
+    };
+    let rt = RtConn::new(conn);
+    // `WELCOME.expires` is server time; the loop works in local time (C-7.2 offset).
+    let mut expires_ms = session.local_ms(rt.handshake(&session).await?);
+    inner.set_online(true);
+    inner.update_status(|s| s.realtime = true);
+    let r = realtime_body(inner, &rt, wake_rx, backoff, &mut expires_ms).await;
+    inner.live.disconnect(inner);
+    inner.update_status(|s| s.realtime = false);
+    rt.close().await;
+    r
+}
+
+async fn subscribe(
+    rt: &RtConn,
+    cells: &[Rc<SpaceCell>],
+) -> Result<BTreeMap<u64, Vec<SpaceId>>, Error> {
+    let mut pending = BTreeMap::new();
+    for chunk in cells.chunks(SUBSCRIBE_PER_MESSAGE) {
+        let spaces: Vec<SubscribeSpace> = chunk
+            .iter()
+            .map(|c| {
+                let r = c.rec.borrow();
+                SubscribeSpace {
+                    space_id: c.id,
+                    seq: r.seq,
+                    keyring_n: r.keyring_n.max(0) as u32,
+                }
+            })
+            .collect();
+        let id = rt.next_id();
+        pending.insert(id, chunk.iter().map(|c| c.id).collect());
+        rt.send(&Message::new(id, Frame::Subscribe(Subscribe { spaces })))
+            .await?;
+    }
+    Ok(pending)
+}
+
+/// A re-HELLO in progress on an open connection (C-7.4): its frames arrive through the
+/// loop's single receive path, so pushes keep being handled while it runs.
+struct Rehello {
+    session: Rc<crate::session::Session>,
+    client_nonce: [u8; 32],
+    hello_id: u64,
+    prove_id: Option<u64>,
+}
+
+async fn realtime_body(
+    inner: &Inner,
+    rt: &RtConn,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+    expires_ms: &mut u64,
+) -> Result<bool, Error> {
+    // 2. Catch up over HTTP, then subscribe (at most 10,000 per connection).
+    refresh_spaces(inner).await?;
+    catch_up_all(inner).await?;
+    // C-13.4: notifications sent while disconnected are lost; the space-list refresh
+    // completes accepted invitations.
+    complete_invites(inner).await?;
+    let all = followed(inner);
+    let (subscribed, polled): (Vec<_>, Vec<_>) = {
+        let mut v = all.clone();
+        v.sort_by_key(|c| c.id);
+        let rest = v.split_off(v.len().min(SUBSCRIBE_PER_CONNECTION));
+        (v, rest)
+    };
+    let mut subscribed_ids: BTreeSet<SpaceId> = subscribed.iter().map(|c| c.id).collect();
+    let mut pending_subs = subscribe(rt, &subscribed).await?;
+    let mut polls: FuturesUnordered<PollFuture<'_>> = FuturesUnordered::new();
+    for c in &polled {
+        polls.push(poll_one(inner, c.clone(), 0));
+    }
+    let mut poll_backoff = Backoff::new();
+    let mut redirected: BTreeSet<SpaceId> = BTreeSet::new();
+    // C-15.2 step 4: the outbox flush runs as its own future next to the receive path, so
+    // PINGs are answered, keepalives sent and pushes applied during a long upload (the
+    // server closes a connection it has heard nothing from for 90 s). At most one runs; a
+    // request while it runs starts another when it ends.
+    let mut flush_fut: Option<FlushFuture<'_>> = None;
+    let mut want_flush = true;
+    let mut flush_retries = Some(FlushRetries::new());
+    let mut retry_at: Option<u64> = None;
+    backoff.reset();
+    let mut last_rx = inner.now_ms();
+    let mut last_ping = inner.now_ms();
+    let mut last_refresh = inner.now_ms();
+    let mut last_quota = inner.now_ms();
+    let mut last_tick = inner.now_ms();
+    let mut rehello: Option<Rehello> = None;
+    // The only `recv()` on this connection (C-2.3 transports may serialise receivers).
+    let mut recv_fut: LocalBoxFuture<'_, Result<Option<Message>, Error>> = Box::pin(rt.recv());
+    loop {
+        if inner.shutdown.get() {
+            return Ok(true);
+        }
+        if want_flush
+            && flush_fut.is_none()
+            && let Some(mut fb) = flush_retries.take()
+        {
+            want_flush = false;
+            retry_at = None;
+            flush_fut = Some(Box::pin(async move {
+                let r = flush_all(inner, &mut fb).await;
+                (r, fb)
+            }));
+        }
+        if let Some(frame) = inner.live.next(inner) {
+            rt.send(&Message::new(0, Frame::Live(frame))).await?;
+        }
+        let now = inner.now_ms();
+        // Re-HELLO 60 s before expiry; while one runs, wait until expiry at most.
+        let session_due = if rehello.is_none() {
+            expires_ms.saturating_sub(60_000)
+        } else {
+            *expires_ms
+        };
+        let mut deadline = (last_ping + RT_PING_INTERVAL_MS)
+            .min(last_rx + RT_DEAD_AFTER_MS)
+            .min(last_tick + TICK_MS)
+            .min(last_refresh + SPACE_LIST_REFRESH_MS)
+            .min(session_due.max(now));
+        if let Some(t) = retry_at {
+            deadline = deadline.min(t);
+        }
+        if let Some(t) = inner.live.deadline() {
+            deadline = deadline.min(t);
+        }
+        let sleep = inner.host.clock.sleep_ms(deadline.saturating_sub(now));
+        let poll_next = async {
+            if polls.is_empty() {
+                return futures::future::pending().await;
+            }
+            polls.next().await
+        };
+        let flush_next = async {
+            match flush_fut.as_mut() {
+                Some(f) => f.await,
+                None => futures::future::pending().await,
+            }
+        };
+        let others = select(
+            Box::pin(async { Tick::Wake(wake_rx.next().await) }),
+            Box::pin(async {
+                match select(
+                    Box::pin(select(Box::pin(sleep), Box::pin(poll_next))),
+                    Box::pin(flush_next),
+                )
+                .await
+                {
+                    Either::Left((Either::Left(_), _)) => Tick::Timer,
+                    Either::Left((Either::Right((Some((s, r)), _)), _)) => Tick::Poll(s, r),
+                    Either::Left((Either::Right((None, _)), _)) => Tick::Timer,
+                    Either::Right(((r, fb), _)) => Tick::Flushed(r, fb),
+                }
+            }),
+        );
+        let tick = match select(recv_fut, others).await {
+            Either::Left((m, _)) => {
+                recv_fut = Box::pin(rt.recv());
+                Tick::Frame(m)
+            }
+            Either::Right((Either::Left((t, _)), rf)) => {
+                recv_fut = rf;
+                t
+            }
+            Either::Right((Either::Right((t, _)), rf)) => {
+                recv_fut = rf;
+                t
+            }
+        };
+        let tick = match tick {
+            Tick::Flushed(r, fb) => {
+                flush_fut = None;
+                flush_retries = Some(fb);
+                if let Some(ms) = r? {
+                    retry_at = Some(inner.now_ms().saturating_add(ms));
+                }
+                continue;
+            }
+            t => t,
+        };
+        // The outbox flush keeps running while the tick is handled: a handler that waits on
+        // a lock the flush holds (the space mutex during its post-append catch-up, say)
+        // would otherwise wait forever, since the flush is only polled here.
+        let handle = async {
+            match tick {
+                Tick::Frame(Err(Error::Protocol(_))) => return Ok(Some(false)), // reconnect
+                Tick::Frame(Err(e)) => return Err(e),
+                Tick::Frame(Ok(None)) => return Ok(Some(false)),
+                Tick::Frame(Ok(Some(m))) => {
+                    last_rx = inner.now_ms();
+                    match m.frame {
+                        Frame::Challenge(c)
+                            if rehello
+                                .as_ref()
+                                .is_some_and(|r| r.prove_id.is_none() && r.hello_id == m.id) =>
+                        {
+                            if let Some(r) = rehello.as_mut() {
+                                r.prove_id = Some(
+                                    rt.send_prove(&r.session, &r.client_nonce, &c.server_nonce)
+                                        .await?,
+                                );
+                            }
+                        }
+                        Frame::Welcome(w)
+                            if rehello.as_ref().is_some_and(|r| r.prove_id == Some(m.id)) =>
+                        {
+                            if let Some(r) = rehello.take() {
+                                *expires_ms = r.session.local_ms(w.expires.0.saturating_mul(1000));
+                            }
+                        }
+                        Frame::Reject(p)
+                            if rehello.as_ref().is_some_and(|r| {
+                                r.hello_id == m.id || r.prove_id == Some(m.id)
+                            }) =>
+                        {
+                            return Err(Error::server(p));
+                        }
+                        Frame::Keyring(k) => {
+                            if let Some(c) = inner.space_cell(&k.space_id) {
+                                let raw: Vec<Vec<u8>> =
+                                    k.entries.iter().map(|e| e.to_cbor()).collect();
+                                let st = c.state.lock().await;
+                                let r = crate::keyring::apply_pushed(inner, &c, raw).await;
+                                drop(st);
+                                let _ = guard(inner, &c, r).await;
+                            }
+                        }
+                        Frame::Batches(b) => {
+                            // The batch bytes exactly as served (C-9.2 verifies them).
+                            let recs = rt.take_raw_batches();
+                            if let Some(c) = inner.space_cell(&b.space_id)
+                                && !c.is_faulted()
+                            {
+                                let mut st = c.state.lock().await;
+                                let r = apply_records(inner, &c, &mut st, recs).await;
+                                drop(st);
+                                if let Ok(Applied::Gap) = r {
+                                    let _ = catch_up(inner, &c).await;
+                                }
+                                after_push(inner, &c.id).await?;
+                            }
+                        }
+                        Frame::Notify(n) => {
+                            let _ = handle_notify(inner, &n.kind, &n.r#ref).await;
+                            if n.kind == "space_added" {
+                                let new: Vec<Rc<SpaceCell>> = followed(inner)
+                                    .into_iter()
+                                    .filter(|c| !subscribed_ids.contains(&c.id))
+                                    .take(
+                                        SUBSCRIBE_PER_CONNECTION
+                                            .saturating_sub(subscribed_ids.len()),
+                                    )
+                                    .collect();
+                                if !new.is_empty() {
+                                    subscribed_ids.extend(new.iter().map(|c| c.id));
+                                    pending_subs.extend(subscribe(rt, &new).await?);
+                                }
+                            }
+                        }
+                        Frame::Ping => rt.send(&Message::new(m.id, Frame::Pong)).await?,
+                        Frame::Pong => {}
+                        Frame::Live(frame) => {
+                            // Bad or stale live messages cannot fault a durable
+                            // replica. A failed counter write drops this update.
+                            if m.id == 0 {
+                                let _ = inner.live.receive(inner, frame).await;
+                            }
+                        }
+                        Frame::Ack(_) => {
+                            if let Some(spaces) = pending_subs.remove(&m.id) {
+                                inner.live.subscribed(spaces);
+                            }
+                        }
+                        Frame::Reject(p) => {
+                            if let Some(spaces) = pending_subs.remove(&m.id) {
+                                // C-15.2: catch the rejected message's spaces up over HTTP, drop
+                                // the one named by the problem, resubscribe the rest.
+                                let mut again = Vec::new();
+                                for s in spaces {
+                                    if let Some(c) = inner.space_cell(&s) {
+                                        let _ = catch_up(inner, &c).await;
+                                        if p.space_id != Some(s) {
+                                            again.push(c);
+                                        } else {
+                                            subscribed_ids.remove(&s);
+                                        }
+                                    }
+                                }
+                                if !again.is_empty() {
+                                    pending_subs.extend(subscribe(rt, &again).await?);
+                                }
+                            }
+                        }
+                        _ => return Ok(Some(false)),
+                    }
+                }
+                Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(Some(true)),
+                Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
+                    if w == Wake::Refresh {
+                        refresh_spaces(inner).await?;
+                    }
+                    // C-15.1: subscribe the spaces followed since the connection started.
+                    let new: Vec<Rc<SpaceCell>> = followed(inner)
+                        .into_iter()
+                        .filter(|c| !subscribed_ids.contains(&c.id))
+                        .take(SUBSCRIBE_PER_CONNECTION.saturating_sub(subscribed_ids.len()))
+                        .collect();
+                    if !new.is_empty() {
+                        subscribed_ids.extend(new.iter().map(|c| c.id));
+                        pending_subs.extend(subscribe(rt, &new).await?);
+                    }
+                }
+                Tick::Wake(Some(Wake::Outbox(_))) => want_flush = true,
+                Tick::Wake(Some(Wake::Live)) => {} // sent at the top of the loop
+                Tick::Flushed(..) => {}            // handled above
+                Tick::Poll(s, r) => {
+                    // C-15.2: spaces beyond the subscription cap are long-polled as in C-15.4,
+                    // with the same error handling and backoff.
+                    if let Some(c) = inner.space_cell(&s)
+                        && let Some(d) =
+                            after_poll(inner, &c, r, &mut poll_backoff, &mut redirected).await?
+                    {
+                        polls.push(poll_one(inner, c, d));
+                    }
+                }
+                Tick::Timer => {
+                    let now = inner.now_ms();
+                    if now >= last_rx + RT_DEAD_AFTER_MS {
+                        return Ok(Some(false));
+                    }
+                    if now >= last_ping + RT_PING_INTERVAL_MS {
+                        last_ping = now;
+                        let id = rt.next_id();
+                        rt.send(&Message::new(id, Frame::Ping)).await?;
+                    }
+                    if rehello.is_some() && now >= *expires_ms {
+                        // The re-HELLO did not complete before the old session expired.
+                        return Ok(Some(false));
+                    }
+                    if rehello.is_none() && now + 60_000 >= *expires_ms {
+                        // C-7.4: new session and HELLO on the same connection before expiry;
+                        // CHALLENGE and WELCOME arrive through the receive path above.
+                        let session = inner.api.sessions.reopen(&inner.api).await?;
+                        let (client_nonce, hello_id) = rt.send_hello(&session).await?;
+                        rehello = Some(Rehello {
+                            session,
+                            client_nonce,
+                            hello_id,
+                            prove_id: None,
+                        });
+                    }
+                    if now >= last_refresh + SPACE_LIST_REFRESH_MS {
+                        last_refresh = now;
+                        refresh_spaces(inner).await?;
+                        complete_invites(inner).await?;
+                    }
+                    if now >= last_quota + QUOTA_RETRY_MS {
+                        last_quota = now;
+                        crate::outbox::unblock_quota(inner).await?;
+                    }
+                    if retry_at.is_some_and(|t| now >= t) {
+                        retry_at = None;
+                        want_flush = true;
+                    }
+                    if now >= last_tick + TICK_MS {
+                        last_tick = now;
+                        periodic(inner).await?;
+                    }
+                }
+            }
+            Ok::<Option<bool>, Error>(None)
+        };
+        let mut flushed = None;
+        let out = match flush_fut.as_mut() {
+            None => handle.await,
+            Some(f) => {
+                let handle = std::pin::pin!(handle);
+                match select(handle, f).await {
+                    Either::Left((o, _)) => o,
+                    Either::Right((done, handle)) => {
+                        flushed = Some(done);
+                        handle.await
+                    }
+                }
+            }
+        };
+        if let Some(v) = out? {
+            return Ok(v);
+        }
+        if let Some((r, fb)) = flushed {
+            flush_fut = None;
+            flush_retries = Some(fb);
+            if let Some(ms) = r? {
+                retry_at = Some(inner.now_ms().saturating_add(ms));
+            }
+        }
+    }
+}
+
+/// A running outbox flush of the realtime loop, returning its backoff with the result.
+type FlushFuture<'a> = LocalBoxFuture<'a, (Result<Option<u64>, Error>, FlushRetries)>;
+
+/// A pending long poll: the space and the raw log response.
+type PollFuture<'a> = LocalBoxFuture<'a, (SpaceId, Result<Vec<u8>, Error>)>;
+
+/// One long poll of a space's log (C-15.4), started after `delay_ms` (a retry's backoff or
+/// `Retry-After`, slept inside the future so the loop keeps serving everything else).
+fn poll_one(
+    inner: &Inner,
+    c: Rc<SpaceCell>,
+    delay_ms: u64,
+) -> LocalBoxFuture<'_, (SpaceId, Result<Vec<u8>, Error>)> {
+    Box::pin(async move {
+        if delay_ms > 0 {
+            inner.host.clock.sleep_ms(delay_ms).await;
+        }
+        let seq = c.rec.borrow().seq;
+        let r = inner
+            .api
+            .log_get(&c.id, seq, LOG_PAGE_LIMIT, Some(LONG_POLL_WAIT_S), c.base())
+            .await;
+        (c.id, r)
+    })
+}
+
+/// Handles one long-poll result (C-15.4, C-17.4) in either mode; returns the delay before
+/// the space's next poll, or `None` to stop polling it (no longer followed, or faulted).
+/// Records are applied; `seq_truncated` bootstraps (C-9.7); `wrong_region` stores the
+/// override (a second redirect in a row backs off); `rate_limited` and `internal` /
+/// `unavailable` wait `Retry-After` or the backoff (C-17.2); `not_member` / `not_found`
+/// back off and refresh the space list (the space was deleted or access revoked); other
+/// errors back off. Only store errors are returned.
+pub(crate) async fn after_poll(
+    inner: &Inner,
+    c: &SpaceCell,
+    r: Result<Vec<u8>, Error>,
+    backoff: &mut Backoff,
+    redirected: &mut BTreeSet<SpaceId>,
+) -> Result<Option<u64>, Error> {
+    let s = c.id;
+    if !matches!(
+        r,
+        Err(Error::Server {
+            code: ErrorCode::WrongRegion,
+            ..
+        })
+    ) {
+        redirected.remove(&s);
+    }
+    let delay = match r {
+        Ok(body) => {
+            inner.set_online(true);
+            backoff.reset();
+            match parse_log(&s, &body) {
+                Ok(recs) if !recs.is_empty() && !c.is_faulted() => {
+                    let mut st = c.state.lock().await;
+                    let r = apply_records(inner, c, &mut st, recs).await;
+                    drop(st);
+                    if let Err(Error::Store(e)) = &r {
+                        return Err(Error::Store(e.clone()));
+                    }
+                    if let Ok(Applied::Gap) = r {
+                        let _ = catch_up(inner, c).await;
+                    }
+                    after_push(inner, &s).await?;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = guard(inner, c, Err::<(), Error>(e)).await;
+                }
+            }
+            0
+        }
+        Err(Error::Store(e)) => return Err(Error::Store(e)),
+        Err(Error::Server {
+            code: ErrorCode::SeqTruncated,
+            ..
+        }) => {
+            if let Err(Error::Store(e)) = catch_up(inner, c).await {
+                return Err(Error::Store(e));
+            }
+            0
+        }
+        Err(Error::Offline) => {
+            inner.set_online(false);
+            backoff.next_delay()
+        }
+        Err(Error::Server {
+            code: ErrorCode::WrongRegion,
+            problem,
+        }) => {
+            // C-17.4: store the override; the next poll goes there.
+            let ok = set_region(inner, c, problem.api.clone()).await.is_ok();
+            if !ok || !redirected.insert(s) {
+                backoff.next_delay()
+            } else {
+                0
+            }
+        }
+        Err(Error::Server {
+            code: ErrorCode::NotMember | ErrorCode::NotFound,
+            ..
+        }) => {
+            inner.wake(Wake::Refresh);
+            backoff.next_delay()
+        }
+        Err(e) => e
+            .problem()
+            .and_then(|p| p.retry_after)
+            .map(|x| x.saturating_mul(1000))
+            .unwrap_or_else(|| backoff.next_delay()),
+    };
+    if c.rec.borrow().followed && !c.is_faulted() {
+        Ok(Some(delay))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Long-poll mode (C-15.4). `Ok(true)` = shutdown.
+async fn long_poll(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+) -> Result<bool, Error> {
+    refresh_spaces(inner).await?;
+    catch_up_all(inner).await?;
+    complete_invites(inner).await?;
+    inner.set_online(true);
+    let mut polls: FuturesUnordered<PollFuture<'_>> = FuturesUnordered::new();
+    let mut polling: BTreeSet<SpaceId> = BTreeSet::new();
+    // Spaces whose last poll was redirected (`wrong_region`): a second redirect in a row
+    // waits for backoff instead of re-polling at once.
+    let mut redirected: BTreeSet<SpaceId> = BTreeSet::new();
+    for c in followed(inner) {
+        polling.insert(c.id);
+        polls.push(poll_one(inner, c, 0));
+    }
+    let mut retries = FlushRetries::new();
+    let mut retry_at = flush_all(inner, &mut retries)
+        .await?
+        .map(|ms| inner.now_ms().saturating_add(ms));
+    let mut last_refresh = inner.now_ms();
+    let mut last_quota = inner.now_ms();
+    let mut last_tick = inner.now_ms();
+    loop {
+        if inner.shutdown.get() {
+            return Ok(true);
+        }
+        let now = inner.now_ms();
+        let mut deadline = (last_refresh + SPACE_LIST_REFRESH_MS)
+            .min(last_quota + QUOTA_RETRY_MS)
+            .min(last_tick + TICK_MS);
+        if let Some(t) = retry_at {
+            deadline = deadline.min(t);
+        }
+        let sleep = inner
+            .host
+            .clock
+            .sleep_ms(deadline.saturating_sub(now).max(1));
+        let poll_next = async {
+            if polls.is_empty() {
+                return futures::future::pending().await;
+            }
+            polls.next().await
+        };
+        let tick = match select(
+            Box::pin(wake_rx.next()),
+            Box::pin(select(Box::pin(sleep), Box::pin(poll_next))),
+        )
+        .await
+        {
+            Either::Left((w, _)) => Tick::Wake(w),
+            Either::Right((Either::Left(_), _)) => Tick::Timer,
+            Either::Right((Either::Right((Some((s, r)), _)), _)) => Tick::Poll(s, r),
+            Either::Right((Either::Right((None, _)), _)) => Tick::Timer,
+        };
+        match tick {
+            Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(true),
+            Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
+                if w == Wake::Refresh {
+                    refresh_spaces(inner).await?;
+                }
+                for c in followed(inner) {
+                    if polling.insert(c.id) {
+                        polls.push(poll_one(inner, c, 0));
+                    }
+                }
+            }
+            Tick::Wake(Some(Wake::Outbox(_))) => {
+                retry_at = flush_all(inner, &mut retries)
+                    .await?
+                    .map(|ms| inner.now_ms().saturating_add(ms));
+            }
+            Tick::Wake(Some(Wake::Live)) => {} // long-poll has no live path
+            Tick::Poll(s, r) => {
+                let Some(c) = inner.space_cell(&s) else {
+                    polling.remove(&s);
+                    continue;
+                };
+                match after_poll(inner, &c, r, backoff, &mut redirected).await? {
+                    Some(d) => polls.push(poll_one(inner, c, d)),
+                    None => {
+                        polling.remove(&s);
+                    }
+                }
+            }
+            Tick::Timer => {
+                let now = inner.now_ms();
+                if now >= last_refresh + SPACE_LIST_REFRESH_MS {
+                    last_refresh = now;
+                    refresh_spaces(inner).await?;
+                    // Keyring changes are detected through GET /v1/spaces/{id} once per
+                    // refresh, and enrollments/invitations are polled (C-15.4).
+                    catch_up_all(inner).await?;
+                    for c in followed(inner) {
+                        if polling.insert(c.id) {
+                            polls.push(poll_one(inner, c, 0));
+                        }
+                    }
+                }
+                if now >= last_quota + QUOTA_RETRY_MS {
+                    // C-16.4: `quota_exceeded` intents are retried every 15 min.
+                    last_quota = now;
+                    crate::outbox::unblock_quota(inner).await?;
+                }
+                if now >= last_tick + TICK_MS {
+                    last_tick = now;
+                    periodic(inner).await?;
+                }
+                if retry_at.is_some_and(|t| now >= t) {
+                    retry_at = flush_all(inner, &mut retries)
+                        .await?
+                        .map(|ms| inner.now_ms().saturating_add(ms));
+                }
+            }
+            Tick::Frame(_) | Tick::Flushed(..) => {}
+        }
+    }
+}
+
+/// C-5.5 blob collection at open: `Pending` blobs not referenced by any `pending_obj`
+/// job are deleted; `Page` blobs are kept while any space has a checkpoint base (M1 keeps
+/// the `Page` blobs of the current bases and deletes the rest only when no space has one);
+/// `Cache` eviction (LRU beyond the limit) is `objects::cache`'s (C-10.6).
+pub(crate) async fn collect_blobs(inner: &Inner) -> Result<(), Error> {
+    let mut referenced: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for (_, v) in inner
+        .db
+        .scan(table::PENDING_OBJ, &[], None, usize::MAX)
+        .await?
+    {
+        let job: crate::store::UploadJob = fsync_proto::from_slice(&v)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("job: {e}"))))?;
+        for c in &job.chunks {
+            referenced.insert(c.0.0);
+        }
+    }
+    for id in inner.db.blob_list(crate::host::BlobKind::Pending).await? {
+        if !referenced.contains(&id) {
+            inner
+                .db
+                .blob_delete(crate::host::BlobKind::Pending, &id)
+                .await?;
+        }
+    }
+    let any_base = inner
+        .spaces
+        .borrow()
+        .values()
+        .any(|c| c.rec.borrow().tree_base.is_some());
+    if !any_base {
+        for id in inner.db.blob_list(crate::host::BlobKind::Page).await? {
+            inner
+                .db
+                .blob_delete(crate::host::BlobKind::Page, &id)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+    use crate::objects::tests::setup;
+    use pollster::block_on;
+
+    #[test]
+    fn reconnect_delay_survives_typing_but_not_shutdown_or_refresh() {
+        let (srv, sync, space) = setup("typing@drive.invalid");
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        for _ in 0..100 {
+            tx.unbounded_send(Wake::Outbox(space.id())).unwrap();
+            tx.unbounded_send(Wake::Live).unwrap();
+        }
+        let before = srv.clock.now.get();
+        assert!(!block_on(wait(&sync.inner, &mut rx, 2_000)));
+        assert_eq!(srv.clock.now.get(), before + 2_000);
+        for event in [Wake::Followed, Wake::Refresh, Wake::Shutdown] {
+            tx.unbounded_send(Wake::Outbox(space.id())).unwrap();
+            tx.unbounded_send(event.clone()).unwrap();
+            assert_eq!(
+                block_on(wait(&sync.inner, &mut rx, 60_000)),
+                event == Wake::Shutdown
+            );
+        }
+        assert_eq!(srv.clock.now.get(), before + 2_000);
+    }
+
+    #[test]
+    fn a_successful_foreground_sync_wakes_a_disconnected_loop_once() {
+        use crate::host::Host;
+        use crate::store::memory::MemoryStore;
+        use crate::testing::flows::{server, signed_up};
+        use crate::testing::{TestIdTokens, config};
+
+        let srv = server();
+        let mut cfg = config("laptop");
+        cfg.policy.use_realtime = true;
+        let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone())
+            .with_id_tokens(TestIdTokens::new("resume@drive.invalid"));
+        let sync = block_on(crate::Sync::open(cfg, host)).unwrap();
+        signed_up(&sync);
+        // Simulate a loop waiting to retry a failed connection. A successful
+        // explicit sync must interrupt that delay even with no queued files.
+        let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
+        while rx.try_recv().is_ok() {}
+        sync.inner.set_online(false);
+        block_on(sync.flush()).unwrap();
+        assert!(sync.status().online && !sync.status().realtime);
+        assert_eq!(rx.try_recv().unwrap(), Wake::Refresh);
+        block_on(sync.flush()).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn background_retries_both_outbox_pulls() {
+        for after_append in [false, true] {
+            let (server, sync, space) = setup("retry@drive.invalid");
+            let healthy = block_on(sync.space("healthy")).unwrap();
+            block_on(healthy.flush()).unwrap();
+            block_on(space.mkdir("/draft")).unwrap();
+            let before = server.log_len(&space.id());
+            let path = format!("/v1/spaces/{}", space.id().to_hex());
+            let pulls = std::cell::Cell::new(0);
+            server.set_intercept(move |req| {
+                if !req.url.ends_with(&path) {
+                    return None;
+                }
+                let pull = pulls.get();
+                pulls.set(pull + 1);
+                if pull != usize::from(after_append) {
+                    return None;
+                }
+                let code = if after_append {
+                    ErrorCode::Unavailable
+                } else {
+                    ErrorCode::RateLimited
+                };
+                let mut problem = fsync_proto::Problem::new(code, "retry");
+                problem.retry_after = (!after_append).then_some(7);
+                Some(crate::host::HttpResponse {
+                    status: problem.status,
+                    headers: vec![],
+                    body: serde_json::to_vec(&problem).unwrap(),
+                })
+            });
+            let mut backoff = FlushRetries::new();
+            let delay = block_on(flush_all(&sync.inner, &mut backoff))
+                .unwrap()
+                .unwrap();
+            if after_append {
+                assert!((250..500).contains(&delay));
+            } else {
+                assert_eq!(delay, 7000);
+            }
+            assert_eq!(
+                server.log_len(&space.id()),
+                before + usize::from(after_append)
+            );
+            block_on(healthy.mkdir("/also")).unwrap();
+            assert_eq!(
+                block_on(flush_all(&sync.inner, &mut backoff)).unwrap(),
+                Some(delay)
+            );
+            assert!(block_on(healthy.pending()).unwrap().is_empty());
+            assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+            server.clock.advance(delay);
+            assert_eq!(
+                block_on(flush_all(&sync.inner, &mut backoff)).unwrap(),
+                None
+            );
+            assert!(block_on(space.pending()).unwrap().is_empty());
+            assert_eq!(server.log_len(&space.id()), before + 1);
+        }
+    }
+
+    #[test]
+    fn stopped_queue_preserves_writes_and_allows_healthy_flush() {
+        for faulted in [false, true] {
+            let (_, sync, space) = setup("stopped@drive.invalid");
+            let healthy = block_on(sync.space("healthy")).unwrap();
+            block_on(healthy.mkdir("/also")).unwrap();
+            block_on(space.mkdir("/pending")).unwrap();
+            let pending = block_on(space.pending()).unwrap();
+            let cell = sync.inner.space_cell(&space.id()).unwrap();
+            if faulted {
+                block_on(crate::log::fault_space(
+                    &sync.inner,
+                    &cell,
+                    TamperReport::space(space.id(), TamperCheck::LogRollback, "rollback"),
+                ))
+                .unwrap();
+            } else {
+                *cell.status.borrow_mut() = SpaceStatus::KeyUnavailable;
+            }
+            let error = block_on(sync.flush()).unwrap_err();
+            if faulted {
+                assert!(matches!(error, Error::SpaceFaulted(id) if id == space.id()));
+            } else {
+                assert!(matches!(error, Error::KeyUnavailable));
+            }
+            assert!(block_on(healthy.pending()).unwrap().is_empty());
+            assert_eq!(block_on(space.pending()).unwrap(), pending);
+        }
+    }
+}

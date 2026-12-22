@@ -1,0 +1,514 @@
+<script lang="ts">
+  import { CircleAlert } from "@lucide/svelte";
+  import { onMount, untrack } from "svelte";
+  import { CircleCheck, CircleMinus, HardDriveDownload } from "@lucide/svelte";
+  import { Bot, NotebookPen, SquareTerminal } from "@lucide/svelte";
+  import {
+    ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Download, FilePenLine,
+    FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LogOut, MailOpen,
+    Menu as Burger, MonitorSmartphone, RefreshCw, RotateCcw, Search, Share2, Star, StarOff, Trash2, Upload, X,
+  } from "@lucide/svelte";
+  import { message } from "./bridge";
+  import { short } from "./common";
+  import { download, downloadZip, samples } from "./content";
+  import { DriveState } from "./drive-state.svelte";
+  import { anchor, type MenuAnchor, type Order } from "./library";
+  import type { Session } from "./session";
+  import { fromDrop, fromPicker, isAdmin, itemKey, reference, restoreItem, target, titles, upload, writable, type UploadFile } from "./model";
+  import { ROOT, type Folder, type Item, type OfflineDatabase } from "./types";
+  import Details from "./Details.svelte";
+  import AppData from "./database/AppData.svelte";
+  import { Client as DatabaseClient } from "./database/api";
+  import DeveloperDialog from "./DeveloperDialog.svelte";
+  import DocumentEditor from "./DocumentEditor.svelte";
+  import SharedDocument from "./SharedDocument.svelte";
+  import DeviceDialog from "./DeviceDialog.svelte";
+  import Editor from "./Editor.svelte";
+  import Empty from "./Empty.svelte";
+  import JoinDialog from "./JoinDialog.svelte";
+  import Library from "./Library.svelte";
+  import LinkUnavailable from "./LinkUnavailable.svelte";
+  import MachineDialog from "./MachineDialog.svelte";
+  import Menu from "./Menu.svelte";
+  import MoveDialog from "./MoveDialog.svelte";
+  import NameDialog from "./NameDialog.svelte";
+  import OfflineSummary from "./OfflineSummary.svelte";
+  import Option from "./Option.svelte";
+  import Preview from "./Preview.svelte";
+  import SharedFile from "./SharedFile.svelte";
+  import ShareDialog from "./ShareDialog.svelte";
+  import Sidebar from "./Sidebar.svelte";
+  import SyncDialog from "./SyncDialog.svelte";
+  import { syncSummary } from "./transfers";
+  import TrashDialog from "./TrashDialog.svelte";
+  import VersionList from "./VersionList.svelte";
+  import ViewsDialog from "./ViewsDialog.svelte";
+  import ViewControls from "./ViewControls.svelte";
+  import Brand from "./ui/Brand.svelte";
+  import Button from "./ui/Button.svelte";
+  import IconButton from "./ui/IconButton.svelte";
+  import Modal from "./ui/Modal.svelte";
+  import Privacy from "./ui/Privacy.svelte";
+  import Spinner from "./ui/Spinner.svelte";
+
+  type Dialog = {kind:"sync" | "devices" | "developer" | "views" | "leave"}
+    | {kind:"apps"; database?:OfflineDatabase}
+    | {kind:"folder" | "note" | "newDocument"; folder:Folder}
+    | {kind:"join"; initial?:string}
+    | {kind:"machines"; file?:Item}
+    | {kind:"preview" | "document" | "versions" | "share" | "rename" | "info"; file:Item}
+    | {kind:"trash" | "move"; files:Item[]};
+  type Popover = {at:MenuAnchor} & ({kind:"user" | "upload"} | {kind:"file"; file:Item});
+  const defaultOrder = {by:"name",reverse:false} as const;
+  let {session,onLock,onRenew}: {session:Session; onLock:()=>void; onRenew:()=>void} = $props();
+
+  const initialSession = untrack(() => session);
+  const {bridge,viewer,home,username,account,join} = initialSession;
+  const drive = new DriveState(initialSession);
+  const loc = $derived(drive.loc);
+  const spaces = $derived(drive.spaces);
+  const here = $derived(drive.here);
+  const files = $derived(drive.files);
+  const status = $derived(drive.status);
+  const rootSpace = $derived(spaces.get(home));
+  const single = $derived(viewer && (rootSpace?.root?.kind === "file" || rootSpace?.root?.kind === "document"));
+  const syncSpace = $derived(drive.current ?? rootSpace);
+  const searching = $derived(!!drive.query.trim());
+  const top = $derived(!loc.path.length);
+  const view = $derived(searching ? "search" : top ? loc.view : "drive");
+  const title = $derived(searching ? "Search results" : viewer || !top ? here.name : titles[loc.view]);
+  const canWrite = $derived(!viewer && view === "drive" && writable(drive.current) && drive.current?.root?.kind === "folder");
+  const canEdit = (f:Item) => !viewer && writable(spaces.get(target(f).space));
+  const canManage = (f:Item) => !viewer && f.id !== ROOT && writable(spaces.get(f.space));
+  const canShare = (f:Item) => !f.homeRoot && canEdit(f) && isAdmin(spaces.get(target(f).space));
+  let dialog = $state.raw<Dialog | null>(join ? {kind:"join",initial:join} : null);
+  const appSpace = $derived(dialog?.kind==="apps" && dialog.database ? spaces.get(dialog.database.space) : syncSpace);
+  let menu = $state.raw<Popover>();
+  let toast = $state("");
+  let job = $state("");
+  let skipped = $state.raw<string[]>([]);
+  let grid = $state(true);
+  let dropping = $state(false);
+  let sort = $state.raw<Order>(defaultOrder);
+  let selected = $state.raw(new Set<string>());
+  let last = "";
+  let drag = 0;
+  let root = $state<HTMLDivElement>();
+  let picker = $state<HTMLInputElement>();
+  let folders = $state<HTMLInputElement>();
+  let replace = $state<HTMLInputElement>();
+  let replacing: Item | undefined;
+  let find = $state<HTMLInputElement>();
+  const picked = $derived(files?.filter(f => selected.has(itemKey(f))) ?? []);
+  const allEditable = $derived(picked.every(canManage));
+  const transfers = bridge.transfers;
+  const statusMessage = $derived(syncSummary(status, drive.paused, $transfers));
+
+  function show(value: Dialog) {
+    dialog = value;
+    drive.drawer = false;
+    if (value.kind === "devices") drive.pairing = false;
+    if (value.kind === "share" || value.kind === "join") drive.invitation = false;
+  }
+  const close = () => dialog = null;
+  const success = (msg:string) => toast = msg;
+  const act = {bridge,close,success,changed:() => { selected = new Set(); drive.changed(); }};
+
+  onMount(() => { folders?.setAttribute("webkitdirectory",""); });
+  $effect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => toast = "",3400);
+    return () => clearTimeout(t);
+  });
+  $effect(() => {
+    void loc;
+    void drive.query;
+    root?.scrollTo(0,0);
+    selected = new Set(); last = ""; menu = undefined;
+  });
+  $effect(() => { sort = view === "recent" ? {by:"modified",reverse:true} : defaultOrder; });
+
+  function key(e: KeyboardEvent) {
+    if (single || document.querySelector("dialog[open],[role=menu]") || drive.linkError) return;
+    if (e.key === "Escape") {
+      if (drive.drawer) drive.drawer = false;
+      else if (selected.size) selected = new Set();
+      else { drive.query = ""; find?.blur(); }
+      return;
+    }
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (e.key === "/") { e.preventDefault(); find?.focus(); }
+    if (e.key === "Delete" && picked.length && allEditable && !job) show({kind:"trash",files:picked});
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && files?.length && view !== "trash") {
+      e.preventDefault(); selected = new Set(files.filter(f => !f.deleted).map(itemKey));
+    }
+  }
+
+  function toggle(f: Item, range: boolean, rows: Item[]) {
+    const key = itemKey(f);
+    const copy = new Set(selected);
+    const start = rows.findIndex(item => itemKey(item) === last);
+    if (range && start >= 0) {
+      const i = rows.indexOf(f);
+      for (const item of rows.slice(Math.min(i,start),Math.max(i,start) + 1)) copy.add(itemKey(item));
+    } else {
+      if (copy.has(key)) copy.delete(key);
+      else copy.add(key);
+      last = key;
+    }
+    selected = copy;
+  }
+
+  function open(file: Item) {
+    if (!file.deleted && file.kind === "document") { show({kind:"document",file}); return; }
+    if (file.deleted || (file.kind !== "folder" && file.kind !== "file")) { show({kind:"info",file}); return; }
+    if (file.kind === "file") { show({kind:"preview",file}); return; }
+    const path = searching ? [] : loc.path;
+    drive.go(searching ? "drive" : loc.view,[...path,{...target(file),name:file.name}]);
+  }
+
+  async function perform(label: string, run: () => Promise<void>) {
+    if (job) return;
+    job = label; drive.error = ""; drive.progress = {done:0,total:0};
+    try { await run(); }
+    catch (err) { if (!(err instanceof Error && err.name === "AbortError")) drive.error = message(err); }
+    finally { job = ""; drive.changed(); }
+  }
+
+  function transfer(batch: () => Promise<UploadFile[]>, update?: Item) {
+    if (!canWrite && !update) return;
+    // Pin the selected folder before awaiting a file picker or directory walk.
+    const destination = here;
+    void perform("Preparing files…",async () => {
+      skipped = [];
+      const batchFiles = await batch();
+      if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
+      const errors = await upload(bridge,destination,batchFiles,(file,i) => {
+        job = (i + 1) + " of " + batchFiles.length + " · " + file.name;
+        drive.progress = {done:0,total:file.size};
+      },update);
+      if (errors.length) skipped = errors;
+      else success(update ? "New version saved locally" : batchFiles.length === 1 ? "File saved locally" : batchFiles.length + " files saved locally");
+      // The persistent outbox and run loop take over once each file is staged.
+      // Don't keep the transfer UI locked behind other spaces or a slow network.
+    });
+  }
+  function pick(input: HTMLInputElement, file?: Item) {
+    const files = fromPicker(input.files);
+    input.value = "";
+    if (files.length) transfer(async () => files,file);
+  }
+  function save(items: Item[]) {
+    void perform("Preparing download…",async () => {
+      if (items.length === 1 && (items[0].kind === "file" || items[0].kind === "document")) await download(bridge,items[0]);
+      else await downloadZip(bridge,items,spaces);
+    });
+  }
+  async function saveFolder() {
+    const folder = here;
+    try {
+      const entry = top ? rootSpace!.root! : await bridge.call("entry",{space:folder.space,node:folder.node});
+      save([{...entry,space:folder.space}]);
+    } catch (e) { drive.error = message(e); }
+  }
+  function mark(file: Item) {
+    void perform("Updating star…",async () => {
+      await bridge.call("star",{...reference(file),on:!file.starred});
+      success(file.starred ? "Removed from Starred" : "Added to Starred");
+    });
+  }
+  function pin({space,node}: {space:string; node:string}, on:boolean) {
+    void perform(on ? "Saving offline copy…" : "Removing offline copy…",async () => {
+      const result = await bridge.call("pin",{space,node,on});
+      if (!result) success("Offline selection removed");
+      else if (result.skipped) success("Saved offline with skipped items. See Offline files for details.");
+      else success(result.state === "ready" ? "Available offline in this browser" : "Updating offline copy…");
+    });
+  }
+  function unpinDatabase({space,name,version}: OfflineDatabase) {
+    void perform("Removing offline database…",async () => {
+      await new DatabaseClient(bridge,space).send("unpin",{name,version});
+      success("Offline copy removed. Your database stays in App data.");
+    });
+  }
+  function restore(file: Item) {
+    void perform("Restoring…",async () => {
+      success(await restoreItem(bridge,file));
+    });
+  }
+  function itemMenu(e: MouseEvent, file: Item) { menu = {at:anchor(e),kind:"file",file}; }
+  function dragEnter(e: DragEvent) {
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault(); drag++;
+    if (canWrite && !job && !dialog) dropping = true;
+  }
+  function drop(e: DragEvent) {
+    e.preventDefault();
+    dropping = false; drag = 0;
+    const data = e.dataTransfer;
+    if (data && canWrite && !job && !dialog) transfer(() => fromDrop(data));
+  }
+</script>
+
+<svelte:window onkeydown={key} onbeforeunload={e => {if (job || status?.pending) { e.preventDefault(); e.returnValue = true; }}}
+  ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
+  ondragover={e => {e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canWrite && !job && !dialog ? "copy" : "none";}}
+  ondrop={drop}/>
+
+{#snippet fileOptions(f:Item)}
+  {#if f.deleted}
+    {#if canManage(f) && !f.hiddenByParent}
+      <Option icon={RotateCcw} action={() => restore(f)} disabled={!!job}>Restore</Option>
+      <Option icon={FilePenLine} action={() => show({kind:"rename",file:f})} disabled={!!job}>Restore as…</Option>
+    {/if}
+    {#if f.mount && canShare(f)}<Option icon={Share2} action={() => show({kind:"share",file:f})}>Manage access</Option>{/if}
+    <Option icon={Info} action={() => show({kind:"info",file:f})}>Details</Option>
+  {:else}
+    {#if f.kind === "folder" || f.kind === "file" || f.kind === "document"}
+      <Option icon={FolderOpen} action={() => open(f)}>Open</Option>
+      <Option icon={Download} disabled={!!job} action={() => save([f])}>Download{f.kind === "folder" ? " ZIP" : ""}</Option>
+      {#if canShare(f)}<Option icon={Share2} action={() => show({kind:"share",file:f})}>Share</Option>{/if}
+      {#if f.kind === "folder" && canShare(f)}
+        <Option icon={Bot} disabled={!!job} action={() => show({kind:"machines",file:f})}>Service access</Option>
+      {/if}
+    {/if}
+    {#if canEdit(f) && f.kind === "file"}
+      <Option icon={FileUp} disabled={!!job} action={() => {replacing = f; replace?.click();}}>Upload new version</Option>
+    {/if}
+    {#if !viewer && f.kind === "file"}
+      <Option icon={History} action={() => show({kind:"versions",file:f})}>Version history</Option>
+    {/if}
+    {#if canManage(f)}
+      <hr/>
+      <Option icon={FilePenLine} action={() => show({kind:"rename",file:f})}>Rename</Option>
+      <Option icon={FolderInput} action={() => show({kind:"move",files:[f]})}>Move</Option>
+      <Option icon={f.starred ? StarOff : Star} disabled={!!job} action={() => mark(f)}>{f.starred ? "Remove star" : "Add star"}</Option>
+    {/if}
+    {#if !viewer && (f.kind === "file" || f.kind === "folder" || f.kind === "document")}
+      {#if f.pin?.direct}
+        <Option icon={CircleMinus} disabled={!!job} action={() => pin(target(f),false)}>Remove offline copy</Option>
+      {:else if f.pin}
+        <Option icon={CircleCheck} disabled={!!job} action={() => pin(target(f),true)}>Keep offline separately</Option>
+      {:else}
+        <Option icon={HardDriveDownload} disabled={!!job} action={() => pin(target(f),true)}>Make available offline</Option>
+      {/if}
+    {/if}
+    <Option icon={Info} action={() => show({kind:"info",file:f})}>Details</Option>
+    {#if canManage(f)}
+      <hr/><Option icon={Trash2} danger disabled={!!job} action={() => show({kind:"trash",files:[f]})}>Move to trash</Option>
+    {/if}
+  {/if}
+{/snippet}
+
+{#if viewer && drive.linkError}
+  <LinkUnavailable problem={drive.linkError} retry={() => drive.sync()} busy={drive.checking} offline={drive.linkOffline}/>
+{:else}
+  <div class={["app",{viewer,single}]}>
+    {#if !viewer}<Sidebar {drive} apps={() => show({kind:"apps"})} devices={() => show({kind:"devices"})} sync={() => show({kind:"sync"})} views={() => show({kind:"views"})}/>{/if}
+    <div class="workspace">
+      <header class="topbar">
+        {#if viewer}<Brand/>{:else}
+          <IconButton class="mobile" label="Open navigation" onclick={() => drive.drawer = true}><Burger size={22}/></IconButton>
+        {/if}
+        {#if !single}
+          <div class="search">
+            <Search size={19}/>
+            <input type="search" bind:value={drive.query} bind:this={find} placeholder={viewer ? "Search this folder" : "Search files and folders"}
+              aria-label="Search files and folders" spellcheck="false" autocomplete="off"/>
+            {#if drive.query}<IconButton label="Clear search" onclick={() => drive.query = ""}><X size={16}/></IconButton>{:else}<kbd>/</kbd>{/if}
+          </div>
+        {/if}
+        <div class="top-right">
+          {#if viewer}<Privacy/>{:else}
+            <button aria-label="Sync details" aria-describedby="sync-status" title={statusMessage}
+              class={["sync-state",{red:status?.faults || status?.blocked,offline:status?.online===false}]}
+              onclick={() => show({kind:"sync"})}>
+              {#if !status?.online || drive.paused}<CloudOff size={19}/>
+              {:else if status?.blocked || status?.faults}<CircleAlert size={18}/>
+              {:else if status?.pending || $transfers.uploading || $transfers.downloading || $transfers.publishing || $transfers.checking}<Spinner size={17}/>{:else}<CloudCheck size={20}/>{/if}
+              <span id="sync-status">{statusMessage}</span>
+            </button>
+          {/if}
+          <IconButton label="Sync now" disabled={drive.checking} onclick={() => drive.paused ? onRenew() : drive.sync()}>
+            <RefreshCw size={17} class={drive.checking ? "spin" : ""}/>
+          </IconButton>
+          {#if !viewer}
+            <button aria-label={"Account menu for " + username} aria-haspopup="menu" class="user" onclick={e => menu = {kind:"user",at:anchor(e)}}>
+              <span class="avatar">{username[0]?.toUpperCase()}</span><ChevronDown size={15}/>
+            </button>
+          {/if}
+        </div>
+      </header>
+      <div class="scroller" bind:this={root}>
+        <main class="drive-body">
+          {#if !top && !searching}
+            <div class="crumbs">
+              <button onclick={() => drive.go(loc.view)}>{viewer ? rootSpace?.root?.name || "Shared files" : titles[loc.view]}</button>
+              {#each loc.path.slice(0,-1) as part,i}
+                <span class="inline"><ChevronRight size={14}/><button onclick={() => drive.go(loc.view,loc.path.slice(0,i+1))}>{part.name}</button></span>
+              {/each}
+              <ChevronRight size={14}/>
+            </div>
+          {/if}
+          <div class="title-row">
+            <div class="heading"><h1>{title}</h1>
+              {#if viewer || (view === "drive" && drive.current?.role === "reader")}<span class="view-only">View only</span>{/if}
+            </div>
+            {#if canWrite}
+              <div class="button-group">
+                <Button icon={NotebookPen} class="new-document" disabled={!!job} onclick={() => show({kind:"newDocument",folder:here})}>New document</Button>
+                <Button icon={FolderPlus} disabled={!!job} onclick={() => show({kind:"folder",folder:here})}>New folder</Button>
+                <div class="split">
+                  <Button icon={Upload} class="primary" disabled={!!job} onclick={() => picker?.click()}>Upload</Button>
+                  <IconButton label="More upload options" aria-haspopup="menu" disabled={!!job} onclick={e => menu = {kind:"upload",at:anchor(e)}}><ChevronDown size={15}/></IconButton>
+                </div>
+              </div>
+            {/if}
+            {#if view === "shared"}<Button icon={MailOpen} onclick={() => show({kind:"join"})}>Open invitation</Button>{/if}
+            {#if viewer && !searching && rootSpace?.root}
+              <Button icon={ArrowDownToLine} class="primary" disabled={!!job} onclick={saveFolder}>{rootSpace.root.kind === "folder" ? "Download folder" : "Download"}</Button>
+            {/if}
+          </div>
+          {#if view === "offline" && drive.offline}
+            <OfflineSummary offline={drive.offline} {home} busy={!!job || drive.checking}
+              canSave={!!rootSpace?.root} {pin} retry={() => drive.sync()} {spaces}
+              openDatabase={database=>show({kind:"apps",database})} removeDatabase={unpinDatabase}/>
+          {/if}
+          {#if skipped.length}
+            <div class="notice error banner" role="alert">
+              <details class="skipped"><summary>{skipped.length} {skipped.length === 1 ? "file was" : "files were"} skipped</summary>
+                {#each skipped as reason}<p><bdi>{reason}</bdi></p>{/each}
+              </details>
+              <IconButton label="Dismiss skipped files" onclick={() => skipped = []}><X size={16}/></IconButton>
+            </div>
+          {/if}
+          {#if drive.error || drive.reading}
+            <div class="notice error banner" role="alert">
+              <span>{drive.error || drive.reading}</span>
+              {#if drive.error}<IconButton label="Dismiss error" onclick={() => drive.error = ""}><X size={16}/></IconButton>
+              {:else}<Button class="small" onclick={() => drive.sync()}>Retry</Button>{/if}
+            </div>
+          {:else if drive.syncWarning}
+            <div class="notice error banner" role="alert">
+              <span>{drive.syncWarning}</span>
+              <IconButton label="Dismiss error" onclick={() => drive.syncWarning = ""}><X size={16}/></IconButton>
+            </div>
+          {/if}
+          {#if drive.linkOffline}
+            <div class="notice banner"><span>Couldn’t refresh this link. Showing the last verified copy.</span>
+              <button class="text-button" onclick={() => drive.sync()}>Retry</button></div>
+          {/if}
+          {#if drive.paused}
+            <div class="notice banner"><span>Sync is paused. Changes stay on this device until you reconnect.</span>
+              <button class="text-button" onclick={onRenew}>Reconnect</button></div>
+          {/if}
+          {#if drive.pairing}
+            <div class="notice banner"><span>A device is waiting for your approval.</span>
+              <button class="text-button" onclick={() => show({kind:"devices"})}>Review</button></div>
+          {/if}
+          {#if drive.invitation}
+            <div class="notice banner"><span>Sharing has changed. Check the invitation or open Share on the item to confirm access.</span>
+              <button class="text-button" onclick={() => {drive.invitation = false; drive.go("shared");}}>Review sharing</button>
+              <IconButton label="Dismiss sharing update" onclick={() => drive.invitation = false}><X size={16}/></IconButton>
+            </div>
+          {/if}
+          {#if picked.length}
+            <div class="selection-bar">
+              <IconButton label="Clear selection" onclick={() => selected = new Set()}><X size={18}/></IconButton>
+              <strong class="grow">{picked.length} selected</strong>
+              <IconButton label="Download selected" disabled={!!job} onclick={() => save(picked)}><Download size={18}/></IconButton>
+              {#if allEditable && picked.every(f => f.space === picked[0].space)}
+                <IconButton label="Move selected" disabled={!!job} onclick={() => show({kind:"move",files:picked})}><FolderInput size={18}/></IconButton>
+              {/if}
+              {#if allEditable}<IconButton label="Trash selected" disabled={!!job} onclick={() => show({kind:"trash",files:picked})}><Trash2 size={18}/></IconButton>{/if}
+            </div>
+          {:else if !single && files?.length}
+            <div class="tools-row">
+              <span>{files.length} {files.length === 1 ? "item" : "items"}</span>
+              <ViewControls {grid} setGrid={v => grid = v} order={sort} change={v => sort = v}/>
+            </div>
+          {/if}
+          {#if !files}
+            {#if !drive.reading}<div class="empty"><Spinner size={27}/></div>{/if}
+          {:else if single && files[0]?.kind === "document"}
+            <SharedDocument {bridge} file={files[0]}/>
+          {:else if single && files[0]}
+            <SharedFile {bridge} file={files[0]}/>
+          {:else if files.length}
+            <Library {grid} {bridge} {view} {spaces} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}/>
+          {:else if view!=="offline" || !drive.offline?.databases.length}
+            <Empty {view} first={top && view === "drive" && !viewer} canWrite={canWrite && !job} add={() => picker?.click()}
+              samples={() => transfer(samples)} join={() => show({kind:"join"})}/>
+          {/if}
+        </main>
+      </div>
+    </div>
+    {#if !viewer}
+      <input bind:this={picker} hidden type="file" multiple aria-label="Select files to upload" onchange={e => pick(e.currentTarget)}/>
+      <input bind:this={folders} hidden type="file" multiple aria-label="Select folder to upload" onchange={e => pick(e.currentTarget)}/>
+      <input bind:this={replace} hidden type="file" aria-label="Select replacement" onchange={e => pick(e.currentTarget,replacing)}/>
+    {/if}
+    {#if menu}
+      <Menu at={menu.at} close={() => menu = undefined}>
+        {#if menu.kind === "file"}{@render fileOptions(menu.file)}
+        {:else if menu.kind === "user"}
+          <div class="menu-id"><strong>{username}</strong><small>{short(account)}</small></div>
+          <Option icon={MonitorSmartphone} action={() => show({kind:"devices"})}>Devices</Option>
+          <Option icon={Bot} action={() => show({kind:"machines"})}>Service accounts</Option>
+          <Option icon={Cloud} action={() => show({kind:"sync"})}>Sync details</Option>
+          <Option icon={SquareTerminal} disabled={!syncSpace?.root} action={() => show({kind:"developer"})}>Developer tools</Option><hr/>
+          <Option icon={LogOut} disabled={!!job} action={() => status?.pending ? show({kind:"leave"}) : onLock()}>Sign out</Option>
+        {:else}
+          <Option icon={FileUp} action={() => picker?.click()}>Upload files</Option>
+          <Option icon={FolderUp} action={() => folders?.click()}>Upload folder</Option>
+          <hr/><Option icon={FilePlus2} action={() => show({kind:"note",folder:here})}>New text file</Option>
+          <Option icon={NotebookPen} action={() => show({kind:"newDocument",folder:here})}>Collaborative document</Option>
+        {/if}
+      </Menu>
+    {/if}
+    {#if dialog?.kind === "devices"}<DeviceDialog {...act} {account}/>
+    {:else if dialog?.kind === "sync" && syncSpace}<SyncDialog {...act} space={syncSpace} {status} paused={drive.paused} summary={statusMessage} traffic={$transfers}/>
+    {:else if dialog?.kind === "apps" && appSpace}
+      {#key appSpace.id}<AppData {...act} space={appSpace} selection={dialog.database} {status}/>{/key}
+    {:else if dialog?.kind === "developer" && syncSpace}
+      {#key syncSpace.id}<DeveloperDialog {...act} space={syncSpace}/>{/key}
+    {:else if dialog?.kind === "views" && syncSpace}
+      {#key syncSpace.id}<ViewsDialog {...act} space={syncSpace} {status} {open}/>{/key}
+    {:else if dialog?.kind === "join"}<JoinDialog {...act} initial={dialog.initial} {account}/>
+    {:else if dialog?.kind === "leave"}
+      <Modal title="Sign out before sync finishes?" onClose={close}>
+        <p>Unsynced changes stay in this browser. Sign back in here to finish syncing. Clearing browser data can erase them.</p>
+        <div class="modal-actions">
+          <Button onclick={close}>Keep syncing</Button>
+          <Button class="danger" onclick={onLock}>Sign out anyway</Button>
+        </div>
+      </Modal>
+    {:else if dialog?.kind === "newDocument"}<NameDialog {...act} folder={dialog.folder} openDocument={open}/>
+    {:else if dialog?.kind === "document"}
+      <DocumentEditor {...act} file={dialog.file} {status} canEdit={canEdit(dialog.file)}
+        share={canShare(dialog.file) ? () => {if (dialog?.kind === "document") show({kind:"share",file:dialog.file});} : undefined}/>
+    {:else if dialog?.kind === "folder"}<NameDialog {...act} folder={dialog.folder}/>
+    {:else if dialog?.kind === "note"}<Editor {...act} folder={dialog.folder} {home}/>
+    {:else if dialog?.kind === "rename"}<NameDialog {...act} folder={here} file={dialog.file}/>
+    {:else if dialog?.kind === "move"}<MoveDialog {...act} files={dialog.files} rootName={spaces.get(dialog.files[0].space)?.root?.name || "Shared folder"}/>
+    {:else if dialog?.kind === "trash"}<TrashDialog {...act} files={dialog.files}/>
+    {:else if dialog?.kind === "info"}<Details file={dialog.file} {spaces} {close}/>
+    {:else if dialog?.kind === "share"}<ShareDialog {...act} file={dialog.file}/>
+    {:else if dialog?.kind === "machines"}<MachineDialog {...act} file={dialog.file}/>
+    {:else if dialog?.kind === "versions"}<VersionList {...act} file={dialog.file} canEdit={canEdit(dialog.file)}/>
+    {:else if dialog?.kind === "preview"}
+      <Preview {...act} folder={here} {home} file={dialog.file} canEdit={canEdit(dialog.file)}
+        share={canShare(dialog.file) ? () => {if (dialog?.kind === "preview") show({kind:"share",file:dialog.file});} : undefined}
+        history={viewer ? undefined : () => {if (dialog?.kind === "preview") show({kind:"versions",file:dialog.file});}}/>
+    {/if}
+    {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
+    {#if job}
+      <div class="transfer" role="status">
+        <div class="inline"><Spinner/><span class="single-line">{job}</span></div>
+        {#if drive.progress.total > 0}<progress value={drive.progress.done} max={drive.progress.total}></progress>{/if}
+      </div>
+    {:else if toast}
+      <div class="toast" role="status"><Check size={17}/>{toast}</div>
+    {/if}
+  </div>
+{/if}

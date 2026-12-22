@@ -1,0 +1,129 @@
+import { readFile } from "node:fs/promises";
+import type { Page } from "@playwright/test";
+import { credentials, expect } from "./fixtures";
+
+export const button = (page: Page,name: string) => page.getByRole("button",{name,exact:true});
+export const dialog = (page: Page) => page.getByRole("dialog");
+export const field = (page: Page,name: string) => page.getByLabel(name,{exact:true});
+export const open = (page: Page,name: string) => button(page,"Open " + name);
+export const heading = (page: Page,name: string) => page.getByRole("heading",{name,exact:true});
+export const choose = (page: Page,name: string) => page.getByRole("menuitem",{name,exact:true}).click();
+
+export async function action(page: Page, name: string, option: string) {
+  await button(page,"More actions for " + name).click();
+  await choose(page,option);
+}
+export async function screenshot(page: Page, name: string) {
+  if (!process.env.DRIVE_SCREENSHOTS) return;
+  await page.mouse.move(1,1);
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({path:process.env.DRIVE_SCREENSHOTS + "/" + name + ".png",animations:"disabled"});
+}
+export async function add(page: Page, name: string, body: string | Buffer, type = "text/plain") {
+  await expect(button(page,"Upload")).toBeEnabled();
+  await field(page,"Select files to upload").setInputFiles({name,mimeType:type,buffer:Buffer.from(body)});
+  await expect(page.locator(".transfer")).toHaveCount(0);
+  await expect(open(page,name)).toBeVisible();
+}
+export async function newFolder(page: Page, name: string) {
+  await button(page,"New folder").click();
+  await field(page,"Folder name").fill(name);
+  await button(page,"Create folder").click();
+  await expect(open(page,name)).toBeVisible();
+}
+export async function edit(page: Page, name: string, body: string) {
+  await open(page,name).click();
+  await button(page,"Edit").click();
+  await page.getByRole("textbox",{name:"Contents",exact:true}).fill(body);
+  await button(page,"Save version").click();
+  await expect(dialog(page)).toHaveCount(0);
+}
+export async function bytes(page: Page, start: () => Promise<unknown>, timeout = 20_000) {
+  const [result] = await Promise.all([
+    page.waitForEvent("download", {timeout}).catch(async error => {
+      // A failed read can finish with an in-app error and no download event.
+      const message = await page.getByRole("alert").allTextContents();
+      if (message.length) throw new Error("Drive could not download the file. " + message.join(" "));
+      throw error;
+    }),
+    start(),
+  ]);
+  return { name:result.suggestedFilename(), data:await readFile(await result.path()) };
+}
+export async function sync(page: Page) {
+  await button(page,"Sync now").click();
+  await expect(button(page,"Sync now")).toBeEnabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+}
+export async function signOut(page: Page) {
+  await page.getByRole("button",{name:/Account menu for/}).click();
+  await choose(page,"Sign out");
+  await expect(button(page,"Sign in")).toBeVisible();
+}
+
+export async function pair(owner: Page, next: Page, host: string, user = "robin", label = "Second browser") {
+  await next.goto(host);
+  await credentials(next,user,false,label);
+  await button(next,"Pair with another device").click();
+  await expect(heading(next,"Approve this browser")).toBeVisible();
+  const shown = next.locator(".pair-values strong");
+  await button(owner,"Devices").click();
+  const received = dialog(owner).locator(".pair-values strong");
+  await expect(received).toHaveCount(2);
+  for (const i of [0,1]) {
+    const expected = await shown.nth(i).innerText();
+    expect(expected.length > 0 && expected === await received.nth(i).innerText()).toBe(true);
+  }
+  await expect(button(owner,"Approve device")).toBeDisabled();
+  await field(owner,"Both values match my other device").check();
+  await button(owner,"Approve device").click();
+  await expect(heading(next,"My drive")).toBeVisible();
+  await button(owner,"Close").click();
+}
+
+export async function createLink(page: Page, name: string) {
+  await action(page,name,"Share");
+  await button(page,"Create view-only link").click();
+  const input = field(page,"View-only link");
+  await expect(input).toBeVisible();
+  const link = await input.inputValue();
+  expect(new URL(link).hash.length).toBeGreaterThan(12);
+  await button(page,"Done").click();
+  return link;
+}
+
+// With the worker locked and gone, drop only the ordinary LRU. Count protected
+// objects independently of the UI and check they contain no plaintext marker.
+export async function clearCache(page: Page, marker: string) {
+  return page.evaluate(async marker => {
+    const name = (await indexedDB.databases()).find(item => item.name?.startsWith("drive-v1-"))?.name;
+    if (!name) throw new Error("Missing browser replica");
+    const db = await new Promise<IDBDatabase>((resolve,reject) => {
+      const r = indexedDB.open(name);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    try {
+      return await new Promise<number>((resolve,reject) => {
+        const tx = db.transaction("blobs","readwrite");
+        const cursor = tx.objectStore("blobs").openCursor();
+        let copies = 0;
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          if (String(row.key).startsWith("1:")) row.delete();
+          if (String(row.key).startsWith("4:")) {
+            if (new TextDecoder().decode(row.value).includes(marker)) {
+              reject(new Error("An offline blob contains the test marker in plaintext"));
+              return;
+            }
+            copies++;
+          }
+          row.continue();
+        };
+        tx.oncomplete = () => resolve(copies);
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally { db.close(); }
+  },marker);
+}

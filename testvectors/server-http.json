@@ -1,0 +1,249 @@
+{
+  "description": "fsync-server HTTP core vectors (server.md S-7.3, S-7.3.1, S-7.9, S-7.10, S-9.12.1, S-13.1)",
+  "dev_issuer_kid": {
+    "kid": "e49ca057b675ec93",
+    "sec1_hex": "040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+  },
+  "dev_issuer_sub": [
+    {
+      "email": "alice@example.org",
+      "sub": "u_e72e1cd73176a97a3085f1c8"
+    },
+    {
+      "email": "Alice@Example.ORG",
+      "sub": "u_e72e1cd73176a97a3085f1c8"
+    },
+    {
+      "email": "bob@example.org",
+      "sub": "u_4c46ce0702ff74e0810e49fd"
+    }
+  ],
+  "idempotency_req_hash": [
+    {
+      "body_hex": "7b7d",
+      "method": "POST",
+      "req_hash": "5b75d4677e5326a3297147ee0cca6dd14f47e2db3cdb522bef7e04ab6381ae1b",
+      "target": "/v1/accounts"
+    },
+    {
+      "body_hex": "",
+      "method": "DELETE",
+      "req_hash": "7e09ed3b6e0a6101ca1006aaaf42707bd081872d9f3e6d1da9603e6099e05501",
+      "target": "/v1/me/reset"
+    },
+    {
+      "body_hex": "820102",
+      "method": "POST",
+      "req_hash": "4ce2063ceff095061b14d5059477e49a2fdbef2d0eb662bd59c113640de57f62",
+      "target": "/v1/keyring?x=1"
+    }
+  ],
+  "imf_fixdate": [
+    {
+      "date": "Thu, 01 Jan 1970 00:00:00 GMT",
+      "ms": 0
+    },
+    {
+      "date": "Sun, 06 Nov 1994 08:49:37 GMT",
+      "ms": 784111777000
+    },
+    {
+      "date": "Tue, 29 Feb 2000 00:00:00 GMT",
+      "ms": 951782400999
+    },
+    {
+      "date": "Wed, 17 Dec 2025 00:00:00 GMT",
+      "ms": 1765929600000
+    },
+    {
+      "date": "Fri, 31 Dec 9999 23:59:59 GMT",
+      "ms": 253402300799000
+    }
+  ],
+  "manifest_url": [
+    {
+      "namespace": "org.example.music",
+      "url": "https://music.example.org/.well-known/fsync-app.json"
+    },
+    {
+      "namespace": "com.example.app-1",
+      "url": "https://app-1.example.com/.well-known/fsync-app.json"
+    }
+  ],
+  "pkce_s256": {
+    "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  },
+  "problems": [
+    {
+      "code": "invalid_request",
+      "status": 400,
+      "title": "Invalid request",
+      "type": "urn:fsync:error:invalid_request"
+    },
+    {
+      "code": "unauthorized",
+      "status": 401,
+      "title": "Unauthorized",
+      "type": "urn:fsync:error:unauthorized"
+    },
+    {
+      "code": "signin_required",
+      "status": 401,
+      "title": "Sign-in required",
+      "type": "urn:fsync:error:signin_required"
+    },
+    {
+      "code": "not_member",
+      "status": 403,
+      "title": "Not a member",
+      "type": "urn:fsync:error:not_member"
+    },
+    {
+      "code": "key_not_held",
+      "status": 403,
+      "title": "Account key not held",
+      "type": "urn:fsync:error:key_not_held"
+    },
+    {
+      "code": "not_writer",
+      "status": 403,
+      "title": "Not a writer",
+      "type": "urn:fsync:error:not_writer"
+    },
+    {
+      "code": "not_admin",
+      "status": 403,
+      "title": "Not an admin",
+      "type": "urn:fsync:error:not_admin"
+    },
+    {
+      "code": "invite_email_mismatch",
+      "status": 403,
+      "title": "Invitation email mismatch",
+      "type": "urn:fsync:error:invite_email_mismatch"
+    },
+    {
+      "code": "quota_exceeded",
+      "status": 403,
+      "title": "Quota exceeded",
+      "type": "urn:fsync:error:quota_exceeded"
+    },
+    {
+      "code": "not_found",
+      "status": 404,
+      "title": "Not found",
+      "type": "urn:fsync:error:not_found"
+    },
+    {
+      "code": "stale_keyring",
+      "status": 409,
+      "title": "Keyring has advanced",
+      "type": "urn:fsync:error:stale_keyring"
+    },
+    {
+      "code": "bad_device_seq",
+      "status": 409,
+      "title": "Device sequence mismatch",
+      "type": "urn:fsync:error:bad_device_seq"
+    },
+    {
+      "code": "head_conflict",
+      "status": 409,
+      "title": "Log head has moved",
+      "type": "urn:fsync:error:head_conflict"
+    },
+    {
+      "code": "chain_conflict",
+      "status": 409,
+      "title": "Account chain has advanced",
+      "type": "urn:fsync:error:chain_conflict"
+    },
+    {
+      "code": "lease_held",
+      "status": 409,
+      "title": "Write lease held",
+      "type": "urn:fsync:error:lease_held"
+    },
+    {
+      "code": "invite_used",
+      "status": 409,
+      "title": "Invitation already used",
+      "type": "urn:fsync:error:invite_used"
+    },
+    {
+      "code": "invite_expired",
+      "status": 410,
+      "title": "Invitation expired",
+      "type": "urn:fsync:error:invite_expired"
+    },
+    {
+      "code": "seq_truncated",
+      "status": 410,
+      "title": "Log position truncated",
+      "type": "urn:fsync:error:seq_truncated"
+    },
+    {
+      "code": "batch_too_large",
+      "status": 413,
+      "title": "Batch too large",
+      "type": "urn:fsync:error:batch_too_large"
+    },
+    {
+      "code": "reservation_exceeded",
+      "status": 413,
+      "title": "Reservation exceeded",
+      "type": "urn:fsync:error:reservation_exceeded"
+    },
+    {
+      "code": "wrong_region",
+      "status": 421,
+      "title": "Wrong region",
+      "type": "urn:fsync:error:wrong_region"
+    },
+    {
+      "code": "bad_chunk_id",
+      "status": 422,
+      "title": "Chunk ID mismatch",
+      "type": "urn:fsync:error:bad_chunk_id"
+    },
+    {
+      "code": "missing_chunk",
+      "status": 422,
+      "title": "Missing chunk",
+      "type": "urn:fsync:error:missing_chunk"
+    },
+    {
+      "code": "suite_rejected",
+      "status": 422,
+      "title": "Suite rejected",
+      "type": "urn:fsync:error:suite_rejected"
+    },
+    {
+      "code": "rate_limited",
+      "status": 429,
+      "title": "Rate limited",
+      "type": "urn:fsync:error:rate_limited"
+    },
+    {
+      "code": "internal",
+      "status": 500,
+      "title": "Internal error",
+      "type": "urn:fsync:error:internal"
+    },
+    {
+      "code": "unavailable",
+      "status": 503,
+      "title": "Temporarily unavailable",
+      "type": "urn:fsync:error:unavailable"
+    }
+  ],
+  "request_mac": {
+    "body": "{\"blob\":\"AAEC\"}",
+    "header": "Igq6f6CxvtlaJe_U42cRtK5dlvrEGP-DxwO3fisKhTU",
+    "method": "PUT",
+    "session_key_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "target": "/v1/me/master-blob",
+    "timestamp": 1765929600
+  }
+}

@@ -1,0 +1,59 @@
+//! Sync native host glue (`docs/impl/decisions/client.md` C-19).
+//!
+//! - [`ReqwestTransport`]: HTTP over reqwest + rustls, never following redirects (C-19.1).
+//! - [`WsConnection`]: the realtime WebSocket over tokio-tungstenite (C-19.2).
+//! - [`FileStore`]: the durable file-backed `LocalStore` with an exclusive lock, an
+//!   append-only checked KV log and atomically renamed blobs (C-19.3).
+//! - [`NativeClock`]: system time and tokio timers (C-19.4).
+//! - [`NativeHandle`]: a `Send + Sync` handle running the `!Send` client on its own thread
+//!   (C-19.5).
+//! - [`DevIssuerTokens`]: ID tokens from the single-node server's bundled dev issuer, used by
+//!   the `fsync` CLI (C-19.6).
+//! - [`conformance`]: the `LocalStore` conformance suite, run against [`FileStore`] and the
+//!   core's `MemoryStore`.
+#![forbid(unsafe_code)]
+#![allow(async_fn_in_trait)]
+#![warn(missing_docs)]
+
+mod clock;
+pub mod conformance;
+mod dev_oidc;
+mod error;
+mod handle;
+mod realtime;
+pub mod store;
+mod transport;
+
+#[cfg(test)]
+mod tests;
+
+pub use clock::NativeClock;
+pub use dev_oidc::DevIssuerTokens;
+pub use error::NativeError;
+pub use handle::{IdTokenSourceSend, NativeHandle};
+pub use realtime::{DEFAULT_MAX_MESSAGE_BYTES, SUBPROTOCOL, WsConnection};
+pub use store::{FileStore, FileStoreOptions, FileStoreStats};
+pub use transport::{
+    CONNECT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, ReqwestTransport, TransportOptions,
+};
+
+use fsync_client::{Host, SyncConfig};
+
+/// The native host: [`ReqwestTransport`], [`FileStore`] at `data_dir` and [`NativeClock`]
+/// (C-2.9). Must be called inside a tokio runtime context only if the caller wants to use
+/// the result there; construction itself does no I/O besides opening the store.
+pub fn native_host(data_dir: impl AsRef<std::path::Path>) -> Result<Host, NativeError> {
+    let transport = ReqwestTransport::new()?;
+    let store = FileStore::open(data_dir)?;
+    Ok(Host::new(transport, store, NativeClock))
+}
+
+/// Opens a `Sync` over [`native_host`] (C-2.9: drive it on a current-thread runtime inside a
+/// `tokio::task::LocalSet`, with `sync.run()` spawned via `spawn_local`).
+pub async fn open_native(
+    config: SyncConfig,
+    data_dir: impl AsRef<std::path::Path>,
+) -> Result<fsync_client::Sync, NativeError> {
+    let host = native_host(data_dir)?;
+    Ok(fsync_client::Sync::open(config, host).await?)
+}

@@ -1,0 +1,223 @@
+import type { CursorUpdate, Participant } from "./liveCursor";
+export const ROOT = "0".repeat(32);
+export type Id = string;
+export type PinState = "ready" | "refreshing" | "storageFull" | "tooLarge" | "unavailable";
+export interface PinInfo {
+  space: Id; node: Id; files: number; documents: number; bytes: number; skipped: number; state: PinState;
+}
+export interface DatabasePin {
+  bytes: number; events: number; state: PinState;
+}
+export interface OfflineDatabase extends DatabasePin {
+  space: Id; name: string; version: number;
+}
+export interface Offline {
+  used: number; limit: number; items: (PinInfo & { entry: Entry | null })[];
+  databases: OfflineDatabase[];
+}
+export type Role = "reader" | "writer" | "admin" | "owner";
+export type Phase =
+  | { phase: "removed" }
+  | { phase: "newDevice" }
+  | { phase: "pairing"; code: string; fingerprint: string }
+  | { phase: "backup"; text: string; groups: number[] }
+  | { phase: "ready"; account: Id; device: Id };
+export interface Entry {
+  id: Id;
+  parent: Id | null;
+  name: string;
+  kind: "file" | "folder" | "document" | "mount" | "other";
+  deleted: boolean;
+  moved: boolean;
+  mount: Id | null;
+  size: number | null;
+  modified: number | null;
+  media: string | null;
+  conflict: boolean;
+  version: Id | null;
+  starred: boolean;
+  pin?: { direct: boolean; state: PinState };
+}
+export interface Space {
+  id: Id;
+  root: Entry | null;
+  unavailable?: string | null;
+  role: Role;
+  owned: boolean;
+  parent: Id | null;
+  fault: boolean;
+  seq: number;
+  keyring: number;
+}
+export interface Item extends Entry { space: Id; hiddenByParent?: boolean; homeRoot?: boolean }
+export interface Folder { space: Id; node: Id; name: string }
+export interface SyncStatus {
+  online: boolean; realtime: boolean; pending: number; bytes: number; blocked: number; faults: number;
+}
+export interface Snapshot { spaces: Space[]; status: SyncStatus | null }
+export interface Usage { used: number; reserved: number; quota: number }
+export interface PairRequest { request: string; label: string; fingerprint: string; code: string }
+export interface Devices {
+  revoking: boolean;
+  known: { id: Id; label: string; current: boolean }[];
+  pending: PairRequest[];
+}
+export interface Version {
+  id: Id; name: string; size: number; media: string; modified: number; seq: number | null;
+  current: boolean; head: boolean; checkpoint: boolean;
+  author: Id; service: string | null;
+}
+export interface Member {
+  id: Id; role: Role; link: boolean; me: boolean; inherited: boolean; saved: string | null; safety: string | null;
+  machine: boolean;
+}
+export interface ServiceAccount {
+  id: Id; label: string | null; local: boolean;
+}
+export interface ServiceAccess extends ServiceAccount {
+  role: "reader" | "writer"; expires: number; checkpoint: boolean; inherited: boolean; limit: number | null;
+}
+export interface Inventory {
+  count: number; names: string[]; truncated: boolean; report: string | null;
+}
+export type Style = "bold" | "italic" | "underline" | "code" | "highlight";
+export type Edit =
+  | { op: "splice"; at: number; delete: number; insert: string }
+  | { op: "format"; start: number; end: number; style: Style; enabled: boolean }
+  | { op: "field"; key: string; value: string | null }
+  | { op: "insertItem"; at: number; value: string }
+  | { op: "deleteItem"; at: number };
+export type Frontier = Record<string,number>;
+export type { Participant } from "./liveCursor";
+export interface DocumentState {
+  runs: { text: string; styles: Style[] }[];
+  fields: Record<string,string>;
+  items: string[];
+  frontier: Frontier;
+  tags: string[];
+  presence: Participant[];
+}
+export interface InvitePolicy { username: string; role: Role; withHistory: boolean }
+export interface Invite extends InvitePolicy {
+  id: Id; status: string; canComplete: boolean;
+}
+export interface Incoming { id: Id; from: string; role: Role; status: string; space?: Id }
+export interface Access { members: Member[]; invites: Invite[] }
+export interface Pending { space: Id; intent: number; label: string; state: string; blocked: string | null; bytes: number; staged: number }
+export interface Checkpoint { seq: number; signed: number; objections: number }
+export type DriveEvent =
+  | { type: "live"; space: Id }
+  | { type: "status"; status: SyncStatus }
+  | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" | "resumed" }
+  | { type: "alert" | "fatal"; message: string }
+  | { type: "progress"; done: number; total: number }
+  | { type: "registered" | "setupInterrupted" };
+
+export type IndexMode = "type" | "size";
+export interface IndexRow extends Pick<Entry,"id"|"name"|"size"|"media"|"version"> { group: string }
+export interface FileIndexPage {
+  rows: IndexRow[]; total: number; matching: number; next: string | null;
+  source: "local" | "published" | "verified" | "outdated" | "incompatible" | "rebuilt";
+  pages: number; seq: number; publishedSeq: number | null;
+}
+export interface FilePublication { entries: number; pages: number; bytes: number; seq: number }
+export interface LogEntry {
+  seq: number; head: Id; account: Id; device: Id; deviceSeq: number; bytes: number; kinds: string[];
+}
+export interface LogPage { base: number; through: number; next: number; entries: LogEntry[] }
+export interface PixelEdit { x: number; y: number; color: string }
+export interface Mosaic { pixels: string[]; pending: number; changes: number; authors: Id[] }
+export interface RawBlob { name: string; id: Id; bytes: number; media: string }
+
+type Target = { space: Id; node: Id };
+type InSpace = { space: Id };
+type WithInvite = { space: Id; invite: Id };
+type None = Record<never, never>;
+export type Login = { username: string; password: string; invite?: string; label: string };
+type ShareURL = { space: Id; url: string };
+export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
+export type CallMap = {
+  sql: [InSpace & {action: import("./database/api").Action}, unknown];
+  login: [Login, Phase];
+  renew: [{password:string}, void];
+  defer: [None, void];
+  link: [{url: string}, void];
+  begin: [None, Phase];
+  forgetRemoved: [None, void];
+  confirm: [{ answers: [number, string][] }, Phase];
+  pair: [None, Phase];
+  cancelPair: [None, Phase];
+  wait: [None, Phase];
+  recover: [{ key: string }, Phase];
+  devices: [None, Devices];
+  approve: [{ request: string; code: string; fingerprint: string }, void];
+  decline: [{ request: string }, void];
+  revoke: [{ device: Id }, { unrotated: number; incomplete: number }];
+  home: [None, Id];
+  spaces: [None, Snapshot];
+  sync: [None, {offline:true} | null];
+  usage: [None, Usage];
+  pending: [None, Pending[]];
+  exportPending: [InSpace & { intent:number }, {name:string; data:Blob}[]];
+  retry: [None, void];
+  cancel: [InSpace & { intent: number }, void];
+  checkpoints: [InSpace, Checkpoint[]];
+  checkpoint: [InSpace, number];
+  signOut: [None, void];
+  serviceAccounts: [None, ServiceAccount[]];
+  services: [InSpace, ServiceAccess[]];
+  grantService: [Target & { label: string; role: "reader" | "writer"; minutes: number; checkpoint: boolean; limit: number | null }, { space: Id; account: Id }];
+  runService: [InSpace & { account: Id; save: boolean }, Inventory];
+  serviceCheckpoint: [InSpace & { account: Id }, number];
+  removeService: [InSpace & { account: Id }, void];
+  revokeService: [{ account: Id }, void];
+  entry: [Target, Entry];
+  list: [InSpace & { parent: Id }, Entry[]];
+  scan: [InSpace, Entry[]];
+  viewIndex: [InSpace & { mode: IndexMode; group?: string; verify: boolean; after?: string }, FileIndexPage];
+  publishIndex: [InSpace & { mode: IndexMode }, FilePublication];
+  logPage: [InSpace & { after: number }, LogPage];
+  mosaic: [InSpace & { edits?: PixelEdit[] }, Mosaic];
+  blobList: [InSpace, RawBlob[]];
+  putBlob: [InSpace & { name: string; media: string }, Id];
+  getBlob: [InSpace & { id: Id }, Blob];
+  mkdir: [InSpace & { parent: Id; name: string }, Id];
+  createDocument: [InSpace & { parent: Id; name: string }, Id];
+  document: [Target & { tag?: string }, DocumentState];
+  editDocument: [Target & { frontier: Frontier; edits: Edit[] }, DocumentState & { editedFrontier: Frontier }];
+  tagDocument: [Target & { name: string }, DocumentState];
+  restoreDocument: [Target & { name: string }, DocumentState];
+  docPresence: [Target & { update: CursorUpdate }, Participant[]];
+  upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
+  read: [Target & { version?: Id }, Blob];
+  relocate: [Target & { parent: Id; name: string }, void];
+  star: [Target & { on: boolean }, void];
+  pin: [Target & { on: boolean }, PinInfo | null];
+  offline: [None, Offline];
+  trash: [Target & { deleted: boolean; name?: string }, boolean | null];
+  versions: [Target, Version[]];
+  restore: [Target & { version: Id }, void];
+  shareLink: [Target, ShareURL & { member: Id }];
+  access: [InSpace, Access];
+  removeLink: [InSpace & { member: Id }, void];
+  removeMember: [InSpace & { account: Id }, void];
+  setRole: [InSpace & { account: Id; role: Role }, void];
+  invite: [Target & InvitePolicy, ShareURL & InvitePolicy];
+  invitations: [None, Incoming[]];
+  inspect: [{ url: string }, Incoming];
+  accept: [{ url: string }, Id];
+  recipient: [WithInvite, { account: Id; safety: string }];
+  complete: [WithInvite & { account: Id }, void];
+  cancelInvite: [WithInvite, void];
+  inviteLink: [WithInvite, string];
+};
+
+export type RequestData = {
+  [K in keyof CallMap]: { op: K } & CallMap[K][0]
+}[keyof CallMap];
+export type Packet = {
+  id: number; request: RequestData; blob?: Blob; stream?: WritableStream;
+  preview?: "thumbnails" | "previews";
+};
+export type WorkerMessage = Packet | { cancelPreview: number };
+export type Reply = { transfers: import("./transfers").Transfers } | { boot: boolean } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };

@@ -1,0 +1,402 @@
+{
+  "description": "fsync-server storage layer on-disk format (server.md S-3.1, S-4.1 + Implementation note server-store-1, S-4.3, S-4.5)",
+  "key_codec": [
+    {
+      "desc": "id16",
+      "hex": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+    },
+    {
+      "desc": "u16 0x0102",
+      "hex": "0102"
+    },
+    {
+      "desc": "u32 7",
+      "hex": "00000007"
+    },
+    {
+      "desc": "u64 2^40+1",
+      "hex": "0000010000000001"
+    },
+    {
+      "desc": "ms 1700000000000",
+      "hex": "0000018bcfe56800"
+    },
+    {
+      "desc": "str \"\"",
+      "hex": "0000"
+    },
+    {
+      "desc": "str \"org.example\"",
+      "hex": "6f72672e6578616d706c650000"
+    },
+    {
+      "desc": "str \"a\\u0000b\"",
+      "hex": "6100ff620000"
+    },
+    {
+      "desc": "str \"é\"",
+      "hex": "c3a90000"
+    }
+  ],
+  "keys": {
+    "account(A)": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "chain(A, 3)": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100000003",
+    "idem_expiry(ms, scope, key)": "00000000000000056163637400006b0000",
+    "identity(iss, sub)": "68747470733a2f2f6973737565722e6578616d706c6500007375622d310000",
+    "invite_by_email(email, invite)": "626f62406578616d706c652e636f6d0000d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+    "log(S, 9)": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e0000000000000009",
+    "medge(O, M, 5)": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a13a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a00000005",
+    "ns_used(O, ns)": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a16f72672e6578616d706c652e64726976650000",
+    "objection(S, 4, 9, A)": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e000000040000000000000009a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "owner_chunk_del(ms, O, C)": "0000018bcfe56800a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+    "reservation_expiry(ms, id)": "0000018bcfe6b980725f414141414141414141414141414141414141414141410000",
+    "session_by_device(A, D, token_hash)": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+    "version(S, node_tag, 9, 2)": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a00000000000000090002"
+  },
+  "rows_cbor": {
+    "account": "af646b696e64676d616368696e65656f776e6572582002020202020202020202020202020202020202020202020202020202020202026669737375657260677375626a6563746065656d61696c6f6f7073406578616d706c652e636f6d6e656d61696c5f7665726966696564f464706c616e687374616e646172646a637265617465645f6d731b0000018bcfe5680066737461747573666163746976657272657365745f7265717565737465645f6d73f67272657365745f6566666563746976655f6d73f66e7072696f725f72657365745f6d73f66b6d61737465725f626c6f6240766d61737465725f626c6f625f757064617465645f6d73006e71756f74615f6f766572726964651a40000000",
+    "blob": "a26473697a651a00420422666f776e65727301",
+    "chain_state": "a3636c656e0264686561645820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c065737461746543010203",
+    "empty": "a0",
+    "idem": "a5687265715f686173685820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c06673746174757318c96c636f6e74656e745f74797065706170706c69636174696f6e2f6a736f6e64626f6479427b7d6561745f6d730e",
+    "identity": "a16a6163636f756e745f69645820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "invite": "ad6873706163655f6964505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e65656d61696c6f426f62404578616d706c652e636f6d68656d61696c5f6c636f626f62406578616d706c652e636f6d64726f6c65667772697465726c776974685f686973746f7279f56a657870697265735f6d7318646e73656c665f64656c697665726564f46673746174757368616363657074656467696e76697465725820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1696b657972696e675f6e026a616363657074616e6365a46372617741806a6163636f756e745f6964582002020202020202020202020202020202020202020202020202020202020202026e6163636f756e745f6b65795f69645820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c06b61636365707465645f6d7318326a73656e745f636f756e74016c6c6173745f73656e745f6d730a",
+    "log": "a564686561645820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c06c636f6d6d69747465645f6d73096a6163636f756e745f69645820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1696465766963655f696450d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d065626174636842a501",
+    "member": "a8646b696e64646c696e6b64726f6c65667265616465726c636865636b706f696e746572f4666b65795f6964f669696e68657269746564f5696578706972795f6d731a05265c006c7772697465725f6c696d6974f66761646465645f6e04",
+    "mstate": "a66a65646765735f686173685820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c068726563656976656419138868636f6d706c657465f4646c697665f46873706163655f6964505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e6a637265617465645f6d730d",
+    "ns_manifest": "a56a666574636865645f6d73016a617474656d70745f6d73016d6d616e69666573745f6a736f6e627b7d687665726966696564f56c6772616e745f7369675f6f6bf4",
+    "owner_chunk": "a66473697a651a000100106873706163655f6964505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e696e616d657370616365716f72672e6578616d706c652e64726976656677726974657258200202020202020202020202020202020202020202020202020202020202020202697374616765645f6d730c6664656c5f6d73f6",
+    "reservation": "a76873706163655f6964505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e656f776e65725820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1696e616d657370616365716f72672e6578616d706c652e647269766566777269746572582002020202020202020202020202020202020202020202020202020202020202026562797465731a4000000068636f6e73756d6564006a657870697265735f6d731a05265c00",
+    "session": "a76a73657373696f6e5f69647818735f414141414141414141414141414141414141414141416a6163636f756e745f69645820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1696465766963655f696450d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d06b73657373696f6e5f6b657958203a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a6a637265617465645f6d73016a657870697265735f6d731a0036ee8165656d61696c6d61406578616d706c652e636f6d",
+    "space": "a8696e616d657370616365716f72672e6578616d706c652e6472697665656f776e65725820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a166706172656e74f666726567696f6e6764656661756c7466737461747573666163746976656a637265617465645f6d73076a64656c657465645f6d73f6696d696e5f737569746501",
+    "space_head": "a6637365710a64686561645820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c06a6f6c646573745f736571016b6b657972696e675f6c656e036c6b657972696e675f6861736858203a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a6565706f636802",
+    "version": "a6646b696e6469746f6d6273746f6e656a76657273696f6e5f696458203a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a67706172656e7473825820c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c05820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a16b6d616e69666573745f6964f66c636f6d6d69747465645f6d730b6a73757065727365646564f5"
+  },
+  "tables": [
+    {
+      "id": 1,
+      "kind": "map",
+      "name": "account"
+    },
+    {
+      "id": 2,
+      "kind": "map",
+      "name": "identity"
+    },
+    {
+      "id": 3,
+      "kind": "map",
+      "name": "identity_reset"
+    },
+    {
+      "id": 4,
+      "kind": "map",
+      "name": "chain"
+    },
+    {
+      "id": 5,
+      "kind": "map",
+      "name": "chain_state"
+    },
+    {
+      "id": 6,
+      "kind": "map",
+      "name": "device_signin"
+    },
+    {
+      "id": 7,
+      "kind": "map",
+      "name": "email_index"
+    },
+    {
+      "id": 8,
+      "kind": "map",
+      "name": "enrollment"
+    },
+    {
+      "id": 9,
+      "kind": "map",
+      "name": "enrollment_by_account"
+    },
+    {
+      "id": 10,
+      "kind": "map",
+      "name": "pending_session"
+    },
+    {
+      "id": 11,
+      "kind": "map",
+      "name": "session"
+    },
+    {
+      "id": 12,
+      "kind": "map",
+      "name": "session_by_device"
+    },
+    {
+      "id": 13,
+      "kind": "map",
+      "name": "space"
+    },
+    {
+      "id": 14,
+      "kind": "map",
+      "name": "space_head"
+    },
+    {
+      "id": 15,
+      "kind": "map",
+      "name": "keyring"
+    },
+    {
+      "id": 16,
+      "kind": "map",
+      "name": "keyring_state"
+    },
+    {
+      "id": 17,
+      "kind": "map",
+      "name": "log"
+    },
+    {
+      "id": 18,
+      "kind": "map",
+      "name": "devseq"
+    },
+    {
+      "id": 19,
+      "kind": "map",
+      "name": "devbatch"
+    },
+    {
+      "id": 20,
+      "kind": "map",
+      "name": "member"
+    },
+    {
+      "id": 21,
+      "kind": "map",
+      "name": "account_space"
+    },
+    {
+      "id": 22,
+      "kind": "map",
+      "name": "space_child"
+    },
+    {
+      "id": 23,
+      "kind": "map",
+      "name": "space_by_owner"
+    },
+    {
+      "id": 24,
+      "kind": "map",
+      "name": "link_token"
+    },
+    {
+      "id": 25,
+      "kind": "map",
+      "name": "lease"
+    },
+    {
+      "id": 26,
+      "kind": "map",
+      "name": "position"
+    },
+    {
+      "id": 27,
+      "kind": "map",
+      "name": "checkpoint"
+    },
+    {
+      "id": 28,
+      "kind": "map",
+      "name": "objection"
+    },
+    {
+      "id": 29,
+      "kind": "map",
+      "name": "version"
+    },
+    {
+      "id": 30,
+      "kind": "map",
+      "name": "version_id"
+    },
+    {
+      "id": 31,
+      "kind": "map",
+      "name": "retention_cursor"
+    },
+    {
+      "id": 32,
+      "kind": "counter",
+      "name": "overquota_day"
+    },
+    {
+      "id": 33,
+      "kind": "map",
+      "name": "invite"
+    },
+    {
+      "id": 34,
+      "kind": "map",
+      "name": "invite_by_space"
+    },
+    {
+      "id": 35,
+      "kind": "map",
+      "name": "invite_by_email"
+    },
+    {
+      "id": 36,
+      "kind": "map",
+      "name": "blob"
+    },
+    {
+      "id": 37,
+      "kind": "map",
+      "name": "owner_chunk"
+    },
+    {
+      "id": 38,
+      "kind": "map",
+      "name": "chunk_owner"
+    },
+    {
+      "id": 39,
+      "kind": "counter",
+      "name": "chunk_ref"
+    },
+    {
+      "id": 40,
+      "kind": "map",
+      "name": "owner_chunk_staged"
+    },
+    {
+      "id": 41,
+      "kind": "map",
+      "name": "owner_chunk_del"
+    },
+    {
+      "id": 42,
+      "kind": "map",
+      "name": "space_chunk"
+    },
+    {
+      "id": 43,
+      "kind": "map",
+      "name": "chunk_space"
+    },
+    {
+      "id": 44,
+      "kind": "map",
+      "name": "mstate"
+    },
+    {
+      "id": 45,
+      "kind": "map",
+      "name": "mstate_pending"
+    },
+    {
+      "id": 46,
+      "kind": "counter",
+      "name": "mroot"
+    },
+    {
+      "id": 47,
+      "kind": "map",
+      "name": "medge"
+    },
+    {
+      "id": 48,
+      "kind": "counter",
+      "name": "medge_set"
+    },
+    {
+      "id": 49,
+      "kind": "counter",
+      "name": "space_manifest"
+    },
+    {
+      "id": 50,
+      "kind": "map",
+      "name": "manifest_space"
+    },
+    {
+      "id": 51,
+      "kind": "map",
+      "name": "manifest_drop"
+    },
+    {
+      "id": 52,
+      "kind": "map",
+      "name": "blob_delete"
+    },
+    {
+      "id": 53,
+      "kind": "map",
+      "name": "reservation"
+    },
+    {
+      "id": 54,
+      "kind": "map",
+      "name": "reservation_expiry"
+    },
+    {
+      "id": 55,
+      "kind": "counter",
+      "name": "ns_used"
+    },
+    {
+      "id": 56,
+      "kind": "counter",
+      "name": "ns_reserved"
+    },
+    {
+      "id": 57,
+      "kind": "counter",
+      "name": "acct_reserved"
+    },
+    {
+      "id": 58,
+      "kind": "counter",
+      "name": "writer_used"
+    },
+    {
+      "id": 59,
+      "kind": "counter",
+      "name": "writer_reserved"
+    },
+    {
+      "id": 60,
+      "kind": "map",
+      "name": "ns_manifest"
+    },
+    {
+      "id": 61,
+      "kind": "counter",
+      "name": "ns_spaces"
+    },
+    {
+      "id": 62,
+      "kind": "map",
+      "name": "idem"
+    },
+    {
+      "id": 63,
+      "kind": "map",
+      "name": "idem_expiry"
+    },
+    {
+      "id": 64,
+      "kind": "counter",
+      "name": "medge_rev"
+    },
+    {
+      "id": 65,
+      "kind": "map",
+      "name": "log_head"
+    }
+  ]
+}

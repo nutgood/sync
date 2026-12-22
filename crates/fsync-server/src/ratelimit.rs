@@ -1,0 +1,320 @@
+//! In-memory token buckets (server.md S-7.12).
+//!
+//! Buckets are keyed by principal: the account for Session calls (`a:<hex>`), the link
+//! token hash for Link calls (`l:<hex>`), the client IP otherwise (`p:<ip>`), plus the
+//! per-call buckets of the S-7.12 table. Time comes from the server [`Clock`], so tests
+//! that move the clock also refill buckets. Exceeding a bucket is `rate_limited` with
+//! `retry_after = ceil(seconds until one token)`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use fsync_proto::ErrorCode;
+
+use crate::clock::{Clock, Ms};
+use crate::config::RateLimitConfig;
+use crate::error::ApiError;
+
+/// A refill rate and a burst size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate {
+    /// Tokens per second.
+    pub per_sec: f64,
+    /// Bucket capacity.
+    pub burst: f64,
+}
+
+impl Rate {
+    pub const fn new(per_sec: f64, burst: f64) -> Self {
+        Rate { per_sec, burst }
+    }
+
+    /// `n` per `secs` seconds, burst `burst`.
+    pub fn per(n: f64, secs: f64, burst: f64) -> Self {
+        Rate {
+            per_sec: n / secs,
+            burst,
+        }
+    }
+}
+
+/// `POST /v1/recovery/master-blob` per account: 10/hour, burst 10.
+pub fn master_blob_rate() -> Rate {
+    Rate::per(10.0, 3600.0, 10.0)
+}
+/// `POST /v1/me/reset` per account: 5/day, burst 5.
+pub fn reset_rate() -> Rate {
+    Rate::per(5.0, 86_400.0, 5.0)
+}
+/// `POST /v1/enrollments` per identity: 10/hour, burst 10.
+pub fn enrollment_rate() -> Rate {
+    Rate::per(10.0, 3600.0, 10.0)
+}
+/// Invite send per invite: 1 per 60 s.
+pub fn invite_minute_rate() -> Rate {
+    Rate::per(1.0, 60.0, 1.0)
+}
+/// Invite send per invite: 5 per day.
+pub fn invite_day_rate() -> Rate {
+    Rate::per(5.0, 86_400.0, 5.0)
+}
+/// Realtime `LIVE` per connection per space: 50/s, burst 100 (excess dropped silently).
+pub fn live_rate() -> Rate {
+    Rate::new(50.0, 100.0)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    tokens: f64,
+    at_ms: Ms,
+    /// The rate the bucket was last charged at, so [`RateLimiter::sweep_idle`] can tell
+    /// whether it has refilled.
+    rate: Rate,
+}
+
+impl Bucket {
+    fn refill(&mut self, now: Ms, r: Rate) {
+        let dt = (now - self.at_ms).max(0) as f64 / 1000.0;
+        self.tokens = (self.tokens + dt * r.per_sec).min(r.burst);
+        self.at_ms = now.max(self.at_ms);
+    }
+
+    /// Seconds until `cost` tokens, rounded up (at least 1).
+    fn wait_secs(&self, r: Rate, cost: f64) -> u64 {
+        let missing = (cost - self.tokens).max(0.0);
+        if r.per_sec <= 0.0 {
+            return u64::MAX;
+        }
+        ((missing / r.per_sec).ceil() as u64).max(1)
+    }
+}
+
+/// The limiter. Disabled entirely when `rate_limit.enabled = false` (tests).
+pub struct RateLimiter {
+    enabled: bool,
+    account: Rate,
+    ip: Rate,
+    clock: Arc<dyn Clock>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+}
+
+impl RateLimiter {
+    pub fn new(cfg: &RateLimitConfig, clock: Arc<dyn Clock>) -> Self {
+        RateLimiter {
+            enabled: cfg.enabled,
+            account: Rate::new(
+                f64::from(cfg.per_account_rps),
+                f64::from(cfg.per_account_burst),
+            ),
+            ip: Rate::new(f64::from(cfg.per_ip_rps), f64::from(cfg.per_ip_burst)),
+            clock,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The per-account rate (all Session calls and realtime requests).
+    pub fn account_rate(&self) -> Rate {
+        self.account
+    }
+
+    /// The per-IP rate (Public, ID token and Link calls).
+    pub fn ip_rate(&self) -> Rate {
+        self.ip
+    }
+
+    /// Takes one token from every bucket, or none if any is empty (then `rate_limited`
+    /// with the longest wait).
+    pub fn check_many(&self, buckets: &[(&str, Rate)]) -> Result<(), ApiError> {
+        self.check_many_cost(buckets, 1.0)
+    }
+
+    /// Takes `cost` tokens from one bucket (capped at its burst, so any request can
+    /// eventually pass), or none (`rate_limited`). Used to charge large requests by size
+    /// (implementation note server-review-1, `POST /v1/keyring`).
+    pub fn check_cost(&self, key: &str, rate: Rate, cost: f64) -> Result<(), ApiError> {
+        self.check_many_cost(&[(key, rate)], cost.min(rate.burst).max(0.0))
+    }
+
+    fn check_many_cost(&self, buckets: &[(&str, Rate)], cost: f64) -> Result<(), ApiError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let now = self.clock.now_ms();
+        let mut g = match self.buckets.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut wait = 0u64;
+        let mut states = Vec::with_capacity(buckets.len());
+        for (k, r) in buckets {
+            let mut b = g.get(*k).copied().unwrap_or(Bucket {
+                tokens: r.burst,
+                at_ms: now,
+                rate: *r,
+            });
+            b.refill(now, *r);
+            b.rate = *r;
+            if b.tokens < cost {
+                wait = wait.max(b.wait_secs(*r, cost));
+            }
+            states.push(b);
+        }
+        if wait > 0 {
+            for ((k, _), b) in buckets.iter().zip(states) {
+                g.insert((*k).to_string(), b);
+            }
+            return Err(ApiError::new(ErrorCode::RateLimited).retry_after(wait));
+        }
+        for ((k, _), mut b) in buckets.iter().zip(states) {
+            b.tokens -= cost;
+            g.insert((*k).to_string(), b);
+        }
+        Ok(())
+    }
+
+    /// Takes one token from one bucket.
+    pub fn check(&self, key: &str, rate: Rate) -> Result<(), ApiError> {
+        self.check_many(&[(key, rate)])
+    }
+
+    /// Like [`check`](Self::check) but reports only whether a token was taken (LIVE
+    /// frames are dropped silently, S-11.4).
+    pub fn try_take(&self, key: &str, rate: Rate) -> bool {
+        self.check(key, rate).is_ok()
+    }
+
+    /// Drops buckets idle for more than an hour that have refilled completely
+    /// (housekeeping, S-12.1), so a dropped bucket is indistinguishable from a new one and
+    /// long-period limits (5/day) are not refilled early. Returns how many.
+    pub fn sweep_idle(&self) -> usize {
+        let now = self.clock.now_ms();
+        let mut g = match self.buckets.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let before = g.len();
+        g.retain(|_, b| {
+            if now - b.at_ms <= 3_600_000 {
+                return true;
+            }
+            let mut full = *b;
+            full.refill(now, b.rate);
+            full.tokens < b.rate.burst
+        });
+        before - g.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use std::time::Duration;
+
+    fn limiter(clock: Arc<ManualClock>) -> RateLimiter {
+        RateLimiter::new(&RateLimitConfig::default(), clock)
+    }
+
+    /// server.md S-7.12: a bucket allows `burst` calls, then `rate_limited` with
+    /// `retry_after = ceil(seconds until one token)`, and refills with the clock.
+    #[test]
+    fn burst_then_limited_then_refill() {
+        let clock = ManualClock::new(1_000_000);
+        let rl = limiter(clock.clone());
+        let r = Rate::per(10.0, 3600.0, 10.0);
+        for _ in 0..10 {
+            rl.check("a:x", r).unwrap();
+        }
+        let e = rl.check("a:x", r).unwrap_err();
+        assert_eq!(e.code(), &ErrorCode::RateLimited);
+        assert_eq!(e.problem().retry_after, Some(360));
+        clock.advance(Duration::from_secs(359));
+        assert!(rl.check("a:x", r).is_err());
+        clock.advance(Duration::from_secs(1));
+        rl.check("a:x", r).unwrap();
+        // Other keys are independent.
+        rl.check("a:y", r).unwrap();
+    }
+
+    /// DOS-2: a large request costs several tokens, capped at the burst so it can always
+    /// pass eventually.
+    #[test]
+    fn cost_is_charged_and_capped() {
+        let clock = ManualClock::new(0);
+        let rl = limiter(clock.clone());
+        let r = Rate::new(1.0, 10.0);
+        rl.check_cost("a:x", r, 6.0).unwrap();
+        let e = rl.check_cost("a:x", r, 6.0).unwrap_err();
+        assert_eq!(e.problem().retry_after, Some(2));
+        clock.advance(Duration::from_secs(2));
+        rl.check_cost("a:x", r, 6.0).unwrap();
+        clock.advance(Duration::from_secs(100));
+        rl.check_cost("a:x", r, 1_000.0).unwrap();
+        assert!(
+            rl.check("a:x", r).is_err(),
+            "the capped cost emptied the bucket"
+        );
+    }
+
+    /// server.md S-7.12: two buckets (invite send 1/60 s and 5/day) are all-or-nothing.
+    #[test]
+    fn check_many_all_or_nothing() {
+        let clock = ManualClock::new(0);
+        let rl = limiter(clock.clone());
+        let pair = [("i:m", invite_minute_rate()), ("i:d", invite_day_rate())];
+        rl.check_many(&pair).unwrap();
+        let e = rl.check_many(&pair).unwrap_err();
+        assert_eq!(e.problem().retry_after, Some(60));
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(60));
+            rl.check_many(&pair).unwrap();
+        }
+        clock.advance(Duration::from_secs(60));
+        // Day bucket now empty: wait is the day bucket's.
+        let e = rl.check_many(&pair).unwrap_err();
+        assert!(e.problem().retry_after.unwrap() > 60);
+    }
+
+    /// server.md S-7.12: disabled limiter never limits; idle buckets are swept.
+    #[test]
+    fn disabled_and_sweep() {
+        let clock = ManualClock::new(0);
+        let cfg = RateLimitConfig {
+            enabled: false,
+            ..RateLimitConfig::default()
+        };
+        let rl = RateLimiter::new(&cfg, clock.clone());
+        for _ in 0..1000 {
+            rl.check("p:1", Rate::new(1.0, 1.0)).unwrap();
+        }
+        let rl = limiter(clock.clone());
+        rl.check("p:1", Rate::new(1.0, 1.0)).unwrap();
+        clock.advance(Duration::from_secs(3601));
+        assert_eq!(rl.sweep_idle(), 1);
+        assert!(rl.try_take("p:1", live_rate()));
+    }
+
+    /// server.md S-7.12 / S-12.1: sweeping must not refill a long-period bucket early.
+    /// Regression: a drained 5/day reset bucket was dropped after 1 h idle.
+    #[test]
+    fn sweep_keeps_partially_empty_buckets() {
+        let clock = ManualClock::new(0);
+        let rl = limiter(clock.clone());
+        for _ in 0..5 {
+            rl.check("reset:x", reset_rate()).unwrap();
+        }
+        assert!(rl.check("reset:x", reset_rate()).is_err());
+        clock.advance(Duration::from_secs(7200));
+        assert_eq!(rl.sweep_idle(), 0);
+        // 2 h at 5/day is ~0.42 tokens: still limited.
+        assert!(rl.check("reset:x", reset_rate()).is_err());
+        // Once it has fully refilled (and is idle), it is dropped.
+        clock.advance(Duration::from_secs(2 * 86_400));
+        assert_eq!(rl.sweep_idle(), 1);
+        rl.check("reset:x", reset_rate()).unwrap();
+    }
+}

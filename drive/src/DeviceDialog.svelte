@@ -1,0 +1,97 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { Laptop, RefreshCw } from "@lucide/svelte";
+  import Modal from "./ui/Modal.svelte";
+  import Button from "./ui/Button.svelte";
+  import IconButton from "./ui/IconButton.svelte";
+  import CopyButton from "./ui/CopyButton.svelte";
+  import Spinner from "./ui/Spinner.svelte";
+  import Pairing from "./Pairing.svelte";
+  import { DialogTask } from "./dialogTask.svelte";
+  import { short } from "./common";
+  import { message } from "./bridge";
+  import type { Devices, PairRequest } from "./types";
+  import type { SheetProps } from "./content";
+
+  let { bridge, account, close, success, changed }: SheetProps & { account: string } = $props();
+  let devices = $state.raw<Devices>();
+  let revoke = $state.raw<Devices["known"][number]>();
+  const task = new DialogTask();
+  let generation = 0;
+
+  async function load() {
+    const current = ++generation;
+    const result = await bridge.call("devices");
+    if (current === generation) devices = result;
+  }
+
+  onMount(() => {
+    void task.run(load);
+    return bridge.on(e => {
+      if (e.type === "enrollment") void load().catch(err => task.error = message(err));
+    });
+  });
+
+  function approve({request, code, fingerprint}: PairRequest, yes: boolean) {
+    void task.run(async () => {
+      if (yes) await bridge.call("approve", {request, code, fingerprint});
+      else await bridge.call("decline", {request});
+      success(yes ? "Device approved" : "Request declined");
+      changed();
+      await load();
+    });
+  }
+
+  async function remove() {
+    if (!revoke) return;
+    try {
+      const {unrotated, incomplete} = await bridge.call("revoke", {device:revoke.id});
+      if (unrotated) task.error = "Device removed. Another key holder must update " + unrotated + " account key(s).";
+      else if (!incomplete) success("Device removed");
+    } finally {
+      revoke = undefined;
+      changed();
+      await load();
+    }
+  }
+</script>
+
+<Modal title="Devices" onClose={close} busy={task.busy} class="manage-dialog">
+  {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
+  {#if revoke}
+    <p>Remove <strong><bdi>{revoke.label}</bdi></strong> from your account? This device loses access to future updates. It may keep local copies and will need approval to rejoin.</p>
+    <div class="modal-actions">
+      <Button disabled={task.busy} onclick={() => revoke = undefined}>Cancel</Button>
+      <Button class="danger" disabled={task.busy} onclick={() => task.run(remove)}>Remove device</Button>
+    </div>
+  {:else}
+    <div class="section-line"><h3>Pairing requests</h3>
+      <IconButton label="Refresh devices" disabled={task.busy} onclick={() => task.run(load)}><RefreshCw size={16}/></IconButton>
+    </div>
+    {#if !devices && task.busy}<Spinner/>{/if}
+    {#if devices?.pending.length === 0}<p>Sign in on another device, then choose “Pair with another device”.</p>{/if}
+    {#each devices?.pending ?? [] as d (JSON.stringify([d.request, d.code, d.fingerprint]))}
+      <Pairing req={d} disabled={task.busy} act={approve}/>
+    {/each}
+    {#if devices?.revoking}
+      <div role="alert" class="notice error">
+        Some device removal steps are still pending. Sync will retry key updates. Check here again before relying on removal.
+      </div>
+    {/if}
+    <h3>Connected devices</h3>
+    {#each devices?.known ?? [] as d (d.id)}
+      <div class="activity-row">
+        <Laptop size={20}/><div class="grow"><strong><bdi>{d.label}</bdi></strong><p>{short(d.id)}</p></div>
+        {#if d.current}
+          <span class="muted">This device</span>
+        {:else}
+          <Button class="small red" disabled={task.busy} onclick={() => revoke = d}>Remove</Button>
+        {/if}
+      </div>
+    {/each}
+    <div class="vertical">
+      <h3>Account ID</h3><code class="verify-code">{account}</code>
+      <CopyButton text={account} label="Copy account ID"/>
+    </div>
+  {/if}
+</Modal>

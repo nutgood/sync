@@ -1,0 +1,979 @@
+//! Membership flows against the fake server (client.md C-14, C-18.4, C-18.9).
+
+use pollster::block_on;
+
+use crate::account::{AccountStatus, EnrollmentOutcome, KeyChoice};
+use crate::error::Error;
+use crate::invites::tests::{events, invitee, join, opts};
+use crate::objects::tests::setup;
+use crate::store::memory::MemoryStore;
+use crate::testing::flows::open;
+use crate::{
+    Delivery, Event, Host, LinkRights, MemberId, NodeKind, PutOptions, PutSource, Role, Sync,
+};
+
+fn promote_path(a: &Sync, s: crate::SpaceId, path: &str) -> crate::SpaceId {
+    let sp = block_on(a.space_by_id(s)).unwrap();
+    let n = block_on(sp.node(path)).unwrap().unwrap();
+    let c = block_on(crate::membership::promote::promote(&a.inner, s, n.id())).unwrap();
+    block_on(a.flush()).unwrap();
+    c
+}
+
+fn account_of(s: &Sync) -> crate::AccountId {
+    match s.account_status() {
+        AccountStatus::Ready { account_id, .. } => account_id,
+        x => panic!("{x:?}"),
+    }
+}
+
+/// client.md C-14.3 / C-18.9: removal entry plus one epoch with a new SEK, DK and mount
+/// key; the removed member loses the space (not listed, reads refused) but keeps what it
+/// had; the remaining members write under the new epoch.
+#[test]
+fn remove_member_rotates_epoch() {
+    let (srv, a, s) = setup("rm-a@example.org");
+    let (b, bs) = join(&srv, &a, &s, "rm-b@example.org");
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    let e0 = c.view().unwrap().state.current_epoch().unwrap();
+    let mount0 = c.view().unwrap().state.mount_public_at(u32::MAX).1;
+    block_on(s.remove_member(account_of(&b))).unwrap();
+    let v = c.view().unwrap();
+    assert_eq!(v.state.current_epoch(), Some(e0 + 1));
+    assert_ne!(
+        v.state.mount_public_at(u32::MAX).1,
+        mount0,
+        "new mount pair (C-22 SI-12)"
+    );
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+    let k0 = crate::keyring::keys::Deriver::new(&a.inner)
+        .epoch_keys(&s.id(), e0)
+        .unwrap();
+    let k1 = crate::keyring::keys::Deriver::new(&a.inner)
+        .epoch_keys(&s.id(), e0 + 1)
+        .unwrap();
+    assert!(!k0.dk.ct_eq(&k1.dk), "C-14.3: new DK");
+    block_on(s.put(
+        "/after",
+        PutSource::Bytes(b"secret".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    // The removed member: no longer listed, cannot fetch, cannot write.
+    block_on(b.flush()).unwrap();
+    let bc = b.inner.space_cell(&bs.id()).unwrap();
+    assert!(!bc.rec().followed);
+    assert!(block_on(bs.node("/after")).unwrap().is_none());
+    // Removing again, or the owner, fails.
+    assert!(block_on(s.remove_member(account_of(&b))).is_err());
+    assert!(matches!(
+        block_on(s.remove_member(account_of(&a))),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// Per-parent metadata stays on the mount and does not become visible at
+/// the shared root. Ordinary metadata still follows the node.
+#[test]
+fn promotion_keeps_parent_metadata_on_the_mount() {
+    use crate::MetaValue::{Bool, Text};
+    use crate::testing::{TestIdTokens, config, flows};
+
+    let srv = flows::server();
+    let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("parent@example.org"));
+    let mut cfg = config("laptop");
+    cfg.policy.mount_meta_prefix = Some("personal.".into());
+    let owner = block_on(Sync::open(cfg, host)).unwrap();
+    flows::signed_up(&owner);
+    let parent = block_on(owner.create_space("files")).unwrap();
+    block_on(parent.put(
+        "/photo",
+        PutSource::Bytes(b"test".to_vec()),
+        PutOptions {
+            meta: vec![
+                ("personal.star".into(), Bool(true)),
+                ("color".into(), Text("red".into())),
+            ],
+            ..PutOptions::default()
+        },
+    ))
+    .unwrap();
+    block_on(owner.flush()).unwrap();
+    let child = promote_path(&owner, parent.id(), "/photo");
+    let listing = block_on(parent.list("/")).unwrap();
+    assert_eq!(listing.len(), 1);
+    let mount = block_on(parent.node_by_id(listing[0].node_id))
+        .unwrap()
+        .unwrap();
+    let root = block_on(parent.node("/photo")).unwrap().unwrap();
+    assert_eq!(root.space().id(), child);
+    assert_eq!(
+        block_on(mount.meta().get("personal.star")).unwrap(),
+        Some(Bool(true))
+    );
+    assert_eq!(block_on(root.meta().get("personal.star")).unwrap(), None);
+    assert_eq!(block_on(mount.meta().get("color")).unwrap(), None);
+    assert_eq!(
+        block_on(root.meta().get("color")).unwrap(),
+        Some(Text("red".into()))
+    );
+}
+
+/// C-14.2 / C-11.5: sharing a folder promotes it to a mounted child space (genesis copying
+/// the parent's members as inherited, epoch 0 wrapped to the parent mount key, the seq-0
+/// checkpoint, version batches in the child, mount/moved/delete in the parent, one request).
+/// Paths through the mount reach the child; content stays readable; the invitee of the
+/// child reads only the child.
+#[test]
+fn promotion_and_mount_routing() {
+    let (srv, a, s) = setup("pr-a@example.org");
+    block_on(s.put(
+        "/photos/a.jpg",
+        PutSource::Bytes(b"A".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(s.put(
+        "/photos/sub/b.txt",
+        PutSource::Bytes(b"B".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(s.put(
+        "/other.txt",
+        PutSource::Bytes(b"O".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let photos = block_on(s.node("/photos")).unwrap().unwrap();
+    block_on(
+        photos
+            .meta()
+            .set("color", crate::MetaValue::Text("blue".into())),
+    )
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let inv = block_on(s.share(
+        "/photos",
+        opts("pr-b@example.org", true, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let child = inv.space_id;
+    assert_ne!(child, s.id());
+    // The parent lists a mount; paths cross it.
+    let ls = block_on(s.list("/")).unwrap();
+    let m = ls.iter().find(|e| e.name == "photos").unwrap();
+    assert_eq!(m.kind, NodeKind::Mount);
+    let n = block_on(s.node("/photos/sub/b.txt")).unwrap().unwrap();
+    assert_eq!(n.space().id(), child);
+    assert_eq!(block_on(n.read_all()).unwrap(), b"B");
+    let root = block_on(s.node("/photos")).unwrap().unwrap();
+    assert_eq!(root.id(), fsync_tree::ROOT);
+    assert_eq!(
+        block_on(root.meta().get("color")).unwrap(),
+        Some(crate::MetaValue::Text("blue".into()))
+    );
+    let cs = block_on(a.space_by_id(child)).unwrap();
+    assert_eq!(block_on(cs.info()).unwrap().name.as_deref(), Some("photos"));
+    assert_eq!(block_on(cs.list("/")).unwrap().len(), 2);
+    // Writes through the mount go to the child.
+    let w = block_on(s.put(
+        "/photos/new.txt",
+        PutSource::Bytes(b"N".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(w.space().id(), child);
+    block_on(a.flush()).unwrap();
+    // Every parent member is an inherited member of the child.
+    let cm = block_on(cs.members()).unwrap();
+    assert!(cm.iter().all(|m| m.inherited));
+    // A second device of the owner reads through the mount.
+    let a2 = crate::testing::flows::second_device(&srv, &a, "pr-a@example.org");
+    let s2 = block_on(a2.space("files")).unwrap();
+    let n2 = block_on(s2.node("/photos/a.jpg")).unwrap().unwrap();
+    assert_eq!(block_on(n2.read_all()).unwrap(), b"A");
+    // The invitee of the child: direct member of the child only.
+    let b = invitee(&srv, "pr-b@example.org", false);
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    block_on(b.flush()).unwrap();
+    let bs = block_on(b.space_by_id(child)).unwrap();
+    let nb = block_on(bs.node("/sub/b.txt")).unwrap().unwrap();
+    assert_eq!(block_on(nb.read_all()).unwrap(), b"B");
+    assert!(block_on(b.space_by_id(s.id())).is_err());
+    // Sharing the root of a space needs no promotion; promoting ROOT is refused.
+    assert!(
+        block_on(crate::membership::promote::promote(
+            &a.inner,
+            s.id(),
+            fsync_tree::ROOT
+        ))
+        .is_err()
+    );
+}
+
+/// C-14.6 / C-18: a read-only share link adds a link member with history to that space
+/// only; `open_link` (no account) verifies keyring and log with link auth, lists and
+/// reads; removing the link (C-14.3) rotates the epoch and the link stops working.
+#[test]
+fn share_link_read_only() {
+    let (srv, a, s) = setup("ln-a@example.org");
+    block_on(s.put(
+        "/pub/readme",
+        PutSource::Bytes(b"hello".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let root = block_on(s.node("/")).unwrap().unwrap();
+    let link = block_on(root.share_link(LinkRights::Read)).unwrap();
+    assert!(link.url.starts_with("https://sync.test/link/"));
+    assert_eq!(link.space_id, s.id());
+    let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone());
+    let ls = block_on(Sync::open_link(
+        crate::testing::config("viewer"),
+        host,
+        &link.url,
+    ))
+    .unwrap();
+    assert_eq!(ls.space_id(), s.id());
+    assert_eq!(block_on(ls.read_all("/pub/readme")).unwrap(), b"hello");
+    assert_eq!(block_on(ls.list("/pub")).unwrap().len(), 1);
+    // Later writes are visible after a sync.
+    block_on(s.put(
+        "/pub/two",
+        PutSource::Bytes(b"2".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    block_on(ls.sync()).unwrap();
+    assert_eq!(block_on(ls.read_all("/pub/two")).unwrap(), b"2");
+    // Remove the link.
+    let lm = block_on(s.members())
+        .unwrap()
+        .into_iter()
+        .find(|m| m.kind == crate::MemberKind::Link)
+        .unwrap();
+    block_on(s.remove_link(lm.member)).unwrap();
+    assert!(block_on(ls.sync()).is_err());
+    // Bad links.
+    let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone());
+    assert!(matches!(
+        block_on(Sync::open_link(
+            crate::testing::config("v2"),
+            host,
+            "https://sync.test/link/zz"
+        )),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// C-14.1 with mounted descendants, without history: the inherited adds in the child are
+/// followed by the child's own break epoch (new mount, bridge to the parent's previous
+/// mount key, parent wrap to the parent's new one), and both spaces get post-break
+/// checkpoints; inherited pre-break members keep reading the child's history.
+#[test]
+fn history_less_grant_with_descendant() {
+    let (srv, a, s) = setup("hd-a@example.org");
+    block_on(s.put(
+        "/box/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let child = promote_path(&a, s.id(), "/box");
+    let inv = block_on(s.share(
+        "/",
+        opts("hd-b@example.org", false, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let b = invitee(&srv, "hd-b@example.org", false);
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    block_on(a.flush()).unwrap();
+    block_on(a.flush()).unwrap();
+    let cc = a.inner.space_cell(&child).unwrap();
+    let cv = cc.view().unwrap();
+    let ce = cv.state.current_epoch().unwrap();
+    assert_eq!(ce, 1);
+    assert!(cv.state.is_history_break(1));
+    assert!(
+        cv.state
+            .member_at(cv.state.len(), &MemberId::from(account_of(&b)))
+            .is_some_and(|r| r.inherited)
+    );
+    // The owner (inherited in the child) still opens the child's epoch 0 via the bridge.
+    assert!(
+        crate::keyring::keys::Deriver::new(&a.inner)
+            .epoch_keys(&child, 0)
+            .is_some()
+    );
+    // The new member reads the child's current content (rewrapped, from its checkpoint)
+    // and not its history.
+    block_on(b.flush()).unwrap();
+    let bs = block_on(b.space_by_id(s.id())).unwrap();
+    let n = block_on(bs.node("/box/x")).unwrap().unwrap();
+    assert_eq!(block_on(n.read_all()).unwrap(), b"X");
+    assert!(
+        crate::keyring::keys::Deriver::new(&b.inner)
+            .epoch_keys(&child, 0)
+            .is_none()
+    );
+}
+
+/// C-14.3 for a removal with a descendant: the child gets the inherited removal and its own
+/// epoch wrapped to the parent's new mount key.
+#[test]
+fn removal_with_descendant() {
+    let (srv, a, s) = setup("rd-a@example.org");
+    block_on(s.put(
+        "/box/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let child = promote_path(&a, s.id(), "/box");
+    let (b, _bs) = join(&srv, &a, &s, "rd-b@example.org");
+    let cc = a.inner.space_cell(&child).unwrap();
+    let me = MemberId::from(account_of(&b));
+    assert!(
+        cc.view()
+            .unwrap()
+            .state
+            .member_at(u32::MAX, &me)
+            .is_some_and(|r| r.inherited)
+    );
+    block_on(s.remove_member(account_of(&b))).unwrap();
+    let v = cc.view().unwrap();
+    assert!(v.state.member_at(v.state.len(), &me).is_none());
+    let pv = a.inner.space_cell(&s.id()).unwrap().view().unwrap();
+    let pk = pv
+        .state
+        .mount_public_at(pv.state.len())
+        .0
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        v.state
+            .parent_mount_at(v.state.len())
+            .unwrap()
+            .mount_public
+            .0,
+        pk,
+        "C-8.5: the child wraps to the parent's new mount key"
+    );
+    // The owner still reads the child.
+    let n = block_on(a.space_by_id(child))
+        .and_then(|cs| block_on(cs.node("/x")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(block_on(n.read_all()).unwrap(), b"X");
+}
+
+/// spec 7.3 `member` change: an admin promotes a writer to admin (propagated to the
+/// inherited copies); the new admin can invite.
+#[test]
+fn set_role_admin() {
+    let (srv, a, s) = setup("sr-a@example.org");
+    let (b, bs) = join(&srv, &a, &s, "sr-b@example.org");
+    assert!(block_on(bs.share("/", opts("x@example.org", true, Delivery::Instance))).is_err());
+    block_on(s.set_role(account_of(&b), Role::Admin)).unwrap();
+    block_on(b.flush()).unwrap();
+    block_on(bs.share("/", opts("x@example.org", true, Delivery::Instance))).unwrap();
+    assert!(matches!(
+        block_on(s.set_role(account_of(&b), Role::Owner)),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// C-14.4 / C-18.9: revoking a device removes it from the chain, rotates every key it held
+/// that this device holds (the primary first, with the `rewraps` of own keys), replaces the
+/// master blob, appends `account-key` entries and, as admin, rotates the epoch; the revoked
+/// device cannot open a session; the master key still recovers the new primary.
+#[test]
+fn device_revocation() {
+    let (srv, a, s) = setup("dv-a@example.org");
+    let master = {
+        // `setup` confirmed the ceremony; re-issue to know the text.
+        let c = block_on(a.recovery().replace_master_key()).unwrap();
+        let groups: Vec<String> = crate::account::master_groups(&c.text)
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        let ans: Vec<(u8, String)> = c
+            .ask_groups
+            .iter()
+            .map(|i| (*i, groups[usize::from(*i) - 1].clone()))
+            .collect();
+        block_on(a.confirm_master_key(&ans)).unwrap();
+        c.text.clone()
+    };
+    let phone = crate::testing::flows::second_device(&srv, &a, "dv-a@example.org");
+    // A tablet with its own recoverable key (so the primary rotation needs rewraps).
+    let tablet = open(&srv, &MemoryStore::new(), "dv-a@example.org", "tablet");
+    let pe = block_on(tablet.request_enrollment(KeyChoice::Own)).unwrap();
+    block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Own)).unwrap();
+    assert!(matches!(
+        block_on(tablet.await_enrollment()).unwrap(),
+        EnrollmentOutcome::Approved { .. }
+    ));
+    let phone_id = match phone.account_status() {
+        AccountStatus::Ready { device_id, .. } => device_id,
+        _ => panic!(),
+    };
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    let e0 = c.view().unwrap().state.current_epoch().unwrap();
+    let out = block_on(a.devices().revoke(phone_id)).unwrap();
+    assert!(out.unrotated.is_empty());
+    let chain = block_on(crate::account::onboard::own_chain(&a.inner)).unwrap();
+    assert!(!chain.device_current(&phone_id));
+    let pk = chain.primary_key_id();
+    assert_eq!(chain.current_generation(&pk).unwrap().generation, 1);
+    // account-key entry and an epoch rotation in the space.
+    let v = c.view().unwrap();
+    assert_eq!(v.state.current_epoch(), Some(e0 + 1));
+    let me = MemberId::from(account_of(&a));
+    assert_eq!(v.state.key_at(v.state.len(), &me), Some((pk, 1)));
+    // The space still works for this device.
+    block_on(s.put(
+        "/after",
+        PutSource::Bytes(b"z".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    // The revoked device can no longer open a session.
+    phone.inner.api.sessions.invalidate();
+    assert!(block_on(phone.me()).is_err());
+    let mut events = phone.events();
+    assert!(block_on(phone.devices().removed()).unwrap());
+    assert_eq!(block_on(events.next()), Some(Event::DeviceRemoved));
+    assert_eq!(phone.account_status(), AccountStatus::NoAccount);
+    assert!(block_on(phone.devices().removed()).unwrap());
+    assert!(!block_on(a.devices().removed()).unwrap());
+    // Recovery with the master key reaches the rotated primary (new blob).
+    let r = open(&srv, &MemoryStore::new(), "dv-a@example.org", "rescue");
+    let rec = block_on(r.recover(&master)).unwrap();
+    assert!(rec.other_devices.iter().any(|d| d.label == "tablet"));
+    let _ = tablet;
+    // Revoking oneself is refused.
+    let mine = match a.account_status() {
+        AccountStatus::Ready { device_id, .. } => device_id,
+        _ => panic!(),
+    };
+    assert!(matches!(
+        block_on(a.devices().revoke(mine)),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// C-18.4 step 7: completing a recovery removes the chosen devices, rotates their keys and
+/// issues a new master key (a new ceremony).
+#[test]
+fn recovery_complete() {
+    let srv = crate::testing::flows::server();
+    let a = open(&srv, &MemoryStore::new(), "rc-a@example.org", "laptop");
+    let text = crate::testing::flows::signed_up(&a);
+    let s = block_on(a.create_space("files")).unwrap();
+    block_on(a.flush()).unwrap();
+    let r = open(&srv, &MemoryStore::new(), "rc-a@example.org", "new");
+    let rec = block_on(r.recover(&text)).unwrap();
+    assert_eq!(rec.other_devices.len(), 1);
+    let ceremony = block_on(rec.complete(&r, Vec::new())).unwrap();
+    assert!(ceremony.text.starts_with("FSMK1-"));
+    assert_ne!(ceremony.text, text);
+    let chain = block_on(crate::account::onboard::own_chain(&r.inner)).unwrap();
+    assert_eq!(
+        chain
+            .devices()
+            .filter(|d| chain.device_current(&d.device_id))
+            .count(),
+        1
+    );
+    // The recovered device still reads the space (account-key entry, epoch rotation).
+    let groups: Vec<String> = crate::account::master_groups(&ceremony.text)
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    let ans: Vec<(u8, String)> = ceremony
+        .ask_groups
+        .iter()
+        .map(|i| (*i, groups[usize::from(*i) - 1].clone()))
+        .collect();
+    block_on(r.confirm_master_key(&ans)).unwrap();
+    block_on(r.flush()).unwrap();
+    let rs = block_on(r.space_by_id(s.id())).unwrap();
+    block_on(rs.put("/x", PutSource::Bytes(b"x".to_vec()), PutOptions::default())).unwrap();
+    block_on(r.flush()).unwrap();
+    assert_eq!(
+        block_on(block_on(rs.node("/x")).unwrap().unwrap().read_all()).unwrap(),
+        b"x"
+    );
+}
+
+/// C-14.4 step 5: an admin that verifies another member's `account-key` entry rotates the
+/// epoch within 60 s.
+#[test]
+fn admin_rotates_after_account_key() {
+    let (srv, a, s) = setup("ak-a@example.org");
+    let (b, _bs) = join(&srv, &a, &s, "ak-b@example.org");
+    // Bob gets a second device and revokes it: his primary rotates, an account-key entry
+    // lands in the space (Bob is not admin, so no epoch from him).
+    let b2 = crate::testing::flows::second_device(&srv, &b, "ak-b@example.org");
+    let d2 = match b2.account_status() {
+        AccountStatus::Ready { device_id, .. } => device_id,
+        _ => panic!(),
+    };
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    block_on(a.flush()).unwrap();
+    let e0 = c.view().unwrap().state.current_epoch().unwrap();
+    block_on(b.devices().revoke(d2)).unwrap();
+    block_on(a.flush()).unwrap();
+    assert!(!rotation_rows(&a).is_empty());
+    srv.clock.advance(61_000);
+    block_on(crate::membership::run_rotations(&a.inner)).unwrap();
+    assert_eq!(c.view().unwrap().state.current_epoch(), Some(e0 + 1));
+    // Bob still reads with his new key generation.
+    block_on(s.put("/y", PutSource::Bytes(b"y".to_vec()), PutOptions::default())).unwrap();
+    block_on(a.flush()).unwrap();
+    block_on(b.flush()).unwrap();
+    let bs = block_on(b.space_by_id(s.id())).unwrap();
+    let n = block_on(bs.node("/y")).unwrap().unwrap();
+    assert_eq!(block_on(n.read_all()).unwrap(), b"y");
+    let _ = events;
+    let _ = Event::MasterBlobFetched;
+}
+
+/// C-14.5 regression: an admin that does not yet know a mounted descendant sends a
+/// membership change omitting it; the server rejects it with `invalid_request`; the client
+/// refreshes the space list and the rebuilt request includes the descendant.
+#[test]
+fn omitted_descendant_is_added_on_retry() {
+    let (srv, a, s) = setup("om-a@example.org");
+    block_on(s.put(
+        "/box/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let (b, bs) = join(&srv, &a, &s, "om-b@example.org");
+    let (c, _cs) = join(&srv, &a, &s, "om-c@example.org");
+    block_on(s.set_role(account_of(&b), Role::Admin)).unwrap();
+    block_on(b.flush()).unwrap();
+    let child = promote_path(&a, s.id(), "/box");
+    assert!(
+        b.inner.space_cell(&child).is_none(),
+        "the admin has not learned the descendant yet"
+    );
+    let cm = MemberId::from(account_of(&c));
+    block_on(bs.set_role(account_of(&c), Role::Reader)).unwrap();
+    let cc = b.inner.space_cell(&child).expect("learned by the retry");
+    let v = cc.view().unwrap();
+    let r = v.state.member_at(v.state.len(), &cm).unwrap();
+    assert!(r.inherited);
+    assert_eq!(r.role, Role::Reader);
+}
+
+/// C-14.5: a faulted descendant is not silently left out (the server would reject the
+/// request); the change fails early naming it.
+#[test]
+fn faulted_descendant_fails_early() {
+    let (srv, a, s) = setup("fd-a@example.org");
+    block_on(s.put(
+        "/box/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let (b, _bs) = join(&srv, &a, &s, "fd-b@example.org");
+    let child = promote_path(&a, s.id(), "/box");
+    let cc = a.inner.space_cell(&child).unwrap();
+    block_on(crate::log::fault_space(
+        &a.inner,
+        &cc,
+        crate::error::TamperReport::space(child, crate::error::TamperCheck::ServerResponse, "test"),
+    ))
+    .unwrap();
+    let r = block_on(s.remove_member(account_of(&b)));
+    assert!(
+        matches!(r, Err(Error::SpaceFaulted(x)) if x == child),
+        "{r:?}"
+    );
+}
+
+/// Spec 7.2: demoting an admin drops the checkpoint role (implied by admin, not chosen);
+/// a reader never holds it, in the space and in its inherited copies.
+#[test]
+fn demoted_admin_loses_checkpointer() {
+    let (srv, a, s) = setup("dm-a@example.org");
+    block_on(s.put(
+        "/box/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let (b, _bs) = join(&srv, &a, &s, "dm-b@example.org");
+    let child = promote_path(&a, s.id(), "/box");
+    let bm = MemberId::from(account_of(&b));
+    block_on(s.set_role(account_of(&b), Role::Admin)).unwrap();
+    let pc = a.inner.space_cell(&s.id()).unwrap();
+    let cc = a.inner.space_cell(&child).unwrap();
+    let ck = |c: &std::rc::Rc<crate::inner::SpaceCell>| {
+        let v = c.view().unwrap();
+        v.state.is_checkpointer_at(v.state.len(), &bm)
+    };
+    assert!(ck(&pc) && ck(&cc));
+    block_on(s.set_role(account_of(&b), Role::Writer)).unwrap();
+    assert!(
+        !ck(&pc) && !ck(&cc),
+        "demoted admin keeps no implied checkpoint role"
+    );
+    block_on(s.set_role(account_of(&b), Role::Admin)).unwrap();
+    block_on(s.set_role(account_of(&b), Role::Reader)).unwrap();
+    assert!(!ck(&pc) && !ck(&cc), "a reader is never a checkpointer");
+}
+
+/// Pending C-14.4 step 5 rotations (durable `meta` rows, Implementation note client-21).
+fn rotation_rows(s: &Sync) -> Vec<(Vec<u8>, Vec<u8>)> {
+    block_on(s.inner.db.scan_prefix(
+        crate::store::table::META,
+        crate::store::meta_key::ROTATION_PREFIX,
+    ))
+    .unwrap()
+}
+
+fn revoke_duty(s: &Sync) -> Option<crate::store::RevokeDuty> {
+    block_on(s.inner.db.get_rec(
+        crate::store::table::META,
+        crate::store::meta_key::REVOKE_DUTY,
+    ))
+    .unwrap()
+}
+
+fn device_of(s: &Sync) -> crate::DeviceId {
+    match s.account_status() {
+        AccountStatus::Ready { device_id, .. } => device_id,
+        x => panic!("{x:?}"),
+    }
+}
+
+fn unavailable() -> crate::host::HttpResponse {
+    let p = fsync_proto::Problem::new(fsync_proto::ErrorCode::Unavailable, "x");
+    crate::host::HttpResponse {
+        status: p.status,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&p).unwrap(),
+    }
+}
+
+/// ROB-1 regression (C-14.4 steps 2–4, spec 4.2 "Removing a device MUST rotate every account
+/// key it held", spec 13.3): a revocation whose keyring append fails after the chain
+/// entries landed is durable and is finished by `periodic()`: the space ends up naming the
+/// new key generation with a new epoch, and the duty is gone.
+#[test]
+fn revocation_resumes_after_failure() {
+    let (srv, a, s) = setup("rr-a@example.org");
+    let phone = crate::testing::flows::second_device(&srv, &a, "rr-a@example.org");
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    let e0 = c.view().unwrap().state.current_epoch().unwrap();
+    srv.set_intercept(|req| {
+        (req.method == crate::host::Method::Post && req.url.ends_with("/v1/keyring"))
+            .then(unavailable)
+    });
+    assert!(block_on(a.devices().revoke(device_of(&phone))).is_err());
+    let chain = block_on(crate::account::onboard::own_chain(&a.inner)).unwrap();
+    let pk = chain.primary_key_id();
+    assert_eq!(chain.current_generation(&pk).unwrap().generation, 1);
+    let me = MemberId::from(account_of(&a));
+    let v = c.view().unwrap();
+    assert_eq!(v.state.key_at(v.state.len(), &me), Some((pk, 0)));
+    assert!(
+        revoke_duty(&a).is_some(),
+        "the unfinished revocation is durable"
+    );
+    // Still failing: the duty survives a periodic run.
+    block_on(crate::sync_loop::periodic(&a.inner)).unwrap();
+    assert!(revoke_duty(&a).is_some());
+    srv.set_intercept(|_| None);
+    block_on(crate::sync_loop::periodic(&a.inner)).unwrap();
+    let v = c.view().unwrap();
+    assert_eq!(v.state.key_at(v.state.len(), &me), Some((pk, 1)));
+    assert_eq!(v.state.current_epoch(), Some(e0 + 1));
+    assert!(revoke_duty(&a).is_none());
+    // Calling revoke again is a no-op that succeeds.
+    assert!(
+        block_on(a.devices().revoke(device_of(&phone)))
+            .unwrap()
+            .unrotated
+            .is_empty()
+    );
+    assert_eq!(c.view().unwrap().state.current_epoch(), Some(e0 + 1));
+}
+
+/// SEC-3 regression (C-14.4 step 4 "for every space whose membership names a rotated key",
+/// spec 7.3): a space of the account in another application's namespace, not followed by
+/// the revoking client, also gets the `account-key` entry and (as admin) the epoch rotation.
+#[test]
+fn revocation_reaches_unfollowed_spaces() {
+    let (srv, a, s) = setup("ru-a@example.org");
+    // A tablet of another application (namespace) creates a space there.
+    let mut cfg = crate::testing::config("tablet");
+    cfg.namespace = "org.example.other".into();
+    let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone())
+        .with_id_tokens(crate::testing::TestIdTokens::new("ru-a@example.org"));
+    let tablet = block_on(Sync::open(cfg, host)).unwrap();
+    let pe = block_on(tablet.request_enrollment(KeyChoice::Primary)).unwrap();
+    block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Primary)).unwrap();
+    assert!(matches!(
+        block_on(tablet.await_enrollment()).unwrap(),
+        EnrollmentOutcome::Approved { .. }
+    ));
+    let other = block_on(tablet.create_space("notes")).unwrap();
+    block_on(other.put("/n", PutSource::Bytes(b"n".to_vec()), PutOptions::default())).unwrap();
+    block_on(tablet.flush()).unwrap();
+    let phone = crate::testing::flows::second_device(&srv, &a, "ru-a@example.org");
+    block_on(a.flush()).unwrap();
+    assert!(a.inner.space_cell(&other.id()).is_none(), "not followed");
+    let to = tablet.inner.space_cell(&other.id()).unwrap();
+    let e0 = to.view().unwrap().state.current_epoch().unwrap();
+    block_on(a.devices().revoke(device_of(&phone))).unwrap();
+    let chain = block_on(crate::account::onboard::own_chain(&a.inner)).unwrap();
+    let pk = chain.primary_key_id();
+    let me = MemberId::from(account_of(&a));
+    for c in [
+        a.inner.space_cell(&s.id()).unwrap(),
+        a.inner.space_cell(&other.id()).unwrap(),
+    ] {
+        let v = c.view().unwrap();
+        assert_eq!(v.state.key_at(v.state.len(), &me), Some((pk, 1)));
+        assert_eq!(
+            v.state.min_chain_len(&account_of(&a), v.state.len()),
+            chain.len()
+        );
+    }
+    assert!(!a.inner.space_cell(&other.id()).unwrap().rec().followed);
+    block_on(tablet.flush()).unwrap();
+    assert_eq!(to.view().unwrap().state.current_epoch(), Some(e0 + 1));
+    let ts = block_on(tablet.space_by_id(other.id())).unwrap();
+    block_on(ts.put("/m", PutSource::Bytes(b"m".to_vec()), PutOptions::default())).unwrap();
+    block_on(tablet.flush()).unwrap();
+}
+
+/// SEC-5 regression (C-14.4 step 5, spec 7.3 "An admin SHOULD rotate the epoch promptly"):
+/// the rotation owed after another member's `account-key` entry is a durable row written
+/// with the entry's verification; a transient failure keeps it, and it is deleted once the
+/// rotation lands.
+#[test]
+fn admin_rotation_survives_failure() {
+    let (srv, a, s) = setup("af-a@example.org");
+    let (b, _bs) = join(&srv, &a, &s, "af-b@example.org");
+    let b2 = crate::testing::flows::second_device(&srv, &b, "af-b@example.org");
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    block_on(a.flush()).unwrap();
+    let e0 = c.view().unwrap().state.current_epoch().unwrap();
+    block_on(b.devices().revoke(device_of(&b2))).unwrap();
+    block_on(a.flush()).unwrap();
+    assert_eq!(rotation_rows(&a).len(), 1);
+    srv.clock.advance(61_000);
+    srv.set_intercept(|req| {
+        (req.method == crate::host::Method::Post && req.url.ends_with("/v1/keyring"))
+            .then(unavailable)
+    });
+    block_on(crate::membership::run_rotations(&a.inner)).unwrap();
+    assert_eq!(rotation_rows(&a).len(), 1, "kept after a transient failure");
+    assert_eq!(c.view().unwrap().state.current_epoch(), Some(e0));
+    srv.set_intercept(|_| None);
+    block_on(crate::membership::run_rotations(&a.inner)).unwrap();
+    assert_eq!(c.view().unwrap().state.current_epoch(), Some(e0 + 1));
+    assert!(rotation_rows(&a).is_empty());
+}
+
+/// SPEC-1 regression (server.md S-10.5.4 "at most 10,000 (client repeats)", spec 7.3 "The
+/// keyring is never truncated"; server-review-1 16 MiB early stop): with one entry per
+/// served page, short responses the client cannot tell from the end, every keyring and
+/// chain fetch spans many responses until an empty one; a page that ends inside a removal
+/// run (its epoch on the next page) is not reported as tamper, and a fresh device verifies
+/// the whole keyring.
+#[test]
+fn keyring_and_chain_served_in_pages() {
+    let srv = crate::testing::flows::server();
+    srv.state.borrow_mut().page_max = 1;
+    let a = open(&srv, &MemoryStore::new(), "pg-a@example.org", "laptop");
+    crate::testing::flows::signed_up(&a);
+    let s = block_on(a.create_space("files")).unwrap();
+    block_on(a.flush()).unwrap();
+    let (b, _bs) = join(&srv, &a, &s, "pg-b@example.org");
+    block_on(s.remove_member(account_of(&b))).unwrap();
+    let c = a.inner.space_cell(&s.id()).unwrap();
+    assert!(!c.is_faulted());
+    let n = c.rec().keyring_n;
+    assert!(n >= 4);
+    // A fresh device of the same account reads the chain and keyring page by page.
+    let a2 = crate::testing::flows::second_device(&srv, &a, "pg-a@example.org");
+    let c2 = a2.inner.space_cell(&s.id()).unwrap();
+    assert!(!c2.is_faulted(), "{:?}", c2.rec().fault_report());
+    assert_eq!(c2.rec().keyring_n, n);
+    let keyring_gets = srv
+        .state
+        .borrow()
+        .log
+        .iter()
+        .filter(|(m, p)| *m == crate::host::Method::Get && p.ends_with("/keyring"))
+        .count();
+    assert!(keyring_gets as i64 > n, "one request per served entry");
+}
+
+/// SPEC-2 regression (API "Pagination": "`next` is present when more remain; pass it as
+/// `after`"): an admin's invite list longer than the server's default page (100) is read
+/// whole.
+#[test]
+fn invite_list_is_paged() {
+    let (srv, _a, s) = setup("il-a@example.org");
+    srv.state.borrow_mut().list_max = 40;
+    for i in 0..105 {
+        block_on(s.share(
+            "/",
+            crate::invites::tests::opts(
+                &format!("il-{i}@example.org"),
+                true,
+                Delivery::SelfDelivered,
+            ),
+        ))
+        .unwrap();
+    }
+    let before = srv.state.borrow().log.len();
+    assert_eq!(block_on(s.invites()).unwrap().len(), 105);
+    let lists = srv.state.borrow().log[before..]
+        .iter()
+        .filter(|(_, p)| p.ends_with("/invites"))
+        .count();
+    assert_eq!(lists, 3, "three pages of at most 40");
+}
+
+#[test]
+fn share_promotes_pending_contents_and_recopies_only_active_local_links() {
+    let (srv, sync, space) = setup("links@example.org");
+    let folder = block_on(space.mkdir("/team")).unwrap();
+    let file = block_on(folder.create_file(
+        "item",
+        PutSource::Bytes(b"new".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(file.write(PutSource::Bytes(b"latest".to_vec()), PutOptions::default())).unwrap();
+    let first = block_on(folder.create_saved_link(LinkRights::Read)).unwrap();
+    assert!(!format!("{first:?}").contains('#'));
+    let mount = block_on(space.directory()).unwrap();
+    let m = block_on(mount.children(fsync_tree::ROOT, None, 2))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(m.mount, Some(first.space_id));
+    let second = block_on(
+        block_on(space.node_by_id(m.id))
+            .unwrap()
+            .unwrap()
+            .share_link(LinkRights::Read),
+    )
+    .unwrap();
+    assert_eq!(second.space_id, first.space_id);
+    assert_ne!(second.member, first.member);
+    let child = block_on(sync.space_by_id(first.space_id)).unwrap();
+    assert_eq!(
+        block_on(child.saved_link(first.member)).unwrap().as_ref(),
+        Some(&first)
+    );
+    assert!(block_on(child.saved_link(second.member)).unwrap().is_none());
+    let open = |url: &str| {
+        block_on(Sync::open_link(
+            crate::testing::config("viewer"),
+            Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone()),
+            url,
+        ))
+    };
+    let viewer = open(&first.url).unwrap();
+    assert_eq!(block_on(viewer.read_all("/item")).unwrap(), b"latest");
+    block_on(child.remove_link(first.member)).unwrap();
+    assert!(block_on(child.saved_link(first.member)).unwrap().is_none());
+    assert!(block_on(viewer.sync()).is_err());
+    assert_eq!(
+        block_on(open(&second.url).unwrap().read_all("/item")).unwrap(),
+        b"latest"
+    );
+}
+
+/// A permanent-looking denial may have happened after other updates committed.
+/// It must be reported and must not erase the durable step-4 retry.
+#[test]
+fn denied_space_update_leaves_removal_pending() {
+    let (srv, a, s) = setup("revoke-denied@example.org");
+    let phone = crate::testing::flows::second_device(&srv, &a, "revoke-denied@example.org");
+    let cell = a.inner.space_cell(&s.id()).unwrap();
+    let epoch = cell.view().unwrap().state.current_epoch().unwrap();
+    srv.set_intercept(|req| {
+        (req.method == crate::host::Method::Post && req.url.ends_with("/v1/keyring")).then(|| {
+            let p = crate::Problem::new(crate::ProtoErrorCode::NotAdmin, "access denied");
+            crate::host::HttpResponse {
+                status: p.status,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&p).unwrap(),
+            }
+        })
+    });
+    let result = block_on(a.devices().revoke(device_of(&phone))).unwrap();
+    assert_eq!(result.incomplete_spaces, vec![s.id()]);
+    assert!(block_on(a.devices().revocation_pending()).unwrap());
+    block_on(a.flush()).unwrap();
+    assert!(block_on(a.devices().revocation_pending()).unwrap());
+    srv.set_intercept(|_| None);
+    block_on(a.flush()).unwrap();
+    assert!(!block_on(a.devices().revocation_pending()).unwrap());
+    assert_eq!(cell.view().unwrap().state.current_epoch(), Some(epoch + 1));
+}
+
+#[test]
+fn unverified_removal_requests_a_lock_without_wiping_a_valid_device() {
+    use crate::testing::{config, flows};
+
+    struct Expired;
+    impl crate::IdTokenSource for Expired {
+        async fn id_token(&self, _: bool) -> Result<String, crate::HostError> {
+            panic!("an inconclusive removal check should not trigger a deferrable login");
+        }
+        async fn session_id_token(&self) -> Result<Option<String>, crate::HostError> {
+            Ok(None)
+        }
+    }
+
+    let server = flows::server();
+    let store = MemoryStore::new();
+    let email = "reauth@example.org";
+    let current = open(&server, &store, email, "tablet");
+    flows::signed_up(&current);
+    let id = current.account_status();
+    drop(current);
+    let host =
+        Host::new(server.clone(), store.clone(), server.clock.clone()).with_id_tokens(Expired);
+    let client = block_on(Sync::open(config("tablet"), host)).unwrap();
+    let mut events = client.events();
+    block_on(crate::account::onboard::check_removed(&client.inner)).unwrap();
+    assert_eq!(
+        block_on(events.next()),
+        Some(Event::DeviceVerificationRequired)
+    );
+    assert_eq!(client.account_status(), id);
+    drop(client);
+    let reopened = open(&server, &store, email, "tablet");
+    assert!(!block_on(reopened.devices().removed()).unwrap());
+    assert_eq!(reopened.account_status(), id);
+}

@@ -1,0 +1,225 @@
+{
+  "cpu": "AMD Ryzen 9 9950X",
+  "date_utc": "2026-12-22",
+  "build": "release",
+  "runs": [
+    {
+      "shape": "drive",
+      "nodes": 1000000,
+      "folders": 79928,
+      "files": 920064,
+      "documents": 0,
+      "mounts": 8,
+      "target": 4096,
+      "verified": true,
+      "node_entries": 1000000,
+      "listing_entries": 969802,
+      "root_hash": "0ecf6337f528be76fd2c9edf4f2f645ca74789b0094583b24d1666c974c54b2a",
+      "by_map": {
+        "node": {
+          "pages": 71870,
+          "entries": 999993,
+          "pages_shrunk": 69027,
+          "v1_sealed_bytes": 293242588,
+          "compact_sealed_bytes": 257544860
+        },
+        "listing": {
+          "pages": 13121,
+          "entries": 969721,
+          "pages_shrunk": 13121,
+          "v1_sealed_bytes": 54735890,
+          "compact_sealed_bytes": 29487794
+        },
+        "mixed": {
+          "pages": 1,
+          "entries": 88,
+          "pages_shrunk": 1,
+          "v1_sealed_bytes": 6162,
+          "compact_sealed_bytes": 4114
+        },
+        "branch": {
+          "pages": 3264,
+          "entries": 88255,
+          "pages_shrunk": 1191,
+          "v1_sealed_bytes": 13533152,
+          "compact_sealed_bytes": 13113696
+        }
+      },
+      "total": {
+        "pages": 88256,
+        "entries": 2058057,
+        "pages_shrunk": 83340,
+        "v1_sealed_bytes": 361517792,
+        "compact_sealed_bytes": 300150464
+      },
+      "saved_bytes_per_node": 61.367328,
+      "elapsed_secs": 0.77251669
+    },
+    {
+      "shape": "drive",
+      "nodes": 1000000000,
+      "folders": 80002118,
+      "files": 919989748,
+      "documents": 0,
+      "mounts": 8134,
+      "target": 4096,
+      "verified": true,
+      "node_entries": 1000000000,
+      "listing_entries": 970005141,
+      "root_hash": "3f1d0d48fc7b904f5ae50047fba9aa7916724a74a91067e48559440430b7d747",
+      "by_map": {
+        "node": {
+          "pages": 72086632,
+          "entries": 999999997,
+          "pages_shrunk": 68920888,
+          "v1_sealed_bytes": 293226954256,
+          "compact_sealed_bytes": 261059047696
+        },
+        "listing": {
+          "pages": 13125178,
+          "entries": 970005060,
+          "pages_shrunk": 13125178,
+          "v1_sealed_bytes": 54760153044,
+          "compact_sealed_bytes": 29388062964
+        },
+        "mixed": {
+          "pages": 1,
+          "entries": 84,
+          "pages_shrunk": 1,
+          "v1_sealed_bytes": 5394,
+          "compact_sealed_bytes": 3346
+        },
+        "branch": {
+          "pages": 3261116,
+          "entries": 88472926,
+          "pages_shrunk": 1546661,
+          "v1_sealed_bytes": 13561183800,
+          "compact_sealed_bytes": 13054159928
+        }
+      },
+      "total": {
+        "pages": 88472927,
+        "entries": 2058478067,
+        "pages_shrunk": 83592728,
+        "v1_sealed_bytes": 361548296494,
+        "compact_sealed_bytes": 303501273934
+      },
+      "saved_bytes_per_node": 58.04702256,
+      "elapsed_secs": 789.407308906,
+      "process": {
+        "threads": 24,
+        "rss_kib": 43451332,
+        "wall_sec": 790.07
+      }
+    },
+    {
+      "shape": "music",
+      "nodes": 1000000,
+      "folders": 92070,
+      "files": 907060,
+      "documents": 870,
+      "mounts": 0,
+      "target": 4096,
+      "verified": true,
+      "node_entries": 1000000,
+      "listing_entries": 999999,
+      "root_hash": "bc6c9f9ff24f1cad80ef250bd147cff69705dd640a252a921dd2224bc9e96f4a",
+      "by_map": {
+        "node": {
+          "pages": 96916,
+          "entries": 999993,
+          "pages_shrunk": 96878,
+          "v1_sealed_bytes": 389882152,
+          "compact_sealed_bytes": 302553832
+        },
+        "listing": {
+          "pages": 15600,
+          "entries": 999917,
+          "pages_shrunk": 15600,
+          "v1_sealed_bytes": 64782560,
+          "compact_sealed_bytes": 39021024
+        },
+        "mixed": {
+          "pages": 1,
+          "entries": 89,
+          "pages_shrunk": 1,
+          "v1_sealed_bytes": 8210,
+          "compact_sealed_bytes": 5394
+        },
+        "branch": {
+          "pages": 4336,
+          "entries": 116852,
+          "pages_shrunk": 1319,
+          "v1_sealed_bytes": 17992576,
+          "compact_sealed_bytes": 17627840
+        }
+      },
+      "total": {
+        "pages": 116853,
+        "entries": 2116851,
+        "pages_shrunk": 113798,
+        "v1_sealed_bytes": 472665498,
+        "compact_sealed_bytes": 359208090
+      },
+      "saved_bytes_per_node": 113.457408,
+      "elapsed_secs": 1.036318895
+    },
+    {
+      "shape": "music",
+      "nodes": 1000000000,
+      "folders": 92218578,
+      "files": 906910790,
+      "documents": 870632,
+      "mounts": 0,
+      "target": 4096,
+      "verified": true,
+      "node_entries": 1000000000,
+      "listing_entries": 999999999,
+      "root_hash": "3e49ad79b6a990f963f5aadeaa4c56613052ee87cb5199bb72157fb4bf8a7fdc",
+      "by_map": {
+        "node": {
+          "pages": 97913255,
+          "entries": 999999997,
+          "pages_shrunk": 97889124,
+          "v1_sealed_bytes": 394345732734,
+          "compact_sealed_bytes": 305705767614
+        },
+        "listing": {
+          "pages": 15561985,
+          "entries": 999999965,
+          "pages_shrunk": 15561984,
+          "v1_sealed_bytes": 64860839922,
+          "compact_sealed_bytes": 38907291698
+        },
+        "mixed": {
+          "pages": 1,
+          "entries": 37,
+          "pages_shrunk": 1,
+          "v1_sealed_bytes": 3218,
+          "compact_sealed_bytes": 2194
+        },
+        "branch": {
+          "pages": 4350303,
+          "entries": 117825543,
+          "pages_shrunk": 1865879,
+          "v1_sealed_bytes": 18135609006,
+          "compact_sealed_bytes": 17630121838
+        }
+      },
+      "total": {
+        "pages": 117825544,
+        "entries": 2117825542,
+        "pages_shrunk": 115316988,
+        "v1_sealed_bytes": 477342184880,
+        "compact_sealed_bytes": 362243183344
+      },
+      "saved_bytes_per_node": 115.099001536,
+      "elapsed_secs": 1251.432162121,
+      "process": {
+        "threads": 24,
+        "rss_kib": 52539708,
+        "wall_sec": 1253.018
+      }
+    }
+  ]
+}

@@ -1,0 +1,359 @@
+//! Local DDL, introspection and identifier quoting. Identifiers used in SQL
+//! always come from SQLite's own catalogue, never directly from an event.
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Error, Result,
+    model::{Atom, Key},
+    sql::Engine,
+};
+
+/// Merge policy for a non-key column. Keys always identify a row.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Merge {
+    /// Multi-value register. Keep concurrent alternatives until resolved.
+    #[default]
+    Register,
+    /// Add the difference to the observed integer. Concurrent deltas sum.
+    Counter,
+    /// Observed-remove set. SQL sees a sorted JSON array of unique strings.
+    Set,
+    /// An independent Loro text document. SQL sees ordinary TEXT.
+    Text,
+}
+
+/// One exception to the default per-column register policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// Exact table name.
+    pub table: String,
+    /// Exact non-key column name.
+    pub column: String,
+    /// Reconciliation policy.
+    pub merge: Merge,
+}
+
+/// An application-supplied, versioned SQLite schema. Supply the same schema
+/// locally on every device. Space members cannot install SQL on your behalf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schema {
+    /// Independent schema generation, starting at 1.
+    pub version: u32,
+    /// Local CREATE TABLE, INDEX, VIEW and TRIGGER statements.
+    pub ddl: String,
+    /// Overrides of the default register policy.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+}
+
+impl Schema {
+    /// First generation of a database.
+    pub fn new(ddl: impl Into<String>) -> Self {
+        Self {
+            version: 1,
+            ddl: ddl.into(),
+            rules: vec![],
+        }
+    }
+    /// A new generation has its own event stream. Previous versions remain readable.
+    pub fn version(mut self, version: u32) -> Self {
+        self.version = version;
+        self
+    }
+    /// Select a non-default column policy.
+    pub fn column(mut self, table: &str, column: &str, merge: Merge) -> Self {
+        self.rules.push(Rule {
+            table: table.into(),
+            column: column.into(),
+            merge,
+        });
+        self
+    }
+    /// Stable fingerprint of the local contract. Whitespace surrounding the
+    /// script and the order of merge rules do not affect the fingerprint.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut schema = self.clone();
+        schema.ddl = schema.ddl.trim().to_owned();
+        schema
+            .rules
+            .sort_by(|a, b| (&a.table, &a.column).cmp(&(&b.table, &b.column)));
+        let bytes = serde_json::to_vec(&schema).expect("schema is JSON-serializable");
+        blake3::derive_key("org.fsync/sqlite/schema/v1", &bytes)
+    }
+    /// Compile in a private in-memory SQLite database, validate merge policies
+    /// and enumerate the replicated tables. This never opens a remote schema.
+    pub fn inspect(&self) -> Result<Vec<Table>> {
+        Ok(Layout::compile(self)?.tables)
+    }
+}
+
+/// A persisted, writable SQLite column. Generated columns are recomputed locally.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Column {
+    /// Name, in SQLite declaration order.
+    pub name: String,
+    /// Type as declared, possibly empty.
+    pub datatype: String,
+    /// One-based position in the primary key, or 0 for other columns.
+    pub key: usize,
+    /// Declared NOT NULL or part of a sync key.
+    pub required: bool,
+    /// Effective merge policy.
+    pub merge: Merge,
+}
+
+/// A synchronized base table. Views are queried normally through SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Table {
+    /// SQLite table name.
+    pub name: String,
+    /// Replicated columns, including a leading rowid for a keyless table.
+    pub columns: Vec<Column>,
+    /// True for tables whose logical identity is their SQLite rowid.
+    pub implicit: bool,
+    /// A single INTEGER PRIMARY KEY that aliases SQLite's rowid.
+    pub integer_key: bool,
+    /// SQLite allocates this table's integer key using sqlite_sequence.
+    pub autoincrement: bool,
+}
+
+pub(crate) fn ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+impl Table {
+    pub(crate) fn key_indices(&self) -> Vec<usize> {
+        let mut indices = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.key > 0)
+            .map(|(i, c)| (c.key, i))
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        indices.into_iter().map(|(_, i)| i).collect()
+    }
+    pub(crate) fn key(&self, index: usize, row: &[Atom]) -> Result<Key> {
+        if self.columns.len() != row.len() {
+            return Err(Error::InvalidChange);
+        }
+        let values = self
+            .key_indices()
+            .into_iter()
+            .map(|i| row[i].clone())
+            .collect::<Vec<_>>();
+        if values.contains(&Atom::Null) {
+            return Err(Error::Key(format!(
+                "Every key column of {} must be non-null",
+                self.name
+            )));
+        }
+        Ok(Key {
+            table: index,
+            values,
+        })
+    }
+    pub(crate) fn names(&self) -> String {
+        self.columns
+            .iter()
+            .map(|c| ident(&c.name))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    pub(crate) fn insert_sql(&self) -> String {
+        let values = vec!["?"; self.columns.len()].join(",");
+        format!(
+            "INSERT OR ABORT INTO {} ({}) VALUES ({values})",
+            ident(&self.name),
+            self.names()
+        )
+    }
+    pub(crate) fn predicate(&self) -> String {
+        self.key_indices()
+            .into_iter()
+            .map(|i| format!("{} IS ?", ident(&self.columns[i].name)))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+}
+
+pub(crate) struct Layout {
+    pub schema: Schema,
+    pub hash: [u8; 32],
+    pub tables: Vec<Table>,
+}
+
+impl Layout {
+    pub(crate) fn compile(schema: &Schema) -> Result<Self> {
+        if schema.ddl.len() > 256 * 1024
+            || schema.version == 0
+            || schema.ddl.contains('\0')
+            || schema.rules.len() > 4096
+        {
+            return Err(Error::Schema(
+                "Invalid schema version, length or rule count".into(),
+            ));
+        }
+        let db = Engine::new(&schema.ddl)?;
+        let tables = inspect(&db.conn, schema)?;
+        Ok(Self {
+            schema: schema.clone(),
+            hash: schema.fingerprint(),
+            tables,
+        })
+    }
+    pub(crate) fn table(&self, name: &str) -> Result<(usize, &Table)> {
+        self.tables
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.name == name)
+            .ok_or_else(|| Error::Key(format!("Unknown table {name}")))
+    }
+}
+
+fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
+    let mut rules = BTreeMap::new();
+    for rule in &schema.rules {
+        if rules
+            .insert((rule.table.clone(), rule.column.clone()), rule.merge)
+            .is_some()
+        {
+            return Err(Error::Schema(format!(
+                "Duplicate merge rule for {}.{}",
+                rule.table, rule.column
+            )));
+        }
+    }
+    let mut stmt=conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name COLLATE BINARY")?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if names.is_empty() || names.len() > 256 {
+        return Err(Error::Schema(
+            "Define between one and 256 base tables".into(),
+        ));
+    }
+    let mut tables = Vec::new();
+    for name in names {
+        let mut info = conn.prepare(
+            "SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo(?) ORDER BY cid",
+        )?;
+        let mut columns = Vec::new();
+        let mut used = BTreeSet::new();
+        let mut rows = info.query([&name])?;
+        while let Some(row) = rows.next()? {
+            let field: String = row.get(0)?;
+            used.insert(field.to_ascii_lowercase());
+            let hidden: i64 = row.get(4)?;
+            if hidden != 0 {
+                continue;
+            }
+            let key = row.get::<_, u32>(3)? as usize;
+            let merge = rules
+                .remove(&(name.clone(), field.clone()))
+                .unwrap_or_default();
+            if key != 0 && merge != Merge::Register {
+                return Err(Error::Schema(format!(
+                    "A primary key cannot have a merge rule ({name}.{field})"
+                )));
+            }
+            let datatype: String = row.get(1)?;
+            validate_affinity(&name, &field, &datatype, merge)?;
+            columns.push(Column {
+                name: field,
+                datatype,
+                key,
+                required: key != 0 || row.get(2)?,
+                merge,
+            });
+        }
+        let implicit = !columns.iter().any(|c| c.key != 0);
+        if implicit {
+            let alias = ["rowid", "_rowid_", "oid"]
+                .into_iter()
+                .find(|a| !used.contains(*a))
+                .ok_or_else(|| {
+                    Error::Schema(format!(
+                        "{name} needs a primary key because it shadows every rowid alias"
+                    ))
+                })?;
+            columns.insert(
+                0,
+                Column {
+                    name: alias.into(),
+                    datatype: "INTEGER".into(),
+                    key: 1,
+                    required: true,
+                    merge: Merge::Register,
+                },
+            );
+        }
+        let key = columns.iter().filter(|c| c.key != 0).collect::<Vec<_>>();
+        let integer_key = !implicit
+            && key.len() == 1
+            && key[0].datatype.eq_ignore_ascii_case("INTEGER")
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?) WHERE origin='pk')",
+                [&name],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let autoincrement = integer_key
+            && conn
+                .column_metadata(Some("main"), name.as_str(), key[0].name.as_str())?
+                .4;
+        let table = Table {
+            name,
+            columns,
+            implicit,
+            integer_key,
+            autoincrement,
+        };
+        let nonempty: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {})", ident(&table.name)),
+            [],
+            |r| r.get(0),
+        )?;
+        if nonempty {
+            return Err(Error::Schema(
+                "Seed data belongs in a transaction after creation".into(),
+            ));
+        }
+        conn.prepare(&table.insert_sql())?;
+        tables.push(table);
+    }
+    if let Some(((table, column), _)) = rules.first_key_value() {
+        return Err(Error::Schema(format!(
+            "Unknown or generated column {table}.{column}"
+        )));
+    }
+    conn.prepare("PRAGMA foreign_key_check")?
+        .query([])?
+        .next()?;
+    Ok(tables)
+}
+
+/// A merge can change the shape of text ("a1" + "1b" -> "1"). Do not let
+/// SQLite's numeric coercion turn a valid collaborative value into another type.
+fn validate_affinity(table: &str, field: &str, datatype: &str, merge: Merge) -> Result<()> {
+    let ty = datatype.to_ascii_uppercase();
+    // SQLite checks INT before TEXT, then BLOB, then REAL, then NUMERIC.
+    let integer = ty.contains("INT");
+    let text = !integer && ["CHAR", "CLOB", "TEXT"].iter().any(|s| ty.contains(s));
+    let binary = !integer && !text && (ty.is_empty() || ty.contains("BLOB"));
+    let real =
+        !integer && !text && !binary && ["REAL", "FLOA", "DOUB"].iter().any(|s| ty.contains(s));
+    let required = match merge {
+        Merge::Text | Merge::Set if !text && !binary => "TEXT",
+        Merge::Counter if text || real => "INTEGER",
+        _ => return Ok(()),
+    };
+    Err(Error::Schema(format!(
+        "Use {required} for {table}.{field}. Its declared type may coerce merged values."
+    )))
+}

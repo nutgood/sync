@@ -1,0 +1,187 @@
+import { onMount } from "svelte";
+import { online } from "svelte/reactivity/window";
+import { message, OfflineError } from "./bridge";
+import { browse, type Location, type View, titles } from "./model";
+import type { Session } from "./session";
+import { ROOT, type Folder, type Item, type Offline, type Space, type SyncStatus, type Usage } from "./types";
+
+// One instance per unlocked session. URLs and history carry only a page index.
+// All decrypted labels and the search term live in memory.
+export class DriveState {
+  loc = $state.raw<Location>({view:"drive",path:[]});
+  query = $state("");
+  drawer = $state(false);
+  spaces = $state.raw(new Map<string,Space>());
+  entries = $state.raw<Item[]>();
+  private workerStatus = $state.raw<SyncStatus | null>(null);
+  // A cached success from the worker can outlive a browser disconnect.
+  // The browser can report a disconnect, but only the worker knows if sync works.
+  status = $derived(this.workerStatus && online.current===false
+    ? {...this.workerStatus, online:false, realtime:false} : this.workerStatus);
+  usage = $state.raw<Usage>();
+  offline = $state.raw<Offline>();
+  error = $state("");
+  // A later successful sync can clear its own outage notice. User operations
+  // and verification failures still need attention after reconnecting.
+  syncWarning = $state("");
+  reading = $state("");
+  checking = $state(false);
+  pairing = $state(false);
+  invitation = $state(false);
+  paused = $state(false);
+  linkError = $state("");
+  linkOffline = $state(false);
+  progress = $state.raw({done:0,total:0});
+  private tick = $state(0);
+  private pages: Location[] = [];
+  private index = 0;
+
+  constructor(private readonly session: Session) {
+    const {bridge,viewer,home} = session;
+    if (session.join) this.loc = {view:"shared",path:[]};
+    this.pages = [this.loc];
+
+    const searchAll = $derived(!!this.query.trim() && !viewer);
+    $effect(() => {
+      void this.loc;
+      void searchAll;
+      this.entries = undefined;
+      this.offline = undefined;
+      this.reading = "";
+    });
+    $effect(() => {
+      const loc = this.loc;
+      const all = searchAll;
+      void this.tick;
+      let cancelled = false;
+      void (async () => {
+        try {
+          const data = await bridge.call("spaces");
+          if (cancelled) return;
+          const map = new Map(data.spaces.map(s => [s.id,s]));
+          this.spaces = map;
+          this.workerStatus = data.status;
+          const offline = !viewer && loc.view === "offline" && !loc.path.length && !all
+            ? await bridge.call("offline") : undefined;
+          const entries = offline ? offline.items.flatMap(({entry, space}) => {
+            if (!entry) return [];
+            const homeRoot = space === home && entry.id === ROOT;
+            return [{...entry, space, homeRoot, name:homeRoot ? titles.drive : entry.name}];
+          }) : await browse(bridge,map,home,loc,viewer,all ? "*" : "");
+          if (cancelled) return;
+          this.offline = offline;
+          this.entries = entries;
+          this.reading = "";
+        } catch (err) {
+          if (!cancelled) { this.reading = message(err); this.entries = undefined; }
+        }
+      })();
+      return () => { cancelled = true; };
+    });
+    $effect(() => {
+      if (viewer) return;
+      void this.tick;
+      let active = true;
+      const timer = setTimeout(() => {
+        void bridge.call("usage").then(result => { if (active) this.usage = result; }).catch(() => {});
+      },450);
+      return () => { active = false; clearTimeout(timer); };
+    });
+
+    onMount(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const off = bridge.on(e => {
+        switch (e.type) {
+          case "changed": case "invitations":
+            if (e.type === "invitations") this.invitation = true;
+            timer ??= setTimeout(() => { timer = undefined; this.changed(); },250);
+            break;
+          case "paused": case "reauth": this.paused = true; break;
+          case "resumed":
+            this.paused = false;
+            this.error = "";
+            void this.sync();
+            break;
+          case "status":
+            this.workerStatus = e.status;
+            if (e.status.online) this.syncWarning = "";
+            break;
+          case "alert": this.error = e.message; break;
+          case "enrollment": this.pairing = true; break;
+          case "progress": this.progress = e; break;
+        }
+      });
+      history.replaceState({page:0},"","/");
+      const back = (e: PopStateEvent) => {
+        this.index = e.state?.page ?? 0;
+        this.loc = this.pages[this.index] ?? this.pages[0];
+        this.query = ""; this.drawer = false;
+      };
+      const visible = () => {
+        // Stop polling after a denial. A retry must be deliberate.
+        if (!this.linkError && document.visibilityState === "visible") void this.sync();
+      };
+      // Read-only link sessions don't receive account WebSocket events.
+      const poll = viewer ? setInterval(visible,5_000) : undefined;
+      addEventListener("popstate",back);
+      addEventListener("online",visible);
+      document.addEventListener("visibilitychange",visible);
+      return () => {
+        off();
+        clearTimeout(timer);
+        clearInterval(poll);
+        removeEventListener("popstate",back);
+        removeEventListener("online",visible);
+        document.removeEventListener("visibilitychange",visible);
+      };
+    });
+  }
+
+  here = $derived.by(() => {
+    const {viewer,home} = this.session;
+    return this.loc.path.at(-1) ?? {space:home,node:ROOT,name:viewer ? this.spaces.get(home)?.root?.name || "Shared files" : titles.drive};
+  });
+  current = $derived(this.spaces.get(this.here.space));
+  files = $derived.by(() => {
+    const q = this.query.trim().normalize().toLocaleLowerCase();
+    return q ? this.entries?.filter(f => f.name.normalize().toLocaleLowerCase().includes(q)) : this.entries;
+  });
+
+  go(view: View, path: Folder[] = []) {
+    const current = {view,path};
+    this.pages.splice(++this.index,Infinity,current);
+    history.pushState({page:this.index},"","/");
+    this.loc = current;
+    this.query = "";
+    this.drawer = false;
+  }
+  changed() { this.tick++; }
+
+  async sync() {
+    if (this.checking || this.paused) return;
+    this.checking = true;
+    try {
+      const result = await this.session.bridge.call("sync");
+      this.linkOffline = !!result?.offline;
+      // A failed refresh may preserve an already visible preview. It must
+      // never bring the preview back after the server has denied access.
+      if (!this.linkOffline) {
+        this.linkError = "";
+        this.syncWarning = "";
+      }
+    } catch (err) {
+      if (this.session.viewer) {
+        this.linkOffline = false;
+        this.linkError = message(err);
+      } else if (!this.paused) {
+        if (err instanceof OfflineError) this.syncWarning = err.message;
+        else this.error = message(err);
+      }
+    } finally {
+      // Retry local reads even if the network is down. A link that could not
+      // refresh can still show the last verified listing.
+      if (!this.session.viewer || (!this.linkOffline && !this.linkError)) this.changed();
+      this.checking = false;
+    }
+  }
+}

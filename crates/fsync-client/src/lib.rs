@@ -1,0 +1,2175 @@
+//! Sync portable client core (`docs/impl/decisions/client.md`).
+//!
+//! A single-threaded, sans-IO-style engine: the host supplies HTTP and realtime transports,
+//! the local store, the clock and ID tokens ([`Host`], client.md C-2); the core never spawns
+//! tasks and exposes futures. [`Sync::run`] is the background loop (C-15).
+//!
+//! The host interface and local store schema (C-2, C-5), accounts and chains (C-6),
+//! sessions (C-7), keyrings and epoch keys (C-8), log verification, op application and
+//! batch signing (C-9), objects (C-10), the tree, paths and mounts (C-11), checkpoints
+//! (C-12), invitations (C-13), membership changes and share links (C-14), the sync loop
+//! (C-15), the outbox (C-16) and retries (C-17).
+#![forbid(unsafe_code)]
+#![allow(async_fn_in_trait)]
+#![warn(missing_docs)]
+
+mod account;
+pub mod api;
+pub mod blobs;
+mod checkpoint;
+#[cfg(test)]
+mod checkpoint_tests;
+mod config;
+mod directory;
+pub mod document;
+mod error;
+mod events;
+mod host;
+mod inner;
+mod invites;
+mod keyring;
+pub mod live;
+mod log;
+pub mod machine;
+mod membership;
+mod meta;
+pub mod metadata;
+mod objects;
+mod outbox;
+mod pins;
+mod retry;
+mod session;
+pub mod store;
+pub mod streams;
+mod sync_loop;
+mod tree;
+mod versions;
+pub mod views;
+
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod vectors;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests;
+
+use std::rc::Rc;
+
+pub use fsync_proto::api::{
+    InvitePublic, Me, MyInvite, NamespaceInfo, ResetInfo, SpaceUsage, Usage,
+};
+pub use fsync_proto::ids::{
+    AccountId, ChunkId, DeviceId, InviteId, KeyId, ManifestId, MemberId, NodeId, SpaceId, VersionId,
+};
+pub use fsync_proto::keyring::{MemberKind, Role};
+pub use fsync_proto::{ErrorCode as ProtoErrorCode, Problem};
+use futures::future::LocalBoxFuture;
+
+pub use account::{
+    AccountStatus, DeviceInfo, EnrollmentOutcome, EnrollmentRequest, KeyChoice, MasterKeyCeremony,
+    PendingEnrollment, Recovery, RevokeOutcome, SignUpOutcome, pairing_fingerprint, safety_number,
+};
+pub use config::{AutoComplete, Follow, SyncConfig, SyncPolicy};
+pub use directory::{Directory, NodeInfo};
+pub use error::{Error, TamperCheck, TamperReport};
+pub use events::{Event, EventStream, NewAccountWarning, Status};
+pub use host::{
+    BlobKind, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse, IdTokenSource,
+    LocalStore, Method, RealtimeConnection, StoreError, TableId, Transport, TransportError,
+    WriteBatch, WriteOp,
+};
+pub use inner::SpaceStatus;
+pub use live::{LiveOp, LiveOps, LiveUpdate, Presence};
+pub use meta::MetaValue;
+pub use outbox::PendingWrite;
+pub use pins::{PinInfo, PinState, PinStatus, StreamPin};
+pub use store::memory::MemoryStore;
+
+use crate::inner::{Inner, SpaceCell};
+use crate::store::{put_rec, space_name_key, table};
+
+/// Shorthand for the futures the API returns.
+pub type LocalFuture<'a, T> = LocalBoxFuture<'a, T>;
+
+/// The client (C-3.1). Cheap to clone; `!Send`.
+#[derive(Clone)]
+pub struct Sync {
+    inner: Rc<Inner>,
+}
+
+impl core::fmt::Debug for Sync {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sync")
+            .field("instance", &self.inner.config.instance)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Space metadata (C-3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceInfo {
+    /// Space.
+    pub space_id: SpaceId,
+    /// Namespace.
+    pub namespace: String,
+    /// Name (root `fsync.space.name`), when known.
+    pub name: Option<String>,
+    /// Owner.
+    pub owner: AccountId,
+    /// Parent space.
+    pub parent: Option<SpaceId>,
+    /// This account's role.
+    pub role: Role,
+    /// Checkpoint role.
+    pub checkpointer: bool,
+    /// Verified seq.
+    pub seq: u64,
+    /// Verified keyring index.
+    pub keyring_n: u32,
+    /// Fault, if any.
+    pub fault: Option<TamperReport>,
+}
+
+/// A member of a space (C-3.5 `Space::members`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// Member ID (account or link).
+    pub member: MemberId,
+    /// Kind.
+    pub kind: MemberKind,
+    /// Role.
+    pub role: Role,
+    /// Inherited from the parent space.
+    pub inherited: bool,
+    /// Checkpoint role.
+    pub checkpointer: bool,
+    /// Safety number with this account (persons and machines, C-6.6).
+    pub safety_number: Option<String>,
+}
+
+/// A checkpoint as listed by the server (C-3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointInfo {
+    /// Keyring index of the checkpoint entry.
+    pub keyring_n: u32,
+    /// Seq.
+    pub seq: u64,
+    /// Signed at (ms).
+    pub signed_at_ms: u64,
+    /// Number of objections.
+    pub objections: usize,
+}
+
+/// Admin view of an invitation (C-3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteAdminView {
+    /// Invitation.
+    pub invite_id: InviteId,
+    /// Invited address.
+    pub email: String,
+    /// Role.
+    pub role: Role,
+    /// With history.
+    pub with_history: bool,
+    /// Status (`pending`, `accepted`, ...).
+    pub status: String,
+    /// Whether this device holds a wrap of the MAC key (C-23.7).
+    pub completable_here: bool,
+}
+
+/// Kind of a tree node (C-3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    /// Folder.
+    Folder,
+    /// File.
+    File,
+    /// Document.
+    Document,
+    /// Mount of a child space.
+    Mount,
+    /// A kind this client does not know.
+    Other(u64),
+}
+
+/// A directory entry (C-3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Node.
+    pub node_id: NodeId,
+    /// Name.
+    pub name: String,
+    /// Kind.
+    pub kind: NodeKind,
+    /// Deleted.
+    pub deleted: bool,
+}
+
+/// Data for `put`/`write` (C-3.5).
+pub enum PutSource {
+    /// In memory.
+    Bytes(Vec<u8>),
+    /// Streamed.
+    Reader(Box<dyn ByteSource>),
+}
+
+impl core::fmt::Debug for PutSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PutSource::Bytes(b) => write!(f, "PutSource::Bytes({} bytes)", b.len()),
+            PutSource::Reader(_) => write!(f, "PutSource::Reader"),
+        }
+    }
+}
+
+/// Options of `put`/`write` (C-3.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutOptions {
+    /// Metadata fields set in the same batch.
+    pub meta: Vec<(String, MetaValue)>,
+    /// Media type (default `application/octet-stream`).
+    pub media_type: Option<String>,
+    /// Modification time (default: now).
+    pub mtime_ms: Option<u64>,
+}
+
+/// A version (C-3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionInfo {
+    /// Version.
+    pub id: VersionId,
+    /// Parents.
+    pub parents: Vec<VersionId>,
+    /// Seq; `None` while local.
+    pub seq: Option<u64>,
+    /// Author account.
+    pub author: AccountId,
+    /// Author device.
+    pub device: DeviceId,
+    /// Kind.
+    pub kind: VersionKind,
+    /// Whether it is a current head.
+    pub is_head: bool,
+}
+
+/// Kind of a version (C-3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionKind {
+    /// Content.
+    Content {
+        /// Size.
+        size: u64,
+        /// Media type.
+        media_type: String,
+        /// Name.
+        name: String,
+        /// Modification time.
+        mtime_ms: u64,
+    },
+    /// Tombstone.
+    Tombstone,
+    /// Moved to another space.
+    Moved {
+        /// Destination.
+        to: SpaceId,
+    },
+}
+
+/// Invitation delivery (C-3.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The instance sends the email.
+    Instance,
+    /// The host delivers the link with its secret.
+    SelfDelivered,
+}
+
+/// Sharing options (C-3.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareOptions {
+    /// Invitee's email (spec 7.4: never an account ID).
+    pub to_email: String,
+    /// Role.
+    pub role: Role,
+    /// With history.
+    pub with_history: bool,
+    /// Delivery.
+    pub delivery: Delivery,
+    /// Expiry (default 7 days).
+    pub expires_in_ms: Option<u64>,
+}
+
+/// A created invitation (C-3.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invitation {
+    /// Invitation.
+    pub invite_id: InviteId,
+    /// Space.
+    pub space_id: SpaceId,
+    /// Link (with the secret fragment when self-delivered).
+    pub link: String,
+}
+
+/// Share-link rights (C-3.8; read-only in M1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkRights {
+    /// Read.
+    Read,
+}
+
+/// A share link (C-3.8).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShareLink {
+    /// URL.
+    pub url: String,
+    /// Space it opens.
+    pub space_id: SpaceId,
+    /// The member to pass to `Space::remove_link` in this space.
+    pub member: MemberId,
+}
+
+impl core::fmt::Debug for ShareLink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShareLink")
+            .field("space_id", &self.space_id)
+            .field("member", &self.member)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A space opened through a share link without an account (C-14.6): read-only.
+#[derive(Clone, Debug)]
+pub struct LinkSpace {
+    space: Space,
+}
+
+/// Test-only view of a space's verified state (C-2.12).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugSpaceState {
+    /// Verified seq.
+    pub seq: u64,
+    /// Verified head.
+    pub head: fsync_proto::ids::Head,
+    /// Verified keyring index.
+    pub keyring_n: i64,
+    /// Hash of that entry.
+    pub keyring_hash: fsync_proto::ids::EntryHash,
+    /// Base seq.
+    pub base_seq: u64,
+    /// Last signed device_seq.
+    pub device_seq: u64,
+    /// Outbox length.
+    pub outbox: usize,
+    /// C-9.2 step 6 skips (`seen_seq < base_seq`).
+    pub seen_skips: u64,
+}
+
+impl Sync {
+    /// Opens the local replica, loads (or fetches) discovery and restores the identity
+    /// (C-3.1). Never requires network if identity and a fresh discovery are stored.
+    pub async fn open(config: SyncConfig, host: Host) -> Result<Sync, Error> {
+        config.validate()?;
+        let inner = Inner::new(host, config);
+        inner.db.check_schema().await?;
+        account::onboard::ensure_discovery(&inner).await?;
+        account::load_identity(&inner).await?;
+        sync_loop::load_spaces(&inner).await?;
+        sync_loop::collect_blobs(&inner).await?;
+        pins::load(&inner).await?;
+        objects::cache::load(&inner).await?;
+        outbox::refresh_counts(&inner).await?;
+        // C-5.3 item 5: pending history-break duties resume at open (the local rewrap
+        // stage; the checkpoint stage runs with the sync loop).
+        let duty_spaces: std::collections::BTreeSet<SpaceId> = inner
+            .db
+            .scan(store::table::BREAK_DUTY, &[], None, usize::MAX)
+            .await?
+            .iter()
+            .filter_map(|(k, _)| k.get(..16).and_then(SpaceId::from_bytes))
+            .collect();
+        for s in duty_spaces {
+            if let Some(c) = inner.space_cell(&s) {
+                let mut st = c.state.lock().await;
+                if let Err(Error::Store(e)) = membership::run_duties_for(&inner, &c, &mut st).await
+                {
+                    return Err(Error::Store(e));
+                }
+            }
+        }
+        Ok(Sync { inner })
+    }
+
+    /// The background loop (C-15). Returns on [`Sync::shutdown`] or a fatal store error.
+    pub fn run(&self) -> LocalBoxFuture<'static, Result<(), Error>> {
+        let inner = self.inner.clone();
+        Box::pin(sync_loop::run(inner))
+    }
+
+    /// Stops [`Sync::run`].
+    pub fn shutdown(&self) {
+        self.inner.shutdown.set(true);
+        self.inner.wake(inner::Wake::Shutdown);
+    }
+
+    /// Drives sync and the outbox until every followed space is caught up and the outbox
+    /// is empty or blocked (C-3.1).
+    pub async fn flush(&self) -> Result<(), Error> {
+        sync_loop::flush(&self.inner).await
+    }
+
+    /// The account status (C-3.1).
+    pub fn account_status(&self) -> AccountStatus {
+        account::status(&self.inner)
+    }
+
+    // ---------------------------------------------------------------- onboarding (C-3.2)
+
+    /// First sign-in (C-18.1).
+    pub async fn sign_up(&self) -> Result<SignUpOutcome, Error> {
+        account::onboard::sign_up(&self.inner).await
+    }
+
+    /// The pending master key ceremony, if any (C-6.8).
+    pub fn master_key_ceremony(&self) -> Option<MasterKeyCeremony> {
+        account::onboard::master_key_ceremony(&self.inner)
+    }
+
+    /// Checks re-entered groups `(1-based index, text)`; success wipes the local copy of
+    /// the master key (C-6.8).
+    pub async fn confirm_master_key(&self, answers: &[(u8, String)]) -> Result<(), Error> {
+        account::onboard::confirm_master_key(&self.inner, answers).await
+    }
+
+    /// Asks an existing device to enroll this one (C-18.2).
+    pub async fn request_enrollment(&self, want: KeyChoice) -> Result<PendingEnrollment, Error> {
+        account::onboard::request_enrollment(&self.inner, want).await
+    }
+
+    /// Polls until the enrollment is approved, declined or expired (C-18.2).
+    pub async fn await_enrollment(&self) -> Result<EnrollmentOutcome, Error> {
+        account::onboard::await_enrollment(&self.inner).await
+    }
+
+    /// Abandon this device's pending enrollment to use account recovery. Its
+    /// remote request remains visible until declined or expired.
+    pub async fn cancel_enrollment(&self) -> Result<(), Error> {
+        account::onboard::cancel_enrollment(&self.inner).await
+    }
+
+    /// Enrolls with a key of its own and no approval (C-18.3).
+    pub async fn self_enroll(&self, account_id: AccountId) -> Result<(), Error> {
+        account::onboard::self_enroll(&self.inner, account_id).await
+    }
+
+    /// Recovery with the master key text (C-18.4).
+    pub async fn recover(&self, master_key: &str) -> Result<Recovery, Error> {
+        account::onboard::recover(&self.inner, master_key).await
+    }
+
+    /// Device management (C-3.3).
+    pub fn devices(&self) -> Devices {
+        Devices {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Recovery, master key and reset (C-3.4).
+    pub fn recovery(&self) -> RecoveryApi {
+        RecoveryApi {
+            inner: self.inner.clone(),
+        }
+    }
+
+    // ---------------------------------------------------------------- spaces (C-3.5)
+
+    /// This account's root space named `name` in the configured namespace, created if
+    /// none exists (C-11.4).
+    pub async fn space(&self, name: &str) -> Result<Space, Error> {
+        let inner = &self.inner;
+        let id = inner.ready_identity()?;
+        let ns = inner.config.namespace.clone();
+        let _lookup = inner.lookup_lock.lock().await;
+        resume_creates(inner, Some(name)).await?;
+        if let Some(v) = inner
+            .db
+            .get(table::SPACE_NAME, &space_name_key(&ns, name))
+            .await?
+            && let Some(s) = SpaceId::from_bytes(&v)
+            && inner.space_cell(&s).is_some()
+        {
+            return Ok(self.handle(s));
+        }
+        let listed = sync_loop::list_and_follow(inner).await?;
+        let mut matches = Vec::new();
+        let mut unresolved = None;
+        for sum in listed {
+            // The listing is unverified: it only narrows the candidates.
+            if sum.owner != id.account_id() || sum.parent.is_some() || sum.namespace != ns {
+                continue;
+            }
+            let Some(cell) = inner.space_cell(&sum.space_id) else {
+                continue;
+            };
+            if let Err(e) = sync_loop::catch_up(inner, &cell).await {
+                unresolved.get_or_insert(e);
+                continue;
+            }
+            // Owner, parent and namespace from the verified genesis (C-18: nothing served
+            // is used before it is verified).
+            let Some(view) = cell.view() else {
+                unresolved.get_or_insert(Error::KeyUnavailable);
+                continue;
+            };
+            if view.state.owner() != id.account_id()
+                || view.state.parent().is_some()
+                || view.state.namespace() != ns
+            {
+                continue;
+            }
+            let mut st = cell.state.lock().await;
+            if *cell.status.borrow() == SpaceStatus::KeyUnavailable
+                || !log::ensure_tree(inner, &cell, &mut st).await?
+            {
+                unresolved.get_or_insert(Error::KeyUnavailable);
+                continue;
+            }
+            if let Some(t) = &st.tree
+                && tree::root_meta_text(t, SPACE_NAME_FIELD).await?.as_deref() == Some(name)
+            {
+                matches.push(sum.space_id);
+            }
+        }
+        matches.sort();
+        if let Some(s) = matches.first() {
+            let mut b = WriteBatch::default();
+            b.put(table::SPACE_NAME, space_name_key(&ns, name), s.0.to_vec());
+            inner.db.commit(b).await?;
+            return Ok(self.handle(*s));
+        }
+        // A root we could not check may be the requested drive. Creating a
+        // second empty one here would hide the real drive behind SPACE_NAME.
+        if let Some(e) = unresolved {
+            return Err(e);
+        }
+        self.create_space(name).await
+    }
+
+    /// Creates a new root space (C-18.5).
+    pub async fn create_space(&self, name: &str) -> Result<Space, Error> {
+        let inner = &self.inner;
+        let id = inner.ready_identity()?;
+        let chain = account::onboard::own_chain(inner).await?;
+        if chain.machine_owner().is_some() {
+            return Err(Error::InvalidArgument(
+                "machine accounts can only open delegated spaces".into(),
+            ));
+        }
+        // Owner key: the primary if held, else this device's own key (C-18.5 step 2).
+        let pk = chain.primary_key_id();
+        let pgen = chain
+            .current_generation(&pk)
+            .ok_or_else(|| Error::Protocol("no primary key".into()))?;
+        let (key_id, key_gen, public) = if id.akey(&pk, pgen.generation).is_some() {
+            (pk, pgen.generation, pgen.public.clone())
+        } else {
+            let k = chain
+                .keys()
+                .find(|k| {
+                    !k.primary
+                        && k.current().holders.contains_key(&id.device_id())
+                        && id.akey(&k.key_id, k.current().generation).is_some()
+                })
+                .ok_or(Error::KeyUnavailable)?;
+            (k.key_id, k.current().generation, k.current().public.clone())
+        };
+        let ns = keyring::build::new_space(
+            &inner.config.namespace,
+            &keyring::build::Signer {
+                account_id: id.account_id(),
+                device_id: id.device_id(),
+                dsig: &id.creds.keys.sig,
+            },
+            &keyring::build::Recipient {
+                member: MemberId::from(id.account_id()),
+                key_id,
+                key_gen,
+                public,
+                link: false,
+            },
+            chain.len(),
+        )?;
+        let s = ns.space_id;
+        // Implementation note client-6: no resumption while this creation is in flight.
+        let _creating = inner.create_lock.lock().await;
+        let pending = store::PendingCreate {
+            body: fsync_proto::codec::Bytes(keyring::build::space_create_body(&ns)),
+            idem: retry::idempotency_key()?,
+            name: name.to_string(),
+        };
+        // Step 4, with the request itself so an outcome-unknown create is resumed with the
+        // same bytes and idempotency key (C-17.3).
+        let rec = store::SpaceRecord::new(inner.config.namespace.clone(), id.account_id(), None);
+        let mut b = WriteBatch::default();
+        put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+        b.put(
+            table::EPOCH_KEY,
+            store::epoch_key(&s, 0),
+            ns.secrets.sek.expose_secret().to_vec(),
+        );
+        put_rec(&mut b, table::META, store::space_create_key(&s), &pending);
+        inner.db.commit(b).await?;
+        let cell = SpaceCell::new(s, rec);
+        inner.spaces.borrow_mut().insert(s, cell.clone());
+        finish_create(inner, &cell, &pending).await?;
+        Ok(self.handle(s))
+    }
+
+    /// A handle on a known space.
+    pub async fn space_by_id(&self, id: SpaceId) -> Result<Space, Error> {
+        self.inner.ready_identity()?;
+        if self.inner.space_cell(&id).is_none() {
+            sync_loop::refresh_spaces(&self.inner).await?;
+        }
+        if self.inner.space_cell(&id).is_none() {
+            return Err(Error::NotFound);
+        }
+        Ok(self.handle(id))
+    }
+
+    /// `GET /v1/spaces`, merged with the local state (C-3.5).
+    pub async fn spaces(&self) -> Result<Vec<SpaceInfo>, Error> {
+        self.inner.ready_identity()?;
+        let listed = sync_loop::refresh_spaces(&self.inner).await?;
+        let mut out = Vec::new();
+        for sum in listed {
+            if let Some(c) = self.inner.space_cell(&sum.space_id) {
+                out.push(space_info(&c, Some(&sum), None));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Local, verified memberships for navigation, without fetching server summaries.
+    /// Only followed spaces whose keyring has already been verified are returned.
+    /// For a name, read the root entry of the space's directory.
+    pub fn followed_spaces(&self) -> Result<Vec<SpaceInfo>, Error> {
+        let me = MemberId::from(self.inner.ready_identity()?.account_id());
+        Ok(self
+            .inner
+            .spaces
+            .borrow()
+            .values()
+            .filter_map(|c| verified_info(c, &me, self.inner.now_ms() / 1000))
+            .collect())
+    }
+
+    fn handle(&self, id: SpaceId) -> Space {
+        Space {
+            inner: self.inner.clone(),
+            id,
+        }
+    }
+
+    // ---------------------------------------------------------------- sharing (C-3.8)
+
+    /// `GET /v1/me/invites`.
+    pub async fn invitations(&self) -> Result<Vec<MyInvite>, Error> {
+        self.inner.ready_identity()?;
+        self.inner.api.my_invites().await
+    }
+
+    /// `GET /v1/invites/{id}` from a link.
+    pub async fn inspect_invite(&self, link: &str) -> Result<InvitePublic, Error> {
+        let id = parse_invite_ref(link)?;
+        self.inner.api.invite_public(&id).await
+    }
+
+    /// Accepts an invitation (C-13.3): `link_or_id` is the link (with the secret fragment
+    /// when self-delivered) or the bare hex invite ID; `key` overrides the account key.
+    pub async fn accept_invite(
+        &self,
+        link_or_id: &str,
+        key: Option<KeyId>,
+    ) -> Result<SpaceId, Error> {
+        invites::accept(&self.inner, link_or_id, key).await
+    }
+
+    /// Opens a share link without an account (C-14.6): read-only.
+    pub async fn open_link(config: SyncConfig, host: Host, link: &str) -> Result<LinkSpace, Error> {
+        membership::open_link(config, host, link).await
+    }
+
+    // ---------------------------------------------------------------- status (C-3.9)
+
+    /// Current status.
+    pub fn status(&self) -> Status {
+        self.inner.status.borrow().clone()
+    }
+
+    /// A new event receiver.
+    pub fn events(&self) -> EventStream {
+        self.inner.events.subscribe()
+    }
+
+    /// `GET /v1/me/usage`.
+    pub async fn usage(&self) -> Result<Usage, Error> {
+        self.inner.ready_identity()?;
+        self.inner.api.usage().await
+    }
+
+    /// `GET /v1/namespaces/{ns}`.
+    pub async fn namespace_info(&self, ns: &str) -> Result<NamespaceInfo, Error> {
+        self.inner.ready_identity()?;
+        self.inner.api.namespace(ns).await
+    }
+
+    /// `GET /v1/me`.
+    pub async fn me(&self) -> Result<Me, Error> {
+        self.inner.identity()?;
+        self.inner.api.me().await
+    }
+
+    /// `DELETE /v1/sessions/current`.
+    pub async fn sign_out(&self) -> Result<(), Error> {
+        self.inner.identity()?;
+        self.inner.api.sessions.sign_out(&self.inner.api).await
+    }
+
+    /// Clears a space's fault and re-verifies from the pinned state (C-9.4).
+    pub async fn clear_fault(&self, space: SpaceId) -> Result<(), Error> {
+        let cell = self.inner.space_cell(&space).ok_or(Error::NotFound)?;
+        let _g = cell.state.lock().await;
+        let mut rec = cell.rec();
+        rec.fault = None;
+        let mut b = WriteBatch::default();
+        put_rec(&mut b, table::SPACE, space.0.to_vec(), &rec);
+        self.inner.db.commit(b).await?;
+        *cell.rec.borrow_mut() = rec;
+        *cell.status.borrow_mut() = SpaceStatus::Ok;
+        self.inner
+            .update_status(|s| s.faulted.retain(|x| *x != space));
+        Ok(())
+    }
+
+    /// Makes blocked intents ready again (C-16.4).
+    pub async fn retry_blocked(&self) -> Result<(), Error> {
+        outbox::unblock_all(&self.inner).await
+    }
+
+    // ---------------------------------------------------------------- test hooks (C-2.12)
+
+    /// Verified state of a space, for assertions (C-2.12).
+    #[cfg(feature = "test-hooks")]
+    pub async fn debug_state(&self, space: SpaceId) -> Result<DebugSpaceState, Error> {
+        let cell = self.inner.space_cell(&space).ok_or(Error::NotFound)?;
+        let rec = cell.rec();
+        let outbox = outbox::intents(&self.inner, &space).await?.len();
+        Ok(DebugSpaceState {
+            seq: rec.seq,
+            head: rec.head,
+            keyring_n: rec.keyring_n,
+            keyring_hash: rec.keyring_hash,
+            base_seq: rec.base_seq,
+            device_seq: rec.device_seq,
+            outbox,
+            seen_skips: self.inner.seen_skips.get(),
+        })
+    }
+
+    /// A genuinely signed `Acceptance` with the given `mac`, not posted (C-2.12, C-20.3
+    /// E-14).
+    #[cfg(feature = "test-hooks")]
+    pub fn debug_build_acceptance(
+        &self,
+        invite_id: InviteId,
+        space_id: SpaceId,
+        mac: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>, Error> {
+        let id = self.inner.ready_identity()?;
+        let key = id
+            .akeys
+            .borrow()
+            .keys()
+            .next()
+            .map(|(k, _)| *k)
+            .ok_or(Error::KeyUnavailable)?;
+        let mut acc = invites::build_acceptance(&id, invite_id, space_id, key, None)?;
+        acc.mac = mac;
+        acc.sign(&id.creds.keys.sig)?;
+        Ok(fsync_proto::codec::Encode::to_cbor(&acc))
+    }
+
+    /// The device signing key seed, for injecting entries signed by a legitimate device
+    /// (C-2.12).
+    #[cfg(feature = "test-hooks")]
+    pub fn debug_device_secret_keys(&self) -> Option<[u8; 32]> {
+        self.inner
+            .identity
+            .borrow()
+            .as_ref()
+            .map(|i| *i.creds.keys.sig.seed().expose_secret())
+    }
+}
+
+/// The root metadata field holding a space's name (C-11.4).
+pub(crate) const SPACE_NAME_FIELD: &str = "fsync.space.name";
+
+/// C-18.5 steps 5–7 for a space whose local record and `PendingCreate` row exist: sends
+/// `POST /v1/spaces` (same bytes and idempotency key on every attempt, C-17.3), verifies
+/// the keyring, enqueues the root name and drops the row. A definitive refusal removes
+/// the local space; an unknown outcome keeps it for [`resume_creates`].
+pub(crate) async fn finish_create(
+    inner: &Inner,
+    cell: &SpaceCell,
+    pending: &store::PendingCreate,
+) -> Result<(), Error> {
+    let s = cell.id;
+    // Step 5.
+    let r = match inner
+        .api
+        .space_create(pending.body.0.clone(), pending.idem.clone())
+        .await
+    {
+        Ok(r) => r,
+        Err(e @ Error::Server { .. }) if !e.outcome_unknown() => {
+            drop_local_space(inner, &s).await?;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    if r.space_id != s {
+        let rep = TamperReport::space(
+            s,
+            TamperCheck::ServerResponse,
+            "POST /v1/spaces returned another space ID",
+        );
+        log::fault_space(inner, cell, rep.clone()).await?;
+        return Err(Error::Tamper(rep));
+    }
+    // Step 6: verify like any other keyring.
+    {
+        let _g = cell.state.lock().await;
+        let r = keyring::fetch_keyring(inner, cell).await;
+        log::guard(inner, cell, r).await?;
+    }
+    // Step 7: name the space with a `meta` op on the root; the pending row goes with it.
+    let mut set = std::collections::BTreeMap::new();
+    set.insert(
+        SPACE_NAME_FIELD.to_string(),
+        Some(MetaValue::Text(pending.name.clone()).to_bytes()),
+    );
+    let op = log::build::plain_meta(&fsync_tree::MetaOp {
+        node: fsync_tree::ROOT,
+        set,
+    });
+    let mut extra = WriteBatch::default();
+    extra.put(
+        table::SPACE_NAME,
+        space_name_key(&cell.rec().namespace, &pending.name),
+        s.0.to_vec(),
+    );
+    extra.delete(table::META, store::space_create_key(&s));
+    {
+        let _g = cell.state.lock().await;
+        outbox::enqueue(
+            inner,
+            &s,
+            format!("name space {}", pending.name),
+            vec![op],
+            Vec::new(),
+            0,
+            |_| extra,
+        )
+        .await?;
+    }
+    inner.emit(Event::SpaceAdded { space: s });
+    inner.wake(inner::Wake::Followed);
+    Ok(())
+}
+
+/// Removes a space whose creation the server refused: its record, epoch key and pending
+/// row (nothing else exists for it).
+async fn drop_local_space(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    b.delete(table::SPACE, s.0.to_vec());
+    b.delete(table::EPOCH_KEY, store::epoch_key(s, 0));
+    b.delete(table::META, store::space_create_key(s));
+    inner.db.commit(b).await?;
+    inner.spaces.borrow_mut().remove(s);
+    inner.sek_cache.borrow_mut().retain(|(x, _), _| x != s);
+    Ok(())
+}
+
+/// Resumes every space creation whose outcome was unknown (Implementation note client-6).
+/// A named lookup must resolve its own pending creation before searching
+/// the server. The new root has no name until finish_create succeeds, so
+/// overlooking it here could create a second drive. Background refreshes
+/// can still proceed past unrelated failures.
+pub(crate) async fn resume_creates(inner: &Inner, lookup: Option<&str>) -> Result<(), Error> {
+    let _creating = inner.create_lock.lock().await;
+    let rows = inner
+        .db
+        .scan_prefix(table::META, store::SPACE_CREATE_PREFIX)
+        .await?;
+    for (k, v) in rows {
+        let Some(s) = k
+            .get(store::SPACE_CREATE_PREFIX.len()..)
+            .and_then(SpaceId::from_bytes)
+        else {
+            continue;
+        };
+        let pending: store::PendingCreate = fsync_proto::from_slice(&v)
+            .map_err(|e| Error::Store(host::StoreError::Corrupt(format!("space create: {e}"))))?;
+        let Some(cell) = inner.space_cell(&s) else {
+            continue;
+        };
+        match finish_create(inner, &cell, &pending).await {
+            Ok(()) => {}
+            Err(e) if lookup == Some(pending.name.as_str()) => return Err(e),
+            Err(Error::Store(e)) => return Err(Error::Store(e)),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_invite_ref(link: &str) -> Result<InviteId, Error> {
+    if let Some(i) = InviteId::from_hex(link.trim()) {
+        return Ok(i);
+    }
+    let path = link.split('#').next().unwrap_or(link);
+    let id = path
+        .rsplit_once("/invite/")
+        .map(|(_, id)| id)
+        .ok_or_else(|| Error::InvalidArgument("not an invitation link".into()))?;
+    InviteId::from_hex(id).ok_or_else(|| Error::InvalidArgument("bad invitation ID".into()))
+}
+
+fn verified_info(c: &SpaceCell, me: &MemberId, now: u64) -> Option<SpaceInfo> {
+    if !c.rec.borrow().followed {
+        return None;
+    }
+    let v = c.view()?;
+    let member = v.state.member_at(v.state.len(), me)?;
+    if member.expires.is_some_and(|t| t <= now) {
+        return None;
+    }
+    let mut info = space_info(c, None, None);
+    info.owner = v.state.owner();
+    info.parent = v.state.parent();
+    info.namespace = v.state.namespace().to_owned();
+    info.role = member.role;
+    info.checkpointer = member.checkpointer || member.role.is_admin();
+    Some(info)
+}
+
+fn space_info(
+    c: &SpaceCell,
+    sum: Option<&fsync_proto::api::SpaceSummary>,
+    name: Option<String>,
+) -> SpaceInfo {
+    let rec = c.rec();
+    let view = c.view();
+    let me_role = sum.map(|s| (s.role, s.checkpointer));
+    SpaceInfo {
+        space_id: c.id,
+        namespace: rec.namespace.clone(),
+        name,
+        owner: rec.owner,
+        parent: rec.parent,
+        role: me_role.map(|r| r.0).unwrap_or(Role::Reader),
+        checkpointer: me_role.map(|r| r.1).unwrap_or(false),
+        seq: rec.seq,
+        keyring_n: view.map(|v| v.state.len().saturating_sub(1)).unwrap_or(0),
+        fault: rec.fault_report(),
+    }
+}
+
+/// Devices of the own account (C-3.3).
+#[derive(Clone)]
+pub struct Devices {
+    inner: Rc<Inner>,
+}
+
+impl core::fmt::Debug for Devices {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Devices")
+    }
+}
+
+impl Devices {
+    /// A removal or a related key update is still pending on this device.
+    pub async fn revocation_pending(&self) -> Result<bool, Error> {
+        Ok(self
+            .inner
+            .db
+            .get(table::META, store::meta_key::REVOKE_DUTY)
+            .await?
+            .is_some())
+    }
+
+    /// Check an existing device before unlocking a local replica. A rejected
+    /// session alone is insufficient to conclude that the device was removed.
+    /// A true result means the host should preserve or discard the old replica
+    /// separately and use a fresh store for another enrollment.
+    pub async fn removed(&self) -> Result<bool, Error> {
+        let inner = &self.inner;
+        if inner.identity().is_ok() {
+            match inner.api.me().await {
+                Ok(_) => return Ok(false),
+                Err(e) if e.code() == Some(&ProtoErrorCode::Unauthorized) => {
+                    account::onboard::check_removed(inner).await?;
+                    if inner.identity().is_ok() {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(inner
+            .db
+            .get(table::META, store::meta_key::REMOVED)
+            .await?
+            .is_some())
+    }
+
+    /// A label from this account's locally verified chain, if this device
+    /// is known and active. This is a display hint only. No network access.
+    pub fn cached_label(&self, device: DeviceId) -> Option<String> {
+        let id = self.inner.ready_identity().ok()?;
+        let chain = self.inner.chain(&id.account_id())?;
+        let entry = chain.device(&device)?;
+        entry.removed_n.is_none().then(|| entry.label.clone())
+    }
+
+    /// From the own verified chain.
+    pub async fn list(&self) -> Result<Vec<DeviceInfo>, Error> {
+        let id = self.inner.identity()?;
+        let chain = account::onboard::own_chain(&self.inner).await?;
+        Ok(account::devices_of(&chain, Some(&id.device_id())))
+    }
+
+    /// `GET /v1/enrollments` with locally computed fingerprints.
+    pub async fn pending(&self) -> Result<Vec<EnrollmentRequest>, Error> {
+        account::onboard::pending_enrollments(&self.inner).await
+    }
+
+    /// Approves a request after the person compared code and fingerprint (spec 13.3).
+    pub async fn approve(&self, enrollment_id: &str, key: KeyChoice) -> Result<(), Error> {
+        account::onboard::approve(&self.inner, enrollment_id, key, None).await
+    }
+
+    /// Bind approval to the exact code and locally calculated fingerprint that
+    /// the user compared, even if the request changes before it is signed.
+    pub async fn approve_checked(
+        &self,
+        enrollment_id: &str,
+        key: KeyChoice,
+        code: &str,
+        fingerprint: &str,
+    ) -> Result<(), Error> {
+        account::onboard::approve(&self.inner, enrollment_id, key, Some((code, fingerprint))).await
+    }
+
+    /// Declines a request.
+    pub async fn decline(&self, enrollment_id: &str) -> Result<(), Error> {
+        account::onboard::decline(&self.inner, enrollment_id).await
+    }
+
+    /// Revokes a device (C-14.4): `remove-device`, key rotations, `account-key` entries and
+    /// epoch rotations where this account is admin.
+    pub async fn revoke(&self, device: DeviceId) -> Result<RevokeOutcome, Error> {
+        membership::revoke_device(&self.inner, device).await
+    }
+}
+
+impl Recovery {
+    /// Removes devices, rotates keys and issues a new master key (C-18.4 step 7, spec 4.6).
+    /// An empty `remove` removes every other device.
+    pub async fn complete(
+        self,
+        sync: &Sync,
+        remove: Vec<DeviceId>,
+    ) -> Result<MasterKeyCeremony, Error> {
+        let remove = if remove.is_empty() {
+            self.other_devices.iter().map(|d| d.device_id).collect()
+        } else {
+            remove
+        };
+        membership::complete_recovery(&sync.inner, remove).await
+    }
+}
+
+/// Recovery, master key and reset (C-3.4).
+#[derive(Clone)]
+pub struct RecoveryApi {
+    inner: Rc<Inner>,
+}
+
+impl core::fmt::Debug for RecoveryApi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RecoveryApi")
+    }
+}
+
+impl RecoveryApi {
+    /// Issues a new master key (`master-key` entry + `PUT master-blob`).
+    pub async fn replace_master_key(&self) -> Result<MasterKeyCeremony, Error> {
+        account::onboard::replace_master_key(&self.inner).await
+    }
+
+    /// `POST /v1/me/reset`.
+    pub async fn start_reset(&self) -> Result<ResetInfo, Error> {
+        account::onboard::start_reset(&self.inner).await
+    }
+
+    /// `DELETE /v1/me/reset`.
+    pub async fn cancel_reset(&self) -> Result<(), Error> {
+        account::onboard::cancel_reset(&self.inner).await
+    }
+}
+
+/// A space (C-3.5). Cheap to clone; `!Send`.
+#[derive(Clone)]
+pub struct Space {
+    inner: Rc<Inner>,
+    id: SpaceId,
+}
+
+impl core::fmt::Debug for Space {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Space").field("id", &self.id).finish()
+    }
+}
+
+impl Space {
+    fn cell(&self) -> Result<Rc<SpaceCell>, Error> {
+        self.inner.space_cell(&self.id).ok_or(Error::NotFound)
+    }
+
+    /// The space ID.
+    pub fn id(&self) -> SpaceId {
+        self.id
+    }
+
+    fn other(&self, id: SpaceId) -> Space {
+        Space {
+            inner: self.inner.clone(),
+            id,
+        }
+    }
+
+    fn node_handle(&self, id: NodeId) -> Node {
+        Node {
+            space: self.clone(),
+            id,
+        }
+    }
+
+    /// The last verified membership, without network or storage access.
+    /// The optional name lives in the directory and is omitted here.
+    pub fn verified_info(&self) -> Result<SpaceInfo, Error> {
+        let c = self.cell()?;
+        let me = MemberId::from(self.inner.ready_identity()?.account_id());
+        verified_info(&c, &me, self.inner.now_ms() / 1000).ok_or(Error::KeyUnavailable)
+    }
+
+    /// The verified local membership and the current directory name.
+    pub async fn info(&self) -> Result<SpaceInfo, Error> {
+        let c = self.cell()?;
+        let mut info = self.verified_info()?;
+        let name = {
+            let st = c.state.lock().await;
+            match &st.tree {
+                Some(t) => tree::root_meta_text(t, SPACE_NAME_FIELD).await?,
+                None => None,
+            }
+        };
+        info.name = name;
+        Ok(info)
+    }
+
+    /// Why the space is not progressing, if it is not.
+    pub fn status(&self) -> SpaceStatus {
+        self.cell()
+            .map(|c| c.status.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// Follows `comps` (the folders of a path) through mounts (C-11.5): the space whose tree
+    /// holds the rest, and the components left. A mount whose child space this client does
+    /// not know cannot be crossed.
+    async fn route(&self, comps: &[&str]) -> Result<(Space, Vec<String>), Error> {
+        let mut space = self.clone();
+        let mut rest: Vec<String> = comps.iter().map(|s| s.to_string()).collect();
+        for _ in 0..64 {
+            let c = space.cell()?;
+            let prov = tree::prov(&space.inner, &c).await?;
+            let r: Vec<&str> = rest.iter().map(String::as_str).collect();
+            match tree::walk(&prov.state, &r).await? {
+                tree::Walk::Mount { child, at, .. } => {
+                    if self.inner.space_cell(&child).is_none() {
+                        return Err(Error::KeyUnavailable);
+                    }
+                    rest = rest.split_off(at);
+                    space = space.other(child);
+                }
+                _ => return Ok((space, rest)),
+            }
+        }
+        Err(Error::InvalidArgument("too many nested mounts".into()))
+    }
+
+    /// Runs `f` on a stage of this space under the space mutex (C-10.1 "under the space
+    /// mutex") and commits it as one intent.
+    async fn staged<T>(
+        &self,
+        label: String,
+        f: impl AsyncFnOnce(&Inner, &SpaceCell, &mut objects::Stage) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let c = self.check_writable()?;
+        let inner = &self.inner;
+        let mut st = c.state.lock().await;
+        let prov = tree::prov_locked(inner, &c, &mut st).await?;
+        let mut stage = objects::Stage::new(inner, &c, &prov)?;
+        let out = f(inner, &c, &mut stage).await?;
+        if stage.ops.is_empty() {
+            return Ok(out);
+        }
+        check_tx_size(inner, &stage.ops)?;
+        stage.commit(inner, &c, label).await?;
+        drop(st);
+        Ok(out)
+    }
+
+    /// Writes a file (C-10.1): returns after the local part; the upload and the batch follow
+    /// in the background (spec 13.2). Paths below a mount are written in the child space.
+    pub async fn put(&self, path: &str, data: PutSource, opts: PutOptions) -> Result<Node, Error> {
+        let comps = tree::parse_path(path)?;
+        let Some((last, parents)) = comps.split_last() else {
+            return Err(Error::InvalidArgument("cannot write the space root".into()));
+        };
+        let (space, mut rest) = self.route(parents).await?;
+        rest.push((*last).to_string());
+        let p = format!("/{}", rest.join("/"));
+        let label = format!("put {path}");
+        // C-10.1 step 3 before the space mutex (the host stream may be slow).
+        let c = space.check_writable()?;
+        let data = objects::prechunk(&space.inner, &c, data, &opts).await?;
+        let n = space
+            .staged(label, async |inner, c, stage| {
+                stage.put(inner, c, &p, data, opts).await
+            })
+            .await?;
+        Ok(space.node_handle(n))
+    }
+
+    /// Resolves a path (C-11.3) in the provisional layer, continuing through mounts into
+    /// child spaces this client follows (C-11.5).
+    pub async fn node(&self, path: &str) -> Result<Option<Node>, Error> {
+        let comps = tree::parse_path(path)?;
+        let mut space = self.clone();
+        let mut rest: Vec<String> = comps.iter().map(|s| s.to_string()).collect();
+        for _ in 0..64 {
+            let c = space.cell()?;
+            let prov = tree::prov(&space.inner, &c).await?;
+            let r: Vec<&str> = rest.iter().map(String::as_str).collect();
+            match tree::walk(&prov.state, &r).await? {
+                tree::Walk::Found(n) => return Ok(Some(space.node_handle(n))),
+                tree::Walk::Missing { .. } => return Ok(None),
+                tree::Walk::Mount { node, child, at } => {
+                    if self.inner.space_cell(&child).is_none() {
+                        // Listed but not opened: the mount node itself (C-14.6 step 5).
+                        return Ok((at == rest.len()).then(|| space.node_handle(node)));
+                    }
+                    rest = rest.split_off(at);
+                    space = space.other(child);
+                }
+            }
+        }
+        Err(Error::InvalidArgument("too many nested mounts".into()))
+    }
+
+    /// A node by ID (C-11.2); deleted nodes are reachable.
+    pub async fn node_by_id(&self, id: NodeId) -> Result<Option<Node>, Error> {
+        let c = self.cell()?;
+        let prov = tree::prov(&self.inner, &c).await?;
+        Ok(prov
+            .state
+            .record(id)
+            .await
+            .map_err(tree::terr)?
+            .map(|_| self.node_handle(id)))
+    }
+
+    /// Lists a folder (C-11.3): listed children, ordered by name bytes then `node_id`.
+    pub async fn list(&self, path: &str) -> Result<Vec<DirEntry>, Error> {
+        let Some(n) = self.node(path).await? else {
+            return Err(Error::NotFound);
+        };
+        n.space.list_node(n.id).await
+    }
+
+    async fn list_node(&self, id: NodeId) -> Result<Vec<DirEntry>, Error> {
+        let c = self.cell()?;
+        let prov = tree::prov(&self.inner, &c).await?;
+        let mut out = Vec::new();
+        for (name, nid) in tree::all_children(&prov.state, id).await? {
+            let r = prov.state.record(nid).await.map_err(tree::terr)?;
+            let (kind, deleted) = r
+                .map(|r| (tree::node_kind(r.kind), r.deleted))
+                .unwrap_or((NodeKind::Other(u64::MAX), false));
+            out.push(DirEntry {
+                node_id: nid,
+                name,
+                kind,
+                deleted,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Creates a folder and its parents (C-11.3).
+    pub async fn mkdir(&self, path: &str) -> Result<Node, Error> {
+        let comps = tree::parse_path(path)?;
+        let (space, rest) = self.route(&comps).await?;
+        let p = format!("/{}", rest.join("/"));
+        let label = format!("mkdir {path}");
+        let n = space
+            .staged(label, async |_, _, stage| stage.mkdir(&p).await)
+            .await?;
+        Ok(space.node_handle(n))
+    }
+
+    /// A transaction (C-3.7).
+    pub fn tx(&self) -> Tx {
+        Tx {
+            space: self.clone(),
+            stage: None,
+            queued: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// Shares the space (`path = "/"`) or a node, which is first promoted to its own space
+    /// (C-3.8, C-13.1, C-14.2).
+    pub async fn share(&self, path: &str, opts: ShareOptions) -> Result<Invitation, Error> {
+        invites::share(&self.inner, self.id, path, opts).await
+    }
+
+    /// Members as of the verified keyring.
+    pub async fn members(&self) -> Result<Vec<Member>, Error> {
+        let me = self.inner.identity()?.account_id();
+        let c = self.cell()?;
+        let view = c.view().ok_or(Error::KeyUnavailable)?;
+        let k = view.state.len();
+        Ok(view
+            .state
+            .members_at(k)
+            .map(|r| Member {
+                member: r.member,
+                kind: r.kind,
+                role: r.role,
+                inherited: r.inherited,
+                checkpointer: r.checkpointer || r.role.is_admin(),
+                safety_number: (r.kind != MemberKind::Link)
+                    .then(|| safety_number(&me, &AccountId::from(r.member))),
+            })
+            .collect())
+    }
+
+    /// Removes a member or link (C-14.3): removal entry and a new epoch, here and in every
+    /// mounted descendant.
+    pub async fn remove_member(&self, account: AccountId) -> Result<(), Error> {
+        membership::remove_member(&self.inner, self.id, MemberId::from(account)).await
+    }
+
+    /// Removes a share link (C-14.6 step 6, C-14.3).
+    pub async fn remove_link(&self, link: MemberId) -> Result<(), Error> {
+        membership::remove_member(&self.inner, self.id, link).await?;
+        let mut b = WriteBatch::default();
+        b.delete(table::SECRETS, membership::link_key(self.id, link));
+        self.inner.db.commit(b).await?;
+        Ok(())
+    }
+
+    /// The URL for an active link explicitly saved by this replica. Other
+    /// devices see its membership and can revoke it, but never receive its secret.
+    pub async fn saved_link(&self, link: MemberId) -> Result<Option<ShareLink>, Error> {
+        let cell = self.cell()?;
+        cell.check_not_faulted()?;
+        let view = cell.view().ok_or(Error::KeyUnavailable)?;
+        if !view
+            .state
+            .member_at(view.state.len(), &link)
+            .is_some_and(|m| m.kind == MemberKind::Link)
+        {
+            return Ok(None);
+        }
+        membership::saved_link(&self.inner, self.id, link).await
+    }
+
+    /// Changes a direct member's role (spec 7.3 `member` change; admins only).
+    pub async fn set_role(&self, account: AccountId, role: Role) -> Result<(), Error> {
+        membership::set_role(&self.inner, self.id, MemberId::from(account), role).await
+    }
+
+    /// Sets (or with `None` removes) a direct writer's per-writer byte limit (spec 7.3,
+    /// 11.3; admins only).
+    pub async fn set_writer_limit(
+        &self,
+        account: AccountId,
+        limit: Option<u64>,
+    ) -> Result<(), Error> {
+        membership::set_writer_limit(&self.inner, self.id, MemberId::from(account), limit).await
+    }
+
+    /// `GET /v1/spaces/{id}/invites`, with whether this device can complete each (C-13.4).
+    pub async fn invites(&self) -> Result<Vec<InviteAdminView>, Error> {
+        self.inner.ready_identity()?;
+        invites::admin_views(&self.inner, self.id).await
+    }
+
+    /// Completes an accepted invitation (C-13.4); `confirm` overrides the policy wait.
+    pub async fn complete_invite(&self, invite: InviteId, confirm: bool) -> Result<(), Error> {
+        invites::complete(&self.inner, self.id, invite, confirm, None).await
+    }
+
+    /// Verify the acceptance before displaying its account and safety number.
+    pub async fn invite_recipient(&self, invite: InviteId) -> Result<AccountId, Error> {
+        invites::recipient_account(&self.inner, self.id, invite).await
+    }
+
+    /// Complete only for the recipient whose safety number the person saw.
+    pub async fn complete_invite_for(
+        &self,
+        invite: InviteId,
+        account: AccountId,
+    ) -> Result<(), Error> {
+        invites::complete(&self.inner, self.id, invite, true, Some(account)).await
+    }
+
+    /// Cancels an invitation (C-13.5).
+    pub async fn cancel_invite(&self, invite: InviteId) -> Result<(), Error> {
+        invites::cancel(&self.inner, self.id, invite).await
+    }
+
+    /// The link (with its secret) of a self-delivered invitation this device created
+    /// (C-13.1 step 3: kept only to show the link again).
+    pub async fn invite_link(&self, invite: InviteId) -> Result<Option<String>, Error> {
+        invites::stored_link(&self.inner, self.id, invite).await
+    }
+
+    /// Checkpoints now, ignoring the cadence (C-12.2).
+    pub async fn checkpoint_now(&self) -> Result<CheckpointInfo, Error> {
+        let c = self.check_writable()?;
+        checkpoint::write(&self.inner, &c, None).await
+    }
+
+    /// `GET /v1/spaces/{id}/checkpoints`.
+    pub async fn checkpoints(&self) -> Result<Vec<CheckpointInfo>, Error> {
+        self.inner.ready_identity()?;
+        let c = self.cell()?;
+        let r = self.inner.api.checkpoints(&self.id, c.base()).await?;
+        Ok(r.checkpoints
+            .into_iter()
+            .map(|x| CheckpointInfo {
+                keyring_n: x.keyring_n,
+                seq: x.seq,
+                signed_at_ms: x.signed_at.0 * 1000,
+                objections: x.objections.len(),
+            })
+            .collect())
+    }
+
+    /// `GET /v1/spaces/{id}/usage`.
+    pub async fn usage(&self) -> Result<SpaceUsage, Error> {
+        self.inner.ready_identity()?;
+        let c = self.cell()?;
+        self.inner.api.space_usage(&self.id, c.base()).await
+    }
+
+    /// `DELETE /v1/spaces/{id}`; the local data stays readable but is no longer followed.
+    pub async fn delete(&self) -> Result<(), Error> {
+        self.inner.ready_identity()?;
+        let c = self.cell()?;
+        self.inner.api.space_delete(&self.id).await?;
+        let mut rec = c.rec();
+        rec.followed = false;
+        let mut b = WriteBatch::default();
+        put_rec(&mut b, table::SPACE, self.id.0.to_vec(), &rec);
+        self.inner.db.commit(b).await?;
+        *c.rec.borrow_mut() = rec;
+        self.inner.pins.wake();
+        Ok(())
+    }
+
+    /// Finish pending writes for this space, independently of other spaces.
+    /// A blocked write in this space returns an error without discarding it.
+    pub async fn flush(&self) -> Result<(), Error> {
+        let c = self.check_writable()?;
+        outbox::settle(&self.inner, &c).await?;
+        // Recovery records allow unrelated writes and checkpoint duties to
+        // proceed. Still report them to a caller awaiting this space's writes.
+        if outbox::intents(&self.inner, &self.id)
+            .await?
+            .iter()
+            .any(|i| i.blocked.is_some())
+        {
+            return Err(Error::InvalidArgument(
+                "A conflicting write is available for export in Sync details.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The outbox of this space (C-16).
+    pub async fn pending(&self) -> Result<Vec<PendingWrite>, Error> {
+        Ok(outbox::intents(&self.inner, &self.id)
+            .await?
+            .iter()
+            .map(PendingWrite::from)
+            .collect())
+    }
+
+    /// Cancels a pending write (C-16.5).
+    pub async fn cancel_pending(&self, intent: u64) -> Result<(), Error> {
+        let c = self.cell()?;
+        outbox::cancel(&self.inner, &c, intent).await
+    }
+
+    /// Builds and signs the next batch of `meta` ops (consuming a `device_seq` locally) but
+    /// does not enqueue it (C-2.12): a genuinely signed batch a "malicious server" can
+    /// later replay.
+    #[cfg(feature = "test-hooks")]
+    pub async fn debug_sign_batch_without_sending(
+        &self,
+        meta: Vec<(NodeId, String, Option<MetaValue>)>,
+    ) -> Result<Vec<u8>, Error> {
+        self.debug_sign(meta, None).await
+    }
+
+    /// As [`Space::debug_sign_batch_without_sending`] with every op sealed under `epoch`
+    /// instead of the newest one (C-2.12, C-20.4 T-19).
+    #[cfg(feature = "test-hooks")]
+    pub async fn debug_sign_batch_with_epoch(
+        &self,
+        meta: Vec<(NodeId, String, Option<MetaValue>)>,
+        epoch: u32,
+    ) -> Result<Vec<u8>, Error> {
+        self.debug_sign(meta, Some(epoch)).await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    async fn debug_sign(
+        &self,
+        meta: Vec<(NodeId, String, Option<MetaValue>)>,
+        epoch: Option<u32>,
+    ) -> Result<Vec<u8>, Error> {
+        let c = self.check_writable()?;
+        let id = self.inner.ready_identity()?;
+        let _g = c.state.lock().await;
+        let mut ops = Vec::new();
+        for (n, f, v) in meta {
+            let mut set = std::collections::BTreeMap::new();
+            set.insert(f, v.map(|x| x.to_bytes()));
+            ops.push(log::build::plain_meta(&fsync_tree::MetaOp { node: n, set }));
+        }
+        let view = c.view().ok_or(Error::KeyUnavailable)?;
+        let e = match epoch {
+            Some(e) => e,
+            None => view.state.current_epoch().ok_or(Error::KeyUnavailable)?,
+        };
+        let keys = keyring::keys::Deriver::new(&self.inner)
+            .epoch_keys(&self.id, e)
+            .ok_or(Error::KeyUnavailable)?;
+        let mut rec = c.rec();
+        let max = self.inner.api.instance()?.limits.max_batch_bytes;
+        let built = log::build::build_batch_in_epoch(&self.id, &view, &keys, &id, &rec, &ops, max)?;
+        rec.device_seq = built.batch.device_seq;
+        let mut b = WriteBatch::default();
+        put_rec(&mut b, table::SPACE, self.id.0.to_vec(), &rec);
+        self.inner.db.commit(b).await?;
+        *c.rec.borrow_mut() = rec;
+        Ok(built.bytes)
+    }
+
+    /// Runs C-12.2 with a wrong `state_hash` in the `CheckpointRoot` and the entry (C-2.12,
+    /// C-20.3 E-21).
+    #[cfg(feature = "test-hooks")]
+    pub async fn debug_checkpoint_with_state_hash(
+        &self,
+        fake: [u8; 32],
+    ) -> Result<CheckpointInfo, Error> {
+        let c = self.check_writable()?;
+        checkpoint::write(&self.inner, &c, Some(fake)).await
+    }
+
+    /// Writes a version whose registered edge list and `edges_hash` are `edges` instead of
+    /// the manifest's (C-2.12, C-20.4 T-15).
+    #[cfg(feature = "test-hooks")]
+    pub async fn debug_put_with_edges(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        edges: Vec<ChunkId>,
+    ) -> Result<Node, Error> {
+        let p = path.to_string();
+        let n = self
+            .staged(format!("put {path}"), async |inner, c, stage| {
+                stage.debug_edges = Some(edges);
+                stage
+                    .put(inner, c, &p, PutSource::Bytes(bytes), PutOptions::default())
+                    .await
+            })
+            .await?;
+        Ok(self.node_handle(n))
+    }
+
+    /// Runs `op` against the space after checking the identity, the fault state and the
+    /// role (a reader's batches are refused by every verifier, spec 6.5 step 3).
+    fn check_writable(&self) -> Result<Rc<SpaceCell>, Error> {
+        let id = self.inner.ready_identity()?;
+        let c = self.cell()?;
+        c.check_not_faulted()?;
+        if let Some(v) = c.view()
+            && !v
+                .state
+                .role_at(v.state.len(), &MemberId::from(id.account_id()))
+                .is_some_and(Role::can_write)
+        {
+            return Err(Error::InvalidArgument(
+                "this account cannot write in this space".into(),
+            ));
+        }
+        Ok(c)
+    }
+}
+
+/// C-3.7 / C-9.5: the worst-case encoded size of every op plus a 4 KiB margin must fit
+/// `limits.max_batch_bytes`.
+pub(crate) fn check_tx_size(inner: &Inner, ops: &[store::PlainOp]) -> Result<(), Error> {
+    let max = inner.api.instance()?.limits.max_batch_bytes;
+    if tx_estimate(ops) > max {
+        return Err(Error::TxTooLarge);
+    }
+    Ok(())
+}
+
+/// Worst-case encoded size of a batch of `ops` (C-3.7).
+pub(crate) fn tx_estimate(ops: &[store::PlainOp]) -> u64 {
+    4096 + ops.iter().map(op_estimate).sum::<u64>()
+}
+
+/// Worst-case encoded size of one sealed op (C-3.7): padded payload with header and a
+/// 73-byte `fk_wrap`, plain fields and envelope overhead.
+pub(crate) fn op_estimate(o: &store::PlainOp) -> u64 {
+    let body = o.body.len() + 2 + 73 + 64;
+    let padded = (body + 16).div_ceil(256) * 256;
+    (padded + o.plain.len() + 256) as u64
+}
+
+/// A node handle (C-3.6).
+#[derive(Clone)]
+pub struct Node {
+    space: Space,
+    id: NodeId,
+}
+
+impl core::fmt::Debug for Node {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Node")
+            .field("space", &self.space.id)
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+/// A read stream (C-3.6): pieces of plaintext in order, each verified (chunk IDs and tags,
+/// C-10.4).
+pub struct ReadStream {
+    state: objects::read::StreamState,
+}
+
+impl core::fmt::Debug for ReadStream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReadStream")
+            .field("space", &self.state.space)
+            .field("done", &self.state.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadStream {
+    fn new(space: &Space, target: objects::read::Target, range: Option<(u64, u64)>) -> Self {
+        ReadStream {
+            state: objects::read::StreamState {
+                inner: space.inner.clone(),
+                space: space.id,
+                target,
+                range,
+                reader: None,
+                ready: Default::default(),
+                done: false,
+            },
+        }
+    }
+
+    /// The next piece of plaintext; `None` at the end.
+    pub async fn next(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        self.state.next().await
+    }
+
+    /// Everything left, concatenated.
+    pub async fn read_to_end(&mut self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        while let Some(p) = self.next().await {
+            out.extend(p?);
+        }
+        Ok(out)
+    }
+}
+
+/// A historical version (C-3.6).
+#[derive(Clone, Debug)]
+pub struct VersionView {
+    node: Node,
+    /// The version.
+    pub info: VersionInfo,
+}
+
+impl VersionView {
+    /// Streams `[start, end)` of this version's content.
+    pub fn read(&self, range: Option<(u64, u64)>) -> ReadStream {
+        ReadStream::new(
+            &self.node.space,
+            objects::read::Target::Version(self.node.id, self.info.id),
+            range,
+        )
+    }
+
+    /// Reads all of this version's content.
+    pub async fn read_all(&self) -> Result<Vec<u8>, Error> {
+        self.read(None).read_to_end().await
+    }
+}
+
+/// Metadata of a node (C-3.6).
+#[derive(Clone, Debug)]
+pub struct Meta {
+    node: Node,
+}
+
+impl Node {
+    /// The node ID.
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// The space this node is in.
+    pub fn space(&self) -> Space {
+        self.space.clone()
+    }
+
+    /// Metadata handle.
+    pub fn meta(&self) -> Meta {
+        Meta { node: self.clone() }
+    }
+
+    async fn prov(&self) -> Result<Rc<tree::ProvTree>, Error> {
+        let c = self.space.cell()?;
+        tree::prov(&self.space.inner, &c).await
+    }
+
+    async fn record(&self) -> Result<fsync_tree::NodeRecord, Error> {
+        self.prov()
+            .await?
+            .state
+            .record(self.id)
+            .await
+            .map_err(tree::terr)?
+            .ok_or(Error::NotFound)
+    }
+
+    /// The node's path (C-11.3); `None` if unreachable or deleted.
+    pub async fn path(&self) -> Result<Option<String>, Error> {
+        tree::path_of(&self.prov().await?.state, self.id).await
+    }
+
+    /// The node's kind and whether it is deleted.
+    pub async fn kind(&self) -> Result<(NodeKind, bool), Error> {
+        let r = self.record().await?;
+        Ok((tree::node_kind(r.kind), r.deleted))
+    }
+
+    /// Streams `[start, end)` of the winner head's content (C-10.4).
+    pub fn read(&self, range: Option<(u64, u64)>) -> ReadStream {
+        ReadStream::new(&self.space, objects::read::Target::Head(self.id), range)
+    }
+
+    /// Reads all content of the winner head (C-10.4).
+    pub async fn read_all(&self) -> Result<Vec<u8>, Error> {
+        self.read(None).read_to_end().await
+    }
+
+    /// The known version DAG, newest first (C-10.3).
+    pub async fn versions(&self) -> Result<Vec<VersionInfo>, Error> {
+        let p = self.prov().await?;
+        versions::versions(&self.space.inner, &self.space.id, &p.state, self.id).await
+    }
+
+    /// A view of version `v` (C-10.4). A version this replica knows only as the parent of
+    /// a known version, when this member cannot open the space's early epochs (history
+    /// before a join without history), is `KeyUnavailable`, not `NotFound`
+    /// (Implementation note e2e-9).
+    pub async fn at(&self, v: VersionId) -> Result<VersionView, Error> {
+        let all = self.versions().await?;
+        if let Some(info) = all.iter().find(|x| x.id == v).cloned() {
+            return Ok(VersionView {
+                node: self.clone(),
+                info,
+            });
+        }
+        let first = keyring::keys::Deriver::new(&self.space.inner).first_obtainable(&self.space.id);
+        if first.is_none_or(|f| f > 0) && all.iter().any(|x| x.parents.contains(&v)) {
+            return Err(Error::KeyUnavailable);
+        }
+        Err(Error::NotFound)
+    }
+
+    /// Restores version `v` (C-10.5): a version with every head as parent.
+    pub async fn restore(&self, v: VersionId) -> Result<VersionId, Error> {
+        let n = self.id;
+        self.space
+            .staged(format!("restore {}", v.to_hex()), async |inner, _, st| {
+                versions::restore(inner, st, n, v).await
+            })
+            .await
+    }
+
+    /// Current heads, the winner first (C-10.5, spec 8.2).
+    pub async fn conflicts(&self) -> Result<Vec<VersionInfo>, Error> {
+        let p = self.prov().await?;
+        versions::heads(&self.space.inner, &self.space.id, &p.state, self.id).await
+    }
+
+    /// Resolves a conflict keeping head `keep` (C-10.5).
+    pub async fn resolve(&self, keep: VersionId) -> Result<VersionId, Error> {
+        let n = self.id;
+        self.space
+            .staged(
+                format!("resolve {}", keep.to_hex()),
+                async |inner, _, st| versions::resolve(inner, st, n, keep).await,
+            )
+            .await
+    }
+
+    /// Writes a new version (C-10.1).
+    pub async fn write(&self, data: PutSource, opts: PutOptions) -> Result<VersionId, Error> {
+        self.write_checked(data, opts, None).await
+    }
+
+    /// Write an edit based on a version the user opened. A new winner during editing
+    /// or streaming must never silently become the parent of this stale edit.
+    pub async fn write_if_current(
+        &self,
+        expected: VersionId,
+        data: PutSource,
+        opts: PutOptions,
+    ) -> Result<VersionId, Error> {
+        self.write_checked(data, opts, Some(expected)).await
+    }
+
+    async fn write_checked(
+        &self,
+        data: PutSource,
+        opts: PutOptions,
+        expected: Option<VersionId>,
+    ) -> Result<VersionId, Error> {
+        let n = self.id;
+        let name = self.space.directory().await?.entry(n).await?.name;
+        // C-10.1 step 3 before the space mutex (the host stream may be slow).
+        let c = self.space.check_writable()?;
+        let data = objects::prechunk(&self.space.inner, &c, data, &opts).await?;
+        self.space
+            .staged(format!("write {name}"), async |inner, c, st| {
+                if let Some(id) = expected {
+                    let r = st.record(n).await?.ok_or(Error::NotFound)?;
+                    if r.winner().is_none_or(|h| h.version_id != id.0) {
+                        return Err(Error::InvalidArgument("This file changed while it was open. Save a copy or reopen the current version.".into()));
+                    }
+                }
+                st.write_version(inner, c, n, &name, data, opts).await
+            })
+            .await
+    }
+
+    /// Renames (PT-7.4 `rename`).
+    pub async fn rename(&self, new_name: &str) -> Result<(), Error> {
+        let n = self.id;
+        check_name(new_name)?;
+        let name = new_name.to_string();
+        self.space
+            .staged(format!("rename to {new_name}"), async |_, _, st| {
+                st.tree(fsync_tree::TreeOp::Rename { node: n, name }).await
+            })
+            .await
+    }
+
+    /// Moves under the folder at `new_parent_path` of the same space (PT-7.3).
+    pub async fn move_to(&self, new_parent_path: &str) -> Result<(), Error> {
+        let n = self.id;
+        let comps = tree::parse_path(new_parent_path)?;
+        let comps: Vec<String> = comps.iter().map(|s| s.to_string()).collect();
+        self.space
+            .staged(format!("move to {new_parent_path}"), async |_, _, st| {
+                let r: Vec<&str> = comps.iter().map(String::as_str).collect();
+                let parent = objects::expect_found(tree::walk(&st.state, &r).await?)?;
+                st.tree(fsync_tree::TreeOp::Move {
+                    node: n,
+                    parent,
+                    name: None,
+                })
+                .await
+            })
+            .await
+    }
+
+    /// Deletes: tombstone (spec 8.3) and tree delete, one batch (C-10.5).
+    pub async fn delete(&self) -> Result<(), Error> {
+        let n = self.id;
+        self.space
+            .staged("delete".into(), async |_, _, st| {
+                versions::delete(st, n).await
+            })
+            .await
+    }
+
+    /// Undeletes: tree restore and, after a tombstone, a version with parent = tombstone
+    /// (C-10.5).
+    pub async fn undelete(&self) -> Result<(), Error> {
+        let n = self.id;
+        self.space
+            .staged("undelete".into(), async |inner, _, st| {
+                versions::undelete(inner, st, n).await
+            })
+            .await
+    }
+
+    /// A read-only share link (C-14.6): promotes the node first unless it is a space root.
+    pub async fn share_link(&self, rights: LinkRights) -> Result<ShareLink, Error> {
+        let LinkRights::Read = rights;
+        membership::share_link(&self.space.inner, self.share_target().await?, false).await
+    }
+
+    /// As `share_link`, saving the secret in this device's protected local store
+    /// before granting access so the URL survives an interrupted response.
+    pub async fn create_saved_link(&self, rights: LinkRights) -> Result<ShareLink, Error> {
+        let LinkRights::Read = rights;
+        membership::share_link(&self.space.inner, self.share_target().await?, true).await
+    }
+
+    /// Invite to this exact node. This remains unambiguous even for duplicate names.
+    pub async fn share(&self, opts: ShareOptions) -> Result<Invitation, Error> {
+        let target = self.share_target().await?;
+        invites::create(&self.space.inner, target, opts).await
+    }
+
+    async fn share_target(&self) -> Result<SpaceId, Error> {
+        if self.id == fsync_tree::ROOT {
+            return Ok(self.space.id);
+        }
+        let r = self.record().await?;
+        if !r.listed(self.id) || self.path().await?.is_none() {
+            return Err(Error::NotFound);
+        }
+        if let Some(child) = r.mount {
+            return Ok(child);
+        }
+        membership::promote::promote(&self.space.inner, self.space.id, self.id).await
+    }
+}
+
+fn check_name(name: &str) -> Result<(), Error> {
+    if fsync_tree::keys::valid_name(name) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!("invalid name {name:?}")))
+    }
+}
+
+impl Meta {
+    /// One field (C-11.2 provisional layer); undecodable values read as absent (C-3.5).
+    pub async fn get(&self, field: &str) -> Result<Option<MetaValue>, Error> {
+        let r = self.node.record().await?;
+        Ok(r.meta.get(field).and_then(|v| MetaValue::decode_bytes(v)))
+    }
+
+    /// Every application field (`fsync.` fields are the client's, C-3.6).
+    pub async fn all(&self) -> Result<Vec<(String, MetaValue)>, Error> {
+        let r = self.node.record().await?;
+        Ok(r.meta
+            .iter()
+            .filter(|(k, _)| !k.starts_with("fsync."))
+            .filter_map(|(k, v)| MetaValue::decode_bytes(v).map(|x| (k.clone(), x)))
+            .collect())
+    }
+
+    /// Sets a field (one `meta` op, one batch). Field names starting with `fsync.` are
+    /// reserved (C-3.6).
+    pub async fn set(&self, field: &str, value: MetaValue) -> Result<(), Error> {
+        let mut tx = self.node.space.tx();
+        tx.meta_set(self.node.id, field, value);
+        tx.commit().await
+    }
+
+    /// Removes a field.
+    pub async fn remove(&self, field: &str) -> Result<(), Error> {
+        let mut tx = self.node.space.tx();
+        tx.meta_remove(self.node.id, field);
+        tx.commit().await
+    }
+}
+
+/// A transaction: one intent, one batch (C-3.7, spec 13.2). Paths resolve against the
+/// provisional layer plus the transaction's own earlier operations (C-11.2).
+pub struct Tx {
+    space: Space,
+    stage: Option<objects::Stage>,
+    /// `meta` ops queued by the synchronous setters, applied in call order.
+    queued: Vec<(NodeId, String, Option<Vec<u8>>)>,
+    error: Option<Error>,
+}
+
+impl core::fmt::Debug for Tx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tx")
+            .field("space", &self.space.id)
+            .field("ops", &self.stage.as_ref().map(|s| s.ops.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Tx {
+    async fn stage(&mut self) -> Result<&mut objects::Stage, Error> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        if self.stage.is_none() {
+            let c = self.space.check_writable()?;
+            let prov = tree::prov(&self.space.inner, &c).await?;
+            self.stage = Some(objects::Stage::new(&self.space.inner, &c, &prov)?);
+        }
+        let Some(st) = self.stage.as_mut() else {
+            return Err(Error::Protocol("stage".into()));
+        };
+        for (n, f, v) in self.queued.drain(..) {
+            st.meta(n, &f, v).await?;
+        }
+        Ok(st)
+    }
+
+    /// Writes a file (C-10.1).
+    pub async fn put(
+        &mut self,
+        path: &str,
+        data: PutSource,
+        opts: PutOptions,
+    ) -> Result<Node, Error> {
+        let inner = self.space.inner.clone();
+        let c = self.space.cell()?;
+        let st = self.stage().await?;
+        let n = st.put(&inner, &c, path, data, opts).await?;
+        Ok(self.space.node_handle(n))
+    }
+
+    /// Creates folders (C-11.3).
+    pub async fn mkdir(&mut self, path: &str) -> Result<Node, Error> {
+        let st = self.stage().await?;
+        let n = st.mkdir(path).await?;
+        Ok(self.space.node_handle(n))
+    }
+
+    fn queue(&mut self, node: NodeId, field: &str, value: Option<Vec<u8>>) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(e) = objects::check_field(field) {
+            self.error = Some(e);
+            return;
+        }
+        if value
+            .as_ref()
+            .is_some_and(|v| v.len() > fsync_tree::MAX_META_VALUE)
+        {
+            self.error = Some(Error::InvalidArgument("metadata value too large".into()));
+            return;
+        }
+        self.queued.push((node, field.to_string(), value));
+    }
+
+    /// Sets a metadata field of `node`.
+    pub fn meta_set(&mut self, node: NodeId, field: &str, value: MetaValue) {
+        self.queue(node, field, Some(value.to_bytes()));
+    }
+
+    /// Removes a metadata field of `node`.
+    pub fn meta_remove(&mut self, node: NodeId, field: &str) {
+        self.queue(node, field, None);
+    }
+
+    /// Renames (PT-7.4).
+    pub async fn rename(&mut self, node: NodeId, new_name: &str) -> Result<(), Error> {
+        check_name(new_name)?;
+        let st = self.stage().await?;
+        st.tree(fsync_tree::TreeOp::Rename {
+            node,
+            name: new_name.to_string(),
+        })
+        .await
+    }
+
+    /// Moves under the folder at `new_parent_path` (PT-7.3).
+    pub async fn move_to(&mut self, node: NodeId, new_parent_path: &str) -> Result<(), Error> {
+        let comps = tree::parse_path(new_parent_path)?;
+        let st = self.stage().await?;
+        let parent = objects::expect_found(tree::walk(&st.state, &comps).await?)?;
+        st.tree(fsync_tree::TreeOp::Move {
+            node,
+            parent,
+            name: None,
+        })
+        .await
+    }
+
+    /// Deletes (C-10.5).
+    pub async fn delete(&mut self, node: NodeId) -> Result<(), Error> {
+        let st = self.stage().await?;
+        versions::delete(st, node).await
+    }
+
+    /// Validates the size bound, then enqueues exactly one intent (C-3.7).
+    pub async fn commit(mut self) -> Result<(), Error> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        if self.stage.is_none() && self.queued.is_empty() {
+            return Ok(());
+        }
+        self.stage().await?;
+        let Some(stage) = self.stage.take() else {
+            return Ok(());
+        };
+        if stage.ops.is_empty() {
+            return Ok(());
+        }
+        check_tx_size(&self.space.inner, &stage.ops)?;
+        let c = self.space.check_writable()?;
+        let _g = c.state.lock().await;
+        stage
+            .commit(&self.space.inner, &c, "transaction".into())
+            .await?;
+        Ok(())
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "fsync-document"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Bounded, deterministic Loro document updates for Sync"
+
+[lints]
+workspace = true
+
+[dependencies]
+fsync-crypto.workspace = true
+fsync-proto.workspace = true
+loro.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true

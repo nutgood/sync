@@ -1,0 +1,60 @@
+Drive    Self-hosted proof of concept
+Linux @ARCH@    Packaged from revision @REVISION@
+
+Use a private terminal and an ordinary user account. The server includes
+the Svelte interface and the WebAssembly client. It needs glibc 2.34 or
+later and libgcc_s. From this directory, run
+
+    sha256sum -c SHA256SUMS
+    umask 077
+    ./drive
+
+Open the one-time setup link on this machine. Keep the link private.
+Choose a username and a password of at least 12 characters. Save the
+recovery key outside Drive. Confirm the two groups requested by the app.
+
+Try Add sample files. Open Field notes.txt, edit it and save a version.
+Share First light.jpg with a view-only link. Open that link in a private
+window. Revoke access in the owner window and use Sync now in the viewer.
+Revocation cannot erase previously downloaded files.
+
+Open App data and try the trip planner. In a second browser profile, sign
+in to the same account. Compare the pairing values and approve the new
+device from the first browser. Edit one stop on both devices while offline
+and reconnect.
+
+To try an existing app database, choose App data, Import SQLite, then
+select the included Music.sqlite. Review the schema and choose Check
+schema. In tracks, set plays to Counter, tags to Set and notes to Text.
+Choose Import database. Open Music on the other device and approve the
+same schema and merge rules. In the SQL tab, run
+
+    SELECT artist, track, plays, tags, notes FROM rotation ORDER BY plays DESC;
+
+The first song starts with 13 plays. Leave both sessions open and stop the
+server with Ctrl-C. Run this update once in the first browser. In the
+second browser, change the + 2 to + 3 and run it there.
+
+    UPDATE tracks SET plays = plays + 2
+    WHERE album_id = 'jetty-01' AND track_no = 1;
+
+Restart the server from the same directory. When both copies show three
+transactions and Synced, run the SELECT again. Both copies should show 18
+plays. Export SQLite saves a plaintext copy of the schema and current
+rows. Keep private data out of the demo.
+
+Stop with Ctrl-C. To sign in again, start the server from the same
+directory and visit http://127.0.0.1:8080. Keep the same browser address.
+If setup lost its reply, try signing in with the same details in the same
+browser. If no account was created, return to setup or reopen the original
+link. To add another account, run ./drive invite in a second
+private terminal from this directory.
+
+The default server data directory is ./drive-data. Wait for Synced, stop
+the server and back up the entire directory. Keep your recovery key and
+password separately. Pending changes may exist only in your browser.
+
+Use test data. This proof of concept has not had a production security
+audit. The browser trusts the server delivering the app. Keep the default
+loopback binding. For HTTPS and self-hosting, see drive/INSTALL.md in the
+repository. Run ./drive --help for server options.

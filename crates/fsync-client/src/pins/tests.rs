@@ -1,0 +1,371 @@
+//! Offline selections against the fake instance, without the ordinary cache.
+use pollster::block_on;
+
+use super::*;
+use crate::invites::tests::{join, opts};
+use crate::objects::tests::{data, setup};
+use crate::testing::fake::FakeServer;
+use crate::testing::flows::{server, signed_up};
+use crate::testing::{CountingStore, TestIdTokens, config};
+use crate::{Delivery, Host, LocalStore, PutOptions, PutSource};
+
+const EMAIL: &str = "sara@example.org";
+const LIMIT: u64 = 32 << 20;
+
+fn open(srv: &FakeServer, store: &CountingStore, limit: u64) -> Sync {
+    let host = Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new(EMAIL));
+    let mut cfg = config("laptop");
+    cfg.policy.cache_limit_bytes = 0;
+    cfg.policy.pin_limit_bytes = limit;
+    block_on(Sync::open(cfg, host)).unwrap()
+}
+
+fn device(limit: u64) -> (FakeServer, CountingStore, Sync, Space) {
+    let srv = server();
+    let store = CountingStore::default();
+    let sync = open(&srv, &store, limit);
+    signed_up(&sync);
+    let space = block_on(sync.create_space("drive")).unwrap();
+    block_on(sync.flush()).unwrap();
+    (srv, store, sync, space)
+}
+
+async fn put(s: &Space, path: &str, bytes: &[u8]) -> Node {
+    s.put(
+        path,
+        PutSource::Bytes(bytes.to_vec()),
+        PutOptions::default(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn held(store: &CountingStore) -> BTreeSet<[u8; 32]> {
+    store
+        .blob_list(BlobKind::Pinned)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+#[test]
+fn pending_folder_and_direct_pin_survive_rename_ack_and_restart() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let bytes = data(6, 1_500_000);
+        let note = put(&space, "/trip/note", b"gate 11").await;
+        let file = put(&space, "/trip/map", &bytes).await;
+        let pin = space.pin("/trip", true).await.unwrap().unwrap();
+        assert_eq!(pin.files, 2);
+        assert_eq!(pin.bytes, bytes.len() as u64 + 7);
+        assert_eq!(pin.state, PinState::Ready);
+        assert_eq!(
+            note.pin_status(),
+            Some(PinStatus {
+                direct: false,
+                state: PinState::Ready
+            })
+        );
+        let original = sync.pin_usage();
+        assert!(original.0 > bytes.len() as u64);
+        assert_eq!(original.1, LIMIT);
+        file.pin(true).await.unwrap();
+        assert_eq!(sync.pin_usage(), original);
+        assert!(file.pin_status().unwrap().direct);
+        space.pin("/trip", false).await.unwrap();
+        assert!(note.pin_status().is_none());
+        assert!(file.pin_status().unwrap().direct);
+        file.rename("roads").await.unwrap();
+        sync.flush().await.unwrap();
+        assert_eq!(sync.pins().unwrap()[0].state, PinState::Ready);
+        assert!(store.blob_list(BlobKind::Cache).await.unwrap().is_empty());
+        let id = space.id();
+        drop((space, sync, file, note));
+
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        let sync = open(&srv, &store, LIMIT);
+        let space = sync.space_by_id(id).await.unwrap();
+        let f = space.node("/trip/roads").await.unwrap().unwrap();
+        assert_eq!(
+            f.pin_status(),
+            Some(PinStatus {
+                direct: true,
+                state: PinState::Ready
+            })
+        );
+        assert_eq!(f.read_all().await.unwrap(), bytes);
+        assert_eq!(
+            f.read(Some((22, 4096))).read_to_end().await.unwrap(),
+            bytes[22..4096]
+        );
+        assert!(f.pin(false).await.unwrap().is_none());
+        assert!(held(&store).await.is_empty());
+        assert_eq!(sync.pin_usage().0, 0);
+        assert!(sync.pins().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn growth_cannot_publish_a_partial_pin_or_block_a_flush() {
+    let (_srv, store, sync, space) = device(64 << 10);
+    block_on(async {
+        let file = put(&space, "/small", &data(11, 9000)).await;
+        let huge = put(&space, "/large", &data(12, 90_000)).await;
+        sync.flush().await.unwrap();
+        file.pin(true).await.unwrap();
+        let original = held(&store).await;
+        assert!(!original.is_empty());
+        assert!(matches!(
+            huge.pin(true).await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(held(&store).await, original);
+        assert_eq!(sync.pins().unwrap().len(), 1);
+
+        file.write(PutSource::Bytes(data(13, 80_000)), PutOptions::default())
+            .await
+            .unwrap();
+        sync.flush().await.unwrap();
+        let p = sync.pins().unwrap()[0];
+        assert_eq!(p.state, PinState::TooLarge);
+        assert_eq!(p.bytes, 9000);
+        assert_eq!(held(&store).await, original);
+        file.write(PutSource::Bytes(data(14, 11_000)), PutOptions::default())
+            .await
+            .unwrap();
+        sync.flush().await.unwrap();
+        assert_eq!(file.pin_status().unwrap().state, PinState::Ready);
+        assert_eq!(sync.pins().unwrap()[0].bytes, 11_000);
+        assert!(held(&store).await.is_disjoint(&original));
+        file.delete().await.unwrap();
+        sync.flush().await.unwrap();
+        assert!(sync.pins().unwrap().is_empty());
+        assert!(held(&store).await.is_empty());
+    });
+}
+
+#[test]
+fn startup_sweeps_interrupted_writes_and_repairs_missing_shared_bytes() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let file = put(&space, "/work/x", &data(5, 42_000)).await;
+        sync.flush().await.unwrap();
+        file.pin(true).await.unwrap();
+        space.pin("/work", true).await.unwrap();
+        let saved = held(&store).await;
+        let lost = saved.first().unwrap();
+        drop((file, space, sync));
+        store.blob_delete(BlobKind::Pinned, lost).await.unwrap();
+        store
+            .blob_put(BlobKind::Pinned, &[77; 32], b"orphan")
+            .await
+            .unwrap();
+
+        let sync = open(&srv, &store, LIMIT);
+        assert!(!held(&store).await.contains(&[77; 32]));
+        assert_eq!(sync.pins().unwrap().len(), 2);
+        assert!(
+            sync.pins()
+                .unwrap()
+                .iter()
+                .all(|p| p.state == PinState::Unavailable)
+        );
+        sync.refresh_pins().await.unwrap();
+        assert!(
+            sync.pins()
+                .unwrap()
+                .iter()
+                .all(|p| p.state == PinState::Ready)
+        );
+        assert_eq!(held(&store).await, saved);
+    });
+}
+
+#[test]
+fn quota_and_mid_download_failure_preserve_other_pins() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let a = put(&space, "/a", &data(99, 16_000)).await;
+        let b = put(&space, "/b", &data(100, 1_100_000)).await;
+        sync.flush().await.unwrap();
+        a.pin(true).await.unwrap();
+        let initial = held(&store).await;
+        let reads = Rc::new(Cell::new(0));
+        let count = reads.clone();
+        srv.set_break_after(move |req| {
+            if !req.url.ends_with("/chunks/read") {
+                return false;
+            }
+            count.set(count.get() + 1);
+            count.get() > 1
+        });
+        assert!(b.pin(true).await.is_err());
+        assert!(reads.get() > 1);
+        srv.set_break_after(|_| false);
+        assert_eq!(held(&store).await, initial);
+        store.commit_quota.set(true);
+        assert!(matches!(
+            b.pin(true).await,
+            Err(Error::Store(StoreError::QuotaExceeded))
+        ));
+        store.commit_quota.set(false);
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(held(&store).await, initial);
+        assert!(b.pin_status().is_none());
+        assert_eq!(a.pin_status().unwrap().state, PinState::Ready);
+        b.pin(true).await.unwrap();
+        assert_eq!(sync.pins().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn nested_share_is_separate_and_a_removed_member_loses_the_pin() {
+    let (srv, sync, space) = setup(EMAIL);
+    block_on(async {
+        put(&space, "/personal", b"one").await;
+        put(&space, "/project/brief", b"two").await;
+        sync.flush().await.unwrap();
+        let inv = space
+            .share(
+                "/project",
+                opts("lee@example.org", true, Delivery::SelfDelivered),
+            )
+            .await
+            .unwrap();
+        sync.flush().await.unwrap();
+        let parent = space.pin("/", true).await.unwrap().unwrap();
+        assert_eq!(parent.files, 1);
+        assert_eq!(parent.skipped, 1);
+        let nested = space.pin("/project", true).await.unwrap().unwrap();
+        assert_eq!(nested.space, inv.space_id);
+        assert_eq!(nested.files, 1);
+        assert_eq!(sync.pins().unwrap().len(), 2);
+        let (guest, shared) = join(&srv, &sync, &space, "alice@example.org");
+        shared.pin("/", true).await.unwrap();
+        assert!(!guest.pins().unwrap().is_empty());
+        space
+            .remove_member(guest.inner.ready_identity().unwrap().account_id())
+            .await
+            .unwrap();
+        guest.flush().await.unwrap();
+        assert!(guest.pins().unwrap().is_empty());
+        assert_eq!(guest.pin_usage().0, 0);
+        assert!(shared.pin("/", true).await.is_err());
+    });
+}
+
+#[test]
+fn offline_stream_keeps_large_events_and_a_catalogue_across_checkpoint_and_restart() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let bytes = data(6, 1_500_000);
+        let log = space.stream("notes", 3).unwrap();
+        let catalog = space.stream("catalog", 1).unwrap();
+        catalog.append(b"schema").await.unwrap();
+        for i in 0u8..19 {
+            log.append(&[i; 5000]).await.unwrap();
+        }
+        log.append(&bytes).await.unwrap();
+        let info = log.pin_with(std::slice::from_ref(&catalog)).await.unwrap();
+        assert_eq!(info.events, 21);
+        assert_eq!(info.state, PinState::Ready);
+        assert!(sync.pin_usage().0 > bytes.len() as u64);
+        sync.flush().await.unwrap();
+        space.checkpoint_now().await.unwrap();
+        log.append(b"tail").await.unwrap();
+        sync.flush().await.unwrap();
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(log.pin_status().unwrap().events, 22);
+        assert_eq!(
+            log.pin_status().unwrap().bytes,
+            (1_500_000 + 19 * 5000 + 10) as u64
+        );
+        let usage = sync.pin_usage();
+        catalog.pin(true).await.unwrap();
+        assert_eq!(sync.pin_usage(), usage);
+        assert!(sync.pins().unwrap().is_empty());
+        assert_eq!(sync.stream_pins().unwrap().len(), 2);
+        assert!(store.blob_list(BlobKind::Cache).await.unwrap().is_empty());
+        let id = space.id();
+        drop((space, sync, log, catalog));
+
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        let sync = open(&srv, &store, LIMIT);
+        let space = sync.space_by_id(id).await.unwrap();
+        let log = space.stream("notes", 3).unwrap();
+        let catalog = space.stream("catalog", 1).unwrap();
+        assert_eq!(log.pin_status().unwrap().state, PinState::Ready);
+        assert_eq!(
+            catalog.reader().await.unwrap().read(0, 1).await.unwrap()[0].data,
+            b"schema"
+        );
+        catalog.pin(false).await.unwrap();
+        assert_eq!(sync.pin_usage(), usage);
+        let events = log.reader().await.unwrap().read(0, 64).await.unwrap();
+        assert_eq!(events.len(), 21);
+        assert!(events[19].data == bytes);
+        assert_eq!(events[20].data, b"tail");
+        log.append(b"flight mode").await.unwrap();
+        assert!(
+            log.reader()
+                .await
+                .unwrap()
+                .read(events[20].seq, 1)
+                .await
+                .unwrap()[0]
+                .pending
+        );
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(log.pin_status().unwrap().events, 23);
+        log.pin(false).await.unwrap();
+        assert!(sync.stream_pins().unwrap().is_empty());
+        assert!(held(&store).await.is_empty());
+        assert_eq!(sync.pin_usage().0, 0);
+    });
+}
+
+#[test]
+fn interrupted_stream_refresh_preserves_previous_pin_and_other_selections() {
+    let (srv, store, sync, space) = device(3 << 20);
+    block_on(async {
+        let log = space.stream("drafts", 1).unwrap();
+        let other = sync.create_space("separate").await.unwrap();
+        assert!(matches!(
+            log.pin_with(&[other.stream("drafts", 1).unwrap()]).await,
+            Err(Error::InvalidArgument(_))
+        ));
+        let file = put(&space, "/map", &data(34, 14_000)).await;
+        log.append(&data(5, 1_100_000)).await.unwrap();
+        sync.flush().await.unwrap();
+        file.pin(true).await.unwrap();
+        let files = held(&store).await;
+        log.pin(true).await.unwrap();
+        let original = held(&store).await;
+        assert!(original.is_superset(&files) && files.len() < original.len());
+        log.append(&data(7, 1_100_000)).await.unwrap();
+        srv.set_break_after(|req| req.url.ends_with("/chunks/read"));
+        sync.flush().await.unwrap();
+        assert!(sync.refresh_pins().await.is_err());
+        assert_eq!(log.pin_status().unwrap().state, PinState::Unavailable);
+        assert_eq!(log.pin_status().unwrap().events, 1);
+        assert_eq!(original, held(&store).await);
+        srv.set_break_after(|_| false);
+        store.commit_quota.set(true);
+        assert!(sync.refresh_pins().await.is_err());
+        store.commit_quota.set(false);
+        assert_eq!(original, held(&store).await);
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(log.pin_status().unwrap().events, 2);
+        let complete = held(&store).await;
+        log.append(&data(8, 1_100_000)).await.unwrap();
+        sync.flush().await.unwrap();
+        assert_eq!(log.pin_status().unwrap().state, PinState::TooLarge);
+        assert_eq!(log.pin_status().unwrap().events, 2);
+        assert_eq!(complete, held(&store).await);
+        log.pin(false).await.unwrap();
+        assert_eq!(files, held(&store).await);
+        assert_eq!(file.pin_status().unwrap().state, PinState::Ready);
+    });
+}

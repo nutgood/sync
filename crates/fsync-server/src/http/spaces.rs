@@ -1,0 +1,90 @@
+//! Spaces (API "Spaces, keyrings and logs"; server.md S-10.5.1-S-10.5.3, S-10.5.10):
+//! `POST /v1/spaces`, `GET /v1/spaces`, `GET /v1/spaces/{space_id}`,
+//! `DELETE /v1/spaces/{space_id}`.
+
+use axum::extract::{OriginalUri, Path, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Extension, Router};
+use fsync_proto::api::SpaceCreateResponse;
+use fsync_proto::ids::SpaceId;
+
+use crate::auth::{Authed, BodyLimit};
+use crate::domain::commit::Caller;
+use crate::domain::{keyring, spaces};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+/// `POST /v1/spaces` body limit (S-7.2).
+pub const SPACE_CREATE_MAX: usize = 8_388_608;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/spaces", post(create).get(list))
+        .route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)))
+        .route("/v1/spaces/{space_id}", get(get_one).delete(delete))
+}
+
+/// The caller of a Session call.
+pub fn caller(a: &Authed) -> ApiResult<Caller> {
+    let s = a.session()?;
+    Ok(Caller::session(a.principal.ip(), s.clone()))
+}
+
+/// `POST /v1/spaces` (Session): `[genesis, epoch0]`.
+async fn create(
+    State(st): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    a: Authed,
+) -> ApiResult<Response> {
+    let c = caller(&a)?;
+    let q = super::query_map(&uri)?;
+    if let Some(r) = q.get("region")
+        && r != "default"
+    {
+        return Err(ApiError::invalid("unknown region"));
+    }
+    let body = a.cbor()?;
+    let space = keyring::create_space(&st, c, body).await?;
+    Ok(super::json(&SpaceCreateResponse {
+        space_id: SpaceId(space),
+    }))
+}
+
+/// `GET /v1/spaces` (Session).
+async fn list(
+    State(st): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    a: Authed,
+) -> ApiResult<Response> {
+    let s = a.session()?;
+    let q = super::query_map(&uri)?;
+    let page = super::Pagination::from_query(&q)?;
+    let ns = q.get("namespace").cloned();
+    Ok(super::json(&spaces::list_spaces(&st, s, ns, page).await?))
+}
+
+/// `GET /v1/spaces/{space_id}` (Session or Link).
+async fn get_one(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    let p = a.session_or_link()?;
+    let space = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(&spaces::get_space(&st, p, space).await?))
+}
+
+/// `DELETE /v1/spaces/{space_id}` (Session, owner): 202.
+async fn delete(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let space = super::parse_hex::<16>(&space, "space_id")?;
+    spaces::delete_space(&st, &a.principal, space).await?;
+    Ok(super::empty(StatusCode::ACCEPTED))
+}

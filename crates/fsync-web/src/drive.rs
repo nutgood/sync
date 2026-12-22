@@ -1,0 +1,886 @@
+//! Thin UI bridge. Only the worker gets a Drive handle. The browser transports
+//! binary data separately from these JSON commands, in bounded pieces.
+use std::cell::RefCell;
+
+use fsync_client::{
+    AccountId, AccountStatus, AutoComplete, DeviceId, Directory, EnrollmentOutcome, Error, Event,
+    Host, InviteId, KeyChoice, LinkSpace, MemberId, MemoryStore, Node, NodeId, Role, SignUpOutcome,
+    Space, SpaceId, Status, Sync, SyncConfig, VersionId,
+};
+use fsync_tree::ROOT;
+use futures::future::{Either, select};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use wasm_bindgen::prelude::*;
+
+use crate::host::Browser;
+
+mod developer;
+mod document;
+mod files;
+mod machine;
+mod pins;
+mod sharing;
+mod sql;
+mod views;
+
+const HOME: &str = "My drive";
+const STAR_PREFIX: &str = "drive.star.";
+const NAMESPACE: &str = "org.fsync.drive";
+const CLIENT: &str = "drive-web";
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = driveNotify)]
+    fn notify(message: &str);
+}
+
+enum Session {
+    Device(Sync),
+    Link(LinkSpace),
+}
+
+#[wasm_bindgen]
+pub struct Drive {
+    session: Session,
+    host: Host,
+    origin: String,
+    // The worker serializes list and scan commands. Hold on to a snapshot only for a
+    // sequence of list/scan requests, so live pushes cannot skip or repeat rows.
+    page: RefCell<Option<(SpaceId, Directory)>>,
+    services: RefCell<machine::Services>,
+    databases: futures::lock::Mutex<sql::Sessions>,
+}
+
+fn public_error(err: Error) -> JsValue {
+    let text = match err {
+        Error::Server { code, .. } => format!("Sync server returned {}", code.as_str()),
+        Error::Tamper(_) | Error::SpaceFaulted(_) =>
+            "Verification failed. Sync stopped for this drive. Keep this browser's data and contact your host.".into(),
+        Error::InvalidArgument(reason) => reason,
+        Error::VersionGone => "This version is no longer available. Older files in Trash may be missing after a checkpoint recovery.".into(),
+        Error::Offline => {
+            let offline = js_sys::Error::new("Could not reach the drive. Check your connection.");
+            offline.set_name("DriveOffline");
+            return offline.into();
+        }
+        Error::Store(fsync_client::StoreError::QuotaExceeded) =>
+            "Browser storage is full. Free some space without clearing this drive’s site data, then sign in again.".into(),
+        Error::Host(fsync_client::HostError::Cancelled) => "Sign in again to continue.".into(),
+        other => other.to_string(),
+    };
+    js_sys::Error::new(&text).into()
+}
+
+// Share links are anonymous. A rejected link cannot be repaired by signing
+// into an account, and an outage is distinct from a refusal of access.
+fn link_error(err: Error) -> JsValue {
+    use fsync_client::ProtoErrorCode as Code;
+    let message = match err {
+        Error::Server {
+            code: Code::Unauthorized | Code::NotMember | Code::NotFound | Code::KeyNotHeld,
+            ..
+        }
+        | Error::KeyUnavailable => "The owner may have revoked this link. Ask them for a new one.",
+        Error::InvalidArgument(_) => "Open the complete link, including the part after the #.",
+        Error::Server {
+            code: Code::RateLimited,
+            ..
+        } => "This drive is busy. Wait a moment and try again.",
+        Error::Server {
+            code: Code::Internal | Code::Unavailable,
+            ..
+        } => "This drive is temporarily unavailable. Try again in a moment.",
+        other => return public_error(other),
+    };
+    js_sys::Error::new(message).into()
+}
+
+fn config(origin: &str, label: &str) -> SyncConfig {
+    let mut cfg = SyncConfig::new(origin, NAMESPACE, CLIENT, label);
+    cfg.allow_http = origin.starts_with("http://");
+    // This namespace is served with the matching Drive client. Generic Sync
+    // clients continue to write v1 until their deployment opts in.
+    cfg.policy.compact_pages = true;
+    cfg.policy.mount_meta_prefix = Some(STAR_PREFIX.to_owned());
+    cfg.policy.cache_limit_bytes = 128 << 20;
+    // An admin always sees and explicitly approves the verified recipient.
+    cfg.policy.auto_complete_invites = AutoComplete::Never;
+    cfg
+}
+
+#[wasm_bindgen]
+impl Drive {
+    pub async fn open(origin: String, label: String) -> Result<Drive, JsValue> {
+        let host = Host::new(Browser, Browser, Browser).with_id_tokens(Browser);
+        let sync = Sync::open(config(&origin, &label), host.clone())
+            .await
+            .map_err(public_error)?;
+        Ok(Self {
+            session: Session::Device(sync),
+            host,
+            origin,
+            page: RefCell::default(),
+            databases: futures::lock::Mutex::default(),
+            services: RefCell::default(),
+        })
+    }
+
+    /// Link sessions never open a device's IndexedDB, credentials or outbox.
+    pub async fn link(origin: String, url: String) -> Result<Drive, JsValue> {
+        if !url.starts_with(&format!("{origin}/link/")) {
+            return Err(js_sys::Error::new("Open this link on the host that created it.").into());
+        }
+        let host = Host::new(Browser, MemoryStore::new(), Browser);
+        let client = Sync::open_link(config(&origin, "Link viewer"), host.clone(), &url)
+            .await
+            .map_err(link_error)?;
+        Ok(Self {
+            session: Session::Link(client),
+            host,
+            origin,
+            page: RefCell::default(),
+            databases: futures::lock::Mutex::default(),
+            services: RefCell::default(),
+        })
+    }
+
+    /// The worker passes a request-local upload Blob or download sink separately
+    /// from the serializable command. Several output streams may interleave.
+    pub async fn command(
+        &self,
+        request: &str,
+        transfer: JsValue,
+        cancelled: Option<js_sys::Promise>,
+    ) -> Result<String, JsValue> {
+        let command = serde_json::from_str(request)
+            .map_err(|_| js_sys::Error::new("Invalid drive command."))?;
+        let link_poll =
+            matches!(command, Command::Sync) && matches!(self.session, Session::Link(_));
+        let preview = matches!(command, Command::Read { .. });
+        let work = self.dispatch(command, transfer);
+        let result = if preview && let Some(cancelled) = cancelled {
+            self.host
+                .with_cancellable_reads(
+                    async move {
+                        let _ = wasm_bindgen_futures::JsFuture::from(cancelled).await;
+                    },
+                    work,
+                )
+                .await
+        } else {
+            work.await
+        };
+        result
+            .map(|v| v.to_string())
+            .map_err(if link_poll { link_error } else { public_error })
+    }
+
+    /// Run the Sync engine concurrently with user commands until shutdown.
+    pub async fn run(&self) -> Result<(), JsValue> {
+        let sync = self.device().map_err(public_error)?;
+        let mut events = sync.events();
+        let mut running = sync.run();
+        loop {
+            match select(running, Box::pin(events.next())).await {
+                Either::Left((done, _)) => return done.map_err(public_error),
+                Either::Right((Some(event), next)) => {
+                    running = next;
+                    let value = match event {
+                        Event::DeviceRemoved => {
+                            json!({"type":"fatal","message":"This browser was removed. Sign in to pair a new device."})
+                        }
+                        Event::DeviceVerificationRequired => {
+                            json!({"type":"fatal","message":"Drive locked because the server rejected this device. Sign in to check access. Local changes are still on this browser."})
+                        }
+                        // Cursor motion is independent of durable refreshes.
+                        Event::LiveChanged { space } => json!({"type":"live", "space":space}),
+                        Event::StatusChanged(s) => json!({"type":"status","status":status(&s)}),
+                        Event::SpaceAdded { .. }
+                        | Event::PinsChanged { .. }
+                        | Event::SpaceUpdated { .. }
+                        | Event::WriteCommitted { .. }
+                        | Event::Conflict { .. } => json!({"type":"changed"}),
+                        Event::EnrollmentRequested { .. } => json!({"type":"enrollment"}),
+                        Event::InviteAwaitingConfirmation { .. } | Event::InviteReceived { .. } => {
+                            json!({"type":"invitations"})
+                        }
+                        Event::MasterBlobFetched => {
+                            json!({"type":"alert","message":"A device started account recovery."})
+                        }
+                        Event::WriteBlocked { .. } => json!({"type":"alert","message":
+                            "A change couldn’t sync. Open Sync details to review it."}),
+                        Event::ResetStarted { .. } => {
+                            json!({"type":"alert","message":"Account reset requested."})
+                        }
+                        Event::Tamper { .. }
+                        | Event::FaultyOp { .. }
+                        | Event::FaultyWriter { .. }
+                        | Event::CheckpointObjection { .. } => {
+                            json!({"type":"alert","message":"Sync detected a verification problem. Keep your device data and check with your host."})
+                        }
+                    };
+                    notify(&value.to_string());
+                }
+                Either::Right((None, _)) => return Ok(()),
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Session::Device(sync) = &self.session {
+            sync.shutdown();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+enum Command {
+    Sql {
+        space: SpaceId,
+        action: sql::Action,
+    },
+    Begin,
+    Confirm {
+        answers: [(u8, String); 2],
+    },
+    Pair,
+    CancelPair,
+    Wait,
+    Recover {
+        key: String,
+    },
+    Devices,
+    Approve {
+        request: String,
+        code: String,
+        fingerprint: String,
+    },
+    Decline {
+        request: String,
+    },
+    Revoke {
+        device: DeviceId,
+    },
+    Home,
+    Spaces,
+    Sync,
+    Usage,
+    Pending,
+    Retry,
+    ExportPending {
+        space: SpaceId,
+        intent: u64,
+    },
+    Cancel {
+        space: SpaceId,
+        intent: u64,
+    },
+    Checkpoint {
+        space: SpaceId,
+    },
+    Checkpoints {
+        space: SpaceId,
+    },
+    SignOut,
+    ServiceAccounts,
+    Services {
+        space: SpaceId,
+    },
+    GrantService {
+        space: SpaceId,
+        node: NodeId,
+        label: String,
+        role: Role,
+        minutes: u32,
+        checkpoint: bool,
+        limit: Option<u32>,
+    },
+    RunService {
+        space: SpaceId,
+        account: AccountId,
+        save: bool,
+    },
+    ServiceCheckpoint {
+        space: SpaceId,
+        account: AccountId,
+    },
+    RemoveService {
+        space: SpaceId,
+        account: AccountId,
+    },
+    RevokeService {
+        account: AccountId,
+    },
+    Entry {
+        space: SpaceId,
+        node: NodeId,
+    },
+    List {
+        space: SpaceId,
+        parent: NodeId,
+        after: Option<(String, NodeId)>,
+    },
+    Scan {
+        space: SpaceId,
+        after: Option<NodeId>,
+    },
+    LogPage {
+        space: SpaceId,
+        after: u64,
+    },
+    Mosaic {
+        space: SpaceId,
+        edits: Option<Vec<developer::Pixel>>,
+    },
+    PutBlob {
+        space: SpaceId,
+        name: String,
+        media: String,
+    },
+    GetBlob {
+        space: SpaceId,
+        id: fsync_client::ManifestId,
+    },
+    BlobList {
+        space: SpaceId,
+    },
+    ViewIndex {
+        space: SpaceId,
+        mode: views::Preset,
+        group: Option<String>,
+        verify: bool,
+        after: Option<String>,
+    },
+    PublishIndex {
+        space: SpaceId,
+        mode: views::Preset,
+    },
+    CreateDocument {
+        space: SpaceId,
+        parent: NodeId,
+        name: String,
+    },
+    Document {
+        space: SpaceId,
+        node: NodeId,
+        tag: Option<String>,
+    },
+    EditDocument {
+        space: SpaceId,
+        node: NodeId,
+        frontier: std::collections::BTreeMap<String, i32>,
+        edits: Vec<fsync_client::document::Edit>,
+    },
+    TagDocument {
+        space: SpaceId,
+        node: NodeId,
+        name: String,
+    },
+    RestoreDocument {
+        space: SpaceId,
+        node: NodeId,
+        name: String,
+    },
+    DocPresence {
+        space: SpaceId,
+        node: NodeId,
+        update: fsync_client::live::cursor::Update,
+    },
+    Mkdir {
+        space: SpaceId,
+        parent: NodeId,
+        name: String,
+    },
+    Upload {
+        space: SpaceId,
+        parent: NodeId,
+        name: String,
+        media: Option<String>,
+        modified: Option<u64>,
+        replace: Option<(NodeId, VersionId)>,
+    },
+    Read {
+        space: SpaceId,
+        node: NodeId,
+        version: Option<VersionId>,
+    },
+    Relocate {
+        space: SpaceId,
+        node: NodeId,
+        parent: NodeId,
+        name: String,
+    },
+    Star {
+        space: SpaceId,
+        node: NodeId,
+        on: bool,
+    },
+    Pin {
+        space: SpaceId,
+        node: NodeId,
+        on: bool,
+    },
+    Offline,
+    Trash {
+        space: SpaceId,
+        node: NodeId,
+        deleted: bool,
+        name: Option<String>,
+    },
+    Versions {
+        space: SpaceId,
+        node: NodeId,
+    },
+    Restore {
+        space: SpaceId,
+        node: NodeId,
+        version: VersionId,
+    },
+    ShareLink {
+        space: SpaceId,
+        node: NodeId,
+    },
+    Access {
+        space: SpaceId,
+    },
+    RemoveLink {
+        space: SpaceId,
+        member: MemberId,
+    },
+    RemoveMember {
+        space: SpaceId,
+        account: AccountId,
+    },
+    SetRole {
+        space: SpaceId,
+        account: AccountId,
+        role: Role,
+    },
+    Invite {
+        space: SpaceId,
+        node: NodeId,
+        username: String,
+        role: Role,
+        #[serde(rename = "withHistory")]
+        with_history: bool,
+    },
+    Invitations,
+    Inspect {
+        url: String,
+    },
+    Accept {
+        url: String,
+    },
+    Recipient {
+        space: SpaceId,
+        invite: InviteId,
+    },
+    Complete {
+        space: SpaceId,
+        invite: InviteId,
+        account: AccountId,
+    },
+    CancelInvite {
+        space: SpaceId,
+        invite: InviteId,
+    },
+    InviteLink {
+        space: SpaceId,
+        invite: InviteId,
+    },
+}
+
+fn status(s: &Status) -> Value {
+    json!({"online":s.online, "realtime":s.realtime, "pending":s.pending_batches,
+           "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len()})
+}
+
+impl Drive {
+    fn device(&self) -> Result<&Sync, Error> {
+        match &self.session {
+            Session::Device(sync) => Ok(sync),
+            Session::Link(_) => Err(Error::NoAccount),
+        }
+    }
+
+    async fn space(&self, space: SpaceId) -> Result<Space, Error> {
+        self.device()?.space_by_id(space).await
+    }
+
+    async fn node(&self, space: SpaceId, node: NodeId) -> Result<Node, Error> {
+        self.space(space)
+            .await?
+            .node_by_id(node)
+            .await?
+            .ok_or(Error::NotFound)
+    }
+
+    async fn phase(&self) -> Result<Value, Error> {
+        let s = self.device()?;
+        if s.account_status() == AccountStatus::NoAccount
+            && let SignUpOutcome::AccountExists { .. } = s.sign_up().await?
+        {
+            return Ok(json!({"phase":"newDevice"}));
+        }
+        match s.account_status() {
+            AccountStatus::MasterKeyUnconfirmed { .. } => {
+                let key = s.master_key_ceremony().ok_or(Error::Rng)?;
+                Ok(json!({"phase":"backup", "text":key.text, "groups":key.ask_groups}))
+            }
+            AccountStatus::PendingEnrollment {
+                code, fingerprint, ..
+            } => Ok(json!({"phase":"pairing", "code":code, "fingerprint":fingerprint})),
+            AccountStatus::Ready {
+                account_id,
+                device_id,
+            } => Ok(json!({"phase":"ready", "account":account_id, "device":device_id})),
+            AccountStatus::Reset { .. } => Err(Error::InvalidArgument(
+                "An account reset is pending.".into(),
+            )),
+            AccountStatus::NoAccount => Err(Error::NoAccount),
+        }
+    }
+
+    async fn dispatch(&self, cmd: Command, transfer: JsValue) -> Result<Value, Error> {
+        use Command::*;
+        match cmd {
+            Sql { space, action } => return self.database(space, action, transfer).await,
+            Begin => {
+                let s = self.device()?;
+                if matches!(
+                    s.account_status(),
+                    AccountStatus::Ready { .. } | AccountStatus::NoAccount
+                ) && s.devices().removed().await?
+                {
+                    return Ok(json!({"phase":"removed"}));
+                }
+                return self.phase().await;
+            }
+            Confirm { answers } => {
+                self.device()?.confirm_master_key(&answers).await?;
+                return self.phase().await;
+            }
+            Pair => {
+                self.device()?
+                    .request_enrollment(KeyChoice::Primary)
+                    .await?;
+                return self.phase().await;
+            }
+            CancelPair => {
+                self.device()?.cancel_enrollment().await?;
+                return Ok(json!({"phase":"newDevice"}));
+            }
+            Wait => {
+                let result = self.device()?.await_enrollment().await?;
+                if !matches!(
+                    result,
+                    EnrollmentOutcome::Approved {
+                        key: KeyChoice::Primary
+                    }
+                ) {
+                    return Err(Error::InvalidArgument(
+                        "Device approval expired or was declined.".into(),
+                    ));
+                }
+                return self.phase().await;
+            }
+            Recover { key } => {
+                let sync = self.device()?;
+                if sync.account_status() != AccountStatus::NoAccount {
+                    return Err(Error::InvalidArgument(
+                        "This browser is already registered.".into(),
+                    ));
+                }
+                // Add a device with the recovery key. Revocation is a separate
+                // explicit action. Do not implicitly remove every existing device.
+                sync.recover(key.trim()).await?;
+                return self.phase().await;
+            }
+            Devices => {
+                let devices = self.device()?.devices();
+                let known: Vec<_> = devices
+                    .list()
+                    .await?
+                    .iter()
+                    .map(|d| json!({"id":d.device_id,"label":d.label,"current":d.this_device}))
+                    .collect();
+                let pending: Vec<_> = devices
+                    .pending()
+                    .await?
+                    .iter()
+                    .filter(|d| {
+                        d.client_id == CLIENT
+                            && d.namespace == NAMESPACE
+                            && d.requested_key == KeyChoice::Primary
+                    })
+                    .map(|d| {
+                        json!({"request":d.enrollment_id, "label":d.device_label,
+                        "code":d.code, "fingerprint":d.fingerprint})
+                    })
+                    .collect();
+                return Ok(json!({"known":known,"pending":pending,
+                    "revoking":devices.revocation_pending().await?}));
+            }
+            Approve {
+                request,
+                code,
+                fingerprint,
+            } => {
+                self.device()?
+                    .devices()
+                    .approve_checked(&request, KeyChoice::Primary, &code, &fingerprint)
+                    .await?
+            }
+            Decline { request } => self.device()?.devices().decline(&request).await?,
+            Revoke { device } => {
+                let result = self.device()?.devices().revoke(device).await?;
+                return Ok(json!({"unrotated":result.unrotated.len(),
+                    "incomplete":result.incomplete_spaces.len()}));
+            }
+            Home => {
+                let id = match &self.session {
+                    Session::Device(sync) => sync.space(HOME).await?.id(),
+                    Session::Link(link) => link.space_id(),
+                };
+                return Ok(json!(id));
+            }
+            Spaces => return self.spaces().await,
+            Sync => match &self.session {
+                Session::Device(sync) => sync.flush().await?,
+                Session::Link(link) => match link.sync().await {
+                    Ok(()) => (),
+                    Err(
+                        Error::Offline
+                        | Error::Server {
+                            code:
+                                fsync_client::ProtoErrorCode::Unavailable
+                                | fsync_client::ProtoErrorCode::Internal
+                                | fsync_client::ProtoErrorCode::RateLimited,
+                            ..
+                        },
+                    ) => return Ok(json!({"offline":true})),
+                    Err(e) => return Err(e),
+                },
+            },
+            Usage => return Ok(json!(self.device()?.usage().await?.account)),
+            Pending => {
+                let writes = self.device()?.pending_writes().await?;
+                return Ok(Value::Array(writes.into_iter().map(|(space,intent)|
+                    json!({"space":space,"intent":intent.intent,
+                        "label":intent.label,"state":intent.state,"blocked":intent.blocked.as_ref().map(|c|c.as_str()),
+                        "bytes":intent.pending_bytes,"staged":intent.staged_files})).collect()));
+            }
+            Retry => self.device()?.retry_blocked().await?,
+            Cancel { space, intent } => self.device()?.discard_pending_write(space, intent).await?,
+            ExportPending { space, intent } => {
+                let files = self
+                    .device()?
+                    .stream_pending_files(space, intent, async |_, chunk| {
+                        crate::host::receive(&transfer, chunk).await
+                    })
+                    .await?;
+                if files.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "This change has no staged files to export.".into(),
+                    ));
+                }
+                return Ok(json!(files));
+            }
+            Checkpoint { space } => {
+                let space = self.space(space).await?;
+                space.flush().await?;
+                return Ok(json!(space.checkpoint_now().await?.seq));
+            }
+            Checkpoints { space } => {
+                let list = self.space(space).await?.checkpoints().await?;
+                return Ok(Value::Array(
+                    list.iter()
+                        .map(|c| {
+                            json!({"seq":c.seq,
+                    "signed":c.signed_at_ms, "objections":c.objections})
+                        })
+                        .collect(),
+                ));
+            }
+            SignOut => {
+                self.services.borrow_mut().clear();
+                let sync = self.device()?;
+                if matches!(
+                    sync.account_status(),
+                    AccountStatus::Ready { .. } | AccountStatus::MasterKeyUnconfirmed { .. }
+                ) {
+                    sync.sign_out().await?;
+                }
+            }
+            Entry { space, node } => {
+                return Ok(self.entry_in(space, &self.directory(space).await?.entry(node).await?));
+            }
+            List {
+                space,
+                parent,
+                after,
+            } => return self.list(space, parent, after).await,
+            Scan { space, after } => return self.scan(space, after).await,
+            LogPage { space, after } => return self.log_page(space, after).await,
+            Mosaic { space, edits } => return self.mosaic(space, edits).await,
+            PutBlob { space, name, media } => {
+                return self.put_blob(space, name, media, transfer).await;
+            }
+            GetBlob { space, id } => self.get_blob(space, id, &transfer).await?,
+            BlobList { space } => return self.blob_list(space).await,
+            ViewIndex {
+                space,
+                mode,
+                group,
+                verify,
+                after,
+            } => return self.view_index(space, mode, group, verify, after).await,
+            PublishIndex { space, mode } => return self.publish_index(space, mode).await,
+            CreateDocument {
+                space,
+                parent,
+                name,
+            } => {
+                let doc = self
+                    .node(space, parent)
+                    .await?
+                    .create_document(&name)
+                    .await?;
+                return Ok(json!(doc.node().id()));
+            }
+            Document { space, node, tag } => {
+                return self.doc_state(space, node, tag.as_deref()).await;
+            }
+            EditDocument {
+                space,
+                node,
+                frontier,
+                edits,
+            } => return self.edit_doc(space, node, frontier, edits).await,
+            TagDocument { space, node, name } => {
+                self.node(space, node)
+                    .await?
+                    .document()
+                    .await?
+                    .tag(&name)
+                    .await?;
+                return self.doc_state(space, node, None).await;
+            }
+            RestoreDocument { space, node, name } => {
+                self.node(space, node)
+                    .await?
+                    .document()
+                    .await?
+                    .restore(&name)
+                    .await?;
+                return self.doc_state(space, node, None).await;
+            }
+            DocPresence {
+                space,
+                node,
+                update,
+            } => return self.doc_presence(space, node, update).await,
+            Mkdir {
+                space,
+                parent,
+                name,
+            } => {
+                return Ok(json!(
+                    self.node(space, parent)
+                        .await?
+                        .create_folder(&name)
+                        .await?
+                        .id()
+                ));
+            }
+            Upload {
+                space,
+                parent,
+                name,
+                media,
+                modified,
+                replace,
+            } => {
+                let data =
+                    fsync_client::PutSource::Reader(Box::new(crate::host::Upload(transfer, 0)));
+                let opts = fsync_client::PutOptions {
+                    media_type: media,
+                    mtime_ms: modified,
+                    ..Default::default()
+                };
+                if let Some((node, expected)) = replace {
+                    let target = self.node(space, node).await?;
+                    target.write_if_current(expected, data, opts).await?;
+                    return Ok(json!(node));
+                }
+                let target = self
+                    .node(space, parent)
+                    .await?
+                    .create_file(&name, data, opts)
+                    .await?;
+                return Ok(json!(target.id()));
+            }
+            Read {
+                space,
+                node,
+                version,
+            } => self.download(space, node, version, &transfer).await?,
+            Relocate {
+                space,
+                node,
+                parent,
+                name,
+            } => {
+                self.node(space, node)
+                    .await?
+                    .relocate(parent, &name)
+                    .await?
+            }
+            Star { space, node, on } => self.star(space, node, on).await?,
+            Pin { space, node, on } => {
+                let result = self.space(space).await?.pin_node(node, on).await?;
+                return Ok(result.map_or(Value::Null, pins::summary));
+            }
+            Offline => return self.offline().await,
+            Trash {
+                space,
+                node,
+                deleted,
+                name,
+            } => {
+                if node == ROOT {
+                    return Err(Error::InvalidArgument("Cannot delete a drive root.".into()));
+                }
+                let n = self.node(space, node).await?;
+                if deleted {
+                    n.delete().await?;
+                } else {
+                    let relocated = match name {
+                        Some(name) => n.restore_from_trash_as(&name).await?,
+                        None => n.restore_from_trash().await?,
+                    };
+                    return Ok(json!(relocated));
+                }
+            }
+            Versions { space, node } => return self.versions(space, node).await,
+            Restore {
+                space,
+                node,
+                version,
+            } => {
+                self.node(space, node).await?.restore(version).await?;
+            }
+            ServiceAccounts
+            | Services { .. }
+            | GrantService { .. }
+            | RunService { .. }
+            | ServiceCheckpoint { .. }
+            | RemoveService { .. }
+            | RevokeService { .. } => return self.service(cmd).await,
+            other => return self.sharing(other).await,
+        }
+        Ok(Value::Null)
+    }
+}

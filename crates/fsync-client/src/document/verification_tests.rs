@@ -1,0 +1,298 @@
+//! Signed op verification and truncation-safe document checkpoints, independent
+//! of the higher-level editing API.
+use fsync_document::{Edit, Replica};
+use fsync_proto::codec::Bytes;
+use fsync_proto::op::{OpPlain, PayloadBody};
+use fsync_tree::{ROOT, TreeOp, kind};
+use pollster::block_on;
+
+use super::snapshot;
+use crate::objects::{plain_op, tests::setup};
+use crate::testing::flows::second_device;
+use crate::{DeviceId, Error, Event, NodeId, Space, WriteBatch, store::table};
+
+const USER: &str = "doc@example.org";
+const NODE: NodeId = NodeId([42; 16]);
+
+fn update(doc: &Replica, author: DeviceId, text: &str) -> fsync_document::Change {
+    doc.edit(
+        author,
+        None,
+        None,
+        &[Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: text.into(),
+        }],
+    )
+    .unwrap()
+    .unwrap()
+}
+
+async fn stage(s: &Space, create: bool, changes: Vec<Vec<u8>>) {
+    s.staged("test document".into(), async move |_, _, st| {
+        if create {
+            st.tree(TreeOp::Create {
+                node: NODE,
+                parent: ROOT,
+                name: "notes".into(),
+                kind: kind::DOCUMENT,
+            })
+            .await?;
+        }
+        for bytes in changes {
+            st.push(plain_op(
+                &OpPlain::Doc,
+                &PayloadBody::Doc(Bytes(bytes)),
+                Some(NODE),
+            ))
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+async fn load(s: &Space) -> Result<Replica, Error> {
+    let cell = s.cell()?;
+    let mut st = cell.state.lock().await;
+    crate::log::ensure_tree(&s.inner, &cell, &mut st).await?;
+    snapshot::load(&s.inner, &cell, &st.tree.as_ref().unwrap().state, NODE).await
+}
+
+#[test]
+fn invalid_signed_edit_is_a_noop_without_losing_the_rest_of_the_batch() {
+    let (_srv, sync, space) = setup(USER);
+    block_on(async {
+        let mut events = sync.events();
+        let author = sync.inner.ready_identity().unwrap().device_id();
+        let a = update(&Replica::default(), author, "one");
+        let b = update(&a.replica, author, "two ");
+        let duplicate = a.update.clone();
+        stage(
+            &space,
+            true,
+            vec![a.update, vec![0x80, 0x77], b.update, duplicate],
+        )
+        .await;
+        sync.flush().await.unwrap();
+        let doc = load(&space).await.unwrap();
+        assert_eq!(doc.content().text(), "two one");
+        assert_eq!(doc.state_hash(), b.replica.state_hash());
+        let bad: Vec<_> = std::iter::from_fn(|| events.try_next())
+            .filter_map(|e| match e {
+                Event::FaultyOp { index, .. } => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bad, vec![2, 4]);
+        let row = space.directory().await.unwrap().entry(NODE).await.unwrap();
+        assert_eq!(row.kind, crate::NodeKind::Document);
+        let cell = space.cell().unwrap();
+        let st = cell.state.lock().await;
+        let rec = st
+            .tree
+            .as_ref()
+            .unwrap()
+            .state
+            .record(NODE)
+            .await
+            .unwrap()
+            .unwrap()
+            .doc
+            .unwrap();
+        assert_eq!(rec.n, 2);
+        assert_eq!(rec.last.idx, 3);
+        assert_eq!(rec.state, b.replica.state_hash());
+    });
+}
+
+#[test]
+fn immediate_checkpoint_snapshots_pending_edits_and_replays_historical_state() {
+    let (srv, sync, space) = setup(USER);
+    block_on(async {
+        let author = sync.inner.ready_identity().unwrap().device_id();
+        let one = update(&Replica::default(), author, "first");
+        stage(&space, true, vec![one.update]).await;
+        let cp = space.checkpoint_now().await.unwrap();
+        assert_eq!(space.cell().unwrap().rec().tree_base.unwrap().seq, cp.seq);
+        assert_eq!(sync.status().pending_batches, 0);
+        assert_eq!(load(&space).await.unwrap().content().text(), "first");
+        let second = second_device(&srv, &sync, USER);
+        let peer = second.space_by_id(space.id()).await.unwrap();
+        assert_eq!(
+            load(&peer).await.unwrap().state_hash(),
+            one.replica.state_hash()
+        );
+        // Simulate the first read of a cold checkpoint. No local replica
+        // row exists, so the snapshot and its current tree digest must agree.
+        let mut clear = WriteBatch::default();
+        clear.delete(table::DOCUMENT, [&space.id().0[..], &NODE.0].concat());
+        second.inner.db.commit(clear).await.unwrap();
+        let pin = peer.pin("/notes", true).await.unwrap().unwrap();
+        assert_eq!(pin.documents, 1);
+        assert_eq!(pin.bytes, one.replica.snapshot().len() as u64);
+        assert_eq!(pin.state, crate::PinState::Ready);
+        let first_size = second.pin_usage().0;
+        let root = peer.pin("/", true).await.unwrap().unwrap();
+        assert_eq!(root.documents, 1);
+        assert_eq!(root.skipped, 0);
+        assert_eq!(second.pin_usage().0, first_size);
+        peer.pin("/", false).await.unwrap();
+        srv.set_intercept(|r| panic!("a pinned read used the network: {}", r.url));
+        assert_eq!(load(&peer).await.unwrap().content().text(), "first");
+        srv.set_intercept(|_| None);
+        let two = update(&one.replica, author, "next ");
+        stage(&space, false, vec![two.update]).await;
+        let cp2 = space.checkpoint_now().await.unwrap();
+        assert!(cp2.seq > cp.seq);
+        second.flush().await.unwrap();
+        let rec = peer.cell().unwrap().rec();
+        assert!(rec.objections.is_empty());
+        assert_eq!(rec.tree_base.unwrap().seq, cp2.seq);
+        let pin = second.pins().unwrap()[0];
+        assert_eq!(pin.state, crate::PinState::Ready);
+        assert_eq!(pin.bytes, two.replica.snapshot().len() as u64);
+        assert_eq!(
+            load(&peer).await.unwrap().state_hash(),
+            two.replica.state_hash()
+        );
+        assert_eq!(load(&peer).await.unwrap().content().text(), "next first");
+    });
+}
+
+#[test]
+fn checkpoint_settles_multiple_batches_of_verified_documents() {
+    let (_srv, sync, space) = setup(USER);
+    block_on(async {
+        let author = sync.inner.ready_identity().unwrap().device_id();
+        space
+            .staged("many documents".into(), async move |_, _, st| {
+                for i in 1..=17_u8 {
+                    let node = NodeId([i; 16]);
+                    st.tree(TreeOp::Create {
+                        node,
+                        parent: ROOT,
+                        name: format!("note {i}"),
+                        kind: kind::DOCUMENT,
+                    })
+                    .await?;
+                    let change = update(&Replica::default(), author, &format!("line {i}"));
+                    st.push(plain_op(
+                        &OpPlain::Doc,
+                        &PayloadBody::Doc(Bytes(change.update)),
+                        Some(node),
+                    ))
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let cp = space.checkpoint_now().await.unwrap();
+        assert!(space.pending().await.unwrap().is_empty());
+        let cell = space.cell().unwrap();
+        let st = cell.state.lock().await;
+        let state = &st.tree.as_ref().unwrap().state;
+        assert!(state.unsafe_documents().await.unwrap().is_empty());
+        let mut batches = std::collections::BTreeSet::new();
+        for i in 1..=17_u8 {
+            let node = NodeId([i; 16]);
+            let rec = state.record(node).await.unwrap().unwrap();
+            let snap = rec.doc.unwrap().snapshot.unwrap();
+            assert!(snap.pos.seq <= cp.seq);
+            batches.insert(snap.pos.seq);
+            let doc = snapshot::load(&space.inner, &cell, state, node)
+                .await
+                .unwrap();
+            assert_eq!(doc.content().text(), format!("line {i}"));
+        }
+        assert!(batches.len() >= 2);
+    });
+}
+
+#[test]
+fn a_mismatched_snapshot_never_makes_a_document_safe_to_truncate() {
+    use crate::store::{JobChunk, UploadJob};
+    use fsync_crypto::wrap::SYM_WRAP_LEN;
+    use fsync_proto::ids::Hash32;
+    use fsync_proto::op::{SnapshotBody, SnapshotPlain};
+
+    let (_srv, sync, space) = setup(USER);
+    block_on(async {
+        let author = sync.inner.ready_identity().unwrap().device_id();
+        let doc = update(&Replica::default(), author, "retained");
+        stage(&space, true, vec![doc.update]).await;
+        sync.flush().await.unwrap();
+        let mut events = sync.events();
+        let expected = doc.replica.state_hash();
+        space
+            .staged(
+                "invalid snapshot".into(),
+                async move |inner, cell, stage| {
+                    // This is a well-formed upload and a valid signature but its
+                    // encrypted image does not describe the stated document.
+                    let other = snapshot::seal(&Replica::default())?;
+                    let id = other.manifest_id;
+                    let edges = fsync_chunk::edges_hash(&[]);
+                    let mut op = plain_op(
+                        &OpPlain::Snapshot(SnapshotPlain {
+                            manifest_id: id,
+                            edges_hash: edges,
+                        }),
+                        &PayloadBody::Snapshot(SnapshotBody {
+                            seq: cell.rec().seq,
+                            state: Hash32(expected),
+                            node_id: NODE,
+                            fk_wrap: [0; SYM_WRAP_LEN],
+                        }),
+                        Some(NODE),
+                    );
+                    op.fk = Some(*other.key.expose_secret());
+                    stage.push(op).await?;
+                    inner
+                        .db
+                        .blob_put(crate::BlobKind::Pending, &id.0, &other.object)
+                        .await?;
+                    stage.pending_bytes = other.object.len() as u64;
+                    stage.uploads.push(UploadJob {
+                        edges: vec![],
+                        chunks: vec![JobChunk(crate::ChunkId(id.0), stage.pending_bytes)],
+                        locality: [0; 32],
+                        uploaded: 0,
+                        edges_done: false,
+                        edges_hash: edges,
+                        manifest_id: id,
+                    });
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        sync.flush().await.unwrap();
+        assert!(
+            std::iter::from_fn(|| events.try_next()).any(|e| matches!(e, Event::FaultyOp { .. }))
+        );
+        let cell = space.cell().unwrap();
+        {
+            let st = cell.state.lock().await;
+            assert_eq!(
+                st.tree
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .unsafe_documents()
+                    .await
+                    .unwrap(),
+                vec![NODE]
+            );
+        }
+        assert_eq!(load(&space).await.unwrap().state_hash(), expected);
+        let before = cell.rec().seq;
+        let valid = space.checkpoint_now().await.unwrap();
+        assert_eq!(valid.seq, before + 1);
+        assert_eq!(cell.rec().tree_base.unwrap().seq, valid.seq);
+        assert_eq!(load(&space).await.unwrap().content().text(), "retained");
+    });
+}

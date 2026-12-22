@@ -1,0 +1,122 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["notes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license-file = "LICENSE.md"
+publish = false
+
+[workspace.dependencies]
+# internal
+fsync-crypto = { path = "crates/fsync-crypto" }
+fsync-proto = { path = "crates/fsync-proto" }
+fsync-chunk = { path = "crates/fsync-chunk" }
+fsync-prolly = { path = "crates/fsync-prolly" }
+fsync-tree = { path = "crates/fsync-tree" }
+fsync-document = { path = "crates/fsync-document" }
+fsync-client = { path = "crates/fsync-client" }
+fsync-client-native = { path = "crates/fsync-client-native" }
+fsync-sqlite = { path = "crates/fsync-sqlite" }
+fsync-server = { path = "crates/fsync-server" }
+
+# crypto (pure Rust, wasm-friendly)
+ml-kem = { version = "=0.3.8", default-features = false }
+ml-dsa = { version = "=0.1.3", default-features = false }
+p384 = { version = "=0.14.0", default-features = false }
+chacha20poly1305 = { version = "=0.11.0", default-features = false }
+blake3 = "=1.8.9"
+aes = "0.9.4"
+sha2 = { version = "=0.11.3", default-features = false }
+sha3 = { version = "=0.12.0", default-features = false }
+subtle = { version = "=2.6.1", default-features = false }
+getrandom = "=0.4.4"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+
+# encoding / common
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "=2.0.21"
+hex = "0.4"
+base64 = "0.22"
+
+# server storage layer (fsync-server, server.md S-1.1)
+tokio = { version = "1.54.2", features = ["full"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+ciborium = "0.2.2"
+serde_bytes = "0.11.19"
+bytes = "1.12.2"
+toml = "1.2.3"
+tracing = "0.1.45"
+tempfile = "3.27.0"
+
+# prolly tree (fsync-prolly, prolly-tree.md PT-10.1)
+lru = { version = "=0.19.2", default-features = false }
+miniz_oxide = "=0.9.1"
+# Process isolation and timeouts are enabled by the native test targets only.
+proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
+pollster = "1.0.3"
+
+# server HTTP core (fsync-server, server.md S-1.1)
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["cors", "limit", "trace", "catch-panic"] }
+http-body-util = "0.1.5"
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+p256 = "0.14.0"
+clap = { version = "4.6.10", features = ["derive"] }
+url = "2.5.9"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+# realtime channel tests (fsync-server, server.md S-1.1 dev-deps)
+tokio-tungstenite = "0.30.0"
+
+# portable client core (fsync-client, client.md C-1.4)
+loro = { version = "=1.21.2", default-features = false }
+futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
+wasm-bindgen-test = "0.3.80"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+argon2 = "0.5.3"
+
+# tree-at-scale benchmarks (fsync-bench, prolly-tree.md PT-10.1)
+rayon = "1.12.0"
+hdrhistogram = { version = "7.6.0", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1
+
+[profile.bench]
+debug = 1
+
+# Size-optimize the async client and browser glue while keeping the release
+# optimizations for chunking, encryption and compression.
+[profile.drive-web]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = 0
+
+[profile.drive-web.package.fsync-client]
+opt-level = "s"
+
+[profile.drive-web.package.loro-internal]
+opt-level = "s"
+
+[profile.drive-web.package.fsync-web]
+opt-level = "s"
+
+# Post-quantum primitives are very slow unoptimized; keep tests fast.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1

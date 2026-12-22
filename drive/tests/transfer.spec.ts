@@ -1,0 +1,121 @@
+import { createHash, randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { expect, register, test } from "./fixtures";
+import { action, add, button, bytes, dialog, field, newFolder, open, pair, sync } from "./actions";
+
+test("a new device saves a file above the streaming threshold intact",async ({drive,page,browser},info) => {
+  test.setTimeout(180_000);
+  const name = "Field recording.bin";
+  const file = info.outputPath(name);
+  const original = randomBytes(65*1024*1024+117);
+  await writeFile(file,original);
+  await register(page,drive.setup,"river");
+  await field(page,"Select files to upload").setInputFiles(file);
+  await expect(open(page,name)).toBeVisible({timeout:60_000});
+  await button(page,"Sync now").click();
+  await expect(button(page,"Sync now")).toBeEnabled({timeout:60_000});
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  const next = await browser.newPage();
+  try {
+    await pair(page,next,drive.origin,"river");
+    await expect(open(next,name)).toBeVisible();
+    const picker = await next.evaluate(() => typeof Reflect.get(window,"showSaveFilePicker") === "function");
+    if (picker) {
+      // Replace only the native dialog. The real FileSystemWritableFileStream
+      // commits to this browser context's private file system.
+      await next.evaluate(async name => {
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle(name,{create:true});
+        const seed = await handle.createWritable();
+        await seed.write("Existing file");
+        await seed.close();
+        Object.defineProperty(window,"showSaveFilePicker",{value:async ({suggestedName}:{suggestedName:string}) =>
+          root.getFileHandle(suggestedName)});
+      },name);
+
+      // Interrupt a later group of chunks after the writer has received data.
+      // The existing file must survive and a retry must be able to replace it.
+      let reads = 0;
+      await next.context().route("**/chunks/read",route => ++reads <= 2 ? route.continue() : route.abort());
+      await action(next,name,"Download");
+      await expect(next.getByRole("alert")).toContainText(/connection|interrupted|offline/i,{timeout:30_000});
+      expect(reads).toBeGreaterThan(2);
+      const previous = await next.evaluate(async name => {
+        const dir = await navigator.storage.getDirectory();
+        const handle = await dir.getFileHandle(name);
+        return (await handle.getFile()).text();
+      },name);
+      expect(previous).toBe("Existing file");
+      await next.context().unroute("**/chunks/read");
+      await button(next,"Dismiss error").click();
+      await action(next,name,"Download");
+      await expect(next.locator(".transfer")).toHaveCount(0,{timeout:60_000});
+      expect(await next.getByRole("alert").allTextContents()).toEqual([]);
+      const saved = await next.evaluate(async name => {
+        const dir = await navigator.storage.getDirectory();
+        const handle = await dir.getFileHandle(name);
+        const file = await handle.getFile();
+        const hash = await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
+        return {size:file.size,hash:[...new Uint8Array(hash)]};
+      },name);
+      expect(saved.size).toBe(original.length);
+      expect(saved.hash).toEqual([...createHash("sha256").update(original).digest()]);
+    } else {
+      const saved = await bytes(next,() => action(next,name,"Download"),60_000);
+      expect(saved.data.equals(original)).toBe(true);
+    }
+  } finally { await next.close(); }
+});
+
+test("closing a preview during a cache write still records the stored chunk",async ({drive,page,browser}) => {
+  await register(page,drive.setup,"lake");
+  await newFolder(page,"Letters");
+  await open(page,"Letters").click();
+  const contents = randomBytes(260_000).toString("base64");
+  await add(page,"letter.txt",contents);
+  await sync(page);
+  const next = await browser.newPage();
+  try {
+    await pair(page,next,drive.origin,"lake");
+    // Avoid thumbnails so the first cache write is for the preview.
+    await button(next,"List view").click();
+    await open(next,"Letters").click();
+    await expect(open(next,"letter.txt")).toBeVisible();
+    const worker = next.workers()[0];
+    const probe = await worker.evaluateHandle(() => {
+      // Pause after a real IndexedDB blob commit, before Rust can record
+      // its size. The worker remains free to receive the close message.
+      let release!: () => void;
+      const gate = new Promise<void>(done => release = done);
+      const state = {held:false,cancelled:false,accounted:false,release};
+      self.addEventListener("message",e => {
+        if (state.held && "cancelPreview" in e.data) state.cancelled = true;
+      });
+      const host = Reflect.get(globalThis,"driveHost");
+      let key = "";
+      Reflect.set(globalThis,"driveHost",async (op:string,args:unknown[]) => {
+        const result = await host(op,args);
+        if (!key && op === "blobPut" && args[0] === 1) {
+          key = "01636163686500" + args[1]; // META, cache\0, container ID
+          state.held = true;
+          await gate;
+        } else if (key && op === "commit") {
+          const edits = args[0] as [string,string][];
+          if (edits.some(([action,id]) => action === "put" && id === key)) state.accounted = true;
+        }
+        return result;
+      });
+      return state;
+    });
+    await open(next,"letter.txt").click();
+    await expect.poll(() => probe.evaluate(s => s.held)).toBe(true);
+    await button(next,"Close").click();
+    await expect(dialog(next)).toHaveCount(0);
+    await expect.poll(() => probe.evaluate(s => s.cancelled)).toBe(true);
+    await probe.evaluate(s => s.release());
+    await expect.poll(() => probe.evaluate(s => s.accounted),{timeout:4_000}).toBe(true);
+    const retry = await bytes(next,() => action(next,"letter.txt","Download"));
+    expect(retry.data.toString() === contents).toBe(true);
+  } finally { await next.close(); }
+});

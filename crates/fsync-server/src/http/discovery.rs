@@ -1,0 +1,68 @@
+//! Discovery (API Discovery; server.md S-10.1, S-7.11).
+//!
+//! `GET /.well-known/fsync.json`, with the alias `/.well-known/fsync` (SI-2).
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderValue, header};
+use axum::response::Response;
+use axum::routing::get;
+use fsync_proto::api::{InstanceDocument, Limits, SuiteInfo};
+
+use crate::state::AppState;
+
+/// Largest batch (spec 6.3).
+pub const MAX_BATCH_BYTES: u64 = 1_048_576;
+/// `2 + Padmé(4 + 4 MiB) + 66 × 16` (S-10.1).
+pub const MAX_CHUNK_BYTES: u64 = 4_326_434;
+pub const MAX_MANIFEST_BYTES: u64 = 4_194_304;
+pub const EDGE_SLICE: u64 = 5000;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/.well-known/fsync.json", get(document))
+        .route("/.well-known/fsync", get(document))
+}
+
+/// The instance document of this server.
+pub fn instance_document(st: &AppState) -> InstanceDocument {
+    let mut issuers: Vec<String> = st
+        .cfg
+        .oidc
+        .issuers
+        .iter()
+        .map(|i| i.issuer.clone())
+        .collect();
+    if let Some(d) = st.dev_issuer.as_ref().filter(|_| st.cfg.oidc.dev_issuer) {
+        issuers.push(d.issuer().to_string());
+    }
+    InstanceDocument {
+        versions: vec!["1".into()],
+        api: st.cfg.public_url.clone(),
+        realtime: format!("{}/v1/realtime", st.cfg.public_url),
+        profile: "single-node".into(),
+        issuers,
+        suites: vec![SuiteInfo {
+            id: 1,
+            name: "p384-mlkem768-mldsa65".into(),
+        }],
+        regions: vec!["default".into()],
+        limits: Limits {
+            max_batch_bytes: MAX_BATCH_BYTES,
+            max_chunk_bytes: MAX_CHUNK_BYTES,
+            max_manifest_bytes: MAX_MANIFEST_BYTES,
+            edge_slice: EDGE_SLICE,
+            min_pack_bytes: 0,
+        },
+        metering_keys: st.metering.public_keys(),
+    }
+}
+
+async fn document(State(st): State<AppState>, _ip: crate::auth::PublicIp) -> Response {
+    let mut r = super::json(&instance_document(&st));
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("max-age=300"),
+    );
+    r
+}

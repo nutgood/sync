@@ -1,0 +1,244 @@
+# Drive walkthrough and implementation notes
+
+[Start Drive](../../drive/INSTALL.md) with the standalone executable, the
+source launcher or Docker Compose. The same Svelte application runs in all
+three. Drive uses the [portable Sync core](architecture.md) in the
+`org.fsync.drive` namespace on one server. Try the steps below with sample
+data. Use a host you trust to serve the code that handles your keys.
+
+## Try it in two browsers
+
+1. **Create a file revision.** Register with the setup link and save the
+   recovery key. Choose **Add sample files** on the empty drive. Open
+   **Field notes.txt**, select **Edit**, save a change and wait for
+   **Synced**. From the file menu, open **Version history** to inspect or
+   restore a previous revision. Open **Trip budget.csv** to compare the
+   table and text previews.
+2. **Add a second device.** Use a different browser profile and open the
+   same server address without the setup link. Sign in with the same
+   username and password. Choose **Pair with another device**. On the first
+   device, open **Devices**, compare the code and fingerprint on both
+   screens and approve. Open the edited file on the new device. A second
+   tab in the same profile shares the first device's storage and lock.
+3. **Edit a document together.** Choose **New document** or open the arrow
+   beside **Upload** and select **Collaborative document**. Give it a name.
+   Type a few lines, select a phrase and choose **Bold**. Use **Fields and
+   list** to add a meeting point and a packing list. Open **Document
+   versions**, name the revision and choose **Save version**. Open the
+   same document on the second device and type at different positions.
+   Watch the [live cursors](live.md) and check that both edits appear.
+   [Document editing](documents.md) also covers restoring a version and
+   downloading plain text.
+4. **Try a network outage.** Close the editor and choose **Make available
+   offline** from the document's menu. Do the same for **Travel plans**.
+   Check **Offline files** for a green check on each selection. Keep the
+   unlocked tab open and disconnect just that browser. Open the document
+   again, edit it and wait for **Saved locally**. Make a separate edit on
+   the online device. Reconnect the first browser and check both edits.
+   [Offline selections](offline.md) belong to one browser profile. Select
+   nested shares separately.
+5. **Check a file index.** From **My drive**, open **File views** and choose
+   **File type** or **Size**. Select a group and choose **Publish
+   index** on the first browser and **Verify index** in the same view on
+   the second. A new upload makes the old index stale. **Update index**
+   publishes fresh results. [File views](views.md) cover files in the
+   current space and stop at shared subtrees.
+6. **Sign a checkpoint.** In **Sync details**, make sure there are no
+   pending changes. Choose **Create checkpoint** and compare the revision
+   with the listed snapshot. A checkpoint helps a fresh device open that
+   space after old log entries expire. Keep a separate
+   [server backup](../../drive/INSTALL.md#backup-and-restore).
+
+## App data and developer tools
+
+These examples use the space shown in each dialog. A normal subfolder
+shares its parent's space. For a separate audience, share a folder first,
+then open the shared folder before creating any app data. A folder ZIP
+only exports the files and documents in the tree.
+
+- **App data → Try trip planner** opens a [SQLite database](sqlite.md).
+  Vote for Lago di Braies, then choose **SQL → Run SQL** and find the new
+  vote count. On the second device, choose **App data → Open trip
+  planner** and check the vote. **Try a merge → Run merge** creates a
+  fourth stop and edits it through two independent handles on the same
+  device. Use **Review names** to resolve the competing names. **History**
+  shows verified transactions. **Export SQLite** writes an unencrypted
+  database to your device. Use **New database** or **Import SQLite** to
+  try an application schema. [The native example](sqlite-example.md)
+  demonstrates the same SDK with a music collection.
+- **Keep database offline** in the toolbar or **Schema → Keep offline**
+  selects the open database version and its schema catalogue. Close the
+  dialog and check for **Available offline** under **Offline files →
+  Databases**. Leave the signed-in tab open, disconnect and reopen the
+  planner from there. Change a vote, reconnect and check it on the
+  second device. [Database selections](sqlite.md#prepare-for-disconnection)
+  are independent of folder selections. Save separately referenced files
+  before disconnecting.
+- **Account menu → Developer tools** opens the [lower-level SDK
+  demos](developer-tools.md). In **Mosaic**, choose **Try sunset → Save
+  mosaic** and open the canvas on the second device. Expand the signed
+  batch under **Event log**. In **Blobs**, upload a small file. Compare
+  the manifest ID and download it on the second device. This object lives
+  outside the file tree. See [application streams and blobs](streams.md).
+- **Service access** on a folder grants a [machine account](machines.md)
+  access to that space. Use a new folder containing a couple of files.
+  Choose **Can write**, allow checkpoint signing and select **Grant
+  access**. Try **Inspect folder**, **Save report** and **Sign checkpoint**.
+  Check the report's **Version history** for the service identity. Choose
+  **Remove access** for that folder or revoke the service through
+  **Account menu → Service accounts**. The demo service has separate keys
+  in the same browser worker. Reloading or signing out drops its private
+  keys. Grants survive until removed, revoked or expired.
+
+## From a file selection to a second browser
+
+1. [Svelte components](../../drive/src/Files.svelte) capture a folder and node ID when an action starts. The [worker bridge](../../drive/src/bridge.ts) passes a file as a Blob. No base64 copy of the file goes through the command JSON.
+2. The [worker](../../drive/src/worker.ts) hosts [Rust via wasm-bindgen](../../crates/fsync-web/src/drive.rs). Rust reads slices, chunks and encrypts the file, builds its manifest and stages a local write. A provisional view lets the UI show the file before the network operation finishes.
+3. The [Sync client](../../crates/fsync-client/src/) verifies the session and log, uploads encrypted objects and commits the write. The [Drive executable](../../crates/drive/src/main.rs) serves the app, the local identity service and the Sync HTTP and WebSocket endpoints on one origin. The [server](../../crates/fsync-server/) stores metadata in SQLite and objects in local files.
+4. Other enrolled devices receive updates and catch up to a verified log position. Each device verifies and opens the requested data locally. Directory traversal uses IDs, so same-name siblings and concurrent edits can be handled independently. A stale text edit can be saved as a copy.
+
+The `drive-web` Cargo profile enables whole-program optimization. It favors smaller code for the browser adapter and async client while leaving the chunker, compression and cryptography on the speed-oriented release settings. The launcher omits the WebAssembly debugging name section.
+
+The production bundle includes fonts, icons, [sample artwork](../../drive/src/art/README.md) and the WASM client. The [standalone build](../../crates/drive/build.rs) embeds the release in the executable. The ordinary workspace build loads public files at startup. Both use the same [public file list](../../crates/drive/src/public.rs). Vite precompresses the final JavaScript, CSS and WASM with Brotli and gzip. The server negotiates these variants only for public files. The [asset test](../../drive/tests/assets.spec.ts) decompresses both responses and compares them with the uncompressed build. If an open tab requests an old worker or WASM file after an upgrade, the [reload flow](../../drive/tests/upgrade.spec.ts) preserves the invitation or link for the next load. A worker crash after startup locks the replica and offers to save an open text draft.
+
+## Sign-in and recovery
+
+The standalone host uses [local accounts](../../crates/drive/src/identity.rs) and one-use registration links. Usernames are case-insensitive, 3–40 ASCII characters, and start with a letter or digit. The remaining characters can also include underscores and hyphens. Invitation addresses ending in `@drive.invalid` identify accounts on this instance. Drive does not deliver email or depend on an external identity service.
+
+The [browser store](../../drive/src/store.ts) uses separate PBKDF2-SHA256 derivations for the login credential and the local device key. The login credential is password-equivalent for signing in and must travel over a trusted connection. The host uses Argon2id to verify it. The device key includes a random device salt and protects IndexedDB rows and blobs with AES-GCM. Keys for the space name and tree overlay tables can contain names, so they are also encrypted. Other index identifiers, record counts and lengths remain observable.
+
+The worker keeps the short-lived login token in memory. A signed device challenge can renew an unlocked session during the host's 30-day device proof window. A fresh sign-in challenge prompts for the password. Signing out stops the worker and leaves the encrypted local replica on that browser. Web Locks permit a single writer per account and browser profile.
+
+The worker retries a failed fetch once during startup for GET requests and POST requests carrying an idempotency key. The original timeout still applies. It never automatically resubmits a one-use setup link. If registration was interrupted, sign in again in the same browser profile to [continue with the original account keys](decisions/client.md#implementation-note-client-24-resuming-account-and-root-creation). The [registration tests](../../drive/tests/auth.spec.ts) lose real server replies before checking retries and recovery.
+
+A new browser still needs device approval or the account recovery key after password sign-in. Compare the code and fingerprint on both devices before approving. Recovery leaves other devices enrolled. Review **Devices** and remove any you no longer trust. Removing a device cannot erase data that the device already decrypted.
+
+## Sharing and deletion
+
+The first share moves a file, collaborative document or folder into its
+own encrypted space. Its parent gets a reference to that space called a
+mount. The shared item starts with its current contents and a new visible
+version history. The original name, position and star on the selected item
+belong to the parent mount. Metadata on descendants follows those files.
+Treat metadata inside a shared space as visible to members. A folder that
+already contains a mount cannot be promoted. Share the outer folder first
+if the whole subtree should have the same audience. Parent members retain
+inherited access.
+
+### Invite a local account
+
+1. Register another account with a [new setup link](../../drive/INSTALL.md#first-account)
+   in a separate browser profile. Registration alone grants no access.
+2. As owner, choose **Share** on the item, enter the local username and
+   choose **Can view** or **Can edit**. **Include version history** is on
+   by default. Clear it to share the current contents at approval and
+   future updates. Existing grants and links stay unchanged. Choose
+   **Create invitation** and give the private invitation to the recipient.
+3. In the second account, choose **Shared → Open invitation**. Paste the
+   link, select **Check invitation**, then **Accept invitation**. Keep the
+   displayed account ID for the owner to compare. The recipient's preview
+   omits the history choice.
+4. As owner, return to **Manage access**, select **Refresh access → Review
+   request**, compare the account ID with the recipient and verify the
+   permission and history choice from the signed invitation. Select
+   **Grant access**. Keep this tab open until sync finishes. Withholding
+   history requires a fresh checkpoint. Earlier named document versions
+   [remain private on devices that saved them](document-checkpoints.md#grants-without-history).
+5. For a database created before a grant without history, an existing
+   editor must open the earlier copy under **App data** and select
+   **Share current rows → Confirm sharing** to publish its visible rows
+   and schema to current members. The earlier copy stays read-only.
+   Earlier deletions and alternative conflict choices stay private.
+
+### Share a view-only link
+
+Choose **Share → Create view-only link** on a photo. Open the entire link
+in a private window. The fragment contains key material. The app removes
+it from the address bar, so keep the original link if you need it later.
+The link covers future updates and its keys can unlock retained history
+and trashed contents in that space. The viewer shows files and documents.
+Hiding other controls in the viewer does not limit what the keys can open.
+
+Choose **Revoke link → Confirm removal** as owner and **Sync now** in the
+viewer. The viewer uses an isolated in-memory client and periodically
+refreshes a visible page. A network outage can leave a previously verified
+preview visible. A refused refresh hides the preview and stops polling.
+Resuming requires a successful online access check. Revocation cannot
+recall earlier downloads.
+
+Moving an item to **Trash** hides it from ordinary browsing. Revoke grants
+separately through **Manage access** or **Share**. **Restore as…** avoids
+replacing a different file of the same name. There is no permanent-delete
+button, and old versions can expire under retention rules.
+
+## Limits to test with your workload
+
+| Area | Current behavior |
+| --- | --- |
+| Connectivity | An unlocked tab can stage changes during an outage. The app needs the server to load or sign in. Closing the tab stops sync. Use **Sync details → Retry sync** on reconnect. |
+| Local storage | The ordinary encrypted cache targets 128 MiB. [Offline selections](offline.md) have a separate 1 GiB budget shared by files, documents and [app data](sqlite.md). The local replica, checkpoints, pending uploads and replacement copies require additional space. Browser quotas and eviction can still prevent or remove a copy. |
+| Recovery | Use **Sync details → Export** where available before discarding a blocked change. [Document drafts](documents.md#stale-writes-and-recovery) export as JSON. [Stream drafts](streams.md#sharing-history-and-recovery) can contain raw application data. Keep exports private. A removed device can also export staged data before clearing its replica. |
+| Browsing | Directory pages contain up to 128 entries. The browser stops collecting a large listing or scan at about 100,000 entries. Recent, Starred, Shared, Trash and name search scan local metadata. Link search filters the current folder. |
+| Text | UTF-8 previews and edits up to 1 MiB. The editor preserves a BOM and a consistent line ending. Mixed endings or invalid UTF-8 disable editing. A CSV table shows up to 200 rows and 32 columns, with the first row as headings. Text view shows the full decoded CSV. No formulas or HTML are evaluated. |
+| Collaborative documents | [Bounded notes](documents.md#limits-and-checks) with a 512 KiB limit each on updates and encoded visible state. Text and ZIP exports include the text, fields and list. They omit styles and revision history. |
+| App data | SQL executes inside the browser worker. Imports are limited to 32 MiB and must pass [schema checks](sqlite.md). A database belongs to a space. Uploading a SQLite file through **Upload** stores ordinary bytes. Use **App data → Import SQLite** for synchronized rows. |
+| Media | Supported images below 32 MiB, image thumbnails below 2 MiB, audio and video below 128 MiB. Codec support depends on the browser. Other types, including PDF and Office documents, can be downloaded. |
+| Transfers | Folder uploads skip empty directories. A ZIP collects up to 256 MiB and 10,000 paths in memory. Individual downloads over 64 MiB use a writable file picker when supported. The [transfer test](../../drive/tests/transfer.spec.ts) exercises a real browser file stream, interrupted saves and retries. Other downloads buffer the file in browser memory. |
+| Platforms | Use a [secure browser context](../../drive/INSTALL.md#browser-and-offline-access) with IndexedDB, Web Locks, Web Crypto, module workers and WebAssembly. This demo has a browser UI and a single host. Native phone apps, desktop filesystem mirroring and multi-node deployment are outside its scope. |
+
+## Checkpoints and compatibility
+
+A signed checkpoint covers one space, including parent mount entries. Shared contents have their own checkpoints. A client can recover from a retained checkpoint and verify later batches after the server removes an older log prefix. During truncation an idle client can reuse a successful retention answer for 30 seconds. A position or boundary change, a new keyring index or a remote page fetch requires a new check. The cache is in memory only.
+
+Drive enables the [compact page extension](drive-storage.md). The generic Sync client writes v1 by default. Close old tabs before upgrading and keep all devices on a compatible build. A newer unsupported compact version should trigger a client update, without an objection to an otherwise valid checkpoint. The billion-node results measure storage-engine costs. Browser listings have the separate limits above.
+
+## Verification beyond the browser
+
+Run `./drive.sh proof-web` for the [browser recovery test](../../drive/tests/checkpoint.proof.ts). A [test-only host](../../crates/drive/src/browser_proof.rs) uses the same HTTP router as the normal server. Playwright sends commands over the child process's stdin. The host checks the signed checkpoint against the head, advances an isolated clock by 91 days and calls the normal maintenance workers. It checks both the first retained sequence and the physical absence of log records. A fresh browser then recovers, compares a 1 MiB file with its original bytes and makes a new edit. After reopening, the profile must show the retained checkpoint and the next revision.
+
+Run these commands from the repository root with the
+[build prerequisites](../../drive/INSTALL.md#host-prerequisites-and-commands).
+
+```sh
+./drive.sh proof
+cargo run --quiet --locked -p fsync-e2e --example protocol
+./drive.sh test-wasm
+./drive.sh test
+./drive.sh test-compose
+```
+
+- **Native Rust.** The [recovery proof](../../crates/fsync-e2e/tests/e2e/checkpoints.rs)
+  checks log truncation and returning devices. The [protocol demo](api-coverage.md)
+  requires successful calls to all 39 HTTP routes and the WebSocket upgrade
+  against a disposable local server.
+- **WebAssembly.** The Node.js stage runs the client, documents, SQLite,
+  Prolly tree and file tree tests. It requires Clang with WebAssembly
+  support and `llvm-ar`. The [portability report](portability.md) includes
+  raw Cargo commands and the separate ARM64 Android and iOS type checks.
+  Those checks do not link a mobile app or exercise a physical phone.
+- **Browser and deployment.** The full `test` command includes the Node.js
+  stage. It runs [Playwright](../../drive/tests/) against the bundled native
+  executable. Coverage includes [offline edits](../../drive/tests/offline.spec.ts),
+  [documents](../../drive/tests/documents.spec.ts), [SQLite](../../drive/tests/sqlite.spec.ts),
+  [access changes](../../drive/tests/sharing.spec.ts) and
+  [restart and backup recovery](../../drive/tests/devices.spec.ts).
+  Plaintext marker checks cover specific flows and strings. They cannot
+  establish absence of all leakage. The separate [Compose test](../../drive/tests/compose.smoke.ts)
+  exercises WebSockets, container replacement and downloads over loopback
+  HTTP and proxied HTTPS. See the [verification record](drive-verification.md)
+  for the tested configurations.
+
+## Reading sync activity
+
+Open **Sync details** in the toolbar. The header and the dialog use the
+same status. Each queued change has its own stage, so you can tell which
+items are waiting for an earlier change, for permission, or for the server
+to confirm a signed batch. A local write remains on that browser until
+publication. Keep a separate copy before clearing browser data.
+
+Upload and download tiles count encrypted chunk bodies in this session,
+across all spaces. They exclude protocol headers, log traffic and presence.
+The five-second rates count incoming bytes while streaming and outgoing
+bytes once the host confirms a chunk. Short transfers can show a recent
+rate after completion. A small change that updates only the log can sync
+without transferring any chunks.

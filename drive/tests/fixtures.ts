@@ -1,0 +1,162 @@
+import { recoveryFile } from "../src/recovery";
+import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+
+const bin = resolve(process.env.DRIVE_BIN || "../target/release/drive");
+const web = resolve("dist");
+export const password = randomUUID();
+
+export class Instance {
+  readonly data = mkdtempSync(resolve(tmpdir(), "drive-test-"));
+  private server?: ChildProcess;
+  origin = "";
+  setup = "";
+  diagnostics = "";
+  constructor(private extra: string[] = []) {}
+
+  async start(expectSetup = !this.origin, webRoot = web) {
+    // Exercise the standalone executable away from the repository. Upgrade
+    // tests explicitly override its UI with a partial release.
+    const bundled = process.env.DRIVE_TEST_BUNDLE === "1";
+    const assets = bundled && webRoot === web ? [] : ["--web", webRoot];
+    const child = spawn(bin, [...assets, "--data", this.data, "--listen", this.origin ? new URL(this.origin).host : "127.0.0.1:0", ...this.extra],
+      { cwd:bundled ? this.data : undefined, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, DRIVE_PUBLIC_URL: undefined, DRIVE_TRUST_PROXY: undefined } });
+    this.server = child;
+    this.diagnostics = "";
+    this.setup = "";
+    child.stderr.on("data", chunk => { this.diagnostics += String(chunk); });
+    await new Promise<void>((done, fail) => {
+      child.once("error", fail);
+      child.once("exit", code => fail(new Error("Drive exited (" + code + ") " + this.diagnostics.slice(-1000))));
+      const lines = createInterface({ input: child.stdout });
+      lines.on("line", line => {
+        if (line.startsWith("Drive is listening at ")) {
+          this.origin = new URL(line.split(" ").at(-1)!).origin;
+          if (!expectSetup) done();
+        }
+        if (line.includes("/#setup=")) { this.setup = line; done(); }
+      });
+    });
+  }
+  invite() {
+    return execFileSync(bin, ["--data", this.data, "invite"], {
+      encoding: "utf-8", env: { ...process.env, DRIVE_PUBLIC_URL: undefined, DRIVE_TRUST_PROXY: undefined },
+    }).trim();
+  }
+  async stop() {
+    if (this.server && this.server.exitCode === null && this.server.signalCode === null) {
+      const exit = once(this.server, "exit");
+      this.server.kill("SIGTERM");
+      const timer = setTimeout(() => this.server?.kill("SIGKILL"), 5000);
+      await exit;
+      clearTimeout(timer);
+    }
+    this.server = undefined;
+  }
+  async cleanup() {
+    await this.stop();
+    rmSync(this.data, { recursive: true, force: true });
+  }
+}
+
+export const test = base.extend<{ drive: Instance }>({
+  drive: async ({}, use) => {
+    const site = new Instance();
+    try { await site.start(); await use(site); }
+    finally { await site.cleanup(); }
+  },
+});
+export { expect };
+
+export function diagnose(page: Page) {
+  page.on("pageerror", err => console.error("Browser error", err.message));
+  page.on("console", msg => {
+    if (msg.type() === "error" && !msg.text().startsWith("Failed to load resource")) console.error(msg.text());
+  });
+}
+
+export async function credentials(page: Page, username: string, setup: boolean, label = "") {
+  await page.getByLabel("Username", { exact: true }).fill(username);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  if (label) {
+    await page.getByText("Name this browser").click();
+    await page.getByLabel("Device name").fill(label);
+  }
+  await page.getByRole("button", { name: setup ? "Create account" : "Sign in", exact: true }).click();
+}
+
+export async function register(page: Page, url: string, username = "robin") {
+  await page.goto(url);
+  if (process.env.DRIVE_SCREENSHOTS && username === "robin") {
+    await page.locator(".auth-art img").evaluate(el => (el as HTMLImageElement).decode());
+    await page.screenshot({path: process.env.DRIVE_SCREENSHOTS + "/setup.png"});
+  }
+  await credentials(page, username, true, "Home");
+  return finishSetup(page);
+}
+
+export async function finishSetup(page: Page) {
+  const backup = page.getByRole("heading", {name:"Save your recovery key"});
+  const problem = page.getByRole("alert").or(page.getByRole("heading",{name:"Drive couldn’t start"}));
+  await expect(backup.or(problem)).toBeVisible();
+  if (!await backup.isVisible()) throw new Error("Drive registration failed. " + await problem.innerText());
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save key", exact: true }).click();
+  const download = await downloading;
+  const chunks: Buffer[] = [];
+  try {
+    for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  } finally { await download.delete(); }
+  const saved = Buffer.concat(chunks).toString("utf8").trim();
+  const key = saved.split(/\r?\n/, 1)[0];
+  expect(saved === recoveryFile(key).trim()).toBe(true);
+  const groups = key.split("-");
+  // Keep the recovery key out of assertion failures and reports.
+  expect(groups[0] === "FSMK1" && groups.length === 16 && groups.slice(1).every(g => g.length === 4)).toBe(true);
+  const lines = saved.split(/\r?\n/);
+  const shown = await page.locator(".key-grid span").evaluateAll(cards => cards.map(card =>
+    [card.querySelector("small")?.textContent, card.querySelector("code")?.textContent]));
+  expect(shown.length === 16 && groups.every((v, i) =>
+    lines.includes("Group " + String(i + 1).padEnd(2) + "  " + v) &&
+    shown[i][0] === "Group " + (i + 1) && shown[i][1] === v)).toBe(true);
+  await page.getByRole("button", { name: "I saved my key" }).click();
+  for (const label of await page.locator(".answer-row label").all()) {
+    const n = Number((await label.innerText()).split(" ").at(-1));
+    expect(n >= 2 && n <= 16).toBe(true);
+    await label.locator("input").fill(groups[n - 1]);
+  }
+  await page.getByRole("button", { name: "Open my drive" }).click();
+  const home = page.getByRole("heading", { name: "My drive", exact: true });
+  await expect(home.or(problem).first()).toBeVisible();
+  if (!await home.isVisible()) throw new Error("Opening the new drive failed. " + await problem.first().innerText());
+  // The shell renders before the root lookup finishes. A real user can start
+  // an upload only once the writable folder controls are available.
+  await expect(page.getByRole("button", { name: "Upload", exact: true })).toBeEnabled();
+  return key;
+}
+
+// Exercise session expiration against the real host without a long wall-clock wait.
+export async function shortLogin(context: BrowserContext) {
+  let usableUntil = 0;
+  let logins = 0;
+  await context.route("**/drive/login", async route => {
+    logins++;
+    const response = await route.fetch();
+    // Shorten only the lifetime reported to the worker. It reserves 5s of
+    // clock skew, so the first login is usable for about four seconds.
+    const json = { ...await response.json(), lifetime: 9000 };
+    await route.fulfill({response,json});
+    usableUntil = Date.now() + 4500;
+  });
+  return {
+    count: () => logins,
+    waitForExpiry: () => expect.poll(() => usableUntil > 0 && Date.now() > usableUntil).toBe(true),
+  };
+}

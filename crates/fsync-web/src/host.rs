@@ -1,0 +1,301 @@
+//! Adapter to the worker's asynchronous browser primitives. Binary data crosses
+//! this boundary as owned typed arrays, never as strings or JSON numbers.
+use fsync_client::{
+    BlobKind, ByteSource, Clock, HostError, HttpRequest, HttpResponse, IdTokenSource, LocalFuture,
+    LocalStore, RealtimeConnection, StoreError, TableId, Transport, TransportError, WriteBatch,
+    WriteOp,
+};
+use js_sys::{Array, Date, Uint8Array};
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+extern "C" {
+    type AbortController;
+    #[wasm_bindgen(constructor)]
+    fn new() -> AbortController;
+    #[wasm_bindgen(method)]
+    fn abort(this: &AbortController);
+
+    #[wasm_bindgen(catch, js_name = driveHost)]
+    pub async fn call(op: &str, args: Array) -> Result<JsValue, JsValue>;
+}
+
+macro_rules! args {
+    ($($val:expr),* $(,)?) => {{
+        let a = Array::new();
+        $(a.push(&JsValue::from($val));)*
+        a
+    }};
+}
+
+fn bytes(b: &[u8]) -> Uint8Array {
+    Uint8Array::from(b)
+}
+
+fn message(err: JsValue) -> String {
+    err.as_string()
+        .or_else(|| {
+            js_sys::Reflect::get(&err, &"message".into())
+                .ok()?
+                .as_string()
+        })
+        .unwrap_or_else(|| "browser operation failed".into())
+}
+
+fn storage(err: JsValue) -> StoreError {
+    if js_sys::Reflect::get(&err, &"name".into())
+        .ok()
+        .and_then(|name| name.as_string())
+        .as_deref()
+        == Some("QuotaExceededError")
+    {
+        return StoreError::QuotaExceeded;
+    }
+    StoreError::Io(message(err))
+}
+
+fn corrupt() -> StoreError {
+    StoreError::Corrupt("invalid IndexedDB row".into())
+}
+
+fn row_key(table: TableId, key: &[u8]) -> String {
+    format!("{:02x}{}", table.0, hex::encode(key))
+}
+
+fn as_bytes(v: JsValue) -> Result<Vec<u8>, StoreError> {
+    Ok(v.dyn_into::<Uint8Array>().map_err(|_| corrupt())?.to_vec())
+}
+
+fn opt_bytes(v: JsValue) -> Result<Option<Vec<u8>>, StoreError> {
+    (!v.is_null() && !v.is_undefined())
+        .then(|| as_bytes(v))
+        .transpose()
+}
+
+fn network(err: JsValue) -> TransportError {
+    if err.as_string().as_deref() == Some("timeout") {
+        TransportError::Timeout
+    } else {
+        TransportError::Broken(message(err))
+    }
+}
+
+pub struct Browser;
+
+impl Clock for Browser {
+    fn now_unix_ms(&self) -> u64 {
+        Date::now() as u64
+    }
+    async fn sleep_ms(&self, ms: u64) {
+        let _ = call("sleep", args![ms as f64]).await;
+    }
+}
+
+impl IdTokenSource for Browser {
+    async fn session_id_token(&self) -> Result<Option<String>, HostError> {
+        let token = call("sessionIdToken", args![])
+            .await
+            .map_err(|e| HostError::Other(message(e)))?;
+        if token.is_null() {
+            return Ok(None);
+        }
+        token.as_string().map(Some).ok_or(HostError::Cancelled)
+    }
+    async fn id_token(&self, fresh: bool) -> Result<String, HostError> {
+        call("token", args![fresh])
+            .await
+            .map_err(|e| HostError::Other(message(e)))?
+            .as_string()
+            .ok_or(HostError::Cancelled)
+    }
+}
+
+// Dropping a JS promise alone leaves fetch alive. If a read is cancelled
+// during an HTTP await, release the network connection as well as the Rust
+// future. Each transport call has its own controller.
+struct InFlight(Option<AbortController>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.abort();
+        }
+    }
+}
+
+impl Transport for Browser {
+    type Realtime = Socket;
+    async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let headers = Array::new();
+        for (key, value) in req.headers {
+            let pair = args![key, value];
+            headers.push(&pair);
+        }
+        let controller = AbortController::new();
+        let args = args![
+            req.method.as_str(),
+            req.url,
+            headers,
+            bytes(&req.body),
+            req.timeout_ms as f64,
+            &controller
+        ];
+        let mut in_flight = InFlight(Some(controller));
+        let reply = call("http", args).await;
+        in_flight.0 = None;
+        let reply = Array::from(&reply.map_err(network)?);
+        let mut headers = Vec::new();
+        let bad = || TransportError::Broken("invalid fetch response".into());
+        for pair in Array::from(&reply.get(1)).iter() {
+            let h = Array::from(&pair);
+            headers.push((
+                h.get(0).as_string().ok_or_else(bad)?,
+                h.get(1).as_string().ok_or_else(bad)?,
+            ));
+        }
+        Ok(HttpResponse {
+            status: reply.get(0).as_f64().ok_or_else(bad)? as u16,
+            headers,
+            body: as_bytes(reply.get(2)).map_err(|_| bad())?,
+        })
+    }
+
+    async fn connect_realtime(&self, url: &str) -> Result<Socket, TransportError> {
+        let socket = call("connect", args![url]).await.map_err(network)?;
+        if socket.is_null() {
+            Err(TransportError::Unsupported)
+        } else {
+            Ok(Socket(socket))
+        }
+    }
+}
+
+pub struct Socket(JsValue);
+
+impl RealtimeConnection for Socket {
+    async fn send(&self, frame: Vec<u8>) -> Result<(), TransportError> {
+        call("send", args![self.0.clone(), bytes(&frame)])
+            .await
+            .map_err(network)?;
+        Ok(())
+    }
+    async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        let v = call("recv", args![self.0.clone()]).await.map_err(network)?;
+        opt_bytes(v).map_err(|_| TransportError::Broken("invalid WebSocket frame".into()))
+    }
+    async fn close(&self) {
+        let _ = call("close", args![self.0.clone()]).await;
+    }
+}
+
+impl LocalStore for Browser {
+    async fn get(&self, t: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        opt_bytes(call("get", args![row_key(t, key)]).await.map_err(storage)?)
+    }
+
+    async fn scan(
+        &self,
+        t: TableId,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        let result = call(
+            "scan",
+            args![row_key(t, start), end.map(|k| row_key(t, k)), limit as u32],
+        )
+        .await
+        .map_err(storage)?;
+        let mut out = Vec::new();
+        for row in Array::from(&result).iter() {
+            let row = Array::from(&row);
+            let key = row.get(0).as_string().ok_or_else(corrupt)?;
+            let key = hex::decode(key.get(2..).ok_or_else(corrupt)?).map_err(|_| corrupt())?;
+            out.push((key, as_bytes(row.get(1))?));
+        }
+        Ok(out)
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let ops = Array::new();
+        for op in batch.ops {
+            let row = match op {
+                WriteOp::Put { table, key, value } => {
+                    args!["put", row_key(table, &key), bytes(&value)]
+                }
+                WriteOp::Delete { table, key } => args!["delete", row_key(table, &key)],
+                WriteOp::DeleteRange { table, start, end } => {
+                    args!["range", row_key(table, &start), row_key(table, &end)]
+                }
+            };
+            ops.push(&row);
+        }
+        call("commit", args![ops]).await.map_err(storage)?;
+        Ok(())
+    }
+
+    async fn blob_put(&self, k: BlobKind, id: &[u8; 32], data: &[u8]) -> Result<(), StoreError> {
+        call("blobPut", args![k as u8, hex::encode(id), bytes(data)])
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+    async fn blob_get(&self, k: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
+        opt_bytes(
+            call("blobGet", args![k as u8, hex::encode(id)])
+                .await
+                .map_err(storage)?,
+        )
+    }
+    async fn blob_delete(&self, k: BlobKind, id: &[u8; 32]) -> Result<(), StoreError> {
+        call("blobDelete", args![k as u8, hex::encode(id)])
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+    async fn blob_list(&self, k: BlobKind) -> Result<Vec<[u8; 32]>, StoreError> {
+        let ids = call("blobList", args![k as u8]).await.map_err(storage)?;
+        Array::from(&ids)
+            .iter()
+            .map(|v| {
+                let mut id = [0; 32];
+                hex::decode_to_slice(v.as_string().ok_or_else(corrupt)?, &mut id)
+                    .map_err(|_| corrupt())?;
+                Ok(id)
+            })
+            .collect()
+    }
+}
+
+/// A File/Blob is sliced in the worker. Only the current slice enters WASM memory.
+pub struct Upload(pub JsValue, pub u64);
+
+impl ByteSource for Upload {
+    fn read<'a>(&'a mut self, dest: &'a mut [u8]) -> LocalFuture<'a, Result<usize, HostError>> {
+        Box::pin(async move {
+            let v = call(
+                "slice",
+                args![self.0.clone(), self.1 as f64, dest.len() as u32],
+            )
+            .await
+            .map_err(|e| HostError::Other(message(e)))?;
+            let chunk = v
+                .dyn_into::<Uint8Array>()
+                .map_err(|_| HostError::Other("file read failed".into()))?;
+            let n = chunk.length() as usize;
+            let out = dest
+                .get_mut(..n)
+                .ok_or_else(|| HostError::Other("file slice too long".into()))?;
+            chunk.copy_to(out);
+            self.1 += n as u64;
+            Ok(n)
+        })
+    }
+}
+
+pub async fn receive(sink: &JsValue, data: &[u8]) -> Result<(), fsync_client::Error> {
+    call("receive", args![sink.clone(), bytes(data)])
+        .await
+        .map_err(|e| HostError::Other(message(e)))?;
+    Ok(())
+}

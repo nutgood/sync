@@ -1,0 +1,513 @@
+//! Accounts, sessions, devices, recovery and reset (C-20.3 E-01 .. E-07).
+
+use fsync_client::{AccountStatus, EnrollmentOutcome, Error, Event, KeyChoice, SignUpOutcome};
+use fsync_e2e::calls;
+use fsync_e2e::coverage;
+use fsync_e2e::env::ceremony_answers;
+use fsync_e2e::{DeviceOpts, Matcher, TestEnv, eventually, run_local};
+use fsync_proto::chain::{ChainBody, ChainEntry, Signer};
+use fsync_proto::codec::from_slice;
+use fsync_proto::json::b64_decode;
+
+use crate::util::capture;
+
+/// C-20.3 E-01 `signup_first_device`: spec 4.6 (master key ceremony), 14.2 (account
+/// creation), C-6.8 (no space operation before the ceremony), API Accounts.
+#[test]
+fn signup_first_device() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let d = env.device(&alice, "d1", DeviceOpts::default()).await;
+        assert_eq!(d.sync.account_status(), AccountStatus::NoAccount);
+        let create = capture(&d.net, Matcher::call(calls::ACCOUNT_CREATE));
+
+        let account_id = match d.sync.sign_up().await {
+            Ok(SignUpOutcome::Created { account_id }) => account_id,
+            other => panic!("sign_up: {other:?}"),
+        };
+        assert_eq!(
+            d.sync.account_status(),
+            AccountStatus::MasterKeyUnconfirmed { account_id }
+        );
+
+        // spec 4.6: FSMK1 text of 15 groups, a 37-byte QR payload, two distinct groups.
+        let c = d.sync.master_key_ceremony().expect("ceremony pending");
+        assert!(c.text.starts_with("FSMK1-"));
+        assert_eq!(c.text.split('-').count(), 16);
+        assert_eq!(c.qr_payload.len(), 37);
+        assert_ne!(c.ask_groups[0], c.ask_groups[1]);
+        assert!(c.ask_groups.iter().all(|g| (1..=15).contains(g)));
+
+        // C-6.8: space operations are refused until the ceremony is confirmed.
+        assert!(matches!(
+            d.sync.space("music").await,
+            Err(Error::MasterKeyNotConfirmed)
+        ));
+
+        // A wrong group fails; the right one passes.
+        let mut wrong = ceremony_answers(&c);
+        let first = wrong[0].1.clone();
+        let flipped: String = first
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                if i == 0 {
+                    if ch == 'Z' { 'Y' } else { 'Z' }
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        wrong[0].1 = flipped;
+        assert!(d.sync.confirm_master_key(&wrong).await.is_err());
+        assert!(matches!(
+            d.sync.account_status(),
+            AccountStatus::MasterKeyUnconfirmed { .. }
+        ));
+        let c2 = d.sync.master_key_ceremony().expect("still pending");
+        assert_eq!(
+            c2.text, c.text,
+            "the master key does not change on a failed attempt"
+        );
+        d.sync
+            .confirm_master_key(&ceremony_answers(&c2))
+            .await
+            .expect("right groups confirm");
+        assert!(matches!(
+            d.sync.account_status(),
+            AccountStatus::Ready { account_id: a, .. } if a == account_id
+        ));
+        assert!(
+            d.sync.master_key_ceremony().is_none(),
+            "C-6.8: the local copy is wiped"
+        );
+
+        // spec 4.2: account_id = H(entry 0).
+        let reqs: Vec<_> = create.borrow().iter().map(|r| r.body.clone()).collect();
+        assert_eq!(reqs.len(), 1, "one POST /v1/accounts");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0]).unwrap();
+        let entry0 = b64_decode(body["entry"].as_str().unwrap()).unwrap();
+        assert_eq!(fsync_proto::ids::account_id_of_bytes(&entry0), account_id);
+
+        let me = d.sync.me().await.expect("GET /v1/me");
+        assert_eq!(me.account_id, account_id);
+        assert_eq!(me.email, alice.email);
+        assert!(me.reset.is_none());
+
+        d.assert_called(coverage::E01);
+    });
+}
+
+/// C-20.3 E-02 `session_lifecycle`: spec 14.2, API Sessions; C-7.1 (sign-out, new session),
+/// C-7.3 (refresh before expiry), C-7.2 (skew correction from the `Date` header).
+#[test]
+fn session_lifecycle() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let d = env.account(&alice, "d1", DeviceOpts::http_only()).await;
+        d.sync.me().await.expect("me");
+        let unauthorized = count_status(&d.net, 401);
+
+        // DELETE /v1/sessions/current; the next call opens a new session.
+        let before = d.net.count(calls::SESSION_CREATE);
+        d.sync.sign_out().await.expect("sign_out");
+        assert_eq!(d.net.count(calls::SESSION_DELETE), 1);
+        d.sync.me().await.expect("me after sign-out");
+        assert_eq!(d.net.count(calls::SESSION_CREATE), before + 1);
+        assert_eq!(d.net.count(calls::SESSION_PROVE), before + 1);
+
+        // C-7.3: an hour-long session is refreshed before it expires, so no request is
+        // refused with `unauthorized`.
+        let n401 = unauthorized.get();
+        let before = d.net.count(calls::SESSION_CREATE);
+        env.advance(std::time::Duration::from_secs(61 * 60));
+        d.sync.me().await.expect("me after 61 min");
+        assert_eq!(d.net.count(calls::SESSION_CREATE), before + 1, "refreshed");
+        assert_eq!(unauthorized.get(), n401, "refreshed before expiry, no 401");
+
+        // C-7.2: a client clock 5 minutes fast still makes valid request MACs (server.md
+        // S-7.3: 60 s window) because the client corrects with the `Date` header.
+        let bob = env.person("bob@example.org");
+        let mut opts = DeviceOpts::http_only();
+        opts.skew_ms = 5 * 60_000;
+        let b = env.account(&bob, "skewed", opts).await;
+        assert!(b.clock.now_ms() - env.clock(0).now_ms() >= 299_000);
+        let me = b.sync.me().await.expect("skewed me");
+        assert_eq!(me.email, bob.email);
+        let s = b.sync.space("notes").await.expect("skewed space");
+        crate::util::put(&s, "/x", b"skew").await;
+        b.flush().await;
+        assert_eq!(
+            crate::util::read(&s, "/x").await.as_deref(),
+            Some(&b"skew"[..])
+        );
+
+        d.assert_called(coverage::E02);
+    });
+}
+
+/// Counts responses with `status` on `net` (any call).
+pub(crate) fn count_status(
+    net: &fsync_e2e::TamperHandle,
+    status: u16,
+) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let n = std::rc::Rc::new(std::cell::Cell::new(0));
+    for c in calls::ALL {
+        if c == calls::REALTIME {
+            continue;
+        }
+        let n2 = n.clone();
+        net.on_http(Matcher::call(c), move |_, resp| {
+            if resp.status == status {
+                n2.set(n2.get() + 1);
+            }
+            fsync_e2e::Action::Keep
+        });
+    }
+    n
+}
+
+/// Writes `/hello.txt` in `name` and waits until it is committed.
+async fn write_hello(d: &fsync_e2e::TestDevice, name: &str, bytes: &[u8]) -> fsync_client::Space {
+    let s = d.sync.space(name).await.expect("space");
+    crate::util::put(&s, "/hello.txt", bytes).await;
+    d.flush().await;
+    assert!(s.pending().await.unwrap().is_empty(), "committed");
+    s
+}
+
+/// C-20.3 E-03 `second_device_primary`: spec 4.2 (enrollment, pairing code and
+/// fingerprint, preselection), 13.3 `pair()`, C-18.2.
+#[test]
+fn second_device_primary() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let e = env.account(&alice, "E", DeviceOpts::default()).await;
+        let s = write_hello(&e, "notes", b"from E").await;
+
+        let n = env.device(&alice, "N", DeviceOpts::default()).await;
+        let pending = n
+            .sync
+            .request_enrollment(KeyChoice::Primary)
+            .await
+            .expect("request_enrollment");
+        assert!(matches!(
+            n.sync.account_status(),
+            AccountStatus::PendingEnrollment { .. }
+        ));
+        let reqs = e.sync.devices().pending().await.expect("pending");
+        let r = reqs
+            .iter()
+            .find(|r| r.enrollment_id == pending.enrollment_id)
+            .expect("E sees the request");
+        // spec 4.2: the same code, and an identical fingerprint computed on both sides.
+        assert_eq!(r.code, pending.code);
+        assert_eq!(r.fingerprint, pending.fingerprint);
+        assert_eq!(r.requested_key, KeyChoice::Primary);
+        // spec 4.2 preselection: the namespace is not trusted, so `Own` is preselected.
+        assert_eq!(r.preselect, KeyChoice::Own);
+
+        let (outcome, approved) = tokio::join!(n.sync.await_enrollment(), async {
+            e.sync
+                .devices()
+                .approve(&pending.enrollment_id, KeyChoice::Primary)
+                .await
+        });
+        approved.expect("approve");
+        assert_eq!(
+            outcome.expect("await_enrollment"),
+            EnrollmentOutcome::Approved {
+                key: KeyChoice::Primary
+            }
+        );
+        assert_eq!(n.account(), e.account());
+        let devs = e.sync.devices().list().await.expect("devices");
+        assert_eq!(devs.len(), 2);
+
+        // N holds the primary key, so it opens E's space and reads the file.
+        let ns = n.sync.space("notes").await.expect("N space");
+        assert_eq!(ns.id(), s.id());
+        let got = eventually(&[&n], "N reads E's file", || async {
+            crate::util::read(&ns, "/hello.txt").await
+        })
+        .await;
+        assert_eq!(got, b"from E");
+
+        let mut all = e.calls();
+        all.extend(n.calls());
+        for c in coverage::E03 {
+            assert!(
+                all.iter().any(|(m, t)| *m == c.method && *t == c.template),
+                "{c}"
+            );
+        }
+    });
+}
+
+/// C-20.3 E-04 `second_device_own_and_decline`: spec 4.2 (own keys), C-18.2 step 9
+/// (`add-key`), decline (`DELETE /v1/enrollments/{id}`).
+#[test]
+fn second_device_own_and_decline() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let e = env.account(&alice, "E", DeviceOpts::default()).await;
+        let primary_space = write_hello(&e, "notes", b"primary").await;
+
+        // N2: approved with its own key.
+        let n2 = env.device(&alice, "N2", DeviceOpts::default()).await;
+        let p2 = n2
+            .sync
+            .request_enrollment(KeyChoice::Own)
+            .await
+            .expect("request");
+        let (out, ok) = tokio::join!(n2.sync.await_enrollment(), async {
+            e.sync
+                .devices()
+                .approve(&p2.enrollment_id, KeyChoice::Own)
+                .await
+        });
+        ok.expect("approve own");
+        assert_eq!(
+            out.expect("await"),
+            EnrollmentOutcome::Approved {
+                key: KeyChoice::Own
+            }
+        );
+        // C-18.2 step 9: N2 added a key of its own.
+        let devs = e.sync.devices().list().await.expect("list");
+        let d2 = devs.iter().find(|d| d.label == "N2").expect("N2 listed");
+        assert_eq!(d2.keys.len(), 1, "N2 holds exactly its own key");
+        let d1 = devs.iter().find(|d| d.this_device).expect("E listed");
+        assert!(!d1.keys.contains(&d2.keys[0]));
+
+        // spaces() on N2 excludes spaces wrapped to the primary key.
+        let listed = n2.sync.spaces().await.expect("spaces");
+        assert!(listed.iter().all(|i| i.space_id != primary_space.id()));
+        // N2's own space works.
+        let own = n2.sync.create_space("own").await.expect("own space");
+        crate::util::put(&own, "/mine.txt", b"own key").await;
+        n2.flush().await;
+        assert_eq!(
+            crate::util::read(&own, "/mine.txt").await.as_deref(),
+            Some(&b"own key"[..])
+        );
+
+        // N3: declined.
+        let n3 = env.device(&alice, "N3", DeviceOpts::default()).await;
+        let p3 = n3
+            .sync
+            .request_enrollment(KeyChoice::Primary)
+            .await
+            .expect("request");
+        let (out, ok) = tokio::join!(n3.sync.await_enrollment(), async {
+            e.sync.devices().decline(&p3.enrollment_id).await
+        });
+        ok.expect("decline");
+        assert_eq!(out.expect("await"), EnrollmentOutcome::Declined);
+        assert!(!matches!(
+            n3.sync.account_status(),
+            AccountStatus::Ready { .. }
+        ));
+
+        let mut all = n2.calls();
+        all.extend(n3.calls());
+        all.extend(e.calls());
+        for c in coverage::E04 {
+            assert!(
+                all.iter().any(|(m, t)| *m == c.method && *t == c.template),
+                "{c}"
+            );
+        }
+    });
+}
+
+/// C-20.3 E-05 `self_enroll_own_key`: C-22 SI-13 (`AccountExists`), C-18.3 (enroll-device
+/// and add-key signed by the new device, with the ID token).
+#[test]
+fn self_enroll_own_key() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let e = env.account(&alice, "E", DeviceOpts::default()).await;
+
+        let n = env.device(&alice, "N", DeviceOpts::default()).await;
+        let appended = capture(&n.net, Matcher::call(calls::CHAIN_APPEND));
+        let account = match n.sync.sign_up().await {
+            Ok(SignUpOutcome::AccountExists { account_id }) => account_id,
+            other => panic!("expected AccountExists: {other:?}"),
+        };
+        assert_eq!(account, Some(e.account()));
+        n.sync.self_enroll(e.account()).await.expect("self_enroll");
+        let n_dev = match n.sync.account_status() {
+            AccountStatus::Ready { device_id, .. } => device_id,
+            s => panic!("not ready: {s:?}"),
+        };
+
+        // The chain shows enroll-device + add-key, both signed by N.
+        let bodies: Vec<ChainEntry> = appended
+            .borrow()
+            .iter()
+            .map(|r| from_slice::<ChainEntry>(&r.body).expect("CBOR chain entry"))
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(matches!(bodies[0].body, ChainBody::EnrollDevice(_)));
+        assert!(matches!(bodies[1].body, ChainBody::AddKey(_)));
+        assert!(bodies.iter().all(|b| b.signer == Signer::Device(n_dev)));
+        // Every chain request of the self-enrollment carried the ID token.
+        assert!(
+            appended
+                .borrow()
+                .iter()
+                .all(|r| r.header("fsync-id-token").is_some())
+        );
+
+        // E sees N; N writes in its own space.
+        let devs = e.sync.devices().list().await.expect("list");
+        assert!(devs.iter().any(|d| d.device_id == n_dev));
+        let s = n.sync.space("mine").await.expect("space");
+        crate::util::put(&s, "/n.txt", b"self").await;
+        n.flush().await;
+        assert_eq!(
+            crate::util::read(&s, "/n.txt").await.as_deref(),
+            Some(&b"self"[..])
+        );
+
+        n.assert_called(coverage::E05);
+    });
+}
+
+/// C-20.3 E-06 `recovery_with_master_key`: spec 4.6 (recovery MUSTs: remove devices,
+/// rotate keys, new master key), C-18.4.
+#[test]
+fn recovery_with_master_key() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let mut d1 = env.device(&alice, "D1", DeviceOpts::default()).await;
+        d1.sync.sign_up().await.expect("sign_up");
+        let c = d1.sync.master_key_ceremony().expect("ceremony");
+        let master = c.text.clone();
+        d1.sync
+            .confirm_master_key(&ceremony_answers(&c))
+            .await
+            .expect("confirm");
+        let d1_dev = match d1.sync.account_status() {
+            AccountStatus::Ready { device_id, .. } => device_id,
+            s => panic!("{s:?}"),
+        };
+        let s1 = write_hello(&d1, "notes", b"before recovery").await;
+
+        let d2 = env.device(&alice, "D2", DeviceOpts::default()).await;
+        let rec = d2.sync.recover(&master).await.expect("recover");
+        assert_eq!(rec.other_devices.len(), 1);
+        assert_eq!(rec.other_devices[0].device_id, d1_dev);
+        // The old device learns that the master blob was fetched.
+        d1.wait_event(|e| matches!(e, Event::MasterBlobFetched))
+            .await;
+
+        let new = rec
+            .complete(&d2.sync, vec![d1_dev])
+            .await
+            .expect("complete");
+        let new_master = new.text.clone();
+        assert_ne!(new_master, master);
+        d2.sync
+            .confirm_master_key(&ceremony_answers(&new))
+            .await
+            .expect("confirm new master");
+
+        // D1 was removed.
+        eventually(&[&d1], "D1 loses its account", || async {
+            matches!(d1.sync.account_status(), AccountStatus::NoAccount).then_some(())
+        })
+        .await;
+
+        // D2 reads the old file and writes.
+        let s2 = d2.sync.space("notes").await.expect("space");
+        assert_eq!(s2.id(), s1.id());
+        let got = eventually(&[&d2], "D2 reads the old file", || async {
+            crate::util::read(&s2, "/hello.txt").await
+        })
+        .await;
+        assert_eq!(got, b"before recovery");
+        crate::util::put(&s2, "/after.txt", b"after recovery").await;
+        d2.flush().await;
+        assert!(s2.pending().await.unwrap().is_empty());
+
+        // The new master key works on D3; the old one is rejected on D4.
+        let d3 = env.device(&alice, "D3", DeviceOpts::default()).await;
+        let r3 = d3
+            .sync
+            .recover(&new_master)
+            .await
+            .expect("new master recovers");
+        assert!(r3.other_devices.iter().any(|d| d.label == "D2"));
+        let d4 = env.device(&alice, "D4", DeviceOpts::default()).await;
+        assert!(
+            d4.sync.recover(&master).await.is_err(),
+            "old master rejected"
+        );
+
+        let mut all = d2.calls();
+        all.extend(d3.calls());
+        for c in coverage::E06 {
+            assert!(
+                all.iter().any(|(m, t)| *m == c.method && *t == c.template),
+                "{c}"
+            );
+        }
+    });
+}
+
+/// C-20.3 E-07 `reset_cancel_and_effect`: spec 14.2 (reset after 7 days, cancel by a
+/// primary-key holder), C-18.11.
+#[test]
+fn reset_cancel_and_effect() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let mut d1 = env.account(&alice, "D1", DeviceOpts::default()).await;
+        let old = d1.account();
+
+        let info = d1.sync.recovery().start_reset().await.expect("start_reset");
+        d1.wait_event(|e| matches!(e, Event::ResetStarted { .. }))
+            .await;
+        assert!(d1.sync.me().await.unwrap().reset.is_some());
+        d1.sync.recovery().cancel_reset().await.expect("cancel");
+        assert!(d1.sync.me().await.unwrap().reset.is_none());
+
+        // Reset again and let it take effect.
+        let _ = info;
+        d1.sync.recovery().start_reset().await.expect("start again");
+        env.advance(std::time::Duration::from_secs(7 * 86_400 + 60));
+        env.server.run_maintenance_once().await;
+
+        let d2 = env.device(&alice, "D2", DeviceOpts::default()).await;
+        let new = match d2.sync.sign_up().await {
+            Ok(SignUpOutcome::Created { account_id }) => account_id,
+            other => panic!("sign_up after reset: {other:?}"),
+        };
+        assert_ne!(new, old);
+        fsync_e2e::env::confirm_ceremony(&d2.sync).await;
+        assert_eq!(d2.sync.me().await.unwrap().account_id, new);
+
+        eventually(&[&d1], "old device has no account", || async {
+            let _ = d1.sync.me().await;
+            matches!(d1.sync.account_status(), AccountStatus::NoAccount).then_some(())
+        })
+        .await;
+
+        let mut all = d1.calls();
+        all.extend(d2.calls());
+        for c in coverage::E07 {
+            assert!(
+                all.iter().any(|(m, t)| *m == c.method && *t == c.template),
+                "{c}"
+            );
+        }
+    });
+}

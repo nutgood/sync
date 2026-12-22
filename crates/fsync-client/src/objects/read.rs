@@ -1,0 +1,528 @@
+//! Reads (client.md C-10.4): version choice, root and sub-manifests, the `edges_hash`
+//! check, range planning, chunk fetches (whole chunks or segment ranges) with verification,
+//! and the cache (C-10.6).
+
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+use fsync_chunk::consts::{FRAME_LEN_PREFIX, SEGMENT};
+use fsync_chunk::{
+    ChunkRef, Content, Manifest, ReadSpan, SubManifest, edge_list, edges_hash, open_data_chunk,
+    open_data_segments, plan_range,
+};
+use fsync_proto::ErrorCode;
+use fsync_proto::api::{ChunkRead, ReadChunk, ReadRequest};
+use fsync_proto::codec::from_seq;
+use fsync_proto::ids::{ChunkId, ManifestId, NodeId, SpaceId, VersionId};
+
+use crate::config::READ_GROUP_MAX;
+use crate::error::Error;
+use crate::events::Event;
+use crate::host::BlobKind;
+use crate::inner::Inner;
+use crate::objects::Material;
+
+/// What a read reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Target {
+    /// The winner head of the provisional layer (C-10.4 step 1).
+    Head(NodeId),
+    /// A given version.
+    Version(NodeId, VersionId),
+}
+
+/// A chunk this client can serve locally: `Cache`, then `Pending` (C-10.4 step 2).
+async fn local(inner: &Inner, id: &ChunkId) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(b) = crate::objects::cache::get(inner, &id.0).await? {
+        return Ok(Some(b));
+    }
+    Ok(inner.db.blob_get(BlobKind::Pending, &id.0).await?)
+}
+
+fn not_found(e: Error) -> Error {
+    match e {
+        Error::Server {
+            code: ErrorCode::NotFound,
+            ..
+        } => Error::VersionGone,
+        other => other,
+    }
+}
+
+/// `POST .../chunks/read` under `manifest`; `not_found` → `VersionGone` (C-10.4 step 6).
+async fn fetch(
+    inner: &Inner,
+    s: &SpaceId,
+    base: Option<String>,
+    manifest: &ManifestId,
+    chunks: Vec<ReadChunk>,
+) -> Result<HashMap<ChunkId, Vec<u8>>, Error> {
+    let want: Vec<ChunkId> = chunks.iter().map(|c| c.chunk_id).collect();
+    let body = inner
+        .api
+        .chunks_read(
+            s,
+            &ReadRequest {
+                manifest_id: *manifest,
+                via: None,
+                chunks,
+            },
+            base,
+        )
+        .await
+        .map_err(not_found)?;
+    let mut out = HashMap::new();
+    for r in from_seq::<ChunkRead>(&body) {
+        let r = r.map_err(|e| Error::Protocol(format!("chunks/read: {e}")))?;
+        out.insert(r.chunk_id, r.ciphertext.0);
+    }
+    if want.iter().any(|c| !out.contains_key(c)) {
+        return Err(Error::Protocol(
+            "chunks/read omitted a requested chunk".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Whole containers of `ids` under `manifest`: local blobs, else one `chunks/read`. Fetched
+/// containers are returned unverified; callers open them (ID and tags) before caching.
+async fn containers(
+    inner: &Inner,
+    s: &SpaceId,
+    base: Option<String>,
+    manifest: &ManifestId,
+    ids: &[ChunkId],
+) -> Result<(HashMap<ChunkId, Vec<u8>>, Vec<ChunkId>), Error> {
+    let mut out = HashMap::new();
+    let mut missing = Vec::new();
+    for id in ids {
+        match local(inner, id).await? {
+            Some(b) => {
+                out.insert(*id, b);
+            }
+            None => missing.push(*id),
+        }
+    }
+    if !missing.is_empty() {
+        let got = fetch(
+            inner,
+            s,
+            base,
+            manifest,
+            missing
+                .iter()
+                .map(|c| ReadChunk {
+                    chunk_id: *c,
+                    first_segment: None,
+                    last_segment: None,
+                })
+                .collect(),
+        )
+        .await?;
+        out.extend(got);
+    }
+    Ok((out, missing))
+}
+
+/// An opened object: its root manifest and every data chunk ref in order.
+pub(crate) struct Opened {
+    pub manifest_id: ManifestId,
+    pub manifest: Manifest,
+    pub refs: Vec<ChunkRef>,
+}
+
+/// C-10.4 steps 2–3: root manifest (`Manifest::open_root` checks ID and tags), sub-manifests
+/// (`SubManifest::open`), and the `edges_hash` check once per version per process; a mismatch
+/// is `FaultyWriter` (spec 5.3) and the read fails.
+pub(crate) async fn open_object(
+    inner: &Inner,
+    s: &SpaceId,
+    base: Option<String>,
+    m: &Material,
+) -> Result<Opened, Error> {
+    open_with(inner, s, base, m, None).await
+}
+
+async fn open_with(
+    inner: &Inner,
+    s: &SpaceId,
+    base: Option<String>,
+    m: &Material,
+    pin: Option<&crate::pins::Sink<'_>>,
+) -> Result<Opened, Error> {
+    let root_id = ChunkId(m.manifest_id.0);
+    let (mut got, fetched) = containers(inner, s, base.clone(), &m.manifest_id, &[root_id]).await?;
+    let container = got
+        .remove(&root_id)
+        .ok_or_else(|| Error::Protocol("root manifest missing".into()))?;
+    let manifest = Manifest::open_root(&m.fk, &m.manifest_id, &container)
+        .map_err(|e| Error::Protocol(format!("root manifest: {e}")))?;
+    if let Some(sink) = pin {
+        if m.size != manifest.size {
+            return Err(Error::FaultyWriter("file and manifest sizes differ".into()));
+        }
+        // Even the first sub-manifest would describe 40,000 references,
+        // more than the maximum retained in one local pin record.
+        if matches!(manifest.content, Content::Subs(_)) {
+            return Err(crate::pins::too_many());
+        }
+        sink.keep(inner, root_id, &container).await?;
+    } else if !fetched.is_empty() {
+        crate::objects::cache::put_verified_read(inner, &root_id.0, &container).await?;
+    }
+    let mut subs = Vec::new();
+    let refs = match &manifest.content {
+        Content::Inline(_) => Vec::new(),
+        Content::Chunks(r) => r.clone(),
+        Content::Subs(srefs) => {
+            let ids: Vec<ChunkId> = srefs.iter().map(|r| r.id).collect();
+            let mut all = Vec::new();
+            for group in ids.chunks(256) {
+                let (got, fetched) =
+                    containers(inner, s, base.clone(), &m.manifest_id, group).await?;
+                for id in group {
+                    let sr = srefs
+                        .iter()
+                        .find(|r| r.id == *id)
+                        .ok_or_else(|| Error::Protocol("sub-manifest ref".into()))?;
+                    let c = got
+                        .get(id)
+                        .ok_or_else(|| Error::Protocol("sub-manifest missing".into()))?;
+                    let sm = SubManifest::open(sr, c)
+                        .map_err(|e| Error::Protocol(format!("sub-manifest: {e}")))?;
+                    if fetched.contains(id) {
+                        crate::objects::cache::put_verified_read(inner, &id.0, c).await?;
+                    }
+                    all.extend(sm.refs.iter().cloned());
+                    subs.push(sm);
+                }
+            }
+            all
+        }
+    };
+    let key = (*s, m.version_id);
+    if !inner.edges_checked.borrow().contains(&key) {
+        let el =
+            edge_list(&manifest, &subs).map_err(|e| Error::Protocol(format!("edge list: {e}")))?;
+        if edges_hash(&el) != m.edges_hash {
+            inner.emit(Event::FaultyWriter {
+                space: *s,
+                version: m.version_id,
+            });
+            return Err(Error::FaultyWriter(format!(
+                "version {} registered an edge list that differs from its manifest",
+                m.version_id.to_hex()
+            )));
+        }
+        inner.edges_checked.borrow_mut().insert(key);
+    }
+    Ok(Opened {
+        manifest_id: m.manifest_id,
+        manifest,
+        refs,
+    })
+}
+
+/// Keep an authenticated copy of the complete object. The same checks apply
+/// on local and remote hits, and only one read group is in flight at a time.
+pub(crate) async fn pin_object(
+    inner: &Inner,
+    space: SpaceId,
+    base: Option<String>,
+    material: &Material,
+    sink: &crate::pins::Sink<'_>,
+) -> Result<(), Error> {
+    let opened = open_with(inner, &space, base.clone(), material, Some(sink)).await?;
+    let mut reader = Reader::new(space, base, opened, (0, material.size));
+    while !reader.done() {
+        reader.next_group_with(inner, Some(sink)).await?;
+    }
+    Ok(())
+}
+
+/// Plans and fetches the pieces of `[start, end)` (C-10.4 steps 4–6).
+pub(crate) struct Reader {
+    s: SpaceId,
+    base: Option<String>,
+    opened: Opened,
+    spans: VecDeque<ReadSpan>,
+}
+
+impl Reader {
+    pub(crate) fn new(s: SpaceId, base: Option<String>, opened: Opened, range: (u64, u64)) -> Self {
+        let spans = plan_range(&opened.refs, range.0..range.1).into();
+        Reader {
+            s,
+            base,
+            opened,
+            spans,
+        }
+    }
+
+    /// Inline content (no data chunks).
+    pub(crate) fn inline(&self) -> Option<&[u8]> {
+        match &self.opened.manifest.content {
+            Content::Inline(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Whole chunks when the read needs more than half of the chunk, else its
+    /// `first..=last` segments (C-10.4 step 4 as amended by Implementation note e2e-1: a
+    /// small range inside a large chunk fetches segments only, C-20.3 E-10).
+    fn whole(&self, sp: &ReadSpan) -> bool {
+        let len = u64::from(self.opened.refs[sp.chunk].len);
+        u64::from(sp.take) * 2 > len
+    }
+
+    /// The next group of spans (at most `READ_GROUP_MAX` fetched), opened and verified, in
+    /// order. A container is dropped as soon as the last span of the group that uses it is
+    /// opened, so the group's ciphertext is not held until its end.
+    pub(crate) async fn next_group(&mut self, inner: &Inner) -> Result<Vec<Vec<u8>>, Error> {
+        self.next_group_with(inner, None).await
+    }
+
+    async fn next_group_with(
+        &mut self,
+        inner: &Inner,
+        pin: Option<&crate::pins::Sink<'_>>,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut group = Vec::new();
+        let mut bytes = 0u64;
+        while let Some(sp) = self.spans.front() {
+            let r = &self.opened.refs[sp.chunk];
+            let cost = fsync_chunk::container::container_len(u64::from(r.len));
+            if !group.is_empty() && bytes + cost > READ_GROUP_MAX {
+                break;
+            }
+            bytes += cost;
+            group.push(*sp);
+            self.spans.pop_front();
+        }
+        // Local whole chunks first; the rest in one request, one entry per distinct chunk
+        // (repeated content can reference the same chunk from several spans). A chunk is
+        // fetched as segments only when every span of it wants the same segment range.
+        let mut have: HashMap<ChunkId, Vec<u8>> = HashMap::new();
+        let mut plan: HashMap<ChunkId, Option<(u32, u32)>> = HashMap::new();
+        let mut order: Vec<ChunkId> = Vec::new();
+        for sp in &group {
+            if have.contains_key(&sp.id) {
+                continue;
+            }
+            if !plan.contains_key(&sp.id) {
+                if let Some(b) = local(inner, &sp.id).await? {
+                    have.insert(sp.id, b);
+                    continue;
+                }
+                order.push(sp.id);
+            }
+            let want = if pin.is_some() || self.whole(sp) {
+                None
+            } else {
+                Some((sp.first_segment, sp.last_segment))
+            };
+            match plan.get(&sp.id) {
+                None => {
+                    plan.insert(sp.id, want);
+                }
+                Some(prev) if *prev != want => {
+                    plan.insert(sp.id, None);
+                }
+                Some(_) => {}
+            }
+        }
+        let req: Vec<ReadChunk> = order
+            .iter()
+            .map(|id| {
+                let seg = plan.get(id).copied().flatten();
+                ReadChunk {
+                    chunk_id: *id,
+                    first_segment: seg.map(|s| s.0),
+                    last_segment: seg.map(|s| s.1),
+                }
+            })
+            .collect();
+        let mut fetched = if req.is_empty() {
+            HashMap::new()
+        } else {
+            fetch(
+                inner,
+                &self.s,
+                self.base.clone(),
+                &self.opened.manifest_id,
+                req,
+            )
+            .await?
+        };
+        // Segment ranges opened once per chunk.
+        let mut segs: HashMap<ChunkId, Vec<u8>> = HashMap::new();
+        let mut uses: HashMap<ChunkId, usize> = HashMap::new();
+        for sp in &group {
+            *uses.entry(sp.id).or_default() += 1;
+        }
+        let mut out = Vec::with_capacity(group.len());
+        for sp in &group {
+            let r = &self.opened.refs[sp.chunk];
+            let data_start =
+                (u64::from(sp.first_segment) * SEGMENT).saturating_sub(FRAME_LEN_PREFIX);
+            let x = (data_start + u64::from(sp.skip)) as usize;
+            let y = x + sp.take as usize;
+            if let Some(b) = have.get(&sp.id) {
+                let plain = open_data_chunk(r, b)
+                    .map_err(|e| Error::Protocol(format!("data chunk: {e}")))?;
+                if let Some(sink) = pin {
+                    sink.keep(inner, sp.id, b).await?;
+                } else {
+                    out.push(slice(&plain, x, y)?);
+                }
+            } else if plan.get(&sp.id).copied().flatten().is_some() {
+                let data = match segs.entry(sp.id) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let b = fetched
+                            .remove(&sp.id)
+                            .ok_or_else(|| Error::Protocol("segment range missing".into()))?;
+                        let (_, data) =
+                            open_data_segments(r, sp.first_segment, sp.last_segment, &b)
+                                .map_err(|e| Error::Protocol(format!("data segments: {e}")))?;
+                        v.insert(data)
+                    }
+                };
+                let skip = sp.skip as usize;
+                out.push(slice(data, skip, skip + sp.take as usize)?);
+            } else {
+                let b = fetched
+                    .remove(&sp.id)
+                    .ok_or_else(|| Error::Protocol("chunk missing".into()))?;
+                let plain = open_data_chunk(r, &b)
+                    .map_err(|e| Error::Protocol(format!("data chunk: {e}")))?;
+                if let Some(sink) = pin {
+                    sink.keep(inner, sp.id, &b).await?;
+                } else {
+                    crate::objects::cache::put_verified_read(inner, &sp.id.0, &b).await?;
+                    out.push(slice(&plain, x, y)?);
+                }
+                have.insert(sp.id, b);
+            }
+            if let Some(n) = uses.get_mut(&sp.id) {
+                *n -= 1;
+                if *n == 0 {
+                    have.remove(&sp.id);
+                    segs.remove(&sp.id);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn slice(b: &[u8], x: usize, y: usize) -> Result<Vec<u8>, Error> {
+    b.get(x..y)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| Error::Protocol("chunk shorter than its reference".into()))
+}
+
+/// State of a [`crate::ReadStream`].
+pub(crate) struct StreamState {
+    pub inner: Rc<Inner>,
+    pub space: SpaceId,
+    pub target: Target,
+    pub range: Option<(u64, u64)>,
+    pub reader: Option<Reader>,
+    pub ready: VecDeque<Vec<u8>>,
+    pub done: bool,
+}
+
+impl StreamState {
+    async fn init(&mut self) -> Result<(), Error> {
+        let inner = &self.inner;
+        let cell = inner.space_cell(&self.space).ok_or(Error::NotFound)?;
+        let prov = crate::tree::prov(inner, &cell).await?;
+        let (node, v) = match self.target {
+            Target::Version(n, v) => (n, v),
+            Target::Head(n) => {
+                let rec = prov
+                    .state
+                    .record(n)
+                    .await
+                    .map_err(crate::tree::terr)?
+                    .ok_or(Error::NotFound)?;
+                if rec.mount.is_some() {
+                    return Err(Error::NotFound);
+                }
+                let w = rec.winner().ok_or(Error::NotFound)?;
+                if w.kind != fsync_tree::HeadKind::Version {
+                    return Err(Error::NotFound);
+                }
+                (n, VersionId(w.version_id))
+            }
+        };
+        let m = crate::versions::material(inner, &self.space, &prov.state, node, v).await?;
+        let size = m.size;
+        let opened = open_object(inner, &self.space, cell.base(), &m).await?;
+        let (a, b) = match self.range {
+            None => (0, size),
+            Some((a, b)) => (a.min(size), b.min(size)),
+        };
+        let r = Reader::new(self.space, cell.base(), opened, (a, b.max(a)));
+        if let Some(bytes) = r.inline() {
+            let (a, b) = (a as usize, (b.max(a) as usize).min(bytes.len()));
+            if a < b {
+                self.ready.push_back(bytes[a..b].to_vec());
+            }
+            self.done = true;
+            return Ok(());
+        }
+        self.reader = Some(r);
+        Ok(())
+    }
+
+    /// The next piece of plaintext (C-3.6 `ReadStream::next`).
+    pub(crate) async fn next(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        if let Some(p) = self.ready.pop_front() {
+            return Some(Ok(p));
+        }
+        if self.done {
+            return None;
+        }
+        if self.reader.is_none() {
+            if let Err(e) = self.init().await {
+                self.done = true;
+                return Some(Err(e));
+            }
+            if let Some(p) = self.ready.pop_front() {
+                return Some(Ok(p));
+            }
+            if self.done {
+                return None;
+            }
+        }
+        let inner = self.inner.clone();
+        loop {
+            if let Some(p) = self.ready.pop_front() {
+                return Some(Ok(p));
+            }
+            let Some(r) = self.reader.as_mut() else {
+                self.done = true;
+                return None;
+            };
+            if r.done() {
+                self.done = true;
+                return None;
+            }
+            match r.next_group(&inner).await {
+                Ok(pieces) => self
+                    .ready
+                    .extend(pieces.into_iter().filter(|p| !p.is_empty())),
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
+}
