@@ -33,6 +33,15 @@ helm test team -n files --logs
 kubectl -n files port-forward service/team-sync 8080:8080
 ```
 
+If `kind load docker-image` fails with `unknown containerd config version: 4`, use a compatible kind client or import the local image directly. On a disposable kind cluster with Docker, substitute your cluster name and run the following before `helm upgrade`.
+
+```sh
+set -o pipefail
+for node in $(kind get nodes --name my-cluster); do
+  docker save sync-host:local | docker exec -i "$node" ctr -n k8s.io images import - || exit 1
+done
+```
+
 For a remote cluster, publish your build to your own registry. Set `image.repository` and `image.tag` or `image.digest` in a private values file and supply `-f your-values.yaml` on install and every upgrade. A digest takes precedence over the tag. Use `imagePullSecrets` for private registries. The default `sync-host:local` refers to your build.
 
 For the port-forwarded instance, read the operator key privately in another terminal.
