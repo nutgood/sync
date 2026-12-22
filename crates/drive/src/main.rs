@@ -54,6 +54,9 @@ struct Cli {
     /// Enable Sync admin using a separate private key file.
     #[arg(long, env = "FSYNC_ADMIN_TOKEN_FILE")]
     admin_token_file: Option<PathBuf>,
+    /// Retry initial PostgreSQL connections for this many seconds during a cold start.
+    #[arg(long, default_value_t = 0)]
+    wait_for_database: u32,
     /// Never print an initial setup link. Issue links using the invite command.
     #[arg(long)]
     no_setup: bool,
@@ -72,8 +75,12 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Check local readiness without a public URL or credentials.
-    Healthcheck,
+    /// Check readiness without a public URL or credentials.
+    Healthcheck {
+        /// Host and port to probe (defaults to the listen address).
+        #[arg(long)]
+        connect: Option<String>,
+    },
 }
 
 const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
@@ -227,12 +234,17 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         target.sync_all()?;
         return Ok(());
     }
-    if let Some(Command::Healthcheck) = cli.command {
-        return health::check(cli.listen).await;
+    if let Some(Command::Healthcheck { connect }) = cli.command {
+        return health::check(connect.unwrap_or_else(|| cli.listen.to_string())).await;
     }
     create_data(&cli.data)?;
     let mut database = fsync_server::store::DatabaseConfig::default();
     database.apply_env(|k| std::env::var(k).ok())?;
+    if cli.wait_for_database > 0 {
+        database
+            .wait_for_primary(std::time::Duration::from_secs(cli.wait_for_database.into()))
+            .await?;
+    }
     if let Some(Command::MigratePostgres) = cli.command {
         let lock = fs::File::create(cli.data.join("drive.lock"))?;
         lock.try_lock().map_err(|_| "Stop Drive before migrating")?;

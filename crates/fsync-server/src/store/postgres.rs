@@ -6,7 +6,7 @@ use super::{
     CounterRows, Dir, KeyRange, MetaStore, ReadFn, ReadTx, Rows, StoreError, Table, TableKind,
     WriteFn, WriteTx, check_limit, require_kind,
 };
-use postgres::{Config as PgConfig, IsolationLevel, Transaction, config::SslMode, error::SqlState};
+use postgres::{IsolationLevel, Transaction, error::SqlState};
 use r2d2_postgres::PostgresConnectionManager;
 use rustls::{
     ClientConfig, RootCertStore,
@@ -14,6 +14,10 @@ use rustls::{
 };
 use std::path::{Path, PathBuf};
 use std::{ops::Bound, sync::Arc, time::Duration};
+use tokio_postgres::{
+    Config as PgConfig,
+    config::{SslMode, TargetSessionAttrs},
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
@@ -109,7 +113,30 @@ impl DatabaseConfig {
         Ok(())
     }
 
-    fn connection(&self) -> Result<Manager> {
+    /// Wait for a new primary without creating tables or claiming a volume.
+    /// A fresh connection on each retry resolves a moved read/write endpoint.
+    pub async fn wait_for_primary(&self, wait: Duration) -> Result<()> {
+        use tokio::time::{sleep, timeout};
+
+        let (config, tls) = self.connection()?;
+        // Include DNS, TLS and authentication in the deadline, even if the
+        // endpoint accepts a TCP connection and never sends a response.
+        let ready = async {
+            loop {
+                if let Ok(Ok(_)) =
+                    timeout(Duration::from_secs(5), config.connect(tls.clone())).await
+                {
+                    break;
+                }
+                sleep(Duration::from_secs(2)).await;
+            }
+        };
+        timeout(wait, ready).await.map_err(|_| {
+            failure("timed out waiting for a writable PostgreSQL primary, check credentials, routing and TLS")
+        })
+    }
+
+    fn connection(&self) -> Result<(PgConfig, MakeRustlsConnect)> {
         self.validate()?;
         let dsn = match &self.url_file {
             Some(p) => secret(p)?,
@@ -138,12 +165,18 @@ impl DatabaseConfig {
         } else {
             parsed.ssl_mode(SslMode::Require);
         }
+        if parsed.get_target_session_attrs() == TargetSessionAttrs::ReadOnly {
+            return Err(failure("Sync requires a writable PostgreSQL primary"));
+        }
         let options = format!(
             "-c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000 {}",
             parsed.get_options().unwrap_or("")
         );
         parsed
             .options(&options)
+            // Have the driver verify transaction_read_only for every new
+            // connection, including pool replacements after a failover.
+            .target_session_attrs(TargetSessionAttrs::ReadWrite)
             .application_name("fsync")
             .connect_timeout(Duration::from_secs(5));
         let mut roots = RootCertStore::empty();
@@ -168,7 +201,7 @@ impl DatabaseConfig {
         .map_err(|_| failure("PostgreSQL TLS initialization failed"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        Ok(Manager::new(parsed, MakeRustlsConnect::new(tls)))
+        Ok((parsed, MakeRustlsConnect::new(tls)))
     }
 }
 
@@ -206,12 +239,13 @@ const SCHEMA: &str = "
 impl PostgresStore {
     /// Open and migrate in one transaction. Must be called on a blocking thread.
     pub fn open(options: &DatabaseConfig) -> Result<Self> {
+        let (config, tls) = options.connection()?;
         let pool = r2d2::Pool::builder()
             .max_size(options.pool_size)
             .min_idle(Some(1))
             .connection_timeout(Duration::from_secs(10))
             .error_handler(Box::new(r2d2::NopErrorHandler))
-            .build(options.connection()?)
+            .build(Manager::new(config.into(), tls))
             .map_err(|_| {
                 failure(
                     "cannot connect to PostgreSQL, check host, credentials and TLS configuration",

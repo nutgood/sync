@@ -3,7 +3,7 @@
 use fsync_server::store::{
     DatabaseConfig, Dir, KeyRange, MetaStore, PostgresStore, StoreError, Table, run_read, run_write,
 };
-use std::{ops::Bound, sync::Arc};
+use std::{ops::Bound, sync::Arc, time::Duration};
 
 #[test]
 fn configuration_is_explicit_and_redacted() {
@@ -26,6 +26,25 @@ fn configuration_is_explicit_and_redacted() {
     assert!(c.validate().is_err());
 }
 
+#[tokio::test]
+async fn startup_deadline_covers_a_stalled_postgres_handshake() {
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = DatabaseConfig {
+        url: Some(format!(
+            "postgres://app@{}/sync",
+            stalled.local_addr().unwrap()
+        )),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        cfg.wait_for_primary(Duration::from_millis(100)),
+    )
+    .await
+    .expect("startup must remain bounded");
+    assert!(result.unwrap_err().to_string().contains("timed out"));
+}
+
 async fn open() -> Arc<dyn MetaStore> {
     let cfg = DatabaseConfig {
         url_file: Some(
@@ -36,6 +55,7 @@ async fn open() -> Arc<dyn MetaStore> {
         ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
         ..Default::default()
     };
+    cfg.wait_for_primary(Duration::from_secs(10)).await.unwrap();
     Arc::new(
         tokio::task::spawn_blocking(move || PostgresStore::open(&cfg))
             .await

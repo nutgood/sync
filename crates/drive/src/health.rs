@@ -2,7 +2,7 @@
 //! no configuration, account counts or diagnostic details.
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use fsync_server::{AppState, Table, run_read};
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     time::timeout,
@@ -37,7 +37,7 @@ async fn ready(State(state): State<AppState>) -> StatusCode {
     }
 }
 
-pub async fn check(listen: SocketAddr) -> Result<(), Failure> {
+pub async fn check(listen: String) -> Result<(), Failure> {
     use tokio::net::TcpStream;
     let check = async {
         let mut stream = TcpStream::connect(listen).await?;
