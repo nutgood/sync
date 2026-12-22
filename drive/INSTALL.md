@@ -291,6 +291,10 @@ edits and keys. Change the address deliberately.
 
 See [PostgreSQL 19](../docs/postgresql.md) for connection settings, offline migration and restore checks. The data directory remains required for encrypted objects.
 
+## Sync admin
+
+Run `./drive admin-key --out admin-token` in a private directory and set `FSYNC_ADMIN_TOKEN_FILE` to the full path of the new file before starting Drive. Open `/admin/` on the same origin. See [Sync admin](../docs/admin.md) for access control, key rotation, API endpoints and monitoring.
+
 ## Backup and restore
 
 1. Let each browser finish syncing. Check **Sync details** and use

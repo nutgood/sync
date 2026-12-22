@@ -385,3 +385,58 @@ async fn removed_device_loses_sessions() {
         .await
         .expect(401, "unauthorized");
 }
+
+#[tokio::test]
+async fn device_hold_invalidates_active_pending_and_unexpired_grants() {
+    use fsync_server::{auth::session, run_write};
+    let h = H::start().await;
+    let a = h.create_person("account@example.org").await;
+    let s = h.session(&a).await;
+    let token = h.srv.issue_id_token("account@example.org");
+    let nonce = rand32();
+    let pending = h.session_create(&a.id, &a.dev.id, None, nonce).await.ok();
+    let sid = pending["session_id"].as_str().unwrap();
+    let (sig, _) = h.prove_sig(&a.id, &a.dev, &pending, nonce);
+    let meta = h.srv.server().state().meta.clone();
+    let (account, device) = (a.id, a.dev.id);
+    h.advance_secs(1);
+    let now = h.now_ms();
+    run_write(meta.clone(), move |tx| {
+        session::set_device_blocked(tx, &account, &device, true, now)
+    })
+    .await
+    .unwrap();
+    h.sget(&s, "/v1/me").await.expect(401, "unauthorized");
+    h.advance_secs(1);
+    h.session_create(
+        &account,
+        &device,
+        Some(h.srv.issue_id_token("account@example.org")),
+        rand32(),
+    )
+    .await
+    .expect(401, "unauthorized");
+
+    run_write(meta, move |tx| {
+        session::set_device_blocked(tx, &account, &device, false, now + 1000)
+    })
+    .await
+    .unwrap();
+    h.post_json(&format!("/v1/sessions/{sid}/prove"), &json!({"sig": sig}))
+        .await
+        .expect(401, "unauthorized");
+    h.session_create(&account, &device, None, rand32())
+        .await
+        .expect(401, "signin_required");
+    h.session_create(&account, &device, Some(token), rand32())
+        .await
+        .expect(401, "unauthorized");
+    let fresh = h
+        .session_for(
+            &account,
+            &a.dev,
+            Some(h.srv.issue_id_token("account@example.org")),
+        )
+        .await;
+    h.sget(&fresh, "/v1/me").await.ok();
+}

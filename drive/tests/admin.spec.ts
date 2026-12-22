@@ -1,0 +1,211 @@
+import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { APIRequestContext, Page } from "@playwright/test";
+import { credentials, diagnose, expect, Instance, register, test } from "./fixtures";
+import { action, add, button, field, heading, newFolder, screenshot, sync } from "./actions";
+import type { Detail, Summary, UserPage } from "../src/admin/api";
+
+const auth = (token:string) => ({Authorization:"Bearer "+token});
+function instance() {
+  const drive=new Instance();
+  const key=randomBytes(32).toString("hex");
+  const file=join(drive.data,"operator");
+  writeFileSync(file,key+"\n",{mode:0o600});
+  drive.environment={FSYNC_ADMIN_TOKEN_FILE:file};
+  return {drive,key};
+}
+
+async function admin(page:Page,drive:Instance,key:string) {
+  await page.goto(drive.origin+"/admin/");
+  await field(page,"Administrator key").fill(key);
+  await button(page,"Sign in to admin").click();
+  await expect(heading(page,"Overview")).toBeVisible();
+}
+
+async function session(request:APIRequestContext,drive:Instance,key:string) {
+  const res=await request.post(drive.origin+"/admin/api/login",{headers:auth(key)});
+  expect(res.status()).toBe(200);
+  return (await res.json()).session as string;
+}
+
+test("admin is opt-in and the public probes expose no account data",async ({drive,request})=>{
+  for (const path of ["/healthz","/readyz"]) {
+    const res=await request.get(drive.origin+path,{headers:{Host:"kube-probe.local"}});
+    expect(res.status()).toBe(200);
+    expect(await res.text()).toBe("");
+  }
+  expect((await request.post(drive.origin+"/admin/api/login")).status()).toBe(404);
+  expect((await request.get(drive.origin+"/admin/api/summary")).status()).toBe(404);
+});
+
+test("operator login is separate, short lived, origin pinned and revocable",async({request,page})=>{
+  const {drive,key}=instance();
+  try{
+    await drive.start();
+    const api=drive.origin+"/admin/api";
+    for (const path of ["/summary","/users","/invitations","/audit"]) {
+      expect((await request.get(api+path)).status()).toBe(401);
+      expect((await request.get(api+path,{headers:auth(key)})).status()).toBe(401);
+    }
+    expect((await request.post(api+"/login",{headers:auth(randomBytes(32).toString("hex"))})).status()).toBe(401);
+    expect((await request.post(api+"/login",{headers:{...auth(key),Origin:"https://other.example"}})).status()).toBe(403);
+    const token=await session(request,drive,key);
+    const headers=auth(token);
+    const res=await request.get(api+"/summary",{headers});
+    expect(res.headers()["cache-control"]).toBe("no-store");
+    const summary:Summary=await res.json();
+    expect(summary.totals.people).toBe(0);
+    expect(summary.host.backend).toBe("SQLite");
+    await admin(page,drive,key);
+    const persisted=await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage,document.cookie]));
+    expect(persisted.includes(key)).toBe(false);
+    await page.reload();
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+    expect((await request.delete(api+"/session",{headers})).status()).toBe(204);
+    expect((await request.get(api+"/users",{headers})).status()).toBe(401);
+    const another=await session(request,drive,key);
+    await drive.stop();
+    await drive.start(true);
+    expect((await request.get(api+"/summary",{headers:auth(another)})).status()).toBe(401);
+    expect([token,key,another].every(k=>!drive.diagnostics.includes(k))).toBe(true);
+  }finally{await drive.cleanup();}
+});
+
+test("admin manages per-user namespaces, quotas, invitations, services and device holds",async ({browser,page,request})=>{
+  test.setTimeout(150_000);
+  const {drive,key}=instance();
+  if (process.env.DRIVE_TEST_ADMIN_URL_FILE) drive.environment.FSYNC_DATABASE_URL_FILE=process.env.DRIVE_TEST_ADMIN_URL_FILE;
+  const owner=await browser.newPage();
+  const guest=await browser.newPage();
+  try{
+    await drive.start();
+    diagnose(page);
+    await register(owner,drive.setup,"robin");
+    await add(owner,"Private project.md",randomBytes(850_000));
+    await newFolder(owner,"Finance");
+    await action(owner,"Finance","Service access");
+    await field(owner,"Service name").fill("Invoice exporter");
+    await button(owner,"Grant access").click();
+    await button(owner,"Done").click();
+    await sync(owner);
+    await page.goto(drive.origin+"/admin/");
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+    await screenshot(page,"admin-login");
+    await field(page,"Administrator key").fill(key);
+    await button(page,"Sign in to admin").click();
+    await expect(heading(page,"Overview")).toBeVisible();
+    const headers=auth(await session(request,drive,key));
+    const api=drive.origin+"/admin/api";
+    const users:UserPage=await (await request.get(api+"/users?kind=person",{headers})).json();
+    expect(users.total).toBe(1);
+    const id=users.users[0].id;
+    const detail:Detail=await (await request.get(api+"/users/"+id,{headers})).json();
+    expect(detail.namespaces).toHaveLength(1);
+    expect(detail.namespaces[0].name).toBe("org.fsync.drive");
+    expect(detail.namespaces[0].owned).toBeGreaterThan(1);
+    expect(detail.namespaces[0].used).toBeGreaterThan(800000);
+    expect(detail.services[0].name).toBe("Invoice exporter");
+    expect(detail.sessions.length).toBeGreaterThan(0);
+    const leaked=["Finance","Private project.md","master_blob","session_key","token_hash","$argon2",key,drive.setup];
+    expect(leaked.some(s=>JSON.stringify(detail).includes(s))).toBe(false);
+    const invalid=await request.patch(api+"/users/"+id,{headers,data:{action:"quota",bytes:0}});
+    expect(invalid.status()).toBe(400);
+    expect((await request.patch(api+"/users/"+id,{headers,data:{action:"quota"}})).status()).toBe(422);
+    await page.getByRole("link",{name:"Invite user",exact:true}).click();
+    await field(page,"Invitation label").fill("Design team");
+    await button(page,"Create invitation").click();
+    const link=await field(page,"Registration link").inputValue();
+    await button(page,"Done").click();
+    await expect(page.getByText("Design team",{exact:true})).toBeVisible();
+    await register(guest,link,"morgan");
+    await add(guest,"Reference.png",randomBytes(375000));
+    await sync(guest);
+    await button(page,"Refresh data").click();
+    await expect(page.getByText("Design team",{exact:true})).toHaveCount(0);
+    await button(page,"Invite user").click();
+    await field(page,"Invitation label").fill("Temporary access");
+    await button(page,"Create invitation").click();
+    const withdrawn=await field(page,"Registration link").inputValue();
+    await button(page,"Done").click();
+    await expect(page.getByText("Temporary access")).toBeVisible();
+    await button(page,"Revoke").click();
+    await button(page,"Revoke link").click();
+    await expect(page.getByText("Temporary access")).toHaveCount(0);
+    for (const url of [withdrawn,link]) {
+      const invite=new URL(url).hash.slice("#setup=".length);
+      const r=await request.post(drive.origin+"/drive/login",{data:{username:"unused",credential:"a".repeat(64),invite}});
+      expect(r.status()).toBe(403);
+    }
+    const nav=page.getByRole("navigation",{name:"Administration"});
+    await nav.getByRole("link",{name:"Users"}).click();
+    await expect(page.getByRole("table",{name:"Users"})).toContainText("morgan");
+    await field(page,"Search accounts").fill("rob");
+    await expect(page.getByRole("table",{name:"Users"})).not.toContainText("morgan");
+    await page.getByRole("link",{name:"Details for robin"}).click();
+    await expect(heading(page,"robin")).toBeVisible();
+    await button(page,"Edit quota").click();
+    await field(page,"Use the plan quota").uncheck();
+    await field(page,"Storage limit").fill("2");
+    await page.getByRole("combobox",{name:"Unit",exact:true}).selectOption({label:"MB"});
+    await button(page,"Save quota").click();
+    await expect(page.getByText(/Custom quota/)).toBeVisible();
+    await expect(page.getByRole("table",{name:"Account namespaces"})).toContainText("org.fsync.drive");
+    await screenshot(page,"admin-account");
+    await nav.getByRole("link",{name:"Namespaces",exact:true}).click();
+    await expect(page.getByRole("link",{name:"2 users"})).toBeVisible();
+    await page.getByRole("link",{name:"1 service"}).click();
+    await expect(page.getByRole("table",{name:"Service accounts"})).toContainText("Invoice exporter");
+    await page.getByRole("link",{name:"Details for Invoice exporter"}).click();
+    await expect(page.getByRole("table",{name:"Service grants"})).toContainText("reader");
+    await screenshot(page,"admin-service");
+    await nav.getByRole("link",{name:"Overview"}).click();
+    await expect(page.getByText("morgan",{exact:true})).toBeVisible();
+    await screenshot(page,"admin-overview");
+    await page.setViewportSize({width:390,height:844});
+    await screenshot(page,"admin-mobile");
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    await button(page,"Show menu").click();
+    await nav.getByRole("link",{name:"Users"}).click();
+    await page.getByRole("link",{name:"Details for robin"}).click();
+    await expect(heading(page,"robin")).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    await page.setViewportSize({width:1440,height:920});
+    await button(page,"Block device").click();
+    await button(page,"Confirm block").click();
+    await expect(button(page,"Allow")).toBeVisible();
+    await expect(heading(page,"Active sessions").locator("..")).toContainText("0");
+    await button(page,"Allow").click();
+    await button(page,"Allow device").click();
+    await expect(button(page,"Block device")).toBeVisible();
+    await button(page,"Suspend").click();
+    await button(page,"Confirm suspension").click();
+    await expect(button(page,"Restore access")).toBeVisible();
+    const disabled=await browser.newPage();
+    await disabled.goto(drive.origin);
+    await credentials(disabled,"robin",false);
+    await expect(disabled.getByRole("alert")).toContainText(/suspended/i);
+    await disabled.close();
+    await button(page,"Restore access").click();
+    await button(page,"Restore account").click();
+    await expect(button(page,"Suspend")).toBeVisible();
+    await button(page,"Edit quota").click();
+    await field(page,"Use the plan quota").check();
+    await button(page,"Save quota").click();
+    await expect(page.getByText(/Plan quota/)).toBeVisible();
+    const entries=await (await request.get(api+"/audit",{headers})).text();
+    expect([key,link,withdrawn,"master_blob","session_key"].some(k=>entries.includes(k))).toBe(false);
+    await nav.getByRole("link",{name:"Audit log"}).click();
+    await expect(page.getByRole("table",{name:"Audit events"})).toContainText("Restored account");
+    await screenshot(page,"admin-audit");
+    await nav.getByRole("link",{name:"Instance"}).click();
+    await expect(page.getByText("Ready",{exact:true})).toBeVisible();
+    await expect(page.getByText(process.env.DRIVE_TEST_ADMIN_URL_FILE?/PostgreSQL/:/SQLite/).last()).toBeVisible();
+    await button(page,"Sign out").click();
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+  } finally {
+    await owner.close();
+    await guest.close();
+    await drive.cleanup();
+  }
+});

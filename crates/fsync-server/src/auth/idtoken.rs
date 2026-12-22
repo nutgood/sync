@@ -34,6 +34,9 @@ pub struct VerifiedIdentity {
     pub subject: String,
     /// Only when `email_verified` is true.
     pub email: Option<String>,
+    /// Token issuance, checked again in the session write transaction
+    /// against operator requests for a fresh sign-in.
+    pub issued_ms: Ms,
     pub exp_ms: Ms,
     /// The token's `aud` values and `azp`: the OAuth client IDs it was issued to (spec
     /// 14.2 "which application it is"; SPEC-3).
@@ -313,6 +316,7 @@ impl JwksVerifier {
             issuer: iss,
             subject: c.sub,
             email,
+            issued_ms: iat_ms,
             exp_ms,
             audiences,
             azp: c.azp,

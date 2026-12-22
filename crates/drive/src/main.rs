@@ -1,9 +1,11 @@
 //! Standalone web drive with a private local identity service and the regular Sync API.
 #![forbid(unsafe_code)]
 
+mod admin;
 mod assets;
 #[cfg(test)]
 mod browser_proof;
+mod health;
 mod host;
 mod identity;
 mod public;
@@ -48,6 +50,9 @@ struct Cli {
     /// Trust X-Forwarded-For, only behind a proxy that overwrites that header.
     #[arg(long, global = true, env = "DRIVE_TRUST_PROXY")]
     trust_proxy: bool,
+    /// Enable Sync admin using a separate private key file.
+    #[arg(long, env = "FSYNC_ADMIN_TOKEN_FILE")]
+    admin_token_file: Option<PathBuf>,
     /// Never print an initial setup link. Issue links using the invite command.
     #[arg(long)]
     no_setup: bool,
@@ -61,6 +66,13 @@ enum Command {
     Invite,
     /// Copy local metadata into an empty PostgreSQL database while Drive is stopped.
     MigratePostgres,
+    /// Generate an administrator key into a new private file.
+    AdminKey {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Check local readiness without a public URL or credentials.
+    Healthcheck,
 }
 
 const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
@@ -183,6 +195,7 @@ fn drive_router(server: &Server, id: Arc<Identity>, web: axum::Router) -> axum::
         .merge(id.router(server.state()))
         .merge(web)
         .layer(middleware::from_fn_with_state(origin, secure))
+        .merge(health::router(server.state()))
 }
 
 fn create_data(dir: &std::path::Path) -> std::io::Result<()> {
@@ -196,6 +209,23 @@ fn create_data(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 async fn run(mut cli: Cli) -> Result<(), Failure> {
+    if let Some(Command::AdminKey { out }) = cli.command {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut target = options.open(out)?;
+        writeln!(target, "{}", identity::token()?)?;
+        target.sync_all()?;
+        return Ok(());
+    }
+    if let Some(Command::Healthcheck) = cli.command {
+        return health::check(cli.listen).await;
+    }
     create_data(&cli.data)?;
     let mut database = fsync_server::store::DatabaseConfig::default();
     database.apply_env(|k| std::env::var(k).ok())?;
@@ -233,13 +263,21 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let lock = fs::File::create(cli.data.join("drive.lock"))?;
     lock.try_lock()
         .map_err(|_| "Another Drive process holds this data directory")?;
-    let web = assets(cli.web.as_deref())?;
+    let mut web = assets(cli.web.as_deref())?;
+    let key = cli
+        .admin_token_file
+        .as_deref()
+        .map(admin::read_key)
+        .transpose()?;
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     let mut cfg = config(&cli, listener.local_addr()?)?;
     cfg.database = database;
     let origin = cfg.public_url.clone();
     let (id, deps) = local_services(&cfg, Arc::new(SystemClock)).await?;
     let server = Server::new(cfg, deps).await?;
+    if let Some(key) = key {
+        web = web.merge(admin::router(server.state(), key));
+    }
     let app = drive_router(&server, id.clone(), web);
     let previous = id.last_origin().await?;
     if let Some(old) = &previous

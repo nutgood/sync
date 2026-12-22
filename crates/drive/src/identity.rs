@@ -95,6 +95,7 @@ impl Identity {
                     issued: now,
                     expires: now + INVITE_MS,
                     bootstrap,
+                    label: String::new(),
                 },
             )?;
             Ok(true)
@@ -126,7 +127,10 @@ impl IdTokenVerifier for Identity {
             }
             let id = digest(token);
             let row = run_read(self.db.clone(), move |tx| {
-                TOKENS.get(tx, &host::login_key(&id))
+                let Some(row) = TOKENS.get(tx, &host::login_key(&id))? else {
+                    return Ok::<_, StoreError>(None);
+                };
+                Ok(host::allowed(tx, &row)?.then_some(row))
             })
             .await
             .map_err(|_| IdTokenError::Fetch("identity unavailable".into()))?
@@ -136,6 +140,7 @@ impl IdTokenVerifier for Identity {
                 issuer: row.issuer,
                 email: row.email,
                 subject: row.subject,
+                issued_ms: row.issued,
                 exp_ms: row.expires,
                 audiences: vec![CLIENT_ID.into()],
                 azp: None,
@@ -266,6 +271,12 @@ async fn authenticate(id: &Identity, req: Login, now: Ms) -> Result<String, Reje
         expires: now + TOKEN_MS,
     };
     run_write::<_, StoreError, _>(id.db.clone(), move |tx| {
+        if !host::allowed(tx, &row)? {
+            return Ok(Err((
+                StatusCode::FORBIDDEN,
+                "Access to this account is suspended. Contact your administrator.",
+            )));
+        }
         let current = TEXT.get(tx, &user)?;
         if let Some(hash) = register {
             if INVITES

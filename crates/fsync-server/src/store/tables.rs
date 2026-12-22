@@ -352,6 +352,8 @@ pub enum AccountKind {
 #[serde(rename_all = "lowercase")]
 pub enum AccountStatus {
     Active,
+    /// An operator hold. Leaves the account chain and all encrypted data intact.
+    Suspended,
     Reset,
 }
 
@@ -376,7 +378,7 @@ pub struct AccountRow {
     #[serde(with = "serde_bytes")]
     pub master_blob: Vec<u8>,
     pub master_blob_updated_ms: Ms,
-    /// Tests only (S-16).
+    /// Operator quota override in bytes. None follows the plan.
     #[serde(default)]
     pub quota_override: Option<u64>,
 }

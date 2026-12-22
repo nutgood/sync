@@ -5,6 +5,7 @@ use std::{path::Path, sync::Arc};
 
 use fsync_server::{
     Ms,
+    auth::session,
     store::{
         Dir, KeyRange, MetaStore, StoreError, Table, WriteTx, run_read, run_write, tables::MapTable,
     },
@@ -30,6 +31,8 @@ pub struct Registration {
     pub issued: Ms,
     pub expires: Ms,
     pub bootstrap: bool,
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +42,22 @@ pub struct LoginToken {
     pub email: Option<String>,
     pub expires: Ms,
     pub issued: Ms,
+}
+
+pub fn allowed(
+    tx: &mut (impl fsync_server::ReadTx + ?Sized),
+    login: &LoginToken,
+) -> Result<bool, StoreError> {
+    use fsync_server::store::tables::{self, AccountStatus};
+    let key = tables::identity::key(&login.issuer, &login.subject);
+    let Some(binding) = tables::identity::T.get(tx, &key)? else {
+        return Ok(true);
+    };
+    let id = binding.account_id;
+    Ok(tables::account::T
+        .get(tx, &tables::account::key(&id))?
+        .is_some_and(|a| a.status == AccountStatus::Active)
+        && !session::invalidated(tx, &id, None, login.issued)?)
 }
 
 pub fn login_key(hash: &[u8]) -> Vec<u8> {
@@ -173,6 +192,7 @@ fn import_local(tx: &mut dyn WriteTx, path: &Path) -> Result<String, Failure> {
             tx,
             &hash,
             &Registration {
+                label: String::new(),
                 issued: 0,
                 expires,
                 bootstrap,

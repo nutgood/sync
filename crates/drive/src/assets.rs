@@ -45,6 +45,8 @@ pub(super) fn assets(dir: Option<&Path>) -> Result<Router, Failure> {
         get(move || async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html) });
     let mut app = Router::new()
         .route("/", index.clone())
+        .route("/admin", index.clone())
+        .route("/admin/", index.clone())
         .route("/link/{space}", index.clone())
         .route("/join/{id}", index);
     for (file, data) in &files {

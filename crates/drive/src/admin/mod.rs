@@ -1,0 +1,226 @@
+//! Opt-in operator API. Neither a normal Drive login nor a Sync session
+//! grants access. A bootstrap key is exchanged for a short-lived in-memory
+//! session. The browser never needs to persist either credential.
+mod actions;
+mod directory;
+mod journal;
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Extension, Request, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use fsync_server::{
+    AppState, Ms, StoreError,
+    auth::client_ip,
+    ratelimit::{Rate, RateLimiter},
+    run_write,
+};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{
+    Failure,
+    identity::{digest, token},
+};
+
+const IDLE: Ms = 30 * 60_000;
+const LIFETIME: Ms = 8 * 60 * 60_000;
+const MAX_SESSIONS: usize = 32;
+
+type Result<T> = std::result::Result<T, Problem>;
+type Reply = Result<Json<Value>>;
+type Service = Arc<Admin>;
+type Id = [u8; 32];
+
+#[derive(Debug)]
+struct Problem(StatusCode, &'static str);
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+
+impl From<StoreError> for Problem {
+    fn from(_: StoreError) -> Self {
+        UNAVAILABLE
+    }
+}
+
+const UNAVAILABLE: Problem = Problem(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "The administration service is unavailable.",
+);
+const UNAUTHORIZED: Problem = Problem(StatusCode::UNAUTHORIZED, "Sign in to Sync admin.");
+const MISSING: Problem = Problem(StatusCode::NOT_FOUND, "This record no longer exists.");
+fn bad(msg: &'static str) -> Problem {
+    Problem(StatusCode::BAD_REQUEST, msg)
+}
+
+fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    hex::decode_to_slice(s, &mut bytes).map_err(|_| bad("Invalid identifier."))?;
+    Ok(bytes)
+}
+
+struct Admin {
+    state: AppState,
+    key: blake3::Hash,
+    limiter: RateLimiter,
+    sessions: Mutex<HashMap<Id, Session>>,
+    directory: directory::Cache,
+    started: Ms,
+}
+struct Session {
+    operator: Operator,
+    expires: Ms,
+    idle: Ms,
+}
+#[derive(Clone)]
+struct Operator {
+    key: Id,
+    label: String,
+}
+
+pub fn read_key(path: &Path) -> std::result::Result<blake3::Hash, Failure> {
+    let contents = Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|_| "cannot read the admin token file")?,
+    );
+    let key = contents.trim_end_matches(['\n', '\r']);
+    if !(32..=512).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("admin token must contain 32 to 512 printable ASCII characters without spaces. Generate one with drive admin-key".into());
+    }
+    Ok(blake3::hash(key.as_bytes()))
+}
+
+pub fn router(state: &AppState, key: blake3::Hash) -> Router {
+    let admin = Arc::new(Admin {
+        state: state.clone(),
+        key,
+        limiter: RateLimiter::new(&Default::default(), state.clock.clone()),
+        sessions: Mutex::new(HashMap::new()),
+        directory: directory::Cache::default(),
+        started: state.now_ms(),
+    });
+    let protected = Router::new()
+        .route("/session", delete(logout))
+        .route("/summary", get(directory::summary))
+        .route("/users", get(directory::list))
+        .route("/users/{id}", get(directory::detail).patch(actions::update))
+        .route("/invitations", get(actions::invites).post(actions::invite))
+        .route("/invitations/{id}", delete(actions::revoke_invite))
+        .route("/audit", get(journal::list))
+        .route_layer(middleware::from_fn_with_state(admin.clone(), authorize));
+    let api = protected
+        .route("/login", post(login))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(admin);
+    Router::new().nest("/admin/api", api)
+}
+
+fn bearer(headers: &HeaderMap) -> Result<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| (32..=512).contains(&v.len()))
+        .ok_or(UNAUTHORIZED)
+}
+
+async fn login(State(admin): State<Service>, parts: Parts) -> Reply {
+    let ip = client_ip(&admin.state, &parts.headers, &parts.extensions);
+    admin.limiter.sweep_idle();
+    admin
+        .limiter
+        .check_many(&[(&format!("admin:{ip}"), Rate::per(10., 60., 10.))])
+        .map_err(|_| {
+            Problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many attempts. Try again in a minute.",
+            )
+        })?;
+    let candidate = blake3::hash(bearer(&parts.headers)?.as_bytes());
+    if candidate != admin.key {
+        return Err(Problem(
+            StatusCode::UNAUTHORIZED,
+            "Check your administrator key.",
+        ));
+    }
+    let session = Zeroizing::new(token().map_err(|_| UNAVAILABLE)?);
+    let now = admin.state.now_ms();
+    let op = Operator {
+        key: digest(&session),
+        label: "Admin".to_owned(),
+    };
+    let event = journal::Event::new(
+        &op,
+        now,
+        "Signed in",
+        None,
+        "Administrator session started".into(),
+    )?;
+    run_write(admin.state.meta.clone(), move |tx| event.record(tx)).await?;
+    let mut sessions = admin.sessions.lock().map_err(|_| UNAVAILABLE)?;
+    sessions.retain(|_, s| s.expires > now && s.idle > now);
+    if sessions.len() >= MAX_SESSIONS {
+        // An authorized operator must be able to recover from an abandoned tab.
+        if let Some(key) = sessions.iter().min_by_key(|(_, s)| s.idle).map(|(k, _)| *k) {
+            sessions.remove(&key);
+        }
+    }
+    sessions.insert(
+        op.key,
+        Session {
+            operator: op,
+            expires: now + LIFETIME,
+            idle: now + IDLE,
+        },
+    );
+    Ok(Json(
+        json!({"session":session.as_str(),"expires":now+LIFETIME,"idle":IDLE}),
+    ))
+}
+
+async fn authorize(State(admin): State<Service>, mut req: Request, next: Next) -> Result<Response> {
+    let key = digest(bearer(req.headers())?);
+    let now = admin.state.now_ms();
+    let operator = {
+        let mut sessions = admin.sessions.lock().map_err(|_| UNAVAILABLE)?;
+        sessions.retain(|_, s| s.expires > now && s.idle > now);
+        let active = sessions.get_mut(&key).ok_or(UNAUTHORIZED)?;
+        active.idle = now + IDLE;
+        active.operator.clone()
+    };
+    req.headers_mut().remove(header::AUTHORIZATION);
+    req.extensions_mut().insert(operator);
+    Ok(next.run(req).await)
+}
+
+async fn logout(
+    State(admin): State<Service>,
+    Extension(op): Extension<Operator>,
+) -> Result<StatusCode> {
+    admin
+        .sessions
+        .lock()
+        .map_err(|_| UNAVAILABLE)?
+        .remove(&op.key);
+    let event = journal::Event::new(
+        &op,
+        admin.state.now_ms(),
+        "Signed out",
+        None,
+        "Administrator session ended".into(),
+    )?;
+    run_write(admin.state.meta.clone(), move |tx| event.record(tx)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

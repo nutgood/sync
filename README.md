@@ -37,6 +37,8 @@ Stop with `docker compose -f compose.drive.yaml down`. Keep the named volume. Th
 
 Drive uses SQLite by default. [Deploy with PostgreSQL 19](docs/postgresql.md) or migrate an existing installation while keeping its encrypted files and public URL.
 
+Enable [Sync admin](docs/admin.md) at `/admin/` to inspect per-user namespaces, manage quotas and access, issue invitations and review operator activity.
+
 ## Try it end to end
 
 1. **Create and edit.** Choose **Add sample files** on the empty drive. Open **Field notes.txt**, choose **Edit**, save a new version and wait for **Synced**. Use the file menu to open **Version history** and restore an earlier draft. Try **Trip budget.csv** in table and text views.

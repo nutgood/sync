@@ -35,6 +35,81 @@ pub struct SessionLookup {
     pub key: SessionKey,
 }
 
+// Host policy is deliberately separate from the user's signed device chain.
+// The proof step rechecks it to close races with an administrator action.
+const REAUTH: tables::MapTable<Ms> = tables::MapTable::new(crate::store::Table::Host);
+
+fn hold_key(account: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
+    [b"hold/".as_slice(), account, device].concat()
+}
+
+/// A device hold only affects access to this server.
+pub fn device_blocked(
+    tx: &mut (impl ReadTx + ?Sized),
+    account: &[u8; 32],
+    device: &[u8; 16],
+) -> Result<bool, crate::store::StoreError> {
+    Ok(tx
+        .get(crate::store::Table::Host, &hold_key(account, device))?
+        .is_some())
+}
+
+/// Mark an account or device for reauthentication. Delete every matching
+/// session and the window that permits a new session without signing in.
+/// The caller closes matching live connections after the commit.
+pub fn require_signin(
+    tx: &mut (impl WriteTx + ?Sized),
+    account: &[u8; 32],
+    device: Option<&[u8; 16]>,
+    now: Ms,
+) -> Result<(), crate::store::StoreError> {
+    delete_sessions_of(tx, account, device)?;
+    let mut cutoff = [b"reauth/".as_slice(), account].concat();
+    if let Some(d) = device {
+        tables::device_signin::T.delete(tx, &tables::device_signin::key(account, d))?;
+        cutoff.extend_from_slice(d);
+    } else {
+        let prefix = tables::device_signin::prefix1(account);
+        tables::device_signin::T.delete_range(tx, KeyRange::prefix(&prefix, &mut Vec::new()))?;
+    }
+    REAUTH.put(tx, &cutoff, &now)
+}
+
+pub fn set_device_blocked(
+    tx: &mut (impl WriteTx + ?Sized),
+    account: &[u8; 32],
+    device: &[u8; 16],
+    blocked: bool,
+    now: Ms,
+) -> Result<(), crate::store::StoreError> {
+    let key = hold_key(account, device);
+    if blocked {
+        tx.put(crate::store::Table::Host, &key, &[])?;
+        require_signin(tx, account, Some(device), now)
+    } else {
+        tx.delete(crate::store::Table::Host, &key)
+    }
+}
+
+/// Invalidate outstanding Drive sign-in grants and pending proofs as well
+/// as sessions. A zero timestamp represents a legacy sign-in.
+pub fn invalidated(
+    tx: &mut (impl ReadTx + ?Sized),
+    account: &[u8; 32],
+    device: Option<&[u8; 16]>,
+    issued: Ms,
+) -> Result<bool, crate::store::StoreError> {
+    let mut key = [b"reauth/".as_slice(), account].concat();
+    if REAUTH.get(tx, &key)?.is_some_and(|ms| ms >= issued) {
+        return Ok(true);
+    }
+    if let Some(d) = device {
+        key.extend_from_slice(d);
+        return Ok(REAUTH.get(tx, &key)?.is_some_and(|ms| ms >= issued));
+    }
+    Ok(false)
+}
+
 /// Whether a machine account is still usable: its owner is active and the owner's chain
 /// registers it and has not revoked it (spec 14.2, 7.9).
 pub fn machine_ok(
@@ -76,7 +151,9 @@ pub fn lookup_session_tx(
     let chain = chains
         .load(tx, &row.account_id)?
         .ok_or_else(ApiError::unauthorized)?;
-    if !chain.device_current(&DeviceId(row.device_id)) {
+    if !chain.device_current(&DeviceId(row.device_id))
+        || device_blocked(tx, &row.account_id, &row.device_id)?
+    {
         return Err(ApiError::unauthorized());
     }
     if acct.kind == AccountKind::Machine && !machine_ok(chains, tx, &row.account_id, &acct)? {
@@ -206,7 +283,7 @@ pub async fn create(
         let mut acct = tables::account::T
             .get(tx, &ak)?
             .ok_or_else(ApiError::not_found)?;
-        if acct.status != AccountStatus::Active {
+        if acct.status != AccountStatus::Active || device_blocked(tx, &account, &device)? {
             return Err(ApiError::unauthorized());
         }
         let signin_key = tables::device_signin::key(&account, &device);
@@ -217,7 +294,7 @@ pub async fn create(
                     let bound = tables::identity::T
                         .get(tx, &tables::identity::key(&id.issuer, &id.subject))?
                         .is_some_and(|r| r.account_id == account);
-                    if !bound {
+                    if !bound || invalidated(tx, &account, Some(&device), id.issued_ms)? {
                         return Err(ApiError::unauthorized());
                     }
                     if let Some(e) = &id.email {
@@ -347,10 +424,15 @@ pub async fn prove(
         else {
             return Ok(ProveOutcome::Fail);
         };
-        let active = tables::account::T
-            .get(tx, &tables::account::key(&p.account_id))?
-            .is_some_and(|a| a.status == AccountStatus::Active);
-        if !active {
+        let Some(acct) = tables::account::T.get(tx, &tables::account::key(&p.account_id))? else {
+            return Ok(ProveOutcome::Fail);
+        };
+        if acct.status != AccountStatus::Active
+            || device_blocked(tx, &p.account_id, &p.device_id)?
+            || invalidated(tx, &p.account_id, Some(&p.device_id), p.created_ms)?
+            || (acct.kind == AccountKind::Machine
+                && !machine_ok(&st.chains, tx, &p.account_id, &acct)?)
+        {
             return Ok(ProveOutcome::Fail);
         }
         let (Ok(ct), Ok(sig)) = (
