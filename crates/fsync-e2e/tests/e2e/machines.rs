@@ -86,6 +86,38 @@ fn separate_signed_registration_survives_restart_and_lost_reply() {
         let bytes = request.as_bytes();
         let public = MachineRegistration::from_bytes(bytes).unwrap();
         assert_eq!(public, request);
+        let origin = "https://drive.example.org";
+        let namespace = "org.example.files";
+        let envelope = request.request_json(origin, namespace).unwrap();
+        let parse = |json: &str, server: &str, ns: &str, who| {
+            MachineRegistration::from_request_json(json, server, ns, who)
+        };
+        assert_eq!(
+            parse(&envelope, origin, namespace, owner_id).unwrap(),
+            request
+        );
+        assert!(parse(&envelope, origin, namespace, AccountId([77; 32])).is_err());
+        assert!(parse(&envelope, "https://other.example.org", namespace, owner_id).is_err());
+        assert!(parse(&envelope, origin, "org.example.other", owner_id).is_err());
+        assert!(parse(&" ".repeat(65537), origin, namespace, owner_id).is_err());
+        assert!(
+            parse(
+                &envelope.replace("fsync-service-v1", "v2"),
+                origin,
+                namespace,
+                owner_id
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &envelope.replacen('{', "{\"other\":0,", 1),
+                origin,
+                namespace,
+                owner_id
+            )
+            .is_err()
+        );
         let mut damaged = bytes.to_vec();
         damaged[100] ^= 1;
         assert!(MachineRegistration::from_bytes(&damaged).is_err());

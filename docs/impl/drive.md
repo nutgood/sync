@@ -88,13 +88,15 @@ only exports the files and documents in the tree.
   **Remove access** for that folder or revoke the service through
   **Account menu → Service accounts**. The demo service has separate keys
   in the same browser worker. Reloading or signing out drops its private
-  keys. Grants survive until removed, revoked or expired.
+  keys. Grants survive until removed, revoked or expired. For an independent
+  process, [connect the native service client](machines.md#connect-an-automation-client)
+  and manage its folders from the same account menu.
 
 ## From a file selection to a second browser
 
 1. [Svelte components](../../drive/src/Files.svelte) capture a folder and node ID when an action starts. The [worker bridge](../../drive/src/bridge.ts) passes a file as a Blob. No base64 copy of the file goes through the command JSON.
 2. The [worker](../../drive/src/worker.ts) hosts [Rust via wasm-bindgen](../../crates/fsync-web/src/drive.rs). Rust reads slices, chunks and encrypts the file, builds its manifest and stages a local write. A provisional view lets the UI show the file before the network operation finishes.
-3. The [Sync client](../../crates/fsync-client/src/) verifies the session and log, uploads encrypted objects and commits the write. The [Drive executable](../../crates/drive/src/main.rs) serves the app, the local identity service and the Sync HTTP and WebSocket endpoints on one origin. The [server](../../crates/fsync-server/) stores metadata in SQLite and objects in local files.
+3. The [Sync client](../../crates/fsync-client/src/) verifies the session and log, uploads encrypted objects and commits the write. The [Drive executable](../../crates/drive/src/main.rs) serves the app, the local identity service and the Sync HTTP and WebSocket endpoints on one origin. The [server](../../crates/fsync-server/) stores metadata in SQLite or [PostgreSQL](../postgresql.md) and encrypted objects in local files.
 4. Other enrolled devices receive updates and catch up to a verified log position. Each device verifies and opens the requested data locally. Directory traversal uses IDs, so same-name siblings and concurrent edits can be handled independently. A stale text edit can be saved as a copy.
 
 The `drive-web` Cargo profile enables whole-program optimization. It favors smaller code for the browser adapter and async client while leaving the chunker, compression and cryptography on the speed-oriented release settings. The launcher omits the WebAssembly debugging name section.

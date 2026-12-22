@@ -14,6 +14,10 @@ workspace = true
 name = "fsync"
 path = "src/bin/fsync.rs"
 
+[[bin]]
+name = "fsync-service"
+path = "src/bin/fsync-service.rs"
+
 [dependencies]
 fsync-client.workspace = true
 fsync-proto.workspace = true
@@ -30,9 +34,11 @@ zeroize.workspace = true
 base64.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+url.workspace = true
+tempfile.workspace = true
 clap = { workspace = true, features = ["env"] }
 
 [dev-dependencies]
 axum.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

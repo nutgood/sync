@@ -1206,12 +1206,14 @@ dependencies = [
  "futures-util",
  "hex",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "url",
  "zeroize",
 ]
 

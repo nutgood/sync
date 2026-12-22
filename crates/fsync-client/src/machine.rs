@@ -53,7 +53,58 @@ pub struct MachineRegistration {
     label: String,
 }
 
+/// Public transport envelope for file-based registration. The origin and
+/// namespace prevent a mix-up between deployments. Only the entry itself
+/// is signed. Always compare the derived account ID with the operator.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistrationFile {
+    format: String,
+    origin: String,
+    namespace: String,
+    entry: B64,
+}
+
 impl MachineRegistration {
+    /// A shareable JSON document containing no private keys or bearer tokens.
+    pub fn request_json(&self, origin: &str, namespace: &str) -> Result<String, Error> {
+        serde_json::to_string_pretty(&RegistrationFile {
+            format: "fsync-service-v1".into(),
+            origin: origin.into(),
+            namespace: namespace.into(),
+            entry: B64(self.entry.clone()),
+        })
+        .map_err(|_| invalid("could not encode the service request"))
+    }
+
+    /// Check the public envelope, the signed entry, and its intended owner.
+    /// This never performs a network request to a URL supplied in the file.
+    pub fn from_request_json(
+        json: &str,
+        origin: &str,
+        namespace: &str,
+        owner: AccountId,
+    ) -> Result<Self, Error> {
+        if json.len() > 64 * 1024 {
+            return Err(invalid("service request exceeds 64 KiB"));
+        }
+        let file: RegistrationFile = serde_json::from_str(json)
+            .map_err(|_| invalid("choose a service request created by fsync-service"))?;
+        if file.format != "fsync-service-v1" {
+            return Err(invalid("unsupported service request version"));
+        }
+        if file.origin != origin || file.namespace != namespace {
+            return Err(invalid(
+                "service request belongs to a different server or namespace",
+            ));
+        }
+        let request = Self::from_bytes(&file.entry.0)?;
+        if request.owner() != owner {
+            return Err(invalid("service request belongs to a different owner"));
+        }
+        Ok(request)
+    }
+
     /// Decode the public transport bytes from [`Self::as_bytes`], checking the signature,
     /// suite, device ID, primary key and owner. A human account is never a service.
     pub fn from_bytes(entry: &[u8]) -> Result<Self, Error> {

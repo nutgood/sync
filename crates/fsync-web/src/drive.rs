@@ -285,10 +285,32 @@ enum Command {
     },
     SignOut,
     ServiceAccounts,
+    InspectService {
+        request: String,
+    },
+    RegisterService {
+        request: String,
+        account: AccountId,
+        label: String,
+    },
+    GrantDriveService {
+        account: AccountId,
+        role: Role,
+        minutes: u32,
+        checkpoint: bool,
+        limit: Option<u32>,
+        history: bool,
+    },
+    StopDriveService {
+        account: AccountId,
+    },
     Services {
         space: SpaceId,
     },
     GrantService {
+        account: Option<AccountId>,
+        #[serde(default)]
+        history: bool,
         space: SpaceId,
         node: NodeId,
         label: String,
@@ -873,6 +895,10 @@ impl Drive {
                 self.node(space, node).await?.restore(version).await?;
             }
             ServiceAccounts
+            | InspectService { .. }
+            | RegisterService { .. }
+            | GrantDriveService { .. }
+            | StopDriveService { .. }
             | Services { .. }
             | GrantService { .. }
             | RunService { .. }

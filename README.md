@@ -46,7 +46,7 @@ Drive uses SQLite by default. [Deploy with PostgreSQL 19](docs/postgresql.md) or
 
 5. **Work offline.** Use **Make available offline** on a folder. Check **Offline files**, disconnect, open the downloaded files and add a note. Reconnect and watch it arrive in the second browser. Use [File views](docs/impl/views.md) to publish an encrypted index and verify it on the other device.
 6. **Write together.** Open a new collaborative document in both profiles. Format some text, name a version and edit on each device. [Documents](docs/impl/documents.md) describes merging, restore and plain-text exports.
-7. **Try the other APIs.** Grant a [service account](docs/impl/machines.md) temporary access to a folder. Use [Developer tools](docs/impl/developer-tools.md) to inspect the signed log, merge edits to a shared mosaic and fetch a blob by its manifest ID.
+7. **Try the other APIs.** Connect a [service account](docs/impl/machines.md#connect-an-automation-client) for automation or try temporary folder access. Use [Developer tools](docs/impl/developer-tools.md) to inspect the signed log, merge edits to a shared mosaic and fetch a blob by its manifest ID.
 
 See the [two-browser guide](docs/impl/drive.md) for detailed steps, including what recipients can see after an access change.
 

@@ -1,8 +1,8 @@
-//! An in-worker demonstration of a service using a second, independent Sync
-//! replica. Its private keys never leave this worker or enter the owner's store.
+//! Register an independent machine or run a temporary inventory service in
+//! the browser. The owner's replica only handles public registration data.
 use std::collections::BTreeMap;
 
-use fsync_client::machine::{MachineGrant, MachineMember};
+use fsync_client::machine::{MachineGrant, MachineMember, MachineRegistration};
 use fsync_client::{
     AccountId, AccountStatus, Clock, Error, Host, MemoryStore, NodeId, NodeKind, PutOptions,
     PutSource, Role, Space, SpaceId, Sync,
@@ -10,7 +10,7 @@ use fsync_client::{
 use fsync_tree::ROOT;
 use serde_json::{Value, json};
 
-use super::{Browser, Command, Drive, config};
+use super::{Browser, Command, Drive, NAMESPACE, config};
 
 pub(super) type Services = BTreeMap<AccountId, Service>;
 
@@ -21,9 +21,41 @@ pub(super) struct Service {
     expires_ms: u64,
 }
 
+fn permission(
+    now: u64,
+    minutes: u32,
+    role: Role,
+    checkpoint: bool,
+    limit: Option<u32>,
+    history: bool,
+) -> Result<MachineGrant, Error> {
+    if !(15..=525_600).contains(&minutes)
+        || !matches!(role, Role::Reader | Role::Writer)
+        || ((checkpoint || limit.is_some()) && role != Role::Writer)
+        || limit == Some(0)
+    {
+        return Err(Error::InvalidArgument(
+            "Choose a reader or writer grant for 15 minutes to one year.".into(),
+        ));
+    }
+    let mut grant = MachineGrant::reader(now + u64::from(minutes) * 60_000);
+    grant.role = role;
+    grant.checkpointer = checkpoint;
+    grant.byte_limit = limit.map(u64::from);
+    grant.with_history = history;
+    Ok(grant)
+}
+
 impl Drive {
     pub(super) async fn service(&self, cmd: Command) -> Result<Value, Error> {
         let owner = self.device()?;
+        let AccountStatus::Ready {
+            account_id: owner_id,
+            ..
+        } = owner.account_status()
+        else {
+            return Err(Error::NoAccount);
+        };
         let registry = owner.machines();
         let now = Browser.now_unix_ms();
         self.services
@@ -32,11 +64,98 @@ impl Drive {
         match cmd {
             Command::ServiceAccounts => {
                 let accounts = registry.list().await?;
+                let policies = registry.namespace_grants().await?;
+                let mut grants: BTreeMap<AccountId, Vec<Value>> = BTreeMap::new();
+                let mut unavailable = 0;
+                if accounts.iter().any(|m| !m.revoked) {
+                    for info in owner
+                        .followed_spaces()?
+                        .into_iter()
+                        .filter(|s| s.owner == owner_id && s.namespace == NAMESPACE)
+                    {
+                        let space = self.space(info.space_id).await?;
+                        let Ok(members) = space.machine_members() else {
+                            unavailable += 1;
+                            continue;
+                        };
+                        if members.is_empty() {
+                            continue;
+                        }
+                        let name = match self.directory(info.space_id).await {
+                            Ok(dir) => dir
+                                .entry(ROOT)
+                                .await
+                                .ok()
+                                .map(|n| n.name)
+                                .filter(|name| !name.is_empty()),
+                            Err(_) => None,
+                        };
+                        for member in members {
+                            grants.entry(member.account_id).or_default().push(json!({
+                                "space":info.space_id,"name":name,"role":member.role,
+                                "checkpoint":member.checkpointer,"limit":member.byte_limit,
+                                "inherited":member.inherited,"expires":member.expires_at_ms
+                            }));
+                        }
+                    }
+                }
                 let live = self.services.borrow();
                 let list = accounts.into_iter().filter(|m| !m.revoked).map(|m| {
-                    json!({"id":m.account_id, "label":m.label, "local":live.contains_key(&m.account_id)})
+                    let policy = policies.iter().find(|(id,_)|*id==m.account_id).map(|(_,p)|json!({
+                        "expires":p.expires_at_ms, "role":p.role, "limit":p.byte_limit,
+                        "checkpoint":p.checkpointer, "history":p.with_history
+                    }));
+                    json!({"id":m.account_id,"label":m.label,"local":live.contains_key(&m.account_id),
+                        "grants":grants.remove(&m.account_id).unwrap_or_default(), "policy":policy})
                 }).collect::<Vec<_>>();
-                Ok(json!(list))
+                Ok(json!({"owner":owner_id,"accounts":list,"unavailable":unavailable}))
+            }
+            Command::InspectService { request } => {
+                let machine = MachineRegistration::from_request_json(
+                    &request,
+                    &self.origin,
+                    NAMESPACE,
+                    owner_id,
+                )?;
+                Ok(
+                    json!({"id":machine.account_id(),"device":machine.device_id(),"label":machine.device_label()}),
+                )
+            }
+            Command::RegisterService {
+                request,
+                account,
+                label,
+            } => {
+                let machine = MachineRegistration::from_request_json(
+                    &request,
+                    &self.origin,
+                    NAMESPACE,
+                    owner_id,
+                )?;
+                if account != machine.account_id() {
+                    return Err(Error::InvalidArgument(
+                        "The request changed. Check the account ID again.".into(),
+                    ));
+                }
+                let registered = registry.register(&machine, label.trim()).await?;
+                Ok(json!(registered))
+            }
+            Command::GrantDriveService {
+                account,
+                role,
+                minutes,
+                checkpoint,
+                limit,
+                history,
+            } => {
+                let grant = permission(now, minutes, role, checkpoint, limit, history)?;
+                let changes = registry.delegate_namespace(account, grant).await?;
+                owner.flush().await?;
+                Ok(json!(changes.granted.len()))
+            }
+            Command::StopDriveService { account } => {
+                registry.stop_namespace(account).await?;
+                Ok(Value::Null)
             }
             Command::Services { space } => {
                 let target = self.space(space).await?;
@@ -54,24 +173,28 @@ impl Drive {
                 space,
                 node,
                 label,
+                account,
                 role,
                 minutes,
                 checkpoint,
                 limit,
+                history,
             } => {
-                if !matches!(minutes, 15 | 60 | 1440)
-                    || !matches!(role, Role::Reader | Role::Writer)
-                    || ((checkpoint || limit.is_some()) && role != Role::Writer)
-                    || limit.is_some_and(|bytes| ![1 << 20, 16 << 20, 64 << 20].contains(&bytes))
-                {
+                let grant = permission(now, minutes, role, checkpoint, limit, history)?;
+                if let Some(account) = account {
+                    let folder = self.node(space, node).await?;
+                    if folder.kind().await? != (NodeKind::Folder, false) {
+                        return Err(Error::InvalidArgument("Choose a live folder.".into()));
+                    }
+                    let target = folder.delegate_machine(account, grant).await?;
+                    owner.flush().await?;
+                    return Ok(json!({"space":target,"account":account}));
+                }
+                if minutes > 1440 || history {
                     return Err(Error::InvalidArgument(
-                        "Choose a valid service role and expiry.".into(),
+                        "Temporary services can access current files for up to one day.".into(),
                     ));
                 }
-                let mut grant = MachineGrant::reader(now + u64::from(minutes) * 60_000);
-                grant.role = role;
-                grant.checkpointer = checkpoint;
-                grant.byte_limit = limit.map(u64::from);
                 self.grant_service(space, node, label.trim(), grant).await
             }
             Command::RunService {
@@ -117,7 +240,10 @@ impl Drive {
             }
             Command::RevokeService { account } => {
                 registry.revoke(account).await?;
-                self.services.borrow_mut().remove(&account);
+                let local = self.services.borrow_mut().remove(&account);
+                if let Some(svc) = local {
+                    let _ = svc.sync.sign_out().await;
+                }
                 Ok(Value::Null)
             }
             _ => Err(Error::InvalidArgument("Unknown service command.".into())),

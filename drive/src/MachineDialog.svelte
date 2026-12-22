@@ -5,7 +5,9 @@
   import type { SheetProps } from "./content";
   import { DialogTask } from "./dialogTask.svelte";
   import { target } from "./model";
-  import { ROOT, type Id, type Inventory, type Item, type ServiceAccess, type ServiceAccount } from "./types";
+  import { ROOT, type Id, type Inventory, type Item, type ServiceAccess, type ServiceAccount, type ServiceDirectory, type ServiceGrant } from "./types";
+  import Directory from "./ServiceDirectory.svelte";
+  import ServiceGrantForm from "./ServiceGrantForm.svelte";
   import Button from "./ui/Button.svelte";
   import IconButton from "./ui/IconButton.svelte";
   import Modal from "./ui/Modal.svelte";
@@ -14,22 +16,18 @@
   let { bridge, close, changed, file, success }: SheetProps & { file?: Item } = $props();
   let space = $state(untrack(() => file?.mount ?? (file?.id === ROOT ? file.space : undefined)));
   const task = new DialogTask();
-  let accounts = $state.raw<ServiceAccount[]>();
+  let registry = $state.raw<ServiceDirectory>();
+  const available = $derived(registry?.accounts.filter(a => !a.local && !services?.some(s => s.id === a.id)) ?? []);
   let services = $state.raw<ServiceAccess[]>();
   let adding = $state(false);
-  let label = $state("Folder inventory");
-  let role = $state<"reader" | "writer">("reader");
-  let minutes = $state(60);
-  let checkpoint = $state(false);
-  let limit = $state(16);
   let confirm = $state.raw<ServiceAccount>();
   let output = $state.raw<{ id: Id; data: Inventory }>();
   let signed = $state.raw<{ id: Id; seq: number }>();
   let now = $state(Date.now());
 
   async function load() {
-    if (!file) accounts = await bridge.call("serviceAccounts");
-    else services = space ? await bridge.call("services", { space }) : [];
+    registry = await bridge.call("serviceAccounts");
+    if (file) services = space ? await bridge.call("services", { space }) : [];
   }
 
   onMount(() => {
@@ -38,20 +36,15 @@
     return () => clearInterval(timer);
   });
 
-  async function grant() {
+  async function grant(account: Id | null, label:string, permission:ServiceGrant) {
     if (!file) return;
     try {
       const request = space ? {space, node:ROOT} : target(file);
       const result = await bridge.call("grantService", {
-        ...request, label:label.trim(), role, minutes, checkpoint:role === "writer" && checkpoint,
-        limit:role === "writer" && limit ? limit * 1024 * 1024 : null,
+        ...request, label, account, ...permission,
       });
       space = result.space;
       adding = false;
-      role = "reader";
-      checkpoint = false;
-      limit = 16;
-      label = "Folder inventory";
       await load();
     } finally {
       // A newly shared folder may have been promoted even if a later request failed.
@@ -103,64 +96,12 @@
       <Button disabled={task.busy} onclick={() => confirm = undefined}>Cancel</Button>
       <Button disabled={task.busy} class="danger" onclick={() => task.run(remove)}>{file ? "Confirm removal" : "Revoke everywhere"}</Button>
     </div>
-  {:else if !file}
-    <p>Each service has its own keys and permissions. To try a service, open a folder’s menu and choose <strong>Service access</strong>.</p>
-    <div class="section-line">
-      <h3>Registered services</h3>
-      <IconButton label="Refresh service accounts" disabled={task.busy} onclick={() => task.run(load)}><RefreshCw size={16}/></IconButton>
-    </div>
-    {#if accounts?.length === 0}<p>No registered services.</p>{/if}
-    {#each accounts ?? [] as account (account.id)}
-      <div class="activity-row">
-        <Bot size={20}/>
-        <div class="grow">
-          <strong><bdi>{account.label}</bdi></strong>
-          <p title={account.id}>{short(account.id)}{account.local ? " · Running here" : ""}</p>
-        </div>
-        <Button class="small red" disabled={task.busy} onclick={() => confirm = account}>Revoke account</Button>
-      </div>
-    {/each}
+  {:else if !file && registry}
+    <Directory {registry} {bridge} {changed} {success} {task} {now} refresh={load} revoke={account => confirm = account}/>
   {:else if services && (services.length === 0 || adding)}
-    <div class="intro">
-      <span><ListChecks size={22}/></span>
-      <div>
-        <h3>Folder inventory</h3>
-        <p>Give a separate service account access to this folder and its contents. It can list items and, with write access, save a report.</p>
-      </div>
-    </div>
-    {#if !space}
-      <p>This creates a share with a new version history. Folders containing an existing share can’t be separated.</p>
-    {/if}
-    <form class="vertical" onsubmit={e => { e.preventDefault(); void task.run(grant); }}>
-      <label>Service name<input bind:value={label} disabled={task.busy} required maxlength="32" autocomplete="off"/></label>
-      <div class="fields">
-        <label>Access
-          <select bind:value={role} disabled={task.busy}>
-            <option value="reader">Can view</option>
-            <option value="writer">Can write</option>
-          </select>
-        </label>
-        <label>Expires in
-          <select bind:value={minutes} disabled={task.busy}>
-            <option value={15}>15 minutes</option><option value={60}>1 hour</option><option value={1440}>24 hours</option>
-          </select>
-        </label>
-      </div>
-      {#if role === "writer"}
-        <label>Writer limit
-          <select bind:value={limit} disabled={task.busy}>
-            <option value={1}>1 MB</option><option value={16}>16 MB</option><option value={64}>64 MB</option>
-            <option value={0}>Use the drive quota</option>
-          </select>
-        </label>
-        <label><input type="checkbox" bind:checked={checkpoint} disabled={task.busy}/>Allow this service to sign checkpoints</label>
-      {/if}
-      <p>Service keys stay in this tab until sign-out or reload. The grant lasts until expiry or removal.</p>
-      <div class="modal-actions">
-        <Button disabled={task.busy} onclick={() => adding ? adding = false : close()}>Cancel</Button>
-        <Button class="primary" icon={Bot} type="submit" disabled={task.busy || !label.trim()}>Grant access</Button>
-      </div>
-    </form>
+    <ServiceGrantForm accounts={available} busy={task.busy} promote={!space}
+      back={() => adding ? adding = false : close()}
+      submit={(account,label,permission) => task.run(() => grant(account,label,permission))}/>
   {:else if services}
     <div class="section-line">
       <h3>Connected services</h3>
@@ -209,7 +150,7 @@
             <div class="done" role="status"><Check size={16}/>Signed checkpoint at revision {signed.seq}</div>
           {/if}
         {:else if active}
-          <p>This service has no active session in this tab.</p>
+          <p>Use the service’s own client to work with this folder.</p>
         {/if}
       </section>
     {/each}
@@ -222,14 +163,8 @@
 </Modal>
 
 <style>
-  .intro { display:flex; align-items:flex-start; gap:14px; border-radius:14px; padding:15px; background:#f2f6ff }
-  .intro span { flex:none; display:grid; place-items:center; width:42px; height:42px; border-radius:12px; background:#dfebff; color:var(--blue) }
-  .intro h3 { margin:3px 0 5px }
-  .fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
-  .fields label { min-width:0 }
   .identity,.done { display:flex; align-items:center; gap:8px }
   .done { font-weight:560; font-size:13px; color:#0b7656; overflow-wrap:anywhere }
   .inventory { border-radius:11px; background:#f3f6fb; padding:15px; font-size:13px; overflow-wrap:anywhere }
   .inventory ul { list-style:none; margin:8px 0; padding:0; line-height:1.8; color:var(--muted) }
-  @media(max-width:380px) { .fields { grid-template-columns:1fr } }
 </style>

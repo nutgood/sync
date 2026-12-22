@@ -27,6 +27,7 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [Sharing](../../drive/tests/sharing.spec.ts) | Isolate shared folders, invite a writer, verify selection direction and remove access. |
 | [SQLite](../../drive/tests/sqlite.spec.ts) | Reconcile competing changes, resolve hidden rows, test migrations and recover pending writes. |
 | [Service accounts](../../drive/tests/machines.spec.ts) | Limit delegated access to a folder and test revocation. |
+| [Automation client](../../drive/tests/service-client.spec.ts) | Register a native service, verify upload limits and read access, remove grants and revoke access after restart. |
 
 ## Deployment and portability
 

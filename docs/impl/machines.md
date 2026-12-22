@@ -2,6 +2,32 @@
 
 The SDK implements Draft 0.3 §§4.2, 7.2 and 7.9. A machine is a separate Sync account and signs its own operations. Registration grants no file access.
 
+## Connect an automation client
+
+Build `fsync-service` with `cargo install --locked --path crates/fsync-client-native --bin fsync-service` from the repository root. It prints JSON to stdout, diagnostics to stderr and returns a nonzero exit status on failure. It uses the native Rust client and a file-backed replica. Run one process at a time per replica.
+
+1. In Drive, open **Account menu → Service accounts → Connect service** on a primary-key device. Copy the setup command and run it in a private directory on the machine that will run the job. The client needs network access to the server for discovery. For a custom service name, append `--name "Invoice exporter"`.
+2. Keep `service-data/` private on the service host. It contains signing and decryption keys, a local replica and the outbox. Use a dedicated OS user with private storage, mode 0700 on Unix. Do not commit, upload or share this directory. If you need to export another copy of the request, run `fsync-service --data ./service-data request --out another-request.json`.
+3. Bring **only** the public `service-request.json` back to Drive. Select it in the connection screen. Compare the full service account ID with the `account` printed by the trusted host over a separate trusted channel. The signature proves possession of the signing key. The public file's origin and namespace are context checks. Confirm the identity before approving.
+4. Choose **Add folder**, navigate to a folder and select **Choose this folder**. Start with **Can view** and a short expiry. A writer can optionally have a separate byte limit and checkpoint permission. Retained history requires explicit consent. Sharing an ordinary folder creates a separate space and version history.
+5. Copy the space ID from the service details or use `status`. Each command opens the same replica and checks the grant online. Paths start at the shared folder. Select nested spaces by their own ID.
+
+```sh
+export FSYNC_SERVICE_DATA="$PWD/service-data"
+fsync-service status
+fsync-service --space "$SPACE" list /
+fsync-service --space "$SPACE" get /April.txt ./April.txt
+fsync-service --space "$SPACE" mkdir /reports
+fsync-service --space "$SPACE" put ./summary.txt /reports/summary.txt --media-type text/plain
+fsync-service --space "$SPACE" checkpoint
+```
+
+Set `SPACE` to a space ID from `status` before the folder commands. Downloads refuse to overwrite an existing file. Uploads require `--replace` to write a new version over an existing path. Keep local inputs until the command succeeds. Inspect `fsync-service pending` after an interrupted or blocked write. Resolve the underlying issue and use `fsync-service retry` or explicitly discard that draft with `fsync-service --space "$SPACE" cancel "$INTENT"`. Use the ID from the pending list.
+
+**Drive-wide access** applies a standing policy on this browser to all owned roots in the Drive namespace, including future roots it discovers while syncing. This can include other app data in that namespace. Use this only for jobs that need that scope. **Stop rule** stops further grants from this browser. Remove current grants individually or revoke the service everywhere. Existing direct grants keep their own permissions. Expiry, removal and revocation cannot erase data the service already copied.
+
+To rotate credentials, initialize a new private directory, verify the replacement account, grant the necessary folders, move the job over and revoke the previous account. If you suspect key exposure, revoke first. Lost service keys cannot be recovered from the registration file or the owner's recovery key.
+
 ## Try it in Drive
 
 Create a folder, upload two files into it, then use **Service access** in the folder's menu. Choose **Can write**, enable checkpoint signing and grant access. **Inspect folder** reads the immediate directory using a second replica. **Save report** writes a UTF-8 file signed by that replica. **Sign checkpoint** uses its explicit checkpoint permission. Open the report's **Version history** to see the service label and account ID. A reader only gets the inspection action.

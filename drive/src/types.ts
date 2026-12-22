@@ -74,6 +74,21 @@ export interface Member {
 export interface ServiceAccount {
   id: Id; label: string | null; local: boolean;
 }
+export interface ServiceGrant {
+  role: "reader" | "writer"; minutes: number; checkpoint: boolean; limit: number | null; history: boolean;
+}
+export interface ServiceScope {
+  space: Id; name: string | null; role: "reader" | "writer"; expires: number;
+  checkpoint: boolean; inherited: boolean; limit: number | null;
+}
+export interface RegisteredService extends ServiceAccount {
+  grants: ServiceScope[];
+  policy: (Omit<ServiceGrant,"minutes"> & {expires:number}) | null;
+}
+export interface ServiceDirectory {
+  owner: Id; accounts: RegisteredService[]; unavailable: number;
+}
+export interface ServiceRequest {id: Id; device: Id; label: string}
 export interface ServiceAccess extends ServiceAccount {
   role: "reader" | "writer"; expires: number; checkpoint: boolean; inherited: boolean; limit: number | null;
 }
@@ -164,9 +179,13 @@ export type CallMap = {
   checkpoints: [InSpace, Checkpoint[]];
   checkpoint: [InSpace, number];
   signOut: [None, void];
-  serviceAccounts: [None, ServiceAccount[]];
+  serviceAccounts: [None, ServiceDirectory];
+  inspectService: [{request:string}, ServiceRequest];
+  registerService: [{request:string; account:Id; label:string}, Id];
+  grantDriveService: [ServiceGrant & {account:Id}, number];
+  stopDriveService: [{account:Id}, void];
   services: [InSpace, ServiceAccess[]];
-  grantService: [Target & { label: string; role: "reader" | "writer"; minutes: number; checkpoint: boolean; limit: number | null }, { space: Id; account: Id }];
+  grantService: [Target & ServiceGrant & { label: string; account: Id | null }, { space: Id; account: Id }];
   runService: [InSpace & { account: Id; save: boolean }, Inventory];
   serviceCheckpoint: [InSpace & { account: Id }, number];
   removeService: [InSpace & { account: Id }, void];
