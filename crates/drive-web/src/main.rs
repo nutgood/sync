@@ -36,7 +36,7 @@ async fn secure(State(policy): State<WebPolicy>, req: Request, next: Next) -> Re
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(req).await;
-    policy.protect(response.headers_mut());
+    policy.protect_drive(&mut response);
     response
 }
 

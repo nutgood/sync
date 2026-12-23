@@ -80,7 +80,10 @@ pub fn assets(
             .route("/drive/oidc/callback", index.clone())
             .route("/drive/oidc/connect", index.clone())
             .route("/link/{space}", index.clone())
-            .route("/join/{id}", index);
+            .route("/join/{id}", index)
+            .merge(crate::office::router(
+                std::env::var_os("DRIVE_OFFICE").as_deref(),
+            )?);
     }
     let prefix = if matches!(site, Site::Admin { .. }) {
         "/admin"
@@ -192,7 +195,7 @@ fn quality(param: &str) -> Option<u16> {
     }
 }
 
-fn preferences(headers: &HeaderMap) -> [Option<u16>; 4] {
+pub(crate) fn preferences(headers: &HeaderMap) -> [Option<u16>; 4] {
     let mut prefs = [None; 4];
     for header in headers.get_all(header::ACCEPT_ENCODING) {
         let Ok(line) = header.to_str() else { continue };

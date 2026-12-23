@@ -112,7 +112,10 @@ pub async fn private_site(State(sites): State<Arc<Sites>>, req: Request, next: N
     let admin = sites.api_only
         || path == "/admin"
         || path.starts_with("/admin/")
-        || (path.starts_with("/assets/") && sites.admin_policy.valid_host(req.headers()));
+        // On the combined origin these are also the Drive worker scripts.
+        // They need the same embedder policy as the page starting the worker.
+        || (path.starts_with("/assets/") && !sites.policy.valid_host(req.headers())
+            && sites.admin_policy.valid_host(req.headers()));
     let policy = if admin {
         &sites.admin_policy
     } else {
@@ -122,7 +125,11 @@ pub async fn private_site(State(sites): State<Arc<Sites>>, req: Request, next: N
         return denied();
     }
     let mut response = next.run(req).await;
-    policy.protect(response.headers_mut());
+    if admin {
+        policy.protect(response.headers_mut());
+    } else {
+        policy.protect_drive(&mut response);
+    }
     response
 }
 

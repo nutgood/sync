@@ -1,6 +1,7 @@
 //! Static, first-party web assets. This crate has no storage or Sync SDK dependencies.
 #![forbid(unsafe_code)]
 mod assets;
+mod office;
 mod public;
 
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -49,6 +50,7 @@ pub struct WebPolicy {
     origin: HeaderValue,
     host: HeaderValue,
     csp: HeaderValue,
+    drive_csp: HeaderValue,
 }
 
 impl WebPolicy {
@@ -70,6 +72,7 @@ impl WebPolicy {
             host: HeaderValue::from_str(site.split_once("://").unwrap().1)?,
             origin: HeaderValue::from_str(&site)?,
             csp: HeaderValue::from_str(&csp)?,
+            drive_csp: HeaderValue::from_str(&format!("{csp}; frame-src 'self'"))?,
         })
     }
 
@@ -81,6 +84,33 @@ impl WebPolicy {
 
     pub fn same_origin(&self, headers: &HeaderMap) -> bool {
         headers.get(header::ORIGIN).is_none_or(|h| h == self.origin)
+    }
+
+    /// Only Drive can embed the two office frames. An opaque sandbox
+    /// returned by our asset router carries its own restrictive policy.
+    pub fn protect_drive(&self, response: &mut axum::response::Response) {
+        let frame = response.extensions_mut().remove::<office::FramePolicy>();
+        let headers = response.headers_mut();
+        self.protect(headers);
+        let csp = if let Some(policy) = frame {
+            // Firefox treats the sandbox as a different origin even for the
+            // initial document. Only the embedding Drive origin is allowed
+            // by frame-ancestors, and the frame has no private information.
+            headers.insert(
+                "cross-origin-resource-policy",
+                HeaderValue::from_static("cross-origin"),
+            );
+            policy.0
+        } else {
+            self.drive_csp.clone()
+        };
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+        // Credentialless enables the threaded editor on supported hosts.
+        // Engines without support keep the ordinary tab-sharing context.
+        headers.insert(
+            "cross-origin-embedder-policy",
+            HeaderValue::from_static("credentialless"),
+        );
     }
 
     pub fn protect(&self, headers: &mut HeaderMap) {

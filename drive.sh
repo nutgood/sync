@@ -123,6 +123,11 @@ build_bundle() {
 }
 
 case "${1:-}" in
+    office)
+        shift
+        check_node
+        exec node drive/install-office.mjs "$@"
+        ;;
     proof)
         [[ $# == 1 ]] || die 'Usage: drive.sh proof'
         check_rust

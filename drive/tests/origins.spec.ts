@@ -76,6 +76,8 @@ test("the static Drive app uses a different Sync host for sign-in, live links an
     expect((await request.get(app + "/v1/identity/config")).status()).toBe(404);
     expect((await request.get(api + "/")).status()).toBe(404);
     expect((await request.get(api + "/drive/oidc/callback")).status()).toBe(404);
+    expect((await request.get(api + "/office/v1/editor")).status()).toBe(404);
+    expect((await request.get(app + "/office/v1/editor")).status()).toBe(200);
     const discovery = await (await request.get(api + "/.well-known/fsync.json")).json();
     expect(discovery.api).toBe(api);
     expect(discovery.realtime).toBe(api + "/v1/realtime");
