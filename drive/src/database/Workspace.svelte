@@ -91,12 +91,17 @@
     if(edited || busy || refreshing) {refreshNeeded=true;return;}
     refreshing=true;
     if(manual) error="";
+    // The worker orders SQL commands. Keep pin actions clickable while a
+    // refresh is pending, and never replace a newer command's snapshot
+    // with a delayed reply to that earlier refresh.
+    const before=snapshot;
     try{
       const s=await api.send("refresh",{handle});
+      if(snapshot!==before) {refreshNeeded=true;return;}
       if(edited || busy){waiting=true;return;}
       update(s);
       waiting=false;
-    }catch(e){error=message(e);}
+    }catch(e){if(snapshot===before) error=message(e);}
     finally {refreshing=false;}
   }
   onMount(()=>{
@@ -201,7 +206,7 @@
       {:else}<CheckCheck size={17}/>Synced{/if}
     </span>
     <IconButton label={pin?"Remove offline database":"Keep database offline"}
-      class={["keep",{saved:!!pin,issue:pinIssue}]} disabled={busy||edited||refreshing} onclick={()=>keepOffline(!pin)}>
+      class={["keep",{saved:!!pin,issue:pinIssue}]} disabled={busy||edited} onclick={()=>keepOffline(!pin)}>
       {#if savingOffline || pin?.state==="refreshing"}<Spinner size={17}/>
       {:else if pinIssue}<CloudAlert size={18}/>
       {:else}<HardDriveDownload size={18}/>{/if}
@@ -271,7 +276,7 @@
   <div class={["notice","tools","pin-state",{issue:pinIssue}]} role="status">
     <OfflineStatus {pin}/>
     {#if pinIssue}
-      <Button class="small" disabled={busy||edited||refreshing} onclick={()=>keepOffline(true)}>Retry offline copy</Button>
+      <Button class="small" disabled={busy||edited} onclick={()=>keepOffline(true)}>Retry offline copy</Button>
     {/if}
   </div>
 {/if}
@@ -298,8 +303,8 @@
       </div>
       {#if pin}<OfflineStatus {pin}/>{/if}
       <div class="inline">
-        {#if pinIssue}<Button class="small" disabled={busy||refreshing} onclick={()=>keepOffline(true)}>Retry offline copy</Button>{/if}
-        <Button class="small" disabled={busy||refreshing} onclick={()=>keepOffline(!pin)}>{pin?"Remove copy":"Keep offline"}</Button>
+        {#if pinIssue}<Button class="small" disabled={busy} onclick={()=>keepOffline(true)}>Retry offline copy</Button>{/if}
+        <Button class="small" disabled={busy} onclick={()=>keepOffline(!pin)}>{pin?"Remove copy":"Keep offline"}</Button>
       </div>
     </section>
     {#if !readOnly}
