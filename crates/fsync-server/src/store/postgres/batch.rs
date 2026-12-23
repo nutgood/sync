@@ -10,6 +10,56 @@ pub(super) const PAGE: usize = 2048;
 const BUDGET: usize = 16 << 20;
 const MAX_INLINE: usize = 4096;
 
+// Small requests use point predicates. PostgreSQL can prune partitions
+// before opening their indexes, including for mixed tables and binary keys.
+// Only four statement shapes per table. An out-of-bounds array subscript
+// yields NULL and cannot match either non-null key component.
+const SMALL: usize = 8;
+
+fn point(i: usize) -> String {
+    format!("(d.t=($1::smallint[])[{i}] AND d.k=($2::bytea[])[{i}])")
+}
+
+fn probes(name: &str, n: usize, counter: bool) -> String {
+    let value = if counter {
+        "d.n"
+    } else {
+        "CASE WHEN octet_length(d.v)<=4096 THEN d.v END"
+    };
+    if n <= SMALL {
+        return (1..=n.next_power_of_two())
+            .map(|i| {
+                format!(
+                    "SELECT {i}::bigint, {value} FROM {name} d WHERE {}",
+                    point(i)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+    }
+    // LIMIT keeps the lookup parameterized even with a cached generic
+    // plan. A hash join here could scan every leaf to find a few rows.
+    format!(
+        "SELECT q.i, hit.v FROM unnest($1::smallint[], $2::bytea[])
+             WITH ORDINALITY AS q(t,k,i) CROSS JOIN LATERAL
+             (SELECT {value} v FROM {name} d WHERE d.t=q.t AND d.k=q.k LIMIT 1) hit"
+    )
+}
+
+fn remove(name: &str, n: usize) -> String {
+    if n <= SMALL {
+        let predicate = (1..=n.next_power_of_two())
+            .map(point)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        return format!("DELETE FROM {name} d WHERE {predicate}");
+    }
+    format!(
+        "DELETE FROM {name} d USING unnest($1::smallint[], $2::bytea[])
+             AS q(t,k) WHERE d.t=q.t AND d.k=q.k"
+    )
+}
+
 #[derive(Clone)]
 enum Value {
     Map(Option<Vec<u8>>),
@@ -147,29 +197,33 @@ impl Batch {
                 continue;
             }
             let counter = name == "fsync_counter";
-            let cols = if counter {
-                "coalesce(d.n,0)"
-            } else {
-                // Skip large values without confusing them with missing rows.
-                "CASE WHEN octet_length(d.v) <= 4096 THEN d.v END, d.t IS NULL"
-            };
-            let sql = format!(
-                "SELECT q.i, {cols} FROM unnest($1::smallint[], $2::bytea[])
-                     WITH ORDINALITY AS q(t,k,i) LEFT JOIN {name} d USING(t,k)"
-            );
+            let sql = probes(name, inputs.len(), counter);
+            let mut missing = vec![true; inputs.len()];
             for row in tx.query(&sql, &[&tags, &binary])? {
                 let index: i64 = row.try_get(0).map_err(db_error)?;
-                let key = inputs[index as usize - 1];
+                let i = index as usize - 1;
+                // Rows wider than the prefetch cap are present but not
+                // cached. A later single read returns their full contents.
+                missing[i] = false;
                 let value = if counter {
                     Value::Counter(row.try_get(1).map_err(db_error)?)
                 } else {
-                    let bytes: Option<Vec<u8>> = row.try_get(1).map_err(db_error)?;
-                    if bytes.is_none() && !row.get::<_, bool>(2) {
+                    let Some(bytes) = row.try_get(1).map_err(db_error)? else {
                         continue;
-                    }
-                    Value::Map(bytes)
+                    };
+                    Value::Map(Some(bytes))
                 };
-                self.insert(key.clone(), value, false);
+                self.insert(inputs[i].clone(), value, false);
+            }
+            for (key, absent) in inputs.into_iter().zip(missing) {
+                if absent {
+                    let value = if counter {
+                        Value::Counter(0)
+                    } else {
+                        Value::Map(None)
+                    };
+                    self.insert(key.clone(), value, false);
+                }
             }
         }
         Ok(())
@@ -196,13 +250,7 @@ impl Batch {
             for page in deletes.chunks(PAGE) {
                 let tags = page.iter().map(|k| i16::from(k.0.id())).collect::<Vec<_>>();
                 let keys = page.iter().map(|k| k.1.as_slice()).collect::<Vec<_>>();
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {name} d USING unnest($1::smallint[], $2::bytea[])
-                     AS q(t,k) WHERE d.t=q.t AND d.k=q.k"
-                    ),
-                    &[&tags, &keys],
-                )?;
+                tx.execute(&remove(name, page.len()), &[&tags, &keys])?;
             }
             for page in puts.chunks(PAGE) {
                 let mut tags = Vec::with_capacity(page.len());
