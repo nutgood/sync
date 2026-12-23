@@ -117,7 +117,8 @@ export async function clearCache(page: Page, marker: string) {
           if (!row) return;
           if (String(row.key).startsWith("1:")) row.delete();
           if (String(row.key).startsWith("4:")) {
-            if (new TextDecoder().decode(row.value).includes(marker)) {
+            const bytes=row.value instanceof Uint8Array ? row.value : row.value?.ciphertext;
+            if (!(bytes instanceof Uint8Array) || new TextDecoder().decode(bytes).includes(marker)) {
               reject(new Error("An offline blob contains the test marker in plaintext"));
               return;
             }

@@ -1,11 +1,17 @@
 import { syncOrigin } from "./endpoint";
 
 // The Rust host uses lowercase hex(table byte || key). A hex range has exactly
-// the same order as its byte range. All values are sealed. Keep the keys
-// for private tables in memory only. Non-hex prefixes are Drive-only.
+// the same order as its byte range. Seal rows here and keep the keys for
+// private tables in memory only. Non-hex prefixes are Drive-only.
 type Bytes = Uint8Array<ArrayBuffer>;
 type Edit = ["put", string, Bytes] | ["delete", string] | ["range", string, string];
 type Mutation = [string | IDBKeyRange, Bytes?];
+
+// Sync has already sealed and content-addressed these containers. Keep a
+// distinct record shape so existing AES-wrapped blobs, including unsent
+// offline edits, remain readable without a bulk database migration.
+type Container = { version: 2; ciphertext: Bytes };
+const isContainer=(kind:number)=>kind===1 || kind===2 || kind===4; // Cache, Pending, Pinned
 
 const text = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -349,14 +355,20 @@ export class Replica {
 
   async putBlob(kind: number, id: string, bytes: Bytes) {
     const key = kind + ":" + id;
-    const ciphertext = await seal(this.key, "blob:" + key, bytes);
-    await write(this.db, "blobs", s => s.put(ciphertext, key));
+    const data: Container | Bytes = isContainer(kind)
+      ? {version:2, ciphertext:bytes}
+      : await seal(this.key, "blob:" + key, bytes);
+    await write(this.db, "blobs", s => s.put(data, key));
   }
 
   async getBlob(kind: number, id: string) {
     const key = kind + ":" + id;
-    const data = await read<Bytes>(this.db, "blobs", key);
-    return data === undefined ? null : unseal(this.key, "blob:" + key, data);
+    const data = await read<Container | Bytes>(this.db, "blobs", key);
+    if (data === undefined) return null;
+    if (data instanceof Uint8Array) return unseal(this.key, "blob:" + key, data);
+    if (!isContainer(kind) || data?.version!==2 || !(data.ciphertext instanceof Uint8Array))
+      throw new Error("Incomplete encrypted container.");
+    return data.ciphertext;
   }
 
   deleteBlob(kind: number, id: string) {
