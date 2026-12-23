@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect } from "./fixtures";
 import { test } from "./benchmark/devices";
+import { benchmarkStorage } from "./benchmark/host";
 import { openDevices, visible } from "./benchmark/sdk";
 import { fingerprints, verifySaved } from "./benchmark/verify";
 import { profiles, type Profile, type relay } from "./benchmark/link";
@@ -16,10 +17,13 @@ const networks = (env.DRIVE_BENCH_NETWORKS || "fiber").split(",") as Profile[];
 const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
 const first = Number(env.DRIVE_BENCH_FIRST || 1);
 const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
-const trials = Array.from({length: repeat}, (_, i) => first + i);
+if (enabled && (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(first + repeat) ||
+    !Number.isSafeInteger(repeat) || repeat < 1 || repeat > 100 ||
+    sizes.some(s => !Number.isSafeInteger(s) || s < 1 || s > 1000))) throw Error("Invalid benchmark settings");
+const trials = Array.from({length: enabled ? repeat : 0}, (_, i) => first + i);
 
 async function transfer(
-  page: Page, peer: Page, profile: string, link: Awaited<ReturnType<typeof relay>>,
+  page: Page, peer: Page, backend: string, profile: string, link: Awaited<ReturnType<typeof relay>>,
   network: Profile, trial: number, directory: string, mb?: number,
 ) {
   const count = mb ? 1 : 24;
@@ -60,7 +64,7 @@ async function transfer(
   for (const [i, name] of names.entries()) await verifySaved(peer, name, hashes[i]);
 
   const result = JSON.stringify({
-    backend: "sqlite-files", deployment: "split", profile, network, ...profiles[network],
+    backend, deployment: "split", profile, network, ...profiles[network],
     ...(mb ? {mb} : {count, size}), trial, localMs, uploadMs, downloadMs, sentAtLocal, sent, received,
   });
   console.log("SDK", result);
@@ -68,9 +72,7 @@ async function transfer(
 }
 
 for (const network of enabled ? networks : []) {
-  if (!Object.hasOwn(profiles, network) || !Number.isSafeInteger(first) || first < 1 ||
-      !Number.isSafeInteger(repeat) || repeat < 1 || repeat > 100 ||
-      sizes.some(s => !Number.isSafeInteger(s) || s < 1 || s > 1000)) throw Error("Invalid benchmark settings");
+  if (!Object.hasOwn(profiles, network)) throw Error("Unknown benchmark network");
   // Mirror the selection benchmark's fresh device pair for every repetition.
   const batches = env.DRIVE_SELECTION_BENCH === "1" ? trials : [];
   const scenarios = env.DRIVE_TRANSFER_BENCH === "1" ? [...batches, 0] : batches;
@@ -81,12 +83,13 @@ for (const network of enabled ? networks : []) {
       const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
       await mkdir(directory, {recursive: true});
       const {page, peer, profile} = devices;
-      const {link, cleanup} = await openDevices(page, peer);
+      const storage = benchmarkStorage(networks.length * scenarios.length);
+      const {link, backend, cleanup} = await openDevices(page, peer, storage);
       try {
         link.profile(network);
-        if (batch) await transfer(page, peer, profile, link, network, batch, directory);
+        if (batch) await transfer(page, peer, backend, profile, link, network, batch, directory);
         else for (const trial of trials) for (const mb of sizes) {
-          await transfer(page, peer, profile, link, network, trial, directory, mb);
+          await transfer(page, peer, backend, profile, link, network, trial, directory, mb);
         }
       } finally {
         await cleanup();

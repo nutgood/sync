@@ -319,7 +319,12 @@ bin="${CARGO_TARGET_DIR:-$PWD/target}/release"
 export DRIVE_BIN="$bin/drive" DRIVE_BENCH_WEB_BIN="$bin/drive-web"
 export DRIVE_BENCH_REPORT="$out/drive.jsonl"
 (cd drive && npm test -- --workers=1 tests/transfer-bench.spec.ts tests/selection-bench.spec.ts)
+node drive/tests/benchmark/compare.mjs "$out/drive.jsonl" "$out/sdk.jsonl"
 ```
+
+The comparison matches storage, deployment, browser profile, link,
+payload and trial number. It fails on missing or duplicate trials, or
+if either SDK median takes over 110% of Drive's time for any case.
 
 Use absolute paths for a custom `CARGO_TARGET_DIR`. Link profiles are
 defined in [the TCP relay](../../drive/tests/benchmark/link.ts).
@@ -335,3 +340,13 @@ subsequent content comparisons. The SDK writes each file in a selection
 to its own destination. Drive saves a ZIP, which the test unpacks to
 check every file. Use medians of matching trials and keep the link,
 browser, storage profile and deployment constant.
+
+For a PostgreSQL comparison, use a fresh disposable database for each
+app and each browser pair. Set `DRIVE_BENCH_DATABASE_FILE` to the absolute
+path of the private connection URL file. Choose one network and one of
+`DRIVE_TRANSFER_BENCH=1` or `DRIVE_SELECTION_BENCH=1`. A selection starts
+a fresh pair each time, so run those with `DRIVE_BENCH_REPEAT=1` and
+increment `DRIVE_BENCH_FIRST` to select the next input. Both apps support
+`DRIVE_BENCH_DATA_ROOT` for external file storage or `DRIVE_BENCH_S3=1`
+with a dedicated [test bucket and prefix](../scale.md). Each result
+records the storage backend. Keep the input directory across comparisons.

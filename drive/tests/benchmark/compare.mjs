@@ -1,0 +1,53 @@
+// Compare complete, byte-verified trials from the two browser benchmark suites.
+// Match by configuration and trial number. Never silently drop a missing row.
+import { readFile } from "node:fs/promises";
+
+function group(raw) {
+  const groups = new Map();
+  for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+    const r = JSON.parse(line);
+    const ints = [r.trial, r.localMs, r.uploadMs, r.downloadMs, r.mb ?? r.count, r.mb ?? r.size];
+    if (ints.some(v => !Number.isSafeInteger(v) || v < 1) || r.localMs > r.uploadMs ||
+        ![r.up, r.down, r.rtt].every(v => Number.isSafeInteger(v) && v >= 0) ||
+        !r.network || !r.profile || !r.deployment || !r.backend)
+      throw Error("Expected unmodified transfer or selection results");
+    const length = r.mb ? r.mb * 1e6 : r.count * r.size;
+    if (!(r.sent >= length && r.received >= length)) throw Error("Incomplete transfer");
+    const size = r.mb ? r.mb + " MB" : r.count + " × " + r.size + " B";
+    const label = [r.backend, r.deployment, r.profile, r.network, r.up, r.down, r.rtt, size].join(" ");
+    const runs = groups.get(label) ?? new Map();
+    if (runs.has(r.trial)) throw Error("Duplicate trial " + r.trial + " in " + label);
+    runs.set(r.trial, r);
+    groups.set(label, runs);
+  }
+  if (!groups.size) throw Error("No measurements");
+  return groups;
+}
+
+function median(runs, field) {
+  const arr = [...runs.values()].map(r => r[field]).sort((a, b) => a - b);
+  return (arr[(arr.length - 1) >> 1] + arr[arr.length >> 1]) / 2;
+}
+
+const [, , control, sample] = process.argv;
+if (!control || !sample) throw Error("Usage: node compare.mjs drive.jsonl sdk.jsonl");
+const drive = group(await readFile(control, "utf8"));
+const sdk = group(await readFile(sample, "utf8"));
+let passed = 0;
+for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
+  const a = drive.get(key);
+  const b = sdk.get(key);
+  if (!a || !b || a.size !== b.size || [...a.keys()].some(t => !b.has(t)))
+    throw Error("Unmatched trial in " + key);
+  console.log(key + " · n=" + a.size);
+  for (const field of ["uploadMs", "downloadMs"]) {
+    const base = median(a, field);
+    const actual = median(b, field);
+    const ok = actual * 10 <= base * 11;
+    if (ok) passed++;
+    const change = ((actual / base - 1) * 100).toFixed(2);
+    console.log(" ", field, base, "→", actual, "(" + change + "%)", ok ? "" : "OVER TARGET");
+  }
+}
+console.log(passed + "/" + drive.size * 2 + " medians within the 10% slowdown limit");
+if (passed !== drive.size * 2) process.exitCode = 1;

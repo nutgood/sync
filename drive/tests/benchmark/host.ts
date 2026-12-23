@@ -3,9 +3,39 @@ import { driveWeb } from "../drive-web";
 import { Instance } from "../fixtures";
 import { relay } from "./link";
 
+export type StorageTarget = { settings: NodeJS.ProcessEnv; root?: string };
+
+// Each test creates a new installation. Ordinary browser tests always get
+// local storage, even if the parent shell has benchmark variables set.
+export function benchmarkStorage(installations: number): StorageTarget {
+  const env = process.env;
+  const settings: NodeJS.ProcessEnv = {};
+  if (env.DRIVE_BENCH_DATABASE_FILE) {
+    if (installations !== 1 || (env.DRIVE_TRANSFER_BENCH === "1" && env.DRIVE_SELECTION_BENCH === "1")) {
+      throw Error("Use a fresh disposable database for each benchmark installation");
+    }
+    settings.FSYNC_DATABASE_URL_FILE = env.DRIVE_BENCH_DATABASE_FILE;
+  }
+  if (env.DRIVE_BENCH_S3 === "1") {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.startsWith("FSYNC_TEST_S3_")) settings[key.replace("FSYNC_TEST_", "FSYNC_")] = value;
+    }
+    if (!settings.FSYNC_DATABASE_URL_FILE || !settings.FSYNC_S3_BUCKET ||
+        !settings.FSYNC_S3_PREFIX?.replaceAll("/", "").trim()) {
+      throw Error("Supply a disposable benchmark database, test bucket and unique prefix");
+    }
+  }
+  const root = env.DRIVE_BENCH_DATA_ROOT;
+  if (root && !settings.FSYNC_DATABASE_URL_FILE) {
+    throw Error("Use a disposable PostgreSQL database with an external storage root");
+  }
+  return {settings, root};
+}
+
 // Both deployments run on loopback with a fresh account. In split mode,
 // only Sync traffic uses the shaped link. The UI loads before timing.
-export async function transferHost(settings: NodeJS.ProcessEnv = {}, root?: string, clientId?: string) {
+export async function transferHost({settings, root}: StorageTarget = {settings: {}}, clientId?: string) {
+  const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
   const { DRIVE_BENCH_WEB: assets, DRIVE_BENCH_WEB_BIN, DRIVE_WEB_BIN } = process.env;
   const bin = DRIVE_BENCH_WEB_BIN || (clientId ? DRIVE_WEB_BIN : undefined);
   if (clientId && !bin) throw Error("A standalone browser app requires a separate web server");
@@ -28,7 +58,7 @@ export async function transferHost(settings: NodeJS.ProcessEnv = {}, root?: stri
     if (bin) server.environment.FSYNC_PUBLIC_URL = link.origin;
     await server.start(true, resolve(bin ? "dist-admin" : assets || "dist"));
     await web?.start();
-    return { link, app, setup: server.setup, deployment: bin ? "split" : "combined", cleanup };
+    return { link, app, setup: server.setup, backend, deployment: bin ? "split" : "combined", cleanup };
   } catch (error) {
     await cleanup();
     throw error;
