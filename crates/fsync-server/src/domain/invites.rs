@@ -23,7 +23,7 @@ use crate::mail::messages;
 use crate::ratelimit::{invite_day_rate, invite_minute_rate};
 use crate::state::{AppState, Effect};
 use crate::store::tables::{self, AcceptanceRec, InviteRow};
-use crate::store::{Dir, KeyRange, ReadTx, StoreError, run_read, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, run_read};
 
 /// The status of an invite at `now` (S-9.9: pending/accepted past expiry read as
 /// `expired`; the stored status is not changed).
@@ -154,32 +154,31 @@ pub async fn send(
             (&format!("{key}:d"), invite_day_rate()),
         ])
         .await?;
-    let effects = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        let (mut row, sp) = check_send(&st, tx, &p, space, invite, now)?;
-        row.sent_count = row.sent_count.saturating_add(1);
-        row.last_sent_ms = Some(now);
-        tables::invite::T.put(tx, &tables::invite::key(&invite), &row)?;
-        let inviter = inviter_email(tx, &row)?;
-        let name = namespace_name(&st, tx, &sp.namespace, now)?.unwrap_or(sp.namespace.clone());
-        let mut fx = vec![Effect::Mail(messages::invitation(
-            &row.email,
-            &inviter,
-            &name,
-            &invite_link(&st.cfg.public_url, &invite),
-        ))];
-        for a in accounts_with_email(tx, &row.email_lc)? {
-            fx.push(Effect::notify(
-                a,
-                NotifyKind::InviteReceived,
-                hex::encode(invite),
-            ));
-        }
-        Ok::<_, ApiError>(fx)
-    })
-    .await?;
-    state.apply_effects(effects).await;
-    Ok(())
+    state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            let (mut row, sp) = check_send(&st, tx, &p, space, invite, now)?;
+            row.sent_count = row.sent_count.saturating_add(1);
+            row.last_sent_ms = Some(now);
+            tables::invite::T.put(tx, &tables::invite::key(&invite), &row)?;
+            let inviter = inviter_email(tx, &row)?;
+            let name = namespace_name(&st, tx, &sp.namespace, now)?.unwrap_or(sp.namespace.clone());
+            let mut fx = vec![Effect::Mail(messages::invitation(
+                &row.email,
+                &inviter,
+                &name,
+                &invite_link(&st.cfg.public_url, &invite),
+            ))];
+            for a in accounts_with_email(tx, &row.email_lc)? {
+                fx.push(Effect::notify(
+                    a,
+                    NotifyKind::InviteReceived,
+                    hex::encode(invite),
+                ));
+            }
+            Ok::<_, ApiError>(((), fx))
+        })
+        .await
 }
 
 fn check_send(
@@ -208,75 +207,74 @@ pub async fn accept(
 ) -> ApiResult<()> {
     let st = state.clone();
     let s = session.clone();
-    let effects = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        // 1.
-        let (mut row, space) = load_invite(tx, &invite)?;
-        check_usable(&row, now)?;
-        // 2. The verified email of the session equals the invited address.
-        let matches = s
-            .email
-            .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase() == row.email_lc);
-        if !matches {
-            return Err(ApiError::new(ErrorCode::InviteEmailMismatch));
-        }
-        // 3.
-        let acc: Acceptance = fsync_proto::from_slice(&body)
-            .map_err(|d| ApiError::invalid(format!("acceptance: {d}")))?;
-        if acc.invite_id != InviteId(invite)
-            || acc.space_id != SpaceId(row.space_id)
-            || acc.account_id != AccountId(s.account_id)
-        {
-            return Err(ApiError::invalid(
-                "the acceptance names another invite, space or account",
-            ));
-        }
-        // 4.
-        let chain = st
-            .chains
-            .load(tx, &s.account_id)?
-            .ok_or_else(ApiError::unauthorized)?;
-        let dev: DeviceId = acc.device_id;
-        let key: KeyId = acc.account_key_id;
-        if !chain.device_current(&dev) || !chain.holds_key(&dev, &key) {
-            return Err(ApiError::new(ErrorCode::KeyNotHeld));
-        }
-        let pk = chain
-            .device(&dev)
-            .map(|d| d.dsig_public.clone())
-            .ok_or_else(|| ApiError::new(ErrorCode::KeyNotHeld))?;
-        if acc.verify(&pk).is_err() {
-            return Err(ApiError::unauthorized().detail("bad acceptance signature"));
-        }
-        if acc.suite < space.min_suite {
-            return Err(ApiError::new(ErrorCode::SuiteRejected));
-        }
-        // 5.
-        row.status = "accepted".into();
-        row.acceptance = Some(AcceptanceRec {
-            raw: body.clone(),
-            account_id: s.account_id,
-            account_key_id: key.0,
-            accepted_ms: now,
-        });
-        tables::invite::T.put(tx, &tables::invite::key(&invite), &row)?;
-        let mut fx = Vec::new();
-        for (subject, m) in members(tx, &row.space_id)? {
-            let admin = subject == space.owner || m.role == "admin" || m.role == "owner";
-            if admin && m.kind == "person" {
-                fx.push(Effect::notify(
-                    subject,
-                    NotifyKind::InviteAccepted,
-                    hex::encode(invite),
+    state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            // 1.
+            let (mut row, space) = load_invite(tx, &invite)?;
+            check_usable(&row, now)?;
+            // 2. The verified email of the session equals the invited address.
+            let matches = s
+                .email
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase() == row.email_lc);
+            if !matches {
+                return Err(ApiError::new(ErrorCode::InviteEmailMismatch));
+            }
+            // 3.
+            let acc: Acceptance = fsync_proto::from_slice(&body)
+                .map_err(|d| ApiError::invalid(format!("acceptance: {d}")))?;
+            if acc.invite_id != InviteId(invite)
+                || acc.space_id != SpaceId(row.space_id)
+                || acc.account_id != AccountId(s.account_id)
+            {
+                return Err(ApiError::invalid(
+                    "the acceptance names another invite, space or account",
                 ));
             }
-        }
-        Ok::<_, ApiError>(fx)
-    })
-    .await?;
-    state.apply_effects(effects).await;
-    Ok(())
+            // 4.
+            let chain = st
+                .chains
+                .load(tx, &s.account_id)?
+                .ok_or_else(ApiError::unauthorized)?;
+            let dev: DeviceId = acc.device_id;
+            let key: KeyId = acc.account_key_id;
+            if !chain.device_current(&dev) || !chain.holds_key(&dev, &key) {
+                return Err(ApiError::new(ErrorCode::KeyNotHeld));
+            }
+            let pk = chain
+                .device(&dev)
+                .map(|d| d.dsig_public.clone())
+                .ok_or_else(|| ApiError::new(ErrorCode::KeyNotHeld))?;
+            if acc.verify(&pk).is_err() {
+                return Err(ApiError::unauthorized().detail("bad acceptance signature"));
+            }
+            if acc.suite < space.min_suite {
+                return Err(ApiError::new(ErrorCode::SuiteRejected));
+            }
+            // 5.
+            row.status = "accepted".into();
+            row.acceptance = Some(AcceptanceRec {
+                raw: body.clone(),
+                account_id: s.account_id,
+                account_key_id: key.0,
+                accepted_ms: now,
+            });
+            tables::invite::T.put(tx, &tables::invite::key(&invite), &row)?;
+            let mut fx = Vec::new();
+            for (subject, m) in members(tx, &row.space_id)? {
+                let admin = subject == space.owner || m.role == "admin" || m.role == "owner";
+                if admin && m.kind == "person" {
+                    fx.push(Effect::notify(
+                        subject,
+                        NotifyKind::InviteAccepted,
+                        hex::encode(invite),
+                    ));
+                }
+            }
+            Ok::<_, ApiError>(((), fx))
+        })
+        .await
 }
 
 fn members(

@@ -64,6 +64,7 @@ pub struct TestServer {
     pub workers: Workers,
     pub data_dir: tempfile::TempDir,
     server: Server,
+    issuer: Arc<oidc_dev::DevIssuer>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
@@ -90,8 +91,10 @@ impl TestServer {
         cfg.listen = addr;
         cfg.public_url = url.clone();
         cfg.data_dir = data_dir.path().to_path_buf();
-        cfg.oidc.dev_issuer = true;
-        cfg.oidc.dev_test_endpoints = true;
+        // A cluster fixture mints tokens in the test process, but must not
+        // expose independent local development issuers on the replicas.
+        cfg.oidc.dev_issuer = !cfg.cluster;
+        cfg.oidc.dev_test_endpoints = !cfg.cluster;
         cfg.rate_limit.enabled = opts.rate_limits;
         cfg.workers.enabled = false;
         cfg.truncation.enabled = opts.truncation;
@@ -112,7 +115,7 @@ impl TestServer {
         let clock = OffsetClock::new(opts.initial_offset_ms);
         let mailer = Arc::new(MemoryMailer::new());
         let manifests = Arc::new(StaticManifestFetcher::new());
-        let (meta, blobs) = crate::open_storage(&cfg).await?;
+        let (meta, blobs) = crate::open_backends(&cfg).await?;
         let dev = Arc::new(oidc_dev::DevIssuer::load_or_create(
             &cfg.dev_issuer_key_path(),
             crate::dev_issuer_url(&cfg),
@@ -121,10 +124,10 @@ impl TestServer {
         let deps = ServerDeps {
             clock: clock.clone(),
             meta,
-            blobs: Arc::new(blobs),
+            blobs,
             mailer: mailer.clone(),
             manifests: manifests.clone(),
-            id_tokens: Arc::new(JwksVerifier::new(&cfg.oidc, Some(dev))?),
+            id_tokens: Arc::new(JwksVerifier::new(&cfg.oidc, Some(dev.clone()))?),
         };
         let server = Server::new(cfg, deps).await?;
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -139,6 +142,7 @@ impl TestServer {
             workers: server.workers(),
             data_dir,
             server,
+            issuer: dev,
             shutdown: Some(tx),
             task: Some(task),
         })
@@ -154,10 +158,7 @@ impl TestServer {
     }
 
     fn dev(&self) -> &oidc_dev::DevIssuer {
-        match self.server.state().dev_issuer.as_deref() {
-            Some(d) => d,
-            None => panic!("TestServer always enables the dev issuer"),
-        }
+        &self.issuer
     }
 
     /// A verified-email ID token for `client_id` `fsync-test`.

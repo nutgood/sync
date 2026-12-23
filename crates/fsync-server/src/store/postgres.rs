@@ -240,6 +240,11 @@ const SCHEMA: &str = "
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
+    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_relay (
+      id bytea PRIMARY KEY, pid integer NOT NULL DEFAULT pg_backend_pid(),
+      created timestamptz NOT NULL DEFAULT clock_timestamp(), payload bytea NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS fsync_relay_expiry ON fsync_relay (created);
     CREATE TABLE IF NOT EXISTS fsync_rate (
       k bytea PRIMARY KEY, tokens double precision NOT NULL, at_ms bigint NOT NULL,
       sweep_hour bigint NOT NULL
@@ -520,6 +525,41 @@ impl ReadTx for PgTx<'_> {
 }
 
 impl WriteTx for PgTx<'_> {
+    fn broadcast(&mut self, signal: super::Signal<'_>) -> Result<()> {
+        self.op(|tx| {
+            let payload = match signal {
+                super::Signal::Ordered(data) => data,
+                super::Signal::Live(seal) => {
+                    let pid = tx
+                        .query_one("SELECT pg_backend_pid()", &[])
+                        .map_err(db_error)?
+                        .get(0);
+                    let fragments = seal(pid)?;
+                    tx.query(
+                        "SELECT pg_notify('fsync_live_v1', part)
+                                FROM unnest($1::text[]) WITH ORDINALITY AS p(part, n)
+                                ORDER BY n",
+                        &[&fragments],
+                    )
+                    .map_err(db_error)?;
+                    return Ok(());
+                }
+            };
+            // NOTIFY is database-wide and payloads are small. Only expose a
+            // random row id. Account identifiers, events and ciphertext are
+            // readable only to the application role.
+            let id =
+                crate::ids::random_bytes::<16>().map_err(|_| failure("could not name event"))?;
+            tx.query_one(
+                "INSERT INTO fsync_relay (id, payload) VALUES ($1, $2)
+                 RETURNING pg_notify('fsync_events_v1', encode(id, 'hex'))",
+                &[&&id[..], &payload],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
     fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
         self.op(|tx| {
             require_kind(t, TableKind::Map)?;

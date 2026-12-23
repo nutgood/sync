@@ -26,7 +26,7 @@ use crate::state::{AppState, Effect};
 use crate::store::tables::{
     self, BlobRow, CounterTable, Empty, MStateRow, ManifestDropRow, OwnerChunkRow,
 };
-use crate::store::{Dir, KeyRange, ReadTx, StoreError, Table, WriteTx, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, Table, WriteTx};
 use crate::workers::Worker;
 
 /// Most chunk IDs in one edge slice (spec 10.4 step 1, API `limits.edge_slice`).
@@ -771,30 +771,31 @@ pub async fn register_edges(
     validate_edges_request(&req)?;
     let st = state.clone();
     let p = p.clone();
-    let res = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        let auth = authorize_space(&st.chains, tx, &p, space, Need::Write, now)?;
-        let account = match &p {
-            Principal::Session { session, .. } => session.account_id,
-            _ => return Err(ApiError::unauthorized()),
-        };
-        register_edges_tx(
-            tx,
-            &auth.space.owner,
-            &space,
-            &manifest,
-            &req,
-            &account,
-            now,
-        )
-    })
-    .await?;
-    if res.is_err() {
-        state
-            .apply_effects(vec![Effect::Kick(Worker::ManifestDrops)])
-            .await;
-    }
-    res
+    state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            let auth = authorize_space(&st.chains, tx, &p, space, Need::Write, now)?;
+            let account = match &p {
+                Principal::Session { session, .. } => session.account_id,
+                _ => return Err(ApiError::unauthorized()),
+            };
+            let result = register_edges_tx(
+                tx,
+                &auth.space.owner,
+                &space,
+                &manifest,
+                &req,
+                &account,
+                now,
+            )?;
+            let effects = if result.is_err() {
+                vec![Effect::Kick(Worker::ManifestDrops)]
+            } else {
+                vec![]
+            };
+            Ok::<_, ApiError>((result, effects))
+        })
+        .await?
 }
 
 // ---------------------------------------------------------------------------------------

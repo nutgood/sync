@@ -24,7 +24,7 @@ use crate::store::tables::{self, MapTable};
 use crate::store::{Dir, KeyRange, StoreError, WriteTx, run_write};
 
 /// The workers of S-12.1, in `run_all_once` order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Worker {
     Reservations,
     Resets,

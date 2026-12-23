@@ -36,7 +36,7 @@ use crate::store::tables::{
     self, AccountKind, AccountStatus, CheckpointRow, HeadRow, InviteRow, KeyringRow, MemberRow,
     SpaceRow,
 };
-use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteTx, run_read, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteTx, run_read};
 use crate::workers::Worker;
 
 /// `max_keyring_append_bytes` (S-9.3 request limits, SI-57).
@@ -2055,14 +2055,15 @@ async fn run_locked(
         let c = caller.clone();
         let r = req.clone();
         let v = verified.clone();
-        let res = run_write(state.meta.clone(), move |tx| {
-            let now = st.now_ms();
-            append_tx(&st, tx, &c, &r, mode, &locked, &v, now)
-        })
-        .await;
+        let res = state
+            .write_effects(move |tx| {
+                let now = st.now_ms();
+                c.ctx()?.require_current(&st, tx, now)?;
+                append_tx(&st, tx, &c, &r, mode, &locked, &v, now)
+            })
+            .await;
         match res {
-            Ok((resp, effects)) => {
-                state.apply_effects(effects).await;
+            Ok(resp) => {
                 drop(guard);
                 return Ok(resp);
             }

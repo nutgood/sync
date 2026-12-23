@@ -916,3 +916,137 @@ async fn large_pre_hello_message_closes_1009() {
     let _ = w.s.send(WsMsg::Binary(vec![0u8; 65_536].into())).await;
     assert_eq!(w.closed_with().await, Some(1009));
 }
+
+/// Two independent PostgreSQL pools, listeners, hubs and object clients.
+/// Only the first node issues test identities. The second must authenticate
+/// sessions, relay LIVE and enforce revocations using shared state alone.
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn live_cluster_realtime_across_replicas() {
+    use fsync_server::{Config, DatabaseConfig, blob::S3Config, testing::TestOptions};
+    let mut s3 = None;
+    S3Config::apply_env(&mut s3, |name| {
+        let suffix = name.strip_prefix("FSYNC_S3_")?;
+        std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
+    })
+    .unwrap();
+    let opts = TestOptions {
+        config: Some(Config {
+            cluster: true,
+            s3: Some(s3.expect("set FSYNC_TEST_S3_BUCKET and credentials")),
+            database: DatabaseConfig {
+                url_file: Some(
+                    std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                        .unwrap()
+                        .into(),
+                ),
+                ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let writer = H::start_with(opts.clone()).await;
+    let reader = H::start_with(opts).await;
+    let (a, s) = person(&writer, "owner@example.org").await;
+    let (b, bs) = person(&writer, "editor@example.org").await;
+    let mut sp = create(&writer, &a, &s, &[]).await;
+    let mut wa = Ws::login(&writer, &s).await;
+    let mut wb = Ws::login(&reader, &bs).await;
+    let add = sp.add_member(record(&b, Role::Writer, false), &a, None);
+    writer
+        .scbor(
+            &s,
+            "/v1/keyring",
+            keyring_append(vec![add], vec![], vec![], None),
+        )
+        .await
+        .ok();
+    let Frame::Notify(note) = wb.recv().await.frame else {
+        panic!("missing remote invitation")
+    };
+    assert_eq!(note.kind, "space_added");
+    assert_eq!(note.r#ref, sp.hex());
+    for w in [&mut wa, &mut wb] {
+        assert!(is_ack(&w.subscribe(1, &sp, 0, sp.len() - 1).await, 1));
+    }
+
+    // Both connections are number one on their own node. Suppress only
+    // the local echo. The largest frame spans multiple notifications.
+    for n in [32, 64, 65_536] {
+        let frame = Live {
+            ct: CBytes(vec![7; n]),
+            mac: [1; 32],
+            seq: 0,
+            head: Head([0; 32]),
+            epoch: 0,
+            counter: n as u64,
+            space_id: SpaceId(sp.id),
+            device_id: DeviceId(a.dev.id),
+        }
+        .to_cbor();
+        wa.raw(fsync_proto::realtime::message_bytes("LIVE", 2, &frame))
+            .await;
+        if n == 32 {
+            // Shorter than the required nonce and authentication tag.
+            assert_eq!(reject_code(&wa.recv().await), "invalid_request");
+            continue;
+        }
+        let Frame::Live(got) = wb.recv().await.frame else {
+            panic!("missing presence")
+        };
+        assert_eq!(got.to_cbor(), frame);
+    }
+    wa.quiet(Duration::from_millis(100)).await;
+    let url = format!("/v1/spaces/{}/log?after=0&wait=10", sp.hex());
+    let request = reader.signed_at(&bs, Method::GET, &url, vec![], None, reader.ts());
+    let poll = tokio::spawn(async move { request.send().await.unwrap().bytes().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = commit(&writer, &s, &mut sp, &a, 1).await;
+    let body = tokio::time::timeout(Duration::from_secs(3), poll)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fsync_proto::log::split_log_record(&body).unwrap().2, first);
+    for w in [&mut wa, &mut wb] {
+        let Frame::Batches(batch) = w.recv().await.frame else {
+            panic!("expected a committed batch")
+        };
+        assert_eq!(batch.records[0].batch.to_cbor(), first);
+    }
+
+    // Revocation and an append in the very same transaction. The removed
+    // device gets the keyring change but no subsequent ciphertext.
+    let rm = sp.remove_member(MemberId(b.id), &a);
+    let epoch = sp.epoch(&a, true);
+    let next = sp.batch(&a, vec![tree_op(2, sp.cur_epoch())]);
+    writer
+        .scbor(
+            &s,
+            "/v1/keyring",
+            keyring_append(vec![rm, epoch], vec![next], vec![], None),
+        )
+        .await
+        .ok();
+    let Frame::Keyring(k) = wb.recv().await.frame else {
+        panic!("missing removal")
+    };
+    assert_eq!(k.entries.len(), 2);
+    wb.quiet(Duration::from_millis(300)).await;
+    let result = writer
+        .sreq(&bs, Method::DELETE, "/v1/sessions/current", vec![], None)
+        .await;
+    assert_eq!(result.status, 204);
+    assert_eq!(wb.closed_with().await, Some(4401));
+
+    let mut again = Ws::login(&reader, &s).await;
+    reader.advance_secs(3601);
+    assert_eq!(again.closed_with().await, Some(4401));
+    wa.send(10, Frame::Ping).await;
+    loop {
+        if wa.recv().await.frame.type_str() == "PONG" {
+            break;
+        }
+    }
+}

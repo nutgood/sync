@@ -10,7 +10,7 @@ use fsync_proto::ids::{ChunkId, EdgesHash};
 use super::*;
 use crate::clock::DAY;
 use crate::store::tables::{MemberRow, ReservationRow, SpaceRow};
-use crate::store::{MetaStore, SqliteStore, run_read};
+use crate::store::{MetaStore, SqliteStore, run_read, run_write};
 
 const O: [u8; 32] = [0x0A; 32];
 const W: [u8; 32] = [0x0B; 32];

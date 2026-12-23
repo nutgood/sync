@@ -7,8 +7,13 @@
 //! expire with the database session. Never put this through a transaction
 //! pooler.
 
+mod events;
+mod live;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use events::enqueue;
+use std::future::poll_fn;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +22,7 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout};
 use tokio_postgres::Client;
@@ -32,8 +37,8 @@ pub(crate) struct Coordination {
     ready: AtomicBool,
     leader: AtomicBool,
     restart: watch::Sender<u64>,
-    #[cfg(test)]
     pid: std::sync::atomic::AtomicI32,
+    live: live::Channel,
 }
 
 impl Coordination {
@@ -43,9 +48,13 @@ impl Coordination {
             ready: AtomicBool::new(!required),
             leader: AtomicBool::new(false),
             restart: watch::channel(0).0,
-            #[cfg(test)]
             pid: std::sync::atomic::AtomicI32::new(0),
+            live: live::Channel::default(),
         }
+    }
+
+    pub(crate) fn publisher(&self) -> i32 {
+        self.pid.load(Ordering::Acquire)
     }
 
     pub(crate) fn restarts(&self) -> watch::Receiver<u64> {
@@ -154,9 +163,28 @@ async fn session(state: &AppState, started: &mut Option<Startup>) -> io::Result<
         .map_err(disconnected)?;
     // Poll the driver in this future so cancellation always drops the
     // connection (and both advisory locks), even during a reconnect.
+    let (tx, rx) = mpsc::channel(4096);
+    let driver = async {
+        loop {
+            let msg = poll_fn(|cx| connection.poll_message(cx))
+                .await
+                .ok_or_else(|| disconnected(()))?
+                .map_err(disconnected)?;
+            if let tokio_postgres::AsyncMessage::Notification(n) = msg
+                && let Some(event) = events::ticket(n)
+            {
+                // Never pause polling the driver while awaiting a query on it.
+                // A listener falling behind must force a fresh subscription.
+                tx.try_send(event)
+                    .map_err(|_| io::Error::other("cluster event backlog full"))?;
+            }
+        }
+    };
     tokio::select! {
-        result = &mut connection => Err(disconnected(result)),
+        result = driver => result,
         result = participate(state, started, &client) => result,
+        result = events::receive(state, &client, rx), if state.cfg.cluster => result,
+        result = events::expire(state, &client), if state.cfg.cluster => result,
     }
 }
 
@@ -181,8 +209,19 @@ async fn participate(
         ));
     }
 
-    #[cfg(test)]
     state.coordination.pid.store(pid, Ordering::Release);
+    if state.cfg.cluster {
+        timeout(TIMEOUT, state.coordination.live.join(client))
+            .await
+            .map_err(disconnected)??;
+        timeout(
+            TIMEOUT,
+            client.batch_execute("LISTEN fsync_events_v1; LISTEN fsync_live_v1"),
+        )
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+    }
 
     let mut tick = interval(HEARTBEAT);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -196,12 +235,14 @@ async fn participate(
             TIMEOUT,
             client.query_one(
                 "SELECT pg_backend_pid() = $1 AND NOT pg_is_in_recovery()
+                 AND (NOT $3::bool OR (SELECT count(*) = 2 FROM pg_listening_channels() channel
+                         WHERE channel IN ('fsync_events_v1', 'fsync_live_v1')))
                  AND EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
                     AND pid = $1 AND classid = 65109 AND objid = 2
                     AND objsubid = 2 AND granted),
                 CASE WHEN $2::bool THEN pg_try_advisory_lock(65109, 3)
                      ELSE false END",
-                &[&pid, &candidate],
+                &[&pid, &candidate, &state.cfg.cluster],
             ),
         )
         .await

@@ -28,7 +28,7 @@ pub const ACCOUNT_BUS_CAPACITY: usize = 256;
 pub type ConnId = u64;
 
 /// A durable or transient event of one space (S-11.6).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpaceEvent {
     /// Keyring entries `first_n ..` (raw canonical bytes), in commit order.
     Keyring { first_n: u32, entries: Vec<Bytes> },
@@ -37,6 +37,7 @@ pub enum SpaceEvent {
         records: Vec<(u64, [u8; 32], Bytes)>,
     },
     /// A pre-encoded `LIVE` message from connection `from` (never echoed to it, SI-43).
+    #[serde(skip)]
     Live { from: ConnId, frame: Bytes },
     /// A member was removed: connections of that subject stop for this space.
     Removed { subject: [u8; 32] },
@@ -45,7 +46,7 @@ pub enum SpaceEvent {
 }
 
 /// `NOTIFY` kinds (API Realtime, S-11.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum NotifyKind {
     EnrollmentRequested,
     InviteReceived,
@@ -72,14 +73,14 @@ impl NotifyKind {
 
 /// One `NOTIFY {kind, ref}`; `ref` is lowercase hex for IDs, the raw string for an
 /// `enrollment_id` (S-11.5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Notify {
     pub kind: NotifyKind,
     pub r#ref: String,
 }
 
 /// Which connections [`Hub::kill`] closes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum KillSelector {
     /// Connections currently authenticated by this session (`token_hash`).
     Session([u8; 32]),

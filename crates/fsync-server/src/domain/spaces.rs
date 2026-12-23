@@ -467,26 +467,26 @@ pub async fn delete_space(state: &AppState, p: &Principal, space: [u8; 16]) -> A
         let st = state.clone();
         let p2 = p.clone();
         let locked = tree.clone();
-        let r = run_write(state.meta.clone(), move |tx| {
-            let now = st.now_ms();
-            authorize_space(&st.chains, tx, &p2, space, Need::Owner, now)?;
-            let now_tree = space_tree(tx, space)?;
-            if now_tree.iter().any(|s| !locked.contains(s)) {
-                return Ok::<_, ApiError>(None);
-            }
-            let changed = mark_space_tree_deleted(tx, space, now)?;
-            for s in &changed {
-                tables::lease::T.delete(tx, &tables::lease::key(s))?;
-            }
-            Ok(Some(changed))
-        })
-        .await?;
-        if let Some(changed) = r {
-            let effects = changed
-                .into_iter()
-                .map(|s| Effect::Space(s, SpaceEvent::Deleted))
-                .collect();
-            state.apply_effects(effects).await;
+        let deleted = state
+            .write_effects(move |tx| {
+                let now = st.now_ms();
+                authorize_space(&st.chains, tx, &p2, space, Need::Owner, now)?;
+                let now_tree = space_tree(tx, space)?;
+                if now_tree.iter().any(|s| !locked.contains(s)) {
+                    return Ok::<_, ApiError>((false, vec![]));
+                }
+                let changed = mark_space_tree_deleted(tx, space, now)?;
+                for s in &changed {
+                    tables::lease::T.delete(tx, &tables::lease::key(s))?;
+                }
+                let effects = changed
+                    .into_iter()
+                    .map(|s| Effect::Space(s, SpaceEvent::Deleted))
+                    .collect();
+                Ok((true, effects))
+            })
+            .await?;
+        if deleted {
             drop(guard);
             return Ok(());
         }

@@ -514,19 +514,34 @@ pub async fn prove(
     }
 }
 
+impl SessionCtx {
+    /// A live connection may race a revocation committed on a second
+    /// replica. Check the session in the transaction that accepts the write
+    /// or reads a backlog, even if the ordered close event is still in flight.
+    pub(crate) fn require_current(
+        &self,
+        state: &AppState,
+        tx: &mut (impl ReadTx + ?Sized),
+        now: Ms,
+    ) -> ApiResult<()> {
+        if state.cfg.cluster {
+            lookup_session_tx(&state.chains, tx, &self.token_hash, now)?;
+        }
+        Ok(())
+    }
+}
+
 /// `DELETE /v1/sessions/current` (S-10.2.3): the token stops working at once; realtime
 /// connections opened under it are closed (4401).
 pub async fn delete_current(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
     let th = ctx.token_hash;
     let (a, d) = (ctx.account_id, ctx.device_id);
-    run_write(state.meta.clone(), move |tx| {
-        tables::session::T.delete(tx, &tables::session::key(&th))?;
-        tables::session_by_device::T.delete(tx, &tables::session_by_device::key(&a, &d, &th))?;
-        Ok::<_, ApiError>(())
-    })
-    .await?;
     state
-        .apply_effects(vec![Effect::Kill(KillSelector::Session(th))])
-        .await;
-    Ok(())
+        .write_effects(move |tx| {
+            tables::session::T.delete(tx, &tables::session::key(&th))?;
+            tables::session_by_device::T
+                .delete(tx, &tables::session_by_device::key(&a, &d, &th))?;
+            Ok(((), vec![Effect::Kill(KillSelector::Session(th))]))
+        })
+        .await
 }

@@ -184,23 +184,25 @@ pub(super) async fn update(
 ) -> Reply {
     let id = parse::<32>(&key)?;
     let state = admin.state.clone();
-    let kill = run_write(state.meta.clone(), move |tx| -> Result<_> {
-        let now = state.now_ms();
-        let mut row = tables::account::T.get(tx, &id)?.ok_or(MISSING)?;
-        let (action, detail, kill) = update_access(&state, tx, id, &mut row, &change, now)?;
-        if matches!(
-            change,
-            Change::Quota { .. } | Change::Plan { .. } | Change::Suspend | Change::Restore
-        ) {
-            tables::account::T.put(tx, &id, &row)?;
-        }
-        journal::Event::new(&op, now, action, Some(id), detail)?.record(tx)?;
-        Ok(kill)
-    })
-    .await?;
-    for selector in kill {
-        admin.state.hub.kill(selector);
-    }
+    admin
+        .state
+        .write_effects(move |tx| -> Result<_> {
+            let now = state.now_ms();
+            let mut row = tables::account::T.get(tx, &id)?.ok_or(MISSING)?;
+            let (action, detail, kill) = update_access(&state, tx, id, &mut row, &change, now)?;
+            if matches!(
+                change,
+                Change::Quota { .. } | Change::Plan { .. } | Change::Suspend | Change::Restore
+            ) {
+                tables::account::T.put(tx, &id, &row)?;
+            }
+            journal::Event::new(&op, now, action, Some(id), detail)?.record(tx)?;
+            Ok((
+                (),
+                kill.into_iter().map(fsync_server::Effect::Kill).collect(),
+            ))
+        })
+        .await?;
     admin.directory.invalidate().await;
     Ok(Json(json!({"ok":true})))
 }

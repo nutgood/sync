@@ -63,7 +63,7 @@ impl Deref for AppState {
 }
 
 /// Something to do after a transaction committed (S-2.3).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Effect {
     /// Publish a space event (realtime pushes, long-poll wakeups).
     Space([u8; 16], SpaceEvent),
@@ -74,6 +74,7 @@ pub enum Effect {
     /// Matching realtime connections re-authorize their subscriptions (AUTHZ-2).
     Reauth(KillSelector),
     /// Send an email (best effort).
+    #[serde(skip)]
     Mail(Email),
     /// Wake a background worker early.
     Kick(Worker),
@@ -93,6 +94,27 @@ impl Effect {
 }
 
 impl AppState {
+    /// Commits a change and its realtime effects together. PostgreSQL
+    /// publishes in commit order. Only the writing node sends mail.
+    pub async fn write_effects<T, E, F>(&self, mut f: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<crate::StoreError> + Send + 'static,
+        F: FnMut(&mut dyn crate::WriteTx) -> Result<(T, Vec<Effect>), E> + Send + 'static,
+    {
+        let shared = self.cfg.cluster;
+        let (value, local) = crate::run_write(self.meta.clone(), move |tx| {
+            let (value, mut effects) = f(tx)?;
+            if shared {
+                crate::cluster::enqueue(tx, &mut effects)?;
+            }
+            Ok::<_, E>((value, effects))
+        })
+        .await?;
+        self.apply_effects(local).await;
+        Ok(value)
+    }
+
     /// Runs effects in order. Mail failures are logged, never returned (S-14).
     pub async fn apply_effects(&self, effects: Vec<Effect>) {
         for e in effects {

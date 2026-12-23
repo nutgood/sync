@@ -670,13 +670,37 @@ impl Conn {
             return;
         }
         let frame = Bytes::from(message_bytes("LIVE", 0, body));
-        self.st.hub.publish_space(
-            space,
-            SpaceEvent::Live {
-                from: self.id(),
-                frame,
-            },
-        );
+        let from = self.id();
+        if !self.st.cfg.cluster {
+            self.st
+                .hub
+                .publish_space(space, SpaceEvent::Live { from, frame });
+            return;
+        }
+        let st = self.st.clone();
+        let caller = self.caller();
+        // LIVE is best effort. Check authority against the same snapshot
+        // that queues the frame, even before a removal reaches this node.
+        let result = run_write(self.st.meta.clone(), move |tx| {
+            let now = st.now_ms();
+            caller.ctx()?.require_current(&st, tx, now)?;
+            authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
+            st.coordination.send_live(tx, space, from, &frame)?;
+            Ok::<_, ApiError>(())
+        })
+        .await;
+        if let Err(e) = result
+            && matches!(
+                *e.code(),
+                ErrorCode::Unauthorized
+                    | ErrorCode::NotMember
+                    | ErrorCode::KeyNotHeld
+                    | ErrorCode::NotFound
+            )
+        {
+            self.subs.remove(&space);
+            self.send(reject(id, e)).await;
+        }
     }
 
     /// A refresh HELLO after WELCOME (S-11.2): same account and device, else close 4401.
@@ -778,6 +802,7 @@ impl Conn {
         let list = spaces.clone();
         let res = run_write(self.st.meta.clone(), move |tx| {
             let now = st.now_ms();
+            session.require_current(&st, tx, now)?;
             let mut expiries = Vec::with_capacity(list.len());
             for s in &list {
                 let sid = s.space_id.0;
@@ -851,10 +876,11 @@ impl Conn {
             };
             let (after_n, after_seq) = (sub.delivered_n, sub.delivered_seq);
             let st = self.st.clone();
-            let p = self.principal();
+            let caller = self.caller();
             let r = run_read(self.st.meta.clone(), move |tx| {
                 let now = st.now_ms();
-                let a = authorize_space(&st.chains, tx, &p, space, Need::Read, now)?;
+                caller.ctx()?.require_current(&st, tx, now)?;
+                let a = authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
                 let h = a
                     .head
                     .ok_or_else(|| ApiError::internal("space without head"))?;
@@ -974,7 +1000,10 @@ impl Conn {
         })
         .await;
         let Ok(results) = r else {
-            // The store failed: keep the subscriptions (a later event retries).
+            // Close on a failed authorization read so subsequent queued
+            // events can never go out on a stale subscription.
+            self.close(close::GOING_AWAY, "membership unavailable")
+                .await;
             return;
         };
         for (s, res) in results {

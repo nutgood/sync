@@ -33,7 +33,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::hub::{NotifyKind, SpaceEvent};
 use crate::state::{AppState, Effect};
 use crate::store::tables::{self, AccountKind, DevbatchRow, DevseqRow, LogHeadRow, LogRow};
-use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteTx, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteTx};
 use crate::workers::Worker;
 
 /// The caller of a commit (S-9.2 step 3: always a session, possibly synthetic, S-16.1).
@@ -532,30 +532,31 @@ pub async fn append(
     }
     let _guard = state.hub.lock_spaces(&[space]).await;
     let st = state.clone();
-    let (c, effects) = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        // A missing or deleted space is `not_found` before anything else (S-8 step 1).
-        let k = match st.keyrings.load(tx, &space)? {
-            Some(k) => k,
-            None => return Err(ApiError::not_found()),
-        };
-        let mut fx = CommitEffects::default();
-        let c = commit_batch_tx(
-            &st,
-            tx,
-            &caller,
-            space,
-            &batch_bytes,
-            &k,
-            k.len(),
-            Pruning::Now,
-            &mut fx,
-            now,
-        )?;
-        Ok::<_, ApiError>((c, fx.into_effects()))
-    })
-    .await?;
-    state.apply_effects(effects).await;
+    let c = state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            caller.ctx()?.require_current(&st, tx, now)?;
+            // A missing or deleted space is `not_found` before anything else (S-8 step 1).
+            let k = match st.keyrings.load(tx, &space)? {
+                Some(k) => k,
+                None => return Err(ApiError::not_found()),
+            };
+            let mut fx = CommitEffects::default();
+            let c = commit_batch_tx(
+                &st,
+                tx,
+                &caller,
+                space,
+                &batch_bytes,
+                &k,
+                k.len(),
+                Pruning::Now,
+                &mut fx,
+                now,
+            )?;
+            Ok::<_, ApiError>((c, fx.into_effects()))
+        })
+        .await?;
     Ok(LogAppendResponse {
         seq: c.seq,
         head: Head(c.head),

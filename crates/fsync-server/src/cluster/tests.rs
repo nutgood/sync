@@ -2,6 +2,9 @@ use super::*;
 use crate::{Config, DatabaseConfig, Server, ServerDeps, blob::S3Config};
 use std::path::Path;
 
+// The exclusive admission test needs the database to itself.
+static DATABASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn node(root: &Path, name: &str, cluster: bool) -> AppState {
     let mut s3 = None;
     S3Config::apply_env(&mut s3, |key| {
@@ -42,6 +45,7 @@ async fn wait_for(test: impl Fn() -> bool) {
 #[tokio::test]
 #[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
 async fn live_cluster_leadership_and_reconnect() {
+    let _db = DATABASE.lock().await;
     let root = tempfile::tempdir().unwrap();
     let a = node(root.path(), "a", true).await;
     let b = node(root.path(), "b", true).await;
@@ -92,6 +96,88 @@ async fn live_cluster_leadership_and_reconnect() {
         "an exclusive session blocks replicas"
     );
     assert!(start(&a).await.is_err());
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn live_cluster_commit_order_rollback_and_no_live_rows() {
+    use crate::{
+        Effect, StoreError,
+        hub::{NotifyKind, SpaceEvent},
+        run_write,
+    };
+    let _db = DATABASE.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let a = node(root.path(), "a", true).await;
+    let b = node(root.path(), "b", true).await;
+    let _a = start(&a).await.unwrap();
+    let _b = start(&b).await.unwrap();
+    let (config, tls) = a.meta.postgres().unwrap().target();
+    let (client, driver) = config.connect(tls).await.unwrap();
+    let task = tokio::spawn(driver);
+    let account = crate::ids::random_bytes().unwrap();
+    let space = crate::ids::random_bytes().unwrap();
+    let mut one = a.hub.account_bus(account);
+    let mut two = b.hub.account_bus(account);
+    let rolled_back = run_write(a.meta.clone(), move |tx| {
+        let mut fx = vec![Effect::notify(
+            account,
+            NotifyKind::InviteAccepted,
+            "rollback",
+        )];
+        super::enqueue(tx, &mut fx)?;
+        Err::<(), StoreError>(StoreError::Aborted)
+    })
+    .await;
+    assert!(rolled_back.is_err());
+    for i in 0..12 {
+        let server = if i % 2 == 0 { &a } else { &b };
+        server
+            .write_effects(move |_| {
+                Ok::<_, StoreError>((
+                    (),
+                    vec![Effect::notify(
+                        account,
+                        NotifyKind::InviteAccepted,
+                        i.to_string(),
+                    )],
+                ))
+            })
+            .await
+            .unwrap();
+    }
+    for rx in [&mut one, &mut two] {
+        for i in 0..12 {
+            let note = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
+            assert_eq!(note.r#ref, i.to_string());
+        }
+    }
+    let mut live = b.hub.space_bus(space);
+    let origin = a.clone();
+    // A unique frame must reach a peer but never enter either transient
+    // storage or the event table. Other tests may use the same database.
+    let marker = crate::ids::random_bytes::<48>().unwrap();
+    run_write(a.meta.clone(), move |tx| {
+        origin.coordination.send_live(tx, space, 1, &marker)
+    })
+    .await
+    .unwrap();
+    let ev = timeout(TIMEOUT, live.recv()).await.unwrap().unwrap();
+    assert!(matches!(&*ev, SpaceEvent::Live { from:0, frame } if frame.as_ref() == &marker[..]));
+    let row = client
+        .query_one(
+            "SELECT NOT EXISTS (SELECT FROM fsync_relay WHERE position($1::bytea in payload) > 0)
+            AND NOT EXISTS (SELECT FROM fsync_transient WHERE position($1::bytea in v) > 0)",
+            &[&&marker[..]],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    // LIVE is deliberately absent from the table codec even on misuse.
+    let mut buf = Vec::new();
+    assert!(ciborium::into_writer(&*ev, &mut buf).is_err());
     drop(client);
     task.await.unwrap().unwrap();
 }

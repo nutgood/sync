@@ -315,8 +315,21 @@ pub trait ReadTx {
     ) -> Result<CounterRows, StoreError>;
 }
 
+/// Transaction-ordered effects for the PostgreSQL relay. Ephemeral messages
+/// may only travel via the notification channel, never in a database row.
+pub enum Signal<'a> {
+    Ordered(&'a [u8]),
+    Live(&'a dyn Fn(i32) -> Result<Vec<String>, StoreError>),
+}
+
 /// Write operations of one transaction.
 pub trait WriteTx: ReadTx {
+    /// Queue one ordered, transaction-scoped notification on a shared deployment.
+    /// Only called by the clustered runtime. A rollback also discards the event.
+    fn broadcast(&mut self, _signal: Signal<'_>) -> Result<(), StoreError> {
+        Err(StoreError::Backend("no shared event channel".into()))
+    }
+
     /// Insert or replace (Map tables).
     fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
     /// No-op if absent (both kinds).
@@ -540,6 +553,10 @@ impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
 }
 
 impl<X: WriteTx + ?Sized> WriteTx for ConflictSpy<'_, X> {
+    fn broadcast(&mut self, signal: Signal<'_>) -> Result<(), StoreError> {
+        let r = self.inner.broadcast(signal);
+        self.see(r)
+    }
     fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         let r = self.inner.put(t, key, value);
         self.see(r)

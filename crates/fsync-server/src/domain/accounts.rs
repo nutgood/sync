@@ -407,139 +407,140 @@ pub async fn chain_append(
         _ => return Err(ApiError::unauthorized()),
     };
     let st = state.clone();
-    let (resp, effects) = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        let acct = tables::account::T
-            .get(tx, &tables::account::key(&account))?
-            .ok_or_else(ApiError::not_found)?;
-        let chain = st
-            .chains
-            .load(tx, &account)?
-            .ok_or_else(|| ApiError::internal("account without chain"))?;
-        // Step 2: authorization.
-        match &who {
-            Appender::Session(s) => {
-                if s.account_id != account {
-                    return Err(ApiError::unauthorized());
-                }
-            }
-            Appender::IdToken(id) => {
-                if bound_account(tx, id)? != Some(account) {
-                    return Err(ApiError::unauthorized());
-                }
-                let allowed = match (&entry.body, entry.signer) {
-                    // (a) self-enrollment: no grants, signed by the new device itself.
-                    (ChainBody::EnrollDevice(b), Signer::Device(d)) => {
-                        b.grants.is_empty() && d == b.device.device_id
+    state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            let acct = tables::account::T
+                .get(tx, &tables::account::key(&account))?
+                .ok_or_else(ApiError::not_found)?;
+            let chain = st
+                .chains
+                .load(tx, &account)?
+                .ok_or_else(|| ApiError::internal("account without chain"))?;
+            // Step 2: authorization.
+            match &who {
+                Appender::Session(s) => {
+                    if s.account_id != account {
+                        return Err(ApiError::unauthorized());
                     }
-                    // (b) recovery: enroll-device signed by the master key.
-                    (ChainBody::EnrollDevice(_), Signer::Master) => true,
-                    // (c) the self-enrolled device's own add-key, right after (a).
-                    (ChainBody::AddKey(_), Signer::Device(d)) => entry
-                        .n
-                        .checked_sub(1)
-                        .and_then(|prev| chain.entry(prev))
-                        .is_some_and(|s| s.self_enrollment && s.enrolled == Some(d)),
-                    _ => false,
-                };
-                if !allowed {
-                    return Err(ApiError::unauthorized().detail(
+                }
+                Appender::IdToken(id) => {
+                    if bound_account(tx, id)? != Some(account) {
+                        return Err(ApiError::unauthorized());
+                    }
+                    let allowed = match (&entry.body, entry.signer) {
+                        // (a) self-enrollment: no grants, signed by the new device itself.
+                        (ChainBody::EnrollDevice(b), Signer::Device(d)) => {
+                            b.grants.is_empty() && d == b.device.device_id
+                        }
+                        // (b) recovery: enroll-device signed by the master key.
+                        (ChainBody::EnrollDevice(_), Signer::Master) => true,
+                        // (c) the self-enrolled device's own add-key, right after (a).
+                        (ChainBody::AddKey(_), Signer::Device(d)) => entry
+                            .n
+                            .checked_sub(1)
+                            .and_then(|prev| chain.entry(prev))
+                            .is_some_and(|s| s.self_enrollment && s.enrolled == Some(d)),
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Err(ApiError::unauthorized().detail(
                         "an ID token may append only a self-enrollment, its add-key, or a recovery",
                     ));
-                }
-            }
-        }
-        if acct.status != AccountStatus::Active {
-            return Err(ApiError::unauthorized());
-        }
-        // Step 3: position, with byte-identical re-sends idempotent.
-        if entry.n != chain.len() || entry.prev.0 != chain.head_hash().0 {
-            if let Some(stored) =
-                tables::chain::T.get(tx, &tables::chain::key(&account, entry.n))?
-                && stored == entry_bytes
-            {
-                let resp = ChainAppendResponse {
-                    n: entry.n,
-                    hash: ids::chain_entry_hash(&stored),
-                };
-                return Ok((resp, Vec::new()));
-            }
-            return Err(ApiError::new(ErrorCode::ChainConflict));
-        }
-        // Step 4: verification through the shared state machine.
-        let mut next = (*chain).clone();
-        let applied = next.apply(&entry_bytes).map_err(chain_error)?;
-        // Step 5: store and side effects.
-        tables::chain::T.put(tx, &tables::chain::key(&account, applied.n), &entry_bytes)?;
-        st.chains.store(tx, &next)?;
-        let mut effects = Vec::new();
-        match &applied.body {
-            ChainBody::EnrollDevice(b) => {
-                let dev = b.device.device_id.0;
-                // Spec 7.9. Never turn a scoped service into its owner's device,
-                // or enroll an owner's device in the service after creation.
-                let mut related = st_chain_machines(&st.chains, tx, &account)?;
-                related.extend(acct.owner);
-                for other in related {
-                    if st
-                        .chains
-                        .load(tx, &other)?
-                        .is_some_and(|c| c.device(&b.device.device_id).is_some())
-                    {
-                        return Err(ApiError::invalid("a service must use its own device keys"));
                     }
                 }
-                approve_enrollments(tx, &account, &dev, now)?;
-                if matches!(who, Appender::IdToken(_)) {
-                    tables::device_signin::T.put(
-                        tx,
-                        &tables::device_signin::key(&account, &dev),
-                        &DeviceSigninRow {
-                            last_id_token_ms: now,
-                        },
-                    )?;
-                }
             }
-            ChainBody::RemoveDevice(b) => {
-                let dev = b.device_id.0;
-                delete_sessions_of(tx, &account, Some(&dev))?;
-                effects.push(Effect::Kill(KillSelector::Device(account, dev)));
+            if acct.status != AccountStatus::Active {
+                return Err(ApiError::unauthorized());
             }
-            ChainBody::RegisterMachine(b) => {
-                // A registration normally precedes the account's creation.
-                // If it already exists, only its actual owner can register it.
-                if let Some(row) =
-                    tables::account::T.get(tx, &tables::account::key(&b.account_id.0))?
-                    && (row.kind != AccountKind::Machine || row.owner != Some(account))
+            // Step 3: position, with byte-identical re-sends idempotent.
+            if entry.n != chain.len() || entry.prev.0 != chain.head_hash().0 {
+                if let Some(stored) =
+                    tables::chain::T.get(tx, &tables::chain::key(&account, entry.n))?
+                    && stored == entry_bytes
                 {
-                    return Err(ApiError::invalid("not this account's service"));
+                    let resp = ChainAppendResponse {
+                        n: entry.n,
+                        hash: ids::chain_entry_hash(&stored),
+                    };
+                    return Ok((resp, Vec::new()));
                 }
+                return Err(ApiError::new(ErrorCode::ChainConflict));
             }
-            ChainBody::RevokeMachine(b) => {
-                let m = b.account_id.0;
-                // Only the service's own signed genesis binds its owner.
-                if owned_machine(tx, &account, &m)? {
-                    delete_sessions_of(tx, &m, None)?;
-                    effects.push(Effect::Kill(KillSelector::Account(m)));
+            // Step 4: verification through the shared state machine.
+            let mut next = (*chain).clone();
+            let applied = next.apply(&entry_bytes).map_err(chain_error)?;
+            // Step 5: store and side effects.
+            tables::chain::T.put(tx, &tables::chain::key(&account, applied.n), &entry_bytes)?;
+            st.chains.store(tx, &next)?;
+            let mut effects = Vec::new();
+            match &applied.body {
+                ChainBody::EnrollDevice(b) => {
+                    let dev = b.device.device_id.0;
+                    // Spec 7.9. Never turn a scoped service into its owner's device,
+                    // or enroll an owner's device in the service after creation.
+                    let mut related = st_chain_machines(&st.chains, tx, &account)?;
+                    related.extend(acct.owner);
+                    for other in related {
+                        if st
+                            .chains
+                            .load(tx, &other)?
+                            .is_some_and(|c| c.device(&b.device.device_id).is_some())
+                        {
+                            return Err(ApiError::invalid(
+                                "a service must use its own device keys",
+                            ));
+                        }
+                    }
+                    approve_enrollments(tx, &account, &dev, now)?;
+                    if matches!(who, Appender::IdToken(_)) {
+                        tables::device_signin::T.put(
+                            tx,
+                            &tables::device_signin::key(&account, &dev),
+                            &DeviceSigninRow {
+                                last_id_token_ms: now,
+                            },
+                        )?;
+                    }
                 }
+                ChainBody::RemoveDevice(b) => {
+                    let dev = b.device_id.0;
+                    delete_sessions_of(tx, &account, Some(&dev))?;
+                    effects.push(Effect::Kill(KillSelector::Device(account, dev)));
+                }
+                ChainBody::RegisterMachine(b) => {
+                    // A registration normally precedes the account's creation.
+                    // If it already exists, only its actual owner can register it.
+                    if let Some(row) =
+                        tables::account::T.get(tx, &tables::account::key(&b.account_id.0))?
+                        && (row.kind != AccountKind::Machine || row.owner != Some(account))
+                    {
+                        return Err(ApiError::invalid("not this account's service"));
+                    }
+                }
+                ChainBody::RevokeMachine(b) => {
+                    let m = b.account_id.0;
+                    // Only the service's own signed genesis binds its owner.
+                    if owned_machine(tx, &account, &m)? {
+                        delete_sessions_of(tx, &m, None)?;
+                        effects.push(Effect::Kill(KillSelector::Account(m)));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        // Spec 14.2: which keys the account's devices hold may have changed (add-key,
-        // grant-key, rotate-key, ...); its realtime connections re-authorize their
-        // subscriptions (AUTHZ-2).
-        effects.push(Effect::Reauth(KillSelector::Account(account)));
-        Ok((
-            ChainAppendResponse {
-                n: applied.n,
-                hash: EntryHash(applied.hash.0),
-            },
-            effects,
-        ))
-    })
-    .await?;
-    state.apply_effects(effects).await;
-    Ok(resp)
+            // Spec 14.2: which keys the account's devices hold may have changed (add-key,
+            // grant-key, rotate-key, ...); its realtime connections re-authorize their
+            // subscriptions (AUTHZ-2).
+            effects.push(Effect::Reauth(KillSelector::Account(account)));
+            Ok((
+                ChainAppendResponse {
+                    n: applied.n,
+                    hash: EntryHash(applied.hash.0),
+                },
+                effects,
+            ))
+        })
+        .await
 }
 
 fn approve_enrollments(
@@ -655,47 +656,48 @@ pub async fn enrollment_create(
     let st = state.clone();
     let eid = enrollment_id.clone();
     let code2 = code.clone();
-    let (account, expires_ms) = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        let (account, _) = bound_active(tx, &id)?;
-        let chain = st
-            .chains
-            .load(tx, &account)?
-            .ok_or_else(ApiError::not_found)?;
-        if chain.device_current(&req.device_id) {
-            return Err(ApiError::invalid("the device is already enrolled"));
-        }
-        let expires_ms = now + ENROLLMENT_TTL_MS;
-        let row = EnrollmentRow {
-            account_id: account,
-            device_id: req.device_id.0,
-            dkem_public: req.dkem_public.0.clone(),
-            dsig_public: req.dsig_public.0.clone(),
-            client_id: req.client_id.clone(),
-            namespace: req.namespace.clone(),
-            requested_key: key_choice_str(req.requested_key).to_string(),
-            device_label: req.device_label.clone(),
-            code: code2.clone(),
-            status: "pending".into(),
-            created_ms: now,
-            expires_ms,
-        };
-        tables::enrollment::T.put(tx, &tables::enrollment::key(&eid), &row)?;
-        tables::enrollment_by_account::T.put(
-            tx,
-            &tables::enrollment_by_account::key(&account, &eid),
-            &tables::Empty {},
-        )?;
-        Ok::<_, ApiError>((account, expires_ms))
-    })
-    .await?;
-    state
-        .apply_effects(vec![Effect::notify(
-            account,
-            NotifyKind::EnrollmentRequested,
-            enrollment_id.clone(),
-        )])
-        .await;
+    let (account, expires_ms) = state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            let (account, _) = bound_active(tx, &id)?;
+            let chain = st
+                .chains
+                .load(tx, &account)?
+                .ok_or_else(ApiError::not_found)?;
+            if chain.device_current(&req.device_id) {
+                return Err(ApiError::invalid("the device is already enrolled"));
+            }
+            let expires_ms = now + ENROLLMENT_TTL_MS;
+            let row = EnrollmentRow {
+                account_id: account,
+                device_id: req.device_id.0,
+                dkem_public: req.dkem_public.0.clone(),
+                dsig_public: req.dsig_public.0.clone(),
+                client_id: req.client_id.clone(),
+                namespace: req.namespace.clone(),
+                requested_key: key_choice_str(req.requested_key).to_string(),
+                device_label: req.device_label.clone(),
+                code: code2.clone(),
+                status: "pending".into(),
+                created_ms: now,
+                expires_ms,
+            };
+            tables::enrollment::T.put(tx, &tables::enrollment::key(&eid), &row)?;
+            tables::enrollment_by_account::T.put(
+                tx,
+                &tables::enrollment_by_account::key(&account, &eid),
+                &tables::Empty {},
+            )?;
+            Ok::<_, ApiError>((
+                (account, expires_ms),
+                vec![Effect::notify(
+                    account,
+                    NotifyKind::EnrollmentRequested,
+                    eid.clone(),
+                )],
+            ))
+        })
+        .await?;
     Ok(EnrollmentCreateResponse {
         enrollment_id,
         code,
@@ -801,10 +803,8 @@ pub async fn enrollment_decline(state: &AppState, ctx: &SessionCtx, eid: String)
 
 /// `POST /v1/recovery/master-blob`: notifies the account's devices and its email.
 pub async fn recovery_blob(state: &AppState, id: &VerifiedIdentity) -> ApiResult<MasterBlob> {
-    let st = state.clone();
     let id2 = id.clone();
     let (account, row) = run_read(state.meta.clone(), move |tx| bound_active(tx, &id2)).await?;
-    let _ = st;
     state
         .limits()
         .check(
@@ -822,7 +822,13 @@ pub async fn recovery_blob(state: &AppState, id: &VerifiedIdentity) -> ApiResult
         let at = crate::ids::format_time(now);
         effects.push(Effect::Mail(messages::master_blob_fetched(&to, &at)));
     }
-    state.apply_effects(effects).await;
+    if state.cfg.cluster {
+        state
+            .write_effects(move |_| Ok::<_, ApiError>(((), effects.clone())))
+            .await?;
+    } else {
+        state.apply_effects(effects).await;
+    }
     Ok(MasterBlob {
         blob: B64(row.master_blob),
         updated_at: wire_time(row.master_blob_updated_ms),
@@ -870,35 +876,33 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
         )
         .await?;
     let id2 = id.clone();
-    let (requested, effective, started, email) = run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        let (a, mut row) = bound_active(tx, &id2)?;
-        if a != account {
-            return Err(ApiError::not_found());
-        }
-        if let (Some(r), Some(e)) = (row.reset_requested_ms, row.reset_effective_ms) {
-            return Ok((r, e, false, verified_email(&row)));
-        }
-        row.reset_requested_ms = Some(now);
-        row.reset_effective_ms = Some(now + RESET_DELAY_MS);
-        tables::account::T.put(tx, &tables::account::key(&account), &row)?;
-        Ok((now, now + RESET_DELAY_MS, true, verified_email(&row)))
-    })
-    .await?;
-    if started {
-        let mut effects = vec![Effect::notify(
-            account,
-            NotifyKind::ResetStarted,
-            hex::encode(account),
-        )];
-        if let Some(to) = email {
-            effects.push(Effect::Mail(messages::reset_started(
-                &to,
-                &crate::ids::format_time(effective),
-            )));
-        }
-        state.apply_effects(effects).await;
-    }
+    let (requested, effective) = state
+        .write_effects(move |tx| {
+            let now = st.now_ms();
+            let (a, mut row) = bound_active(tx, &id2)?;
+            if a != account {
+                return Err(ApiError::not_found());
+            }
+            if let (Some(r), Some(e)) = (row.reset_requested_ms, row.reset_effective_ms) {
+                return Ok(((r, e), vec![]));
+            }
+            row.reset_requested_ms = Some(now);
+            row.reset_effective_ms = Some(now + RESET_DELAY_MS);
+            tables::account::T.put(tx, &tables::account::key(&account), &row)?;
+            let mut effects = vec![Effect::notify(
+                account,
+                NotifyKind::ResetStarted,
+                hex::encode(account),
+            )];
+            if let Some(to) = verified_email(&row) {
+                effects.push(Effect::Mail(messages::reset_started(
+                    &to,
+                    &crate::ids::format_time(now + RESET_DELAY_MS),
+                )));
+            }
+            Ok(((now, now + RESET_DELAY_MS), effects))
+        })
+        .await?;
     Ok(ResetResponse {
         requested_at: wire_time(requested),
         effective_at: wire_time(effective),
@@ -1059,12 +1063,13 @@ pub async fn run_resets(state: &AppState) -> ApiResult<u64> {
             let mut is_reset = row.status == AccountStatus::Reset;
             if row.status == AccountStatus::Active && eff <= now {
                 let st = state.clone();
-                let effects = run_write(state.meta.clone(), move |tx| {
-                    apply_reset(&st.chains, tx, &account, now)
-                })
-                .await?;
-                if let Some(e) = effects {
-                    state.apply_effects(e).await;
+                let reset = state
+                    .write_effects(move |tx| {
+                        let effects = apply_reset(&st.chains, tx, &account, now)?;
+                        Ok::<_, ApiError>((effects.is_some(), effects.unwrap_or_default()))
+                    })
+                    .await?;
+                if reset {
                     done += 1;
                     is_reset = true;
                 }
@@ -1109,16 +1114,17 @@ async fn delete_owned_spaces(state: &AppState, account: [u8; 32]) -> ApiResult<u
     for (root, tree) in roots {
         let _guard = state.hub.lock_spaces(&tree).await;
         let now = state.now_ms();
-        let changed = run_write(state.meta.clone(), move |tx| {
-            Ok::<_, ApiError>(mark_space_tree_deleted(tx, root, now)?)
-        })
-        .await?;
-        n += changed.len() as u64;
-        let effects = changed
-            .into_iter()
-            .map(|s| Effect::Space(s, SpaceEvent::Deleted))
-            .collect();
-        state.apply_effects(effects).await;
+        n += state
+            .write_effects(move |tx| {
+                let changed = mark_space_tree_deleted(tx, root, now)?;
+                let count = changed.len() as u64;
+                let effects = changed
+                    .into_iter()
+                    .map(|s| Effect::Space(s, SpaceEvent::Deleted))
+                    .collect();
+                Ok::<_, ApiError>((count, effects))
+            })
+            .await?;
     }
     Ok(n)
 }
