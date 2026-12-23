@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loopbackPort } from "./ports";
+import { loopbackPorts } from "./ports";
 
 function execute(program: string, args: string[], cwd: string, input?: string, failure = false) {
   const env = Object.fromEntries(
@@ -31,11 +31,7 @@ export async function createStack(native = false, testAdmin = false) {
   const service = resolve(process.env.DRIVE_SERVICE_BIN || "../target/release/fsync-service");
   const image = process.env.DRIVE_DEMO_IMAGE || "sync-host:local";
   if (!/^[a-z0-9._/-]+:[\w.-]+$/.test(image)) throw new Error("Use a locally built repository:tag");
-  const port = await loopbackPort();
-  const authPort = await loopbackPort();
-  const callbackPort = await loopbackPort();
-  if (new Set([port, authPort, callbackPort]).size !== 3)
-    throw new Error("Could not allocate distinct ports");
+  const [port, authPort, callbackPort] = await loopbackPorts(3);
   const origin = "http://127.0.0.1:" + port;
   const issuer = "http://127.0.0.1:" + authPort + "/dex";
   const project = "sync-recording-" + randomUUID();

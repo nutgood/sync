@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { button, field, add, bytes, createLink, edit, heading, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, Instance, register, test } from "./fixtures";
-import { loopbackPort } from "./ports";
+import { loopbackPorts } from "./ports";
 import { Provider } from "./oidc-provider";
 
 const bin = process.env.DRIVE_WEB_BIN;
@@ -14,9 +14,7 @@ test.skip(!bin, "Run ./drive.sh test for the separate Drive web server");
 
 async function split(provider?: Provider, privateAdmin=false) {
   const server = new Instance(["--api-only"]);
-  const app = "http://127.0.0.1:" + await loopbackPort();
-  const api = "http://127.0.0.1:" + await loopbackPort();
-  const notes = "http://127.0.0.1:" + await loopbackPort();
+  const [app, api, notes] = (await loopbackPorts(3)).map((port) => "http://127.0.0.1:" + port);
   const key = randomBytes(32).toString("hex");
   const secret = resolve(server.data, "operator");
   writeFileSync(secret, key + "\n", { mode: 0o600 });
