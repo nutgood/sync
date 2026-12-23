@@ -926,8 +926,15 @@ async fn live_cluster_realtime_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
     let (a, s) = person(&writer, "owner@example.org").await;
     let (b, bs) = person(&writer, "editor@example.org").await;
-    let mut sp = create(&writer, &a, &s, &[]).await;
+    // Register before creation. The outbox can deliver the owner's
+    // independent notification on either side of the HTTP response.
     let mut wa = Ws::login(&writer, &s).await;
+    let mut sp = create(&writer, &a, &s, &[]).await;
+    let Frame::Notify(note) = wa.recv().await.frame else {
+        panic!("missing local space notification")
+    };
+    assert_eq!(note.kind, "space_added");
+    assert_eq!(note.r#ref, sp.hex());
     let mut wb = Ws::login(&reader, &bs).await;
     let add = sp.add_member(record(&b, Role::Writer, false), &a, None);
     writer
@@ -944,7 +951,12 @@ async fn live_cluster_realtime_across_replicas() {
     assert_eq!(note.kind, "space_added");
     assert_eq!(note.r#ref, sp.hex());
     for w in [&mut wa, &mut wb] {
-        assert!(is_ack(&w.subscribe(1, &sp, 0, sp.len() - 1).await, 1));
+        let response = w.subscribe(1, &sp, 0, sp.len() - 1).await;
+        assert!(
+            is_ack(&response, 1),
+            "unexpected subscription response {:?}",
+            response.frame
+        );
     }
 
     // Both connections are number one on their own node. Suppress only
