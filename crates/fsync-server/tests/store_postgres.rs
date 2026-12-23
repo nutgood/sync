@@ -184,3 +184,31 @@ async fn postgresql_binary_keys_durability_rollback_and_contention() -> Result<(
     })
     .await
 }
+
+#[tokio::test]
+#[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+async fn serializable_read_does_not_wait_for_an_open_writer() {
+    let db = open().await;
+    let writer = db.clone();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    const K: &[u8] = b"postgres-uncommitted";
+    let job = tokio::task::spawn_blocking(move || {
+        let mut ready = Some(ready);
+        writer.write(&mut |tx| {
+            tx.put(MAP, K, b"pending")?;
+            ready.take().unwrap().send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(StoreError::Aborted)
+        })
+    });
+    started.await.unwrap();
+    let value = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_read::<_, StoreError, _>(db, |tx| tx.get(MAP, K)),
+    )
+    .await;
+    finish.send(()).unwrap();
+    assert!(matches!(job.await.unwrap(), Err(StoreError::Aborted)));
+    assert_eq!(value.expect("blocked behind writer").unwrap(), None);
+}

@@ -170,6 +170,22 @@ impl DatabaseConfig {
         if parsed.get_target_session_attrs() == TargetSessionAttrs::ReadOnly {
             return Err(failure("Sync requires a writable PostgreSQL primary"));
         }
+        // Bound the time spent talking to a vanished primary. An explicit
+        // DSN still takes precedence, including keepalives=0.
+        if parsed.get_tcp_user_timeout().is_none() {
+            parsed.tcp_user_timeout(Duration::from_secs(15));
+        }
+        if parsed.get_keepalives() {
+            if parsed.get_keepalives_idle() == PgConfig::new().get_keepalives_idle() {
+                parsed.keepalives_idle(Duration::from_secs(10));
+            }
+            if parsed.get_keepalives_interval().is_none() {
+                parsed.keepalives_interval(Duration::from_secs(3));
+            }
+            if parsed.get_keepalives_retries().is_none() {
+                parsed.keepalives_retries(3);
+            }
+        }
         let options = format!(
             "-c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000 {}",
             parsed.get_options().unwrap_or("")
@@ -306,14 +322,27 @@ impl PostgresStore {
             .map_err(|_| failure("PostgreSQL pool timed out"))
     }
 
+    pub(crate) fn verify_primary(&self) -> Result<()> {
+        let alive: bool = self.get()?.query_one(
+            "SELECT NOT (pg_is_in_recovery() OR current_setting('transaction_read_only')::boolean)",
+            &[],
+        ).map_err(db_error)?.get(0);
+        if alive {
+            Ok(())
+        } else {
+            Err(failure("pool has no writable primary"))
+        }
+    }
+
     fn execute(&self, read: bool, f: impl FnOnce(&mut PgTx<'_>) -> Result<()>) -> Result<()> {
         let mut conn = self.get()?;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::Serializable)
-            // Acquire a safe snapshot before invoking read callbacks. They
-            // execute once and never see a late serialization failure.
-            .deferrable(read)
+            // DEFERRABLE can delay every session lookup and readiness probe
+            // behind an unrelated writer. Retry a late serialization failure
+            // instead of waiting to acquire a "safe" snapshot.
+            .deferrable(false)
             .read_only(read)
             .start()
             .map_err(db_error)?;
@@ -391,7 +420,15 @@ impl MetaStore for PostgresStore {
     }
 
     fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
-        self.execute(true, |tx| f(tx))
+        for attempt in 0..=3 {
+            let result = self.execute(true, |tx| f(tx));
+            if !matches!(result, Err(StoreError::Conflict)) || attempt == 3 {
+                return result;
+            }
+            // Already on a blocking thread, with no pool connection held.
+            std::thread::sleep(super::write_backoff(attempt));
+        }
+        unreachable!()
     }
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
         self.execute(false, |tx| f(tx))
@@ -619,5 +656,36 @@ impl WriteTx for PgTx<'_> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_defaults_allow_fast_failover_and_respect_overrides() {
+        let config = |opts: &str| {
+            DatabaseConfig {
+                url: Some(format!("postgresql://localhost/sync{opts}")),
+                ..Default::default()
+            }
+            .connection()
+            .unwrap()
+            .0
+        };
+        let c = config("");
+        assert_eq!(c.get_tcp_user_timeout(), Some(&Duration::from_secs(15)));
+        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(10));
+        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(3)));
+        assert_eq!(c.get_keepalives_retries(), Some(3));
+        let c = config(
+            "?tcp_user_timeout=4000&keepalives_idle=20&keepalives_interval=9&keepalives_retries=6",
+        );
+        assert_eq!(c.get_tcp_user_timeout(), Some(&Duration::from_secs(4)));
+        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(20));
+        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(9)));
+        assert_eq!(c.get_keepalives_retries(), Some(6));
+        assert!(!config("?keepalives=0").get_keepalives());
     }
 }

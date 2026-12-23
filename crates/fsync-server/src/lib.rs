@@ -245,7 +245,7 @@ impl Server {
         )
         .with_graceful_shutdown(async move {
             shutdown.await;
-            state.coordination.disconnect();
+            state.coordination.stop();
         })
         .await
     }

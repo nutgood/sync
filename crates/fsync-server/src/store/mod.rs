@@ -386,8 +386,10 @@ pub trait MetaStore: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// One serializable read-only transaction (a consistent snapshot). If any operation
-    /// in it returned `Conflict`, returns `Conflict` whatever `f` returned.
+    /// One serializable read-only transaction (a consistent snapshot). A
+    /// backend may retry a serialization conflict with a fresh snapshot.
+    /// Only use the result after commit. Keep all callbacks free of side
+    /// effects, including on a successful attempt.
     fn read(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError>;
     /// One serializable read-write transaction. Commits iff `f` returns Ok and every
     /// operation in the transaction succeeded. If any operation returned `Conflict`, the
@@ -442,8 +444,8 @@ fn join_error(e: tokio::task::JoinError) -> StoreError {
     }
 }
 
-/// Runs `f` in one read transaction on a blocking thread (server.md S-3.3). A domain
-/// error from `f` ends the transaction and is returned as is.
+/// Runs `f` on a blocking thread (server.md S-3.3). PostgreSQL may retry a
+/// conflicting snapshot. A domain error ends the transaction and is returned as is.
 pub async fn run_read<T, E, F>(store: Arc<dyn MetaStore>, mut f: F) -> Result<T, E>
 where
     T: Send + 'static,

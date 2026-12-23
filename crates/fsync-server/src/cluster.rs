@@ -16,6 +16,7 @@ pub(crate) use events::enqueue;
 use std::future::poll_fn;
 
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) struct Coordination {
     pub(crate) required: bool,
     ready: AtomicBool,
+    stopping: AtomicBool,
+    probe: Arc<tokio::sync::Semaphore>,
     leader: AtomicBool,
     restart: watch::Sender<u64>,
     pid: std::sync::atomic::AtomicI32,
@@ -46,6 +49,8 @@ impl Coordination {
         Self {
             required,
             ready: AtomicBool::new(!required),
+            stopping: AtomicBool::new(false),
+            probe: Arc::new(tokio::sync::Semaphore::new(1)),
             leader: AtomicBool::new(false),
             restart: watch::channel(0).0,
             pid: std::sync::atomic::AtomicI32::new(0),
@@ -61,7 +66,12 @@ impl Coordination {
         self.restart.subscribe()
     }
 
-    pub(crate) fn disconnect(&self) {
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.disconnect();
+    }
+
+    fn disconnect(&self) {
         self.ready.store(false, Ordering::Release);
         self.leader.store(false, Ordering::Release);
         // A subscriber may have missed a session revocation or space update.
@@ -72,7 +82,8 @@ impl Coordination {
 
 impl AppState {
     pub fn serving(&self) -> bool {
-        self.coordination.ready.load(Ordering::Acquire)
+        !self.coordination.stopping.load(Ordering::Acquire)
+            && self.coordination.ready.load(Ordering::Acquire)
     }
 
     pub fn worker_leader(&self) -> bool {
@@ -132,6 +143,9 @@ async fn supervise(state: AppState, started: Startup) {
             delay = 1;
         }
         state.coordination.disconnect();
+        if state.coordination.stopping.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(started) = started.take() {
             let _ = started.send(result);
             return;
@@ -223,11 +237,38 @@ async fn participate(
         .map_err(disconnected)?;
     }
 
+    // The listener uses a dedicated connection. Also prove an ordinary
+    // checkout works after primary loss before returning to the load balancer.
+    // A timed-out driver call must not accumulate probes on every retry.
+    let permit = state
+        .coordination
+        .probe
+        .clone()
+        .try_acquire_owned()
+        .map_err(disconnected)?;
+    let meta = state.meta.clone();
+    timeout(
+        TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            meta.postgres()
+                .ok_or_else(|| disconnected(()))?
+                .verify_primary()
+                .map_err(disconnected)
+        }),
+    )
+    .await
+    .map_err(disconnected)?
+    .map_err(disconnected)??;
+
     let mut tick = interval(HEARTBEAT);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut workers = None;
     loop {
         tick.tick().await;
+        if state.coordination.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // Never acquire a second copy of a session-level lock. A worker
         // candidate tries again only if another replica held the lease.
         let candidate = state.cfg.workers.enabled && workers.is_none();
@@ -237,9 +278,7 @@ async fn participate(
                 "SELECT pg_backend_pid() = $1 AND NOT pg_is_in_recovery()
                  AND (NOT $3::bool OR (SELECT count(*) = 2 FROM pg_listening_channels() channel
                          WHERE channel IN ('fsync_events_v1', 'fsync_live_v1')))
-                 AND EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
-                    AND pid = $1 AND classid = 65109 AND objid = 2
-                    AND objsubid = 2 AND granted),
+                 ,
                 CASE WHEN $2::bool THEN pg_try_advisory_lock(65109, 3)
                      ELSE false END",
                 &[&pid, &candidate, &state.cfg.cluster],
