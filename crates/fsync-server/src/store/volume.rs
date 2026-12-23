@@ -146,6 +146,16 @@ pub(crate) fn empty(tx: &mut dyn ReadTx) -> Result<bool, StoreError> {
     Ok(true)
 }
 
+// The marker and its name must both survive a restart. The active name
+// can be visible even after an earlier attempt failed to sync the rename.
+fn sync_marker_dir(_dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    fs::File::open(_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(io)?;
+    Ok(())
+}
+
 /// Run on a blocking thread. Only the caller holding the data directory
 /// lock may request an import. The old database is never removed.
 pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<(), StoreError> {
@@ -164,7 +174,7 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
         if migrate {
             return Err(error("volume is already attached to PostgreSQL"));
         }
-        return Ok(());
+        return sync_marker_dir(dir);
     }
     let unfinished = marker(&pending)?;
     if let Some(id) = existing {
@@ -172,7 +182,7 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
             return Err(error(MISMATCH));
         }
         fs::rename(&pending, &active).map_err(io)?;
-        return Ok(());
+        return sync_marker_dir(dir);
     }
     let source = if migrate {
         if !cfg.meta_path().is_file() {
@@ -191,7 +201,15 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
         None
     };
     let id = match unfinished {
-        Some(id) => id,
+        Some(id) => {
+            // A prior writer may have stopped just before the flush.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&pending)
+                .and_then(|f| f.sync_all())
+                .map_err(io)?;
+            id
+        }
         None => {
             let id =
                 crate::ids::random_bytes::<32>().map_err(|_| error("cannot generate volume id"))?;
@@ -201,6 +219,7 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
             id.to_vec()
         }
     };
+    sync_marker_dir(dir)?;
     db.write(&mut |tx| {
         if !empty(tx)? {
             return Err(error("PostgreSQL destination must be empty"));
@@ -211,7 +230,7 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
         tx.put(Table::Host, ID, &id)
     })?;
     fs::rename(&pending, &active).map_err(io)?;
-    Ok(())
+    sync_marker_dir(dir)
 }
 
 /// Copy one stable snapshot into a single destination transaction. Keep

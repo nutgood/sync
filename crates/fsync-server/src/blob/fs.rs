@@ -85,7 +85,16 @@ fn not_found_as(e: std::io::Error) -> BlobError {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static FAIL_SYNC: PathBuf;
+}
+
 async fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_SYNC.try_with(|p| dir == p).unwrap_or(false) {
+        return Err(std::io::Error::other("directory flush failed"));
+    }
     #[cfg(unix)]
     {
         tokio::fs::File::open(dir).await?.sync_all().await
@@ -105,6 +114,16 @@ impl FsBlobStore {
     pub async fn open(root: impl Into<PathBuf>) -> Result<Self, BlobError> {
         let root = root.into();
         tokio::fs::create_dir_all(&root).await?;
+        // Persist the entry for the blob tree itself before publishing
+        // anything below it. A previous startup could have stopped here.
+        if let Some(parent) = root.parent() {
+            sync_dir(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })
+            .await?;
+        }
         let tmp = root.join(TMP_DIR);
         match tokio::fs::remove_dir_all(&tmp).await {
             Ok(()) => {}
@@ -172,9 +191,14 @@ impl FsBlobStore {
     async fn put_impl(&self, key: BlobKey, data: Bytes) -> Result<(), BlobError> {
         let final_path = self.path_of(&key);
         let want = data.len() as u64;
-        // Fast path: already stored.
+        // The contents are synced before rename. Seeing the final name
+        // cannot prove that the process which renamed it synced the entry.
         match Self::existing_len(&final_path).await? {
-            Some(have) if have == want => return Ok(()),
+            Some(have) if have == want => {
+                self.ensure_fanout(&key).await?;
+                sync_dir(final_path.parent().expect("blob has a fan-out directory")).await?;
+                return Ok(());
+            }
             Some(have) => return Err(Self::length_mismatch(&key, have, want)),
             None => {}
         }
@@ -220,14 +244,16 @@ impl FsBlobStore {
             .ok_or_else(|| std::io::Error::other("blob path has no parent"))?;
         self.ensure_fanout(key).await?;
         // A concurrent put of the same key may have finished meanwhile.
-        match Self::existing_len(final_path).await? {
-            Some(have) if have == want => return Ok(false),
+        let installed = match Self::existing_len(final_path).await? {
+            Some(have) if have == want => false,
             Some(have) => return Err(Self::length_mismatch(key, have, want)),
-            None => {}
-        }
-        tokio::fs::rename(tmp_path, final_path).await?;
+            None => {
+                tokio::fs::rename(tmp_path, final_path).await?;
+                true
+            }
+        };
         sync_dir(parent).await?;
-        Ok(true)
+        Ok(installed)
     }
 
     async fn get_range_impl(
@@ -450,7 +476,34 @@ mod tests {
         assert_eq!(b.len(key(10)).await.unwrap(), Some(1));
     }
 
-    /// Review fix: the fan-out directories created by a put are made durable (their
+    #[tokio::test]
+    async fn retry_after_rename_must_confirm_the_directory_entry() {
+        let (_d, s) = store().await;
+        let k = key(0x42);
+        let path = s.path_of(&k);
+        let bytes = Bytes::from_static(b"stored");
+        let parent = path.parent().unwrap().to_owned();
+        FAIL_SYNC
+            .scope(parent, async {
+                // The first failure is after rename. Both ways of discovering
+                // this file on a retry must also report the directory error.
+                assert!(s.put(k, bytes.clone()).await.is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert!(s.put(k, bytes.clone()).await.is_err());
+                let tmp = s.root.join(TMP_DIR).join("racing");
+                assert!(
+                    s.install(&k, &tmp, &path, bytes.len() as u64)
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+        let reopened = FsBlobStore::open(s.root.clone()).await.unwrap();
+        reopened.put(k, bytes).await.unwrap();
+        assert!(DurableDirs::is_set(&reopened.durable.level2, 0x42ab));
+    }
+
+    /// The fan-out directories created by a put are made durable (their
     /// parent is fsynced) before the object is installed, once per directory and process;
     /// directories created by someone else (another store instance) are synced too.
     #[tokio::test]

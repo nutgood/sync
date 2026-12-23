@@ -3148,8 +3148,10 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
   `<root>/xx` or `<root>/xx/yy` in a process, `FsBlobStore` creates the directory if needed
   and fsyncs its parent (also when it already existed, since a concurrent creator may not
   have synced yet), then remembers it in a per-store bitmap. The leaf directory is still
-  fsynced after every rename. A `put` that returned Ok therefore survives power loss even
-  when it created the fan-out directories.
+  synced after every rename and on duplicate uploads, including retries after
+  a failed directory sync. This relies on Unix directory sync and the storage
+  system honoring flushes. PostgreSQL volume markers are also flushed before
+  pairing and after activation.
 - **Session secrets in rows.** `PendingSessionRow.shared_secret` and
   `SessionRow.session_key` are `tables::SecretKey32`: encoded exactly like a `serde_bytes`
   `[u8; 32]` (CBOR byte string, format unchanged), `Debug` prints `<redacted>`, zeroized
