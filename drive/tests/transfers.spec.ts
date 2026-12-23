@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { unzipSync } from "fflate";
 import { writeFile } from "node:fs/promises";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 import { once } from "node:events";
@@ -235,4 +236,42 @@ test("small siblings share a pending upload with separate exports, and naming er
     await page.context().setOffline(false);
     await peer.close();
   }
+});
+
+test("a failed ZIP member leaves no partial archive and the next download succeeds in order",async({page,browser,drive})=>{
+  await register(page,drive.setup,"porch");
+  const peer=await browser.newPage();
+  const files=Array.from({length:13},(_,i)=>({
+    name:"item-"+String(i+1).padStart(2,"0")+".bin",mimeType:"application/octet-stream",
+    buffer:randomBytes(i===8 ? 300_123 : i*1234),
+  }));
+  try {
+    await inspectWorker(peer);
+    await pair(page,peer,drive.origin,"porch");
+    await field(page,"Select files to upload").setInputFiles(files);
+    await expect(open(peer,files.at(-1)!.name)).toBeVisible();
+    await peer.keyboard.press("Control+a");
+    const selected=button(peer,"Download selected");
+    await expect(selected).toBeVisible();
+    let downloads=0;
+    peer.on("download",()=>downloads++);
+    await peer.workers()[0].evaluate(()=>{
+      const host=Reflect.get(globalThis,"driveHost");
+      let members=0;
+      Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
+        if(op==="receive" && (args[0] as {remaining?:number}).remaining!==undefined && ++members===3)
+          throw new Error("Interrupted ZIP member");
+        return host(op,args);
+      });
+    });
+    await selected.click();
+    await expect(peer.getByRole("alert")).toContainText("Interrupted ZIP member");
+    expect(downloads).toBe(0);
+    await button(peer,"Dismiss error").click();
+    const zip=await bytes(peer,()=>selected.click());
+    const contents=unzipSync(zip.data);
+    expect(downloads).toBe(1);
+    expect(Object.keys(contents)).toEqual(files.map(file=>file.name));
+    for (const file of files) expect(file.buffer.equals(contents[file.name])).toBe(true);
+  } finally { await peer.close(); }
 });

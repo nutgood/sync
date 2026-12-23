@@ -249,11 +249,16 @@
   function save(items: Item[]) {
     const singleFile = items.length === 1 && (items[0].kind === "file" || items[0].kind === "document");
     void perform(singleFile ? items[0].name : "Preparing ZIP…",async () => {
-      saving = singleFile;
-      drive.downloadProgress = { done:0,total:singleFile ? items[0].size ?? 0 : 0 };
+      saving = true;
+      const total=items.every(item=>item.kind==="file" && item.size!==null)
+        ? items.reduce((sum,item)=>sum+item.size!,0) : 0;
+      drive.downloadProgress = {done:0,total};
       try {
         if (singleFile) await download(bridge,items[0]);
-        else await downloadZip(bridge,items,spaces);
+        else await downloadZip(bridge,items,spaces,(count,done)=>{
+          job=count+(count===1 ? " file in ZIP" : " files in ZIP");
+          drive.downloadProgress={done,total};
+        });
       } finally { saving=false; }
     });
   }

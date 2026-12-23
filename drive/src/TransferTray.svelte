@@ -57,7 +57,7 @@
           <strong class="single-line">{job}</strong>
         </div>
         {#if saving}
-          {@render amount(download, traffic.downRate ? readable(traffic.downRate)+"/s" : "Saving to device", "Preparing…")}
+          {@render amount(download, traffic.downRate ? readable(traffic.downRate)+"/s" : "Saving to device", download.done ? readable(download.done) : "Preparing…")}
         {/if}
       </div>
     {/if}

@@ -239,6 +239,7 @@ export type CallMap = {
   drafts: [None, Draft[]];
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
   read: [Target & { version?: Id; downloadSize?: number }, Blob];
+  readZip: [{items: (Target & {size:number})[]}, Blob[]];
   relocate: [Target & { parent: Id; name: string }, void];
   star: [Target & { on: boolean }, void];
   pin: [Target & { on: boolean }, PinInfo | null];
