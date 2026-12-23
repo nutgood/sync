@@ -224,6 +224,8 @@ pub(crate) struct Inner {
     pub cache_lru: RefCell<crate::objects::cache::Lru>,
     /// Explicit offline copies, independent of the evictable cache.
     pub pins: crate::pins::Pins,
+    /// In-flight data from opt-in streaming file uploads.
+    pub streaming: crate::objects::streaming::Queue,
     /// Current realtime subscriptions and their volatile live data (spec 6.6).
     pub live: crate::live::State,
     /// The share link this client was opened with (C-14.6), if any.
@@ -269,6 +271,7 @@ impl Inner {
             edges_checked: RefCell::new(Default::default()),
             cache_lru: RefCell::new(Default::default()),
             pins: crate::pins::Pins::default(),
+            streaming: crate::objects::streaming::Queue::default(),
             live: crate::live::State::default(),
             link: RefCell::new(None),
             ckpt_due: RefCell::new(HashMap::new()),

@@ -668,9 +668,12 @@ pub(crate) async fn run(inner: Rc<Inner>) -> Result<(), Error> {
     let mut backoff = Backoff::new();
     let r = {
         let main = run_loop(&inner, &mut wake_rx, &mut backoff);
-        let pins = crate::pins::run(&inner);
-        futures::pin_mut!(main, pins);
-        match select(main, pins).await {
+        let background = futures::future::join(
+            crate::pins::run(&inner),
+            crate::objects::streaming::run(&inner),
+        );
+        futures::pin_mut!(main, background);
+        match select(main, background).await {
             Either::Left((result, _)) => result,
             Either::Right(_) => Ok(()),
         }

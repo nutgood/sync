@@ -281,8 +281,8 @@ async fn save_job(
 
 // Bound the combined ciphertext held by outstanding requests to the old
 // single-request limit. Each group has its own reservation and retry state.
-const UPLOAD_WINDOW: usize = 4;
-const GROUP_BYTES: u64 = UPLOAD_REQUEST_MAX / UPLOAD_WINDOW as u64;
+pub(super) const UPLOAD_WINDOW: usize = 4;
+pub(super) const GROUP_BYTES: u64 = UPLOAD_REQUEST_MAX / UPLOAD_WINDOW as u64;
 
 /// Pair each group with the prefix that becomes durable once this group and
 /// all earlier groups are acknowledged. Do not reserve duplicate chunks twice,
@@ -328,8 +328,13 @@ async fn put_local_group(
     group: Vec<ChunkId>,
 ) -> Result<(), Error> {
     let mut owned = Vec::with_capacity(group.len());
-    for id in group {
-        owned.push((id, local_chunk(inner, &id).await?));
+    // Start independent IndexedDB reads together within this group's
+    // existing ciphertext budget. Keep the wire order deterministic.
+    let mut reads = futures::stream::iter(group)
+        .map(|id| async move { (id, local_chunk(inner, &id).await) })
+        .buffered(4);
+    while let Some((id, bytes)) = reads.next().await {
+        owned.push((id, bytes?));
     }
     let items: Vec<_> = owned
         .iter()
@@ -395,13 +400,24 @@ async fn upload_job(
     if job.edges_done {
         return Ok(());
     }
+    inner.streaming.settle(t.space, job.locality).await;
     let n = job.chunks.len();
     let mut retries = 0;
     loop {
         let start = (job.uploaded as usize).min(n);
         let ids: Vec<ChunkId> = job.chunks[start..].iter().map(|c| c.0).collect();
         let held = have(inner, t, &ids).await?;
-        let plan = Groups { next: start, held };
+        // A completed stream, retry or deduplicated file can have a large
+        // acknowledged prefix. Reflect it before the next slow PUT finishes.
+        let next = start
+            + job.chunks[start..]
+                .iter()
+                .take_while(|c| held.contains(&c.0))
+                .count();
+        if next > start {
+            save_job(inner, owner, job, next).await?;
+        }
+        let plan = Groups { next, held };
         send_groups(inner, owner, t, job, plan).await?;
         match register_edges(inner, t, &job.manifest_id, &job.edges, &job.edges_hash).await {
             Ok(()) => break,

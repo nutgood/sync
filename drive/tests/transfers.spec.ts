@@ -92,7 +92,8 @@ test("remaining bytes decrease on acknowledgement and the progress panel stays u
     await route.continue();
   });
   try {
-    await add(page,"Field survey.bin",randomBytes(24*1024*1024),"application/octet-stream");
+    // Fill the entire 32 MiB staging window and leave another group pending.
+    await add(page,"Field survey.bin",randomBytes(42*1024*1024),"application/octet-stream");
     const buttonProgress=button(page,"Show upload progress");
     await expect(buttonProgress).toContainText("remaining");
     const remaining=buttonProgress.locator(".info > span").first();
