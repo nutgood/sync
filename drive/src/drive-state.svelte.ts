@@ -46,6 +46,26 @@ export class DriveState {
     if (session.join) this.loc = {view:"shared",path:[]};
     this.pages = [this.loc];
 
+    // Refresh an idle folder as soon as the worker sees a change. During a
+    // burst, let each listing finish and keep one trailing refresh. Restarting
+    // a slow, paginated search on every event can starve it indefinitely.
+    let listing = false;
+    let dirty = false;
+    let nextRefresh = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      timer = undefined;
+      nextRefresh = performance.now() + 250;
+      this.changed();
+    };
+    const invalidate = () => {
+      if (listing) { dirty = true; return; }
+      if (timer !== undefined) return;
+      const delay = nextRefresh - performance.now();
+      if (delay > 0) timer = setTimeout(refresh, delay);
+      else refresh();
+    };
+
     const searchAll = $derived(!!this.query.trim() && !viewer);
     $effect(() => {
       void this.loc;
@@ -58,6 +78,11 @@ export class DriveState {
       const loc = this.loc;
       const all = searchAll;
       void this.tick;
+      // Navigation and explicit refreshes include all changes already seen.
+      clearTimeout(timer);
+      timer = undefined;
+      listing = true;
+      dirty = false;
       let cancelled = false;
       void (async () => {
         try {
@@ -79,6 +104,11 @@ export class DriveState {
           this.reading = "";
         } catch (err) {
           if (!cancelled) { this.reading = message(err); this.entries = undefined; }
+        } finally {
+          if (!cancelled) {
+            listing = false;
+            if (dirty) invalidate();
+          }
         }
       })();
       return () => { cancelled = true; };
@@ -94,12 +124,11 @@ export class DriveState {
     });
 
     onMount(() => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const off = bridge.on(e => {
         switch (e.type) {
           case "changed": case "invitations":
             if (e.type === "invitations") this.invitation = true;
-            timer ??= setTimeout(() => { timer = undefined; this.changed(); },250);
+            invalidate();
             break;
           case "paused": case "reauth": this.paused = true; break;
           case "resumed":
