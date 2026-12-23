@@ -91,6 +91,9 @@ test("two devices combine sparse mosaic edits and exchange an encrypted blob out
 
 test("the verified log pages forward without repeating earlier batches", async ({ page, drive }) => {
   await register(page, drive.setup, "rory");
+  // One selection of small files is a single signed batch. Create
+  // enough independent changes to exercise the next page as well.
+  for (let i = 0; i < 17; i++) await newFolder(page, "Folder " + i);
   const files = Array.from({ length:18 }, (_, i) => ({
     name:"Batch " + i + ".txt", mimeType:"text/plain", buffer:Buffer.from("event " + i),
   }));
@@ -104,6 +107,7 @@ test("the verified log pages forward without repeating earlier batches", async (
   const seq = await dialog(page).locator("summary .seq").allTextContents();
   expect(seq.length).toBeGreaterThanOrEqual(18);
   expect(new Set(seq).size).toBe(seq.length);
+  await expect(dialog(page).locator("summary .kinds").filter({hasText:/version × 18/i})).toHaveCount(1);
 });
 
 test("a reader can inspect a shared space but cannot publish, paint or upload a blob", async ({ page, drive, browser }) => {
