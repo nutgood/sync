@@ -17,6 +17,7 @@
 
 # Rust, browser builds and local test output
 /target/
+/dist/
 **/*.rs.bk
 /bench-data/
 /drive/node_modules/

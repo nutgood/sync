@@ -36,7 +36,7 @@ FSYNC_DATABASE_POOL_SIZE=12
 
 The proxy must preserve Host. Set `DRIVE_TRUST_PROXY=true` only if it overwrites the forwarded client IP header and is the only route to Drive. Restrict `/admin` and `/admin/*` at the proxy. Do not log authorization headers, request bodies or OIDC callback queries.
 
-The application image is built locally as `sync-host:local`. Set `SYNC_IMAGE` for a different tag. Pin an approved PostgreSQL 19 image with `SYNC_POSTGRES_IMAGE` if needed. For a routine application upgrade, back up first, update the checkout, run `docker compose up --build -d --wait` again and check **Instance** in the console. Use `docker compose down` to stop. **Do not run `down -v` on data you want to keep.**
+The [image guide](../images/README.md) covers prebuilt containers, signatures and split-host deployments. The application image is built locally as `sync-host:local`. Set `SYNC_IMAGE` for a different tag. Pin an approved PostgreSQL 19 image with `SYNC_POSTGRES_IMAGE` if needed. For a routine application upgrade, back up first, update the checkout, run `docker compose up --build -d --wait` again and check **Instance** in the console. Use `docker compose down` to stop. **Do not run `down -v` on data you want to keep.**
 
 ### OpenID Connect
 
