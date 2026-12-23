@@ -375,3 +375,63 @@ test("a pin, the newest download and a pending file survive eviction and an offl
     expect(saved).toEqual({text: "keep offline", pin: {direct: true, state: "ready"}, remaining: 0});
   } finally { await cleanup(); }
 });
+
+test("a broken upload survives restart and an interrupted download delivers every byte once", async ({devices}) => {
+  const {page, peer} = devices;
+  const {link, cleanup, reopen} = await openDevices(page, peer);
+  try {
+    const size = 32 * 1024 * 1024;
+    link.profile("home");
+    const before = link.up.bytes;
+    const upload = page.evaluate(async size => {
+      const data = new Uint8Array(size);
+      for (let i = 0; i < size; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
+      const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))];
+      const {write} = await window.example.space.put("/resume", new Blob([data]));
+      return {digest, write};
+    }, size);
+    await expect.poll(() => link.up.bytes - before, {timeout: 20_000, intervals: [20]}).toBeGreaterThan(1024 * 1024);
+    link.online(false);
+    const {digest, write} = await upload;
+    expect(link.up.bytes - before).toBeLessThan(size);
+    expect(write.bytes).toBe(size);
+    expect(await page.evaluate(async () => (await window.example.space.pending()).map(i => i.intent)))
+      .toContain(write.intent);
+    await page.evaluate(() => window.example.sync.close());
+
+    // Only reconnect the original replica. No second put, file picker, or
+    // application retry. The existing outbox owns the whole operation.
+    link.profile("local");
+    link.online(true);
+    await reopen(page);
+    await visible(peer, ["resume"], 45_000);
+    await expect.poll(() => page.evaluate(async () => (await window.example.space.pending()).length)).toBe(0);
+
+    // Lose all sockets after a verified prefix has reached the destination.
+    link.profile("mobile");
+    let dropped = false;
+    await peer.exposeFunction("interruptNetwork", () => {
+      if (dropped) return;
+      dropped = true;
+      link.online(false);
+      setTimeout(() => {
+        link.profile("local");
+        link.online(true);
+      }, 350);
+    });
+    const received = await peer.evaluate(async size => {
+      const output = new Uint8Array(size);
+      let offset = 0;
+      const written = await window.example.space.readTo("/resume", new WritableStream({
+        async write(data) {
+          output.set(data, offset);
+          if (!offset) await (window as typeof window & {interruptNetwork(): Promise<void>}).interruptNetwork();
+          offset += data.byteLength;
+        },
+      }));
+      return {written, offset, digest: [...new Uint8Array(await crypto.subtle.digest("SHA-256", output))]};
+    }, size);
+    expect(dropped).toBe(true);
+    expect(received).toEqual({written: size, offset: size, digest});
+  } finally { await cleanup(); }
+});
