@@ -695,7 +695,7 @@ where
     let mut retry = WriteRetry::default();
     loop {
         let st = Arc::clone(&store);
-        let turn = retry.enter().await;
+        let turn = retry.enter().await.map_err(E::from)?;
         let res = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let mut slot_err: Option<E> = None;

@@ -1006,3 +1006,67 @@ async fn deleted_child_does_not_freeze_parent_membership() {
         .await
         .expect(404, "not_found");
 }
+
+/// A slow transaction on a second pool holds the exact space the client
+/// needs. The retry budget applies to the whole operation, not each lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a dedicated FSYNC_TEST_DATABASE_URL_FILE"]
+async fn postgres_contended_space_returns_retry_after() {
+    use fsync_server::{
+        Config, DatabaseConfig,
+        store::{MetaStore, PostgresStore, StoreError, Table},
+        testing::TestOptions,
+    };
+    use std::time::{Duration, Instant};
+    let database = DatabaseConfig {
+        url_file: Some(
+            std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                .unwrap()
+                .into(),
+        ),
+        ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+        ..Default::default()
+    };
+    let h = H::start_with(TestOptions {
+        config: Some(Config {
+            database: database.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    let (account, session) = person(
+        &h,
+        &format!("{}@example.org", hex::encode(&common::rand32()[..8])),
+    )
+    .await;
+    let space = create(&h, &account, &session, &[]).await;
+    let path = format!("/v1/spaces/{}/log?after=0", space.hex());
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, unlock) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let other = PostgresStore::open(&database).unwrap();
+        let mut signal = Some(ready);
+        other
+            .write(&mut |tx| {
+                tx.prefetch_for_update(&mut std::iter::once((Table::Space, space.id.to_vec())))?;
+                signal.take().unwrap().send(()).unwrap();
+                let _ = unlock.recv_timeout(Duration::from_secs(12));
+                Ok::<_, StoreError>(())
+            })
+            .unwrap()
+    });
+    wait.await.unwrap();
+    let start = Instant::now();
+    let response = h.sget(&session, &path).await;
+    let elapsed = start.elapsed();
+    let _ = release.send(());
+    holder.await.unwrap();
+    response.expect(503, "unavailable");
+    assert_eq!(response.header("Retry-After").as_deref(), Some("1"));
+    assert!(
+        (Duration::from_secs(3)..Duration::from_secs(8)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    h.sget(&session, &path).await.ok();
+}

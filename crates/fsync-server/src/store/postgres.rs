@@ -401,7 +401,18 @@ impl PostgresStore {
         retry: &mut WriteRetry,
         f: impl FnOnce(&mut PgTx<'_>) -> Result<()>,
     ) -> Result<()> {
-        let mut conn = self.get()?;
+        let mut conn = if retry.contended() {
+            let started = std::time::Instant::now();
+            let checkout = self
+                .pool
+                .as_ref()
+                .expect("live pool")
+                .get_timeout(retry.remaining()?);
+            self.totals.checkout(started.elapsed(), checkout.is_ok());
+            checkout.map_err(|_| StoreError::Conflict)?
+        } else {
+            self.get()?
+        };
         let mut transaction = conn.store_transaction(read)?;
         let locks = if read {
             None

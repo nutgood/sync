@@ -149,6 +149,32 @@ impl Connection {
 }
 
 impl Transaction<'_> {
+    /// Only this pre-callback operation may turn a lock timeout into a
+    /// conflict. An unknown failure after mutations (especially COMMIT)
+    /// must not cause a replay. Set the remaining budget before taking
+    /// each lock. PostgreSQL interprets zero as no timeout.
+    pub fn prelock(&mut self, key: i64, write: bool, remaining: Duration) -> Result<()> {
+        let ms = remaining.as_millis().max(1).to_string();
+        let sql = "WITH prior AS MATERIALIZED (SELECT current_setting('lock_timeout') old),
+            budget AS MATERIALIZED (SELECT old, set_config('lock_timeout', $3, true) FROM prior),
+            acquired AS MATERIALIZED (SELECT old, CASE WHEN $2 THEN pg_advisory_xact_lock($1)
+                       ELSE pg_advisory_xact_lock_shared($1) END FROM budget)
+            SELECT set_config('lock_timeout', old, true) FROM acquired";
+        let (driver, client) = self.parts();
+        let query = driver.prepare(client, sql)?;
+        let acquired = driver.wait(IO, async {
+            match client.query_one(&query, &[&key, &write, &ms]).await {
+                Ok(_) => Ok(true),
+                Err(e) if e.code() == Some(&super::SqlState::LOCK_NOT_AVAILABLE) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        if !acquired {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
     pub fn commit(self) -> Result<()> {
         self.driver.wait(IO, self.transaction.commit())
     }

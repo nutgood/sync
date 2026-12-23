@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{KeyRange, Query, Result, StoreError, Table, Transaction};
@@ -35,6 +36,8 @@ use super::{KeyRange, Query, Result, StoreError, Table, Transaction};
 const NAMESPACE: i64 = 0x5359_0000_0000_0000;
 const MAX_PREFIXES: usize = 64;
 const PER_TABLE: usize = 32;
+// All retries share one queueing budget, including time in the local queue.
+const LOCK_BUDGET: Duration = Duration::from_secs(4);
 
 /// Hints carried across retries of exactly one callback. Only failed
 /// lock acquisitions add a hint. Never reuse them for another request.
@@ -42,16 +45,30 @@ const PER_TABLE: usize = 32;
 pub struct WriteRetry {
     needed: BTreeMap<i64, bool>,
     local: Option<Arc<Mutex<()>>>,
-    pub(super) local_wait: std::time::Duration,
+    pub(super) local_wait: Duration,
+    until: Option<Instant>,
 }
 
 impl WriteRetry {
-    pub(in crate::store) async fn enter(&mut self) -> Option<OwnedMutexGuard<()>> {
-        let lock = self.local.clone()?;
-        let start = std::time::Instant::now();
-        let guard = lock.lock_owned().await;
+    pub(super) fn remaining(&self) -> Result<Duration> {
+        self.until.map_or(Ok(LOCK_BUDGET), |until| {
+            until
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(StoreError::Conflict)
+        })
+    }
+
+    pub(in crate::store) async fn enter(&mut self) -> Result<Option<OwnedMutexGuard<()>>> {
+        let Some(lock) = self.local.clone() else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let guard = tokio::time::timeout(self.remaining()?, lock.lock_owned())
+            .await
+            .map_err(|_| StoreError::Conflict)?;
         self.local_wait = start.elapsed();
-        Some(guard)
+        Ok(Some(guard))
     }
 
     pub(super) fn contended(&self) -> bool {
@@ -73,6 +90,9 @@ impl Queues {
             return;
         };
         // The intent lock must precede all prefix locks in this table.
+        retry
+            .until
+            .get_or_insert_with(|| Instant::now() + LOCK_BUDGET);
         let root = key & !0xffff_ffff_i64;
         retry.needed.entry(root).or_insert(false);
         *retry.needed.entry(key).or_default() |= write;
@@ -168,17 +188,11 @@ impl Locks {
     pub fn start(tx: &mut Transaction<'_>, retry: &WriteRetry) -> Result<Self> {
         let mut locks = Self::default();
         if !retry.needed.is_empty() {
-            tx.batch_execute("SET LOCAL lock_timeout='4s'")?;
             // At most two keys per conflict (intent and prefix). All
             // blocking acquisitions use the same total order. An upgrade
             // during a callback always uses a try-lock, never a wait.
             for (&key, &write) in &retry.needed {
-                let sql = if write {
-                    "SELECT pg_advisory_xact_lock($1)"
-                } else {
-                    "SELECT pg_advisory_xact_lock_shared($1)"
-                };
-                tx.query_one(sql, &[&key])?;
+                tx.prelock(key, write, retry.remaining()?)?;
                 locks.held.insert(key, write);
             }
         }
