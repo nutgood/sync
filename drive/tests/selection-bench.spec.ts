@@ -1,0 +1,88 @@
+// Opt-in round trip for a selection of many small files. Use an isolated
+// pair per trial so a repeated name or a warm cache cannot satisfy it.
+import { randomBytes } from "node:crypto";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import type { Page } from "@playwright/test";
+import { unzipSync } from "fflate";
+import { button, field, pair } from "./actions";
+import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
+import { expect, Instance, register, test } from "./fixtures";
+
+const env = process.env;
+const enabled = env.DRIVE_SELECTION_BENCH === "1";
+const networks = (env.DRIVE_BENCH_NETWORKS || "local,fiber,home,remote,mobile").split(",") as Profile[];
+const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
+const count = 24;
+const size = 64_000;
+const timeout = 5 * 60_000;
+
+async function listed(page:Page, names:string[]) {
+  await page.waitForFunction(files => {
+    const labels = new Set([...document.querySelectorAll("button")].map(el=>el.getAttribute("aria-label")));
+    return files.every(n=>labels.has("Open " + n)) || !!document.querySelector('[role="alert"]');
+  },names,{timeout,polling:20});
+  await expect(page.getByRole("alert")).toHaveCount(0);
+}
+
+if (enabled && (!Number.isSafeInteger(repeat) || repeat<1 || repeat>100)) throw Error("Invalid trial count");
+for (const network of enabled ? networks : []) {
+  for (let trial=1;trial<=repeat;trial++) test("small files over "+network+" · "+trial,async({page,browser},info)=>{
+    test.setTimeout(2*timeout);
+    if (!Object.hasOwn(profiles,network)) throw Error("Unknown benchmark network");
+    const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
+    await mkdir(directory,{recursive:true});
+    const paths=Array.from({length:count},(_,i)=>join(directory,"selection-"+trial+"-"+i+".bin"));
+    for (const path of paths) {
+      try { await writeFile(path,randomBytes(size),{flag:"wx",mode:0o600}); }
+      catch(e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+    }
+    const names=paths.map(path=>basename(path));
+    const port=await availablePort();
+    const link=await relay(port);
+    const host=new Instance([],{DRIVE_PUBLIC_URL:link.origin});
+    host.origin="http://127.0.0.1:"+port;
+    const peer=await browser.newPage();
+    try {
+      await host.start(true,resolve(env.DRIVE_BENCH_WEB || "dist"));
+      await register(page,host.setup,"river");
+      await pair(page,peer,link.origin,"river");
+      link.profile(network);
+      const up=link.up.bytes;
+      const start=performance.now();
+      await field(page,"Select files to upload").setInputFiles(paths);
+      await listed(page,names);
+      const localMs=Math.round(performance.now()-start);
+      await listed(peer,names);
+      const uploadMs=Math.round(performance.now()-start);
+      const sent=link.up.bytes-up;
+      await peer.keyboard.press("Control+a");
+      await expect(button(peer,"Download selected")).toBeVisible();
+      const down=link.down.bytes;
+      const save=performance.now();
+      const [download]=await Promise.all([
+        peer.waitForEvent("download",{timeout}),button(peer,"Download selected").click(),
+      ]);
+      const path=await download.path();
+      const downloadMs=Math.round(performance.now()-save);
+      const received=link.down.bytes-down;
+      const contents=unzipSync(await readFile(path));
+      expect(Object.keys(contents).sort()).toEqual([...names].sort());
+      for (const file of paths) {
+        const expected=await readFile(file);
+        expect(expected.length).toBe(size);
+        expect(expected.equals(contents[basename(file)])).toBe(true);
+      }
+      await download.delete();
+      expect(sent).toBeGreaterThanOrEqual(size*count);
+      expect(received).toBeGreaterThanOrEqual(size*count);
+      const result=JSON.stringify({network,...profiles[network],trial,count,size,localMs,uploadMs,downloadMs,sent,received});
+      console.log("SELECTION",result);
+      if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
+    } finally {
+      link.close();
+      await peer.close();
+      await host.cleanup();
+    }
+  });
+}
