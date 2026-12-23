@@ -22,7 +22,9 @@ function encode(value: SqlParameter, buffers: Uint8Array[]) {
 
 function decode(value: Encoded, buffers: Uint8Array[]): SqlValue {
   if (value === null || typeof value !== "object") return value;
-  if ("buffer" in value) return buffers[value.buffer];
+  // The Rust result encoder appends fresh Uint8Array copies after the input
+  // bindings. It never returns a reference to a caller's shared buffer.
+  if ("buffer" in value) return buffers[value.buffer] as Uint8Array<ArrayBuffer>;
   if ("integer" in value) return BigInt(value.integer);
   return value.real === "inf" ? Infinity : value.real === "-inf" ? -Infinity : Number(value.real);
 }

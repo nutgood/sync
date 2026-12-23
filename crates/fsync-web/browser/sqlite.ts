@@ -1,9 +1,10 @@
 import type { Invoke } from "./connection";
 import type { Changes, Opened, Query, Requests, Schema, Snapshot } from "./sqlite-types";
 
-/** Unsafe 64-bit integers come back as bigint. BLOBs are never shortened. */
-export type SqlValue = number | bigint | string | null | Uint8Array;
-export type SqlParameter = SqlValue | boolean;
+/** Large integers come back as bigint. BLOBs are complete, unshared
+ * byte arrays, ready for file streams and Web Crypto without a copy. */
+export type SqlValue = number | bigint | string | null | Uint8Array<ArrayBuffer>;
+export type SqlParameter = SqlValue | boolean | Uint8Array;
 export type SqlQuery = Omit<Query, "rows"> & {rows: SqlValue[][]};
 type Commands = Omit<Requests, "run" | "historical"> & {
   run: [{handle: number; sql: string; params?: readonly SqlParameter[]; read: boolean},
