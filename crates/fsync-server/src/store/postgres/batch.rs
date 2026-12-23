@@ -12,7 +12,7 @@ const MAX_INLINE: usize = 4096;
 
 // Small requests use point predicates. PostgreSQL can prune partitions
 // before opening their indexes, including for mixed tables and binary keys.
-// Only four statement shapes per table. An out-of-bounds array subscript
+// Only four small statement shapes per table. An out-of-bounds array subscript
 // yields NULL and cannot match either non-null key component.
 const SMALL: usize = 8;
 
@@ -23,6 +23,11 @@ fn point(i: usize) -> String {
 fn probes(name: &str, n: usize, counter: bool) -> String {
     let value = if counter {
         "d.n"
+    } else if n <= 32 {
+        // A page this small can include medium-sized values such as
+        // account chains. Even 32 full entries total just 2 MiB, below
+        // the 8 MiB maximum of a regular 2048-entry fetch.
+        "CASE WHEN octet_length(d.v)<=65536 THEN d.v END"
     } else {
         "CASE WHEN octet_length(d.v)<=4096 THEN d.v END"
     };

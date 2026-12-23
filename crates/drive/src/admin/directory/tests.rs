@@ -54,7 +54,13 @@ impl MetaStore for Spy {
         self.db.stats()
     }
     fn read(&self, f: &mut ReadFn<'_>) -> DbResult<()> {
-        self.db.read(&mut |tx| f(&mut SpyTx { tx, log: &self.log }))
+        self.db.read(&mut |tx| {
+            f(&mut SpyTx {
+                tx,
+                log: &self.log,
+                chains: Default::default(),
+            })
+        })
     }
     fn write(&self, f: &mut WriteFn<'_>) -> DbResult<()> {
         self.db.write(f)
@@ -64,6 +70,7 @@ impl MetaStore for Spy {
 struct SpyTx<'a> {
     tx: &'a mut dyn ReadTx,
     log: &'a Log,
+    chains: std::collections::BTreeSet<Vec<u8>>,
 }
 impl SpyTx<'_> {
     fn count(&self, rows: usize) {
@@ -87,12 +94,19 @@ impl SpyTx<'_> {
 impl ReadTx for SpyTx<'_> {
     fn prefetch(&mut self, keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>) -> DbResult<()> {
         self.count(0);
-        self.tx.prefetch(keys)
+        // Track the current group even on SQLite where prefetch is a no-op.
+        let keys: Vec<_> = keys.collect();
+        self.chains = keys
+            .iter()
+            .filter(|(t, _)| *t == Table::ChainState)
+            .map(|(_, k)| k.clone())
+            .collect();
+        self.tx.prefetch(&mut keys.into_iter())
     }
     fn get(&mut self, t: Table, key: &[u8]) -> DbResult<Option<Vec<u8>>> {
-        // PostgreSQL has prefetched all small rows. Chains are too large.
+        // Estimate the number of query groups. Oversized values may require a separate lookup.
         self.log.rows.fetch_add(1, Ordering::SeqCst);
-        if t == Table::ChainState {
+        if t == Table::ChainState && !self.chains.remove(key) {
             self.log.requests.fetch_add(1, Ordering::SeqCst);
         }
         self.tx.get(t, key)
@@ -611,8 +625,8 @@ async fn inspecting_an_account_ignores_the_size_of_the_directory() {
     let large = host.log.take();
     assert_eq!(before, after);
     assert_eq!(large.2, 0, "read the account table in order");
-    // Neighboring usage counters may fill one page. Nothing else changes.
-    assert!(large.0 <= small.0 + 2 * 256, "{small:?} became {large:?}");
+    // An unrelated account must not add rows to any index probe.
+    assert!(large.0 <= small.0, "{small:?} became {large:?}");
     assert!(large.1 <= small.1 + 2, "{small:?} became {large:?}");
 }
 
@@ -640,6 +654,51 @@ async fn batches_do_not_query_each_service_or_device() {
     assert_eq!(view["services"].as_array().unwrap().len(), 200);
     let (_, requests, _) = host.log.take();
     assert!(requests < 60, "{requests} requests for 200 services");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sparse_services_batch_chains_and_resume_long_namespace_lists() {
+    let host = Host::new(DatabaseConfig::default()).await;
+    let chain = Chain::new();
+    host.write(move |tx| {
+        for n in 0..200 {
+            let owner = id(b'P', n);
+            account(tx, owner, &person(n));
+            let bot = id(b'M', n);
+            account(tx, bot, &machine(n, owner));
+            chain.put(tx, owner, &[(bot, "Archive", n % 2 == 0)]);
+            used(tx, bot, "org.drive", n as i64 + 1, 1);
+            // Account for the initial prefix chunk, one full follow-up page
+            // and a partial page on both usage indexes.
+            if n == 7 {
+                for i in 0..600 {
+                    used(tx, bot, &format!("org.demo{i}"), 2, 3);
+                }
+            }
+        }
+    })
+    .await;
+    host.log.take();
+    let users = host
+        .read(|tx, state| {
+            let ids: Vec<_> = (0..200).map(|n| id(b'M', n)).collect();
+            scan::view(tx, state, NOW, &ids)
+        })
+        .await;
+    assert_eq!(users.len(), 200);
+    for (n, user) in users.iter().enumerate() {
+        assert_eq!(user.name, "Archive");
+        assert_eq!(user.revoked, n % 2 == 0);
+        assert_eq!(user.stored, n as u64 + 1 + if n == 7 { 1200 } else { 0 });
+        assert_eq!(user.namespaces["org.drive"].reserved, 1);
+    }
+    assert_eq!(users[7].namespaces.len(), 601);
+    assert_eq!(users[7].namespaces["org.demo599"].reserved, 3);
+    let (_, requests, _) = host.log.take();
+    assert!(
+        requests < 100,
+        "{requests} query groups for 200 unrelated services"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -859,7 +918,7 @@ async fn measure<T>(host: &Host, label: &str, work: impl Future<Output = T>) -> 
     let took = started.elapsed();
     let grown = peak().saturating_sub(base) / 1024;
     let (rows, requests, _) = host.log.take();
-    eprintln!("{label:<34} {took:>10.1?} {grown:>6} MiB {rows:>9} rows {requests:>7} requests");
+    eprintln!("{label:<34} {took:>10.1?} {grown:>6} MiB {rows:>9} rows {requests:>7} read groups");
     result
 }
 

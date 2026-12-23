@@ -13,9 +13,6 @@ pub(super) const PAGE: usize = 512;
 /// Accounts sharing one batched index lookup, and keys for each of them.
 const GROUP: usize = 64;
 const PER_ACCOUNT: usize = 16;
-/// Chain snapshots hold several post-quantum public keys. Bound each page.
-const CHAIN_BYTES: usize = 2 << 20;
-const SAMPLE: usize = 8;
 /// Owned spaces remembered to skip a second lookup through the membership.
 const OWNED: usize = 16_384;
 
@@ -29,12 +26,6 @@ pub(super) enum Rows<'a> {
     Between(Option<Id>, Option<Id>),
     /// Only these accounts, in ascending order.
     Of(&'a [Id]),
-}
-
-fn account_of(key: &[u8]) -> DbResult<Id> {
-    key.get(..32)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| StoreError::Backend("invalid account index key".into()))
 }
 
 fn upper(end: &[u8]) -> Bound<&[u8]> {
@@ -91,24 +82,24 @@ fn between<T>(
     f(KeyRange::new(start, upper(&hi)))
 }
 
-/// Visit pages of index keys in ascending order per account.
-fn keys(
+enum Slice<'a> {
+    Keys(&'a [Vec<u8>]),
+    Range(KeyRange<'a>),
+}
+
+/// Read each selected prefix once. A short page contains all of its keys.
+/// Long prefixes resume from the key after their last match.
+fn grouped(
     tx: &mut dyn ReadTx,
     table: Table,
     rows: Rows<'_>,
-    mut visit: impl FnMut(&mut dyn ReadTx, &[Vec<u8>]) -> DbResult<()>,
+    mut visit: impl FnMut(&mut dyn ReadTx, Slice<'_>) -> DbResult<()>,
 ) -> DbResult<()> {
-    let mut follow = |tx: &mut dyn ReadTx, range: KeyRange<'_>| {
-        pages(
-            tx,
-            range,
-            |tx, r| tx.scan(table, r, PAGE, Dir::Asc),
-            |tx, page| visit(tx, &page.into_iter().map(|(k, _)| k).collect::<Vec<_>>()),
-        )
-    };
     let ids = match rows {
-        Rows::Between(after, last) => return between(after, last, |range| follow(tx, range)),
-        Rows::Of([id]) => return follow(tx, KeyRange::prefix(id, &mut Vec::new())),
+        Rows::Between(after, last) => {
+            return between(after, last, |range| visit(tx, Slice::Range(range)));
+        }
+        Rows::Of([id]) => return visit(tx, Slice::Range(KeyRange::prefix(id, &mut Vec::new()))),
         Rows::Of(ids) => ids,
     };
     for group in ids.chunks(GROUP) {
@@ -123,111 +114,55 @@ fn keys(
             batch.append(&mut page);
         }
         for page in batch.chunks(PAGE) {
-            visit(tx, page)?;
+            visit(tx, Slice::Keys(page))?;
         }
         for (prefix, last) in long {
             let mut end = Vec::new();
             let range = KeyRange::prefix(prefix, &mut end).with_start(Bound::Excluded(&last));
-            pages(
-                tx,
-                range,
-                |tx, r| tx.scan(table, r, PAGE, Dir::Asc),
-                |tx, page| visit(tx, &page.into_iter().map(|(k, _)| k).collect::<Vec<_>>()),
-            )?;
+            visit(tx, Slice::Range(range))?;
         }
     }
     Ok(())
 }
 
-/// Read the counters of sorted accounts. There is no batched prefix read for
-/// counters, but one page can answer several accounts. Grow pages while most
-/// rows are useful and shrink them on a sparse match. Never more requests
-/// than one per account and full page.
-fn counters(
+/// Visit pages of index keys in ascending order per account.
+fn keys(
     tx: &mut dyn ReadTx,
     table: Table,
-    ids: &[Id],
-    mut visit: impl FnMut(&[u8], i64) -> DbResult<()>,
+    rows: Rows<'_>,
+    mut visit: impl FnMut(&mut dyn ReadTx, &[Vec<u8>]) -> DbResult<()>,
 ) -> DbResult<()> {
-    let mut end = Vec::new();
-    if let Some(id) = ids.last() {
-        prefix_successor(id, &mut end);
-    }
-    let mut limit = PAGE / 2;
-    let mut next = 0;
-    let mut after = None::<Vec<u8>>;
-    while next < ids.len() {
-        let start = after
-            .as_deref()
-            .map_or(Bound::Included(&ids[next][..]), Bound::Excluded);
-        let page = tx.scan_counters(table, KeyRange::new(start, upper(&end)), limit, Dir::Asc)?;
-        let mut useful = 0;
-        for (key, n) in &page {
-            let id = account_of(key)?;
-            while ids.get(next).is_some_and(|n| *n < id) {
-                next += 1;
-            }
-            if ids.get(next) == Some(&id) {
-                useful += 1;
-                visit(key, *n)?;
-            }
-        }
-        if page.len() < limit {
-            break;
-        }
-        // The last account can have more rows.
-        after = page
-            .last()
-            .filter(|(key, _)| ids.get(next).is_some_and(|id| key.starts_with(id)))
-            .map(|(key, _)| key.clone());
-        limit = if useful * 2 >= page.len() {
-            (limit * 2).min(PAGE)
-        } else {
-            (limit / 4).max(16)
-        };
-    }
-    Ok(())
+    grouped(tx, table, rows, |tx, slice| match slice {
+        Slice::Keys(keys) => visit(tx, keys),
+        Slice::Range(range) => pages(
+            tx,
+            range,
+            |tx, r| tx.scan(table, r, PAGE, Dir::Asc),
+            |tx, page| visit(tx, &page.into_iter().map(|(k, _)| k).collect::<Vec<_>>()),
+        ),
+    })
 }
 
-/// Read the chain snapshots of sorted owners. They are too large to prefetch.
-/// Read ranges when at least half of a sample is needed. Account ids are
-/// uniformly distributed, so otherwise a range would mostly transfer chains
-/// of unrelated accounts, and a point read per owner is faster.
+/// Query only the requested owners, even when their neighbors have
+/// unusually large chains. Small prefetch pages bound the batch response.
+/// A snapshot over the prefetch limit still works via a single point read.
 fn chains(
     tx: &mut dyn ReadTx,
     owners: &[Id],
     mut visit: impl FnMut(&Id, &[u8]) -> DbResult<()>,
 ) -> DbResult<()> {
-    let mut end = Vec::new();
-    if let Some(id) = owners.last() {
-        prefix_successor(id, &mut end);
-    }
-    let mut limit = SAMPLE;
-    let mut next = 0;
-    while next < owners.len() {
-        let range = KeyRange::new(Bound::Included(&owners[next][..]), upper(&end));
-        let page = tx.scan_capped(Table::ChainState, range, limit, Dir::Asc, CHAIN_BYTES)?;
-        let Some((last, _)) = page.last() else {
-            return Ok(());
-        };
-        let last = account_of(last)?;
-        let mut useful = 0;
-        for (key, value) in &page {
-            let id = account_of(key)?;
-            if owners.binary_search(&id).is_ok() {
-                useful += 1;
-                visit(&id, value)?;
+    for group in owners.chunks(32) {
+        if group.len() > 1 {
+            tx.prefetch(
+                &mut group
+                    .iter()
+                    .map(|id| (Table::ChainState, t::chain_state::key(id))),
+            )?;
+        }
+        for id in group {
+            if let Some(value) = tx.get(Table::ChainState, &t::chain_state::key(id))? {
+                visit(id, &value)?;
             }
-        }
-        next = owners.partition_point(|id| *id <= last);
-        if useful * 2 < page.len() {
-            break;
-        }
-        limit = PAGE;
-    }
-    for id in &owners[next..] {
-        if let Some(value) = tx.get(Table::ChainState, &t::chain_state::key(id))? {
-            visit(id, &value)?;
         }
     }
     Ok(())
@@ -512,17 +447,21 @@ impl<'a> Reader<'a> {
                 }
                 Ok(())
             };
-            match rows {
-                Rows::Between(after, last) => between(after, last, |range| {
-                    pages(
-                        tx,
-                        range,
-                        |tx, r| tx.scan_counters(table, r, PAGE, Dir::Asc),
-                        |_, page| page.iter().try_for_each(|(key, n)| add(key, *n)),
-                    )
-                })?,
-                Rows::Of(ids) => counters(tx, table, ids, &mut add)?,
-            }
+            grouped(tx, table, rows, |tx, slice| match slice {
+                Slice::Range(range) => pages(
+                    tx,
+                    range,
+                    |tx, r| tx.scan_counters(table, r, PAGE, Dir::Asc),
+                    |_, page| page.iter().try_for_each(|(key, n)| add(key, *n)),
+                ),
+                Slice::Keys(batch) => {
+                    tx.prefetch(&mut batch.iter().map(|key| (table, key.clone())))?;
+                    for key in batch {
+                        add(key, tx.counter(table, key)?)?;
+                    }
+                    Ok(())
+                }
+            })?;
         }
         self.policies(tx)?;
         for user in users.values_mut() {

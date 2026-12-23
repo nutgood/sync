@@ -687,15 +687,18 @@ async fn overlapping_readers_in_writers_cannot_starve_a_commit() {
 #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
 async fn point_batches_preserve_input_order_absence_and_large_values() -> Result<(), StoreError> {
     let db = open().await;
-    let keys: Vec<_> = (0u8..16)
+    fn width(i: usize) -> usize {
+        [4096, 5000, 65536, 65537][i % 4]
+    }
+    let keys: Vec<_> = (0u8..33)
         .map(|i| [&[i.wrapping_mul(17)][..], b"point-batch", &[0, 0xff]].concat())
         .collect();
-    for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16] {
+    for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 33] {
         let keys = keys[..n].to_vec();
         let seed = keys.clone();
         run_write::<_, StoreError, _>(db.clone(), move |tx| {
             for (i, k) in seed.iter().enumerate() {
-                tx.put(MAP, k, &vec![i as u8; if i % 2 == 0 { 5000 } else { 4096 }])?;
+                tx.put(MAP, k, &vec![i as u8; width(i)])?;
                 tx.add(COUNTER, k, -(i as i64) - 1)?;
                 tx.put(Table::Transient, k, b"")?;
             }
@@ -716,10 +719,7 @@ async fn point_batches_preserve_input_order_absence_and_large_values() -> Result
             tx.prefetch_for_update(&mut ks())?;
             tx.prefetch(&mut ks().chain(ks()))?;
             for (i, k) in verify.iter().enumerate() {
-                assert_eq!(
-                    tx.get(MAP, k)?,
-                    Some(vec![i as u8; if i % 2 == 0 { 5000 } else { 4096 }])
-                );
+                assert_eq!(tx.get(MAP, k)?, Some(vec![i as u8; width(i)]));
                 assert_eq!(tx.counter(COUNTER, k)?, -(i as i64) - 1);
                 assert_eq!(tx.get(Table::Transient, k)?, Some(vec![]));
                 for t in [MAP, COUNTER, Table::Transient] {
