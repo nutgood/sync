@@ -444,9 +444,14 @@ pub(super) async fn summary(State(admin): State<Service>, Query(filter): Query<F
         .iter()
         .map(|p| json!({"name":p.name,"quota":p.quota_bytes()}))
         .collect::<Vec<_>>();
+    // Keep credential paths, role ARNs, endpoint URLs and the rest of S3Config private.
+    let objects = cfg.s3.as_ref().map(|s| {
+        json!({"bucket":s.bucket,"prefix":s.prefix,"region":s.region,
+            "auth":s.auth,"maxRequests":s.max_requests})
+    });
     Ok(Json(json!({
         "at":view.at, "totals":view.totals(),"namespaces":view.namespaces,"largest":largest,"audit":audit,
-        "host":{"apps":admin.apps,"requireNfs":cfg.require_nfs,"login":admin.login,"adminLogin":{"key":admin.key.is_some(),"oidc":admin.oidc.as_ref().map(sso::Policy::details)},"origin":cfg.public_url,"backend":if cfg.database.enabled(){"PostgreSQL"}else{"SQLite"},
+        "host":{"apps":admin.apps,"requireNfs":cfg.require_nfs,"objects":objects,"login":admin.login,"adminLogin":{"key":admin.key.is_some(),"oidc":admin.oidc.as_ref().map(sso::Policy::details)},"origin":cfg.public_url,"backend":if cfg.database.enabled(){"PostgreSQL"}else{"SQLite"},
             "pool":cfg.database.enabled().then_some(cfg.database.pool_size),"version":env!("CARGO_PKG_VERSION"),
             "connections":admin.state.hub.connection_count(),"started":admin.started,
             "workers":cfg.workers.enabled,"plans":plans,"defaultQuota":cfg.plans.default_plan().and_then(|p|p.quota_bytes()),

@@ -2,9 +2,9 @@
 // It discards both local scratch directories to prove that a fresh process
 // and browser can recover encrypted files from remote storage alone.
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { add, button, bytes, createLink, sync } from "./actions";
+import { add, button, bytes, createLink, field, heading, screenshot, sync } from "./actions";
 import { expect, Instance, register, test } from "./fixtures";
 
 test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ page, browser, request }) => {
@@ -18,6 +18,10 @@ test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ p
   const first = new Instance([], env);
   const next = new Instance([], env);
   try {
+    const operator = randomBytes(32).toString("hex");
+    const file = join(first.data, "operator");
+    writeFileSync(file, operator, { mode: 0o600 });
+    first.environment = { ...env, FSYNC_ADMIN_TOKEN_FILE: file };
     await first.start();
     await register(page, first.setup);
     const original = randomBytes(5 * 1024 * 1024 + 137);
@@ -28,6 +32,23 @@ test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ p
     expect(existsSync(join(first.data, "blobs"))).toBe(false);
     expect(existsSync(join(first.data, "meta.sqlite3"))).toBe(false);
     await page.close();
+
+    const admin = await browser.newPage();
+    await admin.goto(first.origin + "/admin/");
+    await field(admin, "Administrator key").fill(operator);
+    await button(admin, "Sign in to admin").click();
+    await expect(heading(admin, "Overview")).toBeVisible();
+    const storage = admin.waitForResponse(r => r.url().endsWith("/admin/api/storage"));
+    await admin.getByRole("navigation").getByRole("link", { name: "Instance" }).click();
+    const sample = await (await storage).json();
+    expect(sample.volume).toBeNull();
+    expect(sample.cleanup).toHaveProperty("next");
+    await expect(heading(admin, "Object storage")).toBeVisible();
+    await expect(admin.getByText(env.FSYNC_S3_BUCKET + "/" + env.FSYNC_S3_PREFIX)).toBeVisible();
+    await expect(heading(admin, "File volume")).toHaveCount(0);
+    await expect(admin.getByText("Writable")).toBeVisible();
+    await screenshot(admin, "object-storage");
+    await admin.close();
     await first.cleanup();
 
     next.origin = first.origin;

@@ -273,12 +273,36 @@ async fn storage(State(admin): State<Service>) -> Reply {
     let sample = tokio::task::spawn_blocking(move || {
         // Keep the permit until the blocking work finishes, even on timeout.
         let _permit = permit;
-        let volume = fs4::statvfs(admin.state.cfg.blobs_dir())
-            .ok()
-            .filter(|v| v.total_space() > 0)
-            .map(|v| json!({"total":v.total_space(),"available":v.available_space()}));
+        let state = &admin.state;
+        let mut cleanup = None;
+        let volume = if state.cfg.s3.is_some() {
+            use fsync_server::store::{Dir, KeyRange, tables::object_reap};
+            let mut next = None;
+            // The key starts with the deadline. Avoid a count or a bucket listing.
+            if state
+                .meta
+                .read(&mut |tx| {
+                    let keys = object_reap::T.scan_keys(tx, KeyRange::all(), 1, Dir::Asc)?;
+                    next = keys
+                        .first()
+                        .map(|key| object_reap::decode_key(key))
+                        .transpose()?
+                        .map(|row| row.after_ms);
+                    Ok(())
+                })
+                .is_ok()
+            {
+                cleanup = Some(json!({"next":next}));
+            }
+            None
+        } else {
+            fs4::statvfs(state.cfg.blobs_dir())
+                .ok()
+                .filter(|v| v.total_space() > 0)
+                .map(|v| json!({"total":v.total_space(),"available":v.available_space()}))
+        };
         let database = admin.state.meta.stats().ok().flatten();
-        Json(json!({"database":database, "volume":volume, "at":admin.state.now_ms()}))
+        Json(json!({"database":database, "volume":volume, "cleanup":cleanup, "at":state.now_ms()}))
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), sample)
         .await

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Database, HardDrive, HeartPulse, ShieldCheck, AppWindow } from "@lucide/svelte";
+  import { Database, HardDrive, HeartPulse, ShieldCheck, AppWindow, Cloud } from "@lucide/svelte";
   import { binarySize } from "../common";
   import { percent, timestamp, type AdminApi, type Operator, type StorageSample, type Summary } from "./api";
 
@@ -10,6 +10,8 @@
   let sample=$state.raw<StorageSample | null>();
   const db=$derived(sample?.database);
   const volume=$derived(sample?.volume);
+  const objects=$derived(host.objects);
+  const identity={files:"Credential files","web-identity":"Workload identity",instance:"Instance role"};
   const free=$derived(volume ? percent(volume.available,volume.total) : 0);
 
   async function check(path:string) {
@@ -64,6 +66,29 @@
       <p class="op-empty">{sample===undefined?"Checking database…":"Database details unavailable. Refresh to retry."}</p>
     {/if}
   </section>
+  {#if objects}
+  <section class="op-panel" aria-label="Object storage">
+    <div class="op-panel-head">
+      <h2><Cloud size={19}/>Object storage</h2>
+      <span>S3 · {objects.region}</span>
+    </div>
+    <div class="measure">
+      <div class="op-number">{binarySize(summary.totals.stored)} <span>across accounts</span></div>
+      <p class="bucket"><bdi>{objects.bucket}/{objects.prefix}</bdi></p>
+    </div>
+    <dl class="op-details">
+      <div><dt>Authentication</dt><dd>{identity[objects.auth]}</dd></div>
+      <div><dt>Concurrent requests</dt><dd>{objects.maxRequests} per process</dd></div>
+      <div><dt>Earliest cleanup</dt><dd>
+        {#if sample===undefined}Checking…
+        {:else if !sample?.cleanup}Unavailable
+        {:else if sample.cleanup.next===null}Queue empty
+        {:else}{timestamp(sample.cleanup.next)}{sample.cleanup.next<=sample.at?" · Due":""}
+        {/if}
+      </dd></div>
+    </dl>
+  </section>
+  {:else}
   <section class="op-panel" aria-label="File volume">
     <div class="op-panel-head">
       <h2><HardDrive size={19}/>File volume</h2>
@@ -83,6 +108,7 @@
       <p class="op-empty">{sample===undefined?"Checking volume…":"Volume details unavailable. Refresh to retry."}</p>
     {/if}
   </section>
+  {/if}
 </div>
 <section class="op-panel browsers" aria-label="Browser apps">
   <div class="op-panel-head"><h2><AppWindow size={19}/>Browser apps</h2><span>{host.apps.length} trusted {host.apps.length===1?"origin":"origins"}</span></div>
@@ -138,6 +164,7 @@
   .checked { flex:none; font-size:12px; color:var(--muted) }
   .measure { position:relative; min-height:98px; padding:16px 22px 17px }
   .measure p { font-size:12px; line-height:1.55; color:var(--muted) }
+  .bucket { overflow-wrap:anywhere; font-family:ui-monospace,monospace }
   .measure .op-number { margin:0 0 4px; overflow-wrap:anywhere }
   .measure .op-number span { font:500 14px Inter,system-ui,sans-serif; letter-spacing:0; color:var(--muted) }
   .measure progress { margin:0; position:absolute; bottom:0; width:calc(100% - 44px) }

@@ -43,12 +43,14 @@ export interface Host {
   login:import("../oidc").LoginOptions;
   apps:{origin:string;clientId:string;callback:string}[];
   requireNfs:boolean;
+  objects:{bucket:string;prefix:string;region:string;auth:"files"|"web-identity"|"instance";maxRequests:number}|null;
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
   workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
 }
 export interface StorageSample {
   at:number;
   volume:{total:number; available:number}|null;
+  cleanup:{next:number|null}|null;
   database:
     | {kind:"sqlite"; version:string; bytes:number}
     | {kind:"postgres"; version:string; bytes:number|null; writable:boolean; tls:string|null;
