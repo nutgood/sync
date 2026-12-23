@@ -1,7 +1,7 @@
 //! Sessions (client.md C-7): opening (C-7.1), request MACs and timestamps (C-7.2), refresh
 //! (C-7.3), and the realtime handshake MAC (C-7.4, see `api::realtime`).
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use fsync_crypto::device::DeviceKeys;
@@ -17,6 +17,7 @@ use fsync_proto::api::{
 use fsync_proto::codec::from_slice;
 use fsync_proto::ids::{AccountId, DeviceId};
 use fsync_proto::json::B64;
+use futures::future::{FutureExt, LocalBoxFuture, WeakShared};
 
 use crate::api::{Api, Auth, Req};
 use crate::config::SESSION_REFRESH_MARGIN_MS;
@@ -121,13 +122,16 @@ pub(crate) fn needs_refresh(opened_ms: u64, expires_ms: u64, now_ms: u64) -> boo
     now_ms >= expires_ms.saturating_sub(margin)
 }
 
+type Refresh = LocalBoxFuture<'static, Result<Rc<Session>, Error>>;
+
 /// Owns the current session; opens a new one when needed (C-7.1, C-7.3).
 pub(crate) struct SessionManager {
     host: Host,
     db: Db,
     current: RefCell<Option<Rc<Session>>>,
-    loaded: core::cell::Cell<bool>,
-    lock: futures::lock::Mutex<()>,
+    loaded: Cell<bool>,
+    refreshing: RefCell<Option<WeakShared<Refresh>>>,
+    generation: Cell<u64>,
     creds: RefCell<Option<Rc<Creds>>>,
 }
 
@@ -137,14 +141,16 @@ impl SessionManager {
             host,
             db,
             current: RefCell::new(None),
-            loaded: core::cell::Cell::new(false),
-            lock: futures::lock::Mutex::new(()),
+            loaded: Cell::new(false),
+            refreshing: RefCell::new(None),
+            generation: Cell::new(0),
             creds: RefCell::new(None),
         }
     }
 
     /// Sets (or clears) the identity sessions are opened for.
     pub(crate) fn set_creds(&self, c: Option<Rc<Creds>>) {
+        self.detach();
         *self.creds.borrow_mut() = c;
         *self.current.borrow_mut() = None;
         self.loaded.set(false);
@@ -160,6 +166,30 @@ impl SessionManager {
         self.loaded.set(true);
     }
 
+    /// A late reply to a long poll must not clear a newer session.
+    pub(crate) fn rejected(&self, session: &Rc<Session>) {
+        if self
+            .current
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| Rc::ptr_eq(s, session))
+        {
+            self.invalidate();
+        }
+    }
+
+    fn detach(&self) {
+        self.refreshing.borrow_mut().take();
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    fn check_generation(&self, generation: u64) -> Result<(), Error> {
+        if self.generation.get() != generation {
+            return Err(crate::HostError::Cancelled.into());
+        }
+        Ok(())
+    }
+
     /// A valid session, opening one if there is none or it is due for refresh.
     pub(crate) async fn current(&self, api: &Api) -> Result<Rc<Session>, Error> {
         let now = self.host.now_ms();
@@ -168,36 +198,74 @@ impl SessionManager {
         {
             return Ok(s);
         }
-        let _g = self.lock.lock().await;
-        let now = self.host.now_ms();
-        if let Some(s) = self.current.borrow().clone()
-            && !s.needs_refresh(now)
-        {
-            return Ok(s);
-        }
-        if !self.loaded.get() {
+        self.refresh(api, false).await
+    }
+
+    /// A long poll or a speculative read may be left unpolled while
+    /// another request is served. Any waiter must be able to finish the
+    /// same refresh. A weak reference lets the last caller cancel the
+    /// request and avoids a cycle from the HTTP layer back to itself.
+    async fn refresh(&self, api: &Api, force: bool) -> Result<Rc<Session>, Error> {
+        let generation = self.generation.get();
+        let active = self
+            .refreshing
+            .borrow()
+            .as_ref()
+            .and_then(WeakShared::upgrade);
+        let work = if let Some(active) = active.filter(|f| f.peek().is_none()) {
+            active
+        } else {
+            let api = api.clone();
+            let work = async move { api.sessions.load_or_open(&api, force, generation).await }
+                .boxed_local()
+                .shared();
+            self.refreshing.replace(work.downgrade());
+            work
+        };
+        let result = work.await;
+        self.check_generation(generation)?;
+        result
+    }
+
+    async fn load_or_open(
+        &self,
+        api: &Api,
+        force: bool,
+        generation: u64,
+    ) -> Result<Rc<Session>, Error> {
+        if !force && !self.loaded.get() {
+            let record = self.db.secret(secret_key::SESSION).await?;
+            self.check_generation(generation)?;
             self.loaded.set(true);
-            if let Some(rec) = self.db.secret(secret_key::SESSION).await? {
+            if let Some(rec) = record {
                 let s: SessionSecret = from_slice(&rec.data)
                     .map_err(|e| Error::Protocol(format!("stored session: {e}")))?;
                 let s = Rc::new(Session::from_secret(&s));
-                if !s.needs_refresh(now) {
+                if !s.needs_refresh(self.host.now_ms()) {
                     *self.current.borrow_mut() = Some(s.clone());
                     return Ok(s);
                 }
             }
         }
         let s = Rc::new(self.open(api).await?);
+        self.check_generation(generation)?;
+        let mut b = crate::host::WriteBatch::default();
+        put_secret(
+            &mut b,
+            secret_key::SESSION,
+            "session",
+            fsync_proto::codec::Encode::to_cbor(&s.to_secret()),
+        );
+        self.db.commit(b).await?;
+        self.check_generation(generation)?;
+        self.loaded.set(true);
         *self.current.borrow_mut() = Some(s.clone());
         Ok(s)
     }
 
     /// Forces a new session now (realtime re-HELLO before `expires`, C-7.4).
     pub(crate) async fn reopen(&self, api: &Api) -> Result<Rc<Session>, Error> {
-        let _g = self.lock.lock().await;
-        let s = Rc::new(self.open(api).await?);
-        *self.current.borrow_mut() = Some(s.clone());
-        Ok(s)
+        self.refresh(api, true).await
     }
 
     /// C-7.1.
@@ -304,15 +372,6 @@ impl SessionManager {
             };
             // Server time of the open, so the C-7.3 lifetime is `expires_at - opened`.
             s.opened_ms = s.server_now(now);
-            // Step 6.
-            let mut b = crate::host::WriteBatch::default();
-            put_secret(
-                &mut b,
-                secret_key::SESSION,
-                "session",
-                fsync_proto::codec::Encode::to_cbor(&s.to_secret()),
-            );
-            self.db.commit(b).await?;
             return Ok(s);
         }
     }
@@ -327,6 +386,7 @@ impl SessionManager {
     /// Ends the session (`DELETE /v1/sessions/current`) and forgets it.
     pub(crate) async fn sign_out(&self, api: &Api) -> Result<(), Error> {
         let r = api.session_delete().await;
+        self.detach();
         *self.current.borrow_mut() = None;
         let mut b = crate::host::WriteBatch::default();
         b.delete(table::SECRETS, secret_key::SESSION);
@@ -390,6 +450,85 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_work_can_complete_a_paused_refresh_and_ignore_a_late_rejection() {
+        use crate::testing::{TestIdTokens, config, flows};
+        use crate::{HostError, IdTokenSource, Sync};
+        use futures::{channel::oneshot, poll};
+        use pollster::block_on;
+
+        struct Paused {
+            tokens: TestIdTokens,
+            wait: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+            calls: Rc<Cell<usize>>,
+        }
+        impl IdTokenSource for Paused {
+            async fn id_token(&self, fresh: bool) -> Result<String, HostError> {
+                self.tokens.id_token(fresh).await
+            }
+            async fn session_id_token(&self) -> Result<Option<String>, HostError> {
+                self.calls.set(self.calls.get() + 1);
+                let wait = self.wait.take();
+                if let Some(rx) = wait {
+                    rx.await.map_err(|_| HostError::Cancelled)?;
+                }
+                self.tokens.session_id_token().await
+            }
+        }
+
+        let srv = flows::server();
+        let wait = Rc::new(RefCell::new(None));
+        let calls = Rc::new(Cell::new(0));
+        let host = Host::new(
+            srv.clone(),
+            crate::store::memory::MemoryStore::new(),
+            srv.clock.clone(),
+        )
+        .with_id_tokens(Paused {
+            tokens: TestIdTokens::new("refresh@example.org"),
+            wait: wait.clone(),
+            calls: calls.clone(),
+        });
+        let sync = block_on(Sync::open(config("test"), host)).unwrap();
+        flows::signed_up(&sync);
+        let api = &sync.inner.api;
+        let sessions = &api.sessions;
+        let old = block_on(sessions.current(api)).unwrap();
+        sessions.rejected(&old);
+        calls.set(0);
+        let (tx, rx) = oneshot::channel();
+        wait.replace(Some(rx));
+        block_on(async {
+            let mut paused = Box::pin(sessions.current(api));
+            assert!(poll!(&mut paused).is_pending());
+            tx.send(()).unwrap();
+            // A parked future (e.g. log polling) is not polled again
+            // until the foreground operation finishes.
+            let mut foreground = Box::pin(sessions.current(api));
+            // Each of the two fake HTTP exchanges yields once. Bound
+            // the wait without polling the original caller or a timer.
+            let current = (0..4)
+                .find_map(|_| foreground.as_mut().now_or_never())
+                .expect("another caller must be able to complete the refresh")
+                .unwrap();
+            assert!(Rc::ptr_eq(&current, &paused.await.unwrap()));
+            assert!(!Rc::ptr_eq(&old, &current));
+            sessions.rejected(&old);
+            assert!(Rc::ptr_eq(&current, &sessions.current(api).await.unwrap()));
+            assert_eq!(calls.get(), 1);
+
+            sessions.rejected(&current);
+            let (tx, rx) = oneshot::channel();
+            wait.replace(Some(rx));
+            let mut abandoned = Box::pin(sessions.current(api));
+            assert!(poll!(&mut abandoned).is_pending());
+            drop(abandoned);
+            assert!(tx.send(()).is_err(), "the cancelled refresh is still held");
+            sessions.current(api).await.unwrap();
+            assert_eq!(calls.get(), 3);
+        });
+    }
 
     /// client.md C-7.2: the `Date` header parses to Unix seconds.
     #[test]

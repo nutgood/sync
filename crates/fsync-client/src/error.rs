@@ -8,7 +8,7 @@ use fsync_proto::{ErrorCode, Problem};
 use crate::host::{HostError, StoreError};
 
 /// Every failure of the public API (C-3.10).
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     /// The server could not be reached (transport error, timeout).
     #[error("offline")]

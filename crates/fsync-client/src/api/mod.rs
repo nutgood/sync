@@ -164,14 +164,15 @@ pub(crate) fn parse_problem(resp: &HttpResponse) -> Problem {
 }
 
 /// The HTTP layer shared by every module.
+#[derive(Clone)]
 pub(crate) struct Api {
     pub(crate) host: Host,
     pub(crate) origin: String,
-    pub(crate) discovery: RefCell<Option<Rc<InstanceDocument>>>,
-    pub(crate) sessions: SessionManager,
+    pub(crate) discovery: Rc<RefCell<Option<Rc<InstanceDocument>>>>,
+    pub(crate) sessions: Rc<SessionManager>,
     /// A share link's bearer (B64): every session-level request uses link auth instead
     /// (C-14.6 step 5).
-    pub(crate) link_bearer: RefCell<Option<String>>,
+    pub(crate) link_bearer: Rc<RefCell<Option<String>>>,
 }
 
 // Several endpoints are called only by the C-10..C-14 modules.
@@ -179,11 +180,11 @@ pub(crate) struct Api {
 impl Api {
     pub(crate) fn new(host: Host, origin: String, db: crate::store::Db) -> Self {
         Api {
-            sessions: SessionManager::new(host.clone(), db),
+            sessions: Rc::new(SessionManager::new(host.clone(), db)),
             host,
             origin,
-            discovery: RefCell::new(None),
-            link_bearer: RefCell::new(None),
+            discovery: Rc::default(),
+            link_bearer: Rc::default(),
         }
     }
 
@@ -332,7 +333,7 @@ impl Api {
                 Ok(r) => return Ok(r),
                 Err(Error::Server { code, .. }) if code == ErrorCode::Unauthorized && !retried => {
                     retried = true;
-                    self.sessions.invalidate();
+                    self.sessions.rejected(&s);
                 }
                 Err(e) => return Err(e),
             }
