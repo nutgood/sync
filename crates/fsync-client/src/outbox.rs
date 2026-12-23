@@ -678,15 +678,7 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
     if let Some(rec) = rolled_back {
         *cell.rec.borrow_mut() = rec;
     }
-    let referenced = crate::objects::upload::pending_referenced_set(inner).await?;
-    for c in blobs {
-        if !referenced.contains(&c) {
-            inner
-                .db
-                .blob_delete(crate::host::BlobKind::Pending, &c.0)
-                .await?;
-        }
-    }
+    crate::objects::release_pending(inner, blobs).await?;
     crate::tree::invalidate(cell);
     refresh_counts(inner).await?;
     inner.wake(Wake::Outbox(s));
@@ -710,15 +702,7 @@ async fn drop_cancelled_jobs(inner: &Inner, s: &SpaceId, intent: &Intent) -> Res
         }
     }
     inner.db.commit(b).await?;
-    let referenced = crate::objects::upload::pending_referenced_set(inner).await?;
-    for c in blobs {
-        if !referenced.contains(&c) {
-            inner
-                .db
-                .blob_delete(crate::host::BlobKind::Pending, &c.0)
-                .await?;
-        }
-    }
+    crate::objects::release_pending(inner, blobs).await?;
     Ok(())
 }
 

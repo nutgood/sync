@@ -1,7 +1,7 @@
 //! A single ordered path from host input to durable ciphertext. Reading,
 //! scanning, disk flushes and network requests have separate bounded queues.
 //! Only a completed disk write can supply data to early upload.
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use fsync_chunk::{Content, ObjectWriter, SealedChunk};
 use fsync_crypto::secret::{DedupKey, FileKey};
@@ -13,6 +13,65 @@ use crate::host::{BlobKind, BlobWrite, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
 use crate::store::JobChunk;
 use crate::{Error, LocalFuture, PutSource};
+
+/// Deduplicated data may also belong to an older intent. Keep the
+/// pending copy alive across input awaits and until the job rows exist.
+/// Aborted writes release their holds on drop, even without an executor.
+#[derive(Default)]
+pub(crate) struct Staging {
+    users: Rc<RefCell<HashMap<ChunkId, usize>>>,
+    deleting: futures::lock::Mutex<()>,
+}
+
+pub(crate) struct Hold {
+    users: Rc<RefCell<HashMap<ChunkId, usize>>>,
+    ids: Vec<ChunkId>,
+}
+
+impl Hold {
+    fn add(&mut self, id: ChunkId) {
+        *self.users.borrow_mut().entry(id).or_default() += 1;
+        self.ids.push(id);
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut users = self.users.borrow_mut();
+        for id in &self.ids {
+            if let Some(n) = users.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    users.remove(id);
+                }
+            }
+        }
+    }
+}
+
+/// Check in-memory holds before the durable scan so that a writer moving
+/// from one to the other is never missed. New stores wait for an already
+/// started deletion, then recreate the container as needed.
+pub(crate) async fn release_pending(inner: &Inner, mut ids: Vec<ChunkId>) -> Result<(), Error> {
+    let _delete = inner.staging.deleting.lock().await;
+    ids.retain(|id| !inner.staging.users.borrow().contains_key(id));
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let jobs = super::upload::pending_referenced_set(inner).await?;
+    let release: Vec<_> = ids
+        .into_iter()
+        .filter(|id| !jobs.contains(id))
+        .map(|id| id.0)
+        .collect();
+    if !release.is_empty() {
+        inner
+            .db
+            .blob_delete_many(BlobKind::Pending, &release)
+            .await?;
+    }
+    Ok(())
+}
 
 /// C-10.1 step 3: a fresh FK, the selected DK's `SpaceChunking`, the source streamed through
 /// `ObjectWriter` with every sealed container written as a `Pending` blob.
@@ -89,6 +148,7 @@ type Write<'a> = LocalFuture<'a, Result<Vec<SealedChunk>, Error>>;
 
 struct PendingWrites<'a> {
     inner: &'a Inner,
+    hold: Hold,
     stream: Option<streaming::Stream>,
     lens: HashMap<ChunkId, u64>,
     writes: FuturesOrdered<Write<'a>>,
@@ -109,6 +169,10 @@ impl<'a> PendingWrites<'a> {
     fn new(inner: &'a Inner, stream: Option<streaming::Stream>) -> Self {
         Self {
             inner,
+            hold: Hold {
+                users: inner.staging.users.clone(),
+                ids: Vec::new(),
+            },
             // Send the first throughput probe without waiting for a full group.
             limit: if stream.is_some() {
                 2 << 20
@@ -140,6 +204,7 @@ impl<'a> PendingWrites<'a> {
             {
                 continue;
             }
+            self.hold.add(chunk.id);
             self.bytes += chunk.container.len();
             self.group.push(chunk);
             if self.bytes >= self.limit {
@@ -167,7 +232,7 @@ impl<'a> PendingWrites<'a> {
         mut self,
         tail: Vec<SealedChunk>,
         tails: Option<&mut PendingTails>,
-    ) -> Result<HashMap<ChunkId, u64>, Error> {
+    ) -> Result<(HashMap<ChunkId, u64>, Hold), Error> {
         while let Some(done) = self.writes.next().await {
             self.stored(done?);
         }
@@ -179,6 +244,7 @@ impl<'a> PendingWrites<'a> {
                 .insert(chunk.id, chunk.container.len() as u64)
                 .is_none()
             {
+                self.hold.add(chunk.id);
                 self.group.push(chunk);
             }
         }
@@ -187,7 +253,7 @@ impl<'a> PendingWrites<'a> {
         } else if !self.group.is_empty() {
             store_pending(self.inner, self.group).await?;
         }
-        Ok(self.lens)
+        Ok((self.lens, self.hold))
     }
 }
 
@@ -229,7 +295,7 @@ impl<'a> ChunkSink<'a> {
     ) -> Result<Chunked, Error> {
         let Self { fk, w, pending } = self;
         let f = w.finish(Some(media_type.to_string())).map_err(chunk_err)?;
-        let lens = pending.finish(f.sealed, tails).await?;
+        let (lens, hold) = pending.finish(f.sealed, tails).await?;
         let subs: Vec<ChunkId> = match &f.manifest.content {
             Content::Subs(s) => s.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
@@ -249,6 +315,7 @@ impl<'a> ChunkSink<'a> {
             ));
         }
         Ok(Chunked {
+            hold,
             manifest_id: f.manifest_id,
             edges: f.edges,
             edges_hash: f.edges_hash,
@@ -264,6 +331,9 @@ async fn store_pending(
     inner: &Inner,
     group: Vec<fsync_chunk::SealedChunk>,
 ) -> Result<Vec<fsync_chunk::SealedChunk>, Error> {
+    // A hold is already registered for every member of this batch.
+    // Only synchronize with prior deletes. Stores can overlap each other.
+    drop(inner.staging.deleting.lock().await);
     let values: Vec<_> = group
         .iter()
         .map(|c| BlobWrite {

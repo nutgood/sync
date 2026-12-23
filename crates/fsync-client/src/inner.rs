@@ -224,6 +224,8 @@ pub(crate) struct Inner {
     pub cache_lru: RefCell<crate::objects::cache::Lru>,
     /// Explicit offline copies, independent of the evictable cache.
     pub pins: crate::pins::Pins,
+    /// Pending objects currently being assembled outside an outbox row.
+    pub staging: crate::objects::Staging,
     /// In-flight data from opt-in streaming file uploads.
     pub streaming: crate::objects::streaming::Queue,
     /// A short-lived, in-memory bandwidth hint for consecutive reads.
@@ -273,6 +275,7 @@ impl Inner {
             edges_checked: RefCell::new(Default::default()),
             cache_lru: RefCell::new(Default::default()),
             pins: crate::pins::Pins::default(),
+            staging: Default::default(),
             streaming: crate::objects::streaming::Queue::default(),
             recent_read: Default::default(),
             live: crate::live::State::default(),

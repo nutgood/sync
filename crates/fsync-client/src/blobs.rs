@@ -301,6 +301,7 @@ pub(crate) async fn stage_object(
         .push(r.snapshot(cell.rec().seq, obj.fk.expose_secret()))
         .await?;
     stage.pending_bytes += obj.order.iter().map(|c| c.1).sum::<u64>();
+    stage.holds.push(obj.hold);
     stage.uploads.push(UploadJob {
         edges: obj.edges,
         chunks: obj.order,

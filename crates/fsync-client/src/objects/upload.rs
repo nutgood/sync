@@ -607,8 +607,6 @@ pub(crate) async fn pending_to_cache(
     if chunks.is_empty() {
         return Ok(());
     }
-    let referenced = pending_referenced_set(inner).await?;
-    let mut release = Vec::new();
     let mut group = Vec::new();
     let mut bytes = 0;
     for &(c, cache) in chunks {
@@ -621,18 +619,11 @@ pub(crate) async fn pending_to_cache(
                 bytes = 0;
             }
         }
-        if !referenced.contains(&c) {
-            release.push(c.0);
-        }
     }
     if !group.is_empty() {
         cache_acknowledged(inner, &group).await?;
     }
-    inner
-        .db
-        .blob_delete_many(BlobKind::Pending, &release)
-        .await?;
-    Ok(())
+    super::release_pending(inner, chunks.iter().map(|&(id, _)| id).collect()).await
 }
 
 #[cfg(test)]

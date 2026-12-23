@@ -506,6 +506,38 @@ fn paths() {
 struct Slow(Vec<u8>, usize);
 
 #[test]
+fn cancelling_an_older_upload_keeps_chunks_in_use_by_a_new_write() {
+    let (_, sync, space) = setup("staging@example.org");
+    let bytes = data(55, 10 << 20);
+    put(&space, "/first", bytes.clone());
+    let id = block_on(space.pending()).unwrap()[0].intent;
+    // The second writer is between the last disk write and the local commit.
+    // It has no outbox rows yet, but shares content with the older upload.
+    let cell = space.cell().unwrap();
+    let second = block_on(super::prechunk(
+        &sync.inner,
+        &cell,
+        PutSource::Bytes(bytes.clone()),
+        &Default::default(),
+    ))
+    .unwrap();
+    block_on(space.cancel_pending(id)).unwrap();
+    let node = block_on(space.staged("second".into(), async |inner, c, stage| {
+        stage
+            .put(inner, c, "/second", second, Default::default())
+            .await
+    }))
+    .unwrap();
+    assert_eq!(block_on(space.node_handle(node).read_all()).unwrap(), bytes);
+    block_on(sync.flush()).unwrap();
+    assert!(
+        block_on(sync.inner.db.blob_list(crate::BlobKind::Pending))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn regular_inputs_share_durable_groups_and_fail_before_publication() {
     let srv = server();
     let store = crate::testing::CountingStore::default();

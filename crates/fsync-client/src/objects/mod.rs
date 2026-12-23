@@ -13,7 +13,7 @@ mod staging;
 pub(crate) mod streaming;
 
 use staging::{ChunkSink, chunk_stream};
-pub(crate) use staging::{PendingTails, chunk_source};
+pub(crate) use staging::{PendingTails, Staging, chunk_source, release_pending};
 pub(crate) mod upload;
 
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ use fsync_proto::op::{
 use fsync_tree::{MetaOp, OpPos, ROOT, TreeOp, TreeState, kind};
 
 use crate::error::Error;
-use crate::host::{BlobKind, WriteBatch};
+use crate::host::WriteBatch;
 use crate::inner::{Inner, SpaceCell};
 use crate::keyring::keys::{Deriver, EpochKeys};
 use crate::log::build::{kind_name, plain_meta, plain_tree};
@@ -138,6 +138,7 @@ pub(crate) struct Stage {
     seq: u64,
     pub ops: Vec<PlainOp>,
     pub uploads: Vec<UploadJob>,
+    pub holds: Vec<staging::Hold>,
     /// `(op index, record)` of local versions (C-10.1 step 6).
     pub versions: Vec<(u32, VersionRecord)>,
     pub pending_bytes: u64,
@@ -166,6 +167,7 @@ impl Stage {
             seq: prov.next_seq,
             ops: Vec::new(),
             uploads: Vec::new(),
+            holds: Vec::new(),
             versions: Vec::new(),
             pending_bytes: 0,
             keys,
@@ -321,6 +323,7 @@ impl Stage {
             obj.edges = e;
         }
         let node_tag = self.node_tag(&node);
+        self.holds.push(obj.hold);
         self.uploads.push(UploadJob {
             edges: obj.edges.clone(),
             chunks: obj.order.clone(),
@@ -569,6 +572,7 @@ pub(crate) fn check_field(field: &str) -> Result<(), Error> {
 
 /// A chunked object (C-10.1 step 3) whose sealed containers are `Pending` blobs.
 pub(crate) struct Chunked {
+    pub hold: staging::Hold,
     pub manifest_id: ManifestId,
     pub edges: Vec<ChunkId>,
     pub edges_hash: EdgesHash,
@@ -615,11 +619,8 @@ async fn rechunk(
         }
     }
     let new = sink.finish(media_type, None).await?;
-    for c in &old.order {
-        if !new.order.iter().any(|n| n.0 == c.0) {
-            inner.db.blob_delete(BlobKind::Pending, &c.0.0).await?;
-        }
-    }
+    drop(old.hold);
+    release_pending(inner, old.order.into_iter().map(|c| c.0).collect()).await?;
     Ok(new)
 }
 
