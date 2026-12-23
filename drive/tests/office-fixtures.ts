@@ -3,10 +3,14 @@
 import { strToU8, unzipSync, zipSync, type Zippable } from "fflate";
 import { blank, type NewFormat } from "../src/office/new";
 
-export async function odf(format:NewFormat,rewrite:(xml:string)=>string){
+// Give imported examples real content without putting sample words in new files.
+export async function odf(format:NewFormat,rewrite:(xml:string)=>string=xml=>xml){
   const files=unzipSync(new Uint8Array(await blank(format).arrayBuffer()));
   const parts:Zippable={...files,mimetype:[files.mimetype,{level:0}]};
-  parts["content.xml"]=strToU8(rewrite(new TextDecoder().decode(files["content.xml"])));
+  const sample=new TextDecoder().decode(files["content.xml"])
+    .replace("</text:h><text:p/>","Fieldwork</text:h><text:p>Monitor the tide at the pier.</text:p>")
+    .replace('text:style-name="SlideTitle"></text:p>', 'text:style-name="SlideTitle">Survey results</text:p>');
+  parts["content.xml"]=strToU8(rewrite(sample));
   return Buffer.from(zipSync(parts));
 }
 

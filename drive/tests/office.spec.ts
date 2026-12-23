@@ -5,6 +5,7 @@ import { action, add, button, bytes, choose, createLink, field, open, pair, scre
 import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
+import { formats } from "../src/office/formats";
 import type { Page } from "@playwright/test";
 
 // The ordinary suite must work without contacting a distribution server.
@@ -39,9 +40,15 @@ async function create(page:Page,kind:string,name:string) {
 }
 
 async function upload(page:Page,ext:NewFormat) {
-  const b=blank(ext);
-  await add(page,"Fieldwork."+ext,Buffer.from(await b.arrayBuffer()),b.type);
+  await add(page,"Fieldwork."+ext,await odf(ext),formats[ext].mime);
 }
+
+test("blank document and slide packages contain no example text",async()=>{
+  for(const ext of ["odt","odp"] as const){
+    const xml=content(Buffer.from(await blank(ext).arrayBuffer()));
+    expect(xml.replace(/<[^>]*>/g,"").trim()).toBe("");
+  }
+});
 
 test("create, edit, download and reopen a document, spreadsheet and presentation without the full editor",async({page,drive})=>{
   const requests:string[]=[];
@@ -55,6 +62,7 @@ test("create, edit, download and reopen a document, spreadsheet and presentation
   ]){
     const file=name+"."+ext;
     await create(page,kind,name);
+    await expect(field(page,where)).toHaveValue("");
     await field(page,where).fill(value);
     await button(page,"Save").click();
     await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
@@ -64,6 +72,7 @@ test("create, edit, download and reopen a document, spreadsheet and presentation
     const saved=await bytes(page,()=>button(page,"Download original").click());
     expect(saved.name).toBe(file);
     expect(content(saved.data)).toContain(value);
+    if(ext!=="ods") expect(content(saved.data).replace(/<[^>]*>/g,"").trim()).toBe(value);
     if(ext==="odp"){
       await button(page,"Present").click();
       await expect(button(page,"End presentation")).toBeVisible();
@@ -163,7 +172,7 @@ test("a removed browser can export its only local Office draft before clearing t
     await button(revoked,"Discard and clear").click();
     await expect(button(revoked,"Sign in")).toBeVisible();
     await open(page,"Fieldwork.odt").click();
-    await expect(page.getByText("Untitled document",{exact:true})).toBeVisible();
+    await expect(page.getByText("Fieldwork",{exact:true})).toBeVisible();
   } finally {await remote.close();}
 });
 
@@ -202,7 +211,7 @@ test("encrypted previews can be searched on a second device and follow replaceme
   const second=await browser.newPage();
   await pair(page,second,drive.origin);
   const search=field(second,"Search files and folders");
-  await search.fill("Start writing here");
+  await search.fill("Monitor the tide");
   await expect(open(second,item)).toBeVisible();
   await expect(open(second,item).locator("img.office-cover")).toBeVisible();
   await search.clear();
@@ -216,7 +225,7 @@ test("encrypted previews can be searched on a second device and follow replaceme
   await sync(page);
   await search.fill("INLETS");
   await expect(open(second,item)).toBeVisible();
-  await search.fill("Start writing here");
+  await search.fill("Monitor the tide");
   await expect(open(second,item)).toHaveCount(0);
   await search.clear();
   await action(second,item,"Version history");
@@ -228,8 +237,7 @@ test("encrypted previews can be searched on a second device and follow replaceme
 test("a save based on an old version keeps both writers' files",async({page,browser,drive})=>{
   await register(page,drive.setup);
   await upload(page,"odt");
-  const previous=blank("odt");
-  await add(page,"Fieldwork (conflict copy).odt",Buffer.from(await previous.arrayBuffer()),previous.type);
+  await add(page,"Fieldwork (conflict copy).odt",await odf("odt"),formats.odt.mime);
   await sync(page);
   const remote=await browser.newContext();
   const second=await remote.newPage();
@@ -260,7 +268,7 @@ test("a save based on an old version keeps both writers' files",async({page,brow
   await screenshot(second,"office-conflict");
   await button(second,"Save a copy to My drive").click();
   await expect(open(second,"Fieldwork (conflict copy 2).odt")).toBeVisible();
-  for(const [name,title] of [["Fieldwork.odt","First writer"],["Fieldwork (conflict copy).odt","Untitled document"],
+  for(const [name,title] of [["Fieldwork.odt","First writer"],["Fieldwork (conflict copy).odt","Fieldwork"],
       ["Fieldwork (conflict copy 2).odt","Second writer"]]){
     await open(second,name).click();
     await expect(second.getByText(title,{exact:true})).toBeVisible();
@@ -277,7 +285,7 @@ test("a link recipient can read an Office file without an account or edit contro
   const guest=await browser.newPage();
   await guest.goto(link);
   await button(guest,"Open preview").click();
-  await expect(guest.getByText("Presentation title",{exact:true})).toBeVisible();
+  await expect(guest.getByText("Survey results",{exact:true})).toBeVisible();
   await expect(button(guest,"Edit")).toHaveCount(0);
   await expect(button(guest,"Version history")).toHaveCount(0);
   await expect(guest.locator("iframe")).toHaveCount(0);
@@ -365,7 +373,7 @@ test("OpenDocument line breaks, hidden metadata and dependent cell values surviv
   const note='<text:note text:id="n1"><text:note-body><text:p>Footnote</text:p></text:note-body></text:note>';
   const removed='<text:tracked-changes><text:changed-region><text:deletion><text:p>Deleted words</text:p></text:deletion></text:changed-region></text:tracked-changes>';
   await add(page,"Survey.odt",await odf("odt",s=>s.replace("<office:text>","<office:text>"+removed)
-    .replace("Untitled document","Field"+comment+" notes"+note)),"application/octet-stream");
+    .replace("Fieldwork","Field"+comment+" notes"+note)),"application/octet-stream");
   await open(page,"Survey.odt").click();
   await button(page,"Edit").click();
   await expect(page.getByText("Field notes",{exact:true})).toBeVisible();
@@ -461,7 +469,7 @@ test("discard after failed full recovery leaves the original as the only Quick e
   await button(tab,"Discard draft").click();
   await button(tab,"File options").click();
   await button(tab,"Quick edit").click();
-  await expect(field(tab,"Paragraph 1")).toHaveValue("Untitled document");
+  await expect(field(tab,"Paragraph 1")).toHaveValue("Fieldwork");
   await field(tab,"Paragraph 2").fill("Later edit");
   const doc=await downloadParts(tab,"Fieldwork.odt");
   expect(doc["content.xml"]).toContain("Later edit");
@@ -482,7 +490,7 @@ test("an incompatible Office mirror leaves Quick edit usable and caches nothing"
   expect(await page.evaluate(async()=>(await (await caches.open("drive-office-v1")).keys()).length)).toBe(0);
   await button(page,"Done").click();
   await button(page,"Edit").click();
-  await expect(field(page,"Paragraph 1")).toHaveValue("Untitled document");
+  await expect(field(page,"Paragraph 1")).toHaveValue("Fieldwork");
 });
 
 test("optional full editor renders, exports, saves offline and reuses verified browser assets",async({page,context,browserName})=>{
@@ -641,7 +649,10 @@ test("an imported DOCX and a saved Quick edit file can both move into Writer aft
     await button(page,"Get Office").click();
     await button(page,"Install Office").click();
     const editor=page.frameLocator('iframe[title="Office editor"]').locator("canvas");
-    await expect(editor).toBeFocused({timeout:60_000});
+    await expect(page.getByText("Writer",{exact:true}).or(page.getByRole("alert"))).toBeVisible({timeout:60_000});
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(button(page,"Save")).toBeEnabled();
+    await expect(editor).toBeFocused();
     await page.keyboard.type("April ");
     const word=await downloadParts(page,"Survey.docx");
     const text=word["word/document.xml"].replace(/<[^>]*>/g,"");
@@ -789,9 +800,9 @@ test("a fresh browser can fetch the pinned vendor package directly and open Writ
     await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(button(page,"Save")).toBeEnabled();
     await expect(page.frameLocator('iframe[title="Office editor"]').locator("canvas")).toBeFocused();
-    await page.keyboard.type("Direct ");
+    await page.keyboard.type("Direct entry");
     const doc=await downloadParts(page,"Work log.odt");
-    expect(doc["content.xml"].replace(/<[^>]*>/g,"")).toContain("Direct Untitled document");
+    expect(doc["content.xml"].replace(/<[^>]*>/g,"")).toContain("Direct entry");
     expect(files.sort()).toEqual(manifest.map(item=>"/zetaoffice_latest/"+item.name).sort());
     expect([...external]).toEqual([]);
   } finally {await host.cleanup();}
