@@ -7,6 +7,24 @@ import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
 import type { Page } from "@playwright/test";
 
+// The ordinary suite must work without contacting a distribution server.
+// The first-use cases below run their own hosts with controlled assets.
+test.use({drive:async({},use)=>{
+  const host=new Instance([],{DRIVE_OFFICE:"ask"});
+  try {await host.start();await use(host);}
+  finally {await host.cleanup();}
+}});
+
+function gate(){
+  let resolve!:()=>void;
+  const promise=new Promise<void>(release=>{resolve=release;});
+  return {promise,resolve};
+}
+
+async function saveData(page:Page){
+  await page.addInitScript(()=>Object.defineProperty(navigator,"connection",{value:{saveData:true}}));
+}
+
 function content(data:Buffer){
   return new TextDecoder().decode(unzipSync(data)["content.xml"]);
 }
@@ -416,7 +434,11 @@ test("discard after failed full recovery leaves the original as the only Quick e
   await sync(page);
   const tab=await context.newPage();
   await tab.route("**/office/v1/mode",route=>route.fulfill({body:"local"}));
-  await tab.route("**/office/v1/assets/*",route=>route.fulfill({body:"wrong version"}));
+  const mirror=gate();
+  await tab.route("**/office/v1/assets/*",async route=>{
+    await mirror.promise;
+    await route.fulfill({body:"wrong version"});
+  });
   await tab.goto(drive.origin);
   await expect(open(tab,"Fieldwork.odt")).toBeVisible();
   await open(page,"Fieldwork.odt").click();
@@ -431,8 +453,9 @@ test("discard after failed full recovery leaves the original as the only Quick e
     for(const asset of entries) await cache.put("/office/v1/verified/"+encodeURIComponent(asset.sha256),new Response("partial"));
   },manifest);
   await open(tab,"Fieldwork.odt").click();
-  await expect(tab.getByText(/Install Office on this browser/)).toBeVisible();
   await button(tab,"Recover draft").click();
+  await expect(tab.getByText("Opening editor…")).toBeVisible();
+  mirror.resolve();
   await expect(tab.getByText(/matching Office mirror/)).toBeVisible();
   await button(tab,"Discard").click();
   await button(tab,"Discard draft").click();
@@ -447,6 +470,7 @@ test("discard after failed full recovery leaves the original as the only Quick e
 
 test("an incompatible Office mirror leaves Quick edit usable and caches nothing",async({drive,page,browserName})=>{
   test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  await saveData(page);
   await page.route("**/office/v1/mode",route=>route.fulfill({body:"local"}));
   await page.route("**/office/v1/assets/*",route=>route.fulfill({body:"unexpected release"}));
   await register(page,drive.setup);
@@ -477,9 +501,6 @@ test("optional full editor renders, exports, saves offline and reuses verified b
     await register(page,host.setup);
     await upload(page,"odt");
     await open(page,"Fieldwork.odt").click();
-    await button(page,"Get Office").click();
-    await expect(page.getByText(/downloads from this Drive host/)).toBeVisible();
-    await button(page,"Install Office").click();
     await expect(page.locator("dialog[open] canvas")).toBeVisible({timeout:60_000});
     await button(page,"File options").click();
     const pdf=await bytes(page,()=>button(page,"Export PDF").click());
@@ -573,6 +594,7 @@ test("installing Office during Quick edit keeps the open document and its unsave
   const host=new Instance([],{DRIVE_OFFICE:mirror});
   await host.start();
   try {
+    await saveData(page);
     await register(page,host.setup);
     await create(page,"Document","Shoreline survey");
     await field(page,"Paragraph 1").fill("Shoreline survey");
@@ -592,4 +614,244 @@ test("installing Office during Quick edit keeps the open document and its unsave
     expect(files["content.xml"].replace(/<[^>]*>/g,"")).toContain("January Shoreline survey");
     expect(files["content.xml"]).toContain("Values recorded before the full editor started.");
   } finally {await host.cleanup();}
+});
+
+test("Office starts on first use, contacts the vendor directly, and respects cancellation",async({page,context,browserName})=>{
+  test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  const host=new Instance();
+  const hold=gate();
+  const urls:string[]=[];
+  const headers:Record<string,string>[]=[];
+  const local:string[]=[];
+  await host.start();
+  try {
+    page.on("request",r=>{if(r.url().startsWith(host.origin+"/office/v1/assets/")) local.push(r.url());});
+    await context.route("https://cdn.zetaoffice.net/**",async route=>{
+      urls.push(route.request().url());
+      headers.push(route.request().headers());
+      await hold.promise;
+      await route.abort().catch(()=>{});
+    });
+    await register(page,host.setup);
+    await upload(page,"odt");
+    await sync(page);
+    expect(urls).toEqual([]);
+    await open(page,"Fieldwork.odt").click();
+    await expect(page.getByRole("progressbar",{name:"Office download"})).toBeVisible();
+    await expect.poll(()=>urls.length).toBe(manifest.length);
+    expect(urls.sort()).toEqual(manifest.map(c=>"https://cdn.zetaoffice.net/zetaoffice_latest/"+c.name).sort());
+    for(const h of headers){
+      expect(h.cookie).toBeUndefined();
+      expect(h.authorization).toBeUndefined();
+      expect(h.referer).toBeUndefined();
+    }
+    expect(local).toEqual([]);
+    await button(page,"Edit").click();
+    await field(page,"Paragraph 1").fill("Before cancel");
+    const waiting=await context.newPage();
+    await waiting.goto(host.origin);
+    await open(waiting,"Fieldwork.odt").click();
+    await expect(waiting.getByText("Waiting for Office…")).toBeVisible();
+    await page.bringToFront();
+    await button(page,"Cancel Office download").click();
+    hold.resolve();
+    await expect(button(waiting,"Get Office")).toBeVisible();
+    await waiting.close();
+    await expect(button(page,"Get Office")).toBeVisible();
+    await field(page,"Paragraph 2").fill("After cancel");
+    const doc=await downloadParts(page,"Fieldwork.odt");
+    expect(doc["content.xml"]).toContain("Before cancel");
+    expect(doc["content.xml"]).toContain("After cancel");
+    await page.reload();
+    await open(page,"Fieldwork.odt").click();
+    await expect(button(page,"Get Office")).toBeVisible();
+    expect(urls).toHaveLength(manifest.length);
+  } finally {hold.resolve();await host.cleanup();}
+});
+
+test("a background installation keeps the active field and offers Writer without reopening",async({page,context,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  const requested:string[]=[];
+  const hold=gate();
+  await host.start();
+  try {
+    await context.route("**/office/v1/assets/*",async route=>{
+      requested.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+      if(route.request().url().endsWith("/soffice.data")) await hold.promise;
+      await route.continue();
+    });
+    await register(page,host.setup);
+    await create(page,"Document","Morning log");
+    await expect.poll(()=>requested.length).toBe(4);
+    const title=field(page,"Paragraph 1");
+    await title.fill("Survey notes");
+    await expect(page.getByRole("progressbar",{name:"Office download"})).toBeVisible();
+    await screenshot(page,"office-background-download");
+    hold.resolve();
+    await expect(button(page,"Open in Writer")).toBeEnabled({timeout:60_000});
+    await expect(title).toBeFocused();
+    await page.keyboard.type(" for April");
+    await expect(title).toHaveValue("Survey notes for April");
+    await screenshot(page,"office-ready-in-quick");
+    await button(page,"Open in Writer").click();
+    await expect(button(page,"Save")).toBeEnabled();
+    const frame=page.frameLocator('iframe[title="Office editor"]');
+    await expect(frame.locator("canvas")).toBeFocused();
+    await page.keyboard.type("Final ");
+    await button(page,"Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await screenshot(page,"office-full-writer");
+    await button(page,"Close file").click();
+    await open(page,"Morning log.odt").click();
+    const doc=await bytes(page,()=>button(page,"Download original").click());
+    expect(content(doc.data).replace(/<[^>]*>/g,"")).toContain("Final Survey notes for April");
+    await button(page,"Close file").click();
+    // Replacing a single evicted component should not redownload the suite.
+    const missing=manifest.find(item=>item.name==="soffice.js")!;
+    await page.evaluate(async digest=>{
+      await (await caches.open("drive-office-v1")).delete("/office/v1/verified/"+encodeURIComponent(digest));
+    },missing.sha256);
+    await page.reload();
+    await open(page,"Morning log.odt").click();
+    await expect.poll(()=>requested.length).toBe(5);
+    expect(requested.at(-1)).toBe(missing.name);
+    await button(page,"Edit").click();
+    await expect(page.getByText("Writer",{exact:true})).toBeVisible({timeout:60_000});
+    await expect(button(page,"Save")).toBeEnabled();
+    expect(requested).toHaveLength(5);
+  } finally {hold.resolve();await host.cleanup();}
+});
+
+test("a fresh browser can fetch the pinned vendor package directly and open Writer",async({browserName,page})=>{
+  test.skip(process.env.DRIVE_TEST_OFFICE_CDN!=="1" || browserName!=="chromium","Opt-in download of the public Office build");
+  test.setTimeout(360_000);
+  const host=new Instance();
+  await host.start();
+  try {
+    const files:string[]=[];
+    const external=new Set<string>();
+    page.on("request",req=>{
+      const url=new URL(req.url());
+      if(url.origin==="https://cdn.zetaoffice.net") files.push(url.pathname);
+      else if(/^https?:$/.test(url.protocol) && url.origin!==host.origin) external.add(url.origin);
+    });
+    await register(page,host.setup);
+    await create(page,"Document","Work log");
+    const writer=page.getByText("Writer",{exact:true});
+    await expect(writer.or(page.getByRole("alert"))).toBeVisible({timeout:300_000});
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(button(page,"Save")).toBeEnabled();
+    await expect(page.frameLocator('iframe[title="Office editor"]').locator("canvas")).toBeFocused();
+    await page.keyboard.type("Direct ");
+    const doc=await downloadParts(page,"Work log.odt");
+    expect(doc["content.xml"].replace(/<[^>]*>/g,"")).toContain("Direct Untitled document");
+    expect(files.sort()).toEqual(manifest.map(item=>"/zetaoffice_latest/"+item.name).sort());
+    expect([...external]).toEqual([]);
+  } finally {await host.cleanup();}
+});
+
+test("two simultaneous Office tabs install once and switch live edits into Calc and Impress",async({page,context,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  const requested:string[]=[];
+  const hold=gate();
+  await host.start();
+  try {
+    await context.route("**/office/v1/assets/*",async route=>{
+      requested.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+      if(route.request().url().endsWith("/soffice.wasm")) await hold.promise;
+      await route.continue();
+    });
+    await register(page,host.setup);
+    await create(page,"Spreadsheet","Conditions");
+    await field(page,"A1").fill("Morning");
+    await expect.poll(()=>requested.length).toBe(4);
+    const deck=await context.newPage();
+    await deck.goto(host.origin);
+    await create(deck,"Presentation","April briefing");
+    await field(deck,"Text 1").fill("North shore in April");
+    await expect(deck.getByText("Waiting for Office…")).toBeVisible();
+    hold.resolve();
+    await expect(button(page,"Open in Calc")).toBeVisible({timeout:60_000});
+    await expect(button(deck,"Open in Impress")).toBeVisible({timeout:60_000});
+    expect(requested.sort()).toEqual(manifest.map(item=>item.name).sort());
+    await button(deck,"Open in Impress").click();
+    await expect(button(deck,"Save")).toBeEnabled();
+    await expect(deck.frameLocator('iframe[title="Office editor"]').locator("canvas")).toBeFocused();
+    await screenshot(deck,"office-initial-impress");
+    // Click the first slide thumbnail. Enter inserts a slide in the slide pane.
+    await deck.frameLocator('iframe[title="Office editor"]').locator("canvas").click({position:{x:96,y:188}});
+    await deck.keyboard.press("Enter");
+    await button(deck,"Save").click();
+    await expect(deck.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await screenshot(deck,"office-full-impress");
+    await button(deck,"Close file").click();
+    await open(deck,"April briefing.odp").click();
+    const saved=await bytes(deck,()=>button(deck,"Download original").click());
+    expect(content(saved.data)).toContain("North shore in April");
+    expect(content(saved.data).match(/<draw:page\s/g)).toHaveLength(2);
+    await deck.close();
+    await page.bringToFront();
+    await button(page,"Open in Calc").click();
+    await expect(button(page,"Save")).toBeEnabled();
+    await expect(page.frameLocator('iframe[title="Office editor"]').locator("canvas")).toBeFocused();
+    // Start the formula immediately after navigation. If the arrow is
+    // applied late, Calc writes "=123+4B1" into A1, losing its old value.
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.type("=123+4");
+    await button(page,"Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await screenshot(page,"office-full-calc");
+    await button(page,"Close file").click();
+    await open(page,"Conditions.ods").click();
+    const sheet=await bytes(page,()=>button(page,"Download original").click());
+    expect(content(sheet.data)).toContain("Morning");
+    expect(content(sheet.data)).toContain('office:value="127"');
+    expect(content(sheet.data)).toContain('table:formula="of:=123+4"');
+    expect(requested).toHaveLength(4);
+  } finally {hold.resolve();await host.cleanup();}
+});
+
+test("a browser without isolation gets an explanation and still edits locally",async({page,drive})=>{
+  await register(page,drive.setup);
+  await page.evaluate(()=>Object.defineProperty(window,"crossOriginIsolated",{value:false}));
+  await create(page,"Document","Isolated");
+  await expect(page.getByText(/Full Office needs an isolated browser tab/)).toBeVisible();
+  await expect(page.locator("iframe")).toHaveCount(0);
+  await field(page,"Paragraph 1").fill("Lightweight");
+  const doc=await downloadParts(page,"Isolated.odt");
+  expect(doc["content.xml"]).toContain("Lightweight");
+});
+
+test("retry after a failed Office download opens the edited file without losing new text",async({page,context,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  const hold=gate();
+  let tries=0;
+  await host.start();
+  try {
+    await context.route("**/office/v1/assets/soffice.wasm",async route=>{
+      if(++tries===1) return route.abort();
+      await hold.promise;
+      await route.continue();
+    });
+    await register(page,host.setup);
+    await create(page,"Document","Roadmap");
+    await field(page,"Paragraph 1").fill("First draft");
+    await button(page,"Retry Office").click();
+    await expect.poll(()=>tries).toBe(2);
+    await field(page,"Paragraph 2").fill("Typed during retry");
+    hold.resolve();
+    await expect(page.getByText("Writer",{exact:true})).toBeVisible({timeout:60_000});
+    await expect(button(page,"Save")).toBeEnabled();
+    await page.keyboard.type("Final ");
+    const parts=await downloadParts(page,"Roadmap.odt");
+    const body=parts["content.xml"].replace(/<[^>]*>/g,"");
+    expect(body).toContain("Final First draft");
+    expect(body).toContain("Typed during retry");
+  } finally {hold.resolve();await host.cleanup();}
 });

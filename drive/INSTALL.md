@@ -82,7 +82,7 @@ that evicts site data can lose unsent edits. See
 
 ## Office files
 
-Drive includes PDF previews and lightweight editing for DOCX, XLSX, PPTX, ODT, ODS and ODP. The optional full editor runs on the user's device. By default the user approves a one-time download from the vendor. To serve it from your own host, prepare a directory with `./drive.sh office "$HOME/sync-office-v1"` and set `DRIVE_OFFICE="$HOME/sync-office-v1"` on the web service. Set `DRIVE_OFFICE=off` to disable the optional suite. The [Office guide](../docs/impl/office.md) covers browser requirements, mirrors, file limits and recovery.
+Drive includes PDF previews and lightweight editing for DOCX, XLSX, PPTX, ODT, ODS and ODP. The optional full editor runs on the user's device. By default, the browser downloads the editor directly from the vendor on first Office use. Set `DRIVE_OFFICE=ask` to require a click before downloading. To serve it from your own host, prepare a directory with `./drive.sh office "$HOME/sync-office-v1"` and set `DRIVE_OFFICE="$HOME/sync-office-v1"` on the web service. Set `DRIVE_OFFICE=off` to disable the optional suite. The [Office guide](../docs/impl/office.md) covers browser requirements, mirrors, file limits and recovery.
 
 ## Standalone executable
 
