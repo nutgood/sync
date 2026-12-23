@@ -992,7 +992,11 @@ macro_rules! tables {
 
 tables! {
     // Accounts and sessions
-    account: Account, map(AccountRow), [account_id: id32];
+    account: Account, map(AccountRow), [account_id: id32], due = |row| match row.status {
+        AccountStatus::Active => row.reset_effective_ms,
+        AccountStatus::Reset => row.reset_effective_ms.map(|ms| ms.saturating_add(crate::domain::accounts::RESET_SPACES_AFTER_MS)),
+        AccountStatus::Suspended => None,
+    };
     identity: Identity, map(IdentityRow), [issuer: str, subject: str];
     /// Last reset that took effect.
     identity_reset: IdentityReset, map(IdentityResetRow), [issuer: str, subject: str];
@@ -1011,7 +1015,10 @@ tables! {
         [account_id: id32, device_id: id16, token_hash: id32];
 
     // Spaces, keyrings, logs
-    space: Space, map(SpaceRow), [space_id: id16];
+    space: Space, map(SpaceRow), [space_id: id16], due = |row| {
+        row.deleted_ms.filter(|_| row.status == "deleted")
+            .map(|ms|ms.saturating_add(crate::workers::storage::PURGE_AFTER_MS))
+    };
     /// Spec 10.6 `(space,"head")`.
     space_head: SpaceHead, map(HeadRow), [space_id: id16];
     /// Spec 10.6 `(space,"keyring",n)`.

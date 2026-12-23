@@ -19,7 +19,7 @@ use crate::state::AppState;
 use crate::store::tables::{self, SpaceRow};
 use crate::store::{CounterRows, Dir, KeyRange, Rows, StoreError, Table, WriteTx, run_write};
 
-use super::{BATCH, spaces_with_status};
+use super::BATCH;
 
 /// A deleted space is purged 30 days after `deleted_ms` (S-9.13).
 pub const PURGE_AFTER_MS: Ms = 30 * DAY;
@@ -279,12 +279,23 @@ fn finish_space(
 
 /// Purges one space completely (all of its purge transactions).
 pub async fn purge_space(state: &AppState, s: [u8; 16]) -> Result<u64, ApiError> {
+    purge_matching(state, s, None).await
+}
+
+async fn purge_matching(state: &AppState, s: [u8; 16], due: Option<Ms>) -> Result<u64, ApiError> {
     let mut total = 0u64;
     let mut cursors = ScanCursors::default();
     loop {
         let now = state.now_ms();
         let c = cursors.clone();
         let (n, done, next) = run_write(state.meta.clone(), move |tx| {
+            if let Some(at) = due
+                && !tables::space::T
+                    .get(tx, &tables::space::key(&s))?
+                    .is_some_and(|row| tables::space::T.due(&row) == Some(at))
+            {
+                return Ok::<_, ApiError>((0, true, c.clone()));
+            }
             Ok::<_, ApiError>(purge_step(tx, &s, now, &c)?)
         })
         .await?;
@@ -298,15 +309,24 @@ pub async fn purge_space(state: &AppState, s: [u8; 16]) -> Result<u64, ApiError>
 
 /// Purge worker (S-12.1): spaces with `deleted_ms + 30 d <= now`.
 pub async fn run(state: &AppState) -> Result<u64, ApiError> {
+    use crate::store::deadlines;
+    deadlines::backfill(&state.meta, tables::space::T).await?;
     let now = state.now_ms();
-    let mut purged = 0u64;
-    for (s, row) in spaces_with_status(state, "deleted").await? {
-        if row
-            .deleted_ms
-            .is_some_and(|d| d.saturating_add(PURGE_AFTER_MS) <= now)
-        {
-            purge_space(state, s).await?;
-            purged += 1;
+    let mut purged = 0;
+    loop {
+        let entries = deadlines::page(&state.meta, Table::Space, now).await?;
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            let s = tables::space::decode_key(&entry.row)?.space_id;
+            if purge_matching(state, s, Some(entry.deadline)).await? > 0 {
+                purged += 1;
+            }
+            run_write(state.meta.clone(), move |tx| {
+                tx.delete(Table::Due, &entry.index)
+            })
+            .await?;
         }
     }
     if purged > 0 {

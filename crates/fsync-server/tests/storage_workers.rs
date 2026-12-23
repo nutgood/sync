@@ -835,3 +835,44 @@ async fn purge_after_30_days_s_9_13() {
     assert_eq!(blob_file(&h, c).await, None);
     assert_eq!(h.srv.blob_count().await, 0);
 }
+
+#[tokio::test]
+async fn account_reset_schedules_every_page_then_purges_only_the_reset_owners_spaces() {
+    use fsync_server::{Worker, domain::accounts::run_resets};
+    let h = H::start().await;
+    let (a, _, first) = setup(&h).await;
+    let mut owned = vec![first];
+    for _ in 0..70 {
+        owned.push(seed_space(&h, &a, NS).await);
+    }
+    let b = h.create_person("other@example.com").await;
+    let other = seed_space(&h, &b, NS).await;
+    let state = h.srv.server().state();
+    // Finish the backfill before submitting the request.
+    assert_eq!(run_resets(state).await.unwrap(), 0);
+    h.srv.workers.run(Worker::Purge).await.unwrap();
+    h.post_json(
+        "/v1/me/reset",
+        &json!({"id_token":h.srv.issue_id_token("owner@example.com")}),
+    )
+    .await
+    .ok();
+    h.advance_secs(7 * DAY_S + 1);
+    assert_eq!(run_resets(state).await.unwrap(), 1);
+    h.advance_secs(29 * DAY_S);
+    assert_eq!(run_resets(state).await.unwrap(), 0);
+    h.advance_secs(DAY_S);
+    assert_eq!(run_resets(state).await.unwrap(), owned.len() as u64);
+    assert_eq!(run_resets(state).await.unwrap(), 0);
+    h.advance_secs(30 * DAY_S + 1);
+    let report = h.srv.workers.run(Worker::Purge).await.unwrap();
+    assert_eq!(report.count(Worker::Purge), owned.len() as u64);
+    r(&h, move |tx| {
+        for s in &owned {
+            assert!(!tables::space::T.exists(tx, s)?);
+        }
+        assert_eq!(tables::space::T.get(tx, &other)?.unwrap().status, "active");
+        Ok(())
+    })
+    .await;
+}

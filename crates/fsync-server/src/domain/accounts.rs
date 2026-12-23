@@ -1079,91 +1079,105 @@ fn st_chain_machines(
 /// The `Resets` worker (S-12.1, S-9.10.2): due resets take effect; 30 days later the
 /// account's spaces are marked deleted (purged 30 days after that, SI-34).
 pub async fn run_resets(state: &AppState) -> ApiResult<u64> {
-    let mut done = 0u64;
-    let mut after: Option<Vec<u8>> = None;
+    use crate::store::{Table, deadlines};
+    let accounts = tables::account::T;
+    deadlines::backfill(&state.meta, accounts).await?;
+    let mut done = 0;
+    let now = state.now_ms();
     loop {
-        let start = after.clone();
-        let page = run_read(state.meta.clone(), move |tx| {
-            let r = match &start {
-                Some(a) => KeyRange::after(a),
-                None => KeyRange::all(),
-            };
-            Ok::<_, ApiError>(tables::account::T.scan(tx, r, 1000, Dir::Asc)?)
-        })
-        .await?;
-        let full = page.len() == 1000;
-        after = page.last().map(|(k, _)| k.clone());
-        let now = state.now_ms();
-        for (k, row) in page {
-            let account = tables::account::decode_key(&k)?.account_id;
-            let Some(eff) = row.reset_effective_ms else {
-                continue;
-            };
-            let mut is_reset = row.status == AccountStatus::Reset;
-            if row.status == AccountStatus::Active && eff <= now {
-                let st = state.clone();
-                let reset = state
-                    .write_effects(move |tx| {
-                        let effects = apply_reset(&st.chains, tx, &account, now)?;
-                        Ok::<_, ApiError>((effects.is_some(), effects.unwrap_or_default()))
-                    })
-                    .await?;
-                if reset {
-                    done += 1;
-                    is_reset = true;
-                }
-            }
-            if is_reset && eff.saturating_add(RESET_SPACES_AFTER_MS) <= now {
-                done += delete_owned_spaces(state, account).await?;
-            }
+        let entries = deadlines::page(&state.meta, Table::Account, now).await?;
+        if entries.is_empty() {
+            return Ok(done);
         }
-        if !full {
-            break;
+        for entry in entries {
+            let account = tables::account::decode_key(&entry.row)?.account_id;
+            let st = state.clone();
+            let index = entry.index.clone();
+            let (reset, delete_spaces) = state
+                .write_effects(move |tx| {
+                    let row = accounts
+                        .get(tx, &entry.row)?
+                        .filter(|row| accounts.due(row) == Some(entry.deadline));
+                    if row
+                        .as_ref()
+                        .is_some_and(|row| row.status == AccountStatus::Reset)
+                    {
+                        // The multi-transaction deletion must finish before
+                        // removing this entry. A stopped worker resumes here.
+                        return Ok::<_, ApiError>(((false, true), vec![]));
+                    }
+                    tx.delete(Table::Due, &index)?;
+                    if row.is_none() {
+                        return Ok(((false, false), vec![]));
+                    }
+                    // Changing status schedules the second deadline atomically.
+                    let effects = apply_reset(&st.chains, tx, &account, now)?;
+                    Ok(((effects.is_some(), false), effects.unwrap_or_default()))
+                })
+                .await?;
+            done += u64::from(reset);
+            if delete_spaces {
+                done += delete_owned_spaces(state, account).await?;
+                run_write(state.meta.clone(), move |tx| {
+                    tx.delete(Table::Due, &entry.index)
+                })
+                .await?;
+            }
         }
     }
-    Ok(done)
 }
 
 /// Marks every active space owned by a reset account deleted (with its descendants),
 /// under the sequencers of all spaces involved. Returns how many spaces changed.
 async fn delete_owned_spaces(state: &AppState, account: [u8; 32]) -> ApiResult<u64> {
-    let roots = run_read(state.meta.clone(), move |tx| {
-        let prefix = tables::space_by_owner::prefix1(&account);
-        let mut out = Vec::new();
-        let mut buf = Vec::new();
-        for k in tables::space_by_owner::T.scan_keys(
-            tx,
-            KeyRange::prefix(&prefix, &mut buf),
-            crate::store::MAX_SCAN_LIMIT,
-            Dir::Asc,
-        )? {
-            let s = tables::space_by_owner::decode_key(&k)?.space_id;
-            if tables::space::T
-                .get(tx, &tables::space::key(&s))?
-                .is_some_and(|r| r.status == "active")
-            {
-                let tree = space_tree(tx, s)?;
-                out.push((s, tree));
-            }
-        }
-        Ok::<_, ApiError>(out)
-    })
-    .await?;
+    const PAGE: usize = 64;
+    let mut after: Option<Vec<u8>> = None;
     let mut n = 0u64;
-    for (root, tree) in roots {
-        let _guard = state.hub.lock_spaces(&tree).await;
-        let now = state.now_ms();
-        n += state
-            .write_effects(move |tx| {
-                let changed = mark_space_tree_deleted(tx, root, now)?;
-                let count = changed.len() as u64;
-                let effects = changed
-                    .into_iter()
-                    .map(|s| Effect::Space(s, SpaceEvent::Deleted))
-                    .collect();
-                Ok::<_, ApiError>((count, effects))
+    loop {
+        let start = after.take();
+        let rows = run_read(state.meta.clone(), move |tx| {
+            let prefix = tables::space_by_owner::prefix1(&account);
+            let mut buf = Vec::new();
+            let mut range = KeyRange::prefix(&prefix, &mut buf);
+            if let Some(k) = &start {
+                range = range.with_start(std::ops::Bound::Excluded(k));
+            }
+            tables::space_by_owner::T.scan_keys(tx, range, PAGE, Dir::Asc)
+        })
+        .await?;
+        let full = rows.len() == PAGE;
+        after = rows.last().cloned();
+        for k in rows {
+            let root = tables::space_by_owner::decode_key(&k)?.space_id;
+            let Some(tree) = run_read(state.meta.clone(), move |tx| {
+                if !tables::space::T
+                    .get(tx, &tables::space::key(&root))?
+                    .is_some_and(|r| r.status == "active" && r.owner == account)
+                {
+                    return Ok::<_, ApiError>(None);
+                }
+                Ok(Some(space_tree(tx, root)?))
             })
-            .await?;
+            .await?
+            else {
+                continue;
+            };
+            let _guard = state.hub.lock_spaces(&tree).await;
+            let now = state.now_ms();
+            n += state
+                .write_effects(move |tx| {
+                    let changed = mark_space_tree_deleted(tx, root, now)?;
+                    let count = changed.len() as u64;
+                    let effects = changed
+                        .into_iter()
+                        .map(|s| Effect::Space(s, SpaceEvent::Deleted))
+                        .collect();
+                    Ok::<_, ApiError>((count, effects))
+                })
+                .await?;
+        }
+        if !full {
+            return Ok(n);
+        }
     }
-    Ok(n)
 }
