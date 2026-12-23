@@ -1,0 +1,234 @@
+/** Sync's browser client. Pass File/Blob handles directly, including for batches. */
+import { connect, type Options, type TransferOptions, type Invoke } from "./connection";
+import { smallFileLimit, smallReadWindow } from "./selection";
+import type { Action, Result, Receipt, Status, WriteId } from "./wire";
+
+export type { Options, TransferOptions } from "./connection";
+export type { Change, Receipt, Status, WriteId } from "./wire";
+export type { Transfers } from "./meter";
+
+export type Phase =
+  | { phase: "newDevice" | "removed" }
+  // Display numbers are one-based, including the prefix as group one.
+  | { phase: "backup"; text: string; groups: [number, number] }
+  | { phase: "pairing"; code: string; fingerprint: string }
+  | { phase: "ready"; account: string; device: string };
+
+export type Enrollment = {
+  enrollmentId: string;
+  code: string;
+  fingerprint: string;
+  requestedKey: "primary" | "own";
+  preselect: "primary" | "own";
+  deviceLabel: string | null;
+  clientId: string;
+  namespace: string;
+};
+export type Pending = WriteId & {
+  label: string;
+  state: "queued" | "uploading" | "ready" | "sent" | "blocked";
+  pendingBytes: number;
+  blocked: string | null;
+};
+export type Entry = {
+  id: string;
+  name: string;
+  kind: "file" | "folder" | "mount" | "document" | "other";
+  deleted: boolean;
+};
+export type Metadata = {
+  id: string;
+  name: string;
+  size: number | null;
+  media: string | null;
+  version: string | null;
+  conflict: boolean;
+};
+export type BlobEntry = {id: string; name: string; size: number; media: string};
+export type Input = {path: string; file: Blob};
+export type PutOptions = TransferOptions & {expectedVersion?: string};
+export type ReadOptions = TransferOptions & {
+  /** Byte offsets [start, end). */
+  range?: readonly [number, number];
+};
+export type FileReadOptions = ReadOptions & {version?: string};
+type Destination = WritableStream<Uint8Array<ArrayBuffer>>;
+export type Output = {
+  path: string;
+  /** Called only when this file has a download slot. */
+  open(info: Metadata): Destination | Promise<Destination>;
+};
+
+function receipt(result: Result<unknown>): Receipt {
+  if (!result.write) throw new Error("Sync did not return a local write receipt.");
+  return result.write;
+}
+
+async function stream(
+  invoke: Invoke, action: Action, destination: Destination, options: ReadOptions,
+) {
+  const {range, signal, onProgress} = options;
+  if (range && (!range.every(Number.isSafeInteger) || range[0] < 0 || range[1] < range[0]))
+    throw new RangeError("Expected [start, end) byte offsets.");
+  const writer = destination.getWriter();
+  const {port1, port2} = new MessageChannel();
+  let written = 0;
+  let cause: {error: unknown} | undefined;
+  port1.onmessage = async ({data}: MessageEvent<Uint8Array<ArrayBuffer>>) => {
+    try {
+      const size = data.byteLength;
+      await writer.write(data);
+      written += size;
+      if (!signal?.aborted) onProgress?.(written);
+      port1.postMessage(true);
+    } catch (error) {
+      cause = {error};
+      port1.postMessage(false);
+    }
+  };
+  try {
+    const result = await invoke<number>({...action, range}, {signal}, undefined, port2);
+    if (result.value !== written) throw new Error("Incomplete Sync download.");
+    await writer.close();
+    return written;
+  } catch (error) {
+    const reason = cause ? cause.error : error;
+    // A destination may be stuck in write(). Do not make cancellation
+    // depend on that application's abort handler resolving.
+    void writer.abort(reason).catch(() => {});
+    throw reason;
+  } finally {
+    port1.close();
+    port2.close();
+    writer.releaseLock();
+  }
+}
+
+async function collect(read: (destination: Destination) => Promise<number>) {
+  const chunks: BlobPart[] = [];
+  await read(new WritableStream({write(chunk) { chunks.push(chunk); }}));
+  return new Blob(chunks);
+}
+
+function openSpace(invoke: Invoke, space: string) {
+  const call = async <T>(op: string, args = {}) => (await invoke<T>({space, op, ...args})).value;
+  const put = async (items: readonly Input[], options: TransferOptions, expected?: string) => {
+    if (!items.length) throw new TypeError("Select at least one file.");
+    const files = items.map(({path, file}) => ({
+      path, media: file.type || undefined,
+      modified: file instanceof File && file.lastModified >= 0 ? file.lastModified : undefined,
+    }));
+    const result = await invoke<string[]>({op: "write", space, files, expected}, options, items.map(i => i.file));
+    return {ids: result.value, write: receipt(result)};
+  };
+  const stat = (path: string) => call<Metadata | null>("stat", {path});
+  const readTo = (path: string, destination: Destination, options: FileReadOptions = {}) =>
+    stream(invoke, {op: "read", space, path, version: options.version}, destination, options);
+  const getBlobTo = (id: string, destination: Destination, options: ReadOptions = {}) =>
+    stream(invoke, {op: "getBlob", space, id}, destination, options);
+  return {
+    id: space,
+    list: (path = "/") => call<Entry[]>("list", {path}),
+    stat,
+    pending: () => call<Pending[]>("pending"),
+    /** Resolves at the durable local commit. Sync continues delivery in the background. */
+    async put(path: string, file: Blob, options: PutOptions = {}) {
+      const {ids, write} = await put([{path, file}], options, options.expectedVersion);
+      return {id: ids[0], write};
+    },
+    /** One ordered local commit and one shared receipt for the entire selection. */
+    putMany: (files: readonly Input[], options: TransferOptions = {}) => put(files, options),
+    /** Closes on success and aborts on failure. Resolves to verified bytes written. */
+    readTo,
+    /** Small downloads overlap. Each destination closes independently. */
+    async readManyTo(outputs: readonly Output[], options: TransferOptions = {}) {
+      let bytes = 0;
+      let failed: {reason: unknown} | undefined;
+      const active = new Set<Promise<void>>();
+      const check = () => {
+        if (failed) throw failed.reason;
+        options.signal?.throwIfAborted();
+      };
+      const one = async (output: Output, info: Metadata, version: string) => {
+        let prior = 0;
+        await readTo(output.path, await output.open(info), {
+          version, signal: options.signal,
+          onProgress: n => {
+            bytes += n - prior;
+            prior = n;
+            options.onProgress?.(bytes);
+          },
+        });
+      };
+      try {
+        for (const output of outputs) {
+          if (active.size >= smallReadWindow) await Promise.race(active);
+          check();
+          const info = await stat(output.path);
+          if (!info?.version) throw new DOMException("File not found", "NotFoundError");
+          if (info.size === null || info.size > smallFileLimit) {
+            await Promise.all(active);
+            check();
+            await one(output, info, info.version);
+          } else {
+            check();
+            const done = one(output, info, info.version)
+              .catch(reason => { failed ??= {reason}; })
+              .finally(() => active.delete(done));
+            active.add(done);
+          }
+        }
+      } finally {
+        // A failed operation never leaves a destination writing after it returns.
+        await Promise.all(active);
+      }
+      if (failed) throw failed.reason;
+      return bytes;
+    },
+    /** Collect a small result in memory. Use readTo for large files. */
+    read: (path: string, options?: FileReadOptions) => collect(out => readTo(path, out, options)),
+    async putBlob(name: string, data: Blob, options: TransferOptions = {}) {
+      const media = data.type || "application/octet-stream";
+      const result = await invoke<string>({op: "putBlob", space, name, media}, options, data);
+      return {id: result.value, write: receipt(result)};
+    },
+    blobs: () => call<BlobEntry[]>("blobs"),
+    getBlobTo,
+    getBlob: (id: string, options?: ReadOptions) => collect(out => getBlobTo(id, out, options)),
+  };
+}
+
+export type Space = ReturnType<typeof openSpace>;
+export type Sync = Awaited<ReturnType<typeof openSync>>;
+
+export async function openSync(options: Options) {
+  const {invoke, close} = await connect(options);
+  const call = async <T>(op: string, args = {}) => (await invoke<T>({op, ...args})).value;
+  const phase = async (op: string, args = {}) => {
+    const value = await call<Phase>(op, args);
+    if (value.phase === "backup") {
+      const [a, b] = value.groups;
+      value.groups = [a + 1, b + 1];
+    }
+    return value;
+  };
+  return {
+    begin: () => phase("begin"),
+    confirm: (answers: readonly (readonly [number, string])[]) =>
+      phase("confirm", {answers: answers.map(([i, answer]) => [i - 1, answer])}),
+    requestEnrollment: () => phase("requestEnrollment"),
+    cancelEnrollment: () => phase("cancelEnrollment"),
+    awaitEnrollment: () => phase("awaitEnrollment"),
+    enrollments: () => call<Enrollment[]>("enrollments"),
+    /** Show the requesting device's code and fingerprint for comparison first. */
+    approve: (request: Enrollment) => call<null>("approve", {request}),
+    recover: (key: string) => phase("recover", {key}),
+    status: () => call<Status>("status"),
+    /** Drive the outbox to completion or a blocked write. Check the returned status. */
+    flush: () => call<Status>("flush"),
+    retry: () => call<null>("retry"),
+    discard: ({space, intent}: WriteId) => call<null>("discard", {space, intent}),
+    space: async (name: string) => openSpace(invoke, await call<string>("space", {name})),
+    close,
+  };
+}

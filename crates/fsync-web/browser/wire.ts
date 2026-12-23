@@ -1,0 +1,41 @@
+// Private typed messages between a browser application and its replica.
+import type { Transfers } from "./meter";
+
+export type DeviceConfig = {
+  origin: string;
+  namespace: string;
+  clientId: string;
+  account: string;
+  label: string;
+  password?: CryptoKey;
+};
+
+export type Status = {
+  online: boolean; realtime: boolean; pending: number; bytes: number; blocked: number; faults: number;
+};
+export type WriteId = { space: string; intent: string };
+export type Receipt = WriteId & { bytes: number; pendingBytes: number };
+export type Result<T> = { value: T; write?: Receipt };
+export type Change =
+  | { type: "status"; status: Status }
+  | { type: "changed"; space: string }
+  | { type: "conflict"; space: string; node: string }
+  | { type: "enrollment" }
+  | { type: "verificationFailed"; space: string | null }
+  | ({ type: "committed"; seq: string } & WriteId)
+  | ({ type: "blocked"; code: string } & WriteId);
+
+export type Action = { op: string } & Record<string, unknown>;
+export type Call = {
+  id: number; action: Action; files?: Blob[] | Blob; sink?: MessagePort;
+};
+export type ToWorker = { init: DeviceConfig } | Call | { cancel: number } | { close: true };
+export type Failure = { name: string; message: string };
+export type FromWorker =
+  | { id: number; result: Result<unknown> }
+  | { id: number; error: Failure }
+  | { id: number; prepared: number }
+  | { fatal: Failure }
+  | { auth: MessagePort; fresh: boolean }
+  | { event: Change }
+  | { activity: Transfers };

@@ -16,3 +16,5 @@ crates/**/drive-data/
 !drive/src/**
 !drive/tests/**
 drive/src/wasm/
+crates/fsync-web/browser/wasm/
+crates/fsync-web/example/dist/

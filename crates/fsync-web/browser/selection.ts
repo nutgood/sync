@@ -2,6 +2,10 @@
 export const smallFileLimit = 256 * 1024;
 export const maxBatchFiles = 24;
 
+// Small reads can share a browser connection pool. A large file uses
+// the entire adaptive chunk window by itself.
+export const smallReadWindow = 6;
+
 // Only group consecutive siblings. Directory creation, replacements
 // and conflict policy stay with the application.
 export function smallSiblings(

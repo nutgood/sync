@@ -12,7 +12,7 @@ export type Download = {
   remaining?: number;
   progress?: (n: number) => void;
   chunks: BlobPart[];
-  writer?: WritableStreamDefaultWriter;
+  writer?: Pick<WritableStreamDefaultWriter<Bytes>, "write">;
   signal?: AbortSignal;
 };
 
@@ -75,9 +75,10 @@ export function installHost(settings: Settings) {
         if (bytes.byteLength>download.remaining) throw new Error("Download exceeded the expected size.");
         download.remaining-=bytes.byteLength;
       }
+      const size = bytes.byteLength;
       if (download.writer) await download.writer.write(bytes);
       else download.chunks.push(bytes);
-      download.progress?.(bytes.byteLength);
+      download.progress?.(size);
     },
   };
 
@@ -88,7 +89,7 @@ export function installHost(settings: Settings) {
     },
   });
 
-  async function stage<T>(source: Blob | File[], write: () => Promise<T>) {
+  async function stage<T>(source: Blob | Blob[], write: () => Promise<T>) {
     // WebKit may expose IndexedDB without StorageManager in workers.
     // Quota preflight is advisory. The durable write still checks errors.
     const size = Array.isArray(source) ? source.reduce((n,file)=>n+file.size,0) : source.size;

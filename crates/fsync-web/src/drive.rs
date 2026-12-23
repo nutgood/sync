@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use fsync_client::{
     AccountId, AccountStatus, AutoComplete, DeviceId, Directory, EnrollmentOutcome,
     EnrollmentRequest, Error, Event, Host, InviteId, KeyChoice, LinkSpace, MemberId, MemoryStore,
-    Node, NodeId, Role, SignUpOutcome, Space, SpaceId, Status, Sync, SyncConfig, VersionId,
+    Node, NodeId, Role, Space, SpaceId, Sync, SyncConfig, VersionId,
 };
 use fsync_tree::ROOT;
 use futures::future::{Either, select};
@@ -13,7 +13,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
-use crate::host;
+use crate::{
+    host,
+    session::{self, status},
+};
 
 mod developer;
 mod document;
@@ -558,11 +561,6 @@ enum Command {
     },
 }
 
-fn status(s: &Status) -> Value {
-    json!({"online":s.online, "realtime":s.realtime, "pending":s.pending_batches,
-           "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len()})
-}
-
 impl Drive {
     fn device(&self) -> Result<&Sync, Error> {
         match &self.session {
@@ -584,29 +582,7 @@ impl Drive {
     }
 
     async fn phase(&self) -> Result<Value, Error> {
-        let s = self.device()?;
-        if s.account_status() == AccountStatus::NoAccount
-            && let SignUpOutcome::AccountExists { .. } = s.sign_up().await?
-        {
-            return Ok(json!({"phase":"newDevice"}));
-        }
-        match s.account_status() {
-            AccountStatus::MasterKeyUnconfirmed { .. } => {
-                let key = s.master_key_ceremony().ok_or(Error::Rng)?;
-                Ok(json!({"phase":"backup", "text":key.text, "groups":key.ask_groups}))
-            }
-            AccountStatus::PendingEnrollment {
-                code, fingerprint, ..
-            } => Ok(json!({"phase":"pairing", "code":code, "fingerprint":fingerprint})),
-            AccountStatus::Ready {
-                account_id,
-                device_id,
-            } => Ok(json!({"phase":"ready", "account":account_id, "device":device_id})),
-            AccountStatus::Reset { .. } => Err(Error::InvalidArgument(
-                "An account reset is pending.".into(),
-            )),
-            AccountStatus::NoAccount => Err(Error::NoAccount),
-        }
+        session::phase(self.device()?).await
     }
 
     async fn dispatch(&self, cmd: Command, transfer: JsValue) -> Result<Value, Error> {

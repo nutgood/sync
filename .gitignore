@@ -25,6 +25,8 @@
 /drive/dist-drive/
 /drive/dist-admin/
 /drive/src/wasm/
+/crates/fsync-web/browser/wasm/
+/crates/fsync-web/example/dist/
 /drive/test-results/
 /drive/playwright-report/
 __pycache__/
