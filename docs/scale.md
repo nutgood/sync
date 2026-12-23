@@ -1,0 +1,134 @@
+# Capacity and load testing
+
+Use a disposable installation. The tests create real credentials, metadata and objects, and some tests advance a clock or delete records. Never use an existing account, production database, live mount or a prefix shared with another run. One successful load test cannot qualify a deployment for a specific capacity or availability target.
+
+## Start with a workload
+
+Record the distribution of **bytes and counts** by file size. Sample both new files and replacements. Count distinct encrypted chunks per owner, how many spaces reference each chunk, edges per manifest, retained versions, signed log entries, peak concurrent devices and daily churn. Record payloads and metadata separately. Deduplication, inline objects, sharing and the time between checkpoints all affect the ratio.
+
+For each file-size class, multiply the number of retained files by its measured average chunk count. Add the observed manifest, log and account costs once at their respective cardinalities. Use bytes throughout, including when distinguishing decimal MB from MiB. Include these additional costs.
+
+- History, staging, temporary reservations, idempotency replies, retention and deletion queues.
+- PostgreSQL indexes, growth between vacuums, WAL, maintenance space, standby copies and backups. Check [per-relation limits and partition skew](postgresql.md#size-the-metadata-tables).
+- Ciphertext, padding, manifest objects, old generations awaiting collection, bucket version retention, replication or parity and off-site copies.
+- Restore bandwidth and the space and time to restore into an isolated destination. Rehearse recovery of matching database and storage snapshots.
+
+A useful lower bound for steady cleanup throughput is retired objects per day divided by 86,400. A backlog can only shrink when successful deletion outpaces new retirements. Measure the object store itself including recovery from transient failures. The metadata retirement worker and the physical deletion worker do different jobs.
+
+## Measure PostgreSQL space
+
+The sample uses the real PostgreSQL map and counter definitions in a temporary, randomly named schema. It generates synthetic binary keys and opaque values with sizes measured from Drive uploads. It does not read application data or write bucket objects. Use a dedicated UTF-8 database with schema creation rights. Provide its connection URI in a private file readable by the test user.
+
+```sh
+export FSYNC_TEST_DATABASE_URL_FILE=/private/benchmark-uri
+python3 -m venv "$HOME/.cache/sync-bench"
+"$HOME/.cache/sync-bench/bin/python" -m pip install 'psycopg[binary]>=3.2,<4'
+"$HOME/.cache/sync-bench/bin/python" scripts/benchmark-metadata.py \
+    --chunks 1000000 --files 100000 --accounts 10000 \
+    --owners 1000 --fanout 776 --output sizes.json
+```
+
+The output separates heap, primary indexes, TOAST, auxiliary storage and logical bytes. The fields are in bytes. Each sample starts from empty tables with the indexes already present. Samples are collected after vacuum and analyze. The script drops only its own schema on normal exit. Allow several GB of temporary database space and additional WAL. A killed process may leave a `syncsize_*` schema behind.
+
+| Sample | What one unit includes |
+| --- | --- |
+| `leaf` | One new data chunk, one owner and one space, one manifest edge, both directions of reachability and reference counters. |
+| `file` | One separate manifest object, its references, one new file version, device batch and log head. |
+| `log` | One retained signed batch with one file operation. Model this independently because checkpoints can allow truncation. |
+| `account` | Representative durable rows for one personal account, two devices and one space. Shared namespace rows are approximated per user. |
+
+Set a count to zero to skip that sample. Change `--fanout` to the observed number of data chunks per manifest, `--owners` to vary locality and `--seed` to repeat with new keys. The payload bytes are reused within a sample. Do not infer WAL, compression or write throughput from this generator. Its fresh indexes exclude long-term fragmentation and the fixed guard table, and it does not model raw application databases, old versions, repeated edges or a nonuniform tenant distribution. Recheck your actual relations over time.
+
+For a separate comparison of PostgreSQL commit, notification and snapshot costs, install `pgbench` 17 or newer and run `$HOME/.cache/sync-bench/bin/python scripts/benchmark-postgres.py --clients 1 8 32 --seconds 5 --trials 3 --output commits.json`. The harness uses synthetic transactions on its own test tables. WAL and synchronous standby settings affect the result.
+
+## Measure API operations
+
+Start with a loopback SQLite run. The report file must be new.
+
+```sh
+FSYNC_BENCH_OUTPUT="$PWD/sqlite.jsonl" \
+  cargo test --locked --release -p fsync-server --test scale \
+  -- --ignored --exact signed_api_load --nocapture
+```
+
+The benchmark authenticates each client and checks signed commits, log freshness and complete downloaded bytes. Users run sequential request streams concurrently. Cluster runs alternate requests between independent listeners and pools in one test process. There is no load balancer or TLS gateway. Request limits allow high rates and periodic workers are off. For rate limiting, failover and a real process boundary use the [replica tests](replicas.md) too.
+
+| Variable | Default and meaning |
+| --- | --- |
+| `FSYNC_BENCH_STORE` | `sqlite` with local files, `postgres` with local files, `s3` with PostgreSQL or `cluster` with PostgreSQL and S3. |
+| `FSYNC_BENCH_REPLICAS` | 1. Only cluster mode allows more, up to 32. |
+| `FSYNC_BENCH_CLIENTS` | `1,8,32` simultaneous users in successive runs. |
+| `FSYNC_BENCH_SECONDS`, `FSYNC_BENCH_TRIALS` | Five seconds per workload and three trials. Latency includes outstanding requests that finish after the time window. |
+| `FSYNC_BENCH_WORK` | `append,read,upload,download`. Use a subset to focus a test. |
+| `FSYNC_BENCH_BYTES`, `FSYNC_BENCH_CHUNKS` | 262144 bytes in one data chunk. Each upload also has a 512-byte manifest, a reservation, edge registration and a signed commit. |
+| `FSYNC_BENCH_POOL`, `FSYNC_BENCH_PARTITIONS` | 12 database connections per instance and automatic layout detection. Set a partition count for an empty PostgreSQL database. |
+
+Use `FSYNC_TEST_DATABASE_URL_FILE` and, if needed, `FSYNC_TEST_DATABASE_CA_FILE` for PostgreSQL. Add a disposable bucket, private key files or workload identity, region and unique prefix via the [object storage settings](object-storage.md#checks), replacing `FSYNC_S3_` with `FSYNC_TEST_S3_`. With the test credentials exported, run two instances together.
+
+```sh
+FSYNC_BENCH_OUTPUT="$PWD/two.jsonl" FSYNC_BENCH_STORE=cluster \
+  FSYNC_BENCH_REPLICAS=2 FSYNC_TEST_S3_PREFIX="bench/$(date +%s)-$$" \
+  cargo test --locked --release -p fsync-server --test scale \
+  -- --ignored --exact signed_api_load --nocapture
+```
+
+The API test uses opaque random bytes. Repeated downloads read the most recent upload and may be hot in cache. It measures server throughput separately from browser encryption, chunking, rendering and local storage. Inspect the trial count, completed operations, elapsed time, median, p95 and p99 and the before/after database counters per replica. A high median throughput can hide occasional stalls. Report outliers and failures, including aborted trials.
+
+
+The JSONL fields `pool_per_replica` and `requested_partitions` record the requested SQL settings. A null partition count means automatic detection. The client retains up to 1 GiB of test data, plus request buffers and the server's working set. A sustained upload run can create many times that amount in the bucket. The test deliberately leaves remote storage in place for inspection.
+
+### Contention and maintenance
+
+Run each command with a **new** database URI file and, when it uses objects, a fresh prefix. For example, to check whole-tree sharing while unrelated clients keep reading, use the cluster test environment from above.
+
+```sh
+FSYNC_BENCH_OUTPUT="$PWD/mounts.jsonl" \
+  cargo test --release --locked -p fsync-server --test http_spaces \
+  -- --ignored --exact mounted_tree_isolation --nocapture
+```
+
+Substitute the test binary and case below. The first four use a fresh `FSYNC_BENCH_OUTPUT` path. The maintenance tests print timings and transaction counts to the terminal.
+
+| Binary | Case | Storage and workload |
+| --- | --- | --- |
+| `isolation` | `tenant_isolation` | PostgreSQL. Exercise a busy owner, a large manifest and reused links alongside unrelated writes. |
+| `http_spaces` | `mounted_tree_isolation` | PostgreSQL and S3. Compare idle, small and large mounts across two instances. |
+| `garbage_collection` | `retired_chunks_under_load` | PostgreSQL and S3. Time metadata retirement for `FSYNC_BENCH_CHUNKS` (100000) and `FSYNC_BENCH_OWNERS` (32) alongside unrelated work. |
+| `object_deletion` | `delete_retired_objects` | PostgreSQL and S3. Actually write, retire, delete and check `FSYNC_BENCH_OBJECTS` (4097) small objects. Verify a live object survives. |
+| `maintenance` | `postgres_maintenance_at_scale` | PostgreSQL. Compare initial, idle and active retention and truncation passes. |
+| `maintenance` | `sqlite_maintenance_at_scale` | Same on local SQLite. |
+
+Start small with `FSYNC_BENCH_SPACES=10000 FSYNC_BENCH_ACTIVE=100` for maintenance. Defaults are one million spaces and one thousand subsequently active spaces. Idle passes after indexing cost much less than a first pass or an audit. Include both when scheduling. Simulate the real database round trip, synchronous standby and object request latency. Fast disposable filesystems can estimate the cost of the code while hiding the cost of durable writes.
+
+## Measure Drive in a browser
+
+Install the [local build prerequisites](../drive/INSTALL.md#host-prerequisites-and-commands), then run a first pair of transfers. The benchmark creates and pairs two independent browser profiles. It only runs with the opt-in variable set.
+
+```sh
+./drive.sh build
+cd drive
+npx playwright install chromium
+DRIVE_TRANSFER_BENCH=1 DRIVE_BENCH_NETWORKS=local DRIVE_BENCH_MB=1,10 \
+  DRIVE_BENCH_REPORT="$PWD/transfers.jsonl" \
+  npm test -- tests/transfer-bench.spec.ts --workers=1
+```
+
+Use `DRIVE_BENCH_MB=1,10,100,1000` for decimal MB, `DRIVE_BENCH_REPEAT=3` for three trials, and one or more comma-separated network names. The relay shares a bandwidth budget across sockets in each direction and applies a propagation delay. It does not simulate congestion control, packet loss, jitter, a TLS gateway or browser throttling.
+
+| Network | Upload Mbit/s | Download Mbit/s | Round trip ms |
+| --- | ---: | ---: | ---: |
+| local | Uncapped | Uncapped | No added delay |
+| fiber | 1000 | 1000 | 10 |
+| home | 50 | 250 | 40 |
+| remote | 200 | 200 | 150 |
+| mobile | 10 | 40 | 90 |
+
+The default server uses temporary SQLite and local files. For PostgreSQL, set `DRIVE_BENCH_DATABASE_FILE` to a **fresh** database URI file and, if needed, `DRIVE_TEST_DATABASE_CA_FILE`. Select one network per run because each profile registers a new test installation. Use `DRIVE_BENCH_DATA_ROOT` for a fresh external file directory or `DRIVE_BENCH_S3=1` with the disposable `FSYNC_TEST_S3_*` configuration above. Supply absolute paths. Set `DRIVE_BIN` if the release server is outside the standard Cargo target directory.
+
+The JSONL report appends one row per completed trial. `localMs` ends when the original browser shows the file and `uploadMs` when the paired browser sees it, both measured from file selection. `downloadMs` runs from choosing download through saving the complete file. Each saved block is verified against the original after timing. The receiving client has no payload cached. Server, OS and bucket caches may still be warm. `sent` and `received` count all bytes relayed in the measured direction including protocol overhead. Keep the generated files private, remove the test installation when finished, and never publish test credentials or traces with live headers.
+
+## Decide whether to expand
+
+Repeat with a long-lived database at the anticipated key distribution and with the slowest storage tier. Track first-byte and complete transfer times, p95 and p99 request latency, throughput, retries, quota and spool rejections, session revocations, maintenance age, database and object errors, WAL and standby lag. Check the busiest account separately. An extra API server cannot fix a saturated database, disk or bucket.
+
+Keep headroom for a node loss and for backup or restore. Run during a planned primary switchover, verify that clients resume and that acknowledged writes remain readable, then restore a matched backup in isolation and repeat the content checks. Record the observed recovery time and the oldest recoverable point. One primary, one maintenance leader, the metadata layout and the selected object store all impose independent limits. A capacity estimate alone supplies no evidence of acceptable recovery time or throughput at that size.

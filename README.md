@@ -39,8 +39,9 @@ For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions C
 
 The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md).
 
-**Upgrading an existing server** requires a maintenance window for metadata schema 2. Stop all API processes and back up the database and corresponding files or objects together before starting the new version. SQLite upgrades on first open. Follow [the PostgreSQL upgrade procedure](docs/postgresql.md) for PostgreSQL. Old binaries cannot maintain the new indexes. To roll back, restore the matching backup before starting the old version.
+**Upgrading an existing server** requires a maintenance window for SQLite schema 2 and PostgreSQL schema 3. Stop all API processes and back up the database and corresponding files or objects together before starting the new version. SQLite upgrades on first open. Follow [the PostgreSQL upgrade procedure](docs/postgresql.md) for PostgreSQL. Old binaries cannot maintain the new indexes. To roll back, restore the matching backup before starting the old version.
 
+- [Size PostgreSQL and test throughput](docs/scale.md) with real uploads, retention and object deletion.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
 - [Run Drive separately from the Sync API](docs/browser-apps.md) and register additional browser clients.
 - [Manage users and namespaces](docs/admin.md) in Sync admin. Sign in using [operator OIDC](docs/admin.md#operator-sign-in-with-openid-connect) or a private key. Inspect storage and access, adjust quotas and revoke sessions.

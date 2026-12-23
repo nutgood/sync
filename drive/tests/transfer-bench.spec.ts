@@ -96,6 +96,15 @@ for (const network of enabled ? networks : []) {
     const link = await relay(port);
     const settings:NodeJS.ProcessEnv = { DRIVE_PUBLIC_URL:link.origin };
     if (env.DRIVE_BENCH_DATABASE_FILE) settings.FSYNC_DATABASE_URL_FILE=env.DRIVE_BENCH_DATABASE_FILE;
+    if (env.DRIVE_BENCH_S3 === "1") {
+      for (const [key, value] of Object.entries(env)) {
+        if (key.startsWith("FSYNC_TEST_S3_")) settings[key.replace("FSYNC_TEST_", "FSYNC_")] = value;
+      }
+      if (!settings.FSYNC_DATABASE_URL_FILE || !settings.FSYNC_S3_BUCKET ||
+          !settings.FSYNC_S3_PREFIX?.replaceAll("/", "").trim()) {
+        throw new Error("Supply a disposable benchmark database, test bucket and unique prefix");
+      }
+    }
     const root = env.DRIVE_BENCH_DATA_ROOT;
     if (root && !settings.FSYNC_DATABASE_URL_FILE) throw new Error("Use a disposable PostgreSQL database with an external storage root");
     const host = new Instance([],settings,root);
@@ -131,7 +140,8 @@ for (const network of enabled ? networks : []) {
         const downloadMs = Math.round(await receive(peer,name,size,hashes));
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
-        const result = JSON.stringify({network,...profiles[network],mb,trial,localMs,uploadMs,downloadMs,sent,received});
+        const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
+        const result = JSON.stringify({backend,network,...profiles[network],mb,trial,localMs,uploadMs,downloadMs,sent,received});
         console.log("TRANSFER",result);
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
       }
