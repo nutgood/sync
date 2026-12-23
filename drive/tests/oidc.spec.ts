@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeApp } from "./native-app";
-import type { APIRequestContext, Page } from "@playwright/test";
-import { action, add, button, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
+import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
+import { action, add, button, bytes, createLink, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
 import { inspectWorker, diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
@@ -636,5 +636,53 @@ test("the native login rejects a denied request and invalid provider responses b
   } finally {
     await close();
     rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test("an OIDC device resumes a sealed offline upload after a browser process restart",async({playwright,browserName,browser},info)=>{
+  const {drive,provider,close}=await start({only:true,open:true});
+  const directory=mkdtempSync(join(tmpdir(),"drive-restart-"));
+  const {launchOptions,viewport}=info.project.use;
+  let context:BrowserContext|undefined;
+  const launch=async()=>{
+    context=await playwright[browserName].launchPersistentContext(directory,{...launchOptions,viewport});
+    return context.pages()[0] ?? await context.newPage();
+  };
+  try {
+    const file="Journey.bin";
+    const original=randomBytes(12*1024*1024+13);
+    const first=await launch();
+    await enroll(first,drive.origin);
+    const before=await protection(first);
+    expect(before).toMatchObject({mode:"automatic",key:false});
+    await sync(first);
+    await drive.stop();
+    await add(first,file,original,"application/octet-stream");
+    await first.context().close();
+    context=undefined;
+
+    // A full process restart needs a new provider grant. The existing
+    // browser profile can unlock the device without another password.
+    await drive.start(false);
+    const second=await launch();
+    await second.goto(drive.origin);
+    await authButton(second).click();
+    await expect(open(second,file)).toBeVisible();
+    expect(await protection(second)).toEqual(before);
+    expect(provider.exchanges).toBe(2);
+    await sync(second);
+    const link=await createLink(second,file);
+    const guest=await browser.newPage();
+    try {
+      await guest.goto(link);
+      const saved=await bytes(guest,()=>button(guest,"Download").click());
+      expect(saved.data.equals(original)).toBe(true);
+    } finally {await guest.close();}
+  } finally {
+    try {await context?.close();}
+    finally {
+      rmSync(directory,{recursive:true,force:true,maxRetries:3});
+      await close();
+    }
   }
 });
