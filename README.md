@@ -41,6 +41,7 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 
 **Upgrading an existing server** requires a maintenance window for SQLite schema 2 and PostgreSQL schema 3. Stop all API processes and back up the database and corresponding files or objects together before starting the new version. SQLite upgrades on first open. Follow [the PostgreSQL upgrade procedure](docs/postgresql.md) for PostgreSQL. Old binaries cannot maintain the new indexes. To roll back, restore the matching backup before starting the old version.
 
+- [Run multiple Sync API servers](docs/replicas.md) on PostgreSQL and shared object storage.
 - [Size PostgreSQL and test throughput](docs/scale.md) with real uploads, retention and object deletion.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
 - [Run Drive separately from the Sync API](docs/browser-apps.md) and register additional browser clients.

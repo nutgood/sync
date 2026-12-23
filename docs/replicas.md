@@ -1,0 +1,91 @@
+# Running multiple Sync API servers
+
+Choose the deployment by storage type. The Drive website can run on multiple hosts in every case. Browsers use a single stable Sync URL.
+
+| Metadata | Encrypted files | Active API processes |
+| --- | --- | --- |
+| SQLite | Local filesystem | One |
+| PostgreSQL | Local filesystem or [NFS](nfs.md) | One per installation, including on a shared mount |
+| PostgreSQL | [S3-compatible object store](object-storage.md) | One by default, multiple in cluster mode |
+
+Additional API processes can handle more connections and allow one process to restart while others serve requests. The metadata database still has **one writable primary**. All servers use the same bucket, prefix and installation marker. Only one runs periodic maintenance at a time. Adding API processes does not split a busy space across databases, raise a shared request limit or multiply deletion throughput. Test [your actual load](scale.md) before and after scaling.
+
+## Prepare the deployment
+
+1. Choose a PostgreSQL primary endpoint with direct sessions. Use a dedicated database and role and require verified TLS for remote access. Follow [PostgreSQL setup](postgresql.md) and the [object store requirements](object-storage.md). Back up the database and bucket together. Test restores into an isolated destination. A database operator or failover manager must fence the old primary before promotion.
+2. Reserve at least `FSYNC_DATABASE_POOL_SIZE + 2` primary connections per clustered server. For three replicas with the default pool of 12, budget 42 connections plus space for migrations, monitoring, administrative access, reconnects and any extra replica during a rollout. Each API process opens a dedicated session for admission, leadership and presence and a second for committed changes. A single S3 server outside cluster mode needs just the admission session in addition to its pool. Avoid transaction or statement pooling and load balancing SQL across readers.
+3. Supply **a private directory per API process**. It holds the local lock and temporary uploads. Never share it between replicas. Size local disk, memory, file descriptors and the [upload limits](upload-limits.md) for each instance. The object store and database hold the persistent data. Keep credentials outside the scratch directory.
+4. Set identical origins, client IDs, issuer, claim rules, secrets, trusted proxy settings, storage configuration, quotas, limits and policies on every replica. The development issuer cannot be used. For private [admin](admin.md), use a common OIDC policy or mount the same operator key from a private secret. Disable key sign-in explicitly if the provider is the only way in. Do not generate different operator keys per pod.
+5. For a new installation, start a single API with the intended settings first. For an upgrade or change of mode, **drain traffic and stop all APIs and administrative commands first**. Follow the [schema upgrade](postgresql.md#upgrade-an-existing-postgresql-deployment) before starting the other replicas. The server refuses to mix exclusive and clustered S3 processes on the same primary.
+
+### Example with two API processes
+
+Use the release `drive` executable from the repo root after `./drive.sh build` and `(cd drive && npm run build:admin)`. These commands assume database and S3 settings, a production OIDC provider or an explicit operator key, and private scratch directories owned by the server user. Configure the [separate browser client](browser-apps.md) using the same origins. Use a trusted TLS gateway that preserves the Host header and overwrites forwarded client addresses if proxy trust is enabled.
+
+```sh
+export FSYNC_CLUSTER=true
+export FSYNC_API_ONLY=true
+export FSYNC_WEB_DIR="$PWD/drive/dist-admin"
+export FSYNC_PUBLIC_URL=https://sync.example.org
+export DRIVE_PUBLIC_URL=https://drive.example.org
+export FSYNC_ADMIN_PUBLIC_URL=https://admin.internal.example.org
+export FSYNC_DATABASE_URL_FILE=/run/secrets/postgres-uri
+export FSYNC_DATABASE_POOL_SIZE=12
+
+FSYNC_REPLICA_NAME=api-a ./target/release/drive --no-setup \
+    --data /var/lib/sync-a --listen 127.0.0.1:8080
+```
+
+In a second service with the same environment, run the following command after the first reports ready.
+
+```sh
+FSYNC_REPLICA_NAME=api-b ./target/release/drive --no-setup \
+    --data /var/lib/sync-b --listen 127.0.0.1:8082
+```
+
+Use a distinct label of 1–128 ASCII letters, digits, dots, hyphens or underscores. The name is for operators. It does not select a leader. Create invitations in Sync admin. Keep `/admin` and `/admin/*` off the public route, allow the private hostname only on a trusted network and block direct access to the API listeners. The standalone `fsync-server` also accepts `FSYNC_CLUSTER` and `FSYNC_REPLICA_NAME`. The Drive console and browser login routes are part of the `drive` binary.
+
+## Route and observe traffic
+
+- Route to ready backends without sticky sessions. Forward WebSocket upgrades and allow long polls. Disable caching of API and callback responses. Preserve authorization and idempotency headers. Keep authentication codes, query strings, cookies, invitation URLs and bearer tokens out of logs. Avoid proxy buffering of large uploads.
+- For the `drive` binary, probe `/healthz` for process liveness and `/readyz` for traffic eligibility. Readiness checks the database and storage identity as well as coordination. Liveness remains available during database recovery. Give a starting instance time to create or check schema and reconnect. Remove it from rotation before stopping it. Allow in-flight work to finish.
+- In [Sync admin](admin.md#check-database-and-disk-capacity), open **API replicas**. Check the number of admitted servers, the worker leader, database and upload queues, conflicts, pool timeouts, sockets, relay progress and dropped presence. Admission and leadership come from PostgreSQL locks. Samples refresh approximately every two seconds, skip busy pools and can age independently. A missing sample alone does not prove a server has stopped.
+- Check the database, bucket and gateway independently. Alert on no leader, repeated coordination loss, growing queue age, lagging standbys, blocked queries, connection exhaustion, persistent storage errors and frequent client reconnects. Track request rates and high-percentile latency for the busiest accounts as well as totals. Monitor individual table and index sizes, WAL, vacuum, transaction and MultiXact age. Large partitions and hot shared rows need particular attention.
+- The admission heartbeat runs every two seconds with an eight-second SQL timeout. Measure end-to-end recovery independently. On a lost session the server stops admitting work, interrupts the old pool, closes affected sockets and attempts to rejoin with a delay of up to ten seconds between attempts. Another connected server can take the maintenance lock when the old session ends. PostgreSQL must detect the broken session and the routing layer must remove unready backends.
+
+## What survives a restart
+
+| State | Behavior |
+| --- | --- |
+| Committed metadata, signed history and access changes | Persist in PostgreSQL. Objects are immutable generations. The installation marker must match. An interrupted upload may need a new reservation. |
+| Sessions and receipts | A client can reconnect to any replica and prove its session. Use the original idempotency key and identical operation for a supported retry. Resolve ambiguous commits from durable state. Never blindly resubmit a mutation with a fresh key. |
+| Space updates and revocations | A transaction records changes and delivery information together. Each server reads newly committed events, normally every 25 ms with open sockets or 100 ms at idle, with local wakeups. A stalled or interrupted reader closes sockets to force resynchronization from the authoritative log. |
+| Cursors and presence | Best effort. Encrypted LIVE events pass through PostgreSQL notifications and bounded queues. They may drop during bursts. They do not enter the signed log. |
+| OIDC challenges and operator tickets | Shared across replicas with the same policy. An OIDC callback is one-use. Start sign-in again after a primary crash or promotion. Operator tickets can survive API restarts. End them explicitly. |
+| Limits | Authentication and sensitive action budgets persist. Short request budgets are shared while the primary is up. Upload spools, concurrency and per-socket limits are local. |
+
+PostgreSQL [unlogged tables](https://www.postgresql.org/docs/19/sql-createtable.html) hold disposable relay data, transient challenges and tickets, short traffic budgets, guard rows and telemetry. These can clear during a database crash or standby promotion. The API rebuilds guards and reconnects. Replicated protocol state comes from durable tables. A highly available database must enforce the durability and recovery point required by the installation.
+
+## Rehearse recovery
+
+1. Use an isolated database and disposable bucket. Start two APIs and two private browser profiles. Register and pair a device. Route the second profile to the other instance and verify an upload by downloading and comparing the complete file.
+2. Start sign-in on one backend and finish through another. Change access across servers. Stop the current worker leader, check the other becomes leader and verify client reconnection. Restart the first and check there is still one leader. Test ordinary and operator sign-out across both.
+3. Trigger a controlled primary switchover. Track readiness, retry responses and time to reconnect. Check acknowledged writes, reauthenticate where necessary and verify both directions of file transfer. Restore the paired backup separately and repeat. Measure again with realistic traffic and a delayed or partially unavailable bucket.
+
+For automated checks, export `FSYNC_TEST_DATABASE_URL_FILE` and the [test bucket settings](object-storage.md#checks) including a unique `FSYNC_TEST_S3_PREFIX`. Use a fresh disposable installation for each command. The library tests can interrupt their own PostgreSQL sessions and temporarily change schema version. Never run these tests on a live deployment.
+
+```sh
+cargo test --locked -p fsync-server --lib live_cluster_ -- --ignored --test-threads=1
+cargo test --locked -p fsync-server --test realtime live_cluster_ -- --ignored
+cargo test --locked -p fsync-server --test http_idempotency live_cluster_ -- --ignored
+```
+
+For the browser test, use a separate empty database, change the prefix and run the following commands. Playwright launches two independent API processes with a local test provider and routes requests between them.
+
+```sh
+./drive.sh build
+cd drive
+npx playwright install chromium
+DRIVE_TEST_CLUSTER_DATABASE_FILE="$FSYNC_TEST_DATABASE_URL_FILE" \
+    npm test -- tests/replicas.spec.ts --workers=1
+```

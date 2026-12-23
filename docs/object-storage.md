@@ -2,7 +2,7 @@
 
 Use this profile when the encrypted file store should outlive the API machine. Keep PostgreSQL on durable database storage. The object store holds opaque ciphertext and a random installation marker. Each API process has its own **private local scratch directory** for upload spools and temporary files. Keep OIDC and operator credentials outside that directory. Never start two processes on the same scratch directory.
 
-For a small host, use [SQLite or PostgreSQL with files](postgresql.md). A shared file server has its own [NFS profile](nfs.md).
+For a small host, use [SQLite or PostgreSQL with files](postgresql.md). A shared file server has its own [NFS profile](nfs.md). To run multiple APIs, set up [cluster mode](replicas.md) with PostgreSQL and this object store.
 
 ## Start a new installation
 

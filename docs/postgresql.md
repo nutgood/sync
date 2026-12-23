@@ -4,7 +4,7 @@ For a new single-host installation with automatic provisioning, use [Docker Comp
 
 Drive and the standalone Sync API use SQLite by default. Set a database URL to put the account directory, invitations, login grants, sessions, encrypted metadata, namespace usage and protocol logs in PostgreSQL. Both backends implement the same ordered transactions and counters. This choice is independent of SQLite databases synced **by** client applications.
 
-Encrypted chunks live on a [persistent filesystem](nfs.md) or in [object storage](object-storage.md). Run **one Sync process** for a filesystem, including NFS. The process owns the chunk locks for that volume. Multiple active processes require shared object storage, a common PostgreSQL primary and explicit cluster mode.
+Encrypted chunks live on a [persistent filesystem](nfs.md) or in [object storage](object-storage.md). Run **one Sync process** for a filesystem, including NFS. The process owns the chunk locks for that volume. Multiple active processes require shared object storage, a common PostgreSQL primary and [explicit cluster mode](replicas.md).
 
 ## Connect an empty database
 
@@ -32,7 +32,7 @@ The default requires TLS with server identity verification. The Rust connector a
 
 Drive requires a writable database endpoint. For a newly provisioned primary you can pass `--wait-for-database 240` to allow up to four minutes for the initial connection. The driver checks that new connections accept writes, including replacements after a failover. Existing in-flight requests can still fail during an outage. Monitor readiness with `drive healthcheck --connect 127.0.0.1:8080`.
 
-For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file` and `pool_size`. Startup creates the schema inside a transaction protected by an advisory lock. Durable protocol records use `fsync_kv` and `fsync_counter`, with the same value encodings as the SQLite store. `fsync_schema` records the storage and coordination version. Use a direct connection to the writable primary. Session-level admission and worker locks and the LIVE listener require session affinity.
+For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file`, `pool_size` and `partitions`. Startup creates the schema inside a transaction protected by an advisory lock. Durable protocol records use `fsync_kv` and `fsync_counter`, with the same value encodings as the SQLite store. `fsync_schema` records the storage and coordination version. Use a direct connection to the writable primary. Session-level admission and worker locks and the LIVE listener require session affinity.
 
 ## Size the metadata tables
 
