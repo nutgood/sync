@@ -1,8 +1,9 @@
 // Stream the real browser traffic, including WebSockets, through a loopback
 // relay. All connections share a serialization budget in each direction.
 // This models bandwidth and propagation delay, not TCP loss or slow start.
-import { createConnection, createServer, type Socket, type Server } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
+import { loopbackPorts } from "../ports";
 
 export const profiles = {
   local: { up: 0, down: 0, rtt: 0 },
@@ -16,22 +17,6 @@ export const profiles = {
   narrow: { up: 100, down: 3, rtt: 100 },
 } as const;
 export type Profile = keyof typeof profiles;
-
-export async function listen(server:Server) {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing loopback port");
-  return address.port;
-}
-
-export async function availablePort() {
-  const server = createServer();
-  const port = await listen(server);
-  server.close();
-  await once(server,"close");
-  return port;
-}
 
 class Lane {
   bytes = 0;
@@ -76,7 +61,9 @@ class Lane {
   }
 }
 
-export async function relay(port:number) {
+export async function relay() {
+  const [backend, proxy, web] = await loopbackPorts(3);
+  const port = Number(backend);
   const sockets = new Set<Socket>();
   const up = new Lane(), down = new Lane();
   const server = createServer({allowHalfOpen:true}, client => {
@@ -90,9 +77,13 @@ export async function relay(port:number) {
     up.attach(client,host);
     down.attach(host,client);
   });
-  const origin = "http://127.0.0.1:" + await listen(server);
+  server.listen(Number(proxy), "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + proxy;
   return {
     origin, up, down,
+    backend: "http://127.0.0.1:" + backend,
+    web: "http://127.0.0.1:" + web,
     profile(name:Profile) {
       const p = profiles[name];
       up.mbps = p.up;

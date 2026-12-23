@@ -2,13 +2,14 @@
 // pair per trial so a repeated name or a warm cache cannot satisfy it.
 import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 import type { Page } from "@playwright/test";
 import { unzipSync } from "fflate";
 import { button, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
-import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
-import { expect, Instance, register } from "./fixtures";
+import { transferHost } from "./benchmark/host";
+import { profiles, type Profile } from "./benchmark/link";
+import { expect, register } from "./fixtures";
 import { test } from "./benchmark/devices";
 
 const env = process.env;
@@ -41,14 +42,10 @@ for (const network of enabled ? networks : []) {
       catch(e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
     }
     const names=paths.map(path=>basename(path));
-    const port=await availablePort();
-    const link=await relay(port);
-    const host=new Instance([],{DRIVE_PUBLIC_URL:link.origin});
-    host.origin="http://127.0.0.1:"+port;
+    const { link, app, setup, deployment, cleanup } = await transferHost();
     try {
-      await host.start(true,resolve(env.DRIVE_BENCH_WEB || "dist"));
-      await register(page,host.setup,"river");
-      await pair(page,peer,link.origin,"river");
+      await register(page,setup,"river");
+      await pair(page,peer,app,"river");
       link.profile(network);
       const up=link.up.bytes;
       const start=performance.now();
@@ -76,12 +73,11 @@ for (const network of enabled ? networks : []) {
       await download.delete();
       expect(sent).toBeGreaterThanOrEqual(size*count);
       expect(received).toBeGreaterThanOrEqual(size*count);
-      const result=JSON.stringify({profile,network,...profiles[network],trial,count,size,localMs,uploadMs,downloadMs,sent,received});
+      const result=JSON.stringify({deployment,profile,network,...profiles[network],trial,count,size,localMs,uploadMs,downloadMs,sent,received});
       console.log("SELECTION",result);
       if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
     } finally {
-      link.close();
-      await host.cleanup();
+      await cleanup();
     }
   });
 }

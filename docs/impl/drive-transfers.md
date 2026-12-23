@@ -95,6 +95,7 @@ an hour per build.
 
 ```sh
 ./drive.sh build
+cargo build --locked --release -p drive -p drive-web
 export DRIVE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/release/drive"
 export DRIVE_BIN="$(realpath "$DRIVE_BIN")"
 export DRIVE_TRANSFER_BENCH=1
@@ -150,3 +151,30 @@ an **empty disposable database** and `DRIVE_BENCH_DATA_ROOT` pointing
 to a writable directory on the test mount. The harness removes its
 temporary storage directory on exit. Discard that database after each
 independent host run. Remove the input directory when finished.
+
+### Separate Drive and Sync origins
+
+For a split deployment, build the separate web binary and assets. In the
+same shell, from `drive`, run the following commands. The test starts a
+local Drive site and a local API. Only requests to Sync cross the simulated
+link, including WebSockets and cross-origin checks. Both devices have
+already loaded the UI when timing begins.
+
+```sh
+npm run build:admin
+npm run build:drive
+export DRIVE_BENCH_WEB_BIN="$(dirname "$DRIVE_BIN")/drive-web"
+export DRIVE_BENCH_WEB="$PWD/dist-drive"
+DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/split.jsonl" \
+  DRIVE_BENCH_NETWORKS=fiber,remote DRIVE_BENCH_REPEAT=3 \
+  DRIVE_BENCH_MB=1,10,100,1000 \
+  npm test -- --workers=1 tests/transfer-bench.spec.ts
+DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/split-selections.jsonl" \
+  DRIVE_SELECTION_BENCH=1 DRIVE_BENCH_NETWORKS=fiber,remote DRIVE_BENCH_REPEAT=3 \
+  npm test -- --workers=1 tests/selection-bench.spec.ts
+unset DRIVE_BENCH_WEB_BIN DRIVE_BENCH_WEB
+```
+
+For a comparison, keep the API binary and test inputs fixed. Switch the
+web binary and its corresponding asset directory together. The JSON lines
+include `deployment` so results from different configurations stay distinct.

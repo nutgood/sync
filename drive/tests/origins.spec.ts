@@ -1,11 +1,9 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { button, field, add, bytes, createLink, edit, heading, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, Instance, register, test } from "./fixtures";
+import { driveWeb } from "./drive-web";
 import { loopbackPorts } from "./ports";
 import { Provider } from "./oidc-provider";
 
@@ -25,29 +23,7 @@ async function split(provider?: Provider, privateAdmin=false) {
   const admin=privateAdmin?api.replace("127.0.0.1","localhost"):api;
   if (privateAdmin) server.environment.FSYNC_ADMIN_PUBLIC_URL=admin;
   server.origin = api;
-  let child: ChildProcess | undefined;
-  const stop = async () => {
-    if (child?.pid && child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, "exit");
-      child.kill();
-      await exited;
-    }
-  };
-  const start = async () => {
-    // The static server gets no credentials and no access to the API data.
-    const web = spawn(resolve(bin!), ["--listen", new URL(app).host, "--web", resolve("dist-drive")], {
-      env: { PATH: process.env.PATH, DRIVE_PUBLIC_URL: app, FSYNC_PUBLIC_URL: api },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    child = web;
-    await new Promise<void>((ok, fail) => {
-      web.once("error", fail);
-      web.once("exit", () => fail(new Error("The web server exited")));
-      createInterface({ input: web.stdout }).on("line", line => {
-        if (line.startsWith("Drive is listening at ")) ok();
-      });
-    });
-  };
+  const { start, stop } = driveWeb(bin!, app, api);
   const cleanup = async () => { await stop(); await server.cleanup(); await provider?.close(); };
   try {
     if (provider) {

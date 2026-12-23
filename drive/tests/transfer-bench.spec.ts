@@ -2,13 +2,14 @@
 // Never send a synthetic load to an existing Sync account or host.
 import { createHash, randomBytes } from "node:crypto";
 import { appendFile, open as file, mkdir, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { expect, Instance, register } from "./fixtures";
+import { expect, register } from "./fixtures";
 import { test } from "./benchmark/devices";
 import { action, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
-import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
+import { transferHost } from "./benchmark/host";
+import { profiles, type Profile, type relay } from "./benchmark/link";
 
 const env = process.env;
 const blockSize = 4_000_000;
@@ -122,9 +123,7 @@ for (const network of enabled ? networks : []) {
     test.setTimeout(timeout * sizes.length * repeat);
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
     await mkdir(directory,{recursive:true});
-    const port = await availablePort();
-    const link = await relay(port);
-    const settings:NodeJS.ProcessEnv = { DRIVE_PUBLIC_URL:link.origin };
+    const settings:NodeJS.ProcessEnv = {};
     if (env.DRIVE_BENCH_DATABASE_FILE) settings.FSYNC_DATABASE_URL_FILE=env.DRIVE_BENCH_DATABASE_FILE;
     if (env.DRIVE_BENCH_S3 === "1") {
       for (const [key, value] of Object.entries(env)) {
@@ -137,12 +136,10 @@ for (const network of enabled ? networks : []) {
     }
     const root = env.DRIVE_BENCH_DATA_ROOT;
     if (root && !settings.FSYNC_DATABASE_URL_FILE) throw new Error("Use a disposable PostgreSQL database with an external storage root");
-    const host = new Instance([],settings,root);
-    host.origin = "http://127.0.0.1:" + port;
+    const { link, app, setup, deployment, cleanup } = await transferHost(settings, root);
     try {
-      await host.start(true,resolve(env.DRIVE_BENCH_WEB || "dist"));
-      await register(page,host.setup,"river");
-      await pair(page,peer,link.origin,"river");
+      await register(page,setup,"river");
+      await pair(page,peer,app,"river");
       link.profile(network);
       for (let trial=first; trial<first+repeat; trial++) for (const mb of sizes) {
         const size = mb*1_000_000;
@@ -201,7 +198,7 @@ for (const network of enabled ? networks : []) {
         expect(received).toBeGreaterThanOrEqual(size);
         const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
         const result = JSON.stringify({
-          backend,profile,network:change?"fiber-narrow-fiber":network,...profiles[network],
+          backend,deployment,profile,network:change?"fiber-narrow-fiber":network,...profiles[network],
           mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received,
           ...(change && {...change.stats,slowProfile:profiles.narrow,slowMs:100_000}),
         });
@@ -209,8 +206,7 @@ for (const network of enabled ? networks : []) {
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
       }
     } finally {
-      link.close();
-      await host.cleanup();
+      await cleanup();
     }
   });
 }
