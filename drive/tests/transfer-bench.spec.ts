@@ -39,6 +39,10 @@ async function receive(page:Page, name:string, size:number, expected:string[]) {
       (await navigator.storage.getDirectory()).getFileHandle(suggestedName,{create:true})});
   });
   const saved = !streaming ? page.waitForEvent("download",{timeout}) : undefined;
+  // Position the file before starting the menu-to-disk timer. A long run
+  // eventually needs to scroll the list to reveal the next file.
+  await page.getByRole("button",{name:"More actions for " + name,exact:true}).scrollIntoViewIfNeeded();
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
   const start = performance.now();
   await action(page,name,"Download");
   if (saved) {
@@ -79,9 +83,11 @@ const enabled = env.DRIVE_TRANSFER_BENCH === "1";
 const networks = (env.DRIVE_BENCH_NETWORKS || "local,fiber,home,remote,mobile").split(",") as Profile[];
 const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
 const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
+const first = Number(env.DRIVE_BENCH_FIRST || 1);
 for (const network of enabled ? networks : []) {
   test("verified cold transfer over " + network, async ({browser,page},info) => {
     if (!Object.hasOwn(profiles,network) || !Number.isSafeInteger(repeat) || repeat < 1 ||
+      !Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(first + repeat) ||
       sizes.some(s=>!Number.isSafeInteger(s)||s<1||s>1000)) throw new Error("Invalid benchmark selection");
     test.setTimeout(timeout * sizes.length * repeat);
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
@@ -90,7 +96,9 @@ for (const network of enabled ? networks : []) {
     const link = await relay(port);
     const settings:NodeJS.ProcessEnv = { DRIVE_PUBLIC_URL:link.origin };
     if (env.DRIVE_BENCH_DATABASE_FILE) settings.FSYNC_DATABASE_URL_FILE=env.DRIVE_BENCH_DATABASE_FILE;
-    const host = new Instance([],settings);
+    const root = env.DRIVE_BENCH_DATA_ROOT;
+    if (root && !settings.FSYNC_DATABASE_URL_FILE) throw new Error("Use a disposable PostgreSQL database with an external storage root");
+    const host = new Instance([],settings,root);
     host.origin = "http://127.0.0.1:" + port;
     const peer = await browser.newPage();
     try {
@@ -98,7 +106,7 @@ for (const network of enabled ? networks : []) {
       await register(page,host.setup,"river");
       await pair(page,peer,link.origin,"river");
       link.profile(network);
-      for (let trial=1; trial<=repeat; trial++) for (const mb of sizes) {
+      for (let trial=first; trial<first+repeat; trial++) for (const mb of sizes) {
         const size = mb*1_000_000;
         const name = "bench-" + mb + "-" + trial + ".bin";
         const path = join(directory,name);

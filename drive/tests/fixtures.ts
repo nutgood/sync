@@ -13,12 +13,14 @@ const web = resolve("dist");
 export const password = randomUUID();
 
 export class Instance {
-  readonly data = mkdtempSync(resolve(tmpdir(), "drive-test-"));
+  readonly data: string;
   private server?: ChildProcess;
   origin = "";
   setup = "";
   diagnostics = "";
-  constructor(private extra: string[] = [], public environment: NodeJS.ProcessEnv = {}) {}
+  constructor(private extra: string[] = [], public environment: NodeJS.ProcessEnv = {}, root = tmpdir()) {
+    this.data = mkdtempSync(resolve(root, "drive-test-"));
+  }
 
   private env() {
     // Tests that spawn servers must never inherit a deployment database,
