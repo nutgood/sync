@@ -18,7 +18,7 @@
       </div>
       <progress aria-label="Office download" max={packageSize} value={done}></progress>
     </div>
-    <button type="button" aria-label="Cancel Office download" onclick={()=>runtime.cancel()}>Cancel</button>
+    <button type="button" aria-label="Cancel Office download" onclick={()=>runtime.cancel()}>Cancel download</button>
   {:else}
     <Spinner size={15}/><span role="status">{runtime.phase || "Checking browser support…"}</span>
   {/if}

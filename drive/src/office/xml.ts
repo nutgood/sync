@@ -88,6 +88,14 @@ function readRuns(p:Element,word:boolean,odf:boolean){
   return {runs,editable};
 }
 
+// Insert plain content using the same whitespace handling as a Quick edit.
+export function appendOdfText(parent:Element,value:string){
+  if (/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/u.test(value)) {
+    throw Error("This document contains a character that cannot be saved in an ODT file.");
+  }
+  writeRun(parent,undefined,value,false,true);
+}
+
 function writeRun(p:Element,previous:Segment|undefined,value:string,word:boolean,odf:boolean){
   const anchor=previous?.node;
   const parent=anchor?.parentElement??p;
