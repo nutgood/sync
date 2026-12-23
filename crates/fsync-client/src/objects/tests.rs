@@ -1253,6 +1253,65 @@ fn verified_reads_survive_cache_quota() {
 }
 
 #[test]
+fn grouped_cache_writes_do_not_strand_partial_groups_on_quota() {
+    use crate::host::{BlobKind, BlobWrite, LocalStore};
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone());
+    let sync = block_on(Sync::open(crate::testing::config("cache"), host)).unwrap();
+    let group = [
+        BlobWrite {
+            id: &[1; 32],
+            bytes: b"first",
+        },
+        BlobWrite {
+            id: &[2; 32],
+            bytes: b"second",
+        },
+        BlobWrite {
+            id: &[3; 32],
+            bytes: b"third",
+        },
+    ];
+    let apply = || block_on(super::cache::put_optional_group(&sync.inner, &group)).unwrap();
+    // Never lose a durable pending copy of the same content.
+    block_on(store.blob_put(BlobKind::Pending, group[0].id, group[0].bytes)).unwrap();
+    store.cache_full_at.set(Some(*group[1].id));
+    apply();
+    assert!(
+        block_on(store.blob_list(BlobKind::Cache))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(sync.inner.cache_lru.borrow().total(), 0);
+    store.cache_full_at.set(None);
+    store.commit_quota.set(true);
+    apply();
+    assert!(
+        block_on(store.blob_list(BlobKind::Cache))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        block_on(store.blob_list(BlobKind::Pending)).unwrap(),
+        vec![[1; 32]]
+    );
+    store.commit_quota.set(false);
+    apply();
+    apply();
+    assert_eq!(sync.inner.cache_lru.borrow().total(), 16);
+    assert_eq!(block_on(store.blob_list(BlobKind::Cache)).unwrap().len(), 3);
+    for blob in group {
+        assert_eq!(
+            block_on(super::cache::get(&sync.inner, blob.id))
+                .unwrap()
+                .as_deref(),
+            Some(blob.bytes)
+        );
+    }
+}
+
+#[test]
 fn acknowledged_upload_survives_cache_quota() {
     use crate::host::{BlobKind, LocalStore, StoreError};
     let srv = server();

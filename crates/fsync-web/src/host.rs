@@ -1,9 +1,9 @@
 //! Adapter to the worker's asynchronous browser primitives. Binary data crosses
 //! this boundary as owned typed arrays, never as strings or JSON numbers.
 use fsync_client::{
-    BlobKind, ByteSource, Clock, HostError, HttpRequest, HttpResponse, IdTokenSource, LocalFuture,
-    LocalStore, RealtimeConnection, StoreError, TableId, Transport, TransportError, WriteBatch,
-    WriteOp,
+    BlobKind, BlobWrite, ByteSource, Clock, HostError, HttpRequest, HttpResponse, IdTokenSource,
+    LocalFuture, LocalStore, RealtimeConnection, StoreError, TableId, Transport, TransportError,
+    WriteBatch, WriteOp,
 };
 use js_sys::{Array, Date, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -267,6 +267,18 @@ impl LocalStore for Browser {
             .map_err(storage)?;
         Ok(())
     }
+    async fn blob_put_many(&self, k: BlobKind, blobs: &[BlobWrite<'_>]) -> Result<(), StoreError> {
+        let group = Array::new();
+        for blob in blobs {
+            let item = args![hex::encode(blob.id), bytes(blob.bytes)];
+            group.push(&item);
+        }
+        call("blobPutMany", args![k as u8, group])
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+
     async fn blob_get(&self, k: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
         opt_bytes(
             call("blobGet", args![k as u8, hex::encode(id)])

@@ -385,6 +385,7 @@ const host = {
   scan: (start: string, end: string | undefined, limit: number) => store().ordered(() => store().scan(start, end, limit)),
   commit: (ops: Parameters<Replica["commit"]>[0]) => store().ordered(() => store().commit(ops)),
   blobPut: (kind: number, id: string, data: Bytes) => store().putBlob(kind, id, data),
+  blobPutMany: (kind:number, group:[string,Bytes][]) => store().putBlobs(kind,group),
   blobGet: (kind: number, id: string) => store().getBlob(kind, id),
   blobDeleteMany: (kind: number, ids: string[]) => store().deleteBlobs(kind,ids),
   blobDelete: (kind: number, id: string) => store().deleteBlob(kind, id),

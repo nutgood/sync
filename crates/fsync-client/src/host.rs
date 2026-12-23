@@ -140,6 +140,15 @@ pub enum BlobKind {
     Pinned = 4,
 }
 
+/// One content-addressed value in a bounded local blob write.
+#[derive(Clone, Copy)]
+pub struct BlobWrite<'a> {
+    /// The blob's stable identifier.
+    pub id: &'a [u8; 32],
+    /// Bytes to store, identical on every write of this identifier.
+    pub bytes: &'a [u8],
+}
+
 /// One write of a [`WriteBatch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
@@ -255,6 +264,18 @@ pub trait LocalStore {
     /// Durable when it returns `Ok`. Overwriting with the same bytes is a no-op.
     async fn blob_put(&self, kind: BlobKind, id: &[u8; 32], bytes: &[u8])
     -> Result<(), StoreError>;
+    /// Store a group of immutable blobs. All must be durable on success.
+    /// After an error, a subset may already exist. Retrying is safe.
+    async fn blob_put_many(
+        &self,
+        kind: BlobKind,
+        blobs: &[BlobWrite<'_>],
+    ) -> Result<(), StoreError> {
+        for blob in blobs {
+            self.blob_put(kind, blob.id, blob.bytes).await?;
+        }
+        Ok(())
+    }
     /// One blob.
     async fn blob_get(&self, kind: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError>;
     /// Deletes a blob (absent is not an error).
@@ -383,6 +404,11 @@ pub(crate) trait DynStore {
         id: &'a [u8; 32],
         bytes: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+    fn blob_put_many<'a>(
+        &'a self,
+        kind: BlobKind,
+        blobs: &'a [BlobWrite<'a>],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
     fn blob_get<'a>(
         &'a self,
         kind: BlobKind,
@@ -428,6 +454,13 @@ impl<S: LocalStore> DynStore for S {
         bytes: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(LocalStore::blob_put(self, kind, id, bytes))
+    }
+    fn blob_put_many<'a>(
+        &'a self,
+        kind: BlobKind,
+        blobs: &'a [BlobWrite<'a>],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(LocalStore::blob_put_many(self, kind, blobs))
     }
     fn blob_get<'a>(
         &'a self,

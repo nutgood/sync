@@ -28,7 +28,7 @@ use fsync_proto::op::{
 use fsync_tree::{MetaOp, OpPos, ROOT, TreeOp, TreeState, kind};
 
 use crate::error::Error;
-use crate::host::{BlobKind, WriteBatch};
+use crate::host::{BlobKind, BlobWrite, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
 use crate::keyring::keys::{Deriver, EpochKeys};
 use crate::log::build::{kind_name, plain_meta, plain_tree};
@@ -602,16 +602,31 @@ async fn chunk_stream(
         PutSource::Bytes(b) => sink.write(&b).await?,
         #[cfg(target_arch = "wasm32")]
         PutSource::Scanned(mut source) => {
-            use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
-            // Keep the scanner and writer busy during IndexedDB
-            // writes. No manifest or local intent can be committed until all
-            // Pending writes are durable. Each slot owns at most one container.
-            let mut writes = FuturesUnordered::new();
+            use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
+            // Each strict IndexedDB commit can require a disk flush. Start
+            // the network probe promptly, then amortize each flush across
+            // a bounded group. At most two groups can be queued, including
+            // the one we're filling. Each can overshoot by one container.
+            let mut writes = FuturesOrdered::new();
+            let mut group = Vec::new();
+            let mut bytes = 0;
+            let budget = match inner.host.stream_window {
+                1..=2 => 2 << 20,
+                3..=4 => 4 << 20,
+                _ => 8 << 20,
+            };
+            let mut limit = if sink.stream.is_some() {
+                2 << 20
+            } else {
+                budget
+            };
             let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
             let mut pipeline = sink.w.pipeline(source.sealer());
-            let mut stored = |chunk| {
+            let mut stored = |group: Vec<fsync_chunk::SealedChunk>| {
                 if let Some(stream) = &mut sink.stream {
-                    stream.push(inner, chunk);
+                    for chunk in group {
+                        stream.push(inner, chunk);
+                    }
                 }
             };
             let tail = loop {
@@ -633,18 +648,19 @@ async fn chunk_stream(
                     {
                         continue;
                     }
-                    writes.push(async move {
-                        inner
-                            .db
-                            .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
-                            .await
-                            .map(|()| chunk)
-                    });
-                    // Poll immediately to start the async host operation.
+                    bytes += chunk.container.len();
+                    group.push(chunk);
+                    if bytes >= limit {
+                        writes.push_back(store_pending(inner, std::mem::take(&mut group)));
+                        bytes = 0;
+                        limit = budget;
+                    }
+                    // Start each write now. Only durable groups are
+                    // eligible for early network staging.
                     while let Some(Some(r)) = writes.next().now_or_never() {
                         stored(r?);
                     }
-                    if writes.len() >= 4
+                    if writes.len() >= 2
                         && let Some(r) = writes.next().await
                     {
                         stored(r?);
@@ -655,6 +671,9 @@ async fn chunk_stream(
                 }
             };
             drop(pipeline);
+            if !group.is_empty() {
+                writes.push_back(store_pending(inner, group));
+            }
             while let Some(r) = writes.next().await {
                 stored(r?);
             }
@@ -770,17 +789,29 @@ impl<'a> ChunkSink<'a> {
     }
 }
 
+/// Make all containers durable before any intent can reference them.
+async fn store_pending(
+    inner: &Inner,
+    group: Vec<fsync_chunk::SealedChunk>,
+) -> Result<Vec<fsync_chunk::SealedChunk>, Error> {
+    let values: Vec<_> = group
+        .iter()
+        .map(|c| BlobWrite {
+            id: &c.id.0,
+            bytes: &c.container,
+        })
+        .collect();
+    inner.db.blob_put_many(BlobKind::Pending, &values).await?;
+    Ok(group)
+}
+
 /// Writes sealed containers as `Pending` blobs and records their lengths.
 async fn put_sealed(
     inner: &Inner,
     lens: &mut HashMap<ChunkId, u64>,
     sealed: Vec<fsync_chunk::SealedChunk>,
 ) -> Result<(), Error> {
-    for sc in sealed {
-        inner
-            .db
-            .blob_put(BlobKind::Pending, &sc.id.0, &sc.container)
-            .await?;
+    for sc in store_pending(inner, sealed).await? {
         lens.insert(sc.id, sc.container.len() as u64);
     }
     Ok(())

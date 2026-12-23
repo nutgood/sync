@@ -12,7 +12,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::config::{HAVE_SLICE_MAX, UPLOAD_REQUEST_MAX};
 use crate::error::Error;
-use crate::host::{BlobKind, WriteBatch};
+use crate::host::{BlobKind, BlobWrite, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
 use crate::store::{
     Intent, IntentState, JobChunk, UploadJob, outbox_key, pending_obj_key, put_rec, table,
@@ -587,6 +587,17 @@ pub(crate) async fn pending_referenced_set(inner: &Inner) -> Result<HashSet<Chun
     Ok(out)
 }
 
+async fn cache_acknowledged(inner: &Inner, group: &[(ChunkId, Vec<u8>)]) -> Result<(), Error> {
+    let entries: Vec<_> = group
+        .iter()
+        .map(|(id, body)| BlobWrite {
+            id: &id.0,
+            bytes: body,
+        })
+        .collect();
+    super::cache::put_optional_group(inner, &entries).await
+}
+
 /// C-10.2 step 4: cache acknowledged chunks if space permits. Release the pending
 /// copy only when no outstanding upload job still needs it.
 pub(crate) async fn pending_to_cache(
@@ -598,13 +609,24 @@ pub(crate) async fn pending_to_cache(
     }
     let referenced = pending_referenced_set(inner).await?;
     let mut release = Vec::new();
+    let mut group = Vec::new();
+    let mut bytes = 0;
     for &(c, cache) in chunks {
         if cache && let Some(b) = inner.db.blob_get(BlobKind::Pending, &c.0).await? {
-            crate::objects::cache::put_optional(inner, &c.0, &b).await?;
+            bytes += b.len() as u64;
+            group.push((c, b));
+            if bytes >= GROUP_BYTES || group.len() >= SMALL_FILE_COUNT {
+                cache_acknowledged(inner, &group).await?;
+                group.clear();
+                bytes = 0;
+            }
         }
         if !referenced.contains(&c) {
             release.push(c.0);
         }
+    }
+    if !group.is_empty() {
+        cache_acknowledged(inner, &group).await?;
     }
     inner
         .db

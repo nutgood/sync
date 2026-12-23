@@ -319,3 +319,50 @@ test("an interrupted upload repairs a gap without losing later acknowledged chun
     await expect(page.getByRole("alert")).toHaveCount(0);
   } finally { await peer.close(); }
 });
+
+test("a failed grouped disk write publishes no partial file and can be retried",async({drive,page,browser},info)=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"forest");
+  const peer=await browser.newPage();
+  const name="Archive.bin";
+  const payload=randomBytes(12*1024*1024);
+  const path=info.outputPath(name);
+  await writeFile(path,payload);
+  try {
+    await pair(page,peer,drive.origin,"forest");
+    const probe=await page.workers()[0].evaluateHandle(()=>{
+      const stats={failed:false,aborted:false,strict:false,committed:0};
+      const counts=new WeakMap<IDBTransaction,number>();
+      const put=IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put=function(...args:Parameters<typeof put>){
+        if(this.name==="blobs" && String(args[1]).startsWith("2:")){
+          const tx=this.transaction;
+          const count=(counts.get(tx)??0)+1;
+          counts.set(tx,count);
+          if(count===2 && !stats.failed){
+            stats.failed=true;
+            stats.strict=tx.durability==="strict";
+            tx.addEventListener("abort",()=>{stats.aborted=true;});
+            throw new DOMException("Storage is full","QuotaExceededError");
+          }
+          if(count===2)tx.addEventListener("complete",()=>stats.committed++);
+        }
+        return put.apply(this,args);
+      };
+      return stats;
+    });
+    const select=()=>field(page,"Select files to upload").setInputFiles(path);
+    await select();
+    await expect(page.getByRole("alert")).toBeVisible({timeout:30_000});
+    await expect.poll(()=>probe.evaluate(s=>s.aborted)).toBe(true);
+    expect(await probe.evaluate(s=>s.strict)).toBe(true);
+    await expect(open(page,name)).toHaveCount(0);
+    await expect(open(peer,name)).toHaveCount(0);
+    await button(page,"Dismiss error").click();
+    await select();
+    await expect(open(peer,name)).toBeVisible({timeout:45_000});
+    expect(await probe.evaluate(s=>s.committed)).toBeGreaterThan(0);
+    const saved=await bytes(peer,()=>action(peer,name,"Download"),40_000);
+    expect(saved.data.equals(payload)).toBe(true);
+  } finally {await peer.close();}
+});
