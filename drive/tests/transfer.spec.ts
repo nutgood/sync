@@ -119,3 +119,17 @@ test("closing a preview during a cache write still records the stored chunk",asy
     expect(retry.data.toString() === contents).toBe(true);
   } finally { await next.close(); }
 });
+
+test("an unavailable scanner worker falls back to the serial uploader",async({drive,page,context,browser})=>{
+  await context.route("**/scan.worker-*.js",route=>route.abort());
+  await register(page,drive.setup,"ferry");
+  const data=randomBytes(3*1024*1024+23);
+  await add(page,"Offline scanner.bin",data,"application/octet-stream");
+  await sync(page);
+  const peer=await browser.newPage();
+  try {
+    await pair(page,peer,drive.origin,"ferry");
+    const saved=await bytes(peer,()=>action(peer,"Offline scanner.bin","Download"));
+    expect(saved.data.equals(data)).toBe(true);
+  } finally { await peer.close(); }
+});

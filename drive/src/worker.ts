@@ -1,12 +1,14 @@
 import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { prepare, claim, discard, type Handoff } from "./reload";
 import { TransferMeter } from "./transfers";
+import { Scans } from "./scan";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import type { DriveEvent, Entry, Login, Packet, Reply, WorkerMessage } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const send = (reply: Reply) => scope.postMessage(reply);
+const scans = new Scans();
 const meter = new TransferMeter(transfers => send({ transfers }));
 const event = (data: DriveEvent) => send({ event: data });
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -324,6 +326,11 @@ const host = {
   blobGet: (kind: number, id: string) => store().getBlob(kind, id),
   blobDelete: (kind: number, id: string) => store().deleteBlob(kind, id),
   blobList: (kind: number) => store().listBlobs(kind),
+  async scanBlock(...args: Parameters<Scans["read"]>) {
+    const block=await scans.read(...args);
+    event({type:"progress",done:args[1]+block[0].length,total:args[0].size});
+    return block;
+  },
   async slice(file: Blob, start: number, size: number) {
     const chunk = new Uint8Array(await file.slice(start, start + size).arrayBuffer());
     event({ type: "progress", done: start + chunk.length, total: file.size });
@@ -425,7 +432,8 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
       if (quota && usage != null && blob.size > quota - usage) {
         throw new Error("There is not enough browser storage to stage this file.");
       }
-      return command(request, blob);
+      try { return await command(request, blob); }
+      finally { scans.close(); }
     }
     case "read": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();

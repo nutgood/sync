@@ -841,7 +841,7 @@ impl Drive {
                 replace,
             } => {
                 let data =
-                    fsync_client::PutSource::Reader(Box::new(crate::host::Upload(transfer, 0)));
+                    fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(transfer, 0)));
                 let opts = fsync_client::PutOptions {
                     media_type: media,
                     mtime_ms: modified,

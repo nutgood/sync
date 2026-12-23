@@ -46,7 +46,7 @@ pub struct FinishedObject {
 pub struct ObjectWriter {
     space: Arc<SpaceChunking>,
     fk: FileKey,
-    cut: CutState,
+    cut: Option<CutState>,
     /// Bytes of the current, unterminated chunk.
     buf: Vec<u8>,
     /// Refs not yet in a sub-manifest (<= 40,000 between calls).
@@ -77,7 +77,7 @@ impl ObjectWriter {
         ObjectWriter {
             space,
             fk,
-            cut: CutState::new(),
+            cut: Some(CutState::new()),
             buf: Vec::new(),
             pending: Vec::new(),
             subs: Vec::new(),
@@ -107,7 +107,20 @@ impl ObjectWriter {
     }
 
     fn write_inner(&mut self, input: &[u8]) -> Result<WriteProgress, ChunkError> {
-        let cut = self.cut.next_cut(&self.space, input);
+        if self.cut.is_none() {
+            // A host may stop providing look-ahead at any block, e.g. if a
+            // worker goes away. Restore the unfinished chunk's serial state.
+            let mut state = CutState::new();
+            if state.next_cut(&self.space.scanner, &self.buf).is_some() {
+                return Err(ChunkError::BadRange);
+            }
+            self.cut = Some(state);
+        }
+        let cut = self
+            .cut
+            .as_mut()
+            .expect("initialized")
+            .next_cut(&self.space.scanner, input);
         let consumed = cut.unwrap_or(input.len());
         self.size = self
             .size
@@ -116,14 +129,85 @@ impl ObjectWriter {
         self.buf.extend_from_slice(&input[..consumed]);
         let mut sealed = Vec::new();
         if cut.is_some() {
-            let (r, sc) = seal_data_chunk(&self.space, &self.buf)?;
-            self.buf.clear();
-            sealed.push(sc);
-            if let Some(sub) = self.add_ref(r)? {
-                sealed.push(sub);
-            }
+            self.seal_buffer(&mut sealed)?;
         }
         Ok(WriteProgress { consumed, sealed })
+    }
+
+    fn seal_buffer(&mut self, sealed: &mut Vec<SealedChunk>) -> Result<(), ChunkError> {
+        let (r, sc) = seal_data_chunk(&self.space, &self.buf)?;
+        self.buf.clear();
+        sealed.push(sc);
+        if let Some(sub) = self.add_ref(r)? {
+            sealed.push(sub);
+        }
+        Ok(())
+    }
+
+    /// Consume a complete block and the ordered positions from a trusted
+    /// local [`crate::BoundaryScanner`]. Only this writer applies minimum and
+    /// maximum chunk sizes. Independent workers never seal file data.
+    pub fn write_scanned(
+        &mut self,
+        data: &[u8],
+        candidates: &[u32],
+    ) -> Result<Vec<SealedChunk>, ChunkError> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let result = self.scanned_inner(data, candidates);
+        if let Err(e) = &result {
+            self.failed = Some(e.clone());
+        }
+        result
+    }
+
+    fn scanned_inner(
+        &mut self,
+        data: &[u8],
+        candidates: &[u32],
+    ) -> Result<Vec<SealedChunk>, ChunkError> {
+        use crate::consts::{MAX_CHUNK, MIN_CHUNK, WINDOW};
+        if data.len() > crate::chunker::SCAN_BLOCK
+            || candidates.first() == Some(&0)
+            || candidates.last().is_some_and(|&n| n as usize > data.len())
+            || candidates.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(ChunkError::BadRange);
+        }
+        self.size = self
+            .size
+            .checked_add(data.len() as u64)
+            .ok_or(ChunkError::TooLarge)?;
+        self.cut = None;
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let mut hits = candidates.iter().map(|&n| n as usize).peekable();
+        while offset < data.len() {
+            let min = offset + (MIN_CHUNK as usize).saturating_sub(self.buf.len()).max(1);
+            let max = offset + MAX_CHUNK as usize - self.buf.len();
+            while hits.peek().is_some_and(|&n| n < min) {
+                hits.next();
+            }
+            let end = hits.peek().copied().unwrap_or(max).min(max);
+            self.buf
+                .extend_from_slice(&data[offset..end.min(data.len())]);
+            if end > data.len() {
+                break;
+            }
+            if end != max
+                && !self.space.cut_decision(
+                    self.buf[self.buf.len() - WINDOW..]
+                        .try_into()
+                        .expect("complete window"),
+                )
+            {
+                return Err(ChunkError::BadRange);
+            }
+            self.seal_buffer(&mut out)?;
+            offset = end;
+        }
+        Ok(out)
     }
 
     /// C-16.1: when pending refs reach 40,001, refs `[0, 40000)` become the next
@@ -268,6 +352,61 @@ mod tests {
     use crate::manifest::tests::{fk, synth_ref};
     use crate::manifest::validate;
     use std::collections::HashMap;
+
+    #[test]
+    fn independent_scans_preserve_every_sealed_byte_and_can_fall_back() {
+        use crate::{BoundaryScanner, chunker::SCAN_BLOCK, consts::WINDOW};
+        let keys = keys();
+        let scanner = BoundaryScanner::from_material(&keys.scanner_material());
+        for data in [
+            tv("parallel", 11 * SCAN_BLOCK + 515),
+            vec![83; 9 * SCAN_BLOCK + 1],
+            tv("partial", SCAN_BLOCK + 3),
+        ] {
+            let (mut expected, mut complete) = write_all(&keys, fk(), &data, None).unwrap();
+            expected.append(&mut complete.sealed);
+            for serial in [None, Some(2), Some(0)] {
+                let mut writer = ObjectWriter::new(keys.clone(), fk());
+                let mut actual = Vec::new();
+                for (i, piece) in data.chunks(SCAN_BLOCK).enumerate() {
+                    if serial == Some(i) {
+                        let mut rest = piece;
+                        while !rest.is_empty() {
+                            let p = writer.write(rest).unwrap();
+                            actual.extend(p.sealed);
+                            rest = &rest[p.consumed..];
+                        }
+                        continue;
+                    }
+                    let start = i * SCAN_BLOCK;
+                    let plan = scanner
+                        .candidates(
+                            &data[start.saturating_sub(WINDOW - 1)..start + piece.len()],
+                            i == 0,
+                        )
+                        .unwrap();
+                    actual.extend(writer.write_scanned(piece, &plan).unwrap());
+                }
+                let result = writer.finish(None).unwrap();
+                actual.extend(result.sealed);
+                assert_eq!(result.manifest_id, complete.manifest_id);
+                assert_eq!(result.edges_hash, complete.edges_hash);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_scan_offsets_are_rejected() {
+        for hits in [&[0][..], &[2, 1], &[1, 1], &[4]] {
+            let mut writer = ObjectWriter::new(keys(), fk());
+            assert_eq!(
+                writer.write_scanned(&[1, 2, 3], hits),
+                Err(ChunkError::BadRange)
+            );
+            assert!(writer.finish(None).is_err());
+        }
+    }
 
     /// Reads an object back from its containers (the C-12.5 reader procedure).
     fn read_back(f: &FinishedObject, store: &HashMap<ChunkId, Vec<u8>>) -> Vec<u8> {

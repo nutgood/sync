@@ -205,12 +205,34 @@ pub struct DirEntry {
     pub deleted: bool,
 }
 
+/// A block and optional candidate boundaries from the browser's local workers.
+#[cfg(target_arch = "wasm32")]
+pub struct ScannedBlock {
+    /// At most one scan block of file data, empty at end of file.
+    pub bytes: Vec<u8>,
+    /// Positions returned by the scanner, or None to use serial chunking.
+    pub candidates: Option<Vec<u32>>,
+}
+
+/// Trusted browser adapter. Ordinary byte sources never receive any keys.
+#[cfg(target_arch = "wasm32")]
+pub trait ScannedSource {
+    /// The first call provides the derived scanning material for this file.
+    fn next_block<'a>(
+        &'a mut self,
+        material: Option<&'a [u8; 176]>,
+    ) -> LocalFuture<'a, Result<ScannedBlock, HostError>>;
+}
+
 /// Data for `put`/`write` (C-3.5).
 pub enum PutSource {
     /// In memory.
     Bytes(Vec<u8>),
     /// Streamed.
     Reader(Box<dyn ByteSource>),
+    /// Browser-owned parallel scanner. Only use with a trusted local host.
+    #[cfg(target_arch = "wasm32")]
+    Scanned(Box<dyn ScannedSource>),
 }
 
 impl core::fmt::Debug for PutSource {
@@ -218,6 +240,8 @@ impl core::fmt::Debug for PutSource {
         match self {
             PutSource::Bytes(b) => write!(f, "PutSource::Bytes({} bytes)", b.len()),
             PutSource::Reader(_) => write!(f, "PutSource::Reader"),
+            #[cfg(target_arch = "wasm32")]
+            PutSource::Scanned(_) => write!(f, "PutSource::Scanned"),
         }
     }
 }

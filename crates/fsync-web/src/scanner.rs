@@ -1,0 +1,26 @@
+//! Compute candidate positions inside an independent file slice. Reuse the
+//! already compiled browser module and the portable chunker's exact scanner.
+
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub struct FileScanner(fsync_chunk::BoundaryScanner);
+
+#[wasm_bindgen]
+impl FileScanner {
+    #[wasm_bindgen(constructor)]
+    pub fn new(keys: &mut [u8]) -> Result<Self, JsError> {
+        let scanner = keys
+            .as_ref()
+            .try_into()
+            .map(fsync_chunk::BoundaryScanner::from_material);
+        keys.fill(0);
+        scanner
+            .map(Self)
+            .map_err(|_| JsError::new("Invalid scanner material"))
+    }
+
+    pub fn scan(&self, block: &[u8], first: bool) -> Option<Vec<u32>> {
+        self.0.candidates(block, first)
+    }
+}

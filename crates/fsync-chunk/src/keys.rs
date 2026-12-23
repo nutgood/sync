@@ -6,7 +6,7 @@ use std::sync::Arc;
 use aes::Aes256;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use fsync_crypto::secret::DedupKey;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::consts::{CUT_MASK, WINDOW};
 
@@ -124,6 +124,12 @@ impl Toeplitz {
 /// per DK (C-16).
 pub struct SpaceChunking {
     dk: DedupKey,
+    pub(crate) scanner: BoundaryScanner,
+}
+
+/// The derived material needed to find candidate boundaries in a separate
+/// worker. This does not carry the space deduplication key or any file key.
+pub struct BoundaryScanner {
     pub(crate) ta: Box<Toeplitz>,
     pub(crate) tb: Box<Toeplitz>,
     pub(crate) aes: Aes256,
@@ -131,6 +137,26 @@ pub struct SpaceChunking {
 
 // DedupKey, Toeplitz (derive) and Aes256 (`zeroize` feature) all zeroize on drop.
 impl ZeroizeOnDrop for SpaceChunking {}
+impl ZeroizeOnDrop for BoundaryScanner {}
+
+impl BoundaryScanner {
+    /// Initialize a worker with a copy of the three derived C-3 keys.
+    pub fn from_material(bytes: &[u8; 176]) -> Self {
+        Self::new(
+            bytes[..72].try_into().expect("fixed length"),
+            bytes[72..144].try_into().expect("fixed length"),
+            bytes[144..].try_into().expect("fixed length"),
+        )
+    }
+
+    fn new(a: &[u8; 72], b: &[u8; 72], aes: &[u8; 32]) -> Self {
+        Self {
+            ta: Toeplitz::new(a),
+            tb: Toeplitz::new(b),
+            aes: Aes256::new(aes.into()),
+        }
+    }
+}
 
 impl core::fmt::Debug for SpaceChunking {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -145,13 +171,20 @@ impl SpaceChunking {
         let tka = dk.chunker_hash_key_a();
         let tkb = dk.chunker_hash_key_b();
         let kaes = dk.chunker_aes_key();
-        let key: &aes::cipher::Key<Aes256> = (&*kaes).into();
         Arc::new(SpaceChunking {
             dk: dk.clone(),
-            ta: Toeplitz::new(&tka),
-            tb: Toeplitz::new(&tkb),
-            aes: Aes256::new(key),
+            scanner: BoundaryScanner::new(&tka, &tkb, &kaes),
         })
+    }
+
+    /// Export only the C-3 scanner keys to trusted workers inside the client.
+    /// This secret material must not be persisted or sent to a server.
+    pub fn scanner_material(&self) -> Zeroizing<[u8; 176]> {
+        let mut material = Zeroizing::new([0; 176]);
+        material[..72].copy_from_slice(&*self.dk.chunker_hash_key_a());
+        material[72..144].copy_from_slice(&*self.dk.chunker_hash_key_b());
+        material[144..].copy_from_slice(&*self.dk.chunker_aes_key());
+        material
     }
 
     /// The space's dedup key (for the C-9 chunk MAC and chunk key).
@@ -161,7 +194,10 @@ impl SpaceChunking {
 
     /// `(h_a, h_b) = (T_{K_a}(w), T_{K_b}(w))` (C-4.1), for tests and vectors.
     pub fn window_hashes(&self, window: &[u8; 64]) -> (u64, u64) {
-        (self.ta.hash_window(window), self.tb.hash_window(window))
+        (
+            self.scanner.ta.hash_window(window),
+            self.scanner.tb.hash_window(window),
+        )
     }
 
     /// The AES-256 output block `C = AES(K_aes, u64_le(h_a) || u64_le(h_b))` (C-5), for
@@ -171,7 +207,7 @@ impl SpaceChunking {
         let mut blk = aes::Block::default();
         blk[..8].copy_from_slice(&ha.to_le_bytes());
         blk[8..].copy_from_slice(&hb.to_le_bytes());
-        self.aes.encrypt_block(&mut blk);
+        self.scanner.aes.encrypt_block(&mut blk);
         let mut out = [0u8; 16];
         out.copy_from_slice(&blk);
         blk.zeroize();

@@ -7,7 +7,7 @@ use aes::cipher::BlockCipherEncrypt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::consts::{MAX_CHUNK, MIN_CHUNK, WINDOW};
-use crate::keys::{SpaceChunking, WORDS, is_cut};
+use crate::keys::{BoundaryScanner, SpaceChunking, WORDS, is_cut};
 
 /// Chunk byte position at which the rolling state restarts (C-7.1): `MIN_CHUNK - 64`.
 const RESTART: u64 = MIN_CHUNK - WINDOW as u64;
@@ -37,6 +37,52 @@ impl Drop for CutState {
     }
 }
 
+/// Size of one independent look-ahead block. Well below MAX_CHUNK - MIN_CHUNK,
+/// so the normal scanner cannot synthesize a forced boundary inside a block.
+pub const SCAN_BLOCK: usize = 1 << 20;
+
+impl BoundaryScanner {
+    /// Return candidate end positions relative to one file block. The first
+    /// block starts at byte zero. Subsequent blocks include the previous
+    /// WINDOW - 1 bytes as a prefix, excluded from the returned positions.
+    /// The writer decides which candidates are eligible in file order.
+    /// None requests ordinary sequential processing, including for a block
+    /// with unusually dense candidates. Memory is bounded for all inputs.
+    pub fn candidates(&self, data: &[u8], first: bool) -> Option<Vec<u32>> {
+        let prefix = WINDOW - 1;
+        let (windows, mut pos) = if first {
+            if data.len() < MIN_CHUNK as usize {
+                return Some(Vec::new());
+            }
+            (&data[RESTART as usize..], MIN_CHUNK as usize - 1)
+        } else {
+            (data, 0)
+        };
+        if windows.len().checked_sub(prefix)?.checked_add(pos)? > SCAN_BLOCK {
+            return None;
+        }
+        let mut hits = Vec::new();
+        let mut tail = windows;
+        let mut state = CutState::new();
+        while tail.len() > prefix {
+            // Reuse the serial scanner, starting at the warmup for a single
+            // complete window. A hit resets its rolling state.
+            state.pos = RESTART;
+            let Some(used) = state.next_cut(self, tail) else {
+                break;
+            };
+            let n = used - prefix;
+            pos += n;
+            hits.push(pos as u32);
+            if hits.len() > 1024 {
+                return None;
+            }
+            tail = &tail[n..];
+        }
+        Some(hits)
+    }
+}
+
 impl CutState {
     pub(crate) fn new() -> Self {
         CutState {
@@ -55,7 +101,7 @@ impl CutState {
     }
 
     /// See [`Chunker::next_cut`].
-    pub(crate) fn next_cut(&mut self, keys: &SpaceChunking, input: &[u8]) -> Option<usize> {
+    pub(crate) fn next_cut(&mut self, keys: &BoundaryScanner, input: &[u8]) -> Option<usize> {
         let n = input.len();
         let pos0 = self.pos;
         let mut i = 0usize;
@@ -157,7 +203,7 @@ impl Chunker {
     /// `None`: all of `input` belongs to the current chunk. The end of the object is the
     /// caller's to handle: whatever is pending then is the last chunk (C-6.4).
     pub fn next_cut(&mut self, input: &[u8]) -> Option<usize> {
-        self.state.next_cut(&self.keys, input)
+        self.state.next_cut(&self.keys.scanner, input)
     }
 
     /// Bytes in the current (unterminated) chunk.
@@ -171,7 +217,7 @@ pub fn chunk_lengths(keys: &SpaceChunking, data: &[u8]) -> Vec<u32> {
     let mut c = CutState::new();
     let mut out = Vec::new();
     let mut rest = data;
-    while let Some(n) = c.next_cut(keys, rest) {
+    while let Some(n) = c.next_cut(&keys.scanner, rest) {
         out.push(n as u32);
         rest = &rest[n..];
     }

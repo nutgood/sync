@@ -31,7 +31,7 @@ pub use data::{
 pub use edges::{edge_list, edges_hash};
 pub use error::{ChunkError, ManifestError};
 pub use fsync_proto::ids::{ChunkId, EdgesHash, ManifestId};
-pub use keys::SpaceChunking;
+pub use keys::{BoundaryScanner, SpaceChunking};
 pub use manifest::{Content, Manifest, SubManifest, SubRef, validate};
 pub use read::{ReadSpan, plan_range};
 pub use writer::{FinishedObject, ObjectWriter, WriteProgress};

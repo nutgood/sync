@@ -270,6 +270,59 @@ impl LocalStore for Browser {
 /// A File/Blob is sliced in the worker. Only the current slice enters WASM memory.
 pub struct Upload(pub JsValue, pub u64);
 
+impl fsync_client::ScannedSource for Upload {
+    fn next_block<'a>(
+        &'a mut self,
+        keys: Option<&'a [u8; 176]>,
+    ) -> LocalFuture<'a, Result<fsync_client::ScannedBlock, HostError>> {
+        Box::pin(async move {
+            let invalid = || HostError::Other("Invalid file block".into());
+            let block = fsync_chunk::chunker::SCAN_BLOCK;
+            let (key, module) = match keys {
+                Some(k) => (JsValue::from(bytes(k)), wasm_bindgen::module()),
+                None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            };
+            let raw = call(
+                "scanBlock",
+                args![
+                    self.0.clone(),
+                    self.1 as f64,
+                    block as u32,
+                    (fsync_chunk::consts::WINDOW - 1) as u32,
+                    key,
+                    module
+                ],
+            )
+            .await
+            .map_err(|e| HostError::Other(message(e)))?;
+            let pair = raw.dyn_into::<Array>().map_err(|_| invalid())?;
+            let data = pair
+                .get(0)
+                .dyn_into::<Uint8Array>()
+                .map_err(|_| invalid())?;
+            if data.length() as usize > block {
+                return Err(invalid());
+            }
+            let hints = pair.get(1);
+            let candidates = if hints.is_undefined() {
+                None
+            } else {
+                Some(
+                    hints
+                        .dyn_into::<js_sys::Uint32Array>()
+                        .map_err(|_| invalid())?
+                        .to_vec(),
+                )
+            };
+            self.1 += u64::from(data.length());
+            Ok(fsync_client::ScannedBlock {
+                bytes: data.to_vec(),
+                candidates,
+            })
+        })
+    }
+}
+
 impl ByteSource for Upload {
     fn read<'a>(&'a mut self, dest: &'a mut [u8]) -> LocalFuture<'a, Result<usize, HostError>> {
         Box::pin(async move {

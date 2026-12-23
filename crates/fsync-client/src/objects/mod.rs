@@ -575,6 +575,25 @@ pub(crate) async fn chunk_source(
     let mut sink = ChunkSink::new(inner, cell, dk)?;
     match data {
         PutSource::Bytes(b) => sink.write(&b).await?,
+        #[cfg(target_arch = "wasm32")]
+        PutSource::Scanned(mut source) => {
+            let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
+            loop {
+                let block = source.next_block(first.take().as_deref()).await?;
+                if block.bytes.is_empty() {
+                    break;
+                }
+                if let Some(cuts) = block.candidates {
+                    let sealed = sink
+                        .w
+                        .write_scanned(&block.bytes, &cuts)
+                        .map_err(chunk_err)?;
+                    put_sealed(inner, &mut sink.lens, sealed).await?;
+                } else {
+                    sink.write(&block.bytes).await?;
+                }
+            }
+        }
         PutSource::Reader(mut r) => {
             let mut buf = vec![0u8; READ_BUF];
             loop {
