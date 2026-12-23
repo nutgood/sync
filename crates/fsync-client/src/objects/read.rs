@@ -348,7 +348,8 @@ pub(crate) struct Reader {
 
 impl crate::ReadStream {
     /// Initialize this read with a trusted local verifier. The verifier
-    /// receives only full chunks of this stream above the cache budget.
+    /// receives only full chunks. Keep small cacheable reads local so they
+    /// do not need to pay the cost of starting a pool of helpers.
     pub async fn verify_with(
         &mut self,
         verifier: impl crate::ChunkVerifier + 'static,
@@ -356,8 +357,15 @@ impl crate::ReadStream {
         if self.state.reader.is_none() && !self.state.done {
             self.state.init().await?;
         }
+        let local_limit = self
+            .state
+            .inner
+            .config
+            .policy
+            .cache_limit_bytes
+            .min(16 << 20);
         if let Some(reader) = self.state.reader.as_mut()
-            && reader.stream_bytes > self.state.inner.config.policy.cache_limit_bytes
+            && reader.stream_bytes > local_limit
         {
             reader.verifier = Some(Rc::new(verifier));
         }
@@ -534,21 +542,41 @@ impl Reader {
         // would evict every small file and its own first chunks. Explicit pins
         // and bounded previews retain their normal caching policy.
         let cache = self.stream_bytes <= inner.config.policy.cache_limit_bytes;
-        let pieces = match prepared {
-            Incoming::Containers(prepared) => {
-                self.source.open(inner, prepared, None, cache).await?
-            }
-            Incoming::Verified { plain, cache } => {
-                if !cache.is_empty() {
-                    let entries: Vec<_> = cache
-                        .iter()
-                        .map(|(id, bytes)| BlobWrite { id: &id.0, bytes })
-                        .collect();
-                    super::cache::put_optional_group(inner, &entries).await?;
+        let source = self.source.clone();
+        let deliver = async move {
+            match prepared {
+                Incoming::Containers(prepared) => source.open(inner, prepared, None, cache).await,
+                Incoming::Verified { plain, cache } => {
+                    if !cache.is_empty() {
+                        let entries: Vec<_> = cache
+                            .iter()
+                            .map(|(id, bytes)| BlobWrite { id: &id.0, bytes })
+                            .collect();
+                        super::cache::put_optional_group(inner, &entries).await?;
+                    }
+                    Ok(plain)
                 }
-                plain
             }
         };
+        // Committing this group's verified cache entries can take longer
+        // than the next fetch. Keep polling the bounded window, including
+        // verifier workers, without starting a second cache commit. Results
+        // (including failures) are still consumed strictly in stream order.
+        futures::pin_mut!(deliver);
+        let pieces = std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            if let Poll::Ready(done) = deliver.as_mut().poll(cx) {
+                return Poll::Ready(done);
+            }
+            if inner.host.stream_window > 1 {
+                self.refill(inner);
+                while let Poll::Ready(Some(result)) = self.pending.poll_next_unpin(cx) {
+                    self.prepared.push_back(result);
+                }
+            }
+            Poll::Pending
+        })
+        .await?;
         if let Some(range) = &mut self.resume {
             range.start += pieces.iter().map(|piece| piece.len() as u64).sum::<u64>();
         }

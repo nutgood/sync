@@ -7,7 +7,7 @@ export interface HelperOwner {
   send(message: {verify: MessagePort | null}, transfer?: Transferable[]): void;
 }
 
-// One pool per uncached download. The owning document can cancel it
+// One pool per large download. The owning document can cancel it
 // independently of other tabs reading the same file.
 export class Verifiers {
   private pool:ChunkPool;
