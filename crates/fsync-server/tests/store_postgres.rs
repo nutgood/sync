@@ -749,3 +749,106 @@ async fn point_batches_preserve_input_order_absence_and_large_values() -> Result
     }
     Ok(())
 }
+
+/// A reverse link mutation needs exclusive access to its space and shared
+/// intent on its chunk. All probes below are in a second pool with no retries.
+#[tokio::test]
+#[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+async fn reverse_link_writes_exclude_predicates_and_competing_mutations() {
+    use fsync_server::store::tables::chunk_space;
+    let db = open().await;
+    let other = open().await;
+    tokio::task::spawn_blocking(move || {
+        const T: Table = Table::ChunkSpace;
+        let key = chunk_space::key(&[1; 32], &[2; 16]);
+        let independent = chunk_space::key(&[1; 32], &[3; 16]);
+        let prefixes = [[1; 32].to_vec(), [4; 32].to_vec()];
+        let conflicts = |result| assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+        for batched in [false, true] {
+            db.write(&mut |tx| {
+                if batched {
+                    tx.prepare_writes(&mut std::iter::once((T, key.clone())))?;
+                }
+                tx.put(T, &key, b"link")?;
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        other
+                            .write(&mut |tx| tx.put(T, &independent, b"distinct"))
+                            .unwrap();
+                        conflicts(other.write(&mut |tx| tx.delete(T, &key)));
+                        conflicts(other.write(&mut |tx| tx.get(T, &key).map(drop)));
+                        conflicts(
+                            other.write(&mut |tx| {
+                                tx.prefetch(&mut std::iter::once((T, key.clone())))
+                            }),
+                        );
+                        conflicts(other.write(&mut |tx| {
+                            tx.prefetch_for_update(&mut std::iter::once((T, key.clone())))
+                        }));
+                        conflicts(other.write(&mut |tx| tx.prefix_keys(T, &prefixes, 2).map(drop)));
+                        conflicts(other.write(&mut |tx| {
+                            tx.scan(T, KeyRange::prefix(&prefixes[0], &mut vec![]), 1, Dir::Asc)
+                                .map(drop)
+                        }));
+                        conflicts(other.write(&mut |tx| {
+                            tx.delete_range(T, KeyRange::prefix(&prefixes[0], &mut vec![]))
+                        }));
+                        conflicts(other.write(&mut |tx| tx.delete_range(T, KeyRange::all())));
+                    })
+                    .join()
+                    .unwrap()
+                });
+                Ok(())
+            })
+            .unwrap();
+            // A prefix read protects the absence of links too.
+            db.write(&mut |tx| {
+                let pages = tx.prefix_keys(T, &prefixes, 10)?;
+                assert_eq!(pages[0].len(), 2);
+                assert!(pages[1].is_empty());
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let new = chunk_space::key(&[4; 32], &[5; 16]);
+                        conflicts(other.write(&mut |tx| {
+                            if batched {
+                                tx.prepare_writes(&mut std::iter::once((T, new.clone())))?;
+                            }
+                            tx.put(T, &new, b"phantom")
+                        }));
+                    })
+                    .join()
+                    .unwrap()
+                });
+                Ok(())
+            })
+            .unwrap();
+        }
+        // A short key requires the same chunk guard exclusively. Test both
+        // orders within a page. Neither may lose the exclusive mode.
+        for reverse in [false, true] {
+            let mut page = [(T, key.clone()), (T, prefixes[0].clone())];
+            if reverse {
+                page.reverse();
+            }
+            db.write(&mut |tx| {
+                tx.prepare_writes(&mut page.clone().into_iter())?;
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        conflicts(other.write(&mut |tx| tx.put(T, &independent, b"raced")));
+                    })
+                    .join()
+                    .unwrap()
+                });
+                Ok(())
+            })
+            .unwrap();
+        }
+        db.write(&mut |tx| {
+            tx.delete(T, &key)?;
+            tx.delete(T, &independent)
+        })
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}

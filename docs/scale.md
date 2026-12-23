@@ -99,11 +99,12 @@ FSYNC_BENCH_OUTPUT="$PWD/mounts.jsonl" \
   -- --ignored --exact mounted_tree_isolation --nocapture
 ```
 
-Substitute the test binary and case below. The first four use a fresh `FSYNC_BENCH_OUTPUT` path. The maintenance tests print timings and transaction counts to the terminal.
+Substitute the test binary and case below. The first five use a fresh `FSYNC_BENCH_OUTPUT` path. The maintenance tests print timings and transaction counts to the terminal.
 
 | Binary | Case | Storage and workload |
 | --- | --- | --- |
 | `isolation` | `tenant_isolation` | PostgreSQL. Exercise a busy owner, a large manifest and reused links alongside unrelated writes. |
+| `isolation` | `concurrent_manifest_reuse` | PostgreSQL. Time simultaneous first links to retained data in independent spaces. Set `FSYNC_BENCH_WRITERS` (1–64, default 32) and `FSYNC_BENCH_EDGES` (1–5,000, default 5,000). Reserve 12 connections for each group of up to eight writers. |
 | `http_spaces` | `mounted_tree_isolation` | PostgreSQL and S3. Compare idle, small and large mounts across two instances. |
 | `garbage_collection` | `retired_chunks_under_load` | PostgreSQL and S3. Time metadata retirement for `FSYNC_BENCH_CHUNKS` (100000) and `FSYNC_BENCH_OWNERS` (32) alongside unrelated work. |
 | `object_deletion` | `delete_retired_objects` | PostgreSQL and S3. Actually write, retire, delete and check `FSYNC_BENCH_OBJECTS` (4097) small objects. Verify a live object survives. |

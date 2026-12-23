@@ -184,6 +184,7 @@ async fn manifest(
     owner: [u8; 32],
     space: [u8; 16],
     chunks: Vec<ChunkId>,
+    reused: bool,
 ) {
     let manifest = id();
     let request = EdgesRequest {
@@ -193,6 +194,7 @@ async fn manifest(
         chunk_ids: chunks,
     };
     let counter = stats.clone();
+    let count = request.chunk_ids.len() as u64;
     let first = request.chunk_ids[0].0;
     let result = run_write(db.clone(), move |tx| {
         counter.attempts.fetch_add(1, Ordering::Relaxed);
@@ -201,9 +203,12 @@ async fn manifest(
     .await;
     match result {
         Ok(Ok(state)) => {
-            assert_eq!(state.received, 5000);
+            assert_eq!(state.received, count);
             run_read::<_, StoreError, _>(db, move |tx| {
                 assert!(space_chunk::T.exists(tx, &space_chunk::key(&space, &first))?);
+                if reused {
+                    assert!(chunk_space::T.exists(tx, &chunk_space::key(&first, &space))?);
+                }
                 Ok(())
             })
             .await
@@ -279,7 +284,15 @@ async fn tenant_isolation() {
         if workload == "hot_owner" {
             hot_owner(db.clone(), stats.clone(), contexts).await;
         } else {
-            manifest(db.clone(), stats.clone(), owner, space, chunks).await;
+            manifest(
+                db.clone(),
+                stats.clone(),
+                owner,
+                space,
+                chunks,
+                workload == "reuse",
+            )
+            .await;
         }
         let elapsed = start.elapsed().as_secs_f64();
         done.store(true, Ordering::Release);
@@ -314,4 +327,67 @@ async fn tenant_isolation() {
             );
         }
     }
+}
+
+/// Simulate concurrent first references to large, previously retained files
+/// in different spaces. No owner, chunk, space or manifest is shared between
+/// clients. Each group uses an independent connection pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a dedicated PostgreSQL database and fresh JSONL output"]
+async fn concurrent_manifest_reuse() {
+    let read = |var: &str, default| -> usize {
+        std::env::var(var).map_or(default, |s| s.parse().unwrap())
+    };
+    let clients = read("FSYNC_BENCH_WRITERS", 32);
+    let keys = read("FSYNC_BENCH_EDGES", 5000);
+    assert!((1..=64).contains(&clients));
+    assert!((1..=5000).contains(&keys));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(std::env::var_os("FSYNC_BENCH_OUTPUT").expect("supply a new output path"))
+        .unwrap();
+    let pools = tokio::task::spawn_blocking(move || {
+        (0..clients.div_ceil(8)).map(|_| open()).collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+    let stats = Arc::new(Stats::default());
+    let barrier = Arc::new(tokio::sync::Barrier::new(clients + 1));
+    let mut jobs = Vec::new();
+    for i in 0..clients {
+        let db = pools[i % pools.len()].clone();
+        let stats = stats.clone();
+        let barrier = barrier.clone();
+        jobs.push(tokio::spawn(async move {
+            let owner = id();
+            let space = id()[..16].try_into().unwrap();
+            let chunks = (0..keys).map(|_| ChunkId(id())).collect::<Vec<_>>();
+            seed(db.clone(), owner, space, chunks.clone(), true).await;
+            barrier.wait().await;
+            let start = Instant::now();
+            manifest(db, stats, owner, space, chunks, true).await;
+            start.elapsed()
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(90), barrier.wait())
+        .await
+        .unwrap();
+    let mut times = Vec::new();
+    for job in jobs {
+        times.push(job.await.unwrap());
+    }
+    times.sort_unstable();
+    let committed = stats.committed.load(Ordering::Relaxed);
+    let failures = stats.failures.load(Ordering::Relaxed);
+    let result = json!({
+        "work":"concurrent_reuse","clients":clients,"edges":keys,"pools":pools.len(),
+        "seconds":times.last().unwrap().as_secs_f64(),
+        "median_ms":times[(clients-1)/2].as_secs_f64()*1000.,
+        "attempts":stats.attempts.load(Ordering::Relaxed),
+        "committed":committed,"failed":failures,
+    });
+    println!("{result}");
+    writeln!(output, "{result}").unwrap();
+    assert_eq!(committed, clients, "{result}");
 }

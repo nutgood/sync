@@ -5,7 +5,9 @@
 //! ranges then abort each other. Instead every *writer* follows these rules:
 //!
 //! * Before accessing a key, take a shared lock for a read, exclusive for
-//!   a change. This covers absent keys and zero counters too.
+//!   a change. This covers absent keys and zero counters too. Reverse
+//!   links use shared chunk intent and an exclusive space for point writes
+//!   with an exclusive chunk for reads (see requests).
 //! * Lock the entire predicate of a scan, even if it is empty or limited.
 //!   A range wholly inside one prefix has the same lock as every key it
 //!   can contain. Anything broader locks the logical table exclusively.
@@ -56,10 +58,20 @@ pub(super) fn ensure_guards(conn: &mut super::pool::Connection) -> Result<()> {
 // million numeric rows take about 59 MiB on a PostgreSQL 19 primary.
 const SLOTS: i32 = 1 << 20;
 
+// Separate the thousands of shared chunk intents in a wide copy from
+// unrelated exclusive locks (including the destination space itself).
+// The high bit tags a space only in the reverse index's logical namespace.
+const SPACE_GUARD: i64 = 1 << 31;
+
 fn physical(key: i64) -> i32 {
     let table = (key >> 32) as u8;
     let hash = key as u32 ^ u32::from(table).wrapping_mul(0x9e3779b9);
-    (hash % SLOTS as u32) as i32 + 1
+    let offset = if table == Table::ChunkSpace.id() && key & SPACE_GUARD == 0 {
+        SLOTS / 2
+    } else {
+        0
+    };
+    offset + (hash % (SLOTS / 2) as u32) as i32 + 1
 }
 
 // All retries share one queueing budget, including time in the local queue.
@@ -179,8 +191,11 @@ fn key_lock(table: Table, key: &[u8]) -> i64 {
     };
     let hash = blake3::hash(key);
     // A collision only adds contention. Zero is reserved for the table.
-    let slot = u32::from_be_bytes(hash.as_bytes()[..4].try_into().unwrap()).max(1);
-    scope(table) | i64::from(slot)
+    let mut slot = u32::from_be_bytes(hash.as_bytes()[..4].try_into().unwrap());
+    if table == Table::ChunkSpace {
+        slot &= !(SPACE_GUARD as u32);
+    }
+    scope(table) | i64::from(slot.max(1))
 }
 
 fn range_lock(table: Table, range: KeyRange<'_>) -> Option<i64> {
@@ -261,27 +276,53 @@ impl Locks {
         Err(StoreError::Conflict)
     }
 
-    /// A request for an entire table uses root as both ids.
-    fn request(&self, access: Access<'_>) -> Option<(i64, i64, bool)> {
+    /// A reverse link is keyed by (chunk, space). Rows for thousands of
+    /// unrelated chunks may share a physical guard with another copy.
+    /// Take shared intent on each chunk and serialize point mutations on
+    /// the space. Two writes of the same key always meet at that space.
+    /// Every reader, prefix probe and range deletion takes the chunk
+    /// exclusively, excluding all point writers in its predicate. Broader
+    /// ranges still exclude the entire table. Noncanonical keys retain
+    /// exclusive prefix locking even on a point write.
+    fn requests(&self, access: Access<'_>) -> [Option<(i64, i64, bool)>; 2] {
         let (table, slot, write) = match access {
             Access::Key(t, k, w) => (t, Some(key_lock(t, k)), w),
             Access::Range(t, r, w) => (t, range_lock(t, r), w),
-            Access::Relay => return None,
+            Access::Relay => return [None; 2],
         };
         let root = scope(table);
         if self.enough(root, true) {
-            return None;
+            return [None; 2];
         }
         let Some(slot) = slot else {
-            return Some((root, root, true));
+            return [Some((root, root, true)), None];
         };
-        (!self.enough(slot, write)).then_some((root, slot, write))
+        let need = |id, exclusive| (!self.enough(id, exclusive)).then_some((root, id, exclusive));
+        if let Access::Key(Table::ChunkSpace, key, true) = access
+            && key.len() == 48
+        {
+            return [
+                need(slot, false),
+                need(key_lock(table, &key[32..]) | SPACE_GUARD, true),
+            ];
+        }
+        [need(slot, write || table == Table::ChunkSpace), None]
     }
 
     pub fn acquire(&mut self, tx: &mut Transaction<'_>, access: Access<'_>) -> Result<()> {
-        let Some((root, slot, write)) = self.request(access) else {
-            return Ok(());
-        };
+        for (root, slot, write) in self.requests(access).into_iter().flatten() {
+            self.acquire_one(tx, root, slot, write)?;
+        }
+        Ok(())
+    }
+
+    fn acquire_one(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        root: i64,
+        slot: i64,
+        write: bool,
+    ) -> Result<()> {
         if root == slot {
             if !tx
                 .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&root])?
@@ -331,9 +372,18 @@ impl Locks {
         let mut requests = BTreeMap::new();
         let mut roots = Vec::new();
         for (table, key) in page {
-            if let Some((root, slot, exclusive)) = self.request(Access::Key(*table, key, write)) {
+            for (root, slot, exclusive) in self
+                .requests(Access::Key(*table, key, write))
+                .into_iter()
+                .flatten()
+            {
                 roots.push(root);
-                requests.insert(physical(slot), slot);
+                // The same physical slot can cover multiple logical keys.
+                // The stronger mode must win regardless of request order.
+                let held = requests.entry(physical(slot)).or_insert((slot, exclusive));
+                if exclusive {
+                    *held = (slot, true);
+                }
                 self.held.insert(slot, exclusive);
             }
         }
@@ -342,18 +392,28 @@ impl Locks {
         }
         roots.sort_unstable();
         roots.dedup();
-        let slots: Vec<_> = requests.keys().copied().collect();
-        let sql = if write {
-            concat!("SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        for (&slot, &(_, exclusive)) in &requests {
+            if exclusive {
+                writes.push(slot);
+            } else {
+                reads.push(slot);
+            }
+        }
+        let sql = concat!(
+            "SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
              UNION ALL SELECT slot::bigint, true FROM
-              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[])",open_gate!(),"FOR UPDATE SKIP LOCKED) AS held")
-        } else {
-            concat!("SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
+              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[])",
+            open_gate!(),
+            "FOR UPDATE SKIP LOCKED) AS writers
              UNION ALL SELECT slot::bigint, true FROM
-              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[])",open_gate!(),"FOR SHARE SKIP LOCKED) AS held")
-        };
+              (SELECT slot FROM fsync_guard WHERE slot=ANY($3::int[])",
+            open_gate!(),
+            "FOR SHARE SKIP LOCKED) AS readers"
+        );
         let rows = tx
-            .query(sql, &[&roots, &slots])
+            .query(sql, &[&roots, &writes, &reads])
             .inspect_err(|_| tx.discard())?;
         let mut intents = 0;
         for row in rows {
@@ -372,8 +432,7 @@ impl Locks {
                 "incomplete PostgreSQL intent response".into(),
             ));
         }
-        self.conflicts
-            .extend(requests.into_values().map(|key| (key, write)));
+        self.conflicts.extend(requests.into_values());
         if !self.conflicts.is_empty() {
             return Err(StoreError::Conflict);
         }
@@ -389,6 +448,7 @@ mod tests {
     fn every_key_in_a_narrow_scan_is_covered_by_its_lock() {
         for t in [
             Table::Space,
+            Table::ChunkSpace,
             Table::NsUsed,
             Table::Host,
             Table::Transient,

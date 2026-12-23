@@ -220,7 +220,7 @@ impl DatabaseConfig {
             // Have the driver verify transaction_read_only for every new
             // connection, including pool replacements after a failover.
             .target_session_attrs(TargetSessionAttrs::ReadWrite)
-            .application_name("fsync-v3")
+            .application_name("fsync-v4")
             .connect_timeout(Duration::from_secs(5));
         let mut roots = RootCertStore::empty();
         if let Some(path) = &self.ca_file {
@@ -274,7 +274,7 @@ fn db_error(err: tokio_postgres::Error) -> StoreError {
 }
 
 pub(crate) const VERSION_SQL: &str = "SELECT version FROM fsync_schema WHERE singleton";
-pub(crate) const VERSION: i32 = 3;
+pub(crate) const VERSION: i32 = 4;
 const SCHEMA: &str = "
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
@@ -302,15 +302,14 @@ const SCHEMA: &str = "
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_guard (slot integer PRIMARY KEY);";
 
 /// The database version also identifies the locking and relay protocols.
-/// Version 1 used SSI. Development builds with version 2 had incompatible
-/// prefix-lock implementations. Version 3 fixes the physical lock mapping,
-/// including slot count, and excludes both older protocols. The migration
-/// lock serializes startup. An older server refuses a higher version.
+/// Version 1 used SSI. Versions 2 and 3 used older prefix locks. Version 4
+/// locks reverse links by both chunk and space. The migration lock serializes
+/// startup. An older server refuses a higher version.
 fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
     let version: i32 = tx.query_one(VERSION_SQL, &[])?.get(0);
     match version {
         VERSION => Ok(()),
-        1 | 2 => {
+        1..=3 => {
             // Pre-cluster builds have no admission session. Check for their
             // pool as an additional safeguard. Operators still have to stop
             // every old process, including disconnected or paused nodes.
@@ -318,14 +317,14 @@ fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
                 .query_one(
                     "SELECT pg_try_advisory_xact_lock(65109, 2) AND NOT EXISTS (
                     SELECT FROM pg_stat_activity WHERE datname = current_database()
-                    AND application_name IN ('fsync', 'fsync-v2') AND pid <> pg_backend_pid()
+                    AND application_name IN ('fsync', 'fsync-v2', 'fsync-v3') AND pid <> pg_backend_pid()
                 )",
                     &[],
                 )?
                 .get(0);
             if !ok {
                 return Err(failure(
-                    "stop all older Sync servers before the PostgreSQL schema 3 upgrade",
+                    "stop all older Sync servers before the PostgreSQL schema 4 upgrade",
                 ));
             }
             tx.batch_execute(SCHEMA)?;
@@ -940,20 +939,22 @@ mod tests {
                 .unwrap();
             }
         }
-        old.batch_execute("SET application_name='fsync-v2'")
-            .unwrap();
-        current
-            .batch_execute("UPDATE fsync_schema SET version=2")
-            .unwrap();
-        let mut tx = current.transaction().unwrap();
-        assert!(
-            check_schema(&mut tx)
-                .unwrap_err()
-                .to_string()
-                .contains("stop all older")
-        );
-        tx.rollback().unwrap();
-        old.batch_execute("SET application_name='fsync-v3'")
+        for version in [2, 3] {
+            old.batch_execute(&format!("SET application_name='fsync-v{version}'"))
+                .unwrap();
+            current
+                .batch_execute(&format!("UPDATE fsync_schema SET version={version}"))
+                .unwrap();
+            let mut tx = current.transaction().unwrap();
+            assert!(
+                check_schema(&mut tx)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stop all older")
+            );
+            tx.rollback().unwrap();
+        }
+        old.batch_execute("SET application_name='fsync-v4'")
             .unwrap();
         let mut tx = current.transaction().unwrap();
         check_schema(&mut tx).unwrap();
