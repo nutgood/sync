@@ -104,13 +104,17 @@ async fn serve_with_config() {
         ),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(BIN)
+    // A developer may also be running a local deployment. The smoke
+    // server must use only the configuration and storage created above.
+    let mut command = tokio::process::Command::new(BIN);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("FSYNC_") {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command
         .args(["serve", "--config"])
         .arg(&cfg)
-        .env_remove("FSYNC_CONFIG")
-        .env_remove("FSYNC_LISTEN")
-        .env_remove("FSYNC_PUBLIC_URL")
-        .env_remove("FSYNC_DATA_DIR")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
