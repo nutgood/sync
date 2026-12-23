@@ -281,7 +281,7 @@ async fn save_job(
 
 // Bound the combined ciphertext held by outstanding requests to the old
 // single-request limit. Each group has its own reservation and retry state.
-pub(super) const UPLOAD_WINDOW: usize = 4;
+const UPLOAD_WINDOW: usize = 4;
 pub(super) const GROUP_BYTES: u64 = UPLOAD_REQUEST_MAX / UPLOAD_WINDOW as u64;
 
 /// Pair each group with the prefix that becomes durable once this group and

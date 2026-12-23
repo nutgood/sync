@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use fsync_chunk::SealedChunk;
 use fsync_proto::ids::SpaceId;
-use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
+use futures::{FutureExt, StreamExt, future::Shared};
 
-use super::upload::{GROUP_BYTES, Target, UPLOAD_WINDOW, have, put_group};
+use super::upload::{GROUP_BYTES, Target, have, put_group};
 use crate::inner::{Inner, SpaceCell, SpaceStatus};
 
 #[derive(Clone)]
@@ -30,12 +30,13 @@ struct Group {
 struct Receipt {
     space: SpaceId,
     locality: [u8; 32],
-    done: oneshot::Receiver<()>,
+    done: Shared<oneshot::Receiver<()>>,
 }
 
 #[derive(Default)]
 pub(crate) struct Queue {
     sender: RefCell<Option<mpsc::Sender<Group>>>,
+    limit: Cell<usize>,
     // Includes queued and in-flight work. One receipt per group, not
     // per chunk. Completed receipts are reclaimed on the next offer.
     receipts: RefCell<Vec<Receipt>>,
@@ -54,8 +55,8 @@ impl Queue {
         let mut sender = self.sender.borrow_mut();
         let Some(tx) = sender.as_mut() else { return };
         let mut receipts = self.receipts.borrow_mut();
-        receipts.retain_mut(|r| matches!(r.done.try_recv(), Ok(None)));
-        if receipts.len() >= UPLOAD_WINDOW {
+        receipts.retain(|r| r.done.clone().now_or_never().is_none());
+        if receipts.len() >= self.limit.get() {
             // A slow link must never delay an offline-capable local write.
             // The durable Pending copy will be picked up by the outbox.
             return;
@@ -72,7 +73,7 @@ impl Queue {
             receipts.push(Receipt {
                 space: file.space,
                 locality: file.locality,
-                done: rx,
+                done: rx.shared(),
             });
         }
     }
@@ -80,14 +81,21 @@ impl Queue {
     /// Wait only for this file's outstanding requests before probing have().
     /// Success, failure and worker cancellation all lead to the same probe.
     pub(super) async fn settle(&self, space: SpaceId, locality: [u8; 32]) {
+        // Keep the capacity charged while waiting, even if this job is
+        // cancelled and another file starts before the network completes.
         let waiting: Vec<_> = self
             .receipts
-            .borrow_mut()
-            .extract_if(.., |r| r.space == space && r.locality == locality)
+            .borrow()
+            .iter()
+            .filter(|r| r.space == space && r.locality == locality)
+            .map(|r| r.done.clone())
             .collect();
-        for receipt in waiting {
-            let _ = receipt.done.await;
+        for done in waiting {
+            let _ = done.await;
         }
+        self.receipts
+            .borrow_mut()
+            .retain(|r| r.done.peek().is_none());
     }
 }
 
@@ -180,9 +188,11 @@ async fn send(inner: &Inner, group: &Group) -> Result<(), crate::Error> {
 /// This worker lives inside Sync::run and stops with it. No detached tasks
 /// retain the account, keys or a network session across sign-out.
 pub(crate) async fn run(inner: &Inner) {
-    let (tx, rx) = mpsc::channel(UPLOAD_WINDOW - 1);
+    let limit = inner.host.stream_window.min(6);
+    let (tx, rx) = mpsc::channel(limit - 1);
+    inner.streaming.limit.set(limit);
     *inner.streaming.sender.borrow_mut() = Some(tx);
-    rx.for_each_concurrent(UPLOAD_WINDOW, |group| async move {
+    rx.for_each_concurrent(limit, |group| async move {
         if send(inner, &group).await.is_err() {
             group.file.failed.set(true);
         }
@@ -196,7 +206,6 @@ mod tests {
     use super::*;
     use crate::objects::tests::{data, setup};
     use crate::{ByteSource, HostError, LocalFuture, PutSource};
-    use futures::FutureExt;
     use pollster::block_on;
 
     // Stop exactly at EOF, after a full early upload group, until the test
@@ -218,6 +227,36 @@ mod tests {
                 Ok(n)
             })
         }
+    }
+
+    #[test]
+    fn cancelling_a_wait_does_not_free_capacity_early() {
+        let (_, _, space) = setup("window@example.org");
+        let queue = Queue::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        queue.limit.set(1);
+        *queue.sender.borrow_mut() = Some(tx);
+        let file = File {
+            space: space.id(),
+            epoch: 0,
+            locality: [1; 32],
+            failed: Rc::default(),
+        };
+        queue.offer(&file, Vec::new());
+        let first = block_on(rx.next()).unwrap();
+        assert!(
+            queue
+                .settle(file.space, file.locality)
+                .now_or_never()
+                .is_none()
+        );
+        queue.offer(&file, Vec::new());
+        assert!(rx.next().now_or_never().is_none());
+        first.done.send(()).unwrap();
+        block_on(queue.settle(file.space, file.locality));
+        assert!(queue.receipts.borrow().is_empty());
+        queue.offer(&file, Vec::new());
+        assert!(rx.next().now_or_never().flatten().is_some());
     }
 
     #[test]

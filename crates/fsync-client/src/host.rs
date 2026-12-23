@@ -493,6 +493,7 @@ pub struct Host {
     pub(crate) clock: Rc<dyn DynClock>,
     pub(crate) id_tokens: Option<Rc<dyn DynIdTokenSource>>,
     read_cancel: Rc<RefCell<Option<ReadCancel>>>,
+    pub(crate) stream_window: usize,
 }
 
 impl core::fmt::Debug for Host {
@@ -517,7 +518,17 @@ impl Host {
             clock: Rc::new(clock),
             id_tokens: None,
             read_cancel: Rc::default(),
+            stream_window: 4,
         }
+    }
+
+    /// Maximum in-flight groups for a stream. Each group is up to 8 MiB
+    /// of ciphertext, plus transport buffers. Defaults to four groups,
+    /// clamped to 1–8 for reads and 1–6 for early uploads. This does not
+    /// change the wire limits or require the network for a local write.
+    pub fn with_stream_window(mut self, groups: usize) -> Self {
+        self.stream_window = groups.clamp(1, 8);
+        self
     }
 
     /// Adds an ID token source (persons; machine accounts have none).
