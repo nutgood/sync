@@ -12,7 +12,7 @@ use std::{
 use fsync_client::{
     EnrollmentOutcome, HostError, IdTokenSource, KeyChoice, PutOptions, Space, Sync,
 };
-use fsync_client_native::{FileMode, file_source, native_host, save_file};
+use fsync_client_native::{FileMode, file_source, native_host, save_file, save_files};
 use fsync_e2e::{DeviceOpts, TestEnv, env::confirm_ceremony};
 use serde_json::json;
 
@@ -109,10 +109,15 @@ async fn main() -> Result<()> {
     }
     let visible = started.elapsed();
     let started = Instant::now();
-    let mut bytes = 0;
-    for (node, path) in nodes.iter().zip(&outputs) {
-        bytes += download(node, path).await?;
-    }
+    let bytes = if let [node] = nodes.as_slice() {
+        download(node, &outputs[0]).await?
+    } else {
+        save_files(
+            nodes.into_iter().zip(outputs.iter().cloned()),
+            FileMode::CreateNew,
+        )
+        .await?
+    };
     let downloaded = started.elapsed();
     let mut expected = 0;
     for (input, output) in inputs.iter().zip(outputs) {

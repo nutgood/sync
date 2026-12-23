@@ -1,12 +1,14 @@
 //! File adapters shared by native applications and the command-line tools.
 
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use fsync_client::{ByteSink, ByteSource, HostError, LocalFuture, PutSource, ReadStream};
+use fsync_client::{ByteSink, ByteSource, HostError, LocalFuture, Node, PutSource, ReadStream};
+use futures_util::stream::{FuturesUnordered, TryStreamExt};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{
     fs::File,
@@ -131,6 +133,43 @@ pub async fn save_file(
     let count = stream.read_to(&mut output.writer).await?;
     output.finish(mode).await.map_err(io_error)?;
     Ok(count)
+}
+
+/// Download to distinct, application-chosen paths. Small files share a
+/// bounded window. A large or unknown-size stream uses the full window
+/// alone. Always publish one complete file at a time. If any file fails,
+/// already published files remain and unfinished temporary files are removed.
+pub async fn save_files(
+    files: impl IntoIterator<Item = (Node, PathBuf)>,
+    mode: FileMode,
+) -> Result<u64, Error> {
+    let files: Vec<_> = files.into_iter().collect();
+    let mut seen = HashSet::new();
+    if files.iter().any(|(_, path)| !seen.insert(path)) {
+        return Err(Error::InvalidArgument(
+            "duplicate download destination".into(),
+        ));
+    }
+    let mut small = FuturesUnordered::new();
+    let mut total = 0;
+    for (node, path) in files {
+        let (info, stream) = node.read_snapshot().await?;
+        if info.size.is_some_and(|n| n <= 256 * 1024) {
+            small.push(save_file(stream, path, mode));
+            if small.len() >= 8 {
+                total += small.try_next().await?.expect("nonempty window");
+            }
+        } else {
+            while let Some(n) = small.try_next().await? {
+                total += n;
+            }
+            total += save_file(stream, path, mode).await?;
+        }
+    }
+    while let Some(n) = small.try_next().await? {
+        total += n;
+    }
+    Ok(total)
 }
 
 #[cfg(test)]

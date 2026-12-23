@@ -2020,6 +2020,22 @@ impl Node {
         ReadStream::new(&self.space, objects::read::Target::Head(self.id), range)
     }
 
+    /// Inspect the current file and stream that exact revision. Use this to
+    /// choose a destination or concurrency limit based on the file's size.
+    /// A concurrent edit cannot silently substitute a different revision.
+    pub async fn read_snapshot(&self) -> Result<(NodeInfo, ReadStream), Error> {
+        let record = self.record().await?;
+        let head = record.winner().ok_or(Error::NotFound)?;
+        if record.mount.is_some() || head.kind != fsync_tree::HeadKind::Version {
+            return Err(Error::NotFound);
+        }
+        let target = objects::read::Target::Version(self.id, VersionId(head.version_id));
+        Ok((
+            NodeInfo::new(self.id, record),
+            ReadStream::new(&self.space, target, None),
+        ))
+    }
+
     /// Stream the winner head's verified content to a destination.
     pub async fn read_to(&self, sink: &mut (impl ByteSink + ?Sized)) -> Result<u64, Error> {
         self.read(None).read_to(sink).await

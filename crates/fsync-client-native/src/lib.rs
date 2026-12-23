@@ -34,7 +34,7 @@ mod tests;
 pub use clock::NativeClock;
 pub use dev_oidc::DevIssuerTokens;
 pub use error::NativeError;
-pub use files::{FileMode, Writer, file_source, save_file};
+pub use files::{FileMode, Writer, file_source, save_file, save_files};
 pub use handle::{IdTokenSourceSend, NativeHandle};
 #[cfg(feature = "oidc")]
 pub use oidc::LoopbackLogin;

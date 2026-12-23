@@ -427,3 +427,57 @@ fn offline_queue_restart_and_lost_ack() {
         assert_eq!(st2.device_seq, st.device_seq + 1);
     });
 }
+
+#[test]
+fn native_download_selection_publishes_each_revision_atomically() {
+    use fsync_client_native::{FileMode, save_files};
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let person = env.person("files@example.org");
+        let device = env
+            .account(&person, "desktop", DeviceOpts::http_only())
+            .await;
+        let space = device.sync.space("downloads").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = vec![];
+        let mut contents = vec![];
+        for i in 0..15 {
+            let name = format!("part-{i}");
+            let bytes = data(
+                &name,
+                match i {
+                    0 => 0,
+                    10 => MIB,
+                    _ => 64_000,
+                },
+            );
+            files.push((
+                put(&space, &format!("/{name}"), &bytes).await,
+                dir.path().join(name),
+            ));
+            contents.push(bytes);
+        }
+        device.flush().await;
+        let duplicates = [files[0].clone(), files[0].clone()];
+        assert!(save_files(duplicates, FileMode::Replace).await.is_err());
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        let written = save_files(files.clone(), FileMode::CreateNew)
+            .await
+            .unwrap();
+        assert_eq!(
+            written,
+            contents.iter().map(|b| b.len() as u64).sum::<u64>()
+        );
+        for ((_, path), bytes) in files.iter().zip(&contents) {
+            assert!(std::fs::read(path).unwrap() == *bytes);
+        }
+        std::fs::write(&files[0].1, b"local").unwrap();
+        assert!(
+            save_files(files.clone(), FileMode::CreateNew)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&files[0].1).unwrap(), b"local");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), files.len());
+    });
+}

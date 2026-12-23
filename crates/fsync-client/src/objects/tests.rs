@@ -29,6 +29,21 @@ fn put(s: &Space, path: &str, bytes: Vec<u8>) -> crate::Node {
     block_on(s.put(path, PutSource::Bytes(bytes), PutOptions::default())).unwrap()
 }
 
+#[test]
+fn a_sized_download_keeps_its_original_revision() {
+    let (_, sync, space) = setup("snapshot@example.org");
+    let node = put(&space, "/small", b"first".to_vec());
+    block_on(sync.flush()).unwrap();
+    let (info, mut stream) = block_on(node.read_snapshot()).unwrap();
+    assert_eq!(info.size, Some(5));
+    put(&space, "/small", data(4, 400_000));
+    block_on(sync.flush()).unwrap();
+    assert_eq!(block_on(stream.read_to_end()).unwrap(), b"first");
+    let later = block_on(node.read_snapshot()).unwrap().0;
+    assert_eq!(later.size, Some(400_000));
+    assert_ne!(info.version, later.version);
+}
+
 /// client.md C-10.1 / C-18.6 / C-18.7: an inline object (below 4096 bytes) and a
 /// multi-chunk object are written, readable at once from the provisional layer, uploaded,
 /// committed, and read on a second device through `chunks/read` with every check.
