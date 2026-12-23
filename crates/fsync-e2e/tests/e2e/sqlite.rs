@@ -3,9 +3,34 @@ use std::time::Duration;
 
 use crate::sharing::invite_and_join;
 use crate::util::{capture, data, put};
-use fsync_client::{KeyChoice, Role};
-use fsync_e2e::{DeviceOpts, Matcher, TestEnv, calls, run_local};
+use fsync_client::{Delivery, KeyChoice, Role, Space};
+use fsync_e2e::{DeviceOpts, Matcher, TestDevice, TestEnv, calls, eventually, run_local};
 use fsync_sqlite::{Conflict, Database, Error, Merge, Schema, Value, params};
+
+/// Accepting returns before the owner's background task has appended the
+/// member. A current-only member has no private row to use as a read probe.
+async fn join_current(owner: &TestDevice, guest: &TestDevice, space: &Space, role: Role) -> Space {
+    let invite = space
+        .share(
+            "/",
+            crate::sharing::opts(&guest.person.email, role, false, Delivery::SelfDelivered),
+        )
+        .await
+        .unwrap();
+    let id = guest.sync.accept_invite(&invite.link, None).await.unwrap();
+    assert_eq!(id, space.id());
+    let shared = eventually(&[owner, guest], "current-only membership", || async {
+        match guest.sync.space_by_id(id).await {
+            Ok(space) => Some(space),
+            Err(fsync_client::Error::NotFound) => None,
+            Err(e) => panic!("opening current-only space failed: {e:?}"),
+        }
+    })
+    .await;
+    owner.flush().await;
+    guest.flush().await;
+    shared
+}
 
 fn schema() -> Schema {
     Schema::new("CREATE TABLE releases_private(
@@ -455,7 +480,6 @@ fn concurrent_offline_schema_proposals_remain_individually_usable() {
 #[test]
 fn publishing_after_a_grant_uses_only_visible_values_and_keeps_private_history_readable() {
     run_local(async {
-        use fsync_client::Delivery;
         let env = TestEnv::default_env().await;
         let owner = env
             .account(
@@ -490,22 +514,7 @@ fn publishing_after_a_grant_uses_only_visible_values_and_keeps_private_history_r
             .unwrap();
         owner.flush().await;
         db.refresh().await.unwrap();
-        let invite = space
-            .share(
-                "/",
-                crate::sharing::opts(
-                    &guest.person.email,
-                    Role::Writer,
-                    false,
-                    Delivery::SelfDelivered,
-                ),
-            )
-            .await
-            .unwrap();
-        let id = guest.sync.accept_invite(&invite.link, None).await.unwrap();
-        owner.flush().await;
-        guest.flush().await;
-        let shared = guest.sync.space_by_id(id).await.unwrap();
+        let shared = join_current(&owner, &guest, &space, Role::Writer).await;
         // A stale handle must not write a delta referencing a private row.
         assert!(
             db.batch("UPDATE records SET note='not sent'")
@@ -868,7 +877,6 @@ fn incremental_transactions_match_cold_replay_after_multiple_offline_edits() {
 #[test]
 fn a_new_writers_first_transaction_cannot_displace_withheld_rows() {
     run_local(async {
-        use fsync_client::Delivery;
         let env = TestEnv::default_env().await;
         let owner = env
             .account(
@@ -900,22 +908,7 @@ fn a_new_writers_first_transaction_cannot_displace_withheld_rows() {
                 .unwrap();
         }
         owner.flush().await;
-        let invite = space
-            .share(
-                "/",
-                crate::sharing::opts(
-                    &guest.person.email,
-                    Role::Writer,
-                    false,
-                    Delivery::SelfDelivered,
-                ),
-            )
-            .await
-            .unwrap();
-        let sid = guest.sync.accept_invite(&invite.link, None).await.unwrap();
-        owner.flush().await;
-        guest.flush().await;
-        let shared = guest.sync.space_by_id(sid).await.unwrap();
+        let shared = join_current(&owner, &guest, &space, Role::Writer).await;
         for name in ["ordinary", "seeded"] {
             let mut db = Database::open(&shared, name, schema.clone()).await.unwrap();
             assert!(db.may_await_publication());
@@ -1433,7 +1426,6 @@ fn combined_rows_survive_concurrent_partial_deletion_on_incremental_and_cold_rep
 
 #[test]
 fn current_only_invite_withholds_offline_edits_and_recovers_the_author_database_locally() {
-    use fsync_client::Delivery;
     run_local(async {
         let env = TestEnv::default_env().await;
         let owner = env
@@ -1484,21 +1476,8 @@ fn current_only_invite_withholds_offline_edits_and_recovers_the_author_database_
         offline.batch("UPDATE notes SET qty=qty+7").await.unwrap();
         assert_eq!(offline.status().pending, 2);
         assert_eq!(offline.status().blocked, 0);
-        let invite = space
-            .share(
-                "/",
-                crate::sharing::opts(
-                    &guest.person.email,
-                    Role::Reader,
-                    false,
-                    Delivery::SelfDelivered,
-                ),
-            )
-            .await
-            .unwrap();
-        let id = guest.sync.accept_invite(&invite.link, None).await.unwrap();
-        owner.flush().await;
-        guest.flush().await;
+        let shared = join_current(&owner, &guest, &space, Role::Reader).await;
+        let id = shared.id();
         db.refresh().await.unwrap();
         assert!(db.publish_current().await.unwrap());
         db.publish_schema().await.unwrap();
@@ -1553,7 +1532,6 @@ fn current_only_invite_withholds_offline_edits_and_recovers_the_author_database_
         field_space.cancel_pending(drafts[1].intent).await.unwrap();
         assert_eq!(offline.refresh().await.unwrap().blocked, 0);
         guest.flush().await;
-        let shared = guest.sync.space_by_id(id).await.unwrap();
         let reader = Database::open(&shared, "research", schema).await.unwrap();
         assert!(reader.blocked().is_empty());
         assert_eq!(reader.query(sql, []).unwrap().rows, public);
