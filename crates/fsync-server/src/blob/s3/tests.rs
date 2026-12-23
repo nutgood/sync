@@ -335,3 +335,79 @@ async fn batch_deletion_keeps_other_generations_and_can_be_disabled() {
     s.delete(keep).await.unwrap();
     assert_eq!(s.len(keep).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn bulk_deletion_requires_a_complete_receipt() {
+    use axum::{Router, routing::post};
+    use std::sync::Mutex;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dir, db) = memory_db();
+    let credentials = dir.path().join("dummy");
+    std::fs::write(&credentials, "dummy").unwrap();
+    let cfg = S3Config {
+        endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+        access_key_id_file: Some(credentials.clone()),
+        secret_access_key_file: Some(credentials),
+        allow_http: true,
+        ..config()
+    };
+    let store = S3BlobStore {
+        objects: Arc::new(cfg.client().await.unwrap()),
+        prefix: Path::from(cfg.prefix),
+        slots: Semaphore::new(1),
+        bulk_delete: true,
+        db,
+        identity: Bytes::new(),
+    };
+    let receipt = Arc::new(Mutex::new(String::new()));
+    let next = receipt.clone();
+    let app = Router::new().fallback(post(move || async move { next.lock().unwrap().clone() }));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (a, b) = (BlobKey([1; 32]), BlobKey([2; 32]));
+    let (ka, kb) = (store.path(a), store.path(b));
+    let da = format!("<Deleted><Key>{ka}</Key></Deleted>");
+    let db = format!("<Deleted><Key>{kb}</Key></Deleted>");
+    let eb = format!("<Error><Key>{kb}</Key><Code>Denied</Code><Message>denied</Message></Error>");
+    let reply = |body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{body}</DeleteResult>"#
+        )
+    };
+    for (case, body, expected) in [
+        ("reordered", reply(&format!("{db}{da}")), vec![a, b]),
+        ("partial failure", reply(&format!("{eb}{da}")), vec![a]),
+        ("omission", reply(&da), vec![]),
+        ("quiet", reply(""), vec![]),
+        ("duplicate", reply(&format!("{da}{db}{db}")), vec![]),
+        ("overlap", reply(&format!("{da}{db}{eb}")), vec![]),
+        (
+            "foreign",
+            reply(&format!("{da}{db}<Deleted><Key>other</Key></Deleted>")),
+            vec![],
+        ),
+        (
+            "wrong root",
+            format!("<Unexpected>{da}{db}</Unexpected>"),
+            vec![],
+        ),
+        (
+            "trailing root",
+            format!("{}<Extra/>", reply(&format!("{da}{db}"))),
+            vec![],
+        ),
+        ("truncated", format!("<DeleteResult>{da}{db}"), vec![]),
+        (
+            "oversize",
+            reply(&format!("{da}{db}{}", " ".repeat(2 * 1024 * 1024))),
+            vec![],
+        ),
+    ] {
+        *receipt.lock().unwrap() = body;
+        let mut done = store.bulk_delete().unwrap().delete_many(vec![a, b]).await;
+        done.sort_unstable();
+        assert_eq!(done, expected, "{case}");
+    }
+    task.abort();
+}

@@ -257,6 +257,7 @@ impl S3Config {
             );
         }
         let mut builder = AmazonS3Builder::new()
+            .with_http_connector(super::delete::CheckedConnector)
             .with_bucket_name(&self.bucket)
             .with_region(&self.region)
             .with_disable_bulk_delete(!self.bulk_delete)

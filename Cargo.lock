@@ -1439,6 +1439,7 @@ dependencies = [
 name = "fsync-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "blake3",
@@ -1456,6 +1457,7 @@ dependencies = [
  "lru",
  "object_store",
  "p256",
+ "quick-xml",
  "r2d2",
  "reqwest",
  "rusqlite",

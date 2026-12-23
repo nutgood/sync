@@ -1,6 +1,7 @@
 //! Immutable ciphertext objects in an S3-compatible bucket. The database
 //! chooses the live generation. Bucket listing is used only for first attach.
 mod config;
+mod delete;
 use super::{BlobError, BlobKey, BlobStore, BoxFut};
 use crate::{MetaStore, StorageOpenError, StoreError, Table, run_read, run_write, store::volume};
 use bytes::Bytes;
