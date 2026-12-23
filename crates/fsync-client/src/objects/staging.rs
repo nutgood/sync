@@ -116,6 +116,7 @@ pub(super) async fn chunk_stream(
                 sink.pending
                     .push(pipeline.push(&block.bytes, cuts).await.map_err(chunk_err)?)
                     .await?;
+                inner.transfers.prepared(block.bytes.len());
             };
             // A helper can stop between any two blocks. Flush its earlier
             // seals before switching to the same writer's serial state.
@@ -282,6 +283,7 @@ impl<'a> ChunkSink<'a> {
     pub(super) async fn write(&mut self, mut b: &[u8]) -> Result<(), Error> {
         while !b.is_empty() {
             let p = self.w.write(b).map_err(chunk_err)?;
+            self.pending.inner.transfers.prepared(p.consumed);
             b = &b[p.consumed..];
             self.pending.push(p.sealed).await?;
         }

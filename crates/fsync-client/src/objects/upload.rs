@@ -269,6 +269,12 @@ async fn save_job(
     }
     inner.db.commit(b).await?;
     if before != intent.pending_bytes {
+        inner.transfers.update(
+            owner.cell.id,
+            owner.intent,
+            crate::TransferPhase::Pending,
+            Some(intent.pending_bytes),
+        );
         inner.update_status(|s| {
             s.pending_bytes = s
                 .pending_bytes

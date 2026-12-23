@@ -226,6 +226,7 @@ pub(crate) struct Inner {
     pub pins: crate::pins::Pins,
     /// Pending objects currently being assembled outside an outbox row.
     pub staging: crate::objects::Staging,
+    pub transfers: crate::transfer::Transfers,
     /// In-flight durable containers from large local writes.
     pub streaming: crate::objects::streaming::Queue,
     /// A short-lived, in-memory bandwidth hint for consecutive reads.
@@ -276,6 +277,7 @@ impl Inner {
             cache_lru: RefCell::new(Default::default()),
             pins: crate::pins::Pins::default(),
             staging: Default::default(),
+            transfers: Default::default(),
             streaming: crate::objects::streaming::Queue::default(),
             recent_read: Default::default(),
             live: crate::live::State::default(),
@@ -321,6 +323,7 @@ impl Inner {
     }
 
     pub(crate) fn emit(&self, e: Event) {
+        self.transfers.observe(&e);
         if matches!(
             e,
             Event::SpaceUpdated { .. } | Event::WriteCommitted { .. } | Event::DeviceRemoved

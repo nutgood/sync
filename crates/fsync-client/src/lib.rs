@@ -42,6 +42,7 @@ mod session;
 pub mod store;
 pub mod streams;
 mod sync_loop;
+mod transfer;
 mod tree;
 mod versions;
 pub mod views;
@@ -84,6 +85,7 @@ pub use meta::MetaValue;
 pub use outbox::PendingWrite;
 pub use pins::{PinInfo, PinState, PinStatus, StreamPin};
 pub use store::memory::MemoryStore;
+pub use transfer::{Transfer, TransferPhase, TransferProgress};
 
 use crate::inner::{Inner, SpaceCell};
 use crate::store::{put_rec, space_name_key, table};
@@ -1883,7 +1885,11 @@ impl ReadStream {
 
     /// The next piece of plaintext; `None` at the end.
     pub async fn next(&mut self) -> Option<Result<Vec<u8>, Error>> {
-        self.state.next().await
+        let result = self.state.next().await;
+        if let Some(Ok(bytes)) = &result {
+            self.state.inner.transfers.delivered(bytes.len());
+        }
+        result
     }
 
     /// Stream the remaining verified bytes to a destination in order and
@@ -1894,11 +1900,16 @@ impl ReadStream {
     /// For atomic publication, write to a temporary file and rename on success.
     pub async fn read_to(mut self, sink: &mut (impl ByteSink + ?Sized)) -> Result<u64, Error> {
         let mut total = 0;
-        let mut piece = self.next().await.transpose()?;
+        let mut piece = self.state.next().await.transpose()?;
         while let Some(bytes) = piece {
+            let transfers = &self.state.inner.clone().transfers;
             let (_, next) = futures::try_join!(
-                async { sink.write(&bytes).await.map_err(Error::from) },
-                async { self.next().await.transpose() }
+                async {
+                    sink.write(&bytes).await?;
+                    transfers.delivered(bytes.len());
+                    Ok(())
+                },
+                async { self.state.next().await.transpose() }
             )?;
             total += bytes.len() as u64;
             piece = next;

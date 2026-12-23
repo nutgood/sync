@@ -372,7 +372,9 @@ pub(crate) async fn enqueue(
     };
     put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
     b.extend(extra(id));
+    inner.transfers.committing()?;
     inner.db.commit(b).await?;
+    inner.transfers.queued(*s, id, pending_bytes);
     if let Some(c) = inner.space_cell(s) {
         crate::tree::invalidate(&c);
     }
@@ -675,6 +677,9 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
         }
     }
     inner.db.commit(b).await?;
+    inner
+        .transfers
+        .update(s, id, crate::TransferPhase::Cancelled, Some(0));
     if let Some(rec) = rolled_back {
         *cell.rec.borrow_mut() = rec;
     }
@@ -821,6 +826,9 @@ pub(crate) async fn flush_space(
                 cur.state = IntentState::Ready;
                 cur.pending_bytes = 0;
                 put_intent(inner, &s, &cur).await?;
+                inner
+                    .transfers
+                    .update(s, cur.id, crate::TransferPhase::Pending, Some(0));
                 refresh_counts(inner).await?;
                 continue;
             }
@@ -1056,13 +1064,16 @@ async fn unblock(inner: &Inner, quota_only: bool) -> Result<(), Error> {
             i.blocked = None;
             put_rec(&mut b, table::OUTBOX, k.clone(), &i);
             if let Some(s) = SpaceId::from_bytes(&k[..16]) {
-                spaces.push(s);
+                spaces.push((s, i.id, i.pending_bytes));
             }
         }
     }
     inner.db.commit(b).await?;
     refresh_counts(inner).await?;
-    for s in spaces {
+    for (s, id, bytes) in spaces {
+        inner
+            .transfers
+            .update(s, id, crate::TransferPhase::Pending, Some(bytes));
         inner.wake(Wake::Outbox(s));
     }
     Ok(())
