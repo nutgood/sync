@@ -132,12 +132,15 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 .type-document { color:#5a56cf }
 @media (max-width:1010px) { .title-row .new-document { display:none } }
 .type-sheet { color:#149867 }
+.type-word { color:#326add }
+.type-slides { color:#cc5c28 }
 .type-image { color:#955dd6 }
 .type-code { color:#4757c7 }
 .type-video,.type-audio { color:#ce528c }
 .type-pdf { color:#de4941 }
 .type-archive { color:#c8862e }
 .thumb { display:grid; place-items:center; width:calc(100% - 14px); position:relative; margin:7px 7px 0; aspect-ratio:1.63; background:#f1f4f9; border-radius:10px; overflow:hidden }
+.thumb img.office-cover { object-position:center top; background:#fff }
 .thumb img { position:absolute; width:100%; height:100%; object-fit:cover; object-position:50% 30% }
 .text-mini,.sheet-mini { position:absolute; width:79%; padding:9% 8%; left:10.5%; top:13%; background:white; min-height:95%; box-shadow:0 2px 14px #425a890f; border-radius:5px 5px 0 0; font-size:clamp(8px,.64vw,12px); color:#646f83; overflow-wrap:anywhere; white-space:pre-wrap; line-height:1.55 }
 .text-mini b { display:block; color:#18233d; font-size:1.32em; font-weight:710; margin-bottom:8px; line-height:1.25 }
@@ -316,3 +319,4 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
   .single .title-row h1 { font-size:22px; line-height:1.35 }
   .single .title-row .button { min-height:36px; font-size:13px; padding:7px 12px }
 }
+.search-progress { display:flex; align-items:center; gap:14px; flex-wrap:wrap; font-size:13px; color:var(--muted); padding:6px 0 12px }

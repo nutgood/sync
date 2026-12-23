@@ -1,0 +1,307 @@
+import { unzipSync } from "fflate";
+import { docx, pptx, xlsx } from "./office-fixtures";
+import { expect, register, test, Instance } from "./fixtures";
+import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, sync } from "./actions";
+import { blank, type NewFormat } from "../src/office/new";
+import type { Page } from "@playwright/test";
+
+function content(data:Buffer){
+  return new TextDecoder().decode(unzipSync(data)["content.xml"]);
+}
+
+async function create(page:Page,kind:string,name:string) {
+  await button(page,"More upload options").click();
+  await choose(page,"New Office file");
+  await page.getByRole("button",{name:new RegExp("^"+kind)}).click();
+  await field(page,"Name").fill(name);
+  await button(page,"Create and edit").click();
+  await expect(button(page,"Save")).toBeEnabled();
+}
+
+async function upload(page:Page,ext:NewFormat) {
+  const b=blank(ext);
+  await add(page,"Fieldwork."+ext,Buffer.from(await b.arrayBuffer()),b.type);
+}
+
+test("create, edit, download and reopen a document, spreadsheet and presentation without the full editor",async({page,drive})=>{
+  const requests:string[]=[];
+  page.on("request",r=>{if(r.url().startsWith("https://") || r.url().includes("/office/")) requests.push(r.url());});
+  await register(page,drive.setup);
+  expect(requests).toEqual([]);
+  for(const [kind,ext,name,where,value] of [
+    ["Document","odt","Field notes","Paragraph 1","A morning by the inlet"],
+    ["Spreadsheet","ods","Water quality","A1","Salinity"],
+    ["Presentation","odp","Briefing","Text 1","A year on the coast"],
+  ]){
+    const file=name+"."+ext;
+    await create(page,kind,name);
+    await field(page,where).fill(value);
+    await button(page,"Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await button(page,"Close file").click();
+    await open(page,file).click();
+    await expect(page.getByText(value,{exact:true})).toBeVisible();
+    const saved=await bytes(page,()=>button(page,"Download original").click());
+    expect(saved.name).toBe(file);
+    expect(content(saved.data)).toContain(value);
+    if(ext==="odp"){
+      await button(page,"Present").click();
+      await expect(button(page,"End presentation")).toBeVisible();
+      await button(page,"End presentation").click();
+    }
+    await button(page,"Close file").click();
+    await sync(page);
+  }
+  expect(requests.filter(url=>url.includes("zetaoffice")||url.includes("/assets/")||url.endsWith("/download"))).toEqual([]);
+});
+
+test("an interrupted edit survives an offline tab close and can be recovered from another signed-in tab",async({page,drive,context})=>{
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  await sync(page);
+  const second=await context.newPage();
+  await second.goto(drive.origin);
+  await expect(open(second,"Fieldwork.odt")).toBeVisible();
+  await open(page,"Fieldwork.odt").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"Paragraph 1")).toBeVisible();
+  await open(second,"Fieldwork.odt").click();
+  await button(second,"Edit").click();
+  await expect(second.getByText(/being edited in another tab/)).toBeVisible();
+  await button(second,"Close file").click();
+  await drive.stop();
+  try {
+    await page.bringToFront();
+    await field(page,"Paragraph 1").fill("Coordinates of the winter station");
+    await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+    await page.close();
+  } finally { await drive.start(false); }
+  await open(second,"Fieldwork.odt").click();
+  await expect(button(second,"Recover draft")).toBeVisible();
+  await screenshot(second,"office-recovery");
+  await button(second,"Recover draft").click();
+  await expect(field(second,"Paragraph 1")).toHaveValue("Coordinates of the winter station");
+  await button(second,"Save").click();
+  await expect(second.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+  await button(second,"Close file").click();
+  await sync(second);
+});
+
+test("encrypted previews can be searched on a second device and follow replacement versions",async({page,browser,drive})=>{
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  const item="Fieldwork.odt";
+  await expect(open(page,item).locator("img.office-cover")).toBeVisible();
+  await sync(page);
+  const second=await browser.newPage();
+  await pair(page,second,drive.origin);
+  const search=field(second,"Search files and folders");
+  await search.fill("Start writing here");
+  await expect(open(second,item)).toBeVisible();
+  await expect(open(second,item).locator("img.office-cover")).toBeVisible();
+  await search.clear();
+  await open(page,item).click();
+  await button(page,"Edit").click();
+  await field(page,"Paragraph 2").fill("Survey the inlets and harbours");
+  await button(page,"Save").click();
+  await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+  await button(page,"Close file").click();
+  await expect(open(page,item).locator("img.office-cover")).toBeVisible();
+  await sync(page);
+  await search.fill("INLETS");
+  await expect(open(second,item)).toBeVisible();
+  await search.fill("Start writing here");
+  await expect(open(second,item)).toHaveCount(0);
+  await search.clear();
+  await action(second,item,"Version history");
+  await expect(button(second,"Restore")).toHaveCount(1);
+  await button(second,"Close").click();
+  await second.close();
+});
+
+test("a save based on an old version keeps both writers' files",async({page,browser,drive})=>{
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  await sync(page);
+  const remote=await browser.newContext();
+  const second=await remote.newPage();
+  await pair(page,second,drive.origin);
+  for(const tab of [page,second]){
+    await open(tab,"Fieldwork.odt").click();
+    await button(tab,"Edit").click();
+    await expect(field(tab,"Paragraph 1")).toBeVisible();
+  }
+  await field(page,"Paragraph 1").fill("First writer");
+  await button(page,"Save").click();
+  await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+  await button(page,"Close file").click();
+  await sync(page);
+  // Wait for the second replica to see the new head while its editor
+  // deliberately keeps the old version open.
+  const tab=await second.context().newPage();
+  await tab.goto(drive.origin);
+  await expect(open(tab,"Fieldwork.odt")).toBeVisible();
+  await sync(tab);
+  await open(tab,"Fieldwork.odt").click();
+  await expect(tab.getByText("First writer",{exact:true})).toBeVisible();
+  await tab.close();
+  await second.bringToFront();
+  await field(second,"Paragraph 1").fill("Second writer");
+  await button(second,"Save").click();
+  await expect(second.getByText(/The original changed/)).toBeVisible();
+  await screenshot(second,"office-conflict");
+  await button(second,"Save a copy to My drive").click();
+  await expect(open(second,"Fieldwork (conflict copy).odt")).toBeVisible();
+  for(const [name,title] of [["Fieldwork.odt","First writer"],["Fieldwork (conflict copy).odt","Second writer"]]){
+    await open(second,name).click();
+    await expect(second.getByText(title,{exact:true})).toBeVisible();
+    await button(second,"Close file").click();
+  }
+  await remote.close();
+});
+
+test("a link recipient can read an Office file without an account or edit controls",async({page,browser,drive})=>{
+  await register(page,drive.setup);
+  await upload(page,"odp");
+  await sync(page);
+  const link=await createLink(page,"Fieldwork.odp");
+  const guest=await browser.newPage();
+  await guest.goto(link);
+  await button(guest,"Open preview").click();
+  await expect(guest.getByText("Presentation title",{exact:true})).toBeVisible();
+  await expect(button(guest,"Edit")).toHaveCount(0);
+  await expect(button(guest,"Version history")).toHaveCount(0);
+  await expect(guest.locator("iframe")).toHaveCount(0);
+  await guest.close();
+});
+
+async function downloadParts(page:Page,name:string) {
+  await button(page,"Save").click();
+  await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+  await button(page,"Close file").click();
+  await open(page,name).click();
+  const {data}=await bytes(page,()=>button(page,"Download original").click());
+  await button(page,"Close file").click();
+  return Object.fromEntries(Object.entries(unzipSync(data)).map(([k,v])=>[k,new TextDecoder().decode(v)]));
+}
+
+test("quick editing keeps other package parts, slide order, shared strings and formulas intact",async({drive,page})=>{
+  await register(page,drive.setup);
+  await add(page,"Survey.docx",docx(),"application/octet-stream");
+  await open(page,"Survey.docx").click();
+  await expect(page.getByText("Survey notes",{exact:true})).toBeVisible();
+  await button(page,"Next page").click();
+  await expect(page.getByText("Second page",{exact:true})).toBeVisible();
+  await button(page,"Previous page").click();
+  await button(page,"Edit").click();
+  await field(page,"Paragraph 1").fill("Survey & field notes");
+  const word=await downloadParts(page,"Survey.docx");
+  expect(word["customXml/item1.xml"]).toContain("Preserve this content");
+  expect(word["word/document.xml"]).toContain("<w:b");
+  expect(word["word/document.xml"]).toContain("&amp;");
+
+  await add(page,"Results.xlsx",xlsx(),"application/octet-stream");
+  await open(page,"Results.xlsx").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"A1")).toHaveValue("North inlet");
+  await field(page,"A1").fill("=B1");
+  await field(page,"B2").fill("32");
+  await expect(field(page,"A2")).toHaveValue("North inlet");
+  await expect(field(page,"B3")).toHaveCount(0);
+  await screenshot(page,"office-quick-sheet");
+  const spreadsheet=await downloadParts(page,"Results.xlsx");
+  const grid=spreadsheet["xl/worksheets/sheet2.xml"];
+  expect(grid).toContain("<f>SUM(B1:B2)</f>");
+  expect(grid).toContain("<v>32</v>");
+  expect(grid).toContain('t="inlineStr"');
+  expect(grid).toContain(">=B1</");
+  expect(spreadsheet["xl/sharedStrings.xml"]).toContain("North inlet");
+
+  await add(page,"Deck.pptx",pptx(),"application/octet-stream");
+  await open(page,"Deck.pptx").click();
+  await expect(page.getByText("Welcome",{exact:true})).toBeVisible();
+  await button(page,"Next slide").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"Text 1")).toHaveValue("Last slide");
+  await field(page,"Text 1").fill("Thank you");
+  const deck=await downloadParts(page,"Deck.pptx");
+  expect(deck["ppt/slides/slide1.xml"]).toContain("Thank you");
+  expect(deck["ppt/slides/slide2.xml"]).toContain("Welcome");
+  await sync(page);
+  await expect(page.locator("img.office-cover")).toHaveCount(3);
+  await screenshot(page,"office-grid");
+});
+
+test("protected documents remain read-only and invalid packages keep a download path",async({drive,page})=>{
+  await register(page,drive.setup);
+  const signed=docx({"_xmlsignatures/sig1.xml":"<Signature/>"});
+  await add(page,"Signed.docx",signed,"application/octet-stream");
+  await open(page,"Signed.docx").click();
+  await expect(page.getByText(/limited to text preview/)).toBeVisible();
+  await expect(button(page,"Edit")).toHaveCount(0);
+  await button(page,"Close file").click();
+  for(const [name,data] of [
+    ["Broken.docx",Buffer.from("not a document")],
+    ["Unsupported.docx",docx({"customXml/item2.xml":'<!DOCTYPE example><example/>'})],
+  ] as const){
+    await add(page,name,data,"application/octet-stream");
+    await open(page,name).click();
+    await expect(page.getByText("Preview unavailable")).toBeVisible();
+    await expect(button(page,"Edit")).toHaveCount(0);
+    const download=await bytes(page,()=>button(page,"Download original").click());
+    expect(download.data.equals(data)).toBe(true);
+    await button(page,"Close file").click();
+  }
+});
+
+test("optional full editor renders, exports, saves offline and reuses verified browser assets",async({page,context,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  await host.start();
+  try {
+    const files:string[]=[];
+    const thirdParty:string[]=[];
+    context.on("request",r=>{
+      const url=new URL(r.url());
+      if(url.pathname.startsWith("/office/v1/assets/")) files.push(url.pathname);
+      if(/^https?:$/.test(url.protocol) && url.origin!==host.origin) thirdParty.push(url.origin);
+    });
+    await register(page,host.setup);
+    await upload(page,"odt");
+    await open(page,"Fieldwork.odt").click();
+    await button(page,"Get Office").click();
+    await expect(page.getByText(/downloads from this Drive host/)).toBeVisible();
+    await button(page,"Install Office").click();
+    await expect(page.locator("dialog[open] canvas")).toBeVisible({timeout:60_000});
+    await button(page,"File options").click();
+    const pdf=await bytes(page,()=>button(page,"Export PDF").click());
+    expect(pdf.data.subarray(0,5).toString()).toBe("%PDF-");
+    await button(page,"Edit").click();
+    await expect(button(page,"Save")).toBeEnabled();
+    const frame=page.frames().find(f=>f.url().endsWith("/office/v1/editor"))!;
+    await expect(frame.locator("canvas")).toBeFocused();
+    await host.stop();
+    try {
+      await page.keyboard.type("Revised ");
+      await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+      await button(page,"Save").click();
+      await expect(page.getByText("Saved locally",{exact:true})).toBeVisible();
+    } finally {await host.start(false);}
+    await button(page,"Close file").click();
+    await sync(page);
+    await open(page,"Fieldwork.odt").click();
+    await expect(page.locator("dialog[open] canvas")).toBeVisible();
+    const saved=await bytes(page,()=>button(page,"Download original").click());
+    expect(content(saved.data)).toContain("Revised ");
+    await button(page,"Close file").click();
+    await sync(page);
+    await page.reload();
+    await open(page,"Fieldwork.odt").click();
+    await button(page,"Edit").click();
+    await expect(page.getByText("Full editor",{exact:true})).toBeVisible({timeout:40_000});
+    await button(page,"Close file").click();
+    expect(files.length).toBe(4);
+    expect(thirdParty).toEqual([]);
+  } finally {await host.cleanup();}
+});

@@ -40,7 +40,9 @@ export function fileType(item: Pick<Entry, "kind" | "media" | "name">) {
   if (/^image\/(jpeg|png|gif|webp|avif|bmp)$/.test(type)) return "image";
   if (/^video\/(mp4|webm|ogg|quicktime)$/.test(type)) return "video";
   if (/^audio\/(mpeg|ogg|webm|aac|flac|wav|x-wav|mp4)$/.test(type)) return "audio";
-  if (type === "application/pdf") return "pdf";
+  if (type === "application/pdf" || /\.pdf$/i.test(item.name)) return "pdf";
+  if (/\.(docx?|odt)$/i.test(item.name)) return "word";
+  if (/\.(pptx?|odp)$/i.test(item.name)) return "slides";
   if (type === "text/csv" || /\.(csv|xlsx?|numbers|ods)$/i.test(item.name)) return "sheet";
   if (/\.(zip|tar|gz|bz2|7z|rar|xz)$/i.test(item.name)) return "archive";
   if (/\.(json|html?|xml|svg|css|tsx?|jsx?|rs|py|sh|toml|ya?ml|go|c|cpp|java)$/i.test(item.name)) return "code";

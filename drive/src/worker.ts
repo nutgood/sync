@@ -4,7 +4,7 @@ import { localKeyStorage, type Saved } from "./key-tasks";
 import { TransferMeter } from "./transfers";
 import { upload } from "./model";
 import { drafts } from "./office/drafts";
-import { extension, maxFile } from "./office/formats";
+import { extension, isPdf, maxFile } from "./office/formats";
 import { Scans } from "./scan";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
@@ -495,7 +495,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       const errors=await upload(async(op,fields,file)=>{
         if (closing) throw new Error("Drive is locked.");
         const result=await handle(client,{id:0,request:{op,...fields} as RequestData,blob:file});
-        if (op==="upload" && file && file.size<=maxFile && "name" in fields && extension(fields)) {
+        if (op==="upload" && file && file.size<=maxFile && "name" in fields && (extension(fields)||isPdf(fields))) {
           office.push({space:fields.space,node:result});
         }
         if (op!=="list") event({type:"changed"});

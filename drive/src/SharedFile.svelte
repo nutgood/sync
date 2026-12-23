@@ -1,12 +1,14 @@
 <script lang="ts">
   import type { Bridge } from "./bridge";
   import { date, readable } from "./common";
+  import Button from "./ui/Button.svelte";
+  import { supported } from "./office/formats";
   import FileContent from "./FileContent.svelte";
   import { preview } from "./preview.svelte";
   import type { Item } from "./types";
   import FileIcon from "./ui/FileIcon.svelte";
 
-  let {bridge,file}: {bridge:Bridge; file:Item} = $props();
+  let {bridge,file,open}: {bridge:Bridge; file:Item; open:(file:Item)=>void} = $props();
   const content = preview(() => bridge, () => file, false);
 </script>
 
@@ -16,7 +18,11 @@
     <span>{readable(file.size)}</span>
     {#if file.modified}<span>Updated {date(file.modified)}</span>{/if}
   </div>
-  <FileContent data={content()} {file}/>
+  {#if supported(file)}
+    <Button class="primary" onclick={()=>open(file)}>Open preview</Button>
+  {:else}
+    <FileContent data={content()} {file}/>
+  {/if}
 </section>
 
 <style>

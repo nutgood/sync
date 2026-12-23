@@ -1,0 +1,270 @@
+import { tick } from "svelte";
+import { message } from "../bridge";
+import { saveBlob } from "../common";
+import { target } from "../model";
+import type { Session } from "../session";
+import type { Item } from "../types";
+import type { Basic } from "./basic";
+import { type Cover, readCover, cache, key, saveCover, coverOfPdf } from "./covers";
+import { Editing, reserve, type Recovery } from "./editing.svelte";
+import { extension, formats } from "./formats";
+import { handlerFor, office, pdf } from "./handlers";
+import type { Pages } from "./pdf";
+import type { Runtime } from "./runtime.svelte";
+
+export type OpenOptions={edit:boolean;change:()=>void;copied:(file:Item)=>void};
+
+export class View {
+  file=$state.raw<Item>()!;
+  basic=$state.raw<Basic>();
+  pdf=$state.raw<Pages>();
+  previewBytes=$state.raw<Blob>();
+  page=$state(1);
+  cover=$state.raw<Cover>();
+  reading=$state(true);
+  preparing=$state(false);
+  working=$state("");
+  warning=$state("");
+  failure=$state("");
+  draft=$state.raw<Recovery|null>(null);
+  editor=$state.raw<Editing>();
+  full=$state(false);
+  private source?:Promise<Blob>;
+  private sourceView?:Promise<Basic>;
+  private rendered?:Promise<void>;
+  private signal:AbortSignal;
+  private life=new AbortController();
+  private changed=false;
+  private handler;
+  private ready?:Promise<void>;
+  private generation=0;
+  private pushed=false;
+  ext=$derived(extension(this.file));
+  kind=$derived(this.ext ? formats[this.ext].kind : "pdf");
+  basicVisible=$derived(!!this.basic?.pages.length && (!this.pdf || !!this.editor && !this.full));
+  count=$derived(this.basicVisible?this.basic?.pages.length??1:this.pdf?.count??this.cover?.pages??1);
+  current=$derived(this.basicVisible?this.basic?.pages[this.page-1]:undefined);
+
+  constructor(private session:Session,file:Item,public runtime:Runtime,private options:OpenOptions) {
+    this.file=file;
+    this.handler=handlerFor(file);
+    this.signal=this.life.signal;
+    this.cover=cache(session.bridge).get(key(file));
+  }
+  private bytes(){
+    const file=this.file;
+    return this.source??=this.session.bridge.preview({...target(file),version:this.session.viewer?undefined:file.version??undefined},false,this.signal)
+      .catch(err=>{this.source=undefined;throw err;});
+  }
+  private parse(){
+    if(this.basic) return Promise.resolve(this.basic);
+    return this.sourceView??=this.bytes().then(async blob=>{
+      const basic=await office.preview(this.file,blob);
+      if(this.signal.aborted) basic.dispose();
+      this.signal.throwIfAborted();
+      return this.basic=basic;
+    }).catch(err=>{this.sourceView=undefined;throw err;});
+  }
+
+  start(){
+    this.ready??=this.load().catch(err=>{if(!this.signal.aborted) this.failure=message(err);})
+      .finally(()=>this.reading=false);
+    return this.ready;
+  }
+  private async load(){
+    const {bridge,viewer}=this.session;
+    const file=this.file;
+    if(this.handler===pdf){
+      await this.showPdf(await this.bytes(),false);
+      return;
+    }
+    if(!viewer) {
+      void bridge.call("latestDraft",target(file)).then(d=>{this.draft=d;}).catch(err=>{this.warning=message(err);});
+      void this.warm();
+      if(file.version){
+        this.cover=await readCover(bridge,file,this.signal,true).catch(()=>this.cover);
+        this.signal.throwIfAborted();
+        if(this.cover?.exact) {
+          const data=await bridge.readPreview({...target(file),version:file.version,part:"pdf"},this.signal).catch(()=>null);
+          this.signal.throwIfAborted();
+          if(data) {
+            try {await this.showPdf(data,false);return;}
+            catch { /* A missing or broken derivative never hides the original. */ }
+          }
+        }
+      }
+    }
+    const basic=await this.parse();
+    this.signal.throwIfAborted();
+    if(!this.cover && basic.pages.length) await this.thumbnail(basic,false);
+    if(!viewer && !basic.readonly) void this.fullPreview(false).catch(()=>{});
+  }
+  private async warm(){
+    try {
+      await this.runtime.inspect();
+      if(this.runtime.available && this.runtime.cached && !this.signal.aborted) await this.runtime.prepare();
+    } catch(err){this.warning=message(err);}
+  }
+  private async thumbnail(view:Basic,publish:boolean){
+    try {
+      const cover=await office.thumbnail(view);
+      this.signal.throwIfAborted();
+      this.cover=cover;
+      await saveCover(this.session.bridge,this.file,cover,publish);
+    } catch { /* An optional thumbnail must not interrupt editing. */ }
+  }
+  private async showPdf(bytes:Blob,publish:boolean){
+    const doc=await pdf.preview(this.file,bytes);
+    if(this.signal.aborted || this.full || this.editor){doc.dispose();return;}
+    this.pdf?.dispose();
+    this.previewBytes=bytes;
+    this.pdf=doc;
+    this.page=Math.min(this.page,doc.count);
+    if(!this.cover?.exact || publish) {
+      const file=this.file;
+      const {bridge}=this.session;
+      try {
+        const cover=await coverOfPdf(doc,this.basic);
+        if(this.signal.aborted || this.file!==file) return;
+        this.cover=cover;
+        let shared=false;
+        if(publish && file.version && bytes.size<=32*1024*1024){
+          shared=await bridge.call("publishPreview",{...target(file),version:file.version,part:"pdf"},bytes);
+        }
+        await saveCover(bridge,file,cover,shared);
+        this.pushed=shared;
+      } catch { /* The PDF is still usable in this tab. */ }
+    }
+  }
+  async fullPreview(explicit:boolean) {
+    if(this.pdf || this.session.viewer || this.editor || this.full) return;
+    if(this.rendered) return this.rendered;
+    const generation=this.generation;
+    this.rendered=(async()=>{
+      await this.runtime.inspect();
+      if(!explicit && (!this.runtime.available || (!this.runtime.cached && !this.runtime.ready))) return;
+      this.preparing=true;
+      await this.runtime.prepare(explicit);
+      this.signal.throwIfAborted();
+      const basic=await this.parse();
+      if(this.editor || this.full || this.signal.aborted || basic.readonly || generation!==this.generation) return;
+      const result=await office.export!(this.file,await this.bytes(),basic,this.runtime);
+      if(!this.signal.aborted && generation===this.generation) await this.showPdf(result,this.options.edit);
+    })().finally(()=>{this.rendered=undefined;this.preparing=false;});
+    return this.rendered;
+  }
+  async publish(){
+    const {bridge}=this.session;
+    if(!this.file.version || this.session.viewer || !this.options.edit || this.pushed) return;
+    if(this.handler===pdf){
+      const pages=await pdf.preview(this.file,await this.bytes());
+      try {
+        const cover=await pdf.thumbnail(pages);
+        this.signal.throwIfAborted();
+        await saveCover(bridge,this.file,cover,true);
+        this.options.change();
+      } finally {pages.dispose();}
+      return;
+    }
+    const basic=await this.parse();
+    if(basic.pages.length) await this.thumbnail(basic,true);
+    this.signal.throwIfAborted();
+    await this.runtime.inspect();
+    if(!basic.readonly && (this.runtime.cached || this.runtime.ready)) {
+      await this.fullPreview(false);
+    }
+    if(!this.signal.aborted) this.options.change();
+  }
+  async edit(full:boolean,recover=false){
+    if(this.working || this.editor || !this.options.edit || !this.ext) return;
+    this.working="Opening editor…";
+    this.warning="";
+    let release:(()=>void)|undefined;
+    try {
+      release=await reserve(this.session,this.file);
+      this.signal.throwIfAborted();
+      const latest=await this.session.bridge.call("latestDraft",target(this.file));
+      this.draft=latest;
+      if(latest && !recover) throw Error("Recover or discard your draft before starting a new edit.");
+      if(!latest && recover) throw Error("This draft has already been saved or discarded.");
+      this.generation++;
+      const bytes=latest?.blob??await this.bytes();
+      let basic:Basic;
+      if(latest){
+        basic=await office.preview(this.file,bytes);
+        this.basic?.dispose();
+        this.basic=basic;
+        this.sourceView=undefined;
+      } else basic=await this.parse();
+      if(basic.readonly) throw Error("This file is read-only.");
+      this.signal.throwIfAborted();
+      if(full) await this.runtime.prepare(true);
+      this.full=full;
+      this.page=Math.min(this.page,full?this.count:basic.pages.length||1);
+      await tick();
+      const api=await office.open!(this.file,bytes,basic,{runtime:this.runtime,page:this.page,full});
+      if(this.signal.aborted){await api.close();return;}
+      const editor=new Editing(this.session,this.file,api,release,{
+        version:(file,blob)=>{
+          this.changed=true;
+          this.source=Promise.resolve(blob);
+          this.file=file;
+          this.options.change();
+        },
+        copy:this.options.copied,
+      },latest);
+      this.editor=editor;
+      this.draft=null;
+      release=undefined;
+      if(full) this.runtime.onNotice=notice=>{
+        if(notice==="modified") editor.changed();
+        if(notice==="save") void editor.save();
+        if(notice==="closed"){
+          editor.stopped=true;
+          editor.error="The full editor closed. Reopen the document to recover your latest encrypted draft.";
+        }
+      };
+    } catch(err){
+      this.full=false;
+      this.warning=message(err);
+    } finally {release?.();this.working="";}
+  }
+  async discard(){
+    if(!this.draft) return;
+    try {
+      await this.session.bridge.call("discardDraft",{...target(this.file),revision:this.draft.meta.revision});
+      this.draft=null;
+      this.warning="";
+    } catch(err){this.warning=message(err);}
+  }
+  async exportPdf(){
+    if(this.working) return;
+    this.working="Preparing PDF…";
+    try {
+      const bytes=this.editor ? await this.editor.pdf() : this.previewBytes;
+      if(!bytes) throw Error("Use the full Office editor to export this file as a PDF.");
+      saveBlob(bytes,this.file.name.replace(/\.[^.]+$/,"")+".pdf");
+    } catch(err){this.warning=message(err);}
+    finally {this.working="";}
+  }
+  async download(){
+    if(this.editor) return this.editor.download();
+    try {saveBlob(await this.bytes(),this.file.name);}
+    catch(err){this.warning=message(err);}
+  }
+  async leave(keep=false){
+    if(this.working) return false;
+    this.working="Closing…";
+    try {
+      if(this.editor && !this.editor.stopped && !await this.editor.finish(keep)) return false;
+      return true;
+    } finally {this.working="";}
+  }
+  needsPreview(){return this.changed;}
+  dispose(){
+    this.life.abort();
+    this.editor?.dispose();
+    this.basic?.dispose();
+    this.pdf?.dispose();
+  }
+}

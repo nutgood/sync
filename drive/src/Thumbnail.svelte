@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { cache, key, readCover } from "./office/covers";
+  import { supported } from "./office/formats";
+  import { onMount, untrack } from "svelte";
   import { fileType } from "./common";
   import { csvTable } from "./csv";
   import { preview } from "./preview.svelte";
@@ -14,6 +16,29 @@
   const data = $derived(content());
   const text = $derived(data.text?.body);
   const rows = $derived(fileType(item) === "sheet" && text ? csvTable(text,7,4)?.rows : null);
+  let image=$state("");
+  const office=$derived(visible && supported(item) && !!item.version);
+  const address=$derived(key(item));
+  // Create the shared map outside the first lookup. Otherwise a missing
+  // key can be read in the same reaction that created the map and its
+  // later insertion would not invalidate that first thumbnail.
+  const covers=cache(untrack(()=>bridge));
+  const cover=$derived(office && covers.get(address)?.image);
+  $effect(()=>{
+    if(!office || cover) return;
+    const abort=new AbortController();
+    // A refresh can bring a preview written after the file itself.
+    const current=item;
+    const client=bridge;
+    untrack(()=>void readCover(client,current,abort.signal).catch(()=>{}));
+    return ()=>abort.abort();
+  });
+  $effect(()=>{
+    if(!cover){image="";return;}
+    const url=URL.createObjectURL(cover);
+    image=url;
+    return ()=>URL.revokeObjectURL(url);
+  });
   onMount(() => {
     const observer = new IntersectionObserver(([e]) => visible = e.isIntersecting);
     observer.observe(box);
@@ -22,7 +47,9 @@
 </script>
 
 <div class="thumb" bind:this={box} aria-hidden="true">
-  {#if data.url}
+  {#if image}
+    <img class="office-cover" src={image} alt="" draggable="false"/>
+  {:else if data.url}
     <img src={data.url} alt="" draggable="false"/>
   {:else if rows}
     <div class="sheet-mini">

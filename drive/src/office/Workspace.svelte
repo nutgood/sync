@@ -1,0 +1,223 @@
+<script lang="ts">
+  import { onDestroy, tick, untrack } from "svelte";
+  import { Download, MonitorDown, X } from "@lucide/svelte";
+  import { message } from "../bridge";
+  import { date, saveBlob } from "../common";
+  import type { Session } from "../session";
+  import { ROOT, type Draft, type Folder, type Item, type SyncStatus } from "../types";
+  import Button from "../ui/Button.svelte";
+  import IconButton from "../ui/IconButton.svelte";
+  import Modal from "../ui/Modal.svelte";
+  import Canvas from "./Canvas.svelte";
+  import Create from "./Create.svelte";
+  import Settings from "./Settings.svelte";
+  import Toolbar from "./Toolbar.svelte";
+  import { Runtime } from "./runtime.svelte";
+  import { supported } from "./formats";
+  import { View } from "./view.svelte";
+
+  let {session,status,canEdit,canShare,history,share,change,notify}:{
+    session:Session;status?:SyncStatus|null;canEdit:(file:Item)=>boolean;canShare:(file:Item)=>boolean;
+    history:(file:Item)=>void;share:(file:Item)=>void;change:()=>void;notify:(msg:string)=>void;
+  }=$props();
+  const {viewer,bridge}=untrack(()=>session);
+  let desk:HTMLDialogElement;
+  let screen:HTMLDivElement;
+  let host:HTMLDivElement;
+  let runtime=$state.raw<Runtime>();
+  let view=$state.raw<View>();
+  let settings=$state(false);
+  let create=$state.raw<Folder>();
+  let presenting=$state(false);
+  let discard=$state(false);
+  let hideOffer=$state(false);
+  let closing=$state(false);
+  let generator:View|undefined;
+  let tasks=Promise.resolve();
+  let alive=true;
+  type Target={space:string;node:string};
+
+  function engine(){
+    if(!runtime || runtime.disposed) runtime=new Runtime(host);
+    return runtime;
+  }
+  function reset(){runtime?.dispose();runtime=undefined;}
+  function dismiss(){
+    view?.dispose();
+    view=undefined;
+    discard=false;
+    hideOffer=false;
+    settings=false;
+    presenting=false;
+    desk.close();
+  }
+  function copied(file:Item){
+    change();
+    notify("Copy saved to My drive");
+    void tick().then(async()=>{
+      if(view?.editor) {
+        await view.editor.finish(true);
+        dismiss();
+        queue([{space:file.space,node:file.id}]);
+      }
+    });
+  }
+  export function open(file:Item,edit=false){
+    if(!alive || view) return;
+    const v=view=new View(session,file,engine(),{edit:canEdit(file),change,copied});
+    desk.showModal();
+    void v.start().then(async()=>{
+      if(edit && view===v && !v.failure) await v.edit(!!(v.runtime.cached || v.runtime.ready));
+    });
+  }
+  export function configure(){engine();settings=true;}
+  export function start(folder:Folder){create=folder;}
+  export function queue(list:Target[]){
+    // Upload completion never waits for optional previews. Generate one at
+    // a time from the exact uploaded version, then release all plaintext.
+    for(const ref of list) tasks=tasks.then(async()=>{
+      if(!alive) return;
+      const entry=await bridge.call("entry",ref);
+      if(!alive || !supported(entry) || !entry.version) return;
+      const file={...entry,space:ref.space};
+      const owner=generator=new View(session,file,engine(),{edit:true,change,copied});
+      try {await owner.publish();}
+      finally {owner.dispose();generator=undefined;}
+    }).catch(()=>{ /* Rebuild from the original when it is next opened. */ });
+  }
+  async function recover(meta:Draft){
+    try {
+      const file={...await bridge.call("entry",{space:meta.space,node:meta.node}),space:meta.space};
+      if(!supported(file)) throw Error("Original unavailable");
+      settings=false;
+      await tick();
+      open(file);
+    } catch {notify("The original is unavailable. Use Download draft to keep a copy.");}
+  }
+  function end(){
+    presenting=false;
+    if(document.fullscreenElement===screen) void document.exitFullscreen().catch(()=>{});
+  }
+  function present(){
+    presenting=true;
+    void screen.requestFullscreen?.().catch(()=>{});
+  }
+  async function close(next?:(file:Item)=>void,keep=false){
+    if(closing || !view) return;
+    if(presenting){end();return;}
+    closing=true;
+    try {
+      if(!await view.leave(keep)) return;
+      const file=view.file;
+      const update=view.needsPreview();
+      if(keep) notify("Encrypted draft kept in this browser");
+      dismiss();
+      if(update) queue([{space:file.mount??file.space,node:file.mount?ROOT:file.id}]);
+      next?.(file);
+    } finally {closing=false;}
+  }
+  function installed(){
+    settings=false;
+    if(view) void view.fullPreview(true).catch(e=>{if(view) view.warning=message(e);});
+    else notify("Office is ready");
+  }
+  function key(e:KeyboardEvent){
+    if(!view || settings || discard) return;
+    if(view.editor && (e.ctrlKey||e.metaKey) && e.key.toLowerCase()==="s"){
+      e.preventDefault();
+      void view.editor.save();
+    }
+    if(presenting && e.key==="Escape"){e.preventDefault();end();}
+  }
+  onDestroy(()=>{alive=false;generator?.dispose();view?.dispose();runtime?.dispose();});
+</script>
+
+<svelte:window onkeydown={key} onbeforeunload={e=>{
+  if(view?.editor?.dirty || view?.editor?.saving){e.preventDefault();e.returnValue=true;}
+}}/>
+<svelte:document onvisibilitychange={()=>{if(document.hidden && view?.editor) void view.editor.flush();}}
+  onfullscreenchange={()=>{if(!document.fullscreenElement) presenting=false;}}/>
+<dialog aria-label={view?.file.name || "Office"} bind:this={desk} oncancel={e=>{e.preventDefault();void close();}}>
+  <div class="screen" bind:this={screen}>
+    {#if view && !presenting}
+      {const v=$derived(view)}
+      {const edit=$derived(view.editor)}
+      <Toolbar view={v} {status} {viewer} canEdit={canEdit(v.file)} settings={configure}
+        share={canShare(v.file)?()=>close(share):undefined}
+        history={viewer?undefined:()=>close(history)} close={()=>close()} {present}/>
+      {#if edit?.error}
+        <div class="band issue" role="alert">
+          <span>{edit.error}</span>
+          {#if !edit.stopped}
+            <Button disabled={edit.saving} onclick={()=>edit.copy()}>Save a copy to My drive</Button>
+            {#if edit.draft && !edit.dirty}<Button disabled={edit.saving} onclick={()=>close(undefined,true)}>Keep draft and close</Button>{/if}
+          {/if}
+        </div>
+      {:else if v.draft}
+        {const draft=$derived(v.draft)}
+        <div class="band recovery">
+          <span>Encrypted draft from {date(draft.meta.time,true)}{draft.meta.version!==v.file.version?" · Original changed":""}</span>
+          {#if canEdit(v.file)}<Button class="primary" disabled={!!v.working} onclick={()=>v.edit(!!(runtime?.ready||runtime?.cached),true)}>Recover draft</Button>{/if}
+          <IconButton label="Download draft" onclick={()=>saveBlob(draft.blob,draft.meta.name)}><Download size={17}/></IconButton>
+          <Button disabled={!!v.working} onclick={()=>discard=true}>Discard</Button>
+        </div>
+      {:else if v.warning}
+        <div class="band issue" role="alert"><span>{v.warning}</span><IconButton label="Dismiss" onclick={()=>v.warning=""}><X size={17}/></IconButton></div>
+      {:else if v.basic?.readonly}
+        <div class="band"><span>Protected, signed and macro-enabled files are limited to text preview.</span></div>
+      {:else if v.ext && !edit && !v.failure && !hideOffer && !viewer && runtime?.available && !runtime.ready && !runtime.cached}
+        <div class="band">
+          <MonitorDown size={17}/><span>Keep the original layout, edit formulas and export PDFs with the full editor.</span>
+          <button class="link" onclick={configure}>Get Office</button>
+          <IconButton label="Dismiss" onclick={()=>hideOffer=true}><X size={16}/></IconButton>
+        </div>
+      {:else if v.basicVisible && (v.basic?.limited || edit && !v.full) && !hideOffer}
+        <div class="band"><span>{v.basic?.limited?"Showing part of the file.":"Quick edit changes text and existing values."} Layout and graphics may differ from the original.</span>
+          <IconButton label="Dismiss" onclick={()=>hideOffer=true}><X size={16}/></IconButton>
+        </div>
+      {/if}
+    {/if}
+    <!-- A document can receive focus while opening. Inert would silently
+         drop the first keystrokes when the editor reports readiness. -->
+    <div class={["engine",{active:!!view?.full,loading:!!view?.working}]} bind:this={host}
+      inert={!view?.full || !!view?.editor?.stopped}></div>
+    {#if view && !view.full}
+      <Canvas {view} {presenting} finish={end}/>
+    {/if}
+  </div>
+</dialog>
+
+{#if create}
+  <Create {bridge} folder={create} close={()=>create=undefined} open={file=>{create=undefined;change();void tick().then(()=>open(file,true));}}/>
+{:else if settings && runtime}
+  <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
+{:else if discard && view}
+  <Modal title="Discard this local draft?" onClose={()=>discard=false}>
+    <p>This permanently removes the unsaved changes from this browser. The version in Drive stays as it is.</p>
+    <div class="modal-actions">
+      <Button onclick={()=>discard=false}>Keep draft</Button>
+      <Button class="danger" onclick={()=>{discard=false;void view?.discard();}}>Discard draft</Button>
+    </div>
+  </Modal>
+{/if}
+
+<style>
+  dialog{position:fixed;inset:0;margin:auto;border:0;max-width:none;max-height:none;width:100vw;height:100dvh;padding:0;overflow:hidden;color:var(--ink);background:#eef1f6}
+  dialog::backdrop{background:#171f35ad}
+  .screen{position:relative;display:flex;flex-direction:column;width:100%;height:100%;min-width:0}
+  .engine{position:absolute;inset:68px 0 0;visibility:hidden;pointer-events:none}
+  .engine.active{position:relative;inset:auto;visibility:visible;pointer-events:auto;flex:1;min-height:0}
+  .engine.active.loading{pointer-events:none}
+  .engine :global(iframe){display:block;border:0;width:100%;height:100%;background:white}
+  .band{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:5px 12px;padding:3px 14px;background:#f5f8ff;border-bottom:1px solid #dce6fa;color:#425982;font-size:12.5px}
+  .band span{padding:7px 0}
+  .link{color:var(--blue);font-weight:650;text-decoration:underline;text-underline-offset:3px}
+  .band.issue,.recovery{padding:9px 16px;background:#fff8e9;border-color:#f5e2b6;color:#7c500c}
+  .band :global(.button){padding:6px 9px;font-size:12px;min-height:31px}
+  @media(max-width:660px){
+    .band{justify-content:space-between;gap:5px;font-size:12px;line-height:1.37}
+    .band span{flex:1;min-width:130px}
+    .band>:global(svg){display:none}
+    .issue span,.recovery span{flex-basis:100%}
+  }
+</style>

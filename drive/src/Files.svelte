@@ -1,8 +1,9 @@
 <script lang="ts">
   import { CircleAlert } from "@lucide/svelte";
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { supported } from "./office/formats";
   import { CircleCheck, CircleMinus, HardDriveDownload } from "@lucide/svelte";
-  import { Bot, NotebookPen, SquareTerminal } from "@lucide/svelte";
+  import { Bot, NotebookPen, PanelsTopLeft, SquareTerminal } from "@lucide/svelte";
   import {
     ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Download, FilePenLine,
     FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LogOut, MailOpen,
@@ -68,6 +69,16 @@
   const {bridge,viewer,home,account,join} = initialSession;
   const username=$derived(session.username);
   const drive = new DriveState(initialSession);
+  type OfficeModule = typeof import("./office/Workspace.svelte").default;
+  let Office=$state.raw<OfficeModule>();
+  let workspace=$state.raw<ReturnType<OfficeModule>>();
+  async function office(run:(api:ReturnType<OfficeModule>)=>void,background=false) {
+    try {
+      Office??=(await import("./office/Workspace.svelte")).default;
+      await tick();
+      if(workspace) run(workspace);
+    } catch(err) {if(!background) drive.error=message(err);}
+  }
   const loc = $derived(drive.loc);
   const spaces = $derived(drive.spaces);
   const here = $derived(drive.here);
@@ -170,6 +181,7 @@
   function open(file: Item) {
     if (!file.deleted && file.kind === "document") { show({kind:"document",file}); return; }
     if (file.deleted || (file.kind !== "folder" && file.kind !== "file")) { show({kind:"info",file}); return; }
+    if (supported(file)) { void office(w=>w.open(file)); return; }
     if (file.kind === "file") { show({kind:"preview",file}); return; }
     const path = searching ? [] : loc.path;
     drive.go(searching ? "drive" : loc.view,[...path,{...target(file),name:file.name}]);
@@ -210,9 +222,10 @@
         if ("error" in result) throw result.error;
         const batchFiles = result.files;
         if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
-        const {errors} = await bridge.call("uploadBatch",{
+        const {errors,office:targets} = await bridge.call("uploadBatch",{
           destination,files:batchFiles,replace:update,
         });
+        if (targets.length) void office(w=>w.queue(targets),true);
         if (errors.length) skipped = [...skipped,...errors];
         else success(update ? "New version saved locally" : batchFiles.length === 1 ? "File saved locally" : batchFiles.length + " files saved locally");
       } catch (err) {
@@ -447,6 +460,14 @@
               <IconButton label="Dismiss sharing update" onclick={() => drive.invitation = false}><X size={16}/></IconButton>
             </div>
           {/if}
+          {#if searching && drive.documents.progress}
+            <div class="search-progress">
+              <span aria-live="polite">{drive.documents.progress}</span>
+              {#if drive.documents.remaining}
+                <button class="text-button" onclick={()=>drive.documents.more()}>Search more ({drive.documents.remaining} left)</button>
+              {/if}
+            </div>
+          {/if}
           {#if picked.length}
             <div class="selection-bar">
               <IconButton label="Clear selection" onclick={() => selected = new Set()}><X size={18}/></IconButton>
@@ -468,7 +489,7 @@
           {:else if single && files[0]?.kind === "document"}
             <SharedDocument {bridge} file={files[0]}/>
           {:else if single && files[0]}
-            <SharedFile {bridge} file={files[0]}/>
+            <SharedFile {bridge} file={files[0]} {open}/>
           {:else if files.length}
             <Library {grid} {bridge} {view} {spaces} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}/>
           {:else if view!=="offline" || !drive.offline?.databases.length}
@@ -500,6 +521,7 @@
             <Option icon={UserRoundPlus} action={()=>{window.open("/?signin","_blank","noopener,noreferrer");}}>Use another account</Option>
           {/if}
           <Option icon={MonitorSmartphone} action={() => show({kind:"devices"})}>Devices</Option>
+          <Option icon={PanelsTopLeft} action={()=>void office(w=>w.configure())}>Office settings</Option>
           <Option icon={Bot} action={() => show({kind:"machines"})}>Service accounts</Option>
           <Option icon={Cloud} action={() => show({kind:"sync"})}>Sync details</Option>
           <Option icon={SquareTerminal} disabled={!syncSpace?.root} action={() => show({kind:"developer"})}>Developer tools</Option><hr/>
@@ -509,6 +531,7 @@
           <Option icon={FolderUp} action={() => folders?.click()}>Upload folder</Option>
           <hr/><Option icon={FilePlus2} action={() => show({kind:"note",folder:here})}>New text file</Option>
           <Option icon={NotebookPen} action={() => show({kind:"newDocument",folder:here})}>Collaborative document</Option>
+          <Option icon={PanelsTopLeft} action={()=>void office(w=>w.start(here))}>New Office file</Option>
         {/if}
       </Menu>
     {/if}
@@ -546,6 +569,11 @@
       <Preview {...act} folder={here} {home} file={dialog.file} canEdit={canEdit(dialog.file)}
         share={canShare(dialog.file) ? () => {if (dialog?.kind === "preview") show({kind:"share",file:dialog.file});} : undefined}
         history={viewer ? undefined : () => {if (dialog?.kind === "preview") show({kind:"versions",file:dialog.file});}}/>
+    {/if}
+    {#if Office}
+      <Office bind:this={workspace} {session} {status} {canEdit} {canShare}
+        history={file=>show({kind:"versions",file})} share={file=>show({kind:"share",file})}
+        change={act.changed} notify={success}/>
     {/if}
     {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
     <TransferTray {job} file={drive.staging.file} {queued} {saving} progress={drive.progress}

@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { File, FileArchive, FileCode2, FileMusic, FileSpreadsheet, FileText, FileVideo, Image, NotebookPen } from "@lucide/svelte";
+  import { File, FileArchive, FileCode2, FileMusic, FileSpreadsheet, FileText, FileVideo, Image, NotebookPen, Presentation } from "@lucide/svelte";
   import { fileType } from "../common";
   import type { Entry } from "../types";
   let {entry, size = 35}: { entry: Pick<Entry,"kind"|"media"|"name">; size?:number } = $props();
   const icons = { image: Image, file: File, audio: FileMusic, video: FileVideo, sheet: FileSpreadsheet,
-    text: FileText, archive: FileArchive, code: FileCode2, pdf: FileText, document: NotebookPen };
+    word: FileText, slides: Presentation, text: FileText, archive: FileArchive, code: FileCode2, pdf: FileText, document: NotebookPen };
   const type = $derived(fileType(entry));
   const Icon = $derived(type === "folder" ? File : icons[type]);
 </script>

@@ -1,4 +1,5 @@
 import { onMount } from "svelte";
+import { Search, normalize } from "./office/search.svelte";
 import { online } from "svelte/reactivity/window";
 import { message, OfflineError } from "./bridge";
 import { browse, type Location, type View, titles } from "./model";
@@ -38,8 +39,10 @@ export class DriveState {
   private pages: Location[] = [];
   private index = 0;
 
+  readonly documents:Search;
   constructor(private readonly session: Session) {
     const {bridge,viewer,home} = session;
+    this.documents=new Search(bridge,()=>viewer?"":this.query,()=>this.entries);
     if (session.join) this.loc = {view:"shared",path:[]};
     this.pages = [this.loc];
 
@@ -147,8 +150,8 @@ export class DriveState {
   });
   current = $derived(this.spaces.get(this.here.space));
   files = $derived.by(() => {
-    const q = this.query.trim().normalize().toLocaleLowerCase();
-    return q ? this.entries?.filter(f => f.name.normalize().toLocaleLowerCase().includes(q)) : this.entries;
+    const q = normalize(this.query.trim());
+    return q ? this.entries?.filter(f => normalize(f.name).includes(q) || this.documents.matches(f)) : this.entries;
   });
 
   go(view: View, path: Folder[] = []) {
