@@ -358,3 +358,76 @@ async fn bulk_write_escalates_without_partial_visibility() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn prefetched_rows_observe_updates_ranges_rollback_and_absence() -> Result<(), StoreError> {
+    let db = open().await;
+    const PREFIX: &[u8] = b"prefetch-test-transaction-boundaries";
+    let k = |i: u32| [PREFIX, &i.to_be_bytes()].concat();
+    let keys = move || {
+        (0..2200).flat_map(move |i| [(MAP, k(i)), (COUNTER, k(i)), (Table::Transient, k(i))])
+    };
+    run_write::<_, StoreError, _>(db.clone(), move |tx| {
+        for i in 0..2200 {
+            tx.put(MAP, &k(i), &i.to_be_bytes())?;
+            tx.put(Table::Transient, &k(i), b"t")?;
+            tx.add(COUNTER, &k(i), i64::from(i) + 1)?;
+        }
+        tx.put(MAP, &k(0), &vec![42; 8192])?;
+        Ok(())
+    })
+    .await?;
+    let failed = run_write::<_, StoreError, _>(db.clone(), move |tx| {
+        tx.put(MAP, &k(1), b"pending")?;
+        tx.delete(Table::Transient, &k(2))?;
+        tx.add(COUNTER, &k(3), -4)?;
+        tx.prefetch(&mut keys().chain([(MAP, k(1)), (MAP, k(2200)), (COUNTER, k(3))]))?;
+        assert_eq!(tx.get(MAP, &k(0))?, Some(vec![42; 8192]));
+        assert_eq!(tx.get(MAP, &k(1))?, Some(b"pending".to_vec()));
+        assert_eq!(tx.get(MAP, &k(2200))?, None);
+        assert_eq!(tx.get(Table::Transient, &k(2))?, None);
+        assert_eq!(tx.counter(COUNTER, &k(3))?, 0);
+        assert_eq!(tx.counter(COUNTER, &k(2199))?, 2200);
+        tx.put(MAP, &k(2200), b"new")?;
+        tx.add(COUNTER, &k(3), -7)?;
+        assert_eq!(
+            tx.scan(MAP, KeyRange::prefix(PREFIX, &mut vec![]), 3000, Dir::Desc)?
+                .len(),
+            2201
+        );
+        assert_eq!(
+            tx.scan_counters(COUNTER, KeyRange::between(&k(3), &k(4)), 2, Dir::Asc)?,
+            vec![(k(3), -7)]
+        );
+        tx.prefetch(&mut keys())?;
+        for t in [MAP, COUNTER, Table::Transient] {
+            tx.delete_range(t, KeyRange::prefix(PREFIX, &mut vec![]))?;
+        }
+        assert_eq!(tx.get(MAP, &k(1))?, None);
+        assert_eq!(tx.counter(COUNTER, &k(3))?, 0);
+        assert_eq!(tx.get(Table::Transient, &k(4))?, None);
+        Err::<(), _>(StoreError::Aborted)
+    })
+    .await;
+    assert!(matches!(failed, Err(StoreError::Aborted)));
+    run_read::<_, StoreError, _>(db.clone(), move |tx| {
+        tx.prefetch(&mut keys())?;
+        assert_eq!(tx.get(MAP, &k(0))?, Some(vec![42; 8192]));
+        assert_eq!(tx.get(MAP, &k(2200))?, None);
+        for i in 1..2200 {
+            assert_eq!(tx.get(MAP, &k(i))?, Some(i.to_be_bytes().to_vec()));
+            assert_eq!(tx.get(Table::Transient, &k(i))?, Some(b"t".to_vec()));
+            assert_eq!(tx.counter(COUNTER, &k(i))?, i64::from(i) + 1);
+        }
+        Ok(())
+    })
+    .await?;
+    run_write(db, |tx| {
+        for t in [MAP, COUNTER, Table::Transient] {
+            tx.delete_range(t, KeyRange::prefix(PREFIX, &mut vec![]))?;
+        }
+        Ok(())
+    })
+    .await
+}

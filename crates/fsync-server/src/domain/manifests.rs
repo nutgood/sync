@@ -647,6 +647,20 @@ pub fn register_edges_tx(
     if st.complete {
         return Err(ApiError::invalid("the edge list is already complete"));
     }
+    // Point reads for the entire slice share a bounded set of database
+    // round trips. Keep all validation and state transitions below identical
+    // for a local store, repeated chunk IDs, and previously unseen counters.
+    tx.prefetch(&mut ids.iter().flat_map(|c| {
+        [
+            (Table::OwnerChunk, tables::owner_chunk::key(owner, c)),
+            (Table::SpaceChunk, tables::space_chunk::key(space, c)),
+            (Table::ManifestDrop, tables::manifest_drop::key(owner, c)),
+            (Table::Mstate, tables::mstate::key(owner, c)),
+            (Table::ChunkRef, tables::chunk_ref::key(owner, c)),
+            (Table::MedgeSet, tables::medge_set::key(owner, manifest, c)),
+            (Table::MedgeRev, tables::medge_rev::key(owner, c, manifest)),
+        ]
+    }))?;
     // 4a. Every chunk exists for the owner (staged, referenced or marked) and is
     // reachable from this space (spec 10.1, 11.3; note server-storage-2).
     let mut budget = SLICE_SEARCH_BUDGET;
@@ -1044,6 +1058,15 @@ pub fn drop_manifest_step(
         DROP_BATCH,
         Dir::Asc,
     )?;
+    tx.prefetch(&mut rows.iter().flat_map(|(_, c)| {
+        [
+            (Table::OwnerChunk, tables::owner_chunk::key(owner, c)),
+            (Table::Mstate, tables::mstate::key(owner, c)),
+            (Table::ChunkRef, tables::chunk_ref::key(owner, c)),
+            (Table::MedgeSet, tables::medge_set::key(owner, manifest, c)),
+            (Table::MedgeRev, tables::medge_rev::key(owner, c, manifest)),
+        ]
+    }))?;
     let mut removed = 0u32;
     for (k, c) in &rows {
         let idx = tables::medge::decode_key(k)?.index;

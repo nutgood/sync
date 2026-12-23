@@ -2,6 +2,7 @@
 //!
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
+mod batch;
 mod limits;
 mod locks;
 pub use locks::WriteRetry;
@@ -402,6 +403,7 @@ impl PostgresStore {
             Some(Locks::start(&mut transaction, retry)?)
         };
         let mut tx = PgTx {
+            pending: batch::Batch::default(),
             locks,
             transaction,
             error: None,
@@ -409,7 +411,11 @@ impl PostgresStore {
         let result = f(&mut tx);
         // A callback may have mapped a storage conflict to a domain error.
         // Always roll back failed transactions, even if the caller returned Ok.
-        if let Err(e) = tx.error.map_or(result, Err) {
+        let result = tx
+            .error
+            .map_or(result, Err)
+            .and_then(|()| tx.pending.flush(&mut tx.transaction));
+        if let Err(e) = result {
             let _ = tx.transaction.rollback();
             if let Some(locks) = tx.locks {
                 self.queues.record(retry, &locks);
@@ -496,6 +502,7 @@ impl MetaStore for PostgresStore {
 }
 
 struct PgTx<'a> {
+    pending: batch::Batch,
     locks: Option<Locks>,
     transaction: Transaction<'a>,
     error: Option<StoreError>,
@@ -529,25 +536,34 @@ fn bounds<'a>(t: Table, range: KeyRange<'a>) -> (String, Vec<&'a [u8]>) {
 }
 
 impl PgTx<'_> {
-    fn op<T>(
-        &mut self,
-        access: Access<'_>,
-        f: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    fn protected<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        let r = match self.locks.as_mut() {
-            Some(locks) => locks.acquire(&mut self.transaction, access),
-            None => Ok(()),
-        }
-        .and_then(|()| f(&mut self.transaction));
-        if let Err(e) = &r
-            && (self.error.is_none() || e.is_retryable())
-        {
+        let result = f(self);
+        if let Err(e) = &result {
             self.error = Some(e.clone());
         }
-        r
+        result
+    }
+
+    fn acquire(&mut self, access: Access<'_>) -> Result<()> {
+        if let Some(locks) = &mut self.locks {
+            locks.acquire(&mut self.transaction, access)?;
+        }
+        Ok(())
+    }
+
+    fn op<T>(
+        &mut self,
+        access: Access<'_>,
+        f: impl FnOnce(&mut Transaction<'_>, &mut batch::Batch) -> Result<T>,
+    ) -> Result<T> {
+        self.protected(|this| {
+            this.acquire(access)?;
+            this.pending.limit(&mut this.transaction)?;
+            f(&mut this.transaction, &mut this.pending)
+        })
     }
 
     fn range<T: tokio_postgres::types::FromSqlOwned>(
@@ -558,7 +574,8 @@ impl PgTx<'_> {
         dir: Dir,
         kind: TableKind,
     ) -> Result<Vec<(Vec<u8>, T)>> {
-        self.op(Access::Range(t, range, false), |tx| {
+        self.op(Access::Range(t, range, false), |tx, pending| {
+            pending.flush(tx)?;
             require_kind(t, kind)?;
             check_limit(limit)?;
             let (predicate, values) = bounds(t, range);
@@ -592,31 +609,39 @@ impl PgTx<'_> {
 }
 
 impl ReadTx for PgTx<'_> {
+    fn prefetch(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
+        self.protected(|this| {
+            let mut page = Vec::new();
+            for (t, key) in keys {
+                this.acquire(Access::Key(t, &key, false))?;
+                page.push((t, key));
+                if page.len() == batch::PAGE {
+                    this.pending.limit(&mut this.transaction)?;
+                    this.pending.prefetch(&mut this.transaction, &page)?;
+                    page.clear();
+                }
+            }
+            if !page.is_empty() {
+                this.pending.limit(&mut this.transaction)?;
+                this.pending.prefetch(&mut this.transaction, &page)?;
+            }
+            Ok(())
+        })
+    }
+
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.op(Access::Key(t, key, false), |tx| {
+        self.op(Access::Key(t, key, false), |tx, pending| {
             require_kind(t, TableKind::Map)?;
-            tx.query_opt(
-                &format!("SELECT v FROM {} WHERE t=$1 AND k=$2", table(t)),
-                &[&i16::from(t.id()), &key],
-            )?
-            .map(|r| r.try_get(0).map_err(db_error))
-            .transpose()
+            pending.get(tx, t, key)
         })
     }
     fn scan(&mut self, t: Table, r: KeyRange<'_>, limit: usize, dir: Dir) -> Result<Rows> {
         self.range(t, r, limit, dir, TableKind::Map)
     }
     fn counter(&mut self, t: Table, key: &[u8]) -> Result<i64> {
-        self.op(Access::Key(t, key, false), |tx| {
+        self.op(Access::Key(t, key, false), |tx, pending| {
             require_kind(t, TableKind::Counter)?;
-            Ok(tx
-                .query_opt(
-                    "SELECT n FROM fsync_counter WHERE t=$1 AND k=$2",
-                    &[&i16::from(t.id()), &key],
-                )?
-                .map(|r| r.try_get(0).map_err(db_error))
-                .transpose()?
-                .unwrap_or(0))
+            pending.counter(tx, t, key)
         })
     }
     fn scan_counters(
@@ -632,7 +657,7 @@ impl ReadTx for PgTx<'_> {
 
 impl WriteTx for PgTx<'_> {
     fn broadcast(&mut self, signal: super::Signal<'_>) -> Result<()> {
-        self.op(Access::Relay, |tx| {
+        self.op(Access::Relay, |tx, _| {
             let payload = match signal {
                 super::Signal::Ordered(data) => data,
                 super::Signal::Live(seal) => {
@@ -659,30 +684,22 @@ impl WriteTx for PgTx<'_> {
     }
 
     fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
-        self.op(Access::Key(t, key, true), |tx| {
+        self.op(Access::Key(t, key, true), |_, pending| {
             require_kind(t, TableKind::Map)?;
-            tx.execute(
-                &format!(
-                    "INSERT INTO {}(t,k,v) VALUES($1,$2,$3)
-                 ON CONFLICT (t,k) DO UPDATE SET v=EXCLUDED.v",
-                    table(t)
-                ),
-                &[&i16::from(t.id()), &key, &value],
-            )?;
+            pending.put(t, key, value);
             Ok(())
         })
     }
     fn delete(&mut self, t: Table, key: &[u8]) -> Result<()> {
-        self.op(Access::Key(t, key, true), |tx| {
-            tx.execute(
-                &format!("DELETE FROM {} WHERE t=$1 AND k=$2", table(t)),
-                &[&i16::from(t.id()), &key],
-            )?;
+        self.op(Access::Key(t, key, true), |_, pending| {
+            pending.delete(t, key);
             Ok(())
         })
     }
     fn delete_range(&mut self, t: Table, r: KeyRange<'_>) -> Result<()> {
-        self.op(Access::Range(t, r, true), |tx| {
+        self.op(Access::Range(t, r, true), |tx, pending| {
+            pending.flush(tx)?;
+            pending.clear();
             let (predicate, values) = bounds(t, r);
             let id = i16::from(t.id());
             let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&id];
@@ -694,23 +711,9 @@ impl WriteTx for PgTx<'_> {
         })
     }
     fn add(&mut self, t: Table, key: &[u8], delta: i64) -> Result<()> {
-        self.op(Access::Key(t, key, true), |tx| {
+        self.op(Access::Key(t, key, true), |tx, pending| {
             require_kind(t, TableKind::Counter)?;
-            let id = i16::from(t.id());
-            let n: i64 = tx
-                .query_one(
-                    "INSERT INTO fsync_counter(t,k,n) VALUES($1,$2,$3)
-                 ON CONFLICT (t,k) DO UPDATE SET n=fsync_counter.n + EXCLUDED.n RETURNING n",
-                    &[&id, &key, &delta],
-                )?
-                .get(0);
-            if n == 0 {
-                tx.execute(
-                    "DELETE FROM fsync_counter WHERE t=$1 AND k=$2",
-                    &[&id, &key],
-                )?;
-            }
-            Ok(())
+            pending.add(tx, t, key, delta)
         })
     }
 }

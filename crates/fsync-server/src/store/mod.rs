@@ -296,6 +296,15 @@ impl StoreError {
 
 /// Read operations of one transaction.
 pub trait ReadTx {
+    /// Optional hint for a set of upcoming point reads. Implementations
+    /// must still honor writes, deletes and range scans in this transaction.
+    /// Backends without network round trips need not consume the iterator.
+    fn prefetch(
+        &mut self,
+        _keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// The value at `key` of a Map table.
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
     /// Ordered scan (byte-lexicographic on keys) of a Map table, at most `limit`
@@ -536,6 +545,13 @@ impl<X: ?Sized> ConflictSpy<'_, X> {
 }
 
 impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
+    fn prefetch(
+        &mut self,
+        keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        let result = self.inner.prefetch(keys);
+        self.see(result)
+    }
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let r = self.inner.get(t, key);
         self.see(r)
