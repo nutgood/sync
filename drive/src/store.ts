@@ -93,10 +93,10 @@ async function openDatabase(name: string) {
 
 async function exclusive(name: string) {
   if (!navigator.locks) throw new Error("Web Locks are required to safely open this drive.");
-  // The dedicated worker owns the lock until terminated (tab closes or locks).
+  // Only the sync worker owns this lock, including while other workers assist.
   await new Promise<void>((resolve, reject) => {
     navigator.locks.request(name, { ifAvailable: true }, lock => {
-      if (!lock) throw new Error("This account is open in another tab. Close that tab or sign out there first.");
+      if (!lock) throw new Error("Another Drive session is using this device. Reload its tabs to update Drive, or sign out there first.");
       resolve();
       return new Promise<void>(() => {});
     }).catch(reject);
@@ -177,10 +177,24 @@ export class Replica {
 
   private constructor(private db: IDBDatabase, private key: CryptoKey) {}
 
-  static async open(source:CryptoKey|Bytes|ProviderUnlock, instance:string, user:string,
+  static async open(source:CryptoKey|Bytes|ProviderUnlock|(()=>Promise<Bytes>), instance:string, user:string,
+    onUnlock:(raw:Bytes)=>Promise<void>) {
+    await exclusive(await databaseName(instance,user));
+    return Replica.openLocked(typeof source==="function"?await source():source,instance,user,onUnlock);
+  }
+
+  // For a shared worker that cannot persist CryptoKeys. Its exclusive
+  // writer lock spans this entire request, including the protection update.
+  static async unlockProvider(source:ProviderUnlock, instance:string, user:string) {
+    let raw:Bytes|undefined;
+    const replica=await Replica.openLocked(source,instance,user,async bytes=>{raw=bytes.slice();});
+    replica.db.close();
+    return raw!;
+  }
+
+  private static async openLocked(source:CryptoKey|Bytes|ProviderUnlock, instance:string, user:string,
     onUnlock:(raw:Bytes)=>Promise<void>) {
     const name = await databaseName(instance,user);
-    await exclusive(name);
     const db = await openDatabase(name);
     let raw:Bytes|undefined;
     try {
@@ -191,7 +205,7 @@ export class Replica {
 
       const previous=await read<string>(db,"salt","device");
       const check=oidc ? await read<Bytes>(db,"salt","unlock") : undefined;
-      const envelope=oidc ? await read<Envelope>(db,"salt","protection") : undefined;
+      const envelope=oidc && !restoring ? await read<Envelope>(db,"salt","protection") : undefined;
       if (!previous || (oidc && !check)) {
         // A lost key must never be replaced underneath pending local edits.
         if (restoring || check || envelope ||

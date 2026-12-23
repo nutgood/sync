@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
-import { expect, register, test } from "./fixtures";
+import { inspectWorker, expect, register, test } from "./fixtures";
 
 test("sync details measure encrypted reads and distinguish local changes from a running upload", async ({ drive, page, browser }) => {
   await register(page, drive.setup);
   const peer = await browser.newPage({ viewport: {width:390, height:844} });
   try {
+    await inspectWorker(peer);
     await pair(page, peer, drive.origin);
     const contents = randomBytes(810_000);
     await add(page, "field.bin", contents, "application/octet-stream");
@@ -38,6 +39,7 @@ test("sync details measure encrypted reads and distinguish local changes from a 
 });
 
 test("a second selection queues in its own destination while encryption is busy",async({drive,page})=>{
+  await inspectWorker(page);
   await register(page,drive.setup,"tide");
   await newFolder(page,"Working copies");
   await sync(page);
@@ -76,6 +78,7 @@ test("a second selection queues in its own destination while encryption is busy"
 
 test("remaining bytes decrease on acknowledgement and the progress panel stays usable",async({drive,page,context,browserName})=>{
   test.skip(browserName !== "chromium","Requires interception of worker requests.");
+  await inspectWorker(page);
   await register(page,drive.setup,"inlet");
   await sync(page);
   let release!:()=>void,first!:()=>void,count=0;

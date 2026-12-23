@@ -3,7 +3,7 @@
 // lives separately in IndexedDB, with no account data or device secrets.
 // Neither store has enough information by itself to unlock a replica.
 type Wrap = { key: CryptoKey; expires: number };
-export type Handoff = { id: string; iv: number[]; sealed: number[] };
+export type Handoff = { id: string; iv: number[]; sealed: number[]; session?: string };
 type Site = "drive" | "admin";
 const storageKey = (site:Site) => "sync.reload." + site;
 const second = 1000;

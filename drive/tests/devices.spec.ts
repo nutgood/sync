@@ -2,7 +2,7 @@ import { recoveryFile } from "../src/recovery";
 import { randomBytes, randomUUID } from "node:crypto";
 import { cp, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { credentials, diagnose, expect, Instance, password, register, shortLogin, test } from "./fixtures";
+import { inspectWorker, credentials, diagnose, expect, Instance, password, register, shortLogin, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, open, pair, screenshot, signOut, sync } from "./actions";
 
 test("paired profiles sync live, detect a stale edit and revoke a device",async ({drive,page,browser}) => {
@@ -120,6 +120,7 @@ test("a stopped server backup keeps its identity and data at a new browser origi
 });
 
 test("file markers, password and recovery key stay out of requests, disk and raw browser storage", async ({drive,page,context}) => {
+  await inspectWorker(page);
   const name = "not-public-" + randomUUID() + ".txt";
   const body = "confidential-" + randomUUID();
   const requests: Buffer[] = [];
@@ -192,6 +193,7 @@ test("removal after login expiry locks an open editor and preserves local upload
   let resume!: () => void;
   const gate = new Promise<void>(done => resume = done);
   try {
+    await inspectWorker(other);
     await pair(page,other,drive.origin);
     await signOut(other);
     const login = await shortLogin(other.context());

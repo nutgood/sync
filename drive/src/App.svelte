@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { announceOpen, openSessions } from "./tabs";
+  import { onMount, untrack } from "svelte";
   import { arriving, discard, leave, type Handoff } from "./reload";
   import { ShieldAlert } from "@lucide/svelte";
   import Auth from "./Auth.svelte";
@@ -27,10 +28,12 @@
   let invite = $state(url.pathname === "/" ? new URLSearchParams(url.hash.slice(1)).get("setup") ?? "" : "");
   let link = url.pathname.startsWith("/link/") ? url.href : null;
   const viewing = !!link;
+  let separate = $state(url.searchParams.has("signin"));
+  let choices = $state.raw<Awaited<ReturnType<typeof Bridge.describe>>[]>([]);
   let join = $state(url.pathname.startsWith("/join/") ? url.href : null);
   url.hash = url.search = "";
   let resumePass:Handoff|undefined;
-  let restoring = $state(false);
+  let restoring = $state(untrack(()=>secure && !separate && !viewing && !invite && !handoff));
   let bridge: Bridge | null = null;
   let session = $state.raw<Session | null>(null);
   let notice = $state("");
@@ -61,6 +64,7 @@
     bridge = null;
     join = null;
     notice = text;
+    choices = [];
     session = null;
     if (viewing && text) viewerError = text;
     locking = false;
@@ -81,27 +85,45 @@
 
   async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>, provider?:string, emailUnverified?:boolean) {
     const home = await client.call("home");
-    resumePass=await client.call("handoff");
+    resumePass=await client.handoff();
+    await client.publish();
     bridge = client;
     session = {bridge:client,home,username,provider,emailUnverified,account:phase.account,viewer:false,join};
     join = null;
   }
 
-  async function restoreDevice(pass:Handoff) {
+  async function signedIn(...args:Parameters<typeof ready>) {
+    await ready(...args);
+    announceOpen();
+  }
+
+  async function openBrowser(pass?:Handoff, selected?:string) {
     restoring=true;
-    const client=new Bridge();
-    bridge=client;
+    choices=[];
     try {
-      const {display,provider,emailUnverified,phase}=await client.call("resume",{handoff:pass});
-      await ready(client,display,phase,provider,emailUnverified);
+      const available = pass || selected ? [] : await openSessions();
+      if (available.length>1) {
+        const profiles=await Promise.allSettled(available.map(id=>Bridge.describe(id)));
+        choices=profiles.flatMap(result=>result.status==="fulfilled"?[result.value]:[]);
+        if (choices.length) return;
+      }
+      // A reload must only resume the account this particular tab had open.
+      // A public link, setup invitation or provider callback always stays isolated.
+      const id=selected ?? pass?.session ?? (!pass && available.length===1 ? available[0] : undefined);
+      if (!id && !pass) return;
+      const client=new Bridge({session:id});
+      bridge=client;
+      const active=pass ? await client.call("resume",{handoff:pass}) : await client.call("attach");
+      await ready(client,active.display,active.phase,active.provider,active.emailUnverified);
     } catch {
       discard(pass);
-      reset("Sign in to reopen this drive. Your saved changes are still in this browser.");
+      reset(pass ? "Sign in to reopen this drive. Your saved changes are still in this browser." :
+        "Couldn’t connect to the open drive. Reload the other tab to check for an update.");
     } finally { restoring=false; }
   }
 
   async function view(secret: string) {
-    const client = new Bridge();
+    const client = new Bridge({viewer:true});
     link = null;
     viewerError = retryLink = "";
     bridge = client;
@@ -117,7 +139,7 @@
   }
   onMount(() => {
     const pass=arriving("drive");
-    if (pass && secure && !link && !join && !invite && !handoff) void restoreDevice(pass);
+    if (restoring) void openBrowser(pass);
     else discard(pass);
     if (link && secure) void view(link);
     function hide() {
@@ -150,7 +172,21 @@
       discarding = false;
       reset(e.message);
     }
+    if (e.type === "resumed" && session) {
+      const current=session;
+      if (e.username) session={...current,username:e.username,emailUnverified:e.emailUnverified};
+      refresh = false;
+      failure = password = "";
+      popup?.abort();
+      popup=undefined;
+      renewing=false;
+      void current.bridge.handoff().then(pass=>{
+        if (session?.bridge===current.bridge) resumePass=pass;
+        else discard(pass);
+      }).catch(()=>{});
+    }
     if (e.type === "reauth") {
+      discard(resumePass);
       // The worker can reseal after successful interactive reauthentication.
       resumePass=undefined;
       refresh = true;
@@ -167,10 +203,7 @@
       const oidc=current.provider ? await connectInWindow(controller.signal) : undefined;
       if (popup!==controller) return;
       await current.bridge.call("renew",{password,oidc});
-      if (oidc && session===current) session={...current,username:oidc.username,emailUnverified:oidc.emailUnverified};
-      resumePass=await current.bridge.call("handoff");
-      refresh = false;
-      failure = "";
+      // The worker notifies all tabs, including this one, on success.
     } catch (err) { if(popup===controller) failure = message(err); }
     finally { if(popup===controller){popup=undefined;renewing = false; password = "";} }
   }
@@ -220,6 +253,18 @@
   <AuthFrame><ReloadDrive path={retryLink}/></AuthFrame>
 {:else if restoring}
   <AuthFrame><div class="inline"><Spinner/>Reopening Drive…</div></AuthFrame>
+{:else if choices.length}
+  <AuthFrame>
+    <h1>Choose a drive</h1>
+    <p>These accounts are open in other tabs.</p>
+    {#each choices as choice (choice.id)}
+      <button type="button" class="account-choice" onclick={()=>void openBrowser(undefined,choice.id)}>
+        <strong><bdi>{choice.display}</bdi></strong>
+        <small>{choice.provider ?? "Local account"}{choice.emailUnverified?" · Unverified email":""} · {choice.account.slice(0,10)}</small>
+      </button>
+    {/each}
+    <button class="text-button" onclick={()=>{choices=[]; separate=true;}}>Use another account</button>
+  </AuthFrame>
 {:else if locking || (!session && viewing)}
   <AuthFrame><div class="inline"><Spinner/>{locking ? "Signing out…" : "Opening encrypted link…"}</div></AuthFrame>
 {:else if session}
@@ -248,5 +293,13 @@
     </Modal>
   {/if}
 {:else}
-  <Auth {takeHandoff} bind:invite {join} {notice} onReady={ready}/>
+  <Auth {takeHandoff} bind:invite {join} {notice} onReady={signedIn}
+    onOpen={separate ? undefined : ()=>void openBrowser()}/>
 {/if}
+
+<style>
+  .account-choice { display:grid; gap:4px; padding:14px 16px; text-align:left; border:1px solid var(--line);
+    background:var(--surface,white); border-radius:12px; overflow-wrap:anywhere }
+  .account-choice:hover { border-color:var(--blue); color:var(--blue) }
+  .account-choice small { color:var(--muted) }
+</style>

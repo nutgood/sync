@@ -31,6 +31,7 @@ export class DriveState {
   paused = $state(false);
   linkError = $state("");
   linkOffline = $state(false);
+  staging = $state.raw({count:0,file:""});
   progress = $state.raw({done:0,total:0});
   downloadProgress = $state.raw({done:0,total:0});
   private tick = $state(0);
@@ -109,6 +110,7 @@ export class DriveState {
             break;
           case "alert": this.error = e.message; break;
           case "enrollment": this.pairing = true; break;
+          case "staging": this.staging = e; break;
           case "progress": this.progress = e; break;
           case "downloadProgress": this.downloadProgress = e; break;
         }

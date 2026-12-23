@@ -59,9 +59,10 @@ Choose one browser origin and keep it stable. The server checks Host and
 Origin, and browsers isolate their device keys and staged changes by origin.
 Switching between `localhost` and `127.0.0.1`, ports, or HTTP and HTTPS
 can require a new device approval. Drive lowercases the host and removes
-the default HTTP or HTTPS port when it generates links. Only one tab at a
-time can unlock an account in the same browser profile. Use separate
-profiles for a two-device demo.
+the default HTTP or HTTPS port when it generates links. Current browsers
+let several tabs share the same unlocked device. Signing out locks every
+tab for that account. A browser without shared workers can still open the
+account in one tab. Use separate profiles for a two-device demo.
 
 Refreshing a signed-in tab reopens the current account without another
 password prompt. Pending writes stay in the encrypted replica. Finish

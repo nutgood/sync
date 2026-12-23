@@ -1,7 +1,7 @@
 import { get } from "node:http";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import type { Browser, Page, Response } from "@playwright/test";
-import { Instance, test, expect, credentials, finishSetup } from "./fixtures";
+import { inspectWorker, Instance, test, expect, credentials, finishSetup } from "./fixtures";
 import { action, add, button, bytes, field, open, signOut, sync } from "./actions";
 
 // Opt in with playwright.startup.ts. Avoid routes and request interception,
@@ -69,6 +69,7 @@ async function visit(page: Page, site: Instance, phase: Phase, recovery = "") {
   page.context().on("response", observed);
   try {
     await page.addInitScript(instrument, { hash: setup ? new URL(site.setup).hash : "", target: file });
+    await inspectWorker(page);
     await page.goto(site.origin, { waitUntil: "commit" });
     const until = (name: string) => page.waitForFunction(
       m => performance.getEntriesByName(m).length > 0, name, { timeout: 30_000 },

@@ -1,5 +1,5 @@
 import type { Bridge } from "./bridge";
-import { ROOT, type Entry, type Folder, type Id, type Item, type Space } from "./types";
+import { ROOT, type CallMap, type Entry, type Folder, type Id, type Item, type Space } from "./types";
 
 export type View = "drive" | "recent" | "starred" | "offline" | "shared" | "trash";
 export type Location = { view: View; path: Folder[] };
@@ -136,7 +136,8 @@ export async function fromDrop(data: DataTransfer): Promise<UploadFile[]> {
   return files;
 }
 
-export async function upload(bridge: Bridge, here: Folder, files: UploadFile[],
+type UploadCommand = <K extends "list"|"mkdir"|"upload">(op:K,fields:CallMap[K][0],blob?:Blob)=>Promise<CallMap[K][1]>;
+export async function upload(call: UploadCommand, here: Folder, files: UploadFile[],
   progress: (file: File, index: number) => void, replace?: Item) {
   const created = new Map<string, Id>();
   const directories = new Map<Id, Entry[]>();
@@ -153,7 +154,7 @@ export async function upload(bridge: Bridge, here: Folder, files: UploadFile[],
         if (!created.has(prefix)) {
           // Permit re-selecting a partially staged directory. Never silently
           // merge into another share or choose between ambiguous siblings.
-          if (!directories.has(parent)) directories.set(parent,await bridge.call("list",{space,parent}));
+          if (!directories.has(parent)) directories.set(parent,await call("list",{space,parent}));
           const matches = directories.get(parent)!.filter(e => e.name === part);
           if (matches.length > 1) throw new Error("Multiple items match " + part + ". Rename one and try again.");
           if (matches.length) {
@@ -163,7 +164,7 @@ export async function upload(bridge: Bridge, here: Folder, files: UploadFile[],
             }
             created.set(prefix,child.id);
           } else {
-            const id = await bridge.call("mkdir",{space,parent,name:part});
+            const id = await call("mkdir",{space,parent,name:part});
             created.set(prefix,id);
             directories.set(id,[]);
           }
@@ -171,7 +172,7 @@ export async function upload(bridge: Bridge, here: Folder, files: UploadFile[],
         parent = created.get(prefix)!;
       }
       if (replace && !replace.version) throw new Error("The current version is unavailable.");
-      await bridge.call("upload", {
+      await call("upload", {
         space, parent, name: safeName(replace?.name ?? file.name),
         media: file.type || undefined, modified: Math.max(0, file.lastModified),
         replace: replace ? [node, replace.version!] : undefined,

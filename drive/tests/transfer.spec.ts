@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { expect, register, test } from "./fixtures";
+import { inspectWorker, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, sync } from "./actions";
 
 test("a new device saves a file above the streaming threshold intact",async ({drive,page,browser},info) => {
@@ -18,6 +18,7 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
 
   const next = await browser.newPage();
   try {
+    await inspectWorker(next);
     await pair(page,next,drive.origin,"river");
     await expect(open(next,name)).toBeVisible();
     const picker = await next.evaluate(() => typeof Reflect.get(window,"showSaveFilePicker") === "function");
@@ -77,6 +78,7 @@ test("closing a preview during a cache write still records the stored chunk",asy
   await sync(page);
   const next = await browser.newPage();
   try {
+    await inspectWorker(next);
     await pair(page,next,drive.origin,"lake");
     // Avoid thumbnails so the first cache write is for the preview.
     await button(next,"List view").click();
@@ -122,11 +124,9 @@ test("closing a preview during a cache write still records the stored chunk",asy
 
 test("an unavailable scanner worker falls back to the serial uploader",async({drive,page,browser})=>{
   await register(page,drive.setup,"ferry");
-  const attempts = await page.workers()[0].evaluateHandle(()=>{
-    // Nested worker requests do not necessarily reach Playwright's router.
-    // Force the construction failure inside the actual sync worker.
+  const attempts = await page.evaluateHandle(()=>{
+    // The page lends the sync engine a direct channel to each scanner.
     const probe = {count:0};
-    Object.defineProperty(navigator,"hardwareConcurrency",{value:4,configurable:true});
     Reflect.set(globalThis,"Worker",class {
       constructor(){ probe.count++; throw new Error("Scanner unavailable"); }
     });
@@ -147,6 +147,7 @@ test("an unavailable scanner worker falls back to the serial uploader",async({dr
 test("an interrupted upload repairs a gap without losing later acknowledged chunks",async({drive,page,browser,context,browserName},info)=>{
   test.skip(browserName !== "chromium","Interception of nested worker requests varies by engine.");
   test.setTimeout(120_000);
+  await inspectWorker(page);
   await register(page,drive.setup,"marsh");
   const peer=await browser.newPage();
   const name="Sound archive.bin";

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { diagnose, expect, register, test, type Instance } from "./fixtures";
+import { inspectWorker, diagnose, expect, register, test, type Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 import type { Browser, Page } from "@playwright/test";
 
@@ -115,6 +115,7 @@ async function inviteWriter(drive: Instance, page: Page, browser: Browser, withH
   diagnose(page);
   await register(page,drive.setup);
   const guest = await browser.newPage();
+  await inspectWorker(guest);
   diagnose(guest);
   await register(guest,drive.invite(),"rowan");
   await add(page,"unrelated.txt","not shared");

@@ -2,6 +2,7 @@
   import { numberedGroups, recoveryFile, restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
   import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { observeOpen } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Download, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
   import AuthFrame from "./ui/AuthFrame.svelte";
@@ -15,9 +16,10 @@
   import { Bridge, WorkerStartError, message } from "./bridge";
   import type { Phase, OidcGrant } from "./types";
 
-  let {invite = $bindable(),join,notice,onReady,takeHandoff}: {
+  let {invite = $bindable(),join,notice,onReady,onOpen,takeHandoff}: {
     invite:string; join:string | null; notice:string;
     takeHandoff:()=>URL|null;
+    onOpen?:(()=>void);
     onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>,provider?:string,emailUnverified?:boolean) => Promise<void>;
   } = $props();
   let options=$state.raw<ServerConfig>();
@@ -89,7 +91,16 @@
     } catch(e){ error=message(e); }
     finally { loading=false; }
   }
-  onMount(()=>{void load(takeHandoff());});
+  onMount(()=>{
+    const callback=takeHandoff();
+    void load(callback);
+    if (callback || !onOpen) return;
+    return observeOpen(()=>{
+      // Don't replace an invitation, password, or in-progress sign-in.
+      if (!busy && !client && !oidc && !invite && !join && !notice && !error &&
+          !settingUp && !username && !password && !extra && !handingOff) onOpen?.();
+    });
+  });
   async function startProvider() {
     error=password="";
     busy=true;

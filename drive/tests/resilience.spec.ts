@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, password, register, shortLogin, test } from "./fixtures";
+import { inspectWorker, expect, password, register, shortLogin, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, pair, sync } from "./actions";
 
 async function root(page: Page) {
@@ -27,6 +27,7 @@ async function checkFile(page: Page, name: string, expected: string) {
 }
 
 test("an unlocked device renews after login expiry without interrupting an edit",async ({drive,page,context}) => {
+  await inspectWorker(page);
   const login = await shortLogin(context);
   await register(page,drive.setup,"avery");
   await add(page,"travel.txt","original");
@@ -60,6 +61,7 @@ test("an unlocked device renews after login expiry without interrupting an edit"
 });
 
 test("reconnecting keeps an unsaved edit open and writable",async ({drive,page,context}) => {
+  await inspectWorker(page);
   await register(page,drive.setup,"avery");
   await add(page,"draft.txt","original");
   await sync(page);

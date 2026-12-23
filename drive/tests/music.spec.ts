@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import type { FileChooser, Page } from "@playwright/test";
 import { button, bytes, dialog, field, heading, pair, screenshot, sync } from "./actions";
-import { expect, register, test } from "./fixtures";
+import { inspectWorker, expect, register, test } from "./fixtures";
 
 // tests/data/Music.sqlite is the plaintext export from the Rust music
 // library example. Importing it must create one new baseline. Only the
@@ -161,6 +161,7 @@ test("Rust music library, two offline browsers and a standalone SQLite reader ag
 
 test("a file chosen during a background catalogue refresh reaches schema review", async ({ page, drive }) => {
   // Delay the response, keeping both the actual input event and the read.
+  await inspectWorker(page);
   await page.addInitScript(() => {
     const Base = window.Worker;
     window.Worker = class extends Base {

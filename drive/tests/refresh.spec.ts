@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, open, signOut, sync } from "./actions";
-import { expect, Instance, password, register, test } from "./fixtures";
+import { inspectWorker, expect, Instance, password, register, test } from "./fixtures";
 
 test("a refresh resumes a pending upload without issuing new login credentials", async ({ page, context, drive, browser }) => {
   const data=randomBytes(700_000);
@@ -11,6 +11,7 @@ test("a refresh resumes a pending upload without issuing new login credentials",
   context.on("request",req=>{
     if (new URL(req.url()).pathname==="/v1/identity/login") logins++;
   });
+  await inspectWorker(page);
   await register(page,drive.setup);
   await context.route("**/chunks?reservation=*",route=>{
     blocked++;

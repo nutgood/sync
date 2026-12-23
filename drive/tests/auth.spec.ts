@@ -1,14 +1,14 @@
-import { credentials, diagnose, expect, finishSetup, register, test } from "./fixtures";
+import { inspectWorker, credentials, diagnose, expect, finishSetup, register, test } from "./fixtures";
 import { button, heading, screenshot } from "./actions";
 
-test("setup, encrypted local replica, lock ownership and reload", async ({ drive, page, context }) => {
+test("setup, encrypted local replica, shared ownership and reload", async ({ drive, page, context }) => {
   diagnose(page);
   await register(page, drive.setup);
   expect(new URL(page.url()).hash.length).toBe(0);
   const other = await context.newPage();
   await other.goto(drive.origin);
-  await credentials(other, "robin", false);
-  await expect(other.getByRole("alert")).toContainText("another tab");
+  await expect(heading(other,"My drive")).toBeVisible();
+  expect(await other.evaluate(()=>[localStorage.length,sessionStorage.length])).toEqual([0,0]);
   await other.close();
   for (let i=0;i<3;i++) {
     await page.reload();
@@ -60,6 +60,7 @@ test("lost account and home replies replay the same request once", async ({drive
       await route.continue();
     });
   }
+  await inspectWorker(page);
   await register(page,drive.setup,"taylor");
   expect(attempts).toEqual([2,2]);
 });
@@ -69,6 +70,7 @@ test("interrupted signup resumes in the same browser after another login", async
   let requestKey = "";
   let disconnected = true;
   let resumed = false;
+  await inspectWorker(page);
   await context.route("**/v1/accounts",async route => {
     const req = route.request();
     const {entry,master_blob} = req.postDataJSON();
@@ -99,6 +101,7 @@ test("interrupted signup resumes in the same browser after another login", async
 for (const problem of ["connection loss", "proxy timeout", "request never sent"]) {
   test("one-time setup can resume after " + problem, async ({drive,page,context}) => {
     let creates = 0;
+    await inspectWorker(page);
     await context.route("**/v1/identity/login",async route => {
       if (!route.request().postDataJSON().invite) return route.continue();
       if (++creates > 1) return route.continue();
@@ -138,6 +141,7 @@ test("losing the first session reply resumes recovery key setup without another 
     if (path === "/v1/accounts") accounts++;
     if (path === "/v1/identity/login" && req.postDataJSON().invite) invitations++;
   });
+  await inspectWorker(page);
   await context.route("**/v1/sessions",async route=>{
     if (route.request().method() !== "POST" || ++sessions !== 1) return route.continue();
     // The account is durable. Lose the unkeyed session response after commit.

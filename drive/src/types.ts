@@ -127,8 +127,10 @@ export interface Checkpoint { seq: number; signed: number; objections: number }
 export type DriveEvent =
   | { type: "live"; space: Id }
   | { type: "status"; status: SyncStatus }
-  | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" | "resumed" }
+  | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" }
+  | { type:"resumed"; username?:string; emailUnverified?:boolean }
   | { type: "alert" | "fatal"; message: string }
+  | { type:"staging"; count:number; file:string }
   | { type: "progress"; done: number; total: number }
   | { type: "downloadProgress"; done: number; total: number }
   | { type: "registered" | "setupInterrupted" };
@@ -160,10 +162,15 @@ export type OidcGrant = {
 export type Login = { username: string; password: string; invite?: string; label: string; oidc?:OidcGrant; protection?:import("./store").Protection };
 type ShareURL = { space: Id; url: string };
 export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
+export type OpenDrive = {
+  phase:Extract<Phase,{phase:"ready"}>; display:string; provider?:string; emailUnverified?:boolean;
+};
 export type CallMap = {
   sql: [InSpace & {action: import("./database/api").Action}, unknown];
   login: [Login, Phase];
-  resume: [{handoff:import("./reload").Handoff}, {phase:Extract<Phase,{phase:"ready"}>;display:string;provider?:string;emailUnverified?:boolean}];
+  resume: [{handoff:import("./reload").Handoff}, OpenDrive];
+  describe: [None, {display:string;provider?:string;emailUnverified?:boolean;account:string}];
+  attach: [None, OpenDrive];
   handoff: [None, import("./reload").Handoff | undefined];
   renew: [{password:string; oidc?:OidcGrant}, void];
   defer: [None, void];
@@ -218,6 +225,7 @@ export type CallMap = {
   tagDocument: [Target & { name: string }, DocumentState];
   restoreDocument: [Target & { name: string }, DocumentState];
   docPresence: [Target & { update: CursorUpdate }, Participant[]];
+  uploadBatch: [{destination:Folder;files:import("./model").UploadFile[];replace?:Item},string[]];
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
   read: [Target & { version?: Id; downloadSize?: number }, Blob];
   relocate: [Target & { parent: Id; name: string }, void];
@@ -249,5 +257,5 @@ export type Packet = {
   id: number; request: RequestData; blob?: Blob; stream?: WritableStream;
   preview?: "thumbnails" | "previews";
 };
-export type WorkerMessage = Packet | { cancelPreview: number };
-export type Reply = { transfers: import("./transfers").Transfers } | { boot: boolean } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };
+export type WorkerMessage = Packet | { cancelPreview: number } | { detach: true } | { lease:string };
+export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };

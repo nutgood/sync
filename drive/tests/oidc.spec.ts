@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { nativeApp } from "./native-app";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { action, add, button, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
-import { diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
+import { inspectWorker, diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
 const phrase=randomUUID();
@@ -272,6 +272,32 @@ test("an older password-protected OIDC replica upgrades in place with unsent fil
   }finally{await close();}
 });
 
+test("two tabs share one OIDC grant, with no provider visit on attach or refresh",async ({context,page})=>{
+  const {drive,provider,close}=await start({only:true,open:true});
+  try {
+    await enroll(page,drive.origin);
+    const other=await context.newPage();
+    await other.goto(drive.origin);
+    const menu=other.getByRole("button",{name:"Account menu for "+provider.email});
+    await menu.click();
+    await expect(other.getByText("Signing out locks all 2 tabs for this account.")).toBeVisible();
+    await other.keyboard.press("Escape");
+    await add(page,"Outline.txt","Ideas to discuss");
+    await expect(open(other,"Outline.txt")).toBeVisible();
+    await sync(other);
+    await other.reload();
+    await expect(open(other,"Outline.txt")).toBeVisible();
+    expect(provider.exchanges).toBe(1);
+    await menu.click();
+    await other.getByRole("menuitem",{name:"Sign out",exact:true}).click();
+    await expect(authButton(page)).toBeVisible();
+    await expect(authButton(other)).toBeVisible();
+    await page.reload();
+    await expect(authButton(page)).toBeVisible();
+    expect(provider.exchanges).toBe(1);
+  } finally {await close();}
+});
+
 test("public OIDC clients can require provider login, cancel and recover from state loss",async({page,request,browser})=>{
   const operator=randomBytes(32).toString("hex");
   const {drive,provider,close}=await start({only:true,public:true,open:true,operator});
@@ -325,6 +351,7 @@ test("public OIDC clients can require provider login, cancel and recover from st
 test("a signed-in device can renew with its provider without losing an open edit",async({page,context})=>{
   const {drive,provider,close}=await start({open:true});
   try {
+    await inspectWorker(page);
     await enroll(page,drive.origin);
     await add(page,"Draft.txt","First line");
     await sync(page);

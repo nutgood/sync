@@ -1,21 +1,24 @@
 import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { prepare, claim, discard, type Handoff } from "./reload";
+import { localKeyStorage, type Saved } from "./key-tasks";
 import { TransferMeter } from "./transfers";
+import { upload } from "./model";
 import { Scans } from "./scan";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
-import type { DriveEvent, Entry, Login, Packet, Reply, WorkerMessage } from "./types";
+import { Connections, type Client } from "./ports";
+import type { DriveEvent, Entry, Login, OpenDrive, Packet, RequestData } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
-const send = (reply: Reply) => scope.postMessage(reply);
-const scans = new Scans();
-const meter = new TransferMeter(transfers => send({ transfers }));
-const event = (data: DriveEvent) => send({ event: data });
+const connections = new Connections();
+const scans = new Scans(() => connections.scanner());
+const meter = new TransferMeter(transfers => connections.notify({ transfers }));
+const event = (data: DriveEvent) => {
+  if (data.type==="fatal") closing=true;
+  connections.notify({ event:data });
+};
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const ready = init().then(
-  () => { send({boot:true}); return true; },
-  () => { send({boot:false}); return false; },
-);
+const ready = init().then(() => true, () => false);
 type Bytes = Uint8Array<ArrayBuffer>;
 
 let db: Replica | undefined;
@@ -24,16 +27,38 @@ let running: Promise<void> | undefined;
 let loginToken: { value: string; expires: number } | undefined;
 let identity: { username: string; salt: string } | undefined;
 const reloadScope="drive:"+origin;
-let handoff:Handoff|undefined;
-type Saved = {
-  username:string; salt:string; label:string; display:string; provider?:string; emailUnverified?:boolean;
-  unlock:number[]; token?:{value:string;expires:number};
-};
+let active:OpenDrive|undefined;
+let profile:Pick<Saved,"display"|"provider"|"label"|"emailUnverified">|undefined;
+let unlock:undefined|(()=>Promise<Bytes>);
+// A separate one-use reload handoff is minted for each tab. Between
+// requests, keep only a sealed copy of the unlock bytes in this worker.
 async function prepareReload(saved:Saved) {
+  const {display,provider,label,emailUnverified} = saved;
+  profile = {display,provider,label,emailUnverified};
+  const raw = new Uint8Array(saved.unlock);
+  saved.unlock.fill(0);
   try {
-    handoff=await prepare(reloadScope,saved,Date.now()+30*24*60*60*1000);
+    const key = await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+    const opts = { name:"AES-GCM", iv:crypto.getRandomValues(new Uint8Array(12)) };
+    const sealed = await crypto.subtle.encrypt(opts,key,raw);
+    unlock = async () => new Uint8Array(await crypto.subtle.decrypt(opts,key,sealed));
+  } finally {raw.fill(0);}
+}
+
+async function reloadTicket(client:Client) {
+  if (!unlock || !identity || !profile || !running || closing || removed || paused) return;
+  const raw = await unlock();
+  const saved:Saved={...identity,...profile,unlock:Array.from(raw),token:loginToken};
+  raw.fill(0);
+  try {
+    const expires=Date.now()+30*24*60*60*1000;
+    const ticket = await localKeyStorage ? await prepare(reloadScope,saved,expires) :
+      await client.keyJob("prepare",{scope:reloadScope,saved,expires});
+    if (!closing && !paused) return ticket;
+    discard(ticket);
   } finally { saved.unlock.fill(0); }
 }
+
 let paused = false;
 type Download = { progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
 let closing = false;
@@ -63,14 +88,15 @@ async function auth(path: string, data?: object) {
   return response.status === 204 ? null : response.json().catch(interrupted);
 }
 
-async function signIn(input: Login) {
+async function signIn(client:Client,input: Login) {
   if (engine || db) throw new Error("Sign out before changing accounts.");
   const { label, invite, oidc } = input;
   const username = oidc?.replica ?? input.username;
   const { salt } = await auth("config");
   if (typeof salt !== "string" || !/^[0-9a-f]{64}$/.test(salt)) throw new Error("Invalid host configuration.");
-  const password = !oidc || input.password ? await passwordKey(input.password) : undefined;
-  input.password = "";
+  const delegate=oidc && !await localKeyStorage;
+  const password = !delegate && (!oidc || input.password) ? await passwordKey(input.password) : undefined;
+  if (!delegate) input.password = "";
   if (oidc && (oidc.expires<=Date.now() || !/^oidc:[a-f0-9]{64}$/.test(username))) {
     throw new Error("Your sign-in has expired. Sign in again with your provider.");
   }
@@ -80,8 +106,11 @@ async function signIn(input: Login) {
   identity = { username, salt };
   loginToken = { value: token, expires: oidc?.expires ?? (Date.now() + lifetime - 5000) };
   if (invite) event({ type: "registered" });
-  const unlock = oidc ? { mode:input.protection ?? "automatic", password } : password!;
-  db = await Replica.open(unlock,salt,username,raw=>prepareReload({
+  const mode=input.protection ?? "automatic";
+  const source = delegate ? () => client.keyJob("unlock",{
+    instance:salt,user:username,mode,password:input.password,
+  }).finally(()=>{input.password="";}) : oidc ? {mode,password} : password!;
+  db = await Replica.open(source,salt,username,raw=>prepareReload({
     username,salt,label,display:oidc?.username??username,provider:oidc?.provider,emailUnverified:oidc?.emailUnverified,
     unlock:Array.from(raw), token:loginToken,
   }));
@@ -91,11 +120,13 @@ async function signIn(input: Login) {
   return phase;
 }
 
-async function resume(pass:Handoff) {
-  if (engine || db) throw new Error("This browser already has a session.");
-  const saved=await claim<Saved>(reloadScope,pass);
+async function resume(client:Client,pass:Handoff) {
+  const saved=await localKeyStorage ? await claim<Saved>(reloadScope,pass) :
+    await client.keyJob("claim",{scope:reloadScope,pass});
   const {salt,username,token,display,provider,label}=saved;
   try {
+    if (active && !closing && identity?.username===username && identity.salt===salt) return active;
+    if (engine || db) throw new Error("This browser already has a session.");
     // A new installation at the same address must not inherit a session.
     if ((await auth("config")).salt!==salt) throw new Error("This server has changed.");
     loginToken=token && token.expires>Date.now()?token:undefined;
@@ -104,10 +135,8 @@ async function resume(pass:Handoff) {
     engine=await Drive.open(origin,label,scope.location.origin);
     const phase=await command({op:"resume"});
     if (phase.phase!=="ready") throw new Error("Sign in again.");
-    return {phase,display,provider,emailUnverified:saved.emailUnverified};
-  } catch (err) {
-    discard(handoff);
-    throw err;
+    active={phase,display,provider,emailUnverified:saved.emailUnverified};
+    return active;
   } finally { saved.unlock.fill(0); }
 }
 
@@ -130,26 +159,19 @@ async function renew(input: Pick<Login,"password"|"oidc">) {
     const {token,lifetime} = await auth("login",{username,credential:proof});
     loginToken = { value:token, expires:Date.now() + lifetime - 5000 };
   }
-  const previous=handoff;
-  handoff=undefined;
-  if (previous) {
-    try {
-      const saved=await claim<Saved>(reloadScope,previous);
-      if (input.oidc) {
-        saved.display=input.oidc.username;
-        saved.emailUnverified=input.oidc.emailUnverified;
-      }
-      await prepareReload({...saved,token:loginToken});
-    } catch { /* Continue the running session without a reload handoff. */ }
+  if (input.oidc && profile && active) {
+    profile.display=active.display=input.oidc.username;
+    profile.emailUnverified=active.emailUnverified=input.oidc.emailUnverified;
   }
   paused = false;
-  event({ type:"resumed" });
+  event({type:"resumed",username:profile?.display,emailUnverified:profile?.emailUnverified});
 }
 
 async function signOut() {
   closing = true;
-  discard(handoff);
-  handoff=undefined;
+  unlock=undefined;
+  active=undefined;
+  profile=undefined;
   try {
     engine?.shutdown();
     if (running) await Promise.race([running, sleep(1500)]);
@@ -377,16 +399,30 @@ async function command(request: object, transfer?: Blob | Download, cancelled?: 
   return JSON.parse(await engine.command(JSON.stringify(request), transfer, cancelled));
 }
 
-async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
+async function handle(client:Client, { request, blob, stream }: Packet, signal?: AbortSignal) {
   if (!await ready) throw new Error("Drive could not start.");
   signal?.throwIfAborted();
   if (removed && !["pending","exportPending","forgetRemoved","signOut"].includes(request.op)) {
     throw new Error("This browser was removed. Only local recovery is available.");
   }
   switch (request.op) {
-    case "login": return signIn(request);
-    case "resume": return resume(request.handoff);
-    case "handoff": return running && !closing && !removed && !paused ? handoff : undefined;
+    case "login":
+      if (engine || db) throw new Error("This device is already in use.");
+      connections.join(client);
+      return signIn(client,request);
+    case "resume": {
+      const result=await resume(client,request.handoff);
+      connections.join(client);
+      return result;
+    }
+    case "describe":
+      if (!active || !running || closing || removed) throw new Error("Drive is locked.");
+      return {display:active.display,provider:active.provider,emailUnverified:active.emailUnverified,account:active.phase.account};
+    case "attach":
+      if (!active || !running || closing || removed) throw new Error("This open drive is no longer available.");
+      connections.join(client);
+      return active;
+    case "handoff": return reloadTicket(client);
     case "renew": return renew(request);
     case "defer":
       paused = true;
@@ -402,6 +438,7 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
       return;
     }
     case "link":
+      connections.join(client);
       if (engine || db) throw new Error("Link viewers require an isolated session.");
       // A shared link belongs to the UI. The Rust client maps only its
       // validated /link/ path to the API before opening the view.
@@ -445,6 +482,21 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
       }
       return command(request);
     }
+    case "uploadBatch": {
+      const {files,destination,replace}=request;
+      const errors=await upload(async(op,fields,file)=>{
+        if (closing) throw new Error("Drive is locked.");
+        const result=await handle(client,{id:0,request:{op,...fields} as RequestData,blob:file});
+        if (op!=="list") event({type:"changed"});
+        return result;
+      },destination,files,(file,index)=>{
+        currentFile = files.length>1 ? (index+1)+" of "+files.length+" · "+file.name : file.name;
+        event({type:"progress",done:0,total:file.size});
+        staging();
+      },replace);
+      if (client.closed && errors.length) event({type:"alert",message:errors.join("\n")});
+      return errors;
+    }
     case "upload": case "putBlob": {
       if (!blob) throw new Error("Choose a file to upload.");
       // WebKit may expose IndexedDB without StorageManager in workers.
@@ -455,7 +507,7 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
       }
       meter.preparing(true);
       try { return await command(request, blob); }
-      finally { scans.close(); meter.preparing(false); }
+      finally { scans.close(); connections.stopScanners(); meter.preparing(false); }
     }
     case "read": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
@@ -497,7 +549,9 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
         throw err;
       }
     }
-    case "signOut": return signOut();
+    case "signOut":
+      connections.lockOthers(client);
+      return signOut();
     default: return command(request, blob);
   }
 }
@@ -525,29 +579,53 @@ function lane({request, preview}: Packet) {
     default: return "writes";
   }
 }
+// Local outbox changes must reach other tabs even while the server is
+// unreachable. A later network acknowledgement may update the same row.
+const changes = new Set<RequestData["op"]>([
+  "mkdir","upload","relocate","star","trash","pin","restore","cancel","retry","accept",
+  "editDocument","createDocument","restoreDocument","tagDocument","complete","setRole",
+  "removeLink","removeMember","grantService","runService","removeService","revokeService",
+]);
+let queued=0;
+let currentFile="";
+const staging=()=>event({type:"staging",count:queued,file:currentFile});
 let syncing: Promise<unknown> | undefined;
-const previews = new Map<number,AbortController>();
-scope.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
-  if ("cancelPreview" in data) {
-    // Abort this preview's fetch. Local writes finish before the next sink check.
-    previews.get(data.cancelPreview)?.abort();
-    return;
-  }
-  const controller = data.preview ? new AbortController() : undefined;
+connections.listen(ready,(client,data) => {
+  const {previews}=client;
+  const batch = data.request.op==="uploadBatch";
+  if (batch) { queued++; staging(); }
+  // A tab can disappear during a stream. Release its read lane even when
+  // a picker-backed destination is no longer consuming data.
+  const reading = data.preview || data.request.op==="read" || data.request.op==="getBlob";
+  const controller = reading ? new AbortController() : undefined;
   if (controller) previews.set(data.id,controller);
   const run = async () => {
     try {
       if (closing) throw new Error("Drive is locked.");
-      const value = data.request.op === "sync"
-        ? await (syncing ??= meter.check(() => handle(data)).finally(() => { syncing = undefined; }))
-        : await handle(data,controller?.signal);
-      send({id:data.id,value});
+      const {op}=data.request;
+      if (!client.joined && !["login","link","resume","attach","describe"].includes(op)) throw new Error("Sign in to open this drive.");
+      const value = op === "sync"
+        ? await (syncing ??= meter.check(() => handle(client,data)).finally(() => { syncing = undefined; }))
+        : await handle(client,data,controller?.signal);
+      if (profile && ["login","confirm","begin","wait","recover"].includes(op) && value?.phase==="ready") {
+        const {display,provider,emailUnverified}=profile;
+        active = {phase:value,display,provider,emailUnverified};
+      }
+      if (changes.has(op)) connections.notify({event:{type:"changed"}},client);
+      client.send({id:data.id,value});
     }
     catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      send({ id: data.id, error: message || "Drive operation failed.",
+      if (batch && client.closed) event({type:"alert",message});
+      client.send({ id: data.id, error: message || "Drive operation failed.",
         offline: err instanceof Error && err.name === "DriveOffline" });
     } finally {
+      if (batch) {
+        queued--;
+        currentFile="";
+        event({type:"progress",done:0,total:0});
+        staging();
+      }
       if (controller) {
         previews.delete(data.id);
         controller.abort(); // Settle the cancellation promise on success too.
@@ -557,4 +635,4 @@ scope.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
   const key = lane(data);
   if (key) lanes[key] = lanes[key].then(run,run);
   else void run();
-};
+},()=>scans.releaseSlots());

@@ -291,10 +291,7 @@ impl fsync_client::ScannedSource for Upload {
         Box::pin(async move {
             let invalid = || HostError::Other("Invalid file block".into());
             let block = fsync_chunk::chunker::SCAN_BLOCK;
-            let (key, module) = match keys {
-                Some(k) => (JsValue::from(bytes(k)), wasm_bindgen::module()),
-                None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
-            };
+            let key = keys.map_or(JsValue::UNDEFINED, |k| JsValue::from(bytes(k)));
             let raw = call(
                 "scanBlock",
                 args![
@@ -302,8 +299,7 @@ impl fsync_client::ScannedSource for Upload {
                     self.1 as f64,
                     block as u32,
                     (fsync_chunk::consts::WINDOW - 1) as u32,
-                    key,
-                    module
+                    key
                 ],
             )
             .await

@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { WorkerMessage } from "../src/types";
-import { credentials, diagnose, expect, register, test, type Instance } from "./fixtures";
+import { inspectWorker, credentials, diagnose, expect, register, test, type Instance } from "./fixtures";
 import { action, button, bytes, clearCache, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 
 const app = async (page: Page) => {
@@ -71,6 +71,7 @@ test("SQLite planner, SQL results, recovery of both names and export use the sam
 
 test("two disconnected profiles keep independent text, tag and vote edits and resolve competing names",async ({page,drive,browser})=>{
   diagnose(page);
+  await inspectWorker(page);
   await register(page,drive.setup,"quinn");
   const second=await browser.newPage({viewport:{width:1440,height:920}});
   const sentinels=["Dawn rendezvous","Evening rendezvous","CREATE TABLE stops","UPDATE stops SET","Bring waterproof boots."];
@@ -84,6 +85,7 @@ test("two disconnected profiles keep independent text, tag and vote edits and re
     await sample(page);
     await button(page,"Close").click();
     await sync(page);
+    await inspectWorker(second);
     await pair(page,second,drive.origin,"quinn");
     await Promise.all([sample(page,false),sample(second,false)]);
     await drive.stop();
@@ -211,6 +213,7 @@ async function enterSpace(page:Page, name:string) {
 
 test("offline SQLite survives cache eviction, reviews the schema and exports without chunk reads",async ({page,drive,context})=>{
   diagnose(page);
+  await inspectWorker(page);
   await register(page,drive.setup,"finley");
   await enterSpace(page,"Field research");
   await app(page);
@@ -524,6 +527,7 @@ test("verified history recovers a deleted offline edit as the writer saw it with
     await sample(page);
     await button(page,"Close").click();
     await sync(page);
+    await inspectWorker(phone);
     await pair(page,phone,drive.origin,"billie");
     await Promise.all([sample(page,false),sample(phone,false)]);
     await drive.stop();
@@ -650,6 +654,7 @@ test("an offline writer privately recovers drafts after a current-only invitatio
   const phone=await browser.newPage({viewport:{width:1440,height:920}});
   try {
     await grantTrip(page,guest,drive,"reader",async()=>{
+      await inspectWorker(phone);
       await pair(page,phone,drive.origin,"darwin");
       await sync(phone);
       await open(phone,"Excursions").click();
@@ -758,6 +763,7 @@ END;`);
 
 test("a database refresh during a click keeps the row editor and its confirmation in place",async ({page,drive})=>{
   // Hold one genuine refresh until the pointer is down on the row action.
+  await inspectWorker(page);
   await page.addInitScript(()=>{
     const Base=window.Worker;
     window.Worker=class extends Base {

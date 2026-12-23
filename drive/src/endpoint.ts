@@ -2,7 +2,7 @@
 // from an account name, browser storage, URL parameter, share link or discovery.
 function endpoint() {
   const raw = typeof document === "undefined"
-    ? (self as unknown as DedicatedWorkerGlobalScope).name
+    ? (self as unknown as DedicatedWorkerGlobalScope).name.split("#", 1)[0]
     : document.querySelector<HTMLMetaElement>('meta[name="sync-api"]')?.content;
   if (!raw) return location.origin;
   const url = new URL(raw);

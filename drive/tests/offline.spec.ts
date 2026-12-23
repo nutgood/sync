@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Page } from "@playwright/test";
-import { credentials, diagnose, expect, register, test } from "./fixtures";
+import { inspectWorker, credentials, diagnose, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, choose, clearCache, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 
 const saved = (page: Page, name: string) => open(page,name).locator('[aria-label="Available offline"]');
@@ -8,6 +8,7 @@ const inherited = (page: Page, name: string) => open(page,name).locator('[aria-l
 
 test("offline folder survives ordinary cache loss, reload and a disconnected download",async ({drive,page,context}) => {
   diagnose(page);
+  await inspectWorker(page);
   await register(page,drive.setup);
   const text = "Local copy check 7c2c0caf";
   const file = Buffer.concat([Buffer.from(text),randomBytes(1_400_000)]);
@@ -91,6 +92,7 @@ test("offline selections belong to one browser and include new files in My drive
 
 test("a pinned document reopens and accepts edits offline after a reload",async ({drive,page,context}) => {
   diagnose(page);
+  await inspectWorker(page);
   await register(page,drive.setup);
   const name = "Trail journal";
   const text = page.getByRole("textbox",{name:"Document text"});

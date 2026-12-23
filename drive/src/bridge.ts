@@ -1,3 +1,4 @@
+import { advertise, canShareTabs } from "./tabs";
 import { syncOrigin } from "./endpoint";
 import { writable } from "svelte/store";
 import { emptyTransfers } from "./transfers";
@@ -13,18 +14,44 @@ export class WorkerStartError extends Error {
   constructor() { super("Drive couldn’t start. Reload this page to get the current app."); }
 }
 
+// WebAssembly.Module can only be cloned inside the same agent cluster.
+// Compile once for all of the tab's scanners. The WASM asset is immutable.
+let scannerModule:Promise<WebAssembly.Module>|undefined;
+function compileScanner() {
+  return scannerModule ??= WebAssembly.compileStreaming(fetch(
+    new URL("./wasm/sync_bg.wasm",import.meta.url),{credentials:"omit",mode:"same-origin",redirect:"error"},
+  )).catch(err=>{scannerModule=undefined;throw err;});
+}
+
 export class Bridge {
   readonly transfers = writable(emptyTransfers());
-  private worker: Worker | null = null;
+  readonly tabs = writable(1);
+  private worker: Worker | MessagePort | null = null;
+  private host?: SharedWorker | Worker;
+  private id?: string;
+  private life = new AbortController();
+  private helpers = new Set<Worker>();
+  private latest = new Map<string, DriveEvent>();
   private failure: Error = new WorkerStartError();
   private next = 0;
   private pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
   private listeners = new Set<(event: DriveEvent) => void>();
 
-  constructor() {
-    try {
-      this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: syncOrigin });
-    } catch { return; }
+  constructor(options:{session?:string; viewer?:boolean}={}) {
+    // Links are isolated, including when opened by an authenticated user.
+    if (!options.viewer && canShareTabs()) {
+      const id = options.session ?? crypto.randomUUID();
+      try {
+        this.host = new SharedWorker(new URL("./worker.ts", import.meta.url), { type:"module", name:syncOrigin+"#"+id });
+        this.worker = this.host.port;
+        this.id = id;
+      } catch { /* Some private browsers disable shared workers. */ }
+    }
+    if (!this.worker) {
+      try {
+        this.worker = this.host = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: syncOrigin });
+      } catch { return; }
+    }
     // A tab can outlive the hashed worker or WASM bundle on the server.
     // Distinguish failed startup from a crash while a draft is open.
     let booted = false;
@@ -34,27 +61,86 @@ export class Bridge {
         if (!booted) this.stop(new WorkerStartError());
         return;
       }
+      if ("tabs" in data) { this.tabs.set(data.tabs); return; }
+      if ("storage" in data) {
+        const vault = new Worker(new URL("./keys.worker.ts",import.meta.url),{type:"module",name:syncOrigin});
+        vault.postMessage(data.storage,[data.storage]);
+        return;
+      }
+      if ("scan" in data) {
+        if (data.scan) this.startHelper(data.scan);
+        else this.stopHelpers();
+        return;
+      }
       if ("transfers" in data) {
         this.transfers.set(data.transfers);
         return;
       }
       if ("event" in data) {
-        this.listeners.forEach(fn => fn(data.event));
+        const e = data.event;
+        if (e.type==="status" || e.type==="staging" || e.type==="progress" || e.type==="downloadProgress") this.latest.set(e.type,e);
+        if (e.type === "paused" || e.type === "reauth") this.latest.set("paused",e);
+        if (e.type === "resumed") this.latest.delete("paused");
+        if (e.type === "fatal") this.latest.set("fatal",e);
+        this.listeners.forEach(fn => fn(e));
         return;
       }
       const waiter = this.pending.get(data.id);
       if (data.error) waiter?.reject(data.offline ? new OfflineError(data.error) : new Error(data.error));
       else waiter?.resolve(data.value);
     };
-    this.worker.onerror = () => {
+    this.host!.onerror = this.worker.onmessageerror = () => {
       if (!booted) { this.stop(new WorkerStartError()); return; }
       this.listeners.forEach(fn => fn({ type: "fatal", message: "The drive worker stopped unexpectedly." }));
       this.stop();
     };
   }
 
+  // Shared workers cannot create nested workers in every browser. Lend
+  // the engine a direct MessagePort to a scanner. The UI does not relay
+  // file slices or scanner keys, even when the tab showing progress changes.
+  private startHelper(port:MessagePort) {
+    const fail = () => { port.postMessage(null); port.close(); };
+    try {
+      const helper = new Worker(new URL("./scan.worker.ts",import.meta.url),{type:"module",name:"Drive file scanner"});
+      this.helpers.add(helper);
+      helper.onerror = e => { e.preventDefault(); fail(); };
+      helper.onmessage = async () => {
+        helper.onmessage = null;
+        try {
+          const module=await compileScanner();
+          if (this.helpers.has(helper)) helper.postMessage({port,module},[port]);
+        } catch { fail(); }
+      };
+    } catch { fail(); }
+  }
+
+  private stopHelpers() {
+    this.helpers.forEach(worker => worker.terminate());
+    this.helpers.clear();
+  }
+
+  static async describe(id:string) {
+    const bridge=new Bridge({session:id});
+    try { return {id,...await bridge.call("describe")}; }
+    finally { bridge.stop(); }
+  }
+
+  async publish() {
+    if (!this.id) return;
+    const lease = await advertise(this.id,this.life.signal);
+    this.worker?.postMessage({lease} satisfies WorkerMessage);
+  }
+
+  async handoff() {
+    const pass = await this.call("handoff");
+    if (pass && this.id) pass.session = this.id;
+    return pass;
+  }
+
   on(fn: (event: DriveEvent) => void) {
     this.listeners.add(fn);
+    for (const e of this.latest.values()) fn(e);
     return () => { this.listeners.delete(fn); };
   }
 
@@ -89,8 +175,15 @@ export class Bridge {
   stop(reason = new Error("Drive is locked.")) {
     if (!this.worker) return;
     this.failure = reason;
-    this.worker.terminate();
+    this.life.abort();
+    if ("terminate" in this.worker) this.worker.terminate();
+    else {
+      this.worker.postMessage({detach:true} satisfies WorkerMessage);
+      this.worker.close();
+    }
+    this.stopHelpers();
     this.worker = null;
+    this.host = undefined;
     this.listeners.clear();
     for (const job of this.pending.values()) job.reject(reason);
     this.pending.clear();

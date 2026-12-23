@@ -92,6 +92,14 @@ export const test = base.extend<{ drive: Instance }>({
 });
 export { expect };
 
+// Playwright's request routing, offline emulation and page.workers() do
+// not consistently cover SharedWorker traffic. Only fault injection and
+// instrumentation tests select the dedicated-worker compatibility path.
+// tabs.spec.ts exercises real shared sessions, including a host outage.
+export async function inspectWorker(page:Page) {
+  await page.addInitScript(()=>Object.defineProperty(window,"SharedWorker",{value:undefined,configurable:true}));
+}
+
 export function diagnose(page: Page) {
   page.on("pageerror", err => console.error("Browser error", err.message));
   page.on("console", msg => {

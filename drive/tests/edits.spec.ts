@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { expect, register, test } from "./fixtures";
+import { inspectWorker, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 
 test("retrying a nested upload merges folders, skips duplicates and never crosses a mount",async ({drive,page},info) => {
@@ -78,6 +78,7 @@ test("a dirty editor survives Escape and asks before discarding",async ({drive,p
 });
 
 test("a slow upload leaves navigation and pending file export responsive",async ({drive,page,context}) => {
+  await inspectWorker(page);
   await register(page,drive.setup,"kai");
   await newFolder(page,"Other folder");
   await sync(page);
@@ -153,6 +154,7 @@ test("Back while creating a file or folder cannot redirect the write",async ({dr
 });
 
 test("a worker failure locks the replica but the current draft can be rescued",async ({drive,page}) => {
+  await inspectWorker(page);
   // Simulate a fatal dedicated-worker error with a real editor and account.
   await page.addInitScript(() => {
     const NativeWorker = window.Worker;

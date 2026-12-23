@@ -6,15 +6,16 @@
   import {
     ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Download, FilePenLine,
     FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LogOut, MailOpen,
-    Menu as Burger, MonitorSmartphone, RefreshCw, RotateCcw, Search, Share2, Star, StarOff, Trash2, Upload, X,
+    Menu as Burger, UserRoundPlus, MonitorSmartphone, RefreshCw, RotateCcw, Search, Share2, Star, StarOff, Trash2, Upload, X,
   } from "@lucide/svelte";
+  import { canShareTabs } from "./tabs";
   import { message } from "./bridge";
   import { short } from "./common";
   import { download, downloadZip, samples } from "./content";
   import { DriveState } from "./drive-state.svelte";
   import { anchor, type MenuAnchor, type Order } from "./library";
   import type { Session } from "./session";
-  import { fromDrop, fromPicker, isAdmin, itemKey, reference, restoreItem, target, titles, upload, writable, type UploadFile } from "./model";
+  import { fromDrop, fromPicker, isAdmin, itemKey, reference, restoreItem, target, titles, writable, type UploadFile } from "./model";
   import { ROOT, type Folder, type Item, type OfflineDatabase } from "./types";
   import Details from "./Details.svelte";
   import AppData from "./database/AppData.svelte";
@@ -88,8 +89,9 @@
   let menu = $state.raw<Popover>();
   let toast = $state("");
   let job = $state("");
-  let preparing = $state("");
-  let queued = $state(0);
+  let localQueues = $state(0);
+  let gathering = $state(0);
+  const queued = $derived(Math.max(localQueues,drive.staging.count));
   let saving = $state(false);
   let skipped = $state.raw<string[]>([]);
   let grid = $state(true);
@@ -107,6 +109,7 @@
   const picked = $derived(files?.filter(f => selected.has(itemKey(f))) ?? []);
   const allEditable = $derived(picked.every(canManage));
   const transfers = bridge.transfers;
+  const tabs = bridge.tabs;
   const statusMessage = $derived(syncSummary(status, drive.paused, $transfers));
 
   function show(value: Dialog) {
@@ -193,28 +196,32 @@
       drive.error = "";
       drive.progress = {done:0,total:0};
     }
-    queued++;
+    localQueues++;
+    gathering++;
+    // Send each entire selection before waiting for the previous upload.
+    // The shared worker owns the files if this tab closes mid-batch.
     batches = batches.then(async () => {
+      const result = await selection;
+      gathering--;
+      void submit(result);
+    });
+    async function submit(result:Awaited<typeof selection>) {
       try {
-        const result = await selection;
         if ("error" in result) throw result.error;
         const batchFiles = result.files;
         if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
-        const errors = await upload(bridge,destination,batchFiles,(file,i) => {
-          preparing = batchFiles.length > 1 ? (i+1) + " of " + batchFiles.length + " · " + file.name : file.name;
-          drive.progress = {done:0,total:file.size};
-        },update);
+        const errors = await bridge.call("uploadBatch",{
+          destination,files:batchFiles,replace:update,
+        });
         if (errors.length) skipped = [...skipped,...errors];
         else success(update ? "New version saved locally" : batchFiles.length === 1 ? "File saved locally" : batchFiles.length + " files saved locally");
       } catch (err) {
         drive.error = message(err);
       } finally {
-        queued--;
-        preparing = "";
-        drive.progress = {done:0,total:0};
+        localQueues--;
         drive.changed();
       }
-    });
+    }
   }
   function pick(input: HTMLInputElement, file?: Item) {
     const files = fromPicker(input.files);
@@ -278,7 +285,7 @@
   }
 </script>
 
-<svelte:window onkeydown={key} onbeforeunload={e => {if (job || queued || status?.pending) { e.preventDefault(); e.returnValue = true; }}}
+<svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || ($tabs===1 && (queued || status?.pending))) { e.preventDefault(); e.returnValue = true; }}}
   ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
   ondragover={e => {e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canWrite && !job && !dialog ? "copy" : "none";}}
   ondrop={drop}/>
@@ -487,7 +494,11 @@
               <small>Verify your address in <bdi>{session.provider}</bdi> to receive email invitations.</small>
             {/if}
             <small>{short(account)}</small>
+            {#if $tabs>1}<small>Signing out locks all {$tabs} tabs for this account.</small>{/if}
           </div>
+          {#if canShareTabs()}
+            <Option icon={UserRoundPlus} action={()=>{window.open("/?signin","_blank","noopener,noreferrer");}}>Use another account</Option>
+          {/if}
           <Option icon={MonitorSmartphone} action={() => show({kind:"devices"})}>Devices</Option>
           <Option icon={Bot} action={() => show({kind:"machines"})}>Service accounts</Option>
           <Option icon={Cloud} action={() => show({kind:"sync"})}>Sync details</Option>
@@ -537,7 +548,7 @@
         history={viewer ? undefined : () => {if (dialog?.kind === "preview") show({kind:"versions",file:dialog.file});}}/>
     {/if}
     {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
-    <TransferTray {job} file={preparing} {queued} {saving} progress={drive.progress}
+    <TransferTray {job} file={drive.staging.file} {queued} {saving} progress={drive.progress}
       download={drive.downloadProgress} {status} traffic={$transfers} paused={drive.paused}
       details={!viewer && syncSpace && !dialog ? () => show({kind:"sync"}) : undefined}/>
     {#if !job && !queued && toast}

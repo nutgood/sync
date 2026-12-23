@@ -1,5 +1,5 @@
 import { add, button, dialog, field, open, pair, screenshot } from "./actions";
-import { diagnose, expect, register, test } from "./fixtures";
+import { inspectWorker, diagnose, expect, register, test } from "./fixtures";
 
 test("file views publish encrypted indexes, verify on a paired device and refresh on edits", async ({ drive, page, browser }) => {
   diagnose(page);
@@ -80,6 +80,7 @@ test("a view cursor pages through more than 32 documents in local and published 
 test("a background index refresh leaves filters active and cannot overwrite a newer selection", async ({drive,page}) => {
   // Hold only the reply to a real background read. The next filter query
   // must complete even if the old snapshot arrives after it.
+  await inspectWorker(page);
   await page.addInitScript(() => {
     const Base = window.Worker;
     window.Worker = class extends Base {
