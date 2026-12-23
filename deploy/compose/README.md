@@ -77,6 +77,10 @@ docker compose up -d --wait
 
 For a private CA use `init admin-oidc-ca` and `FSYNC_ADMIN_OIDC_CA_FILE=/run/sync/admin/admin-oidc-ca`. To share the Drive provider instead, register both callback URLs and set only `FSYNC_ADMIN_OIDC_USE_DRIVE=true` and the [operator allowlist](../../docs/admin.md#operator-sign-in-with-openid-connect). Once you have tested a separate sign-in, set `FSYNC_ADMIN_DISABLE_KEY=true` and run `docker compose up -d --wait` to require OIDC. The existing key stays on the operator volume for recovery. To restore access, remove that flag, fix or remove the admin OIDC settings and recreate the service.
 
+## Optional deployment profiles
+
+Run [the API and Drive on separate origins](../../docs/browser-apps.md) with `-f deploy/compose/split.yaml`. Use a [PostgreSQL and NFS deployment](../../docs/nfs.md) with the additional `-f deploy/compose/nfs.yaml` file. For backups and restores export `SYNC_COMPOSE_SPLIT=true` when using the split profile and `SYNC_NFS_VOLUME` when using NFS. Always use the same Compose project name.
+
 ## Data and credentials
 
 | Volume | Contents | Mounted by |

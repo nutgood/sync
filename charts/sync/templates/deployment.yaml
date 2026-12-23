@@ -105,6 +105,10 @@ spec:
           env:
             - name: DRIVE_PUBLIC_URL
               value: {{ $v.publicUrl | quote }}
+            {{- if $v.persistence.requireNfs }}
+            - name: FSYNC_REQUIRE_NFS
+              value: "true"
+            {{- end }}
             - name: DRIVE_TRUST_PROXY
               value: {{ $v.trustProxy | quote }}
             {{- if and $admin.enabled $admin.publicUrl }}

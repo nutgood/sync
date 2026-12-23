@@ -1442,6 +1442,7 @@ dependencies = [
  "r2d2_postgres",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_bytes",

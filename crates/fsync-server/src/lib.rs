@@ -258,6 +258,10 @@ pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreErro
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || -> Result<Arc<dyn MetaStore>, StoreError> {
         cfg.database.validate()?;
+        store::check_mount(&cfg.data_dir, cfg.database.enabled(), cfg.require_nfs)?;
+        if cfg.require_nfs {
+            store::check_mount(&cfg.blobs_dir(), true, true)?;
+        }
         if cfg.database.enabled() {
             let db = PostgresStore::open(&cfg.database)?;
             store::volume::attach(&cfg, &db, false)?;

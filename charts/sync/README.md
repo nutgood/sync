@@ -103,6 +103,8 @@ For a shared Drive client, set `admin.oidc.useDrive: true` and remove the admin 
 
 ## Configure storage
 
+For an existing NAS, see [PostgreSQL and NFS](../../docs/nfs.md). Set `persistence.requireNfs: true` to reject an unmounted directory on startup. The NFS export and the PostgreSQL storage must be separate.
+
 The default cluster uses the operator's `-rw` service, the application role `sync`, its generated password and the public CA certificate. The chart rejects non-TLS network connections to this database. The server verifies the database hostname and certificate and waits up to four minutes for a writable connection on startup.
 
 With three or more database instances the default requires one synchronous standby and enables failover quorum. Losing the required quorum can stop writes. `database.cnpg.synchronous: preferred` allows writes when synchronous standbys are unavailable. Set it to `"off"` for asynchronous replication. With one or two instances the chart omits synchronous replication. See [replication and failure modes](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/docs/src/replication.md). Spread database instances over independent failure domains and provision storage for WAL and growth.

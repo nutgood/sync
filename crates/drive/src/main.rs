@@ -33,6 +33,9 @@ struct Cli {
     /// Directory for local accounts, encrypted objects and Sync metadata.
     #[arg(long, global = true, default_value = "./drive-data")]
     data: PathBuf,
+    /// Require a Linux NFS mount with PostgreSQL metadata. Never fall back to local disk.
+    #[arg(long, global = true, env = "FSYNC_REQUIRE_NFS")]
+    require_nfs: bool,
     /// Serve the Sync API and optionally the admin console, without Drive pages.
     #[arg(long, env = "FSYNC_API_ONLY")]
     api_only: bool,
@@ -101,6 +104,7 @@ fn config(cli: &Cli, listen: SocketAddr) -> Result<Config, Failure> {
     let mut cfg = Config {
         listen,
         data_dir: cli.data.clone(),
+        require_nfs: cli.require_nfs,
         public_url: cli
             .api_url
             .clone()
@@ -203,9 +207,10 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     if let Some(Command::Healthcheck { connect }) = cli.command {
         return health::check(connect.unwrap_or_else(|| cli.listen.to_string())).await;
     }
-    create_data(&cli.data)?;
     let mut database = fsync_server::store::DatabaseConfig::default();
     database.apply_env(|k| std::env::var(k).ok())?;
+    fsync_server::store::check_mount(&cli.data, database.enabled(), cli.require_nfs)?;
+    create_data(&cli.data)?;
     if cli.wait_for_database > 0 {
         database
             .wait_for_primary(std::time::Duration::from_secs(cli.wait_for_database.into()))
@@ -216,6 +221,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         lock.try_lock().map_err(|_| "Stop Drive before migrating")?;
         fsync_server::store::migrate_postgres(&Config {
             data_dir: cli.data,
+            require_nfs: cli.require_nfs,
             database,
             ..Config::default()
         })
@@ -228,6 +234,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     if cli.command.is_some() {
         let meta = fsync_server::open_metadata(&Config {
             data_dir: cli.data.clone(),
+            require_nfs: cli.require_nfs,
             database,
             ..Config::default()
         })

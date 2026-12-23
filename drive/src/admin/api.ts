@@ -42,6 +42,7 @@ export interface Host {
   adminLogin:{key:boolean;oidc:{name:string;issuer:string;subjects:number;groups:number}|null};
   login:import("../oidc").LoginOptions;
   apps:{origin:string;clientId:string;callback:string}[];
+  requireNfs:boolean;
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
   workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
 }

@@ -222,6 +222,7 @@
       "additionalProperties": false,
       "required": ["size", "accessModes", "retain"],
       "properties": {
+        "requireNfs": { "type": "boolean" },
         "existingClaim": { "$ref": "#/definitions/name" },
         "size": { "$ref": "#/definitions/size" },
         "storageClass": { "$ref": "#/definitions/name" },

@@ -19,6 +19,12 @@ stack() {
     if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
         set -- --project-name "$COMPOSE_PROJECT_NAME" "$@"
     fi
+    if [ -n "${SYNC_NFS_VOLUME:-}" ]; then
+        set -- -f "$root/deploy/compose/nfs.yaml" "$@"
+    fi
+    if [ "${SYNC_COMPOSE_SPLIT:-false}" = true ]; then
+        set -- -f "$root/deploy/compose/split.yaml" "$@"
+    fi
     docker compose -f "$root/compose.yaml" "$@"
 }
 db() {

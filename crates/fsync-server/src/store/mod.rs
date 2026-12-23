@@ -10,7 +10,7 @@ pub mod postgres;
 pub mod sqlite;
 pub mod tables;
 pub(crate) mod volume;
-pub use volume::migrate_postgres;
+pub use volume::{check_mount, migrate_postgres, verify_volume};
 
 use std::ops::Bound;
 use std::sync::Arc;

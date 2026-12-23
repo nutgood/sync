@@ -47,6 +47,8 @@ pub struct Config {
     /// Discovery `api`; signed into sessions; stored without trailing slash.
     pub public_url: String,
     pub data_dir: PathBuf,
+    /// Refuse to start on an unmounted local directory in NFS deployments.
+    pub require_nfs: bool,
     pub database: crate::store::DatabaseConfig,
     pub session: SessionConfig,
     pub oidc: OidcConfig,
@@ -69,6 +71,7 @@ impl Default for Config {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             public_url: "http://127.0.0.1:8080".into(),
             data_dir: PathBuf::from("./data"),
+            require_nfs: false,
             database: Default::default(),
             session: SessionConfig::default(),
             oidc: OidcConfig::default(),

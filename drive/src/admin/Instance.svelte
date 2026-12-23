@@ -72,7 +72,7 @@
     {#if volume}
       <div class="measure">
         <div class="op-number">{binarySize(volume.available)} <span>available</span></div>
-        <p>{binarySize(volume.total)} total capacity on the file system</p>
+        <p>{binarySize(volume.total)} total capacity on the {host.requireNfs?"NFS export":"file system"}</p>
         <progress aria-label="Space available to Drive" value={volume.available} max={volume.total}></progress>
       </div>
       <dl class="op-details">

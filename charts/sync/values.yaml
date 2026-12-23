@@ -93,6 +93,8 @@ database:
 
 # One Drive pod owns this volume. Recreate deployment strategy is intentional.
 persistence:
+  # Fail startup if the data path is not on Linux NFS. Requires PostgreSQL.
+  requireNfs: false
   existingClaim: ""
   size: 100Gi
   storageClass: ""

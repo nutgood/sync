@@ -1,0 +1,17 @@
+# Use a pre-provisioned NFS volume. The metadata database keeps its own
+# local PostgreSQL volume. Never expose the NFS service to public clients.
+services:
+  drive:
+    environment:
+      FSYNC_REQUIRE_NFS: "true"
+    volumes:
+      - type: volume
+        source: objects
+        target: /app/drive-data
+        volume:
+          nocopy: true
+
+volumes:
+  objects:
+    external: true
+    name: ${SYNC_NFS_VOLUME:?Set SYNC_NFS_VOLUME to the name of the existing Docker NFS volume}

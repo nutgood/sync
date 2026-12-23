@@ -69,6 +69,10 @@ reject 'kind: PersistentVolumeClaim'
 reject 'FSYNC_DATABASE'
 reject 'FSYNC_ADMIN'
 accept 'claimName: "drive-data"'
+render --set persistence.requireNfs=true --set persistence.existingClaim=sync-objects
+accept 'FSYNC_REQUIRE_NFS'
+accept 'claimName: "sync-objects"'
+invalid --set persistence.requireNfs=true --set database.mode=sqlite
 render --set maintenance=true
 accept 'name: maintenance'
 accept 'sync-serving: "false"'

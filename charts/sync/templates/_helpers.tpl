@@ -85,6 +85,9 @@ seccompProfile:
 {{- if hasKey $v.persistence.annotations "helm.sh/resource-policy" -}}
 {{ fail "Use persistence.retain to control volume retention" }}
 {{- end -}}
+{{- if and $v.persistence.requireNfs (eq $v.database.mode "sqlite") -}}
+{{ fail "NFS requires PostgreSQL metadata" }}
+{{- end -}}
 {{- $a := $v.admin.oidc -}}
 {{- if and $v.admin.enabled (not (or $v.admin.keyLogin $a.enabled)) -}}
 {{ fail "Enable an administrator key or admin OIDC, or set admin.enabled=false" }}

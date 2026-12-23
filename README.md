@@ -39,6 +39,7 @@ For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions C
 
 The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md).
 
+- [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
 - [Run Drive separately from the Sync API](docs/browser-apps.md) and register additional browser clients.
 - [Manage users and namespaces](docs/admin.md) in Sync admin. Sign in using [operator OIDC](docs/admin.md#operator-sign-in-with-openid-connect) or a private key. Inspect storage and access, adjust quotas and revoke sessions.
 - [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native clients. New users need an invitation by default.
