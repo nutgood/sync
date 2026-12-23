@@ -322,6 +322,28 @@ pub trait ReadTx {
         limit: usize,
         dir: Dir,
     ) -> Result<Rows, StoreError>;
+    /// An ordered map page bounded by both rows and encoded value bytes.
+    /// Always include the first row, even when it exceeds the budget. A
+    /// short page can mean the byte limit was reached. Resume after its
+    /// last key until the scan returns an empty page.
+    fn scan_capped(
+        &mut self,
+        t: Table,
+        r: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+        bytes: usize,
+    ) -> Result<Rows, StoreError> {
+        let mut total = 0usize;
+        let mut page = self.scan(t, r, limit, dir)?;
+        if let Some(i) = page.iter().position(|(_, v)| {
+            total = total.saturating_add(v.len());
+            total > bytes
+        }) {
+            page.truncate(i.max(1));
+        }
+        Ok(page)
+    }
     /// Counter tables: 0 when absent.
     fn counter(&mut self, t: Table, key: &[u8]) -> Result<i64, StoreError>;
     /// Ordered scan of a Counter table, at most `limit` (1..=10_000) rows.
@@ -578,6 +600,17 @@ impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
         dir: Dir,
     ) -> Result<Rows, StoreError> {
         let res = self.inner.scan(t, r, limit, dir);
+        self.see(res)
+    }
+    fn scan_capped(
+        &mut self,
+        t: Table,
+        r: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+        bytes: usize,
+    ) -> Result<Rows, StoreError> {
+        let res = self.inner.scan_capped(t, r, limit, dir, bytes);
         self.see(res)
     }
     fn counter(&mut self, t: Table, key: &[u8]) -> Result<i64, StoreError> {

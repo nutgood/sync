@@ -970,7 +970,13 @@ impl Conn {
                     let r = KeyRange::prefix(&prefix, &mut buf)
                         .with_start(std::ops::Bound::Included(from.as_slice()));
                     let mut size = 0usize;
-                    for (k, row) in tables::keyring::T.scan(tx, r, KEYRING_PER_MESSAGE, Dir::Asc)? {
+                    for (k, row) in tables::keyring::T.scan_capped(
+                        tx,
+                        r,
+                        KEYRING_PER_MESSAGE,
+                        Dir::Asc,
+                        KEYRING_MAX_BYTES,
+                    )? {
                         if !entries.is_empty() && size + row.entry.len() > KEYRING_MAX_BYTES {
                             break;
                         }
@@ -991,7 +997,13 @@ impl Conn {
                     let r = KeyRange::prefix(&prefix, &mut buf)
                         .with_start(std::ops::Bound::Included(from.as_slice()));
                     let mut size = 0usize;
-                    for (k, row) in tables::log::T.scan(tx, r, BATCHES_PER_MESSAGE, Dir::Asc)? {
+                    for (k, row) in tables::log::T.scan_capped(
+                        tx,
+                        r,
+                        BATCHES_PER_MESSAGE,
+                        Dir::Asc,
+                        BATCHES_MAX_BYTES,
+                    )? {
                         if !records.is_empty() && size + row.batch.len() > BATCHES_MAX_BYTES {
                             break;
                         }
@@ -1147,7 +1159,13 @@ impl Conn {
                     .with_end(Included(&end));
                 let mut entries = Vec::new();
                 let mut size = 0;
-                for (k, row) in tables::keyring::T.scan(tx, range, KEYRING_PER_MESSAGE, Dir::Asc)? {
+                for (k, row) in tables::keyring::T.scan_capped(
+                    tx,
+                    range,
+                    KEYRING_PER_MESSAGE,
+                    Dir::Asc,
+                    KEYRING_MAX_BYTES,
+                )? {
                     if tables::keyring::decode_key(&k)?.n != first + entries.len() as u32 {
                         return Err(ApiError::internal("missing keyring entry"));
                     }

@@ -223,7 +223,7 @@ fn copy_rows(src: &mut dyn ReadTx, dst: &mut dyn WriteTx) -> Result<(), StoreErr
             let range = last.as_deref().map_or_else(KeyRange::all, KeyRange::after);
             match t.kind() {
                 TableKind::Map => {
-                    let rows = src.scan(t, range, 32, Dir::Asc)?;
+                    let rows = src.scan_capped(t, range, 512, Dir::Asc, 16 << 20)?;
                     if rows.is_empty() {
                         break;
                     }

@@ -233,21 +233,27 @@ fn purge_step(
         Phase::History => {
             // Log batches and keyring entries can be large. Bound how many
             // encoded payloads are resident at once.
-            const RECORDS: usize = 8;
-            let logs =
-                tables::log::T.scan(tx, KeyRange::prefix(&p, &mut buf), RECORDS, Dir::Asc)?;
+            const BYTES: usize = 16 << 20;
+            let logs = tables::log::T.scan_capped(
+                tx,
+                KeyRange::prefix(&p, &mut buf),
+                BATCH,
+                Dir::Asc,
+                BYTES,
+            )?;
             let mut bytes = 0u64;
             let mut n = logs.len();
             for (k, row) in logs {
                 bytes = bytes.saturating_add(row.batch.len() as u64);
                 tx.delete(Table::Log, &k)?;
             }
-            if n < RECORDS {
-                let keys = tables::keyring::T.scan(
+            if n == 0 {
+                let keys = tables::keyring::T.scan_capped(
                     tx,
                     KeyRange::prefix(&p, &mut buf),
-                    RECORDS - n,
+                    BATCH,
                     Dir::Asc,
+                    BYTES,
                 )?;
                 n += keys.len();
                 for (k, row) in keys {
@@ -261,7 +267,10 @@ fn purge_step(
                 &tables::ns_used::key(&owner, &space.namespace),
                 bytes,
             )?;
-            (n, RECORDS, Phase::Members)
+            if n > 0 {
+                return Ok((n as u64, Some(phase)));
+            }
+            (0, BATCH, Phase::Members)
         }
         Phase::Members => {
             let rows = scan_prefix(tx, Table::Member, &p, GROUP)?;

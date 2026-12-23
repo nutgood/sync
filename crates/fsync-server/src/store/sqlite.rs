@@ -456,6 +456,7 @@ impl<'c> SqlTx<'c> {
         r: KeyRange<'_>,
         limit: usize,
         dir: Dir,
+        budget: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, V)>, StoreError> {
         check_limit(limit)?;
         let limit = i64::try_from(limit).map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -475,12 +476,25 @@ impl<'c> SqlTx<'c> {
         let mut st = self.conn.prepare_cached(&sql).map_err(map_err)?;
         let mut p: Vec<&dyn ToSql> = params.iter().map(|b| b as &dyn ToSql).collect();
         p.push(&limit);
-        let rows = st
-            .query_map(p.as_slice(), |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, V>(1)?))
-            })
-            .map_err(map_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(map_err)
+        let mut rows = st.query(p.as_slice()).map_err(map_err)?;
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        while let Some(row) = rows.next().map_err(map_err)? {
+            if let Some(cap) = budget {
+                let len = row
+                    .get_ref(1)
+                    .map_err(map_err)?
+                    .as_blob()
+                    .map_err(|e| StoreError::Backend(e.to_string()))?
+                    .len();
+                used = used.saturating_add(len);
+                if used > cap && !out.is_empty() {
+                    break;
+                }
+            }
+            out.push((row.get(0).map_err(map_err)?, row.get(1).map_err(map_err)?));
+        }
+        Ok(out)
     }
 
     fn put_inner(&self, t: Table, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
@@ -562,8 +576,21 @@ impl ReadTx for SqlTx<'_> {
         limit: usize,
         dir: Dir,
     ) -> Result<Rows, StoreError> {
-        let res =
-            require_kind(t, TableKind::Map).and_then(|_| self.scan_inner(t, "v", r, limit, dir));
+        let res = require_kind(t, TableKind::Map)
+            .and_then(|_| self.scan_inner(t, "v", r, limit, dir, None));
+        self.track(res)
+    }
+
+    fn scan_capped(
+        &mut self,
+        t: Table,
+        r: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+        bytes: usize,
+    ) -> Result<Rows, StoreError> {
+        let res = require_kind(t, TableKind::Map)
+            .and_then(|_| self.scan_inner(t, "v", r, limit, dir, Some(bytes)));
         self.track(res)
     }
 
@@ -580,7 +607,7 @@ impl ReadTx for SqlTx<'_> {
         dir: Dir,
     ) -> Result<CounterRows, StoreError> {
         let res = require_kind(t, TableKind::Counter)
-            .and_then(|_| self.scan_inner(t, "n", r, limit, dir));
+            .and_then(|_| self.scan_inner(t, "n", r, limit, dir, None));
         self.track(res)
     }
 }

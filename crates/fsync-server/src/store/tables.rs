@@ -129,6 +129,21 @@ impl<V: Serialize + DeserializeOwned> MapTable<V> {
             .collect()
     }
 
+    /// See [`ReadTx::scan_capped`]. A short page may have hit the byte limit.
+    pub fn scan_capped(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        r: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+        bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, V)>, StoreError> {
+        tx.scan_capped(self.table, r, limit, dir, bytes)?
+            .into_iter()
+            .map(|(k, v)| Ok((k, decode_row(self.table, &v)?)))
+            .collect()
+    }
+
     /// Keys only (values are not decoded).
     pub fn scan_keys(
         &self,

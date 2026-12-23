@@ -437,3 +437,61 @@ async fn prefetched_rows_observe_updates_ranges_rollback_and_absence() -> Result
     })
     .await
 }
+
+async fn capped_pages(db: Arc<dyn MetaStore>) -> Result<(), StoreError> {
+    const PREFIX: &[u8] = b"sized-pages/";
+    let row = |n| [PREFIX, &[n]].concat();
+    run_write::<_, StoreError, _>(db.clone(), move |tx| {
+        for (n, len) in [3, 2, 1_000_000, 0, 4].into_iter().enumerate() {
+            tx.put(MAP, &row(n as u8), &vec![n as u8; len])?;
+        }
+        let mut top = Vec::new();
+        let range = KeyRange::prefix(PREFIX, &mut top);
+        let head = tx.scan_capped(MAP, range, 10, Dir::Asc, 5)?;
+        assert_eq!(head.len(), 2);
+        assert_eq!(head.last().unwrap().0, row(1));
+        let tail = tx.scan_capped(MAP, range, 10, Dir::Desc, 4)?;
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail.last().unwrap().0, row(3));
+        Ok(())
+    })
+    .await?;
+    run_read::<_, StoreError, _>(db, move |tx| {
+        let mut top = Vec::new();
+        let range = KeyRange::prefix(PREFIX, &mut top);
+        let mut after: Option<Vec<u8>> = None;
+        let mut sizes = Vec::new();
+        loop {
+            let r = if let Some(k) = &after {
+                range.with_start(Bound::Excluded(k))
+            } else {
+                range
+            };
+            let page = tx.scan_capped(MAP, r, 20, Dir::Asc, 5)?;
+            let Some((k, _)) = page.last() else { break };
+            sizes.push(page.len());
+            after = Some(k.clone());
+        }
+        assert_eq!(sizes, [2, 1, 2]);
+        assert_eq!(tx.scan_capped(MAP, range, 10, Dir::Asc, 0)?.len(), 1);
+        assert_eq!(
+            tx.scan_capped(MAP, range, 1, Dir::Desc, usize::MAX)?.len(),
+            1
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_caps_payloads_before_decoding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = fsync_server::store::SqliteStore::open(tmp.path().join("pages")).unwrap();
+    capped_pages(Arc::new(db)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_caps_payloads_before_decoding() {
+    capped_pages(open().await).await.unwrap();
+}

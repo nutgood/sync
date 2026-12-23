@@ -187,7 +187,13 @@ fn read_keyring_capped(
             None => r,
         };
         let want = (KEYRING_PAGE - taken).min(256);
-        let rows = tables::keyring::T.scan(tx, rr, want, Dir::Asc)?;
+        let rows = tables::keyring::T.scan_capped(
+            tx,
+            rr,
+            want,
+            Dir::Asc,
+            KEYRING_MAX_RESPONSE.saturating_sub(out.len()),
+        )?;
         let n = rows.len();
         for (k, row) in rows {
             if !out.is_empty() && out.len() + row.entry.len() > KEYRING_MAX_RESPONSE {
@@ -223,7 +229,13 @@ fn read_records(
             None => r.with_start(std::ops::Bound::Included(from.as_slice())),
         };
         let want = (limit - out.len()).min(1000);
-        let rows = tables::log::T.scan(tx, r, want, Dir::Asc)?;
+        let rows = tables::log::T.scan_capped(
+            tx,
+            r,
+            want,
+            Dir::Asc,
+            LOG_MAX_RESPONSE.saturating_sub(size),
+        )?;
         let n = rows.len();
         for (k, row) in rows {
             let seq = tables::log::decode_key(&k)?.seq;

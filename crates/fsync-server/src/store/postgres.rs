@@ -573,6 +573,7 @@ impl PgTx<'_> {
         limit: usize,
         dir: Dir,
         kind: TableKind,
+        budget: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, T)>> {
         self.op(Access::Range(t, range, false), |tx, pending| {
             pending.flush(tx)?;
@@ -591,10 +592,27 @@ impl PgTx<'_> {
             }
             let limit = limit as i64;
             args.push(&limit);
-            let sql = format!(
+            let page = format!(
                 "SELECT k,{column} FROM {predicate} ORDER BY k {order} LIMIT ${}",
                 args.len()
             );
+            // Bound the ordered candidate set before the window. The
+            // database filters out excess payloads before network I/O.
+            let cap;
+            let sql = if let Some(bytes) = budget {
+                cap = i64::try_from(bytes).unwrap_or(i64::MAX);
+                args.push(&cap);
+                format!(
+                    "SELECT k, v FROM (
+                    SELECT k, v, sum(octet_length(v)) OVER w AS used, row_number() OVER w AS i
+                    FROM ({page}) AS page
+                    WINDOW w AS (ORDER BY k {order} ROWS UNBOUNDED PRECEDING)
+                ) AS sized WHERE i=1 OR used<=${} ORDER BY k {order}",
+                    args.len()
+                )
+            } else {
+                page
+            };
             tx.query(&sql, &args)?
                 .iter()
                 .map(|row| {
@@ -638,7 +656,17 @@ impl ReadTx for PgTx<'_> {
         })
     }
     fn scan(&mut self, t: Table, r: KeyRange<'_>, limit: usize, dir: Dir) -> Result<Rows> {
-        self.range(t, r, limit, dir, TableKind::Map)
+        self.range(t, r, limit, dir, TableKind::Map, None)
+    }
+    fn scan_capped(
+        &mut self,
+        t: Table,
+        r: KeyRange<'_>,
+        limit: usize,
+        dir: Dir,
+        bytes: usize,
+    ) -> Result<Rows> {
+        self.range(t, r, limit, dir, TableKind::Map, Some(bytes))
     }
     fn counter(&mut self, t: Table, key: &[u8]) -> Result<i64> {
         self.op(Access::Key(t, key, false), |tx, pending| {
@@ -653,7 +681,7 @@ impl ReadTx for PgTx<'_> {
         limit: usize,
         dir: Dir,
     ) -> Result<CounterRows> {
-        self.range(t, r, limit, dir, TableKind::Counter)
+        self.range(t, r, limit, dir, TableKind::Counter, None)
     }
 }
 

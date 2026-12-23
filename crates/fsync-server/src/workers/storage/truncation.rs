@@ -129,7 +129,7 @@ pub fn truncate_step(
     }
     let start = tables::log::prefix1(space_id);
     let end = tables::log::key(space_id, t);
-    let rows = tables::log::T.scan(
+    let rows = tables::log::T.scan_capped(
         tx,
         KeyRange::new(
             std::ops::Bound::Included(start.as_slice()),
@@ -137,6 +137,7 @@ pub fn truncate_step(
         ),
         BATCH,
         Dir::Asc,
+        16 << 20,
     )?;
     let mut last = None;
     for (k, row) in &rows {
@@ -166,7 +167,8 @@ pub fn truncate_step(
         tx.delete(crate::store::Table::Log, k)?;
         last = Some(seq);
     }
-    let more = rows.len() == BATCH;
+    // A byte-capped page may be short even though older records remain.
+    let more = last.is_some_and(|seq| seq < t);
     let new_oldest = if more {
         last.map_or(head.oldest_seq, |s| s.saturating_add(1))
     } else {
