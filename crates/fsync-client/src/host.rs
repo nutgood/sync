@@ -524,7 +524,7 @@ impl Host {
 
     /// Maximum in-flight groups for a stream. Each group is up to 8 MiB
     /// of ciphertext, plus transport buffers. Defaults to four groups,
-    /// clamped to 1–8 for reads and 1–6 for early uploads. This does not
+    /// clamped to 1–8 for reads and measured uploads. This does not
     /// change the wire limits or require the network for a local write.
     pub fn with_stream_window(mut self, groups: usize) -> Self {
         self.stream_window = groups.clamp(1, 8);

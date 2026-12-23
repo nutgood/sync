@@ -20,11 +20,18 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    fn measured(bytes: u64, elapsed_ms: u64) -> Self {
+    pub(super) fn measured(bytes: u64, elapsed_ms: u64) -> Self {
         // One sample includes the reservation round trip. Stay conservative
         // on slow uplinks, but do not treat latency as a hard bandwidth cap.
         let per_second = bytes.saturating_mul(1000) / elapsed_ms.max(1);
-        let width = (per_second / (512 << 10)).clamp(1, 6) as usize;
+        // A reservation can easily push a 10 Mbps sample below 1 MiB/s.
+        // Keep a second request ready when two maximum-size containers
+        // still fit comfortably within the request deadline.
+        let width = if per_second < 512 << 10 {
+            1
+        } else {
+            (per_second / (512 << 10)).clamp(2, 8) as usize
+        };
         let bytes = if per_second >= 4 << 20 {
             GROUP_BYTES
         } else {
@@ -40,6 +47,27 @@ enum Phase {
     Measuring,
     Ready(Pace),
     Failed,
+}
+
+impl Phase {
+    fn acknowledged(self, bytes: u64, elapsed_ms: u64) -> Self {
+        match self {
+            // A deduplication hit tells us nothing about the link.
+            Self::Measuring if bytes == 0 => Self::First,
+            Self::Measuring => Self::Ready(Pace::measured(bytes, elapsed_ms)),
+            Self::Ready(previous) if bytes > 0 => {
+                // A short first chunk or a busy browser can underestimate
+                // the link. Larger samples can correct it. Each concurrent
+                // request sees only its share, so don't shrink on contention.
+                let sample = Pace::measured(bytes, elapsed_ms);
+                Self::Ready(Pace {
+                    width: previous.width.max(sample.width),
+                    bytes: previous.bytes.max(sample.bytes),
+                })
+            }
+            _ => self,
+        }
+    }
 }
 
 struct File {
@@ -228,21 +256,17 @@ async fn send(inner: &Inner, group: &Group) -> Result<(), crate::Error> {
         .collect();
     let start = inner.now_ms();
     put_group(inner, &target, &missing).await?;
-    if matches!(file.phase.get(), Phase::Measuring) {
-        let bytes = missing.iter().map(|item| item.2.len() as u64).sum();
-        file.phase.set(if bytes == 0 {
-            Phase::First // A deduplication hit tells us nothing about the link.
-        } else {
-            Phase::Ready(Pace::measured(bytes, inner.now_ms().saturating_sub(start)))
-        });
-    }
+    let bytes = missing.iter().map(|item| item.2.len() as u64).sum();
+    let elapsed = inner.now_ms().saturating_sub(start);
+    file.phase
+        .set(file.phase.get().acknowledged(bytes, elapsed));
     Ok(())
 }
 
 /// This worker lives inside Sync::run and stops with it. No detached tasks
 /// retain the account, keys or a network session across sign-out.
 pub(crate) async fn run(inner: &Inner) {
-    let limit = inner.host.stream_window.min(6);
+    let limit = inner.host.stream_window;
     let (tx, rx) = mpsc::channel(limit - 1);
     inner.streaming.limit.set(limit);
     *inner.streaming.sender.borrow_mut() = Some(tx);
@@ -287,10 +311,38 @@ mod tests {
     fn the_probe_sets_a_bounded_upload_budget() {
         let slow = Pace::measured(2 << 20, 8_000);
         assert_eq!((slow.width, slow.bytes), (1, 1 << 20));
+        let mobile = Pace::measured(1 << 20, 1_200);
+        assert_eq!(mobile.width, 2);
+        assert!((1 << 20..2 << 20).contains(&mobile.bytes));
         let medium = Pace::measured(2 << 20, 1_600);
         assert_eq!((medium.width, medium.bytes), (2, 5 << 19));
         let fast = Pace::measured(2 << 20, 0);
-        assert_eq!((fast.width, fast.bytes), (6, GROUP_BYTES));
+        assert_eq!((fast.width, fast.bytes), (8, GROUP_BYTES));
+    }
+
+    #[test]
+    fn a_small_or_delayed_probe_does_not_limit_a_whole_transfer() {
+        assert!(matches!(Phase::Measuring.acknowledged(0, 5), Phase::First));
+        let slow = Phase::Measuring.acknowledged(256 << 10, 520);
+        assert!(matches!(slow, Phase::Ready(Pace { width: 1, .. })));
+        let fast = slow.acknowledged(2 << 20, 105);
+        for phase in [
+            fast,
+            fast.acknowledged(0, 5),
+            fast.acknowledged(1 << 20, 2500),
+        ] {
+            assert!(matches!(
+                phase,
+                Phase::Ready(Pace {
+                    width: 8,
+                    bytes: GROUP_BYTES
+                })
+            ));
+        }
+        assert!(matches!(
+            Phase::Failed.acknowledged(2 << 20, 100),
+            Phase::Failed
+        ));
     }
 
     #[test]

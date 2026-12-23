@@ -279,8 +279,9 @@ async fn save_job(
     Ok(())
 }
 
-// Bound the combined ciphertext held by outstanding requests to the old
-// single-request limit. Each group has its own reservation and retry state.
+// By default, four groups together fit the single-request limit. A host
+// with extra memory can opt into more groups after measuring its uplink.
+// Each group has its own reservation and retry state.
 const UPLOAD_WINDOW: usize = 4;
 pub(super) const GROUP_BYTES: u64 = UPLOAD_REQUEST_MAX / UPLOAD_WINDOW as u64;
 
@@ -373,9 +374,9 @@ async fn send_groups(
     } else {
         GROUP_BYTES
     };
-    let mut width = UPLOAD_WINDOW;
+    let mut width = UPLOAD_WINDOW.min(inner.host.stream_window);
     if let Some(pace) = pace {
-        width = width.min(pace.width);
+        width = inner.host.stream_window.min(pace.width);
         limit = pace.bytes;
     }
     let mut failure = None;
@@ -393,10 +394,10 @@ async fn send_groups(
                 let result =
                     put_local_group(inner, t, group.into_iter().map(|id| (id, locality))).await;
                 let elapsed = inner.now_ms().saturating_sub(started);
-                (start, end, result, next_limit(bytes, elapsed))
+                (start, end, result, bytes, elapsed)
             });
         }
-        let Some((start, end, result, estimate)) = pending.next().await else {
+        let Some((start, end, result, bytes, elapsed)) = pending.next().await else {
             break;
         };
         // On error, finish the in-flight requests so their reservations can
@@ -405,7 +406,11 @@ async fn send_groups(
             failure.get_or_insert(err);
             continue;
         }
-        limit = estimate;
+        limit = next_limit(bytes, elapsed);
+        if pace.is_some() {
+            let sample = super::streaming::Pace::measured(bytes, elapsed);
+            width = width.max(sample.width).min(inner.host.stream_window);
+        }
         if let Some(next) = completed.record(job.uploaded as usize, start, end)
             && let Err(err) = save_job(inner, owner, job, next).await
         {
