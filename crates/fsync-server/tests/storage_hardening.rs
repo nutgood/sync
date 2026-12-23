@@ -11,7 +11,6 @@ use fsync_server::store::tables;
 use reqwest::Method;
 use serde_json::json;
 use storage_util::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn owner_setup(h: &H) -> (common::Acct, Sess, [u8; 16]) {
     let a = h.create_person("owner@example.com").await;
@@ -22,56 +21,6 @@ async fn owner_setup(h: &H) -> (common::Acct, Sess, [u8; 16]) {
 
 async fn blob_len(h: &H, c: [u8; 32]) -> Option<u64> {
     h.srv.server().state().blobs.len(BlobKey(c)).await.unwrap()
-}
-
-/// A signed `PUT …/chunks` written by hand over TCP: the head and the first `split`
-/// body bytes are sent at once, the rest when `rest` is called. Returns the status.
-struct SlowPut {
-    sock: tokio::net::TcpStream,
-    body: Vec<u8>,
-    split: usize,
-}
-
-impl SlowPut {
-    async fn start(h: &H, s: &Sess, target: &str, body: Vec<u8>, split: usize) -> SlowPut {
-        let ts = h.ts();
-        let mac = s
-            .key
-            .request_mac("PUT", target, &fsync_crypto::session::body_hash(&body), ts);
-        let base = h.url("");
-        let hostport = base
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_string();
-        let mut sock = tokio::net::TcpStream::connect(&hostport).await.unwrap();
-        let head = format!(
-            "PUT {target} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: FSync {}\r\n\
-             FSync-Timestamp: {ts}\r\nFSync-Mac: {}\r\n\
-             Content-Type: application/cbor-seq\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n",
-            s.token,
-            fsync_proto::json::b64_encode(&mac),
-            body.len()
-        );
-        sock.write_all(head.as_bytes()).await.unwrap();
-        sock.write_all(&body[..split]).await.unwrap();
-        sock.flush().await.unwrap();
-        SlowPut { sock, body, split }
-    }
-
-    async fn rest(mut self) -> (u16, String) {
-        self.sock.write_all(&self.body[self.split..]).await.unwrap();
-        self.sock.flush().await.unwrap();
-        let mut out = Vec::new();
-        self.sock.read_to_end(&mut out).await.unwrap();
-        let text = String::from_utf8_lossy(&out).to_string();
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0);
-        (status, text)
-    }
 }
 
 /// Review finding 1 (S-10.6.3 step 5, S-12.2): when the staging transaction fails after

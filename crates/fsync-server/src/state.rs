@@ -42,6 +42,8 @@ pub struct AppInner {
     pub rate: RateLimiter,
     pub idem: IdemLocks,
     pub chunk_locks: ChunkLocks,
+    /// Admission of upload bodies to this process's scratch disk.
+    pub uploads: crate::http::storage::Uploads,
     /// Bounded scratch for file staging and optional parallel read-ahead.
     pub(crate) file_batches: tokio::sync::Semaphore,
     pub(crate) read_ahead: Arc<tokio::sync::Semaphore>,

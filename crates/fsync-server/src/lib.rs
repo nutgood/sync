@@ -174,6 +174,7 @@ impl Server {
             coordination: cluster::Coordination::new(cfg.database.enabled() && deps.blobs.shared()),
             rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),
             metering: Arc::new(nsmanifest::MeteringKeys::from_config(&cfg.metering)),
+            uploads: http::storage::Uploads::new(&cfg.uploads),
             cfg,
             clock: deps.clock,
             meta: deps.meta,

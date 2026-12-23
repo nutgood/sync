@@ -2,12 +2,11 @@
 //! `chunks/have`, `PUT .../chunks` (streaming), edges, `chunks/read` (streaming).
 
 mod files;
+mod spool;
 mod upload;
 
+pub use spool::Uploads;
 pub use upload::{MAX_CHUNK_BYTES, MAX_ITEMS, Step, UploadParser, body_cap};
-
-use std::io::SeekFrom;
-use std::path::PathBuf;
 
 use axum::Router;
 use axum::body::Body;
@@ -16,6 +15,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use bytes::Bytes;
+use fsync_crypto::session::BodyHasher;
 use fsync_proto::api::{
     EdgesRequest, HaveRequest, HaveResponse, MAX_HAVE, ReadRequest, ReservationRequest,
     UploadFailure, UploadResponse, chunk_read_prefix,
@@ -23,9 +23,8 @@ use fsync_proto::api::{
 use fsync_proto::ids::ChunkId;
 use fsync_proto::storage::segment_byte_range;
 use futures_util::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::auth::{Authed, Principal, authenticate_session_headers, client_ip};
+use crate::auth::{Authed, PendingSession, Principal, authenticate_session_headers, client_ip};
 use crate::blob::BlobKey;
 use crate::domain::manifests::{ReadTarget, StageCtx, authorize_read, have_tx, register_edges};
 use crate::domain::objects;
@@ -36,6 +35,7 @@ use crate::state::AppState;
 use crate::store::{run_read, run_write, tables};
 
 use super::{CBOR_SEQ, parse_hex, query_map};
+use spool::{Spool, Upload};
 
 /// Most chunks in one read (API `ReadRequest.chunks`, S-10.6.5).
 pub const MAX_READ_CHUNKS: usize = 1_000;
@@ -112,62 +112,6 @@ async fn edges(
 // ---------------------------------------------------------------------------------------
 // Upload (S-10.6.3)
 // ---------------------------------------------------------------------------------------
-
-/// The request's spool file; removed when dropped (also when the client disconnects and
-/// the handler future is dropped).
-struct Spool {
-    path: PathBuf,
-    file: tokio::io::BufWriter<tokio::fs::File>,
-    position: Option<u64>,
-}
-
-impl Spool {
-    async fn create(dir: PathBuf) -> ApiResult<Spool> {
-        let r = crate::ids::random_bytes::<16>()?;
-        let path = dir.join(format!("upload-{}", hex::encode(r)));
-        let file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await
-            .map_err(|e| ApiError::internal(format!("creating upload spool: {e}")))?;
-        Ok(Spool {
-            path,
-            file: tokio::io::BufWriter::with_capacity(128 * 1024, file),
-            position: None,
-        })
-    }
-
-    async fn append(&mut self, b: &[u8]) -> ApiResult<()> {
-        self.file
-            .write_all(b)
-            .await
-            .map_err(|e| ApiError::internal(format!("writing upload spool: {e}")))?;
-        self.position = None;
-        Ok(())
-    }
-
-    async fn read(&mut self, offset: u64, len: u64) -> ApiResult<Bytes> {
-        let io = |e: std::io::Error| ApiError::internal(format!("reading upload spool: {e}"));
-        // All appends precede the request MAC check. Verified ranges are
-        // contiguous, even across duplicate chunks and staging batches.
-        if self.position != Some(offset) {
-            self.file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
-        }
-        let n = usize::try_from(len).map_err(|_| ApiError::internal("spool range"))?;
-        let mut buf = vec![0u8; n];
-        self.file.read_exact(&mut buf).await.map_err(io)?;
-        self.position = Some(offset + len);
-        Ok(Bytes::from(buf))
-    }
-}
-
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
 
 /// A verified item: its id, size and where its bytes are in the spool (`None` for a
 /// repeat of an earlier item of the same request).
@@ -284,32 +228,41 @@ async fn upload(
     }
     let budget = upload_reservation(&st, &rid, space, ctx.account_id).await?;
 
-    // 2-3. Stream: parse, verify and spool; after a failure only drain.
-    let mut spool = Spool::create(st.cfg.tmp_dir()).await?;
-    let mut parser = UploadParser::new(budget);
-    let mut out = Collected::default();
-    let mut stream = body.into_data_stream();
-    while let Some(frame) = stream.next().await {
-        let frame = frame.map_err(|e| ApiError::invalid(format!("reading body: {e}")))?;
-        let steps = parser.feed(frame).map_err(|a| a.0)?;
-        for w in out.apply(steps) {
-            spool.append(&w).await?;
-        }
-    }
-    let (steps, body_hash) = parser.finish();
-    let _ = out.apply(steps);
-
-    // 4. The request MAC over the streamed body (nothing is stored before it verifies).
-    let ctx = pending.finish(&body_hash)?;
-
-    // 5. Store and stage each verified chunk in order, then
-    // release what is left of the reservation. Detached, so that a client disconnect
-    // cannot interrupt it between a blob write and its staging transaction.
     let sctx = StageCtx {
         reservation_id: rid,
         space_id: space,
         writer: ctx.account_id,
     };
+
+    // Reserve the most this body can spool before reading any of it. The parser
+    // stops at the budget and the HTTP layer at the declared length.
+    let mut body = Upload::new(body, &st.cfg.uploads);
+    let most = body.length().map_or(budget, |len| len.min(budget));
+    let permit = match st.uploads.admit(ctx.account_id, most).await {
+        Ok(permit) => permit,
+        Err(e) => return Err(decline(&st, body, pending, &sctx, e).await),
+    };
+
+    // 2-3. Stream: parse, verify and spool; after a failure only drain.
+    let mut spool = Spool::create(st.cfg.tmp_dir(), permit).await?;
+    let received = async {
+        let (out, body_hash) = receive(&mut body, &mut spool, budget).await?;
+        // 4. The request MAC over the streamed body (nothing is stored before it verifies).
+        pending.finish(&body_hash)?;
+        Ok(out)
+    }
+    .await;
+    let out = match received {
+        Ok(out) => out,
+        Err(e) => {
+            spool.close().await;
+            return Err(e);
+        }
+    };
+
+    // 5. Store and stage each verified chunk in order, then
+    // release what is left of the reservation. Detached, so that a client disconnect
+    // cannot interrupt it between a blob write and its staging transaction.
     let task = tokio::spawn(store_and_stage(
         st.clone(),
         spool,
@@ -333,6 +286,67 @@ async fn upload(
             }),
         })),
     }
+}
+
+/// Spools the verified items and hashes the whole body for the request MAC.
+async fn receive(
+    body: &mut Upload,
+    spool: &mut Spool,
+    budget: u64,
+) -> ApiResult<(Collected, [u8; 32])> {
+    let mut parser = UploadParser::new(budget);
+    let mut out = Collected::default();
+    while let Some(frame) = body.next().await? {
+        let steps = parser.feed(frame).map_err(|a| a.0)?;
+        for w in out.apply(steps) {
+            spool.append(&w).await?;
+        }
+    }
+    let (steps, body_hash) = parser.finish();
+    let _ = out.apply(steps);
+    Ok((out, body_hash))
+}
+
+/// Answers an upload that was not admitted, without touching the disk. Clients
+/// reserve again when they retry, so abandoned reservations would soon reach the
+/// writer's limit. Discard a body of ordinary size to authenticate the request
+/// and release its reservation. Reading to the end also lets HTTP/1.1 clients
+/// receive the answer instead of a connection reset.
+async fn decline(
+    st: &AppState,
+    mut body: Upload,
+    pending: PendingSession,
+    sctx: &StageCtx,
+    error: ApiError,
+) -> ApiError {
+    const MAX_DISCARD: u64 = 64 << 20;
+    if body.length().is_none_or(|len| len > MAX_DISCARD) {
+        return error;
+    }
+    let mut hash = BodyHasher::new();
+    loop {
+        match body.next().await {
+            Ok(Some(frame)) => hash.update(&frame),
+            Ok(None) => break,
+            Err(e) => return e,
+        }
+    }
+    if let Err(e) = pending.finish(&hash.finalize()) {
+        return e;
+    }
+    match release(st, sctx).await {
+        Ok(()) => error,
+        Err(e) => e,
+    }
+}
+
+/// Returns the unused rest of the reservation.
+async fn release(st: &AppState, sctx: &StageCtx) -> ApiResult<()> {
+    let (rid, space, writer) = (sctx.reservation_id.clone(), sctx.space_id, sctx.writer);
+    run_write(st.meta.clone(), move |tx| {
+        Ok::<_, ApiError>(finish_upload_reservation(tx, &rid, &space, &writer)?)
+    })
+    .await
 }
 
 /// Preserve the staged prefix and the first failure in request order. The
@@ -389,15 +403,11 @@ async fn store_and_stage(
         Ok(None)
     }
     .await;
-    drop(spool);
+    spool.close().await;
     if finished {
         return Ok((staged, failure?));
     }
-    let (rid, space, writer) = (sctx.reservation_id, sctx.space_id, sctx.writer);
-    run_write(st.meta.clone(), move |tx| {
-        Ok::<_, ApiError>(finish_upload_reservation(tx, &rid, &space, &writer)?)
-    })
-    .await?;
+    release(&st, &sctx).await?;
     Ok((staged, failure?))
 }
 

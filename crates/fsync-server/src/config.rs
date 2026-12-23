@@ -66,6 +66,7 @@ pub struct Config {
     pub retention: Option<RetentionConfig>,
     pub mail: MailConfig,
     pub rate_limit: RateLimitConfig,
+    pub uploads: UploadConfig,
     pub workers: WorkersConfig,
     pub truncation: TruncationConfig,
     /// `FSYNC_LOG` (tracing env-filter); environment only, not in the file.
@@ -91,6 +92,7 @@ impl Default for Config {
             retention: None,
             mail: MailConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            uploads: UploadConfig::default(),
             workers: WorkersConfig::default(),
             truncation: TruncationConfig::default(),
             log_filter: "info".into(),
@@ -373,6 +375,91 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// Limits on upload bodies held in local scratch space, per process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UploadConfig {
+    /// Most scratch space all uploads may reserve (E-15.4 size, 64 MiB or more).
+    pub spool_size: String,
+    /// Uploads admitted at once.
+    pub max_concurrent: usize,
+    /// Uploads admitted at once for one account, across its devices and spaces.
+    pub max_per_account: usize,
+    /// Longest wait for 64 KiB of a body, or for its end.
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        // A client sends 4 requests of up to 8 MiB per space. The largest
+        // reservation is 1 GiB, half of the scratch space.
+        UploadConfig {
+            spool_size: "2GiB".into(),
+            max_concurrent: 256,
+            max_per_account: 32,
+            idle_timeout_secs: 30,
+        }
+    }
+}
+
+impl UploadConfig {
+    /// `spool_size` in bytes (validated by [`Config::validate`]).
+    pub fn spool_bytes(&self) -> Option<u64> {
+        parse_quota(&self.spool_size)
+    }
+
+    /// Applies the `FSYNC_UPLOAD_*` variables. Empty values keep the default.
+    pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        fn number<T: std::str::FromStr>(
+            env: impl Fn(&str) -> Option<String>,
+            var: &'static str,
+            to: &mut T,
+        ) -> Result<(), ConfigError> {
+            if let Some(v) = env(var).filter(|v| !v.is_empty()) {
+                *to = v.parse().map_err(|_| ConfigError::Env {
+                    var,
+                    msg: "expected a whole number".into(),
+                })?;
+            }
+            Ok(())
+        }
+        if let Some(v) = env("FSYNC_UPLOAD_SPOOL_SIZE").filter(|v| !v.is_empty()) {
+            self.spool_size = v;
+        }
+        number(
+            &env,
+            "FSYNC_UPLOAD_MAX_CONCURRENT",
+            &mut self.max_concurrent,
+        )?;
+        number(
+            &env,
+            "FSYNC_UPLOAD_MAX_PER_ACCOUNT",
+            &mut self.max_per_account,
+        )?;
+        number(
+            &env,
+            "FSYNC_UPLOAD_IDLE_TIMEOUT_SECS",
+            &mut self.idle_timeout_secs,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        // Twice the largest request of the bundled clients.
+        if self.spool_bytes().is_none_or(|n| n < 64 << 20) {
+            return Err(invalid(
+                "uploads.spool_size must be a size of at least 64MiB, such as 2GiB",
+            ));
+        }
+        if self.max_concurrent == 0 || self.max_per_account == 0 {
+            return Err(invalid("upload limits must be positive"));
+        }
+        if !(1..=3600).contains(&self.idle_timeout_secs) {
+            return Err(invalid("uploads.idle_timeout_secs must be 1 to 3600"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkersConfig {
@@ -538,6 +625,7 @@ impl Config {
         self.database
             .apply_env(&env)
             .map_err(|e| invalid(e.to_string()))?;
+        self.uploads.apply_env(&env)?;
         if let Some(v) = env(ENV_CLUSTER) {
             self.cluster = v.parse().map_err(|_| ConfigError::Env {
                 var: ENV_CLUSTER,
@@ -681,6 +769,8 @@ impl Config {
             k.check_public_key()?;
         }
 
+        self.uploads.validate()?;
+
         // Rate limits.
         let r = &self.rate_limit;
         if r.enabled
@@ -819,6 +909,34 @@ mod tests {
         assert_eq!(c.meta_path(), PathBuf::from("./data/meta.sqlite3"));
         assert_eq!(c.blobs_dir(), PathBuf::from("./data/blobs"));
         assert!(c.public_url_is_loopback());
+    }
+
+    #[test]
+    fn upload_limits() {
+        let mut c = Config::from_toml_str("[uploads]\nspool_size = \"512MiB\"").unwrap();
+        c.apply_env(|k| match k {
+            "FSYNC_UPLOAD_MAX_PER_ACCOUNT" => Some("8".into()),
+            "FSYNC_UPLOAD_MAX_CONCURRENT" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.uploads.spool_bytes(), Some(512 << 20));
+        assert_eq!(
+            (c.uploads.max_per_account, c.uploads.max_concurrent),
+            (8, 256)
+        );
+        for (var, bad) in [
+            ("FSYNC_UPLOAD_SPOOL_SIZE", "63MiB"),
+            ("FSYNC_UPLOAD_SPOOL_SIZE", "2 GB"),
+            ("FSYNC_UPLOAD_MAX_CONCURRENT", "0"),
+            ("FSYNC_UPLOAD_MAX_PER_ACCOUNT", "many"),
+            ("FSYNC_UPLOAD_IDLE_TIMEOUT_SECS", "0"),
+        ] {
+            let mut c = Config::default();
+            let set = c.apply_env(|k| (k == var).then(|| bad.into()));
+            assert!(set.and_then(|()| c.validate()).is_err(), "{var}={bad}");
+        }
     }
 
     /// A structurally valid suite-1 SigPublicKey (crypto C-4.1 layout).
