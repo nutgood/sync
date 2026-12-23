@@ -92,6 +92,7 @@ fn prefix_len(table: Table) -> usize {
     match table {
         // These tables start with a short text discriminator or time.
         Table::Transient
+        | Table::Due
         | Table::Host
         | Table::IdemExpiry
         | Table::ReservationExpiry

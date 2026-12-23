@@ -17,11 +17,10 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::clock::{DAY, Ms};
+use crate::clock::Ms;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::tables::{self, MapTable};
-use crate::store::{Dir, KeyRange, StoreError, WriteTx, run_write};
+use crate::store::{deadlines::expire, run_write, tables};
 
 /// The workers of S-12.1, in `run_all_once` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -190,86 +189,29 @@ impl Workers {
 /// Rows examined per transaction by housekeeping.
 const SWEEP_BATCH: usize = 1000;
 
-/// Pages through a map table and, per page in one transaction, lets `f` delete the
-/// expired rows (`f` returns whether it removed the row; the row itself is deleted here).
-async fn sweep<V, F>(state: &AppState, t: MapTable<V>, f: F) -> Result<u64, ApiError>
-where
-    V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-    F: Fn(&mut dyn WriteTx, &[u8], &V, Ms) -> Result<bool, StoreError>
-        + Send
-        + Sync
-        + Copy
-        + 'static,
-{
-    let mut after: Option<Vec<u8>> = None;
-    let mut total = 0u64;
-    loop {
-        let now = state.now_ms();
-        let start = after.clone();
-        let (n, last, full) = run_write(state.meta.clone(), move |tx| {
-            let r = match &start {
-                Some(a) => KeyRange::after(a),
-                None => KeyRange::all(),
-            };
-            let rows = t.scan(tx, r, SWEEP_BATCH, Dir::Asc)?;
-            let mut n = 0u64;
-            for (k, v) in &rows {
-                if f(tx, k, v, now)? {
-                    tx.delete(t.table, k)?;
-                    n += 1;
-                }
-            }
-            Ok::<_, ApiError>((
-                n,
-                rows.last().map(|(k, _)| k.clone()),
-                rows.len() == SWEEP_BATCH,
-            ))
-        })
-        .await?;
-        total += n;
-        match (last, full) {
-            (Some(l), true) => after = Some(l),
-            _ => break,
-        }
-    }
-    Ok(total)
-}
-
 /// Housekeeping (S-12.1): expired sessions, pending sessions older than 60 s, enrollments
 /// expired for more than a day, idempotency records older than 24 h, expired leases; idle
 /// rate-limit buckets and unused hub entries.
 pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
     let mut total = 0u64;
-    total += sweep(state, tables::session::T, |tx, k, s, now| {
-        if s.expires_ms > now {
-            return Ok(false);
-        }
+    let now = state.now_ms();
+    let db = &state.meta;
+    total += expire(db, tables::session::T, now, |tx, k, s| {
         let th = tables::session::decode_key(k)?.token_hash;
         tables::session_by_device::T.delete(
             tx,
             &tables::session_by_device::key(&s.account_id, &s.device_id, &th),
-        )?;
-        Ok(true)
+        )
     })
     .await?;
-    total += sweep(state, tables::pending_session::T, |_, _, p, now| {
-        Ok(now - p.created_ms > crate::auth::session::PENDING_TTL_MS)
-    })
-    .await?;
-    total += sweep(state, tables::enrollment::T, |tx, k, e, now| {
-        if e.expires_ms + DAY > now {
-            return Ok(false);
-        }
+    total += expire(db, tables::pending_session::T, now, |_, _, _| Ok(())).await?;
+    total += expire(db, tables::enrollment::T, now, |tx, k, e| {
         let id = tables::enrollment::decode_key(k)?.enrollment_id;
         tables::enrollment_by_account::T
-            .delete(tx, &tables::enrollment_by_account::key(&e.account_id, &id))?;
-        Ok(true)
+            .delete(tx, &tables::enrollment_by_account::key(&e.account_id, &id))
     })
     .await?;
-    total += sweep(state, tables::lease::T, |_, _, l, now| {
-        Ok(l.expires_ms <= now)
-    })
-    .await?;
+    total += expire(db, tables::lease::T, now, |_, _, _| Ok(())).await?;
     loop {
         let now = state.now_ms();
         let n = run_write(state.meta.clone(), move |tx| {

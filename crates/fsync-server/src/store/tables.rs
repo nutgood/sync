@@ -13,8 +13,6 @@
 //! MUST be `#[serde(default)]` (S-4.3). Protocol structures are stored as the exact
 //! canonical bytes received (S-4.2) and are opaque to this layer.
 
-use std::marker::PhantomData;
-
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +48,7 @@ pub fn decode_row<V: DeserializeOwned>(t: Table, bytes: &[u8]) -> Result<V, Stor
 /// A Map table whose values are CBOR-encoded `V`.
 pub struct MapTable<V> {
     pub table: Table,
-    _v: PhantomData<fn() -> V>,
+    deadline: Option<fn(&V) -> Option<Ms>>,
 }
 
 impl<V> Clone for MapTable<V> {
@@ -64,8 +62,17 @@ impl<V: Serialize + DeserializeOwned> MapTable<V> {
     pub const fn new(table: Table) -> Self {
         MapTable {
             table,
-            _v: PhantomData,
+            deadline: None,
         }
+    }
+
+    const fn indexed(mut self, deadline: fn(&V) -> Option<Ms>) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub(crate) fn due(&self, v: &V) -> Option<Ms> {
+        self.deadline.and_then(|f| f(v))
     }
 
     pub fn get(
@@ -90,7 +97,11 @@ impl<V: Serialize + DeserializeOwned> MapTable<V> {
         v: &V,
     ) -> Result<(), StoreError> {
         let b = encode_row(self.table, v)?;
-        tx.put(self.table, key, &b)
+        tx.put(self.table, key, &b)?;
+        if let Some(at) = self.due(v) {
+            super::deadlines::schedule(tx, self.table, key, at)?;
+        }
+        Ok(())
     }
 
     pub fn delete(&self, tx: &mut (impl WriteTx + ?Sized), key: &[u8]) -> Result<(), StoreError> {
@@ -931,7 +942,7 @@ macro_rules! tables {
     ($(
         $(#[doc = $doc:literal])*
         $m:ident: $t:ident, $vk:ident $(($row:ty))?,
-            [$f1:ident: $c1:ident $(, $f:ident: $c:ident)*];
+            [$f1:ident: $c1:ident $(, $f:ident: $c:ident)*] $(, due = $due:expr)?;
     )*) => {$(
         $(#[doc = $doc])*
         pub mod $m {
@@ -939,7 +950,7 @@ macro_rules! tables {
             use super::*;
 
             pub const TABLE: Table = Table::$t;
-            pub const T: handle_ty!($vk $(($row))?) = <handle_ty!($vk $(($row))?)>::new(TABLE);
+            pub const T: handle_ty!($vk $(($row))?) = <handle_ty!($vk $(($row))?)>::new(TABLE)$(.indexed($due))?;
 
             /// The S-4.1 key of a row.
             pub fn key($f1: comp_arg!($c1) $(, $f: comp_arg!($c))*) -> Vec<u8> {
@@ -990,10 +1001,12 @@ tables! {
     chain_state: ChainState, map(ChainStateRow), [account_id: id32];
     device_signin: DeviceSignin, map(DeviceSigninRow), [account_id: id32, device_id: id16];
     email_index: EmailIndex, map(Empty), [email_lc: str, account_id: id32];
-    enrollment: Enrollment, map(EnrollmentRow), [enrollment_id: str];
+    enrollment: Enrollment, map(EnrollmentRow), [enrollment_id: str],
+        due = |r| Some(r.expires_ms.saturating_add(crate::DAY));
     enrollment_by_account: EnrollmentByAccount, map(Empty), [account_id: id32, enrollment_id: str];
-    pending_session: PendingSession, map(PendingSessionRow), [session_id: str];
-    session: Session, map(SessionRow), [token_hash: id32];
+    pending_session: PendingSession, map(PendingSessionRow), [session_id: str],
+        due = |r| Some(r.created_ms.saturating_add(crate::auth::session::PENDING_TTL_MS + 1));
+    session: Session, map(SessionRow), [token_hash: id32], due = |r| Some(r.expires_ms);
     session_by_device: SessionByDevice, map(Empty),
         [account_id: id32, device_id: id16, token_hash: id32];
 
@@ -1017,7 +1030,7 @@ tables! {
     space_child: SpaceChild, map(Empty), [parent_id: id16, child_id: id16];
     space_by_owner: SpaceByOwner, map(Empty), [owner: id32, space_id: id16];
     link_token: LinkToken, map(LinkTokenRow), [token_hash: id32];
-    lease: Lease, map(LeaseRow), [space_id: id16];
+    lease: Lease, map(LeaseRow), [space_id: id16], due = |r| Some(r.expires_ms);
     /// Truncation floor (spec 6.7).
     position: Position, map(PositionRow), [space_id: id16, device_id: id16];
     checkpoint: Checkpoint, map(CheckpointRow), [space_id: id16, keyring_n: u32];
@@ -1079,6 +1092,13 @@ tables! {
     idem_expiry: IdemExpiry, map(Empty), [at_ms: ms, scope: str, idem_key: str];
 }
 
+/// Secondary time indexes and per-table backfill cursors.
+pub mod due {
+    use super::*;
+    pub const TABLE: Table = Table::Due;
+    pub const T: RawTable = RawTable::new(TABLE);
+}
+
 /// Private, short-lived coordination data shared by API processes.
 pub mod transient {
     use super::*;
@@ -1104,6 +1124,7 @@ mod tests {
         let handles: Vec<(Table, TableKind)> = vec![
             (host::T.table, TableKind::Map),
             (transient::T.table, TableKind::Map),
+            (due::T.table, TableKind::Map),
             (account::T.table, TableKind::Map),
             (identity::T.table, TableKind::Map),
             (identity_reset::T.table, TableKind::Map),
