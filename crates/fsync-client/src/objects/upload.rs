@@ -240,30 +240,43 @@ async fn save_job(
     job: &mut UploadJob,
     end: usize,
 ) -> Result<(), Error> {
+    save_progress(inner, owner, [(job, end)]).await
+}
+
+async fn save_progress<'a>(
+    inner: &Inner,
+    owner: Owner<'_>,
+    positions: impl IntoIterator<Item = (&'a mut UploadJob, usize)>,
+) -> Result<(), Error> {
     let _state = owner.cell.state.lock().await;
     let key = outbox_key(&owner.cell.id, owner.intent);
     let Some(mut intent) = inner.db.get_rec::<Intent>(table::OUTBOX, &key).await? else {
         return Err(Error::NotFound);
     };
-    if intent.state != IntentState::Uploading || !intent.uploads.contains(&job.manifest_id) {
+    if intent.state != IntentState::Uploading {
         return Err(Error::NotFound);
     }
-    let start = (job.uploaded as usize).min(job.chunks.len());
-    let moved = moved_bytes(&job.chunks, start, end);
     let before = intent.pending_bytes;
-    intent.pending_bytes = if end >= start {
-        before.saturating_sub(moved)
-    } else {
-        before.saturating_add(moved)
-    };
-    job.uploaded = end as u64;
     let mut b = WriteBatch::default();
-    put_rec(
-        &mut b,
-        table::PENDING_OBJ,
-        pending_obj_key(&owner.cell.id, &job.manifest_id),
-        job,
-    );
+    for (job, end) in positions {
+        if !intent.uploads.contains(&job.manifest_id) {
+            return Err(Error::NotFound);
+        }
+        let start = (job.uploaded as usize).min(job.chunks.len());
+        let moved = moved_bytes(&job.chunks, start, end);
+        intent.pending_bytes = if end >= start {
+            intent.pending_bytes.saturating_sub(moved)
+        } else {
+            intent.pending_bytes.saturating_add(moved)
+        };
+        job.uploaded = end as u64;
+        put_rec(
+            &mut b,
+            table::PENDING_OBJ,
+            pending_obj_key(&owner.cell.id, &job.manifest_id),
+            job,
+        );
+    }
     if before != intent.pending_bytes {
         put_rec(&mut b, table::OUTBOX, key, &intent);
     }
@@ -477,6 +490,24 @@ async fn upload_job(
 const SMALL_FILE_BYTES: u64 = 2 << 20;
 const SMALL_FILE_COUNT: usize = 24;
 
+// A lost acknowledgement may repeat the idempotent edge registration.
+// Save up to one window of them atomically with the intent's byte total.
+async fn save_edges(
+    inner: &Inner,
+    owner: Owner<'_>,
+    ready: &mut Vec<UploadJob>,
+) -> Result<(), Error> {
+    if !ready.is_empty() {
+        let positions = ready.iter_mut().map(|job| {
+            let end = job.chunks.len();
+            (job, end)
+        });
+        save_progress(inner, owner, positions).await?;
+        ready.clear();
+    }
+    Ok(())
+}
+
 async fn send_small_files(
     inner: &Inner,
     owner: Owner<'_>,
@@ -503,32 +534,39 @@ async fn send_small_files(
     group.retain(|item| !held.contains(&item.0));
     put_local_group(inner, t, group.into_iter()).await?;
 
-    // Only independent edge registrations overlap. Persist results one at
-    // a time via the usual cancellation check and pending-byte accounting.
+    // Each independent registration carries only metadata. Leave the
+    // ciphertext budget to the grouped upload above.
+    let width = inner.host.stream_window;
+    let mut ready = Vec::with_capacity(width);
     let mut edges = futures::stream::iter(jobs.drain(..))
         .map(|job| async move {
             let result =
                 register_edges(inner, t, &job.manifest_id, &job.edges, &job.edges_hash).await;
             (job, result)
         })
-        .buffer_unordered(UPLOAD_WINDOW);
+        .buffer_unordered(width);
     while let Some((mut job, result)) = edges.next().await {
-        match result {
-            Ok(()) => {
-                job.edges_done = true;
-                let end = job.chunks.len();
-                save_job(inner, owner, &mut job, end).await?;
-            }
-            Err(Error::Server {
-                code: ErrorCode::MissingChunk,
-                ..
-            }) => {
+        if let Err(error) = result {
+            save_edges(inner, owner, &mut ready).await?;
+            if matches!(
+                error,
+                Error::Server {
+                    code: ErrorCode::MissingChunk,
+                    ..
+                }
+            ) {
                 upload_job(inner, owner, t, &mut job).await?;
+                continue;
             }
-            Err(error) => return Err(error),
+            return Err(error);
+        }
+        job.edges_done = true;
+        ready.push(job);
+        if ready.len() == width {
+            save_edges(inner, owner, &mut ready).await?;
         }
     }
-    Ok(())
+    save_edges(inner, owner, &mut ready).await
 }
 
 /// Runs every upload job of `intent` (C-10.2), resuming at `uploaded`.

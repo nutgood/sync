@@ -1753,6 +1753,31 @@ fn selected(name: &str, bytes: Vec<u8>) -> (String, PutSource, PutOptions) {
 }
 
 #[test]
+fn upload_progress_commits_once_per_window_and_counts_the_tail() {
+    let server = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(server.clone(), store.clone(), server.clock.clone())
+        .with_stream_window(8)
+        .with_id_tokens(crate::testing::TestIdTokens::new(
+            "grouped-progress@example.org",
+        ));
+    let sync = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let files = (0..19)
+        .map(|i| selected(&format!("/files/{i}"), data(i, 4_096)))
+        .collect();
+    block_on(space.put_many(files)).unwrap();
+    assert!(sync.status().pending_bytes >= 19 * 4_096);
+    store.pending_updates.borrow_mut().clear();
+    block_on(space.flush()).unwrap();
+    assert_eq!(*store.pending_updates.borrow(), [8, 8, 3]);
+    assert_eq!(sync.status().pending_bytes, 0);
+    assert!(block_on(space.pending()).unwrap().is_empty());
+}
+
+#[test]
 fn put_many_is_one_ordered_atomic_upsert_with_shared_requests() {
     let (server, sync, space) = setup("many@example.org");
     let existing = put(&space, "/music/0", vec![0]);

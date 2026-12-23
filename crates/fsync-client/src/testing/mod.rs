@@ -103,6 +103,7 @@ pub(crate) struct CountingStore {
     pub inner: crate::store::memory::MemoryStore,
     pub outbox_scans: Rc<Cell<u32>>,
     pub pending_scans: Rc<Cell<u32>>,
+    pub pending_updates: Rc<std::cell::RefCell<Vec<usize>>>,
     pub pending_groups: Rc<std::cell::RefCell<Vec<usize>>>,
     pub fail_pending_group: Rc<Cell<Option<usize>>>,
     pub cache_gets: Rc<Cell<u32>>,
@@ -142,6 +143,22 @@ impl crate::host::LocalStore for CountingStore {
     async fn commit(&self, batch: crate::host::WriteBatch) -> Result<(), crate::host::StoreError> {
         if self.commit_quota.get() {
             return Err(crate::host::StoreError::QuotaExceeded);
+        }
+        let jobs = batch
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    crate::WriteOp::Put {
+                        table: crate::store::table::PENDING_OBJ,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if jobs != 0 {
+            self.pending_updates.borrow_mut().push(jobs);
         }
         self.inner.commit(batch).await
     }
