@@ -199,7 +199,7 @@ case "${1:-}" in
         export DRIVE_BIN="$server"
         npm run build:admin
         ensure_browser
-        exec npm test -- --workers=1 tests/sdk.spec.ts tests/sdk-bench.spec.ts "$@"
+        exec npm test -- --workers=1 tests/sdk.spec.ts tests/sdk-bench.spec.ts tests/sdk-data-bench.spec.ts "$@"
         ;;
     test-helm)
         [[ "${DRIVE_TEST_KIND_CONTEXT:-}" == kind-?* ]] || die 'Set DRIVE_TEST_KIND_CONTEXT to your disposable kind context.'
