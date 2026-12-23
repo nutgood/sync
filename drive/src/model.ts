@@ -137,11 +137,29 @@ export async function fromDrop(data: DataTransfer): Promise<UploadFile[]> {
 }
 
 type UploadCommand = <K extends "list"|"mkdir"|"upload">(op:K,fields:CallMap[K][0],blob?:Blob)=>Promise<CallMap[K][1]>;
+// Only group consecutive siblings. Keep replacements, ordering across
+// directories and large streams on their existing independent paths.
+function smallSiblings(files: UploadFile[], start: number) {
+  const { path } = files[start];
+  const siblings: File[] = [];
+  let size=0;
+  for (let i=start; i<files.length && siblings.length<24; i++) {
+    const next=files[i];
+    if (next.file.size>256*1024 || size+next.file.size>1792*1024 ||
+        next.path.length!==path.length || path.some((p,j)=>p!==next.path[j])) break;
+    siblings.push(next.file);
+    size+=next.file.size;
+  }
+  return siblings;
+}
+
 export async function upload(call: UploadCommand, here: Folder, files: UploadFile[],
-  progress: (file: File, index: number) => void, replace?: Item) {
+  progress: (file: File, index: number) => void,
+  batch: (space: Id, parent: Id, group: File[], first: number) => Promise<void>, replace?: Item) {
   const created = new Map<string, Id>();
   const directories = new Map<Id, Entry[]>();
   const errors: string[] = [];
+  let separateUntil=0;
   for (let i = 0; i < files.length; i++) {
     const { file, path } = files[i];
     progress(file, i);
@@ -170,6 +188,21 @@ export async function upload(call: UploadCommand, here: Folder, files: UploadFil
           }
         }
         parent = created.get(prefix)!;
+      }
+      if (!replace && i>=separateUntil) {
+        const siblings=smallSiblings(files,i);
+        if (siblings.length>1) {
+          try {
+            await batch(space,parent,siblings,i);
+            i+=siblings.length-1;
+            continue;
+          } catch {
+            // A failed group commits nothing. Retry each sibling once so
+            // one duplicate or unreadable input never hides the rest.
+            separateUntil=i+siblings.length;
+            progress(file,i);
+          }
+        }
       }
       if (replace && !replace.version) throw new Error("The current version is unavailable.");
       await call("upload", {

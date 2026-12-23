@@ -269,6 +269,14 @@ impl Drive {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedFile {
+    name: String,
+    media: Option<String>,
+    modified: u64,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
     Sql {
@@ -448,6 +456,11 @@ enum Command {
         space: SpaceId,
         parent: NodeId,
         name: String,
+    },
+    UploadFiles {
+        space: SpaceId,
+        parent: NodeId,
+        items: Vec<SelectedFile>,
     },
     Upload {
         space: SpaceId,
@@ -869,6 +882,35 @@ impl Drive {
                         .await?
                         .id()
                 ));
+            }
+            UploadFiles {
+                space,
+                parent,
+                items,
+            } => {
+                let blobs = transfer
+                    .dyn_into::<js_sys::Array>()
+                    .map_err(|_| Error::InvalidArgument("Missing file selection".into()))?;
+                if items.len() != blobs.length() as usize || !(2..=24).contains(&items.len()) {
+                    return Err(Error::InvalidArgument("Invalid file selection".into()));
+                }
+                let files = items
+                    .into_iter()
+                    .zip(blobs.iter())
+                    .map(|(item, file)| {
+                        let data = fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(
+                            file, 0,
+                        )));
+                        let opts = fsync_client::PutOptions {
+                            media_type: item.media,
+                            mtime_ms: Some(item.modified),
+                            ..Default::default()
+                        };
+                        (item.name, data, opts)
+                    })
+                    .collect();
+                let created = self.node(space, parent).await?.create_files(files).await?;
+                return Ok(json!(created.iter().map(Node::id).collect::<Vec<_>>()));
             }
             Upload {
                 space,
