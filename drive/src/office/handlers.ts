@@ -8,7 +8,8 @@ import type { Runtime } from "./runtime.svelte";
 export interface Preview {dispose():void}
 export type Editor={
   commit?:()=>Promise<void>;
-  snapshot():Promise<Blob>;
+  checkpoint?:()=>{base:Blob;parts:Record<string,string>};
+  snapshot(parts?:Record<string,string>):Promise<Blob>;
   close():Promise<void>;
   exportPdf?:()=>Promise<Blob>;
 };
@@ -38,7 +39,10 @@ export const office:FileHandler<Basic>={
       };
     }
     if(!view.editable) throw Error("Use the full editor to change this file.");
-    return {snapshot:()=>view.snapshot(),async close(){}};
+    return {
+      checkpoint:()=>({base:source,parts:view.parts()}),
+      snapshot:parts=>view.snapshot(parts), async close(){},
+    };
   },
   async export(file,source,view,runtime){
     if(view.readonly) throw Error("This document is restricted to text preview.");

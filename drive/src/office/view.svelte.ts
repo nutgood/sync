@@ -10,6 +10,7 @@ import { Editing, reserve, type Recovery } from "./editing.svelte";
 import { extension, formats } from "./formats";
 import { handlerFor, office, pdf } from "./handlers";
 import type { Pages } from "./pdf";
+import { readDraft } from "./recovery";
 import type { Runtime } from "./runtime.svelte";
 
 export type OpenOptions={edit:boolean;change:()=>void;copied:(file:Item)=>void};
@@ -79,7 +80,7 @@ export class View {
       return;
     }
     if(!viewer) {
-      void bridge.call("latestDraft",target(file)).then(d=>{this.draft=d;}).catch(err=>{this.warning=message(err);});
+      void readDraft(bridge,target(file)).then(d=>{this.draft=d;}).catch(err=>{this.warning=message(err);});
       void this.warm();
       if(file.version){
         this.cover=await readCover(bridge,file,this.signal,true).catch(()=>this.cover);
@@ -185,7 +186,7 @@ export class View {
       release=await reserve(this.session,this.file);
       await this.start();
       this.signal.throwIfAborted();
-      const latest=await this.session.bridge.call("latestDraft",target(this.file));
+      const latest=await readDraft(this.session.bridge,target(this.file));
       this.draft=latest;
       if(latest && !recover) throw Error("Recover or discard your draft before starting a new edit.");
       if(!latest && recover) throw Error("This draft has already been saved or discarded.");

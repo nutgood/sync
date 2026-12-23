@@ -9,7 +9,7 @@ type Mutation = [string | IDBKeyRange, Bytes?];
 
 const text = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const privateTables = ["0f", "13", "om", "od"]; // SPACE_NAME, TREE_OVERLAY, draft index and body
+const privateTables = ["0f", "13", "om", "od", "ox"]; // SPACE_NAME, TREE_OVERLAY, draft index, base and changes
 const privateKey = (key: string) => privateTables.includes(key.slice(0, 2));
 
 function hex(bytes: Bytes) {

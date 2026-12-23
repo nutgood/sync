@@ -8,6 +8,7 @@
   import IconButton from "../ui/IconButton.svelte";
   import Modal from "../ui/Modal.svelte";
   import Spinner from "../ui/Spinner.svelte";
+  import { readDraft } from "./recovery";
   import { uninstall } from "./assets";
   import type { Runtime } from "./runtime.svelte";
   import zetajs from "../../node_modules/zetajs/LICENSE?raw";
@@ -88,7 +89,7 @@
         <div class="row">
           <button class="name" disabled={busy} onclick={()=>open?.(draft)}><bdi>{draft.name}</bdi><small>{date(draft.time,true)}</small></button>
           <IconButton label="Download draft" disabled={busy} onclick={()=>run(async()=>{
-            const latest=await bridge.call("latestDraft",{space:draft.space,node:draft.node});
+            const latest=await readDraft(bridge,draft);
             if(!latest) throw Error("That draft is no longer available.");
             saveBlob(latest.blob,latest.meta.name);
           })}><Download size={17}/></IconButton>

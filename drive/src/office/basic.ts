@@ -130,10 +130,13 @@ export class Basic {
     return !this.readonly && this.pages.some(page=>page.lines.some(l=>l.write)||page.rows?.some(row=>row.cells.some(c=>c.write)));
   }
   get kind(){return formats[this.ext].kind;}
-  async snapshot(){
+  parts(){
     const serializer=new XMLSerializer();
     const changes:Record<string,string>={};
     for(const path of this.changes) changes[path]=serializer.serializeToString(this.docs.get(path)!);
+    return changes;
+  }
+  snapshot(changes=this.parts()){
     return this.files.save(changes);
   }
   dispose(){

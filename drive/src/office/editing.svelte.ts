@@ -34,6 +34,7 @@ function copyName(file:Item,conflict:boolean,taken:Set<string>){
 }
 
 export type Recovery={meta:Draft;blob:Blob};
+type Checkpoint=Recovery|{meta:Draft;parts:Record<string,string>};
 interface Hooks {
   version:(file:Item,bytes:Blob)=>void;
   copy:(file:Item)=>void;
@@ -44,7 +45,7 @@ interface Hooks {
 // keypress needs another capture even when the first save is still running.
 export class Editing {
   file=$state.raw<Item>()!;
-  draft=$state.raw<Recovery|null>(null);
+  draft=$state.raw<Checkpoint|null>(null);
   error=$state("");
   conflict=$state(false);
   saving=$state(false);
@@ -60,6 +61,7 @@ export class Editing {
   private publish?:ReturnType<typeof setTimeout>;
   private closed=false;
   private capturing=false;
+  private delay=300;
   private readonly media:string;
   private base:string;
 
@@ -68,6 +70,7 @@ export class Editing {
     this.file=file;
     this.media=formats[extension(file)!].mime;
     this.draft=draft;
+    if(!editor.checkpoint) this.delay=this.interval(file.size??0,0);
     this.base=draft?.meta.version??file.version!;
     if(this.base!==file.version) this.changedElsewhere();
   }
@@ -96,15 +99,22 @@ export class Editing {
     clearTimeout(this.publish);
     if(!this.conflict) this.autosave();
   }
+  private interval(size:number,cost:number){
+    return Math.min(5000,Math.max(300,Math.ceil(size/1048576)*80,cost*3));
+  }
   private autosave(){
-    this.publish=setTimeout(()=>{if(!this.enteringCell) void this.save(false);},3500);
+    const pause=Math.min(20_000,5000+Math.floor((this.file.size??0)/1048576)*300);
+    this.publish=setTimeout(()=>{if(!this.enteringCell) void this.save(false);},pause);
   }
   private schedule(){
     if(this.timer || this.capturing) return;
     this.timer=setTimeout(()=>{
-      this.timer=undefined;
-      void this.run(()=>this.capture());
-    },150);
+      // Keep a single timer queued, even when an upload is still pending.
+      void this.run(async()=>{
+        this.timer=undefined;
+        await this.capture();
+      });
+    },this.delay);
   }
   private run(work:()=>Promise<void>){
     const job=this.queue.then(async()=>{
@@ -120,18 +130,26 @@ export class Editing {
     const n=this.edits;
     this.capturing=true;
     try {
-      const blob=await this.editor.snapshot();
+      const start=performance.now();
+      const patch=this.editor.checkpoint?.();
+      const seed=patch && !(this.draft && "parts" in this.draft);
+      const blob=patch ? new Blob([JSON.stringify(patch.parts)]) : await this.editor.snapshot();
       if(this.closed) return;
       const meta=await this.session.bridge.call("stageDraft",{
         ...target(this.file), name:this.file.name, media:this.media, version:this.base, previous:this.draft?.meta.revision,
+        partial:!!patch,base:seed ? patch.base : undefined,
       },blob);
-      this.draft={meta,blob};
+      this.delay=this.interval(blob.size,performance.now()-start);
+      this.draft=patch ? {meta,parts:patch.parts} : {meta,blob};
       this.local=n;
       if(!this.conflict) this.error="";
     } finally {
       this.capturing=false;
       if(!this.closed && this.edits!==n) this.schedule();
     }
+  }
+  private savedBytes(draft:Checkpoint){
+    return "blob" in draft?draft.blob:this.editor.snapshot(draft.parts);
   }
   flush(){
     clearTimeout(this.timer);
@@ -150,7 +168,8 @@ export class Editing {
         await this.capture();
         if(!this.draft || this.closed) return;
         if(this.conflict) throw Error(this.error);
-        const {meta,blob}=this.draft;
+        const {meta}=this.draft;
+        const blob=await this.savedBytes(this.draft);
         const ref=target(this.file);
         let version:string;
         try {
@@ -179,7 +198,7 @@ export class Editing {
       try {
         await this.commit();
         await this.capture();
-        const blob=this.draft?.blob??await this.editor.snapshot();
+        const blob=await (this.draft?this.savedBytes(this.draft):this.editor.snapshot());
         const {home:space,bridge}=this.session;
         const list=async()=>new Set((await bridge.call("list",{space,parent:ROOT})).map(item=>item.name));
         let taken=await list();
@@ -208,7 +227,7 @@ export class Editing {
   download(){
     return this.run(async()=>{
       await this.commit();
-      const blob=this.dirty || !this.draft ? await this.editor.snapshot() : this.draft.blob;
+      const blob=await (this.dirty || !this.draft?this.editor.snapshot():this.savedBytes(this.draft));
       saveBlob(blob,this.file.name);
     });
   }

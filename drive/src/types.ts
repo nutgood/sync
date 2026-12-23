@@ -232,8 +232,8 @@ export type CallMap = {
   readPreview: [Preview, Blob|null];
   publishPreview: [Preview, boolean];
   saveOffice: [Versioned & {media:string}, Id];
-  latestDraft: [Target, {meta:Draft; blob:Blob}|null];
-  stageDraft: [Versioned & {name:string; media:string; previous?:string}, Draft];
+  latestDraft: [Target, {meta:Draft; blob:Blob; changes?:Blob}|null];
+  stageDraft: [Versioned & {name:string; media:string; previous?:string; partial?:boolean; base?:Blob}, Draft];
   discardDraft: [Target & {revision:string}, void];
   drafts: [None, Draft[]];
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];

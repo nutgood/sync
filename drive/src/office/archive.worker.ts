@@ -86,7 +86,10 @@ function save(changes:Record<string,string>){
   for(const name of names){
     if(name==="mimetype") continue;
     if(xml.test(name) && Object.hasOwn(changes,name)) files[name]=strToU8(changes[name]);
-    entries[name]=files[name];
+    // Recompressing embedded photos or audio on each save is expensive
+    // and usually makes these already compressed formats slightly larger.
+    entries[name]=/\.(?:jpe?g|png|webp|gif|avif|mp[34]|mov|m4a|ogg|webm|zip)$/i.test(name)
+      ? [files[name],{level:0}] : files[name];
   }
   const bytes=zipSync(entries,{level:2});
   if(bytes.length>maxFile) throw Error(large);

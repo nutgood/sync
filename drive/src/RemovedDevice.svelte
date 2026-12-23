@@ -19,7 +19,8 @@
   });
   function download(draft:Draft) {
     return task.run(async () => {
-      const local=await bridge.call("latestDraft",{space:draft.space,node:draft.node});
+      const {readDraft}=await import("./office/recovery");
+      const local=await readDraft(bridge,draft);
       if(!local || local.meta.revision!==draft.revision) throw Error("This draft changed. Reopen local recovery.");
       saveBlob(local.blob,draft.name);
     });
