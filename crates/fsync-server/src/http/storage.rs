@@ -32,7 +32,7 @@ use crate::domain::quota::{finish_upload_reservation, reserve, upload_reservatio
 use crate::domain::state::{Need, authorize_space};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::store::{run_read, run_write, tables};
+use crate::store::{run_read, run_write};
 
 use super::{CBOR_SEQ, parse_hex, query_map};
 use spool::{Spool, Upload};

@@ -267,15 +267,7 @@ async fn delete_files(
 ) -> Result<(u64, Option<ApiError>), ApiError> {
     use crate::store::Table;
     let _guards = state.chunk_locks.lock_many(&ids).await;
-    let check = ids.clone();
-    let candidates = run_read(state.meta.clone(), move |tx| {
-        tx.prefetch(&mut check.iter().map(|c| (Table::Blob, tables::blob::key(c))))?;
-        check
-            .iter()
-            .map(|c| tables::blob::T.exists(tx, &tables::blob::key(c)))
-            .collect::<Result<Vec<_>, _>>()
-    })
-    .await?;
+    let candidates = crate::domain::manifests::file_references(state, &ids).await?;
     let results = futures_util::future::join_all(ids.iter().copied().zip(candidates).map(
         |(c, revived)| async move {
             if !revived {

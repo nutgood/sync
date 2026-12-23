@@ -41,18 +41,11 @@ async fn clean_unpublished(st: &AppState, rest: &[Verified]) -> ApiResult<()> {
         .filter(|v| v.at.is_some())
         .map(|v| v.chunk_id)
         .collect::<Vec<_>>();
-    let unused = run_read(st.meta.clone(), move |tx| {
-        let mut unused = Vec::new();
-        for id in &ids {
-            if !tables::blob::T.exists(tx, &tables::blob::key(id))? {
-                unused.push(*id);
-            }
+    let referenced = crate::domain::manifests::file_references(st, &ids).await?;
+    for (id, keep) in ids.into_iter().zip(referenced) {
+        if !keep {
+            st.blobs.delete(BlobKey(id)).await?;
         }
-        Ok::<_, ApiError>(unused)
-    })
-    .await?;
-    for id in unused {
-        st.blobs.delete(BlobKey(id)).await?;
     }
     Ok(())
 }
