@@ -47,9 +47,9 @@ export function xlsx(){
     "xl/worksheets/sheet3.xml":'<worksheet xmlns="'+xls+'"><sheetData><row r="1"><c r="A1"><f>Survey!B3</f><v>16</v></c></row></sheetData></worksheet>',
     "xl/sharedStrings.xml":'<sst xmlns="'+xls+'"><si><t>North inlet</t></si></sst>',
     "xl/worksheets/sheet2.xml":'<worksheet xmlns="'+xls+'"><sheetData>'+
-      '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12</v></c></row>'+
-      '<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"><v>4</v></c></row>'+
-      '<row r="3"><c r="B3"><f>SUM(B1:B2)</f><v>16</v></c></row>'+
+      '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12</v></c><c r="C1"><f t="array" ref="C1:C3">B1:B3*2</f><v>24</v></c></row>'+
+      '<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"><v>4</v></c><c r="C2"><v>8</v></c></row>'+
+      '<row r="3"><c r="B3"><f>SUM(B1:B2)</f><v>16</v></c><c r="C3"><v>32</v></c></row>'+
       '</sheetData></worksheet>',
   });
 }

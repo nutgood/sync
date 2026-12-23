@@ -64,6 +64,9 @@ Module.uno_main.then(port=>{
   function editingCell(){
     if(/\.(ods|xlsx)$/.test(path)) drive.postMessage({type:"input"});
   }
+  canvas.addEventListener("pointerdown",()=>{
+    if(/\.(ods|xlsx)$/.test(path)) drive.postMessage({type:"accepted"});
+  },true);
   window.addEventListener("paste",editingCell,true);
   window.addEventListener("compositionstart",editingCell,true);
   window.addEventListener("keydown",event=>{
@@ -72,9 +75,14 @@ Module.uno_main.then(port=>{
       event.stopImmediatePropagation();
       drive.postMessage({type:"save"});
     } else if(/\.(ods|xlsx)$/.test(path)){
-      if(["Escape","Enter","Tab"].includes(event.key)) drive.postMessage({type:"accepted"});
+      // Tab belongs to Calc. Browser focus traversal would send the
+      // following cell's keystrokes outside the sandbox.
+      if(event.key==="Tab") event.preventDefault();
+      if(["Escape","Enter","Tab","Delete","ArrowUp","ArrowDown","ArrowRight","ArrowLeft"].includes(event.key)){
+        drive.postMessage({type:"accepted"});
+      }
       else if((event.key.length===1 && !event.ctrlKey && !event.metaKey) ||
-              ["Backspace","Delete","F2","Process"].includes(event.key)) editingCell();
+              ["Backspace","F2","Process"].includes(event.key)) editingCell();
     }
   },true);
 });

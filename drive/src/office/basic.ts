@@ -1,7 +1,7 @@
 import { Archive, type PackageParts } from "./archive";
 import { formats, type Extension } from "./formats";
 import { all, attr, create, documentPages, drawNS, first, parse, slide, tableNS, type Line, type Page } from "./xml";
-import { grid, inlineText, invalidate, table } from "./sheets";
+import { grid, inlineText, invalidate, protectMatrices, table } from "./sheets";
 
 function ordered(meta:Document,relations:Document|undefined,presentation:boolean){
   const nodes=all(meta,presentation?"sldId":"sheet");
@@ -54,6 +54,7 @@ export class Basic {
       this.docs.set(path,d);
       return d;
     };
+    const results=new Set<Element>();
     let invalidated=false;
     const dirty=()=>{
       if(invalidated || this.kind!=="spreadsheet") return;
@@ -69,12 +70,15 @@ export class Basic {
           }
           calc.setAttribute("fullCalcOnLoad","1");
           this.changes.add(path);
-        } else if(invalidate(part,this.ext==="ods")) this.changes.add(path);
+        } else if(invalidate(part,this.ext==="ods",results)) this.changes.add(path);
       }
       for(const page of this.pages) for(const row of page.rows??[]) for(const cell of row.cells){
         if(cell.formula) cell.text="";
       }
     };
+    function disableCells(pages:Page[]){
+      for(const page of pages) for(const row of page.rows??[]) for(const cell of row.cells) cell.write=undefined;
+    }
     const accept=(path:string,pages:Page[])=>{
       for(const page of pages){
         const watch=(line:Line)=>{
@@ -100,8 +104,10 @@ export class Basic {
       const path=ext==="docx"?"word/document.xml":"content.xml";
       const content=doc(path);
       if(!content) return;
+      const safe=ext!=="ods" || protectMatrices(content,true,results);
       const pages=ext==="odp" ? all(content,"page",drawNS).map((p,i)=>slide(p,i+1,true)) :
-        ext==="ods" ? all(content,"table",tableNS).map((t,i)=>table(t,i+1)) : documentPages(content,ext==="odt");
+        ext==="ods" ? all(content,"table",tableNS).map((t,i)=>table(t,i+1,results)) : documentPages(content,ext==="odt");
+      if(!safe) disableCells(pages);
       accept(path,pages);
       return;
     }
@@ -116,14 +122,13 @@ export class Basic {
     for(const {path,title,hidden} of ordered(meta,refs,presentation)){
       const part=doc(path);
       if(!part){incomplete=true;continue;}
+      if(!presentation && !protectMatrices(part,false,results)) incomplete=true;
       if(hidden) continue;
       if(presentation && attr(part.documentElement,"show")==="0") continue;
-      accept(path,[presentation?slide(part.documentElement,this.pages.length+1,false):grid(part,title,strings)]);
+      accept(path,[presentation?slide(part.documentElement,this.pages.length+1,false):grid(part,title,strings,results)]);
     }
     // Don't edit inputs if we couldn't inspect every dependent sheet.
-    if(!presentation && incomplete){
-      for(const page of this.pages) for(const row of page.rows??[]) for(const cell of row.cells) cell.write=undefined;
-    }
+    if(!presentation && incomplete) disableCells(this.pages);
   }
   get text(){return this.pages.map(pageText).join("\n").slice(0,32_000);}
   get editable(){

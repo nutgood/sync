@@ -36,6 +36,10 @@ export class PreviewIndex {
     return {hits,batch,searched,remaining};
   }
 
+  // A temporary read failure counts against this batch, but the
+  // version is still eligible when the user retries.
+  failed(){this.reads++;}
+
   record(id:string,value?:string){
     this.reads++;
     const text=value===undefined?undefined:normalize(value);

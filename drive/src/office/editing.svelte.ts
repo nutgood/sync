@@ -85,7 +85,7 @@ export class Editing {
     this.enteringCell=pending;
     clearTimeout(this.publish);
     if(!pending && this.edits!==this.local) this.schedule();
-    if(!pending && !this.conflict && (this.dirty || this.draft)) this.autosave();
+    if(!this.conflict && (this.edits!==this.local || this.draft)) this.autosave();
   }
   private async commit(){
     if(!this.editor.commit) return;
@@ -105,7 +105,7 @@ export class Editing {
   }
   private autosave(){
     const pause=Math.min(20_000,5000+Math.floor((this.file.size??0)/1048576)*300);
-    this.publish=setTimeout(()=>{if(!this.enteringCell) void this.save(false);},pause);
+    this.publish=setTimeout(()=>void this.save(false),pause);
   }
   private schedule(){
     if(this.timer || this.capturing) return;
@@ -127,7 +127,9 @@ export class Editing {
     return job;
   }
   private async capture(){
-    if(this.local===this.edits || this.enteringCell) return;
+    // Passive Calc snapshots include all committed values and leave
+    // the active input alone. The next cell must not starve earlier ones.
+    if(this.local===this.edits) return;
     const n=this.edits;
     this.capturing=true;
     try {

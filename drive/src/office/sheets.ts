@@ -5,21 +5,22 @@ export function letter(col:number){
   for(let i=col;i>=0;i=Math.floor(i/26)-1) label=String.fromCharCode(65+(i%26))+label;
   return label;
 }
+const colNumber=(letters:string)=>Array.from(letters).reduce((n,c)=>n*26+c.charCodeAt(0)-64,0)-1;
 function column(cell:Element,next:number){
   const ref=attr(cell,"r")?.match(/^[A-Z]{1,3}/)?.[0];
-  return ref ? Array.from(ref).reduce((n,c)=>n*26+c.charCodeAt(0)-64,0)-1 : next;
+  return ref ? colNumber(ref) : next;
 }
 const decimal=(s:string)=>/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s) && s.replace(/[^0-9]/g,"").length<=15;
 export const inlineText=(el:Element)=>all(el,"t").map(t=>t.textContent??"").join("");
 
-function cell(el:Element,col:number,strings:string[]):Cell{
+function cell(el:Element,col:number,strings:string[],matrix:boolean):Cell{
   const type=attr(el,"t");
   const raw=first(el,"v")?.textContent??"";
   const formula=first(el,"f");
   const text=type==="s"?strings[Number(raw)]??"":type==="inlineStr"?inlineText(el):type==="b"?(raw==="1"?"TRUE":"FALSE"):raw;
   const numeric=!!raw && (type===undefined||type==="n");
-  const protectedCell=formula || type==="b" || type==="e" || type==="d";
-  return {text,col,numeric,formula:formula ? "="+formula.textContent : undefined,
+  const protectedCell=formula || matrix || type==="b" || type==="e" || type==="d";
+  return {text,col,numeric,formula:formula ? "="+formula.textContent : matrix?"Array result":undefined,
     write:protectedCell ? undefined : value=>{
       // An edit to a shared string belongs to this cell only. Always
       // treat text beginning with '=' as literal text in the basic editor.
@@ -39,7 +40,7 @@ function cell(el:Element,col:number,strings:string[]):Cell{
     }};
 }
 
-export function grid(doc:Document,title:string,strings:string[]):Page{
+export function grid(doc:Document,title:string,strings:string[],results:Set<Element>):Page{
   const rows:Row[]=[];
   const sheet=first(doc,"sheetData");
   if(!sheet) throw Error("This worksheet is missing its grid.");
@@ -51,7 +52,7 @@ export function grid(doc:Document,title:string,strings:string[]):Page{
     for(const c of all(el,"c")){
       const col=column(c,position);
       position=col+1;
-      if(col<256 && cells.length<256) cells.push(cell(c,col,strings));
+      if(col<256 && cells.length<256) cells.push(cell(c,col,strings,results.has(c)));
     }
     if(cells.length) rows.push({index,cells});
     if(rows.length>=2000) break;
@@ -70,20 +71,23 @@ const paragraphs=(c:Element)=>Array.from(c.children).filter(n=>n.namespaceURI===
 
 // A single input may be referenced across sheets. Preserve the formulas
 // themselves and never present an old cached total as a new calculation.
-export function invalidate(doc:Document,odf:boolean){
+export function invalidate(doc:Document,odf:boolean,results:Set<Element>){
   let changed=false;
   if(odf){
     for(const c of all(doc,"table-cell",tableNS)){
-      if(!c.hasAttributeNS(tableNS,"formula")) continue;
+      if(!c.hasAttributeNS(tableNS,"formula") && !results.has(c)) continue;
       clearValue(c);
       for(const p of paragraphs(c)) p.remove();
       changed=true;
     }
   } else {
-    for(const f of all(doc,"f",doc.documentElement.namespaceURI??"*")){
-      const cell=f.parentElement;
-      if(cell?.localName!=="c") continue;
+    for(const cell of all(doc,"c",doc.documentElement.namespaceURI??"*")){
+      if(!first(cell,"f") && !results.has(cell)) continue;
       first(cell,"v")?.remove();
+      if(results.has(cell)){
+        first(cell,"is")?.remove();
+        cell.removeAttribute("t");
+      }
       changed=true;
     }
   }
@@ -96,7 +100,68 @@ const repeat=(el:Element,axis:string)=>{
   const n=Number(raw);
   return Number.isSafeInteger(n) && n>=1 ? Math.min(1048576,n) : 1048576;
 };
-export function table(sheet:Element,n:number):Page{
+// Only the anchor of a matrix or spilled result carries the formula.
+// Track rectangles in sheet coordinates without expanding a sparse sheet.
+type Rect={left:number;right:number;top:number;bottom:number};
+function reference(value:string){
+  const match=value.replaceAll("$","").match(/^([A-Z]{1,3})([1-9]\d{0,6})$/);
+  if(!match) return;
+  return {x:colNumber(match[1]),y:Number(match[2])};
+}
+export function protectMatrices(doc:Document,odf:boolean,results:Set<Element>){
+  const sheets=odf?all(doc,"table",tableNS):[first(doc,"sheetData")];
+  let budget=2_000_000;
+  for(const sheet of sheets){
+    if(!sheet) continue;
+    const areas:Rect[]=[];
+    const cells:{element:Element;rect:Rect}[]=[];
+    let next=1;
+    for(const row of all(sheet,odf?"table-row":"row")){
+      const top=odf?next:Number(attr(row,"r"))||next;
+      const height=odf?repeat(row,"rows"):1;
+      next=top+height;
+      let pos=0;
+      for(const element of row.children){
+        if(odf ? !["table-cell","covered-table-cell"].includes(element.localName) : element.localName!=="c") continue;
+        const left=odf?pos:column(element,pos);
+        const width=odf?repeat(element,"columns"):1;
+        pos=left+width;
+        cells.push({element,rect:{left,top,right:pos-1,bottom:next-1}});
+        if(odf){
+          const x=Number(attr(element,"number-matrix-columns-spanned")??1);
+          const y=Number(attr(element,"number-matrix-rows-spanned")??1);
+          if(x===1 && y===1) continue;
+          if(width!==1 || height!==1 || !Number.isSafeInteger(x) || !Number.isSafeInteger(y) || x<1 || y<1) return false;
+          areas.push({left,top,right:left+x-1,bottom:top+y-1});
+        } else {
+          const formula=first(element,"f");
+          const type=attr(formula,"t");
+          if(type!=="array" && type!=="dataTable") continue;
+          const [a,b=a,...extra]=(attr(formula,"ref")??"").split(":");
+          const start=reference(a),end=reference(b);
+          if(extra.length || start?.x!==left || start.y!==top || !end || end.x<left || end.y<top) return false;
+          areas.push({left,top,right:end.x,bottom:end.y});
+        }
+      }
+    }
+    if(!areas.length) continue;
+    budget-=areas.length*cells.length;
+    if(budget<0) return false;
+    for(const {rect:c,element} of cells){
+      for(const r of areas){
+        if(c.right<r.left || c.left>r.right || c.bottom<r.top || c.top>r.bottom) continue;
+        // Repeated ODF cells may straddle a range. Leave these workbooks
+        // to the full editor to avoid clearing unrelated values.
+        if(c.left<r.left || c.right>r.right || c.top<r.top || c.bottom>r.bottom) return false;
+        results.add(element);
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+export function table(sheet:Element,n:number,results:Set<Element>):Page{
   const title=attr(sheet,"name")||"Sheet "+n;
   const rows:Row[]=[];
   let index=1;
@@ -108,7 +173,7 @@ export function table(sheet:Element,n:number):Page{
       if(!["table-cell","covered-table-cell"].includes(c.localName)) continue;
       const count=repeat(c,"columns");
       const type=c.getAttributeNS(officeNS,"value-type");
-      const formula=c.getAttributeNS(tableNS,"formula")??undefined;
+      const formula=c.getAttributeNS(tableNS,"formula")??(results.has(c)?"Array result":undefined);
       const p=paragraphs(c);
       const lines=p.map(el=>paragraph(el,false,true));
       let line=p.length===1?lines[0]:undefined;

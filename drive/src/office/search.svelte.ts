@@ -36,11 +36,18 @@ export class Search {
       const controller=new AbortController();
       const {signal}=controller;
       const run=async()=>{
-        let examined=searched;
+        let examined=searched,failed=0;
         for(const item of batch){
           if(signal.aborted) return;
           this.progress="Searching inside documents…";
-          const preview=await readCover(bridge,item,signal).catch(()=>undefined);
+          let preview;
+          try {preview=await readCover(bridge,item,signal);}
+          catch {
+            if(signal.aborted) return;
+            this.index.failed();
+            failed++;
+            continue;
+          }
           if(signal.aborted) return;
           const matched=this.index.record(key(item),preview?.text);
           if(matched!==null) examined++;
@@ -50,8 +57,9 @@ export class Search {
           }
         }
         if(signal.aborted) return;
-        this.remaining=remaining;
-        this.progress=examined===0 ? "No searchable document previews yet" :
+        this.remaining=remaining+failed;
+        this.progress=failed ? "Some document previews couldn’t be read. Search more to retry." :
+          examined===0 ? "No searchable document previews yet" :
           "Searched "+examined+" document preview"+(examined>1?"s":"")+" on this device";
       };
       const timer=setTimeout(()=>untrack(()=>void run()),220);

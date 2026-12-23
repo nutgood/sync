@@ -168,6 +168,11 @@ test("document search keeps earlier hits past the text cache and counts unavaila
   expect(changed.batch).toEqual(["0:v2"]);
   expect([...changed.hits]).toEqual(["599:v1"]);
   expect(index.page("seals",items,key,64).hits.size).toBe(0);
+  const retry=new PreviewIndex();
+  retry.page("inlet",["v1"],key,1);
+  retry.failed();
+  expect(retry.page("inlet",["v1"],key,1).remaining).toBe(1);
+  expect(retry.page("inlet",["v1"],key,2).batch).toEqual(["v1"]);
 });
 
 test("encrypted previews can be searched on a second device and follow replacement versions",async({page,browser,drive})=>{
@@ -301,6 +306,7 @@ test("quick editing keeps other package parts, slide order, shared strings and f
   await field(page,"B2").fill("32");
   await expect(field(page,"A2")).toHaveValue("North inlet");
   await expect(field(page,"B3")).toHaveCount(0);
+  for(const label of ["C1","C2","C3"]) await expect(field(page,label)).toHaveCount(0);
   await screenshot(page,"office-quick-sheet");
   await field(page,"B1").clear();
   const spreadsheet=await downloadParts(page,"Results.xlsx");
@@ -309,6 +315,9 @@ test("quick editing keeps other package parts, slide order, shared strings and f
   expect(grid).toContain("<v>32</v>");
   expect(grid).toContain('<c r="B1"/>');
   expect(grid).not.toContain("<v>16</v>");
+  expect(grid).toContain('t="array" ref="C1:C3"');
+  expect(grid).toContain('<c r="C2"/>');
+  expect(grid).toContain('<c r="C3"/>');
   expect(spreadsheet["xl/worksheets/sheet3.xml"]).not.toContain("<v>16</v>");
   expect(spreadsheet["xl/workbook.xml"]).toContain('fullCalcOnLoad="1"');
   expect(grid).toContain('t="inlineStr"');
@@ -357,10 +366,14 @@ test("OpenDocument line breaks, hidden metadata and dependent cell values surviv
   await add(page,"Counts.ods",await odf("ods",s=>s.replace("<table:table-row>","<table:table-row>"+
     '<table:table-cell office:value-type="float" office:value="14"><text:p>14</text:p></table:table-cell>'+
     '<table:table-cell table:formula="of:=[.A1]*2" office:value-type="float" office:value="28"><text:p>28</text:p></table:table-cell>'+
-    '<table:table-cell/>')),"application/octet-stream");
+    '<table:table-cell/>'+
+    '<table:table-cell table:formula="of:=[.A1:.B1]*2" table:number-matrix-columns-spanned="2" office:value-type="float" office:value="28"><text:p>28</text:p></table:table-cell>'+
+    '<table:table-cell office:value-type="float" office:value="56"><text:p>56</text:p></table:table-cell>')),"application/octet-stream");
   await open(page,"Counts.ods").click();
   await button(page,"Edit").click();
   await field(page,"A1").fill("15");
+  await expect(field(page,"D1")).toHaveCount(0);
+  await expect(field(page,"E1")).toHaveCount(0);
   await field(page,"C1").fill("Count");
   await field(page,"C1").fill("Samples");
   const cells=(await downloadParts(page,"Counts.ods"))["content.xml"];
@@ -368,6 +381,8 @@ test("OpenDocument line breaks, hidden metadata and dependent cell values surviv
   expect(cells).toContain('office:value="15"');
   expect(cells).not.toContain('office:value="28"');
   expect(cells).not.toContain(">28<");
+  expect(cells).not.toContain('office:value="56"');
+  expect(cells).not.toContain(">56<");
   expect(cells).not.toContain(">Count<");
   expect(cells).toContain(">Samples<");
 });
@@ -513,6 +528,40 @@ test("optional full editor renders, exports, saves offline and reuses verified b
       expect(content(sheet.data)).toContain(value);
       await button(page,"Close file").click();
     }
+    // A long burst must produce a recoverable draft even with another
+    // cell's uncommitted text still in the input line.
+    const peer=await context.newPage();
+    await peer.goto(host.origin);
+    await expect(open(peer,"Fieldwork.ods")).toBeVisible();
+    await page.bringToFront();
+    await create(page,"Spreadsheet","Rapid entry");
+    await expect(page.getByText("Full editor",{exact:true})).toBeVisible();
+    for(let i=0;i<20;i++){
+      await page.keyboard.type("N"+i);
+      await page.keyboard.press("Enter");
+    }
+    await page.keyboard.type("Next");
+    await expect(page.getByText(/Editing cell/)).toBeVisible();
+    await expect(open(peer,"Rapid entry.ods")).toBeVisible();
+    await expect.poll(async()=>{
+      await open(peer,"Rapid entry.ods").click();
+      await expect(button(peer,"Close file")).toBeEnabled();
+      let complete=false;
+      try {
+        if(await button(peer,"Download draft").waitFor({timeout:1200}).then(()=>true,()=>false)){
+          const copy=await bytes(peer,()=>button(peer,"Download draft").click());
+          const xml=content(copy.data);
+          complete=Array.from({length:20},(_,i)=>">N"+i+"<").every(value=>xml.includes(value));
+        }
+      } finally {await button(peer,"Close file").click();}
+      return complete;
+    },{timeout:15_000}).toBe(true);
+    await page.close();
+    await open(peer,"Rapid entry.ods").click();
+    await expect(button(peer,"Download draft")).toBeVisible();
+    const recovered=await bytes(peer,()=>button(peer,"Download draft").click());
+    expect(content(recovered.data)).toContain(">N19<");
+    await peer.close();
     expect(files.length).toBe(4);
     expect(thirdParty).toEqual([]);
   } finally {await host.cleanup();}
