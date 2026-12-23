@@ -82,6 +82,62 @@ fn put_flush_read_elsewhere() {
     assert!(block_on(r.read_to_end()).unwrap().is_empty());
 }
 
+#[test]
+fn read_to_reports_only_the_remaining_verified_range_and_stops_on_sink_error() {
+    struct Full(usize);
+    impl crate::ByteSink for Full {
+        fn write<'a>(&'a mut self, _: &'a [u8]) -> crate::LocalFuture<'a, Result<(), HostError>> {
+            self.0 += 1;
+            Box::pin(std::future::ready(Err(HostError::Other(
+                "disk full".into(),
+            ))))
+        }
+    }
+
+    let (srv, a, space) = setup("destination@example.org");
+    let bytes = data(12, 5_000_000);
+    let file = put(&space, "/file", bytes.clone());
+    block_on(a.flush()).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, "destination@example.org");
+    let peer = block_on(b.space("files")).unwrap();
+    let remote = block_on(peer.node("/file")).unwrap().unwrap();
+    let mut full = Full(0);
+    assert!(
+        matches!(block_on(remote.read_to(&mut full)), Err(Error::Host(HostError::Other(e))) if e == "disk full")
+    );
+    assert_eq!(full.0, 1);
+
+    let mut sink = vec![13];
+    let mut range = remote.read(Some((71, 4_200_000)));
+    let first = block_on(range.next()).unwrap().unwrap();
+    let start = 71 + first.len();
+    assert!(start < 4_200_000);
+    assert_eq!(
+        block_on(range.read_to(&mut sink)).unwrap(),
+        (4_200_000 - start) as u64
+    );
+    assert_eq!(sink[0], 13);
+    assert_eq!(sink[1..], bytes[start..4_200_000]);
+    assert_eq!(
+        block_on(remote.read(Some((13, 10))).read_to(&mut full)).unwrap(),
+        0
+    );
+    assert_eq!(full.0, 1);
+
+    let past = block_on(file.versions()).unwrap()[0].id;
+    put(&space, "/file", vec![7]);
+    let prior = block_on(file.at(past)).unwrap();
+    sink.clear();
+    assert_eq!(
+        block_on(prior.read_to(&mut sink)).unwrap(),
+        bytes.len() as u64
+    );
+    assert_eq!(sink, bytes);
+    sink.clear();
+    assert_eq!(block_on(file.read_to(&mut sink)).unwrap(), 1);
+    assert_eq!(sink, [7]);
+}
+
 /// Cancelling a data fetch leaves a completed manifest in the cache and
 /// doesn't cancel a later download or a read served entirely from disk.
 #[test]

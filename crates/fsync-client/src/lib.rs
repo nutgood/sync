@@ -74,7 +74,7 @@ pub use directory::{Directory, NodeInfo};
 pub use error::{Error, TamperCheck, TamperReport};
 pub use events::{Event, EventStream, NewAccountWarning, Status};
 pub use host::{
-    BlobKind, BlobWrite, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse,
+    BlobKind, BlobWrite, ByteSink, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse,
     IdTokenSource, LocalStore, Method, RealtimeConnection, StoreError, TableId, Transport,
     TransportError, UploadPolicy, WriteBatch, WriteOp,
 };
@@ -1886,6 +1886,26 @@ impl ReadStream {
         self.state.next().await
     }
 
+    /// Stream the remaining verified bytes to a destination in order and
+    /// return the number written. Fetching and verifying the next piece can
+    /// overlap one pending write. Dropping this future stops further reads.
+    ///
+    /// A failed or cancelled download can leave a prefix at the destination.
+    /// For atomic publication, write to a temporary file and rename on success.
+    pub async fn read_to(mut self, sink: &mut (impl ByteSink + ?Sized)) -> Result<u64, Error> {
+        let mut total = 0;
+        let mut piece = self.next().await.transpose()?;
+        while let Some(bytes) = piece {
+            let (_, next) = futures::try_join!(
+                async { sink.write(&bytes).await.map_err(Error::from) },
+                async { self.next().await.transpose() }
+            )?;
+            total += bytes.len() as u64;
+            piece = next;
+        }
+        Ok(total)
+    }
+
     /// Everything left, concatenated.
     pub async fn read_to_end(&mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
@@ -1912,6 +1932,11 @@ impl VersionView {
             objects::read::Target::Version(self.node.id, self.info.id),
             range,
         )
+    }
+
+    /// Stream this version's verified content to a destination.
+    pub async fn read_to(&self, sink: &mut (impl ByteSink + ?Sized)) -> Result<u64, Error> {
+        self.read(None).read_to(sink).await
     }
 
     /// Reads all of this version's content.
@@ -1971,6 +1996,11 @@ impl Node {
     /// Streams `[start, end)` of the winner head's content (C-10.4).
     pub fn read(&self, range: Option<(u64, u64)>) -> ReadStream {
         ReadStream::new(&self.space, objects::read::Target::Head(self.id), range)
+    }
+
+    /// Stream the winner head's verified content to a destination.
+    pub async fn read_to(&self, sink: &mut (impl ByteSink + ?Sized)) -> Result<u64, Error> {
+        self.read(None).read_to(sink).await
     }
 
     /// Reads all content of the winner head (C-10.4).

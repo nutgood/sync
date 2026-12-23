@@ -342,6 +342,21 @@ pub trait ByteSource {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> LocalBoxFuture<'a, Result<usize, HostError>>;
 }
 
+/// Destination for verified bytes from [`crate::ReadStream::read_to`].
+/// Implementations must accept the whole slice or return an error. Awaiting
+/// capacity here applies backpressure to the read. Only one write runs at once.
+pub trait ByteSink {
+    /// Append the next verified piece in order.
+    fn write<'a>(&'a mut self, bytes: &'a [u8]) -> LocalBoxFuture<'a, Result<(), HostError>>;
+}
+
+impl ByteSink for Vec<u8> {
+    fn write<'a>(&'a mut self, bytes: &'a [u8]) -> LocalBoxFuture<'a, Result<(), HostError>> {
+        self.extend_from_slice(bytes);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
 // ------------------------------------------------------------------ type erasure (C-2.8)
 
 pub(crate) trait DynTransport {
