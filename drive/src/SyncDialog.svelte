@@ -120,7 +120,11 @@
 <Modal title="Sync details" onClose={close} busy={task.busy} class="manage-dialog">
   {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
   {#if cancel}
-    <p>Discard the unsynced change “<bdi>{cancel.label}</bdi>”? Its local data may be lost.</p>
+    {#if cancel.staged>1}
+      <p>Discard all {cancel.staged} files in this upload? You may lose the only local copies.</p>
+    {:else}
+      <p>Discard the unsynced change “<bdi>{cancel.label}</bdi>”? Its local data may be lost.</p>
+    {/if}
     <div class="modal-actions">
       <Button disabled={task.busy} onclick={() => cancel = undefined}>Keep</Button>
       <Button class="danger" disabled={task.busy} onclick={() => task.run(discard)}>Discard change</Button>

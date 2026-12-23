@@ -195,3 +195,44 @@ test("a successful Sync request wins over a stale offline hint on a local networ
   await expect(status).toHaveText("Synced");
   expect(await page.evaluate(()=>navigator.onLine)).toBe(false);
 });
+
+test("small siblings share a pending upload with separate exports, and naming errors skip only one file",async({page,drive,browser})=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"coast");
+  const peer=await browser.newPage();
+  const file=(name:string,body:string)=>({name,mimeType:"text/plain",buffer:Buffer.from(body)});
+  const select=field(page,"Select files to upload");
+  try {
+    await pair(page,peer,drive.origin,"coast");
+    await sync(page);
+    await page.context().setOffline(true);
+    await select.setInputFiles([file("East.txt","one"),file("West.txt","two"),file("Empty.txt","")]);
+    await expect(open(page,"Empty.txt")).toBeVisible();
+    await button(page,"Sync details").click();
+    const row=dialog(page).locator(".activity-row").filter({hasText:"upload 3 files"});
+    await expect(row).toHaveCount(1);
+    await row.getByRole("button",{name:"Export"}).click();
+    const saved=await bytes(page,()=>button(page,"Save West.txt").click());
+    expect(saved.data.toString()).toBe("two");
+    await row.getByRole("button",{name:"Discard"}).click();
+    await expect(dialog(page)).toContainText("Discard all 3 files");
+    await button(page,"Keep").click();
+    await button(page,"Close").click();
+    await page.context().setOffline(false);
+    await sync(page);
+    await expect(open(peer,"Empty.txt")).toBeVisible();
+    await select.setInputFiles([file("North.txt","fresh"),file("West.txt","duplicate"),file("South.txt","last")]);
+    await expect(open(page,"South.txt")).toBeVisible();
+    await page.getByText("1 file was skipped").click();
+    await expect(page.locator(".skipped")).toContainText("West.txt");
+    await button(page,"Dismiss skipped files").click();
+    await expect(open(peer,"North.txt")).toBeVisible();
+    await expect(open(peer,"South.txt")).toBeVisible();
+    const west=await bytes(peer,()=>action(peer,"West.txt","Download"));
+    expect(west.data.toString()).toBe("two");
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally {
+    await page.context().setOffline(false);
+    await peer.close();
+  }
+});

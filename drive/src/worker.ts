@@ -2,7 +2,7 @@ import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { prepare, claim, discard, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
 import { TransferMeter } from "./transfers";
-import { upload } from "./model";
+import { safeName, upload } from "./model";
 import { drafts } from "./office/drafts";
 import { extension, isPdf, maxFile } from "./office/formats";
 import { Scans } from "./scan";
@@ -396,9 +396,21 @@ Object.assign(globalThis, {
   },
 });
 
-async function command(request: object, transfer?: Blob | Download, cancelled?: Promise<void>) {
+async function command(request: object, transfer?: Blob | File[] | Download, cancelled?: Promise<void>) {
   if (!engine) throw new Error("Drive is locked.");
   return JSON.parse(await engine.command(JSON.stringify(request), transfer, cancelled));
+}
+
+async function stage(request: object, source: Blob | File[]) {
+  // WebKit may expose IndexedDB without StorageManager in workers.
+  // Quota preflight is advisory. The durable write still checks errors.
+  const size = Array.isArray(source) ? source.reduce((n,file)=>n+file.size,0) : source.size;
+  const { usage, quota } = await navigator.storage?.estimate?.().catch(() => undefined) ?? {};
+  if (quota && usage != null && size > quota - usage)
+    throw new Error("There is not enough browser storage to stage this file.");
+  meter.preparing(true);
+  try { return await command(request, source); }
+  finally { scans.close(); connections.stopScanners(); meter.preparing(false); }
 }
 
 async function handle(client:Client, { request, blob, stream }: Packet, signal?: AbortSignal) {
@@ -509,11 +521,24 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         return result;
       },destination,files,(file,index)=>{
         adding=undefined;
-        currentSource=file;
-        progressAt=-Infinity;
         currentFile = files.length>1 ? (index+1)+" of "+files.length+" · "+file.name : file.name;
-        event({type:"progress",done:0,total:file.size});
+        beginProgress([file]);
         staging();
+      },async(space,parent,group,first)=>{
+        if (closing || removed) throw new Error("Drive is locked.");
+        const items=group.map(f=>({
+          name:safeName(f.name), media:f.type||undefined, modified:Math.max(0,f.lastModified),
+        }));
+        currentFile=group.length===files.length ? group.length+" files"
+          : "Files "+(first+1)+"–"+(first+group.length)+" of "+files.length;
+        beginProgress(group);
+        adding={space,parent,name:group[0].name+" + "+(group.length-1)+" more",size:sourceBytes,media:null};
+        staging();
+        const nodes:string[]=await stage({op:"uploadFiles",space,parent,items},group);
+        for (const [i,item] of items.entries()) {
+          if (extension(item)||isPdf(item)) office.push({space,node:nodes[i]});
+        }
+        event({type:"changed"});
       },replace);
       if (client.closed && errors.length) event({type:"alert",message:errors.join("\n")});
       return {errors,office};
@@ -521,15 +546,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
     case "saveOffice": case "upload": case "putBlob": {
       if (request.op==="saveOffice" && (!blob?.size || blob.size>maxFile)) throw Error("Office files must fit within 64 MiB.");
       if (!blob) throw new Error("Choose a file to upload.");
-      // WebKit may expose IndexedDB without StorageManager in workers.
-      // Quota preflight is advisory. The durable write still checks errors.
-      const { usage, quota } = await navigator.storage?.estimate?.().catch(() => undefined) ?? {};
-      if (quota && usage != null && blob.size > quota - usage) {
-        throw new Error("There is not enough browser storage to stage this file.");
-      }
-      meter.preparing(true);
-      try { return await command(request, blob); }
-      finally { scans.close(); connections.stopScanners(); meter.preparing(false); }
+      return stage(request,blob);
     }
     case "read": case "readPreview": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
@@ -618,15 +635,28 @@ const changes = new Set<RequestData["op"]>([
 ]);
 let queued=0;
 let currentFile="";
-let currentSource:Blob|undefined;
+const sourceOffsets=new Map<Blob,number>();
+let sourceBytes=0;
 let adding:StagedFile|undefined;
 let progressAt=-Infinity;
-function reportProgress(file:Blob,done:number){
-  if(file!==currentSource) return;
+function beginProgress(files:File[]) {
+  sourceOffsets.clear();
+  sourceBytes=0;
+  progressAt=-Infinity;
+  for (const file of files) {
+    sourceOffsets.set(file,sourceBytes);
+    sourceBytes+=file.size;
+  }
+  event({type:"progress",done:0,total:sourceBytes});
+}
+function reportProgress(file:Blob,position:number){
+  const offset=sourceOffsets.get(file);
+  if(offset===undefined) return;
+  const done=position+offset;
   const now=performance.now();
-  if(done<file.size && now-progressAt<60) return;
+  if(done<sourceBytes && now-progressAt<60) return;
   progressAt=now;
-  event({type:"progress",done,total:file.size});
+  event({type:"progress",done,total:sourceBytes});
 }
 const staging=()=>event({type:"staging",count:queued,file:currentFile,adding});
 let syncing: Promise<unknown> | undefined;
@@ -663,7 +693,7 @@ connections.listen(ready,(client,data) => {
       if (batch) {
         queued--;
         currentFile="";
-        currentSource=undefined;
+        sourceOffsets.clear();
         adding=undefined;
         event({type:"progress",done:0,total:0});
         staging();
