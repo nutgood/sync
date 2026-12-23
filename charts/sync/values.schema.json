@@ -39,7 +39,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
+  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "uploads", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
   "properties": {
     "global": { "type": "object" },
     "image": {
@@ -124,6 +124,16 @@
     "quota": {
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)$"
+    },
+    "uploads": {
+      "type": "object", "additionalProperties": false,
+      "required": ["spoolSize", "maxConcurrent", "maxPerAccount", "idleTimeoutSeconds"],
+      "properties": {
+        "spoolSize": { "type": "string", "pattern": "^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$" },
+        "maxConcurrent": { "type": "integer", "minimum": 1 },
+        "maxPerAccount": { "type": "integer", "minimum": 1 },
+        "idleTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+      }
     },
     "admin": {
       "type": "object",

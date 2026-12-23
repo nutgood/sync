@@ -74,7 +74,20 @@ seccompProfile:
         path: {{ .file }}
 {{- end -}}
 
+{{- define "sync.spoolBytes" -}}
+{{- $units := dict "B" 1 "KiB" 1024 "MiB" 1048576 "GiB" 1073741824 "TiB" 1099511627776 -}}
+{{- $amount := int64 (regexFind "^[0-9]+" .) -}}
+{{- $unit := index $units (regexFind "[A-Za-z]+$" .) -}}
+{{- if or (not $unit) (gt $amount (div 9223372036854775807 $unit)) -}}
+{{ fail "uploads.spoolSize is invalid or too large" }}
+{{- end -}}
+{{- mul $amount $unit -}}
+{{- end -}}
+
 {{- define "sync.validate" -}}
+{{- if lt (include "sync.spoolBytes" .Values.uploads.spoolSize | int64) 67108864 -}}
+{{ fail "uploads.spoolSize must be at least 64MiB" }}
+{{- end -}}
 {{- $v := .Values -}}
 {{- if not (regexMatch "^[a-z]" (include "sync.fullname" .)) -}}
 {{ fail "Use a release name or fullnameOverride beginning with a letter" }}

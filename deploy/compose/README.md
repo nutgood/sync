@@ -38,6 +38,10 @@ The proxy must preserve Host. Set `DRIVE_TRUST_PROXY=true` only if it overwrites
 
 The [image guide](../images/README.md) covers prebuilt containers, signatures and split-host deployments. The application image is built locally as `sync-host:local`. Set `SYNC_IMAGE` for a different tag. Pin an approved PostgreSQL 19 image with `SYNC_POSTGRES_IMAGE` if needed. For a routine application upgrade, back up first, update the checkout, run `docker compose up --build -d --wait` again and check **Instance** in the console. Use `docker compose down` to stop. **Do not run `down -v` on data you want to keep.**
 
+### Upload limits
+
+Leave room for the upload spool on the data volume. Both Compose files accept `FSYNC_UPLOAD_SPOOL_SIZE`, `FSYNC_UPLOAD_MAX_CONCURRENT`, `FSYNC_UPLOAD_MAX_PER_ACCOUNT` and `FSYNC_UPLOAD_IDLE_TIMEOUT_SECS` in `.env`. See [upload limits](../../docs/upload-limits.md) for sizing, defaults and retry behavior.
+
 ### OpenID Connect
 
 First start the default stack, then follow [the provider setup](../../docs/oidc.md). Set the following in `.env`, using values for your registered client.

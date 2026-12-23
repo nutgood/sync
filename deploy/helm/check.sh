@@ -34,8 +34,24 @@ reject 'kind: Secret'
 reject 'FSYNC_OIDC_'
 reject 'FSYNC_ADMIN_OIDC'
 accept 'FSYNC_ADMIN_TOKEN_FILE'
+accept 'name: FSYNC_UPLOAD_SPOOL_SIZE'
+accept 'value: "2GiB"'
+accept 'name: FSYNC_UPLOAD_MAX_CONCURRENT'
+accept 'name: FSYNC_UPLOAD_MAX_PER_ACCOUNT'
+accept 'name: FSYNC_UPLOAD_IDLE_TIMEOUT_SECS'
 accept 'name: DRIVE_OFFICE'
 reject '/opt/office'
+render --set uploads.spoolSize=64MiB --set uploads.maxConcurrent=20 --set uploads.maxPerAccount=7 --set uploads.idleTimeoutSeconds=27
+accept 'value: "64MiB"'
+accept 'value: "20"'
+accept 'value: "7"'
+accept 'value: "27"'
+invalid --set uploads.spoolSize=63MiB
+invalid --set uploads.spoolSize=65535KiB
+invalid --set uploads.spoolSize=99999999999TiB
+invalid --set uploads.maxConcurrent=0
+invalid --set uploads.maxPerAccount=0
+invalid --set uploads.idleTimeoutSeconds=3601
 render --set-string web.office.mode=off
 accept 'value: "off"'
 render --set web.office.mode=local --set web.office.existingClaim=office-runtime

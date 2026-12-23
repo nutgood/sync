@@ -125,6 +125,14 @@ spec:
             - name: FSYNC_REQUIRE_NFS
               value: "true"
             {{- end }}
+            - name: FSYNC_UPLOAD_SPOOL_SIZE
+              value: {{ $v.uploads.spoolSize | quote }}
+            - name: FSYNC_UPLOAD_MAX_CONCURRENT
+              value: {{ $v.uploads.maxConcurrent | quote }}
+            - name: FSYNC_UPLOAD_MAX_PER_ACCOUNT
+              value: {{ $v.uploads.maxPerAccount | quote }}
+            - name: FSYNC_UPLOAD_IDLE_TIMEOUT_SECS
+              value: {{ $v.uploads.idleTimeoutSeconds | quote }}
             - name: DRIVE_TRUST_PROXY
               value: {{ $v.trustProxy | quote }}
             {{- if and $admin.enabled $admin.publicUrl }}

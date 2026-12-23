@@ -41,6 +41,12 @@ trustProxy: false
 # Pause all requests and mount only the data PVC for offline backups or restore.
 maintenance: false
 quota: 100GiB
+# Per API pod. Leave enough space for the upload spool in the data directory.
+uploads:
+  spoolSize: 2GiB
+  maxConcurrent: 256
+  maxPerAccount: 32
+  idleTimeoutSeconds: 30
 admin:
   enabled: true
   # Optional private origin served through a separate, operator-only proxy.

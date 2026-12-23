@@ -134,6 +134,10 @@ With three or more database instances the default requires one synchronous stand
 
 Drive uses one replica and a Recreate strategy because file locks, local maintenance and live connections belong to one process. Keep the data PVC mounted even with an external database. Set the per-account `quota` and provision enough aggregate capacity. Quotas do not reserve space in the volume.
 
+### Upload limits
+
+The API pod stages uploads under `/data/sync/tmp`. Reserve room for `uploads.spoolSize` (default `2GiB`) plus other files on the data volume. `uploads.maxConcurrent`, `uploads.maxPerAccount` and `uploads.idleTimeoutSeconds` control admission and stalled transfers. See [upload limits](../../docs/upload-limits.md) for response codes and sizing.
+
 ### Use an existing database
 
 Use [the external values file](../../deploy/helm/external.yaml) with an empty database owned by an unprivileged application role. Supply the database URI and password as files. A URI for the example might contain `postgresql://sync@db.example.org:5432/sync?sslmode=require`.
