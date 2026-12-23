@@ -20,6 +20,7 @@ CHAPTER_LENGTHS = {
     "host-demo": [4, 6, 10, 14, 6],
     "apps-demo": [9],
     "office-demo": [5, 5, 5, 10],
+    "scale-demo": [7, 5, 4, 4],
 }
 FPS = 25
 RATE = 24000
@@ -281,7 +282,10 @@ def mux(parts, basename):
                 }
             )
             for a, b, line in cues:
-                content = textwrap.fill(line.replace("\n", " "), width=58)
+                # A line break inside a word changes the searchable transcript.
+                content = textwrap.fill(
+                    line.replace("\n", " "), width=58, break_long_words=False, break_on_hyphens=False
+                )
                 subs.append(f"{len(subs) + 1}\n{clock(start + a)} --> {clock(start + b)}\n{content}\n")
             tick += count
     print(
@@ -293,6 +297,7 @@ def mux(parts, basename):
         "host-demo": "Hosting, sign-in and service accounts",
         "apps-demo": "Native apps and account namespaces",
         "office-demo": "Documents, spreadsheets and presentations",
+        "scale-demo": "File transfers, Office, realtime delivery and storage estimates",
     }.get(basename, "A self-hosted sync walkthrough")
     meta = [";FFMETADATA1", "title=Drive | " + title, "artist=Sync"]
     for i, (no, title, start) in enumerate(chapters):

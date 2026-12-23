@@ -4,13 +4,18 @@ import { defineConfig } from "@playwright/test";
 // URLs in reports. The camera in demo/film.ts sees the page content only.
 process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 delete process.env.DRIVE_SCREENSHOTS;
-if (!process.env.DRIVE_FILM || !process.env.DRIVE_BIN || process.env.DRIVE_TEST_BUNDLE !== "1") {
+const report = process.env.DRIVE_SCALE_DEMO === "1";
+if (
+  !process.env.DRIVE_FILM ||
+  (!report && (!process.env.DRIVE_BIN || process.env.DRIVE_TEST_BUNDLE !== "1"))
+) {
   throw new Error("Use the dedicated recording command in demo/README.md with a standalone host.");
 }
 export default defineConfig({
   testDir: "demo",
-  testMatch:
-    process.env.DRIVE_APPS_DEMO === "1"
+  testMatch: report
+    ? "**/scale.short.ts"
+    : process.env.DRIVE_APPS_DEMO === "1"
       ? "**/apps.short.ts"
       : process.env.DRIVE_HOST_DEMO === "1"
         ? "**/host.short.ts"

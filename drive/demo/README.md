@@ -292,3 +292,40 @@ Use the same Python environment and standalone application as above.
 
 The video and subtitles are in `$DRIVE_FILM/office/edit`. The samples
 and downloaded editor components stay in private build directories.
+
+## Performance walkthrough
+
+The [four performance chapters](scale.short.ts) use the
+[offline report](../../docs/impl/benchmarks/README.md). They show the
+transfer measurements, local draft volume, realtime delivery, API
+throughput, latency and metadata estimates. The browser stays offline
+throughout. This recording requires no server binary or accounts.
+
+Use a separate output directory and the browser, narration environment,
+fonts and voice files from the previous steps. To rehearse without writing
+frames, set `DEMO_REHEARSE=1` for the Playwright command only.
+
+```sh
+(
+  set -eu
+  main="$DRIVE_FILM"
+  export DRIVE_SCALE_DEMO=1 DRIVE_FILM="$main/performance"
+  mkdir -p "$DRIVE_FILM"
+  for file in fonts kokoro-v1.0.onnx voices-v1.0.bin voice; do
+    ln -sfn "$main/$file" "$DRIVE_FILM/$file"
+  done
+  cd "$root/drive"
+  npm run report -- "$DRIVE_FILM/sync-performance.html"
+  node demo/performance/check.mjs "$DRIVE_FILM/sync-performance.html"
+  node demo/performance/export.mjs "$DRIVE_FILM/sync-performance.html"
+  ./node_modules/.bin/playwright test --config playwright.demo.ts --output="$DRIVE_FILM/results"
+  node demo/stage.mjs
+  cd "$DRIVE_FILM"
+  python "$root/drive/demo/narrate.py"
+  python "$root/drive/demo/finish.py" --jobs 3 --name scale-demo
+  python "$root/drive/demo/verify.py" --name scale-demo
+)
+```
+
+The interactive report and PDF are in `$DRIVE_FILM/performance`. The
+video and English captions are in its `edit` subdirectory.
