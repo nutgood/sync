@@ -209,7 +209,7 @@ impl From<ErrorCode> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
-            StoreError::Conflict => ApiError::unavailable(),
+            StoreError::Conflict | StoreError::Superseded => ApiError::unavailable(),
             other => ApiError::internal(format!("store: {other}")),
         }
     }

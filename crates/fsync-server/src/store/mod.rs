@@ -263,6 +263,10 @@ pub enum StoreError {
     /// Retryable: serialization failure, `SQLITE_BUSY`/`SQLITE_LOCKED`.
     #[error("transaction conflict")]
     Conflict,
+    /// An operation lost its claim. Retrying the same transaction cannot
+    /// regain ownership. The client may retry the entire request.
+    #[error("request was superseded")]
+    Superseded,
     /// The closure asked to roll back (S-3.3).
     #[error("aborted by caller")]
     Aborted,

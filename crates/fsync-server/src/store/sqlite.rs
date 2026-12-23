@@ -351,19 +351,6 @@ struct SqlTx<'c> {
     conflict: bool,
 }
 
-fn copy_err(e: &StoreError) -> StoreError {
-    match e {
-        StoreError::Conflict => StoreError::Conflict,
-        StoreError::Aborted => StoreError::Aborted,
-        StoreError::WrongKind => StoreError::WrongKind,
-        StoreError::Backend(m) => StoreError::Backend(m.clone()),
-        StoreError::Corrupt { table, msg } => StoreError::Corrupt {
-            table,
-            msg: msg.clone(),
-        },
-    }
-}
-
 /// `WHERE` clause and parameters for a key range.
 fn range_clause<'a>(r: &KeyRange<'a>, params: &mut Vec<&'a [u8]>) -> String {
     let mut conds = Vec::new();
@@ -412,7 +399,7 @@ impl<'c> SqlTx<'c> {
                 self.conflict = true;
             }
             if self.failed.is_none() {
-                self.failed = Some(copy_err(e));
+                self.failed = Some(e.clone());
             }
         }
         r

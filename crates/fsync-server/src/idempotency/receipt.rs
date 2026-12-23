@@ -86,7 +86,7 @@ impl Claim {
         if !current.as_ref().is_some_and(|row| self.owns(row)) {
             // Another holder may already have committed. Roll back this
             // mutation, even if the previous worker has only just resumed.
-            return Err(StoreError::Conflict);
+            return Err(StoreError::Superseded);
         }
         tables::idem::T.put(
             tx,
@@ -232,7 +232,8 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(result, Err(StoreError::Conflict)));
+        assert!(matches!(result, Err(StoreError::Superseded)));
+        assert!(!StoreError::Superseded.is_retryable());
         assert!(first.finish(state, None).await.is_err());
 
         REQUEST

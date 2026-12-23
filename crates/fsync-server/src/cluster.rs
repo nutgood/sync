@@ -271,14 +271,18 @@ async fn participate(
         .try_acquire_owned()
         .map_err(disconnected)?;
     let meta = state.meta.clone();
+    let reconnect = started.is_none();
     timeout(
         TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            meta.postgres()
-                .ok_or_else(|| disconnected(()))?
-                .verify_primary()
-                .map_err(disconnected)
+            let pg = meta.postgres().ok_or_else(|| disconnected(()))?;
+            // The pool may have replenished idle connections while the
+            // previous primary still accepted traffic at the service name.
+            if reconnect {
+                pg.disconnect();
+            }
+            pg.verify_primary().map_err(disconnected)
         }),
     )
     .await

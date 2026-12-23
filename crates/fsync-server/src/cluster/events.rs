@@ -16,6 +16,8 @@ use super::{TIMEOUT, disconnected};
 use crate::hub::SpaceEvent;
 use crate::{AppState, Effect, StoreError, WriteTx};
 
+// Upgrade readers on every replica before enabling a new wire format
+// in writers. On any unknown value close sockets and resynchronize.
 const FORMAT: u8 = 1;
 const MAX_INLINE: usize = 4096;
 const MAX_LAG: Duration = Duration::from_secs(20);
@@ -98,12 +100,13 @@ pub(super) struct Ticket {
 // row lock, and order the parts of a transaction. Independent commits can
 // become visible in either order. No high-water ID cursor is involved.
 const POLL: &str = "
-    SELECT 0::bigint AS id, pg_current_snapshot()::text, NULL::bytea
+    SELECT 0::bigint AS id, pg_current_snapshot()::text, NULL::bytea,
+           (extract(epoch FROM statement_timestamp()) * 1000)::bigint
     UNION ALL
-    SELECT id, NULL, payload FROM fsync_relay
+    SELECT id, NULL, payload, NULL FROM fsync_relay
         WHERE xid >= pg_snapshot_xmax($1::text::pg_snapshot)
     UNION ALL
-    SELECT id, NULL, payload FROM fsync_relay
+    SELECT id, NULL, payload, NULL FROM fsync_relay
         WHERE xid = ANY(ARRAY(SELECT pg_snapshot_xip($1::text::pg_snapshot)))
     ORDER BY id";
 
@@ -114,36 +117,51 @@ fn decode(payload: &[u8]) -> io::Result<Vec<Effect>> {
     ciborium::from_reader(body).map_err(|_| io::Error::other("invalid cluster event"))
 }
 
+struct Cursor {
+    snapshot: String,
+    at_ms: i64,
+}
+
+fn check_lag(previous_ms: i64, now_ms: i64) -> io::Result<()> {
+    // An OS monotonic clock may stop advancing while a host is asleep.
+    // Never deliver a partially retained backlog to existing sockets.
+    if now_ms.abs_diff(previous_ms) > MAX_LAG.as_millis() as u64 {
+        return Err(io::Error::other("stale cluster cursor"));
+    }
+    Ok(())
+}
+
 async fn poll(
     state: &AppState,
     client: &Client,
     query: &Statement,
-    previous: &str,
-) -> io::Result<String> {
+    previous: &Cursor,
+) -> io::Result<Cursor> {
     let rows = client
-        .query_raw(query, [previous])
+        .query_raw(query, [&previous.snapshot])
         .await
         .map_err(disconnected)?;
     tokio::pin!(rows);
-    let snapshot: String = rows
+    let header = rows
         .try_next()
         .await
         .map_err(disconnected)?
-        .ok_or_else(|| disconnected(()))?
-        .try_get(1)
-        .map_err(disconnected)?;
+        .ok_or_else(|| disconnected(()))?;
+    let snapshot = header.try_get(1).map_err(disconnected)?;
+    let at_ms = header.try_get(3).map_err(disconnected)?;
+    check_lag(previous.at_ms, at_ms)?;
     while let Some(row) = rows.try_next().await.map_err(disconnected)? {
         let payload: &[u8] = row.try_get(2).map_err(disconnected)?;
         state.apply_effects(decode(payload)?).await;
     }
-    Ok(snapshot)
+    Ok(Cursor { snapshot, at_ms })
 }
 
 async fn receive(
     state: &AppState,
     client: &Client,
     query: Statement,
-    mut previous: String,
+    mut previous: Cursor,
     mut rx: mpsc::Receiver<Ticket>,
 ) -> io::Result<()> {
     let mut live = super::live::Buffer::default();
@@ -208,13 +226,16 @@ pub(super) async fn relay(
         let (query, row) = timeout(TIMEOUT, async {
             tokio::try_join!(
                 client.prepare(POLL),
-                client.query_one("SELECT pg_current_snapshot()::text", &[])
+                client.query_one("SELECT pg_current_snapshot()::text,\n                    (extract(epoch FROM statement_timestamp()) * 1000)::bigint", &[])
             )
         })
         .await
         .map_err(disconnected)?
         .map_err(disconnected)?;
-        let initial: String = row.try_get(0).map_err(disconnected)?;
+        let initial = Cursor {
+            snapshot: row.try_get(0).map_err(disconnected)?,
+            at_ms: row.try_get(1).map_err(disconnected)?,
+        };
         tokio::select! {
             result = heartbeat => result,
             result = receive(state, &client, query, initial, rx) => result,
@@ -274,4 +295,11 @@ async fn expire(state: &AppState) -> io::Result<()> {
             }
         }
     }
+}
+
+#[test]
+fn database_clock_gap_forces_resync_even_if_the_local_clock_was_suspended() {
+    assert!(check_lag(4321, 4346).is_ok());
+    assert!(check_lag(4321, 64_321).is_err());
+    assert!(check_lag(64_321, 4321).is_err());
 }
