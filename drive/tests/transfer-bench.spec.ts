@@ -1,0 +1,136 @@
+// An opt-in end-to-end benchmark. Run with one Playwright worker.
+// Never send a synthetic load to an existing Sync account or host.
+import { createHash, randomBytes } from "node:crypto";
+import { appendFile, open as file, mkdir, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import type { Page } from "@playwright/test";
+import { expect, Instance, register, test } from "./fixtures";
+import { action, field, pair } from "./actions";
+import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
+
+const env = process.env;
+const blockSize = 4_000_000;
+const timeout = 40 * 60 * 1000;
+
+async function fingerprints(path:string, size:number, generate=false) {
+  const write = generate && !(await stat(path).catch(() => null));
+  const handle = await file(path, write ? "wx" : "r", 0o600);
+  const hashes:string[] = [];
+  try {
+    for (let i=0; i<size; i+=blockSize) {
+      const length = Math.min(blockSize,size-i);
+      const buf = write ? randomBytes(length) : Buffer.allocUnsafe(length);
+      if (write) await handle.writeFile(buf);
+      else expect((await handle.read(buf,0,length,i)).bytesRead).toBe(length);
+      hashes.push(createHash("sha256").update(buf).digest("hex"));
+    }
+    expect((await handle.stat()).size).toBe(size);
+    return hashes;
+  } finally { await handle.close(); }
+}
+
+// Replace only the OS save dialog. The browser writes to a real OPFS file.
+// Hash after stopping the timer, in bounded blocks even at 1 GB.
+async function receive(page:Page, name:string, size:number, expected:string[]) {
+  const streaming = size > 64 * 1024 * 1024 && await page.evaluate(() =>
+    typeof Reflect.get(window,"showSaveFilePicker") === "function");
+  if (streaming) await page.evaluate(() => {
+    Object.defineProperty(window,"showSaveFilePicker",{configurable:true,value:async ({suggestedName}:{suggestedName:string}) =>
+      (await navigator.storage.getDirectory()).getFileHandle(suggestedName,{create:true})});
+  });
+  const saved = !streaming ? page.waitForEvent("download",{timeout}) : undefined;
+  const start = performance.now();
+  await action(page,name,"Download");
+  if (saved) {
+    const d = await saved;
+    const path = await d.path();
+    const ms = performance.now() - start;
+    expect(await fingerprints(path,size)).toEqual(expected);
+    await d.delete();
+    return ms;
+  }
+  await page.evaluate(async ({name,size}) => {
+    const dir = await navigator.storage.getDirectory();
+    for (;;) {
+      const handle = await dir.getFileHandle(name).catch(() => null);
+      if (handle && (await handle.getFile()).size === size) break;
+      if (document.querySelector(".notice.error")) throw new Error("Save failed");
+      await new Promise(resolve=>setTimeout(resolve,30));
+    }
+  },{name,size});
+  const ms = performance.now() - start;
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  const hashes = await page.evaluate(async ({name,blockSize}) => {
+    const root = await navigator.storage.getDirectory();
+    const stored = await (await root.getFileHandle(name)).getFile();
+    const result = [];
+    for (let i=0;i<stored.size;i+=blockSize) {
+      const hash = await crypto.subtle.digest("SHA-256",await stored.slice(i,i+blockSize).arrayBuffer());
+      result.push(Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,"0")).join(""));
+    }
+    // Closing the fresh context discards the complete private file system.
+    return result;
+  },{name,blockSize});
+  expect(hashes).toEqual(expected);
+  return ms;
+}
+
+const enabled = env.DRIVE_TRANSFER_BENCH === "1";
+const networks = (env.DRIVE_BENCH_NETWORKS || "local,fiber,home,remote,mobile").split(",") as Profile[];
+const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
+const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
+for (const network of enabled ? networks : []) {
+  test("verified cold transfer over " + network, async ({browser,page},info) => {
+    if (!Object.hasOwn(profiles,network) || !Number.isSafeInteger(repeat) || repeat < 1 ||
+      sizes.some(s=>!Number.isSafeInteger(s)||s<1||s>1000)) throw new Error("Invalid benchmark selection");
+    test.setTimeout(timeout * sizes.length * repeat);
+    const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
+    await mkdir(directory,{recursive:true});
+    const port = await availablePort();
+    const link = await relay(port);
+    const settings:NodeJS.ProcessEnv = { DRIVE_PUBLIC_URL:link.origin };
+    if (env.DRIVE_BENCH_DATABASE_FILE) settings.FSYNC_DATABASE_URL_FILE=env.DRIVE_BENCH_DATABASE_FILE;
+    const host = new Instance([],settings);
+    host.origin = "http://127.0.0.1:" + port;
+    const peer = await browser.newPage();
+    try {
+      await host.start(true,resolve(env.DRIVE_BENCH_WEB || "dist"));
+      await register(page,host.setup,"river");
+      await pair(page,peer,link.origin,"river");
+      link.profile(network);
+      for (let trial=1; trial<=repeat; trial++) for (const mb of sizes) {
+        const size = mb*1_000_000;
+        const name = "bench-" + mb + "-" + trial + ".bin";
+        const path = join(directory,name);
+        const hashes = await fingerprints(path,size,true);
+        console.log("Starting",network,mb,"MB",trial);
+        const up = link.up.bytes;
+        const start = performance.now();
+        await field(page,"Select files to upload").setInputFiles(path);
+        const observe = (p:Page) => p.waitForFunction(label =>
+          [...document.querySelectorAll("button")].some(el=>el.getAttribute("aria-label")===label)
+          || document.querySelector('[role="alert"]') !== null, "Open " + name,{timeout,polling:20});
+        await observe(page);
+        const localMs = Math.round(performance.now() - start);
+        await expect(page.getByRole("alert")).toHaveCount(0);
+        await observe(peer);
+        const uploadMs = Math.round(performance.now() - start);
+        await expect(peer.getByRole("alert")).toHaveCount(0);
+        const sent = link.up.bytes - up;
+        expect(sent).toBeGreaterThanOrEqual(size);
+        console.log("Visible",network,mb,"MB",localMs,uploadMs);
+        const down = link.down.bytes;
+        const downloadMs = Math.round(await receive(peer,name,size,hashes));
+        const received = link.down.bytes - down;
+        expect(received).toBeGreaterThanOrEqual(size);
+        const result = JSON.stringify({network,...profiles[network],mb,trial,localMs,uploadMs,downloadMs,sent,received});
+        console.log("TRANSFER",result);
+        if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
+      }
+    } finally {
+      link.close();
+      await peer.close();
+      await host.cleanup();
+    }
+  });
+}
