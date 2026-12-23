@@ -10,13 +10,13 @@ const namespace=' xmlns:office="'+officeNS+'" xmlns:style="'+styles+'" xmlns:fo=
   '" xmlns:table="'+tableNS+'" xmlns:draw="'+drawNS+'" xmlns:svg="'+svg+'" office:version="1.3"';
 
 const bodies={
-  odt:'<office:text><text:h text:outline-level="1" text:style-name="Title">Untitled document</text:h><text:p>Start writing here.</text:p></office:text>',
+  odt:'<office:text><text:h text:outline-level="1" text:style-name="Title"></text:h><text:p/></office:text>',
   ods:'<office:spreadsheet><table:table table:name="Sheet 1"><table:table-column table:number-columns-repeated="8"/>'+
     ('<table:table-row>'+'<table:table-cell><text:p/></table:table-cell>'.repeat(8)+'</table:table-row>').repeat(40)+
     '</table:table></office:spreadsheet>',
   odp:'<office:presentation><draw:page draw:name="Slide 1" draw:master-page-name="Default">'+
-    '<draw:frame draw:style-name="TextBox" svg:x="2cm" svg:y="5cm" svg:width="24cm" svg:height="2.8cm"><draw:text-box><text:p text:style-name="SlideTitle"><text:span text:style-name="SlideTitleText">Presentation title</text:span></text:p></draw:text-box></draw:frame>'+
-    '<draw:frame draw:style-name="TextBox" svg:x="2cm" svg:y="8cm" svg:width="24cm" svg:height="2cm"><draw:text-box><text:p text:style-name="Subtitle"><text:span text:style-name="SubtitleText">Add a subtitle</text:span></text:p></draw:text-box></draw:frame>'+
+    '<draw:frame draw:style-name="TextBox" svg:x="2cm" svg:y="5cm" svg:width="24cm" svg:height="2.8cm"><draw:text-box><text:p text:style-name="SlideTitle"></text:p></draw:text-box></draw:frame>'+
+    '<draw:frame draw:style-name="TextBox" svg:x="2cm" svg:y="8cm" svg:width="24cm" svg:height="2cm"><draw:text-box><text:p text:style-name="Subtitle"></text:p></draw:text-box></draw:frame>'+
     '</draw:page></office:presentation>',
 };
 
@@ -24,8 +24,7 @@ const bodies={
 // text so a Quick edit title keeps its hierarchy in the full application.
 function slideText(name:string,size:string,color:string,bold=false){
   return '<style:style style:name="'+name+'" style:family="paragraph">'+
-    '<style:paragraph-properties fo:text-align="center"/></style:style>'+
-    '<style:style style:name="'+name+'Text" style:family="text">'+
+    '<style:paragraph-properties fo:text-align="center"/>'+
     '<style:text-properties fo:color="'+color+'" fo:font-size="'+size+'" fo:font-weight="'+(bold?"bold":"normal")+'"/></style:style>';
 }
 

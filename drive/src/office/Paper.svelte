@@ -57,7 +57,8 @@
     {#snippet para({line,index:i}:Paragraph)}
       <div class={["line",line.role,{bold:line.bold,italic:line.italic}]}>
         {#if changed && line.write}
-          <textarea {@attach fit} rows="1" aria-label={(slide?"Text ":"Paragraph ")+(i+1)} value={line.text} placeholder="Type here…"
+          <textarea {@attach fit} rows="1" aria-label={(slide?"Text ":"Paragraph ")+(i+1)} value={line.text}
+            placeholder={line.role==="title"?"Title":line.role==="subtitle"?"Subtitle":line.role==="heading"?"Heading":"Type here…"}
             oninput={e=>changed?.(line,e.currentTarget.value)}></textarea>
         {:else}<span>{line.text || " "}</span>{/if}
       </div>

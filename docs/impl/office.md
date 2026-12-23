@@ -1,6 +1,6 @@
 # Office files in Drive
 
-Open a DOCX, XLSX, PPTX, ODT, ODS or ODP file. To start from scratch, choose **New Office file**. On narrow screens, open the arrow beside **Upload** to find it. Choose a document, spreadsheet or presentation and give it a name. New files use [OpenDocument packages](https://docs.oasis-open.org/office/OpenDocument/v1.3/os/part2-packages/OpenDocument-v1.3-os-part2-packages.html). **New document** still creates a [collaborative document](documents.md) with a separate data model.
+Open a DOCX, XLSX, PPTX, ODT, ODS or ODP file. To start from scratch, choose **New Office file**. On narrow screens, open the arrow beside **Upload** to find it. Choose a document, spreadsheet or presentation and give it a name. New files start blank. Quick edit shows prompts in empty fields and leaves them out of saves, previews and exports. New files use [OpenDocument packages](https://docs.oasis-open.org/office/OpenDocument/v1.3/os/part2-packages/OpenDocument-v1.3-os-part2-packages.html). **New document** still creates a [collaborative document](documents.md) with a separate data model.
 
 The first time you open an Office file or choose **New Office file**, Drive starts downloading the full suite in the background. You can type in Quick edit immediately. When the download finishes, choose **Open in Writer**, **Open in Calc** or **Open in Impress** to keep editing the same file with its full menus and toolbars. Your changes, local draft and edit lock follow you. An untouched new file switches automatically.
 
