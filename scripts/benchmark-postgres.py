@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Isolate commit and snapshot costs on a disposable PostgreSQL primary.
+
+Requires psycopg 3 and pgbench 17 or later. Every run creates and removes
+its own scratch schema. Use a dedicated local database. The write tests
+consume disk, issue notifications and do not measure application traffic.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+
+def client_env(dsn):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    for key, value in conninfo_to_dict(dsn).items():
+        env["PG" + ("DATABASE" if key == "dbname" else key.upper())] = str(value)
+    return {**env, "LC_ALL": "C"}
+
+
+def snapshots(dsn, schema):
+    # Keep one read/write transaction open. All three reads see the same
+    # committed rows. Only their snapshot acquisition modes differ.
+    with psycopg.connect(dsn, autocommit=True) as writer:
+        writer.execute("begin isolation level serializable")
+        writer.execute(f"insert into {schema}.work(k) values (0)")
+        start = threading.Barrier(4)
+        result = {}
+
+        def probe(name, mode):
+            with psycopg.connect(dsn, autocommit=True) as c:
+                c.execute("begin isolation level " + mode)
+                start.wait(10)
+                t0 = time.perf_counter()
+                n = c.execute(f"select count(*) from {schema}.work where k=0").fetchone()[0]
+                c.execute("commit")
+                assert n == 0
+                result[name] = round((time.perf_counter() - t0) * 1000, 3)
+
+        modes = [
+            ("deferrable", "serializable read only deferrable"),
+            ("serializable", "serializable read only not deferrable"),
+            ("repeatable", "repeatable read read only"),
+        ]
+        jobs = [threading.Thread(target=probe, args=pair) for pair in modes]
+        for job in jobs:
+            job.start()
+        start.wait(10)
+        time.sleep(2)
+        writer.execute("rollback")
+        for job in jobs:
+            job.join(10)
+        assert len(result) == 3
+        return result
+
+
+def trial(env, script, clients, seconds):
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "work.sql"
+        path.write_text(script)
+        command = [
+            "pgbench", "-n", "-M", "prepared", "-c", str(clients), "-j", str(min(clients, 8)),
+            "-T", str(seconds), "--max-tries=4", "-l", "-f", str(path),
+        ]
+        result = subprocess.run(command, env=env, cwd=root, text=True, capture_output=True, timeout=seconds + 45)
+        if result.returncode:
+            raise RuntimeError(f"pgbench failed with exit {result.returncode}")
+        tps = float(re.search(r"^tps = ([0-9.]+)", result.stdout, re.M)[1])
+        times = []
+        failures = 0
+        for log in Path(root).glob("pgbench_log.*"):
+            for line in log.read_text().splitlines():
+                field = line.split()[2]
+                if field.isdigit():
+                    times.append(int(field))
+                else:
+                    failures += 1
+        times.sort()
+        if not times or failures:
+            raise RuntimeError(f"invalid run with {len(times)} samples and {failures} failures")
+        return dict(
+            n=len(times), tps=round(tps, 1), median_ms=statistics.median(times) / 1000,
+            p95_ms=times[int(len(times) * .95)] / 1000, p99_ms=times[int(len(times) * .99)] / 1000,
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clients", type=int, nargs="+", default=[1, 8, 32])
+    parser.add_argument("--seconds", type=int, default=5)
+    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    dsn = Path(os.environ["FSYNC_TEST_DATABASE_URL_FILE"]).read_text().strip()
+    env = client_env(dsn)
+    schema = "syncbench_" + secrets.token_hex(8)
+    data = {"seconds": args.seconds, "samples": []}
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"create schema {schema}")
+        try:
+            data["server"], data["fsync"], data["commit"], data["standbys"] = conn.execute(
+                "select current_setting('server_version'), current_setting('fsync'), "
+                "current_setting('synchronous_commit'), (select count(*) from pg_stat_replication)"
+            ).fetchone()
+            data["driver"] = subprocess.check_output(["pgbench", "--version"], text=True).strip()
+            conn.execute(f"create table {schema}.work(k bigserial primary key, b text default repeat('x',512))")
+            conn.execute(f"create unlogged table {schema}.relay(i bigserial primary key, "
+                         "x xid8 default pg_current_xact_id(), b text default repeat('v',128))")
+            conn.execute(f"create index on {schema}.relay(x)")
+            data["read_ms"] = snapshots(dsn, schema)
+            print(data, flush=True)
+            base = f"begin isolation level serializable;\ninsert into {schema}.work default values;\n"
+            row = f"insert into {schema}.relay default values"
+            cases = {
+                "notify": base + row + f" returning pg_notify('{schema}', i::text);\ncommit;\n",
+                "outbox": base + row + ";\ncommit;\n",
+                "write": base + "commit;\n",
+            }
+            order = list(cases)
+            for run in range(args.trials):
+                for clients in args.clients:
+                    # Rotate ordering to spread checkpoint and warm-up effects.
+                    for name in order:
+                        conn.execute(f"truncate {schema}.work, {schema}.relay")
+                        sample = dict(case=name, clients=clients, trial=run+1,
+                                      **trial(env, cases[name], clients, args.seconds))
+                        print(sample, flush=True)
+                        data["samples"].append(sample)
+                        args.output.write_text(json.dumps(data, indent=2) + "\n")
+                order = order[1:] + order[:1]
+        finally:
+            conn.execute(f"drop schema {schema} cascade")
+
+
+if __name__ == "__main__":
+    main()
