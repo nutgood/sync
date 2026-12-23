@@ -137,6 +137,8 @@ define_tables! {
     Host = 66, "host", Map;
     // Time-ordered, durable object upload intents and deferred deletes.
     ObjectReap = 67, "object_reap", Map;
+    // Disposable coordination state. Must be safe to lose on failover.
+    Transient = 68, "transient", Map;
 }
 
 /// Maximum rows per scan (server.md S-3.1: `limit` in 1..=10_000).
@@ -626,11 +628,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// server.md S-3.1/S-4.4: ids are the S-4.4 numbers 1..=65 and extensions 66 and 67, unique, names unique,
+    /// server.md S-3.1/S-4.4: ids are the S-4.4 numbers 1..=65 and extensions 66 through 68, unique, names unique,
     /// `ALL` in id order, counter tables exactly the ones marked Counter.
     #[test]
     fn table_catalogue() {
-        assert_eq!(Table::ALL.len(), 67);
+        assert_eq!(Table::ALL.len(), 68);
         let mut names = HashSet::new();
         for (i, t) in Table::ALL.iter().enumerate() {
             assert_eq!(usize::from(t.id()), i + 1);
@@ -643,7 +645,7 @@ mod tests {
             );
         }
         assert_eq!(Table::from_id(0), None);
-        assert_eq!(Table::from_id(68), None);
+        assert_eq!(Table::from_id(69), None);
         let counters: Vec<&str> = Table::ALL
             .iter()
             .filter(|t| t.kind() == TableKind::Counter)

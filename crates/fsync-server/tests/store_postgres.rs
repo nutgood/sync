@@ -102,6 +102,38 @@ async fn postgresql_binary_keys_durability_rollback_and_contention() -> Result<(
         Ok(())
     })
     .await?;
+    // Disposable coordination records are visible to other pools but
+    // independent of the durable map and have the same transaction semantics.
+    let peer = open().await;
+    run_write::<_, StoreError, _>(db.clone(), |tx| {
+        tx.delete_range(Table::Transient, KeyRange::prefix(KEY, &mut vec![]))?;
+        tx.put(Table::Transient, &key(0), b"pending")?;
+        tx.put(Table::Transient, &key(1), b"unused")?;
+        Ok(())
+    })
+    .await?;
+    run_write::<_, StoreError, _>(peer, |tx| {
+        assert_eq!(
+            tx.get(Table::Transient, &key(0))?.as_deref(),
+            Some(&b"pending"[..])
+        );
+        assert_eq!(tx.get(MAP, &key(0))?, Some(vec![0]));
+        tx.delete(Table::Transient, &key(1))?;
+        let rows = tx.scan(
+            Table::Transient,
+            KeyRange::prefix(KEY, &mut vec![]),
+            2,
+            Dir::Desc,
+        )?;
+        assert_eq!(rows, [(key(0), b"pending".to_vec())]);
+        tx.delete_range(Table::Transient, KeyRange::prefix(KEY, &mut vec![]))
+    })
+    .await?;
+    run_read::<_, StoreError, _>(db.clone(), |tx| {
+        assert!(tx.get(Table::Transient, &key(0))?.is_none());
+        Ok(())
+    })
+    .await?;
     drop(db);
     let db = open().await;
     let error = run_write::<_, StoreError, _>(db.clone(), |tx| {

@@ -232,6 +232,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS fsync_kv (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
+    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
+      t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
+    );
     CREATE TABLE IF NOT EXISTS fsync_counter (
       t smallint NOT NULL, k bytea NOT NULL, n bigint NOT NULL, PRIMARY KEY (t,k)
     );";
@@ -375,6 +378,7 @@ struct PgTx<'a> {
 
 fn table(t: Table) -> &'static str {
     match t.kind() {
+        TableKind::Map if t == Table::Transient => "fsync_transient",
         TableKind::Map => "fsync_kv",
         TableKind::Counter => "fsync_counter",
     }
@@ -457,7 +461,7 @@ impl ReadTx for PgTx<'_> {
         self.op(|tx| {
             require_kind(t, TableKind::Map)?;
             tx.query_opt(
-                "SELECT v FROM fsync_kv WHERE t=$1 AND k=$2",
+                &format!("SELECT v FROM {} WHERE t=$1 AND k=$2", table(t)),
                 &[&i16::from(t.id()), &key],
             )
             .map_err(db_error)?
@@ -498,8 +502,11 @@ impl WriteTx for PgTx<'_> {
         self.op(|tx| {
             require_kind(t, TableKind::Map)?;
             tx.execute(
-                "INSERT INTO fsync_kv(t,k,v) VALUES($1,$2,$3)
+                &format!(
+                    "INSERT INTO {}(t,k,v) VALUES($1,$2,$3)
                  ON CONFLICT (t,k) DO UPDATE SET v=EXCLUDED.v",
+                    table(t)
+                ),
                 &[&i16::from(t.id()), &key, &value],
             )
             .map_err(db_error)?;

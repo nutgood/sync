@@ -410,6 +410,11 @@
       "id": 67,
       "kind": "map",
       "name": "object_reap"
+    },
+    {
+      "id": 68,
+      "kind": "map",
+      "name": "transient"
     }
   ]
 }

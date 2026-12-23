@@ -1079,6 +1079,13 @@ tables! {
     idem_expiry: IdemExpiry, map(Empty), [at_ms: ms, scope: str, idem_key: str];
 }
 
+/// Private, short-lived coordination data shared by API processes.
+pub mod transient {
+    use super::*;
+    pub const TABLE: Table = Table::Transient;
+    pub const T: RawTable = RawTable::new(TABLE);
+}
+
 /// Application-owned rows. The embedding host defines the key and value encodings.
 pub mod host {
     use super::*;
@@ -1096,6 +1103,7 @@ mod tests {
     fn handles_match_table_kinds() {
         let handles: Vec<(Table, TableKind)> = vec![
             (host::T.table, TableKind::Map),
+            (transient::T.table, TableKind::Map),
             (account::T.table, TableKind::Map),
             (identity::T.table, TableKind::Map),
             (identity_reset::T.table, TableKind::Map),
