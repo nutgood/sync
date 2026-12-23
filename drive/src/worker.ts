@@ -1,7 +1,7 @@
 import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { prepare, claim, discard, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
-import { TransferMeter } from "./transfers";
+import { TransferMeter, transferTime } from "./transfers";
 import { safeName, smallFileLimit, upload, zipReadWindow } from "./model";
 import { drafts } from "./office/drafts";
 import { extension, isPdf, maxFile } from "./office/formats";
@@ -254,9 +254,10 @@ async function http(method: string, url: string, headers: [string, string][], bo
     for (let attempt = 0; ; attempt++) {
       let res: Response | undefined;
       try {
+        const started = transferTime();
         res = await sendRequest();
         const bytes = await responseBytes(res, activity);
-        if (res.ok) meter.contacted();
+        if (res.ok) meter.contacted(started);
         completed = res;
         return [res.status, Array.from(res.headers), bytes];
       } catch (err) {

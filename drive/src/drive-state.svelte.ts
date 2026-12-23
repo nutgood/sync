@@ -1,5 +1,6 @@
 import { onMount } from "svelte";
 import { Search, normalize } from "./office/search.svelte";
+import { transferTime } from "./transfers";
 import { message, OfflineError } from "./bridge";
 import { browse, type Location, type View, titles } from "./model";
 import type { Session } from "./session";
@@ -14,9 +15,9 @@ export class DriveState {
   spaces = $state.raw(new Map<string,Space>());
   entries = $state.raw<Item[]>();
   private workerStatus = $state.raw<SyncStatus | null>(null);
-  // An offline event invalidates a cached success immediately. A later
-  // response from Sync is authoritative even on an isolated LAN, where
-  // navigator.onLine can stay false for the entire session.
+  // Only a request started after the offline event can prove that Sync
+  // is reachable again. This also works on local networks where the OS
+  // may report no internet access throughout the session.
   private disconnectedAt = $state<number>();
   status = $derived(this.workerStatus && this.disconnectedAt !== undefined
     ? {...this.workerStatus, online:false, realtime:false} : this.workerStatus);
@@ -158,10 +159,10 @@ export class DriveState {
         // Stop polling after a denial. A retry must be deliberate.
         if (!this.linkError && document.visibilityState === "visible") void this.sync();
       };
-      const disconnect = () => { this.disconnectedAt = Date.now(); };
+      const disconnect = () => { this.disconnectedAt = transferTime(); };
       const reconnect = () => { this.disconnectedAt = undefined; visible(); };
       const unsubscribe = bridge.transfers.subscribe(traffic => {
-        if (this.disconnectedAt !== undefined && traffic.lastContact > this.disconnectedAt)
+        if (this.disconnectedAt !== undefined && traffic.lastConfirmedStart > this.disconnectedAt)
           this.disconnectedAt = undefined;
       });
       // Read-only link sessions don't receive account WebSocket events.

@@ -289,3 +289,51 @@ test("a failed ZIP member leaves no partial archive and the next download succee
     for (const file of files) expect(file.buffer.equals(contents[file.name])).toBe(true);
   } finally { await peer.close(); }
 });
+
+test("a response from before a disconnect cannot clear the offline indicator",async({page,drive})=>{
+  await inspectWorker(page);
+  await page.addInitScript(()=>{
+    window.Worker=class extends Worker {
+      constructor(url:string|URL,options?:WorkerOptions) {
+        super(url,options);
+        this.addEventListener("message",({data})=>{
+          if(data?.transfers) Reflect.set(window,"lastContact",data.transfers.lastContact);
+        });
+      }
+    };
+  });
+  await register(page,drive.setup,"harbor");
+  await sync(page);
+  const status=page.locator("#sync-status");
+  await expect(status).toHaveText("Synced");
+  const probe=await page.workers()[0].evaluateHandle(()=>{
+    // Keep a real server reply in flight, then prevent later replies
+    // from hiding which request updated the connection indicator.
+    const fetch=globalThis.fetch.bind(globalThis);
+    let first!:()=>void,rest!:()=>void;
+    const pending=new Promise<void>(done=>first=done);
+    const others=new Promise<void>(done=>rest=done);
+    const state={held:false,first,rest};
+    globalThis.fetch=async(input,init)=>{
+      const reply=await fetch(input,init);
+      if (!state.held && reply.ok) {state.held=true;await pending;}
+      else await others;
+      return reply;
+    };
+    return state;
+  });
+  try {
+    await button(page,"Sync now").click();
+    await expect.poll(()=>probe.evaluate(s=>s.held)).toBe(true);
+    const at=await page.evaluate(()=>{
+      window.dispatchEvent(new Event("offline"));
+      return Date.now();
+    });
+    await expect(status).toHaveText("Offline");
+    await probe.evaluate(s=>s.first());
+    await page.waitForFunction(t=>Reflect.get(window,"lastContact")>=t,at);
+    await expect(status).toHaveText("Offline");
+  } finally { await probe.evaluate(s=>{s.first();s.rest();}); }
+  await sync(page);
+  await expect(status).toHaveText("Synced");
+});
