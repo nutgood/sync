@@ -120,6 +120,12 @@ pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>,
     {
         return Ok(Some(bytes));
     }
+    // load() reconciles this index against the complete cache at startup.
+    // Missing IDs cannot be cache hits. Pending and pinned containers are
+    // tracked separately and are still consulted by the read path.
+    if !inner.cache_lru.borrow().index.contains_key(id) {
+        return Ok(None);
+    }
     let v = inner.db.blob_get(BlobKind::Cache, id).await?;
     if let Some(b) = &v {
         inner.cache_lru.borrow_mut().touch(*id, b.len() as u64);

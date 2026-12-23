@@ -360,14 +360,7 @@ impl Source {
         let mut plan: HashMap<ChunkId, Option<(u32, u32)>> = HashMap::new();
         let mut order: Vec<ChunkId> = Vec::new();
         for sp in &group {
-            if have.contains_key(&sp.id) {
-                continue;
-            }
             if !plan.contains_key(&sp.id) {
-                if let Some(b) = local(inner, &sp.id).await? {
-                    have.insert(sp.id, b);
-                    continue;
-                }
                 order.push(sp.id);
             }
             let want = if pin || self.whole(sp) {
@@ -385,17 +378,25 @@ impl Source {
                 Some(_) => {}
             }
         }
-        let req: Vec<ReadChunk> = order
-            .iter()
-            .map(|id| {
-                let seg = plan.get(id).copied().flatten();
-                ReadChunk {
-                    chunk_id: *id,
-                    first_segment: seg.map(|s| s.0),
-                    last_segment: seg.map(|s| s.1),
-                }
-            })
-            .collect();
+        // Probe distinct IDs together. In a browser, a cold serial probe
+        // would wait for two IndexedDB transactions per chunk before
+        // even issuing the HTTP read. Keep request and output order stable.
+        let mut probes = futures::stream::iter(order)
+            .map(|id| async move { (id, local(inner, &id).await) })
+            .buffered(8);
+        let mut req = Vec::new();
+        while let Some((id, found)) = probes.next().await {
+            if let Some(b) = found? {
+                have.insert(id, b);
+                continue;
+            }
+            let seg = plan[&id];
+            req.push(ReadChunk {
+                chunk_id: id,
+                first_segment: seg.map(|s| s.0),
+                last_segment: seg.map(|s| s.1),
+            });
+        }
         let fetched = if req.is_empty() {
             HashMap::new()
         } else {
@@ -448,7 +449,7 @@ impl Source {
                 if let Some(sink) = pin {
                     sink.keep(inner, sp.id, b).await?;
                 } else {
-                    out.push(slice(&plain, x, y)?);
+                    out.push(take_plain(plain, x, y)?);
                 }
             } else if plan.get(&sp.id).copied().flatten().is_some() {
                 let data = match segs.entry(sp.id) {
@@ -477,7 +478,7 @@ impl Source {
                     if cache {
                         crate::objects::cache::put_verified_read(inner, &sp.id.0, &b).await?;
                     }
-                    out.push(slice(&plain, x, y)?);
+                    out.push(take_plain(plain, x, y)?);
                 }
                 have.insert(sp.id, b);
             }
@@ -490,6 +491,16 @@ impl Source {
             }
         }
         Ok(out)
+    }
+}
+
+// A sequential download consumes the entire verified allocation. Only
+// ranges need a smaller copy to avoid retaining the rest of the chunk.
+fn take_plain(b: Vec<u8>, x: usize, y: usize) -> Result<Vec<u8>, Error> {
+    if x == 0 && y == b.len() {
+        Ok(b)
+    } else {
+        slice(&b, x, y)
     }
 }
 
