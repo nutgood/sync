@@ -135,6 +135,7 @@ pub fn router(
         .route("/session", delete(logout))
         .route("/summary", get(directory::summary))
         .route("/storage", get(storage))
+        .route("/replicas", get(replicas))
         .route("/users", get(directory::list))
         .route("/users/{id}", get(directory::detail).patch(actions::update))
         .route("/invitations", get(actions::invites).post(actions::invite))
@@ -236,6 +237,25 @@ async fn authorize(State(admin): State<Service>, mut req: Request, next: Next) -
     req.headers_mut().remove(header::AUTHORIZATION);
     req.extensions_mut().insert(operator);
     Ok(next.run(req).await)
+}
+
+// Only operators need the current lock holders. Keep this out of
+// startup, ordinary device requests and automatic readiness probes.
+async fn replicas(State(admin): State<Service>) -> Reply {
+    let permit = admin
+        .storage_checks
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| UNAVAILABLE)?;
+    let sample = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let nodes = admin.state.replicas().map_err(|_| UNAVAILABLE)?;
+        Ok(Json(json!({"nodes":nodes,"at":admin.state.now_ms()})))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), sample)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)?
 }
 
 // Query storage only when the operator opens Instance. No recursive walk of

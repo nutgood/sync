@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { test, expect, finishSetup } from "./fixtures";
-import { add, approvePair, button, bytes, heading, newFolder, open, sync } from "./actions";
+import { add, approvePair, button, bytes, heading, newFolder, open, screenshot, sync } from "./actions";
 import { clusterDatabase, Replicas } from "./replicas";
 
 const auth = (token: string) => ({ Authorization: "Bearer " + token });
@@ -166,6 +166,44 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
         await newFolder(page, "Incoming");
         await expect(open(peer, "Incoming")).toBeVisible();
         const headers = auth(operator);
+        await test.step("an operator sees both processes and the current worker assignments", async () => {
+          await expect.poll(async () => {
+            const sample = await request.get(admin + "/replicas", { headers });
+            expect(sample.status()).toBe(200);
+            const {nodes} = await sample.json();
+            return nodes.map((n: {sample?: {connections: number}}) => n.sample?.connections);
+          }, {timeout: 10_000}).toEqual([1, 1]);
+          const panel = await browser.newPage({viewport:{width:1440,height:938}});
+          try {
+            await panel.goto(site + "/admin/#instance");
+            await button(panel,"Continue with Northwind").click();
+            const region = panel.getByRole("region", { name:"API replicas" });
+            await expect(region).toContainText("2 connected");
+            await expect(region).toContainText("2 live connections");
+            await expect(region).toContainText("Maintenance assigned");
+            for (const name of ["api-01","api-02"]) await expect(region).toContainText(name);
+            await expect(region.getByText("API + workers", {exact:true})).toHaveCount(1);
+            await region.locator("summary").first().click();
+            await expect(region.getByText("Mean checkout").first()).toBeVisible();
+            await screenshot(panel,"admin-replicas");
+            await panel.setViewportSize({width:390,height:844});
+            await region.locator("summary").first().click();
+            await button(panel,"Check now").click();
+            await expect(button(panel,"Check now")).toBeEnabled();
+            await expect(region).toContainText("2 live connections");
+            await panel.evaluate(() => window.scrollTo(0,0));
+            await screenshot(panel,"admin-replicas-mobile");
+            expect(await panel.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+            await panel.route("**/admin/api/replicas", route=>route.fulfill({status:503}), {times:1});
+            await button(panel,"Check now").click();
+            await expect(region).toContainText("Process details unavailable");
+            await expect(region.locator("summary")).toHaveCount(0);
+            await button(panel,"Check now").click();
+            await expect(region).toContainText("2 live connections");
+          } finally {
+            await panel.close();
+          }
+        });
         const users = await request.get(admin + "/users?kind=person&refresh=true", { headers });
         const record = (await users.json()).users[0];
         const revoke = await request.patch(admin + "/users/" + record.id, { headers, data: {action:"endSessions"} });

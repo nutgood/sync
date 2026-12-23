@@ -103,7 +103,7 @@ export class Replicas {
     if (!address || typeof address === "string") throw new Error("Missing load balancer address");
     this.origin = "http://127.0.0.1:" + address.port;
     for (let i = 0; i < 2; i++) {
-      const node = new Instance(["--no-setup"], { ...config, DRIVE_PUBLIC_URL: this.origin });
+      const node = new Instance(["--no-setup"], { ...config, DRIVE_PUBLIC_URL: this.origin, FSYNC_REPLICA_NAME: "api-0" + (i+1) });
       this.nodes.push(node);
       this.provider.configure(node);
       const secret = join(node.data, "operator");

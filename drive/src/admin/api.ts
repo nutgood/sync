@@ -45,7 +45,20 @@ export interface Host {
   requireNfs:boolean;
   objects:{bucket:string;prefix:string;region:string;auth:"files"|"web-identity"|"instance";maxRequests:number}|null;
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
-  workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
+  cluster:boolean; workerLeader:boolean; workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
+}
+export interface ReplicaActivity {
+  name:string|null; uptimeSecs:number; connections:number; reconnects:number;
+  relayPolls:number; relayRecords:number; relayGapMs:number; liveDropped:number;
+  database:{
+    open:number; idle:number; capacity:number; attempts:number; commits:number; conflicts:number;
+    failures:number; retries:number; waitUs:number; writeUs:number; checkouts:number;
+    poolUs:number; timeouts:number; tableWrites:number; conflictsByTable:Record<string,number>;
+  }|null;
+}
+export interface ReplicasSample {
+  at:number;
+  nodes:{id:number; local:boolean; leader:boolean; ageMs:number|null; sample:ReplicaActivity|null}[];
 }
 export interface StorageSample {
   at:number;

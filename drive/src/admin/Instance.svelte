@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Database, HardDrive, HeartPulse, ShieldCheck, AppWindow, Cloud } from "@lucide/svelte";
+  import Replicas from "./Replicas.svelte";
   import { binarySize } from "../common";
   import { percent, timestamp, type AdminApi, type Operator, type StorageSample, type Summary } from "./api";
 
@@ -40,6 +41,7 @@
   <div><h1>Instance</h1><p>{host.origin}</p></div>
   {#if sample}<span class="checked">Checked at {new Date(sample.at).toLocaleTimeString()}</span>{/if}
 </div>
+{#if host.cluster}<Replicas {api} {summary}/>{/if}
 <div class="op-grid">
   <section class="op-panel" aria-label="Metadata database">
     <div class="op-panel-head">
@@ -110,6 +112,7 @@
   </section>
   {/if}
 </div>
+{#if !host.cluster && host.pool}<Replicas {api} {summary}/>{/if}
 <section class="op-panel browsers" aria-label="Browser apps">
   <div class="op-panel-head"><h2><AppWindow size={19}/>Browser apps</h2><span>{host.apps.length} trusted {host.apps.length===1?"origin":"origins"}</span></div>
   {#each host.apps as app (app.clientId)}
@@ -127,8 +130,10 @@
       <div><dt>Process</dt><dd><span class={["op-status",{good:up,warn:up===false}]}>{up===undefined?"Checking":up?"Running":"Unreachable"}</span></dd></div>
       <div><dt>Storage</dt><dd><span class={["op-status",{good:ready,warn:ready===false}]}>{ready===undefined?"Checking":ready?"Ready":"Unavailable"}</span></dd></div>
       <div><dt>Background workers</dt><dd>{host.workers?"Enabled":"Disabled"}</dd></div>
-      <div><dt>Live connections</dt><dd>{host.connections}</dd></div>
-      <div><dt>Started</dt><dd>{timestamp(host.started)}</dd></div>
+      {#if !host.cluster}
+        <div><dt>Live connections</dt><dd>{host.connections}</dd></div>
+        <div><dt>Started</dt><dd>{timestamp(host.started)}</dd></div>
+      {/if}
       <div><dt>Server version</dt><dd>{host.version}</dd></div>
     </dl>
   </section>

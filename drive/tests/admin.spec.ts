@@ -45,7 +45,7 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
   try{
     await drive.start();
     const api=drive.origin+"/admin/api";
-    for (const path of ["/summary","/storage","/users","/invitations","/audit"]) {
+    for (const path of ["/summary","/storage","/replicas","/users","/invitations","/audit"]) {
       expect((await request.get(api+path)).status()).toBe(401);
       expect((await request.get(api+path,{headers:auth(key)})).status()).toBe(401);
     }
@@ -58,6 +58,13 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     const summary:Summary=await res.json();
     expect(summary.totals.people).toBe(0);
     expect(summary.host.backend).toBe("SQLite");
+    expect(summary.host.cluster).toBe(false);
+    const status=await request.get(api+"/replicas",{headers});
+    expect(status.status()).toBe(200);
+    const {nodes}=await status.json();
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]).toMatchObject({id:0,local:true,ageMs:0,sample:{database:null,connections:0}});
+    expect(JSON.stringify(nodes)).not.toContain(drive.data);
     const storage=await request.get(api+"/storage",{headers});
     expect(storage.headers()["cache-control"]).toBe("no-store");
     const sample:StorageSample=await storage.json();
