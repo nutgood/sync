@@ -11,10 +11,10 @@ pub(crate) mod cache;
 pub(crate) mod read;
 mod staging;
 pub(crate) mod streaming;
+pub(crate) mod upload;
 
 use staging::{ChunkSink, chunk_stream};
 pub(crate) use staging::{PendingTails, Staging, chunk_source, release_pending};
-pub(crate) mod upload;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -168,6 +168,23 @@ fn media_type_of(opts: &PutOptions) -> String {
     opts.media_type
         .clone()
         .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_string())
+}
+
+/// Application objects have no visible file node. Their locality is the
+/// same zero tag in the speculative upload and in the durable outbox job.
+pub(crate) async fn chunk_object(
+    inner: &Inner,
+    cell: &SpaceCell,
+    dk: &fsync_crypto::secret::DedupKey,
+    source: PutSource,
+    media: &str,
+    early_epoch: Option<u32>,
+) -> Result<Chunked, Error> {
+    let stream = early_epoch.and_then(|epoch| {
+        streaming::Start::plan(inner, cell, &source, false)
+            .map(|plan| plan.begin(cell, epoch, [0; 32]))
+    });
+    chunk_stream(inner, cell, dk, source, media, stream, None).await
 }
 
 /// Staged ops of one intent (C-3.7, C-10.1), applied to a fork of the provisional layer.
@@ -629,7 +646,7 @@ pub(crate) struct Chunked {
 /// between [`prechunk`] and staging): its plaintext is read back from the local `Pending`
 /// blobs (opened and checked like any read, C-10.4) and the old blobs not reused are
 /// deleted.
-async fn rechunk(
+pub(crate) async fn rechunk(
     inner: &Inner,
     cell: &SpaceCell,
     keys: &EpochKeys,

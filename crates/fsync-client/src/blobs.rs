@@ -263,6 +263,46 @@ fn catalog_header(account: crate::AccountId, device: crate::DeviceId) -> Result<
     })
 }
 
+/// Application inputs are read before taking the space mutex. Catalogue
+/// objects use the space DK and may need re-chunking after a rotation.
+/// Private journal objects always use a fresh, independent DK.
+pub(crate) struct Prepared {
+    object: objects::Chunked,
+    catalogue_epoch: Option<u32>,
+}
+
+pub(crate) async fn prepare_event(
+    inner: &Inner,
+    cell: &SpaceCell,
+    data: &[u8],
+    guarded: bool,
+) -> Result<Prepared, Error> {
+    // A history-free grant leaves the deduplication key intact. Never share
+    // deterministic chunks between private events or with ordinary files.
+    let dk = DedupKey::generate()?;
+    // Guarded work (including SQLite) must pass the outbox history check
+    // before any bytes are sent. It still benefits from the common workers
+    // and bounded storage pipeline.
+    let epoch = if guarded {
+        None
+    } else {
+        cell.view().and_then(|v| v.state.current_epoch())
+    };
+    let object = objects::chunk_object(
+        inner,
+        cell,
+        &dk,
+        PutSource::Bytes(data.to_vec()),
+        EVENT_MEDIA,
+        epoch,
+    )
+    .await?;
+    Ok(Prepared {
+        object,
+        catalogue_epoch: None,
+    })
+}
+
 /// A hidden large event and a listed immutable blob share the same object
 /// codec. Only an explicit catalogue header creates a public API blob.
 pub(crate) async fn stage_object(
@@ -271,20 +311,15 @@ pub(crate) async fn stage_object(
     stage: &mut Stage,
     header: Header,
     name: &str,
-    data: PutSource,
+    prepared: Prepared,
     media: &str,
 ) -> Result<BlobRef, Error> {
-    // A history-free grant leaves the space's deduplication key intact.
-    // Hidden application history must not share deterministic chunks with
-    // a later upload or with an ordinary file or catalogue object.
-    let private_dk;
-    let dk = if header.stream.name() == NAME {
-        &stage.keys.dk
-    } else {
-        private_dk = DedupKey::generate()?;
-        &private_dk
+    let obj = match prepared.catalogue_epoch {
+        Some(epoch) if epoch != stage.keys.epoch => {
+            objects::rechunk(inner, cell, &stage.keys, prepared.object, media).await?
+        }
+        _ => prepared.object,
     };
-    let obj = objects::chunk_source(inner, cell, dk, data, media).await?;
     let mut r = BlobRef {
         space: cell.id,
         id: obj.manifest_id,
@@ -365,12 +400,27 @@ impl Blobs {
                 "Invalid object label or media type".into(),
             ));
         }
+        let cell = self.0.check_writable()?;
+        let inner = &self.0.inner;
+        let epoch = cell
+            .view()
+            .and_then(|v| v.state.current_epoch())
+            .ok_or(Error::KeyUnavailable)?;
+        let keys = Deriver::new(inner)
+            .epoch_keys(&cell.id, epoch)
+            .ok_or(Error::KeyUnavailable)?;
+        let object =
+            objects::chunk_object(inner, &cell, &keys.dk, data, media, Some(epoch)).await?;
+        let prepared = Prepared {
+            object,
+            catalogue_epoch: Some(epoch),
+        };
         self.0
             .staged(
                 "store application blob".into(),
                 async |inner, cell, stage| {
                     let h = catalog_header(stage.account, stage.device)?;
-                    stage_object(inner, cell, stage, h, name, data, media).await
+                    stage_object(inner, cell, stage, h, name, prepared, media).await
                 },
             )
             .await

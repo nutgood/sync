@@ -541,6 +541,57 @@ mod tests {
     }
 
     #[test]
+    fn blob_input_releases_the_space_and_stages_only_durable_ciphertext() {
+        let (srv, sync, space) = setup("blob-staging@example.org");
+        sync.inner.set_online(true);
+        let original = data(101, 28 << 20);
+        let (send, end) = oneshot::channel();
+        let source = PutSource::reader(Paused {
+            bytes: original.clone(),
+            offset: 0,
+            end,
+        });
+        let blobs = space.blobs();
+        let mut put =
+            Box::pin(sync.with_transfers(blobs.put("raw", source, "application/octet-stream")));
+        let before = srv.state.borrow().chunks.len();
+        assert!(put.as_mut().now_or_never().is_none());
+        let settled = Box::pin(sync.inner.streaming.settle(space.id(), [0; 32]));
+        assert!(matches!(
+            block_on(futures::future::select(put.as_mut(), settled)),
+            futures::future::Either::Right(_)
+        ));
+        assert!(srv.state.borrow().chunks.len() > before);
+        // An unbounded input stream must never hold the state lock.
+        assert!(space.cell().unwrap().state.try_lock().is_some());
+        assert!(block_on(blobs.list()).unwrap().is_empty());
+        assert!(block_on(space.pending()).unwrap().is_empty());
+        send.send(Ok(0)).unwrap();
+        let blob = block_on(put).unwrap();
+        block_on(sync.flush()).unwrap();
+        let peer = crate::testing::flows::second_device(&srv, &sync, "blob-staging@example.org");
+        let remote = block_on(peer.space("files")).unwrap();
+        let mut read = block_on(remote.blobs().get_by_id(blob.id(), None)).unwrap();
+        assert_eq!(block_on(read.read_to_end()).unwrap(), original);
+    }
+
+    #[test]
+    fn guarded_stream_objects_stay_local_until_history_is_checked() {
+        let (srv, sync, space) = setup("guarded-staging@example.org");
+        sync.inner.set_online(true);
+        let events = space.stream("db", 1).unwrap();
+        let payload = data(72, 19 << 20);
+        let writer = block_on(events.reader()).unwrap().guarded();
+        let before = srv.state.borrow().log.len();
+        block_on(sync.with_transfers(writer.append(&payload))).unwrap();
+        assert!(sync.inner.streaming.receipts.borrow().is_empty());
+        assert_eq!(srv.state.borrow().log.len(), before);
+        block_on(sync.flush()).unwrap();
+        let page = block_on(block_on(events.reader()).unwrap().read(0, 1)).unwrap();
+        assert_eq!(page[0].data, payload);
+    }
+
+    #[test]
     fn interrupted_input_never_publishes_or_registers_a_manifest() {
         let (srv, sync, space) = setup("stream@example.org");
         sync.inner.set_online(true);

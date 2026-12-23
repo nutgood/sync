@@ -516,53 +516,70 @@ impl EventLog {
         let parts = data.len().div_ceil(PART_BYTES).max(1) as u32;
         let mut id = [0; 16];
         fsync_crypto::rng::fill(&mut id).map_err(|_| Error::Rng)?;
-        let stream = self.key.clone();
+        let cell = self.space.check_writable()?;
+        let inner = &self.space.inner;
+        let identity = inner.ready_identity()?;
+        let check = |cell: &SpaceCell| -> Result<u32, Error> {
+            let (epoch, floor) = history(cell)?;
+            if self
+                .guard
+                .is_some_and(|expected| expected != (epoch, floor))
+            {
+                return Err(Error::InvalidArgument(HISTORY_CHANGED.into()));
+            }
+            if through > cell.rec().seq {
+                return Err(Error::InvalidArgument(
+                    "The compacted prefix is not verified".into(),
+                ));
+            }
+            Ok(epoch)
+        };
+        let epoch = check(&cell)?;
+        let mut h = Header {
+            stream: self.key.clone(),
+            account: identity.account_id(),
+            device: identity.device_id(),
+            id,
+            parts,
+            through,
+            object: false,
+            guard: self.guard.map(|_| epoch),
+        };
+        let mut ops = Vec::new();
+        if !force_object && parts as usize <= MAX_PARTS {
+            for index in 0..parts {
+                let start = index as usize * PART_BYTES;
+                let part = &data[start..(start + PART_BYTES).min(data.len())];
+                ops.push(plain_meta(&h.op(index, part)));
+            }
+        }
+        let object = if ops.is_empty()
+            || crate::tx_estimate(&ops) > inner.api.instance()?.limits.max_batch_bytes
+        {
+            ops.clear();
+            h.object = true;
+            h.parts = 1;
+            Some(crate::blobs::prepare_event(inner, &cell, data, self.guard.is_some()).await?)
+        } else {
+            None
+        };
         self.space
             .staged(
-                format!("append {}", stream.name()),
-                async |inner, cell, stage| {
-                    let (epoch, floor) = history(cell)?;
-                    if self
-                        .guard
-                        .is_some_and(|expected| expected != (epoch, floor))
-                    {
-                        return Err(Error::InvalidArgument(HISTORY_CHANGED.into()));
+                format!("append {}", self.key.name()),
+                async move |inner, cell, stage| {
+                    // Input and durable storage may have yielded across a grant.
+                    check(cell)?;
+                    if h.account != stage.account || h.device != stage.device {
+                        return Err(Error::NoAccount);
                     }
-                    if through > cell.rec().seq {
-                        return Err(Error::InvalidArgument(
-                            "The compacted prefix is not verified".into(),
-                        ));
-                    }
-                    let mut h = Header {
-                        stream,
-                        account: stage.account,
-                        device: stage.device,
-                        id,
-                        parts,
-                        through,
-                        object: false,
-                        guard: self.guard.map(|_| epoch),
-                    };
-                    let mut ops = Vec::new();
-                    if !force_object && parts as usize <= MAX_PARTS {
-                        for index in 0..parts {
-                            let start = index as usize * PART_BYTES;
-                            let part = &data[start..(start + PART_BYTES).min(data.len())];
-                            ops.push(plain_meta(&h.op(index, part)));
-                        }
-                    }
-                    if ops.is_empty()
-                        || crate::tx_estimate(&ops) > inner.api.instance()?.limits.max_batch_bytes
-                    {
-                        h.object = true;
-                        h.parts = 1;
+                    if let Some(object) = object {
                         crate::blobs::stage_object(
                             inner,
                             cell,
                             stage,
                             h,
                             "",
-                            crate::PutSource::Bytes(data.to_vec()),
+                            object,
                             crate::blobs::EVENT_MEDIA,
                         )
                         .await?;
