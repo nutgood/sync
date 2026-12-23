@@ -121,6 +121,21 @@ for (const network of enabled ? networks : []) {
         const path = join(directory,name);
         const hashes = await fingerprints(path,size,true);
         console.log("Starting",network,mb,"MB",trial);
+        // Measure user feedback separately from durability. The pending card
+        // is deliberately not a file action and cannot satisfy observe().
+        const feedback=await page.evaluateHandle(name=>{
+          const clock={ms:null as number|null};
+          document.addEventListener("change",()=>{
+            const start=performance.now();
+            const observer=new MutationObserver(()=>{
+              if(!document.querySelector('[aria-label="Preparing '+name+'"], [aria-label="Open '+name+'"]')) return;
+              observer.disconnect();
+              clock.ms=Math.round(performance.now()-start);
+            });
+            observer.observe(document.body,{childList:true,subtree:true});
+          },{once:true,capture:true});
+          return clock;
+        },name);
         const up = link.up.bytes;
         const start = performance.now();
         await field(page,"Select files to upload").setInputFiles(path);
@@ -130,6 +145,9 @@ for (const network of enabled ? networks : []) {
         await observe(page);
         const localMs = Math.round(performance.now() - start);
         const sentAtLocal = link.up.bytes - up;
+        const feedbackMs=await feedback.evaluate(value=>value.ms);
+        await feedback.dispose();
+        expect(feedbackMs).not.toBeNull();
         await expect(page.getByRole("alert")).toHaveCount(0);
         await observe(peer);
         const uploadMs = Math.round(performance.now() - start);
@@ -142,7 +160,7 @@ for (const network of enabled ? networks : []) {
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
-        const result = JSON.stringify({backend,network,...profiles[network],mb,trial,localMs,uploadMs,downloadMs,sentAtLocal,sent,received});
+        const result = JSON.stringify({backend,network,...profiles[network],mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received});
         console.log("TRANSFER",result);
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
       }

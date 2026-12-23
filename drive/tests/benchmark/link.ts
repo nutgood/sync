@@ -10,6 +10,8 @@ export const profiles = {
   home: { up: 50, down: 250, rtt: 40 },
   remote: { up: 200, down: 200, rtt: 150 },
   mobile: { up: 10, down: 40, rtt: 90 },
+  // Opt in with a smaller file to exercise the first-request budget.
+  limited: { up: 2, down: 20, rtt: 80 },
 } as const;
 export type Profile = keyof typeof profiles;
 
