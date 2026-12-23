@@ -220,6 +220,16 @@ pub fn role_rank(role: &str) -> u8 {
     }
 }
 
+/// The small rows needed by each space check. Authorize after fetching,
+/// in the same transaction. A missing row has the usual access semantics.
+pub(crate) fn space_keys(space: &[u8; 16], member: &[u8; 32]) -> [(Table, Vec<u8>); 3] {
+    [
+        (Table::Space, tables::space::key(space)),
+        (Table::SpaceHead, tables::space_head::key(space)),
+        (Table::Member, tables::member::key(space, member)),
+    ]
+}
+
 /// The authorization helper used by every space-scoped call (server.md S-8):
 /// 1. space missing or deleted → `not_found`;
 /// 2. link: must be this space's link member, `Need::Read` only (else `not_found`);
@@ -236,6 +246,17 @@ pub fn authorize_space(
     need: Need,
     now: Ms,
 ) -> Result<SpaceAuth, ApiError> {
+    match p {
+        Principal::Session { session, .. } => {
+            let account = &session.account_id;
+            let chain = (Table::ChainState, tables::chain_state::key(account));
+            tx.prefetch(&mut space_keys(&space_id, account).into_iter().chain([chain]))?;
+        }
+        Principal::Link { link_id, .. } => {
+            tx.prefetch(&mut space_keys(&space_id, link_id).into_iter())?;
+        }
+        _ => {}
+    }
     let space = tables::space::T
         .get(tx, &tables::space::key(&space_id))?
         .filter(|s| s.status == "active")

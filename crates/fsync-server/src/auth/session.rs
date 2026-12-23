@@ -43,6 +43,29 @@ fn hold_key(account: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
     [b"hold/".as_slice(), account, device].concat()
 }
 
+fn device_keys(account: &[u8; 32], device: &[u8; 16]) -> [(crate::store::Table, Vec<u8>); 3] {
+    [
+        (tables::account::TABLE, tables::account::key(account)),
+        (
+            tables::chain_state::TABLE,
+            tables::chain_state::key(account),
+        ),
+        (crate::store::Table::Host, hold_key(account, device)),
+    ]
+}
+
+impl SessionCtx {
+    /// Transaction-local prefetch hints only. Lookup still checks the token,
+    /// account, device and expiry against the authoritative rows.
+    pub(crate) fn check_keys(&self) -> impl Iterator<Item = (crate::store::Table, Vec<u8>)> {
+        std::iter::once((
+            tables::session::TABLE,
+            tables::session::key(&self.token_hash),
+        ))
+        .chain(device_keys(&self.account_id, &self.device_id))
+    }
+}
+
 /// A device hold only affects access to this server.
 pub fn device_blocked(
     tx: &mut (impl ReadTx + ?Sized),
@@ -144,6 +167,7 @@ pub fn lookup_session_tx(
         .get(tx, &tables::session::key(token_hash))?
         .filter(|s| s.expires_ms > now)
         .ok_or_else(ApiError::unauthorized)?;
+    tx.prefetch(&mut device_keys(&row.account_id, &row.device_id).into_iter())?;
     let acct = tables::account::T
         .get(tx, &tables::account::key(&row.account_id))?
         .filter(|a| a.status == AccountStatus::Active)
@@ -525,6 +549,7 @@ impl SessionCtx {
         now: Ms,
     ) -> ApiResult<()> {
         if state.cfg.cluster {
+            tx.prefetch(&mut self.check_keys())?;
             lookup_session_tx(&state.chains, tx, &self.token_hash, now)?;
         }
         Ok(())
