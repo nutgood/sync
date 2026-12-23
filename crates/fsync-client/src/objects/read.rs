@@ -244,8 +244,6 @@ pub(crate) async fn pin_object(
 /// An ordered, bounded window of local lookups and HTTP requests. Only
 /// immutable data is prefetched. Authentication, output, pinning and all cache
 /// writes are performed in order, so cancellation never drops a cache update.
-const READ_WINDOW: usize = 4;
-
 struct Prepared {
     group: Vec<ReadSpan>,
     have: HashMap<ChunkId, Vec<u8>>,
@@ -308,8 +306,8 @@ impl Reader {
     /// Streams may own futures between calls. A dedicated pin or copy instead
     /// borrows the host, and consumes one group at a time.
     async fn next_stream_group(&mut self, inner: &Rc<Inner>) -> Result<Vec<Vec<u8>>, Error> {
-        let limit = READ_GROUP_MAX.min(crate::config::UPLOAD_REQUEST_MAX / READ_WINDOW as u64);
-        while !self.spans.is_empty() && self.pending.len() < READ_WINDOW {
+        let limit = READ_GROUP_MAX.min(super::upload::GROUP_BYTES);
+        while !self.spans.is_empty() && self.pending.len() < inner.host.stream_window {
             let group = self.take_group(limit);
             let source = self.source.clone();
             let host = inner.clone();

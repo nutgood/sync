@@ -112,6 +112,22 @@ fn config(origin: &str, label: &str) -> SyncConfig {
     cfg
 }
 
+// Expand the bounded prefetch window only with explicit evidence of headroom.
+// An omitted or coarsened device-memory hint is common on mobile browsers.
+fn stream_window() -> usize {
+    let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
+        return 4;
+    };
+    let number = |name: &str| js_sys::Reflect::get(&nav, &name.into()).ok()?.as_f64();
+    let cores = number("hardwareConcurrency").unwrap_or(4.);
+    match number("deviceMemory") {
+        Some(gib) if gib <= 2. => 2,
+        Some(gib) if gib >= 8. && cores >= 8. => 8,
+        _ if cores <= 2. => 2,
+        _ => 4,
+    }
+}
+
 #[wasm_bindgen]
 impl Drive {
     pub async fn open(
@@ -119,7 +135,9 @@ impl Drive {
         label: String,
         web_origin: Option<String>,
     ) -> Result<Drive, JsValue> {
-        let host = Host::new(Browser, Browser, Browser).with_id_tokens(Browser);
+        let host = Host::new(Browser, Browser, Browser)
+            .with_stream_window(stream_window())
+            .with_id_tokens(Browser);
         let sync = Sync::open(config(&origin, &label), host.clone())
             .await
             .map_err(public_error)?;
@@ -145,7 +163,8 @@ impl Drive {
             return Err(js_sys::Error::new("Open this link on the host that created it.").into());
         };
         let url = format!("{origin}/link/{rest}");
-        let host = Host::new(Browser, MemoryStore::new(), Browser);
+        let host =
+            Host::new(Browser, MemoryStore::new(), Browser).with_stream_window(stream_window());
         let client = Sync::open_link(config(&origin, "Link viewer"), host.clone(), &url)
             .await
             .map_err(link_error)?;
