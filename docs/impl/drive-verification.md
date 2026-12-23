@@ -30,6 +30,7 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [Automation client](../../drive/tests/service-client.spec.ts) | Register a native service, verify upload limits and read access, remove grants and revoke access after restart. |
 | [Sync admin](../../drive/tests/admin.spec.ts) | Exercise separate operator sessions, account and namespace views, invitations, quotas, device holds and audit events. |
 | [OpenID Connect](../../drive/tests/oidc.spec.ts) | Use a local test issuer to exercise provider login, recovery, renewal, invitation acceptance and trusted native clients. |
+| [Operator OIDC](../../drive/tests/admin-oidc.spec.ts) | Check separate issuers and callbacks, key fallback, signed group and subject policy, replay rejection and operator attribution. The [optional Dex test](../../drive/tests/compose-dex.smoke.ts) uses real Compose services. |
 | [Native OIDC apps](../../drive/tests/native-app.ts) | Enroll two CLI clients through browser sign-in, approve their separate keys, compare downloaded bytes and verify all three app namespaces in Sync admin. |
 | [Migration](../../drive/tests/postgres.spec.ts) | Copy metadata to PostgreSQL, recover from a new browser, and reject an unrelated object volume. |
 

@@ -168,7 +168,7 @@ replaces a database primary inside a new test namespace.
 
 Run in the same shell with the Python environment active. Keep Docker
 and the local browser on the same machine. The
-[test stack](host-stack.ts) uses loopback HTTP, a random test password
+[test stack](../tests/host-stack.ts) uses loopback HTTP, a random test password
 and a temporary provider configuration. It removes its own containers,
 volumes and service credentials on exit.
 

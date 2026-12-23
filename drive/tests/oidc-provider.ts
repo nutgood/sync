@@ -18,6 +18,8 @@ export class Provider {
   email="alex@example.org";
   verified=true;
   confidential=true;
+  allowAdmin=false;
+  lastAuthorization?:URLSearchParams;
   readonly publicApps=new Set<string>();
   override:Record<string,unknown>={};
   discovery:Record<string,unknown>={};
@@ -83,10 +85,13 @@ export class Provider {
       const q=url.searchParams;
       const client=q.get("client_id") ?? "";
       const app=this.publicApps.has(client);
-      const redirect=app?/^http:\/\/127\.0\.0\.1:\d+\/fsync\/oidc\/callback$/:/^http:\/\/127\.0\.0\.1:\d+\/drive\/oidc\/callback$/;
+      const redirect=app?/^http:\/\/127\.0\.0\.1:\d+\/fsync\/oidc\/callback$/:
+        this.allowAdmin?/^http:\/\/127\.0\.0\.1:\d+\/(?:admin|drive)\/oidc\/callback$/:
+        /^http:\/\/127\.0\.0\.1:\d+\/drive\/oidc\/callback$/;
       if ((!app && client!==this.id) || q.get("response_type")!=="code" || !q.get("state") || !q.get("nonce") ||
           q.get("code_challenge_method")!=="S256" || !q.get("code_challenge") || !q.get("scope")?.split(" ").includes("openid")
           || q.has("client_secret") || !redirect.test(q.get("redirect_uri")??"")) return invalid();
+      this.lastAuthorization=q;
       this.authorizations++;
       const code=random();
       this.codes.set(code,q);

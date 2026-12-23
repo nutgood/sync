@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { ArrowUpRight, Bot, Boxes, Check, ChevronRight, CircleAlert, Gauge, KeyRound, LogOut, MailPlus,
-    Menu, RefreshCw, ScrollText, Server, ShieldCheck, Users, X } from "@lucide/svelte";
-  import { AdminApi, errorText, type Section, type Summary } from "./api";
+    Fingerprint, Menu, RefreshCw, ScrollText, Server, ShieldCheck, Users, X } from "@lucide/svelte";
+  import { AdminApi, errorText, loginOptions, startProvider, type AdminOptions, type Operator, type Section, type Summary } from "./api";
   import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
@@ -15,6 +15,11 @@
   import Instance from "./Instance.svelte";
   import "./admin.css";
 
+  let {callback}:{callback?:URLSearchParams}=$props();
+  let options=$state<AdminOptions>();
+  let operator=$state<Operator>();
+  let loading=$state(true);
+  let redirecting=$state(false);
   const nav = [
     {id:"overview", title:"Overview", icon:Gauge}, {id:"users",title:"Users",icon:Users},
     {id:"services",title:"Service accounts",icon:Bot}, {id:"namespaces",title:"Namespaces",icon:Boxes},
@@ -27,7 +32,7 @@
   const title = $derived(nav.find(n=>n.id===section)!.title);
   const accountId = $derived((section==="users" || section==="services") && /^[a-f0-9]{64}$/.test(parts[1]??"") ? parts[1] : "");
   let secret = $state("");
-  let authenticated = $state(false);
+  const authenticated = $derived(!!operator);
   let busy = $state(false);
   let mobileNav = $state(false);
   let warning = $state("");
@@ -48,6 +53,31 @@
     toast=message;
     toastTimer=setTimeout(()=>toast="",3600);
   }
+  async function initialize(params?:URLSearchParams) {
+    const id=++revision;
+    loading=true;
+    warning="";
+    try {
+      if (params) {
+        try {
+          const ticket=await api.finishProvider(params);
+          if (id!==revision) {api.signOut();return;}
+          operator=ticket;
+          navigate();
+          await refresh();
+        } catch(e) {if (id===revision) warning=errorText(e);}
+      }
+      options=await loginOptions();
+    } catch(e) {if (!authenticated) warning=errorText(e);}
+    finally {loading=false;}
+  }
+  async function redirect() {
+    if (busy || redirecting) return;
+    redirecting=true;
+    warning=secret="";
+    try { await startProvider(); }
+    catch(e) {warning=errorText(e);redirecting=false;}
+  }
   async function login() {
     if (busy || !secret.trim()) return;
     busy=true;
@@ -55,8 +85,10 @@
     const value=secret.trim();
     secret="";
     try {
-      await api.login(value);
-      authenticated=true;
+      const id=++revision;
+      const ticket=await api.login(value);
+      if (id!==revision) {api.signOut();return;}
+      operator=ticket;
       await refresh();
     } catch(e) {warning=errorText(e);}
     finally {busy=false;}
@@ -79,10 +111,11 @@
     warning=reason;
     toast="";
     mobileNav=false;
-    authenticated=false;
-    busy=false;
+    operator=undefined;
+    busy=redirecting=false;
   }
   onMount(()=> {
+    void initialize(callback);
     const leave=()=>logout();
     window.addEventListener("pagehide",leave);
     return () => window.removeEventListener("pagehide",leave);
@@ -108,17 +141,35 @@
         <p>Manage access and storage for <bdi>{host}</bdi>.</p>
       </div>
       {#if warning}<div class="notice error" role="alert">{warning}</div>{/if}
-      <form onsubmit={e=>{e.preventDefault();void login();}}>
-        <label>Administrator key
-          <span class="op-key"><KeyRound size={17}/>
-            <input type="password" required autocomplete="off" autocapitalize="off" spellcheck="false" bind:value={secret} disabled={busy} placeholder="Enter your private key"/>
-          </span>
-        </label>
-        <Button class="primary" type="submit" disabled={!secret.trim() || busy}>
-          {#if busy}<Spinner/>Signing in…{:else}Sign in to admin<ChevronRight size={16}/>{/if}
-        </Button>
-      </form>
-      <div class="op-hint"><ShieldCheck size={18}/><span>Use the key configured on this server. Your admin session stays in this tab and ends after 30 minutes of inactivity.</span></div>
+      {#if loading}
+        <div role="status" class="op-login-loading"><Spinner/>{callback?"Verifying your identity…":"Checking sign-in options…"}</div>
+      {:else if !options}
+        <Button onclick={()=>initialize()}>Retry</Button>
+      {:else if !options.key && !options.oidc}
+        <p>Administration is disabled on this server. Configure an administrator key or OpenID Connect to enable the console.</p>
+      {:else}
+        <div class="op-methods">
+          {#if options.oidc}
+            <Button class="primary op-sso" onclick={redirect} disabled={busy||redirecting}>
+              {#if redirecting}<Spinner/>Connecting…{:else}<Fingerprint size={18}/><span>Continue with {options.oidc.name}</span><ChevronRight size={16}/>{/if}
+            </Button>
+          {/if}
+          {#if options.key}
+            {#if options.oidc}<div class="op-or">or</div>{/if}
+            <form onsubmit={e=>{e.preventDefault();void login();}}>
+              <label>Administrator key
+                <span class="op-key"><KeyRound size={17}/>
+                  <input type="password" required autocomplete="off" autocapitalize="off" spellcheck="false" bind:value={secret} disabled={busy||redirecting} placeholder="Enter your private key"/>
+                </span>
+              </label>
+              <Button class={options.oidc?"":"primary"} type="submit" disabled={!secret.trim() || busy || redirecting}>
+                {#if busy}<Spinner/>Signing in…{:else}Sign in to admin<ChevronRight size={16}/>{/if}
+              </Button>
+            </form>
+          {/if}
+        </div>
+        <div class="op-hint"><ShieldCheck size={18}/><span>{options.oidc?"Only authorized administrators can sign in.":"Use the key configured on this server."} Your admin session stays in this tab and ends after 30 minutes of inactivity.</span></div>
+      {/if}
     </section>
     <a class="op-back" href="/">Open Drive <ArrowUpRight size={14}/></a>
   </main>
@@ -140,6 +191,9 @@
         <a class="op-server" href="#instance" onclick={()=>mobileNav=false}>
           <span class={["op-dot",{unknown:!summary||!!warning}]}></span><div><strong>{host}</strong><span>{summary?.host.backend ?? "Sync server"}</span></div>
         </a>
+        {#if operator?.method==="oidc"}
+          <div class="op-operator"><ShieldCheck size={16}/><div><strong><bdi>{operator.operator.split(" · OIDC ")[0]}</bdi></strong><span>{options?.oidc?.name ?? "OpenID Connect"}</span></div></div>
+        {/if}
         <button onclick={() => logout()}><LogOut size={17}/>Sign out</button>
       </footer>
     </aside>
@@ -171,7 +225,7 @@
             {:else if section==="audit"}
               <AuditLog {api} {summary}/>
             {:else if section==="instance"}
-              <Instance {api} {summary}/>
+              <Instance {api} {summary} {operator}/>
             {/if}
           {/key}
         {:else if busy}<div class="op-loading"><Spinner/>Reading server data…</div>{/if}

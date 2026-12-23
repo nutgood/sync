@@ -6,6 +6,8 @@
 {{- $cluster := include "sync.database" . -}}
 {{- $oidc := $v.oidc -}}
 {{- $admin := $v.admin -}}
+{{- $keyLogin := and $admin.enabled $admin.keyLogin -}}
+{{- $a := $admin.oidc -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,7 +60,7 @@ spec:
             - name: data
               mountPath: /data
       {{- else }}
-      {{- if and $admin.enabled (not $admin.existingSecret) }}
+      {{- if and $keyLogin (not $admin.existingSecret) }}
       initContainers:
         - name: admin-key
           image: {{ include "sync.image" . | quote }}
@@ -105,9 +107,42 @@ spec:
               value: {{ $v.publicUrl | quote }}
             - name: DRIVE_TRUST_PROXY
               value: {{ $v.trustProxy | quote }}
-            {{- if $admin.enabled }}
+            {{- if $keyLogin }}
             - name: FSYNC_ADMIN_TOKEN_FILE
               value: {{ ternary "/run/credentials/operator/token" "/data/operator/token" (not (empty $admin.existingSecret)) | quote }}
+            {{- end }}
+            {{- if $a.enabled }}
+            {{- if $a.useDrive }}
+            - name: FSYNC_ADMIN_OIDC_USE_DRIVE
+              value: "true"
+            {{- else }}
+            - name: FSYNC_ADMIN_OIDC_ISSUER
+              value: {{ $a.issuer | quote }}
+            - name: FSYNC_ADMIN_OIDC_NAME
+              value: {{ $a.name | quote }}
+            - name: FSYNC_ADMIN_OIDC_CLIENT_ID
+              value: {{ $a.clientId | quote }}
+            {{- if $a.existingSecret }}
+            - name: FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE
+              value: /run/credentials/admin-oidc/secret
+            {{- end }}
+            {{- if $a.caSecret }}
+            - name: FSYNC_ADMIN_OIDC_CA_FILE
+              value: /run/credentials/admin-ca/ca.crt
+            {{- end }}
+            {{- end }}
+            {{- with $a.subjects }}
+            - name: FSYNC_ADMIN_OIDC_SUBJECTS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- with $a.groups }}
+            - name: FSYNC_ADMIN_OIDC_GROUPS
+              value: {{ toJson . | quote }}
+            - name: FSYNC_ADMIN_OIDC_GROUP_CLAIM
+              value: {{ $a.groupClaim | quote }}
+            - name: FSYNC_ADMIN_OIDC_GROUP_SCOPE
+              value: {{ $a.groupScope | quote }}
+            {{- end }}
             {{- end }}
             {{- if or $pg $external }}
             - name: FSYNC_DATABASE_POOL_SIZE
@@ -182,7 +217,7 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
-            {{- if and $admin.enabled $admin.existingSecret }}
+            {{- if and $keyLogin $admin.existingSecret }}
             - name: operator
               mountPath: /run/credentials/operator
               readOnly: true
@@ -200,6 +235,16 @@ spec:
             {{- if or $pg (and $external $db.caSecret) }}
             - name: db-ca
               mountPath: /run/credentials/db-ca
+              readOnly: true
+            {{- end }}
+            {{- if and $a.enabled $a.existingSecret }}
+            - name: admin-oidc
+              mountPath: /run/credentials/admin-oidc
+              readOnly: true
+            {{- end }}
+            {{- if and $a.enabled $a.caSecret }}
+            - name: admin-ca
+              mountPath: /run/credentials/admin-ca
               readOnly: true
             {{- end }}
             {{- if and $oidc.enabled $oidc.existingSecret }}
@@ -221,7 +266,7 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
-        {{- if and $admin.enabled $admin.existingSecret }}
+        {{- if and $keyLogin $admin.existingSecret }}
         {{- include "sync.secretVolume" (dict "name" "operator" "secret" $admin.existingSecret "key" $admin.key "file" "token") | nindent 8 }}
         {{- end }}
         {{- if $pg }}
@@ -235,6 +280,12 @@ spec:
         {{- if $db.caSecret }}
         {{- include "sync.secretVolume" (dict "name" "db-ca" "secret" $db.caSecret "key" $db.caKey "file" "ca.crt") | nindent 8 }}
         {{- end }}
+        {{- end }}
+        {{- if and $a.enabled $a.existingSecret }}
+        {{- include "sync.secretVolume" (dict "name" "admin-oidc" "secret" $a.existingSecret "key" $a.clientSecretKey "file" "secret") | nindent 8 }}
+        {{- end }}
+        {{- if and $a.enabled $a.caSecret }}
+        {{- include "sync.secretVolume" (dict "name" "admin-ca" "secret" $a.caSecret "key" $a.caKey "file" "ca.crt") | nindent 8 }}
         {{- end }}
         {{- if and $oidc.enabled $oidc.existingSecret }}
         {{- include "sync.secretVolume" (dict "name" "oidc" "secret" $oidc.existingSecret "key" $oidc.clientSecretKey "file" "secret") | nindent 8 }}

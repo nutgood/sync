@@ -7,7 +7,7 @@ import { add, button, dialog, field, heading, open, sync } from "../tests/action
 import { expect, finishSetup, test } from "../tests/fixtures";
 import { nativeApp, type NativeApp } from "../tests/native-app";
 import { chapter, close, concealed, hit, point, profile, shot, tap, wait } from "./film";
-import { createStack } from "./host-stack";
+import { createStack } from "../tests/host-stack";
 import { ConsoleView } from "./slate";
 
 const apps = chapter(1, "One account across apps");

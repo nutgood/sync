@@ -24,6 +24,10 @@
       "type": "string",
       "pattern": "^[1-9][0-9]*(\\.[0-9]+)?([EPTGMK]i|[EPTGMk])?$"
     },
+    "adminNames": {
+      "type": "array", "uniqueItems": true, "maxItems": 512,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512, "not": {"const":"*"} }
+    },
     "stringMap": {
       "type": "object",
       "additionalProperties": { "type": "string" }
@@ -90,11 +94,31 @@
     "admin": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "key"],
+      "required": ["enabled", "key", "keyLogin", "oidc"],
       "properties": {
         "enabled": { "type": "boolean" },
         "existingSecret": { "$ref": "#/definitions/name" },
-        "key": { "$ref": "#/definitions/key" }
+        "key": { "$ref": "#/definitions/key" },
+        "keyLogin": { "type": "boolean" },
+        "oidc": {
+          "type": "object", "additionalProperties": false,
+          "required": ["enabled", "useDrive", "subjects", "groups", "groupClaim", "groupScope", "clientSecretKey", "caKey"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "useDrive": { "type": "boolean" },
+            "subjects": { "$ref": "#/definitions/adminNames" },
+            "groups": { "$ref": "#/definitions/adminNames" },
+            "groupClaim": { "type": "string", "minLength": 1, "maxLength": 255 },
+            "groupScope": { "type": "string", "maxLength": 128 },
+            "issuer": { "type": "string" },
+            "clientId": { "type": "string" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "existingSecret": { "$ref": "#/definitions/name" },
+            "clientSecretKey": { "$ref": "#/definitions/key" },
+            "caSecret": { "$ref": "#/definitions/name" },
+            "caKey": { "$ref": "#/definitions/key" }
+          }
+        }
       }
     },
     "oidc": {

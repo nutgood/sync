@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loopbackPort } from "../tests/ports";
+import { loopbackPort } from "./ports";
 
 function execute(program: string, args: string[], cwd: string, input?: string, failure = false) {
   const env = Object.fromEntries(
@@ -27,7 +27,7 @@ function execute(program: string, args: string[], cwd: string, input?: string, f
   return (failure ? result.stderr : result.stdout).trim();
 }
 
-export async function createStack(native = false) {
+export async function createStack(native = false, testAdmin = false) {
   const service = resolve(process.env.DRIVE_SERVICE_BIN || "../target/release/fsync-service");
   const image = process.env.DRIVE_DEMO_IMAGE || "sync-host:local";
   if (!/^[a-z0-9._/-]+:[\w.-]+$/.test(image)) throw new Error("Use a locally built repository:tag");
@@ -68,7 +68,10 @@ export async function createStack(native = false) {
             id: "drive",
             name: "Drive",
             secret: clientSecret,
-            redirectURIs: [origin + "/drive/oidc/callback"],
+            redirectURIs: [
+              origin + "/drive/oidc/callback",
+              ...(testAdmin ? [origin + "/admin/oidc/callback", origin + "/fixture"] : []),
+            ],
           },
           ...(native
             ? ["Trails", "Books"].map((name) => ({
@@ -128,6 +131,25 @@ ${native ? "      FSYNC_OIDC_SYNC_CLIENT_IDS: trails-cli,books-cli" : ""}
     compose("up", "--no-build", "--wait", "--wait-timeout", "150", "-d");
   }
 
+  // A disposable subject learned directly from Dex, never from a Drive account.
+  function enableAdmin(subject: string) {
+    if (!testAdmin || !subject) throw new Error("Expected an administrator test subject");
+    const policy = join(dir, "policy.json");
+    writeFileSync(policy, JSON.stringify({
+      services: {
+        drive: {
+          environment: {
+            FSYNC_ADMIN_DISABLE_KEY: "true",
+            FSYNC_ADMIN_OIDC_USE_DRIVE: "true",
+            FSYNC_ADMIN_OIDC_SUBJECTS: JSON.stringify([subject]),
+          },
+        },
+      },
+    }));
+    compose("-f", policy,
+      "up", "--no-build", "--wait", "--wait-timeout", "150", "-d");
+  }
+
   const cli = (...args: string[]) => JSON.parse(execute(service, ["--data", "./service-data", ...args], dir));
   const denied = (...args: string[]) =>
     execute(service, ["--data", "./service-data", ...args], dir, undefined, true);
@@ -140,5 +162,5 @@ ${native ? "      FSYNC_OIDC_SYNC_CLIENT_IDS: trails-cli,books-cli" : ""}
       rmSync(dir, { recursive: true, force: true });
     }
   };
-  return { dir, email, password, origin, issuer, callbackPort, compose, cli, denied, setup, cleanup };
+  return { dir, email, password, origin, issuer, callbackPort, compose, cli, denied, setup, enableAdmin, cleanup };
 }

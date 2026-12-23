@@ -82,6 +82,25 @@ Set `admin.existingSecret` and `oidc.existingSecret` to those names. Only the se
 
 After rotating credentials or replacing a CA bundle, restart the application with `kubectl -n files rollout restart deployment/team-sync` and check readiness. A restart invalidates active administrator sessions. To rotate a generated operator key, switch to a new managed Secret. If you later switch back to volume-based authentication, the old key is still on the volume.
 
+### Administrator sign-in
+
+Register the exact callback `https://drive.example.org/admin/oidc/callback`. Mount a separate client Secret and configure [allowed subjects or groups](../../docs/admin.md#operator-sign-in-with-openid-connect). For example, the following uses a dedicated issuer and the `client-secret` key in an existing Kubernetes Secret.
+
+```yaml
+admin:
+  enabled: true
+  keyLogin: true
+  oidc:
+    enabled: true
+    issuer: https://login.example.org
+    clientId: sync-admin
+    existingSecret: sync-admin-oidc
+    clientSecretKey: client-secret
+    groups: ["sync-operators"]
+```
+
+For a shared Drive client, set `admin.oidc.useDrive: true` and remove the admin provider credentials, issuer and client ID. Register both callbacks. To use subject IDs alone, replace `groups` with `subjects` and quote each ID. After a successful sign-in set `admin.keyLogin: false` to stop mounting or generating an operator key. This preserves previously issued keys on persistent storage. To disable the console, set both `admin.enabled` and `admin.oidc.enabled` to false.
+
 ## Configure storage
 
 The default cluster uses the operator's `-rw` service, the application role `sync`, its generated password and the public CA certificate. The chart rejects non-TLS network connections to this database. The server verifies the database hostname and certificate and waits up to four minutes for a writable connection on startup.

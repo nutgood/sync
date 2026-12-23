@@ -27,7 +27,8 @@ use crate::{
     host::{self, LoginToken},
     identity::{Identity, TOKEN_MS, digest, token, valid_token},
 };
-use provider::{Challenge, Provider};
+pub(crate) use provider::Provider;
+use provider::{Challenge, denied};
 
 const MAX_ATTEMPTS: usize = 512;
 const FLOW_MS: Ms = 5 * 60_000;
@@ -55,6 +56,8 @@ const STORAGE: Denied = (
     "Could not open the account directory.",
 );
 
+type Attempts = Mutex<HashMap<[u8; 32], Attempt>>;
+
 struct Attempt {
     created: Ms,
     proof: blake3::Hash,
@@ -65,7 +68,6 @@ struct Attempt {
 pub struct Settings {
     pub local: bool,
     provider: Option<Provider>,
-    attempts: Mutex<HashMap<[u8; 32], Attempt>>,
 }
 
 impl Default for Settings {
@@ -73,7 +75,6 @@ impl Default for Settings {
         Self {
             local: true,
             provider: None,
-            attempts: Mutex::default(),
         }
     }
 }
@@ -106,11 +107,7 @@ impl Settings {
                 return Err("Set FSYNC_OIDC_ISSUER and FSYNC_OIDC_CLIENT_ID to enable OIDC".into());
             }
         };
-        Ok(Self {
-            local,
-            provider,
-            ..Default::default()
-        })
+        Ok(Self { local, provider })
     }
     pub fn configure_sync(&self, cfg: &mut Config) {
         if let Some(p) = self.provider.as_ref().filter(|p| !p.native_ids.is_empty()) {
@@ -169,6 +166,75 @@ impl Settings {
                 .as_ref()
                 .is_some_and(|p| p.issuer.as_str() == issuer)
     }
+}
+
+impl Provider {
+    pub(crate) async fn begin(
+        &self,
+        server: &AppState,
+        invitation: Option<[u8; 32]>,
+        fresh: bool,
+        scope: Option<&str>,
+    ) -> Reply {
+        let (url, state, challenge) = self
+            .client
+            .begin_with_scope(fresh, scope)
+            .await
+            .map_err(denied)?;
+        let browser = token().map_err(|_| UNAVAILABLE)?;
+        let now = server.now_ms();
+        let mut attempts = self.attempts.lock().map_err(|_| UNAVAILABLE)?;
+        attempts.retain(|_, v| v.created + FLOW_MS > now);
+        if attempts.len() >= MAX_ATTEMPTS {
+            return Err(LIMITED);
+        }
+        attempts.insert(
+            digest(&state),
+            Attempt {
+                created: now,
+                proof: blake3::hash(browser.as_bytes()),
+                invitation,
+                challenge,
+            },
+        );
+        Ok(Json(
+            json!({"url":url.as_str(),"state":state,"browser":browser}),
+        ))
+    }
+
+    pub(crate) async fn complete(
+        &self,
+        server: &AppState,
+        input: Finish,
+    ) -> Result<(fsync_oidc::Grant, Option<[u8; 32]>), Denied> {
+        if input.code.is_empty()
+            || !valid_token(&input.browser)
+            || input
+                .iss
+                .as_ref()
+                .is_some_and(|issuer| issuer != self.issuer.as_str())
+        {
+            return Err(INVALID);
+        }
+        let attempt = self.remove(&input.state, &input.browser, server.now_ms())?;
+        let grant = self
+            .client
+            .exchange(
+                attempt.challenge,
+                input.code,
+                attempt.created,
+                server.now_ms(),
+            )
+            .await
+            .map_err(denied)?;
+        let issued = server.now_ms();
+        if issued >= attempt.created + FLOW_MS || issued >= grant.identity.exp_ms {
+            return Err(INVALID);
+        }
+
+        Ok((grant, attempt.invitation))
+    }
+
     fn remove(&self, state: &str, proof: &str, now: Ms) -> Result<Attempt, Denied> {
         let mut attempts = self.attempts.lock().map_err(|_| UNAVAILABLE)?;
         let key = digest(state);
@@ -216,31 +282,12 @@ async fn start(
     } else {
         None
     };
-    let (url, state, challenge) = p.begin().await?;
-    let browser = token().map_err(|_| UNAVAILABLE)?;
-    let now = server.now_ms();
-    let mut attempts = id.login.attempts.lock().map_err(|_| UNAVAILABLE)?;
-    attempts.retain(|_, v| v.created + FLOW_MS > now);
-    if attempts.len() >= MAX_ATTEMPTS {
-        return Err(LIMITED);
-    }
-    attempts.insert(
-        digest(&state),
-        Attempt {
-            created: now,
-            proof: blake3::hash(browser.as_bytes()),
-            invitation,
-            challenge,
-        },
-    );
-    Ok(Json(
-        json!({"url":url.as_str(),"state":state,"browser":browser}),
-    ))
+    p.begin(&server, invitation, false, None).await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Finish {
+pub(crate) struct Finish {
     code: String,
     state: String,
     browser: String,
@@ -253,30 +300,9 @@ async fn finish(
     Json(input): Json<Finish>,
 ) -> Reply {
     let p = id.login.provider.as_ref().ok_or(DISABLED)?;
-    if input.code.is_empty()
-        || !valid_token(&input.browser)
-        || input
-            .iss
-            .as_ref()
-            .is_some_and(|issuer| issuer != p.issuer.as_str())
-    {
-        return Err(INVALID);
-    }
-    let attempt = id
-        .login
-        .remove(&input.state, &input.browser, server.now_ms())?;
-    let principal = p
-        .exchange(
-            attempt.challenge,
-            input.code,
-            attempt.created,
-            server.now_ms(),
-        )
-        .await?;
+    let (grant, invitation) = p.complete(&server, input).await?;
+    let principal = provider::identity(grant.identity);
     let issued = server.now_ms();
-    if issued >= attempt.created + FLOW_MS {
-        return Err(INVALID);
-    }
     let issuer = p.issuer.as_str().to_owned();
     // Separate the local replica namespace from every allowed local username.
     // Only issuer/subject identify this account. An email change is harmless.
@@ -311,7 +337,7 @@ async fn finish(
         let known = tables::identity::T.get(tx, &key)?.is_some()
             || tx.get(Table::Host, enrollment.as_bytes())?.is_some();
         if !known {
-            if let Some(hash) = attempt.invitation {
+            if let Some(hash) = invitation {
                 if host::INVITES
                     .get(tx, &host::invite_key(&hash))?
                     .is_none_or(|i| i.expires <= issued)

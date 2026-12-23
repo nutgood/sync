@@ -54,6 +54,9 @@ struct Cli {
     /// Enable Sync admin using a separate private key file.
     #[arg(long, env = "FSYNC_ADMIN_TOKEN_FILE")]
     admin_token_file: Option<PathBuf>,
+    /// Disable key sign-in even if the deployment supplies an operator key.
+    #[arg(long, env = "FSYNC_ADMIN_DISABLE_KEY")]
+    disable_admin_key: bool,
     /// Retry initial PostgreSQL connections for this many seconds during a cold start.
     #[arg(long, default_value_t = 0)]
     wait_for_database: u32,
@@ -283,6 +286,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let key = cli
         .admin_token_file
         .as_deref()
+        .filter(|_| !cli.disable_admin_key)
         .map(admin::read_key)
         .transpose()?;
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
@@ -293,9 +297,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     login.configure_sync(&mut cfg);
     let (id, deps) = local_services(&cfg, Arc::new(SystemClock), login).await?;
     let server = Server::new(cfg, deps).await?;
-    if let Some(key) = key {
-        web = web.merge(admin::router(server.state(), key, id.login.public()));
-    }
+    web = web.merge(admin::router(server.state(), key, id.login.public())?);
     let app = drive_router(&server, id.clone(), web);
     let previous = id.last_origin().await?;
     if let Some(old) = &previous

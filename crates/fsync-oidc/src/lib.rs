@@ -50,6 +50,21 @@ pub struct Grant {
     pub id_token: Zeroizing<String>,
 }
 
+impl Grant {
+    /// An optional array on the same signed ID token checked by `exchange`.
+    /// A string, object or partially valid array cannot confer membership.
+    pub fn string_list(&self, claim: &str) -> Result<Vec<String>, Error> {
+        let payload = self.id_token.split('.').nth(1).ok_or(INVALID)?;
+        let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|_| INVALID)?;
+        let mut claims: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        match claims.remove(claim) {
+            Some(value) => serde_json::from_value(value).map_err(|_| INVALID),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
 type Client = CoreClient<
     EndpointSet,
     EndpointNotSet,
@@ -323,6 +338,15 @@ impl Provider {
 
     /// Use a fresh authorization when the Sync server requires it.
     pub async fn begin(&self, fresh: bool) -> Result<(Url, String, Challenge), Error> {
+        self.begin_with_scope(fresh, None).await
+    }
+
+    /// An operator login can additionally request the provider's group scope.
+    pub async fn begin_with_scope(
+        &self,
+        fresh: bool,
+        scope: Option<&str>,
+    ) -> Result<(Url, String, Challenge), Error> {
         let client = self.clients().await?.browser.clone();
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let request = client
@@ -333,6 +357,11 @@ impl Provider {
             )
             .set_pkce_challenge(challenge)
             .add_scope(Scope::new("email".into()));
+        let request = if let Some(scope) = scope {
+            request.add_scope(Scope::new(scope.into()))
+        } else {
+            request
+        };
         let request = if fresh {
             request.add_extra_param("prompt", "login")
         } else {

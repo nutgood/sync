@@ -230,3 +230,15 @@
   .op-id { flex-wrap:wrap }
   .op-toast { right:14px; left:14px; bottom:14px }
 }
+
+.op-login > *,.op-methods,.op-methods form { min-width:0 }
+.op-methods { display:grid; gap:16px }
+.op-login-loading,.op-or { display:flex; gap:12px; align-items:center; justify-content:center; color:var(--muted); font-size:13px }
+.op-or:before,.op-or:after { content:""; background:var(--line); height:1px; flex:1 }
+.op-login .op-sso { height:auto; max-width:100%; white-space:normal; padding:12px; gap:9px }
+.op-sso span { overflow-wrap:anywhere; min-width:0; text-align:center }
+.op-operator { display:flex; align-items:center; color:var(--muted); gap:10px; padding:8px 13px; font-size:11px }
+.op-operator > div { display:grid; gap:3px; min-width:0 }
+.op-operator strong { color:var(--ink); font-size:12px }
+.op-operator strong,.op-operator span { text-overflow:ellipsis; overflow:hidden; white-space:nowrap }
+.op-list td.op-actor { max-width:325px; overflow-wrap:anywhere }

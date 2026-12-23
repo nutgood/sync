@@ -20,7 +20,7 @@ import {
   type,
   wait,
 } from "./film";
-import { createStack } from "./host-stack";
+import { createStack } from "../tests/host-stack";
 import { ConsoleView } from "./slate";
 
 const launch = chapter(1, "A self-hosted instance");

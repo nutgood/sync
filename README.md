@@ -39,7 +39,7 @@ For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions C
 
 The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md).
 
-- [Manage users and namespaces](docs/admin.md) in Sync admin. Inspect storage and access, adjust quotas and revoke sessions.
+- [Manage users and namespaces](docs/admin.md) in Sync admin. Sign in using [operator OIDC](docs/admin.md#operator-sign-in-with-openid-connect) or a private key. Inspect storage and access, adjust quotas and revoke sessions.
 - [Connect an OpenID provider](docs/oidc.md) for browser sign-in and trusted native clients. New users need an invitation by default.
 - [Pair the Rust CLI with Drive](docs/oidc.md#pair-a-rust-client-with-drive) to try a second app with its own encryption key and storage totals.
 

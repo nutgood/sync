@@ -1,9 +1,10 @@
 //! Opt-in operator API. Neither a normal Drive login nor a Sync session
-//! grants access. A bootstrap key is exchanged for a short-lived in-memory
-//! session. The browser never needs to persist either credential.
+//! grants access. An authorized OIDC identity or bootstrap key can be exchanged
+//! for a short-lived operator session. The browser never needs to persist either credential.
 mod actions;
 mod directory;
 mod journal;
+mod sso;
 
 use std::{
     collections::HashMap,
@@ -75,7 +76,8 @@ fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
 struct Admin {
     state: AppState,
     login: Value,
-    key: blake3::Hash,
+    key: Option<blake3::Hash>,
+    oidc: Option<sso::Policy>,
     limiter: RateLimiter,
     sessions: Mutex<HashMap<Id, Session>>,
     directory: directory::Cache,
@@ -104,11 +106,22 @@ pub fn read_key(path: &Path) -> std::result::Result<blake3::Hash, Failure> {
     Ok(blake3::hash(key.as_bytes()))
 }
 
-pub fn router(state: &AppState, key: blake3::Hash, config: Value) -> Router {
+pub fn router(
+    state: &AppState,
+    key: Option<blake3::Hash>,
+    config: Value,
+) -> std::result::Result<Router, Failure> {
+    let oidc = sso::Policy::load(&state.cfg)?;
+    if key.is_none() && oidc.is_none() {
+        return Ok(Router::new());
+    }
+    let has_key = key.is_some();
+    let has_oidc = oidc.is_some();
     let admin = Arc::new(Admin {
         state: state.clone(),
         login: config,
         key,
+        oidc,
         limiter: RateLimiter::new(&Default::default(), state.clock.clone()),
         sessions: Mutex::new(HashMap::new()),
         directory: directory::Cache::default(),
@@ -125,11 +138,19 @@ pub fn router(state: &AppState, key: blake3::Hash, config: Value) -> Router {
         .route("/invitations/{id}", delete(actions::revoke_invite))
         .route("/audit", get(journal::list))
         .route_layer(middleware::from_fn_with_state(admin.clone(), authorize));
-    let api = protected
-        .route("/login", post(login))
-        .layer(DefaultBodyLimit::max(4096))
-        .with_state(admin);
-    Router::new().nest("/admin/api", api)
+    let mut api = protected
+        .route("/config", get(sso::config))
+        .layer(DefaultBodyLimit::max(4096));
+    if has_key {
+        api = api.route("/login", post(login));
+    }
+    if has_oidc {
+        api = api
+            .route("/oidc/start", post(sso::start))
+            .route("/oidc/finish", post(sso::finish))
+            .layer(DefaultBodyLimit::max(16 * 1024));
+    }
+    Ok(Router::new().nest("/admin/api", api.with_state(admin)))
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str> {
@@ -141,37 +162,58 @@ fn bearer(headers: &HeaderMap) -> Result<&str> {
         .ok_or(UNAUTHORIZED)
 }
 
-async fn login(State(admin): State<Service>, parts: Parts) -> Reply {
+fn throttle(admin: &Admin, parts: &Parts, method: &str) -> Result<()> {
     let ip = client_ip(&admin.state, &parts.headers, &parts.extensions);
     admin.limiter.sweep_idle();
     admin
         .limiter
-        .check_many(&[(&format!("admin:{ip}"), Rate::per(10., 60., 10.))])
+        .check_many(&[(&format!("admin:{method}:{ip}"), Rate::per(10., 60., 10.))])
         .map_err(|_| {
             Problem(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many attempts. Try again in a minute.",
             )
-        })?;
+        })
+}
+
+async fn login(State(admin): State<Service>, parts: Parts) -> Reply {
+    throttle(&admin, &parts, "key")?;
     let candidate = blake3::hash(bearer(&parts.headers)?.as_bytes());
-    if candidate != admin.key {
+    if Some(candidate) != admin.key {
         return Err(Problem(
             StatusCode::UNAUTHORIZED,
             "Check your administrator key.",
         ));
     }
+    issue(&admin, "Admin".into(), None).await
+}
+
+async fn issue(admin: &Admin, label: String, provider_expiry: Option<Ms>) -> Reply {
     let session = Zeroizing::new(token().map_err(|_| UNAVAILABLE)?);
     let now = admin.state.now_ms();
+    let expires = provider_expiry.unwrap_or(Ms::MAX).min(now + LIFETIME);
+    if expires <= now {
+        return Err(UNAUTHORIZED);
+    }
+    let method = if provider_expiry.is_some() {
+        "oidc"
+    } else {
+        "key"
+    };
     let op = Operator {
         key: digest(&session),
-        label: "Admin".to_owned(),
+        label: label.clone(),
     };
     let event = journal::Event::new(
         &op,
         now,
         "Signed in",
         None,
-        "Administrator session started".into(),
+        if provider_expiry.is_some() {
+            "Administrator session started with OpenID Connect".into()
+        } else {
+            "Administrator session started".into()
+        },
     )?;
     run_write(admin.state.meta.clone(), move |tx| event.record(tx)).await?;
     let mut sessions = admin.sessions.lock().map_err(|_| UNAVAILABLE)?;
@@ -186,12 +228,12 @@ async fn login(State(admin): State<Service>, parts: Parts) -> Reply {
         op.key,
         Session {
             operator: op,
-            expires: now + LIFETIME,
+            expires,
             idle: now + IDLE,
         },
     );
     Ok(Json(
-        json!({"session":session.as_str(),"expires":now+LIFETIME,"idle":IDLE}),
+        json!({"session":session.as_str(),"expires":expires,"idle":IDLE,"method":method,"operator":label}),
     ))
 }
 

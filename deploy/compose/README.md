@@ -59,6 +59,24 @@ docker compose up -d --force-recreate --no-deps --wait drive
 
 For a public client, omit the file setting and import step. For a private CA, import a PEM bundle with `docker compose run --rm --no-deps -T init oidc-ca < /private/ca.crt` and set `FSYNC_OIDC_CA_FILE=/run/sync/admin/oidc-ca`. Keep the source files in a secret store. Optional settings include `FSYNC_LOCAL_LOGIN=false` and `FSYNC_OIDC_SYNC_CLIENT_IDS`. Verify enrollment and recovery before disabling local sign-in.
 
+### Administrator sign-in
+
+Register `https://drive.example.org/admin/oidc/callback` for your public origin. For a dedicated confidential admin client, add these settings to the Compose environment file. Choose a group you control and have the provider include it in the signed ID token.
+
+```dotenv
+FSYNC_ADMIN_OIDC_ISSUER=https://login.example.org
+FSYNC_ADMIN_OIDC_CLIENT_ID=sync-admin
+FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE=/run/sync/admin/admin-oidc-secret
+FSYNC_ADMIN_OIDC_GROUPS='["sync-operators"]'
+```
+
+```sh
+docker compose run --rm --no-deps -T init admin-oidc-secret < /private/admin-client-secret
+docker compose up -d --wait
+```
+
+For a private CA use `init admin-oidc-ca` and `FSYNC_ADMIN_OIDC_CA_FILE=/run/sync/admin/admin-oidc-ca`. To share the Drive provider instead, register both callback URLs and set only `FSYNC_ADMIN_OIDC_USE_DRIVE=true` and the [operator allowlist](../../docs/admin.md#operator-sign-in-with-openid-connect). Once you have tested a separate sign-in, set `FSYNC_ADMIN_DISABLE_KEY=true` and run `docker compose up -d --wait` to require OIDC. The existing key stays on the operator volume for recovery. To restore access, remove that flag, fix or remove the admin OIDC settings and recreate the service.
+
 ## Data and credentials
 
 | Volume | Contents | Mounted by |
@@ -111,4 +129,5 @@ This creates new database and administrator credentials. The script refuses a ru
 - `docker compose ps --all` should show a successful, exited init service and healthy Drive and PostgreSQL services.
 - Use `docker compose logs --tail=100 drive postgres` for startup diagnostics. Keep logs private. `docker compose exec -T drive drive healthcheck` checks the local readiness endpoint.
 - If the origin check fails, verify `DRIVE_PUBLIC_URL`, the forwarded Host header and the public port. If storage identity checks fail, stop and restore a matching pair of stores.
+- With `mkpasswd` installed, run `docker build -f Dockerfile.drive -t sync-test:dex .` and `DRIVE_DEMO_IMAGE=sync-test:dex ./drive.sh test-compose tests/compose-dex.smoke.ts` to test operator OIDC with a private Dex instance.
 - Run `./drive.sh test-compose tests/compose-postgres.smoke.ts` to exercise initialization, admin rotation, snapshot safeguards, full restore and a byte-for-byte download using disposable projects.

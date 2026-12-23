@@ -32,6 +32,21 @@ accept 'helm.sh/resource-policy: keep'
 accept 'readOnlyRootFilesystem: true'
 reject 'kind: Secret'
 reject 'FSYNC_OIDC_'
+reject 'FSYNC_ADMIN_OIDC'
+accept 'FSYNC_ADMIN_TOKEN_FILE'
+render --set admin.oidc.enabled=true --set admin.oidc.issuer=https://id.example.org --set admin.oidc.clientId=ops \
+    --set 'admin.oidc.groups[0]=operators' --set admin.oidc.existingSecret=sync-operators --set admin.keyLogin=false
+accept 'FSYNC_ADMIN_OIDC_GROUPS'
+accept 'FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE'
+accept 'secretName: "sync-operators"'
+reject 'FSYNC_ADMIN_TOKEN_FILE'
+reject 'name: admin-key'
+reject 'FSYNC_OIDC_'
+render -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oidc.useDrive=true --set-string 'admin.oidc.subjects[0]=u23'
+accept 'FSYNC_ADMIN_OIDC_USE_DRIVE'
+accept 'FSYNC_ADMIN_OIDC_SUBJECTS'
+accept 'FSYNC_ADMIN_TOKEN_FILE'
+reject 'FSYNC_ADMIN_OIDC_CLIENT_ID'
 render -f deploy/helm/gateway.yaml
 accept 'kind: HTTPRoute'
 accept 'kind: NetworkPolicy'
@@ -81,6 +96,13 @@ invalid -f deploy/helm/gateway.yaml --set ingress.enabled=true
 invalid --set networkPolicy.enabled=true
 invalid --set oidc.localLogin=false
 invalid --set oidc.enabled=true
+invalid --set admin.keyLogin=false
+invalid --set admin.oidc.enabled=true --set admin.oidc.useDrive=true --set 'admin.oidc.groups[0]=operators'
+invalid --set admin.oidc.enabled=true --set 'admin.oidc.groups[0]=operators'
+invalid -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oidc.useDrive=true
+invalid -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oidc.useDrive=true --set 'admin.oidc.groups[0]=*'
+invalid -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oidc.useDrive=true --set 'admin.oidc.groups[0]=ops' --set admin.oidc.clientId=bad
+invalid -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oidc.useDrive=true --set 'admin.oidc.groups[0]=ops' --set admin.enabled=false
 invalid -f deploy/helm/gateway.yaml --set 'oidc.syncClientIds[0]=drive'
 invalid -f deploy/helm/gateway.yaml --set oidc.clientSecret=inline
 invalid -f deploy/helm/external.yaml --set database.external.password=inline

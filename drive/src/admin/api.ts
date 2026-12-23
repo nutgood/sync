@@ -27,7 +27,18 @@ export interface Detail {
 }
 export interface Invitation { id:string; label:string; created:number; expires:number; bootstrap:boolean }
 export interface Audit { id:string; at:number; actor:string; action:string; account:string|null; detail:string }
+export interface AdminOptions {
+  key:boolean;
+  oidc:{name:string}|null;
+}
+export interface Operator {
+  method:"key"|"oidc";
+  operator:string;
+  expires:number;
+}
+type Ticket=Operator & {session:string;idle:number};
 export interface Host {
+  adminLogin:{key:boolean;oidc:{name:string;issuer:string;subjects:number;groups:number}|null};
   login:import("../oidc").LoginOptions;
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
   workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
@@ -74,6 +85,53 @@ export function initials(value:string) {
   return ((parts[0]?.[0]??"") + (parts[1]?.[0]??parts[0]?.[1]??"")).toUpperCase();
 }
 
+const pending="sync.admin.oidc.pending";
+
+async function signInRequest<T>(path:string,body?:object):Promise<T> {
+  const res=await fetch("/admin/api/"+path,{
+    mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",
+    method:body?"POST":"GET",headers:body?{"Content-Type":"application/json"}:{},
+    body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(35000),
+  }).catch(()=>{throw new Error("Couldn’t contact Sync admin. Check the connection and try again.");});
+  if (path==="config"&&res.status===404) return {key:false,oidc:null} as T;
+  if (!res.ok) {
+    const failure=await res.json().catch(()=>({}));
+    throw new Error(failure.error||"Administrator sign-in is unavailable. Try again.");
+  }
+  return await res.json() as T;
+}
+
+export function loginOptions(){return signInRequest<AdminOptions>("config");}
+
+export async function startProvider() {
+  const {url,state,browser}=await signInRequest<{url:string;state:string;browser:string}>("oidc/start",{});
+  const target=new URL(url);
+  if (!["https:","http:"].includes(target.protocol)||!state||target.searchParams.get("state")!==state) {
+    throw new Error("Invalid administrator sign-in configuration.");
+  }
+  // Never carry an operator credential or arbitrary return URL through the provider.
+  const route=location.hash;
+  sessionStorage.setItem(pending,JSON.stringify({state,browser,route}));
+  window.location.replace(target.href);
+}
+
+function returnProof(params:URLSearchParams) {
+  const value=sessionStorage.getItem(pending);
+  sessionStorage.removeItem(pending);
+  if (!value) throw new Error("Administrator sign-in expired. Start again in the same tab.");
+  const {state,browser,route}=JSON.parse(value);
+  if (!state || params.getAll("state").length!==1 || params.get("state")!==state || params.getAll("iss").length>1) {
+    throw new Error("This response doesn’t match your administrator sign-in. Start again.");
+  }
+  if (params.has("error") || params.getAll("code").length!==1 || !params.get("code")) {
+    throw new Error("Administrator sign-in was cancelled or declined by the provider.");
+  }
+  if (typeof route==="string" && route.startsWith("#") && route.length<1024) {
+    history.replaceState(null,"","/admin/"+route);
+  }
+  return {state,browser,code:params.get("code"),iss:params.get("iss")};
+}
+
 // This session is intentionally scoped to the current tab and document.
 // No cookies or web storage, including for the operator's long-term key.
 export class AdminApi {
@@ -93,11 +151,17 @@ export class AdminApi {
     clearTimeout(this.#timer);
   }
   async login(key:string) {
-    const data=await this.request<{session:string;idle:number;expires:number}>("/login","POST",undefined,key);
+    return this.accept(await this.request<Ticket>("/login","POST",undefined,key));
+  }
+  async finishProvider(params:URLSearchParams) {
+    return this.accept(await signInRequest<Ticket>("oidc/finish",returnProof(params)));
+  }
+  private accept(data:Ticket):Operator {
     this.#session=data.session;
     this.#idle=data.idle;
     this.#expires=data.expires;
     this.touch();
+    return {method:data.method,operator:data.operator,expires:data.expires};
   }
   signOut() {
     const token=this.#session;
@@ -116,7 +180,7 @@ export class AdminApi {
     });
     if (!loginKey && token!==this.#session) throw new Error("The administrator session ended.");
     if (res.status===401 && !loginKey) { this.clear(); this.expired(); }
-    if (loginKey && res.status===404) throw new Error("Administration is disabled on this server. Configure FSYNC_ADMIN_TOKEN_FILE and restart Drive.");
+    if (loginKey && res.status===404) throw new Error("Key sign-in is disabled on this server.");
     if (!res.ok) {
       const data=await res.json().catch(()=>({}));
       throw new Error(data.error || "Request failed ("+res.status+"). Try again.");

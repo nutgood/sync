@@ -1,6 +1,6 @@
 # Sync admin
 
-The Drive executable serves a Svelte console at `/admin/` for its Sync instance. It works with both local SQLite and [PostgreSQL 19](postgresql.md). Access is disabled until you configure an administrator key. A user login, a service account and a registration link grant no administrative privileges.
+The Drive executable serves a Svelte console at `/admin/` for its Sync instance. It works with both local SQLite and [PostgreSQL 19](postgresql.md). Enable access with [OpenID Connect](#operator-sign-in-with-openid-connect), an administrator key, or both. With neither configured the API is disabled. A user login, a service account and a registration link grant no administrative privileges.
 
 ## Enable the console
 
@@ -15,6 +15,28 @@ FSYNC_ADMIN_TOKEN_FILE="$PWD/secrets/admin-token" ./drive --no-setup
 Open <http://127.0.0.1:8080/admin/> and enter the contents of the file. The key generator refuses to overwrite an existing file. The equivalent server option is `--admin-token-file`. The `--no-setup` flag keeps the initial registration link out of the server log. Create one under **Invitations** when needed.
 
 With a reverse proxy, set `DRIVE_PUBLIC_URL` to the public HTTPS origin without a path. Forward the original Host header. Restrict **both** `/admin` and `/admin/*` to trusted networks or an additional authentication layer. Keep authorization headers, request bodies, invitation links and key files out of logs. Only enable `DRIVE_TRUST_PROXY` with a proxy that overwrites the forwarded client address and is the only client that can connect to Drive.
+
+## Operator sign-in with OpenID Connect
+
+Register a dedicated web client with the exact callback `https://drive.example.org/admin/oidc/callback`. Use the [provider requirements](oidc.md#connect-a-provider) for discovery, code exchange, PKCE and signed ID tokens. Require MFA and restrict client access at your provider. The admin console has its own session and authorization policy. It can run without Drive sign-in, a Drive account or an invitation.
+
+```sh
+export FSYNC_ADMIN_OIDC_ISSUER=https://login.example.org
+export FSYNC_ADMIN_OIDC_NAME="Company sign-in"
+export FSYNC_ADMIN_OIDC_CLIENT_ID=sync-admin
+export FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE=/run/secrets/admin-oidc
+export FSYNC_ADMIN_OIDC_SUBJECTS='["2841972"]'
+export FSYNC_ADMIN_OIDC_GROUPS='["sync-operators"]'
+./drive --no-setup
+```
+
+Use the exact issuer and the opaque `sub` issued to the **admin client**. Subject identifiers may differ across clients. A match on either an allowed subject or an allowed group grants full administrative access. You may omit either list. At least one entry is required. Lists are JSON arrays of distinct, case-sensitive strings. There is no wildcard, email, domain or account-name matching. Only assign groups that ordinary users cannot create, join or rename.
+
+For groups, configure your provider to put a top-level array of strings in the **signed ID token**. The claim and additional scope both default to `groups`. Override them with `FSYNC_ADMIN_OIDC_GROUP_CLAIM` and `FSYNC_ADMIN_OIDC_GROUP_SCOPE`. Set the scope to an empty string if the provider already includes the claim. An absent or malformed array grants no group membership. Omit both settings for a subject-only policy.
+
+For a public client omit the secret file. Use `FSYNC_ADMIN_OIDC_CA_FILE` to supply a private CA. To reuse the configured Drive client, register **both** callbacks for that client, set `FSYNC_ADMIN_OIDC_USE_DRIVE=true` and configure the admin allowlist. Omit all admin issuer, name, client, secret and CA settings in this case. The two sign-in flows still have separate state, browser proofs and callbacks. Neither accepts the other's session or a bearer token pasted from the provider.
+
+Test access in a fresh tab before retiring the operator key. Keep a separate recovery procedure for a provider outage. The [Compose](../deploy/compose/README.md#administrator-sign-in) and [Helm](../charts/sync/README.md#administrator-sign-in) guides show both options.
 
 ## Run the server
 
@@ -56,9 +78,9 @@ Capacity and quota labels use binary units. One GiB is 1,073,741,824 bytes. The 
 
 ## Operator access and recovery
 
-The console exchanges its operator key for a random session kept in memory in the current tab. Closing or reloading the document requires another sign-in. Sessions expire after 30 minutes idle or eight hours total. Sign out explicitly on shared machines. Rotate a key by generating a new file, updating the configuration, and restarting the process. Restarting invalidates every operator session. Removing the setting and restarting disables the operator API.
+Both sign-in methods issue a random session held in the current tab's memory. Closing or reloading the document requires another sign-in. Sessions expire after 30 minutes idle or eight hours total. OIDC sessions also end at ID token expiry. Policy and membership are checked during sign-in. Removing someone from a group does not immediately invalidate a session. Sign out explicitly on shared machines. Rotate a key by generating a new file, updating the configuration, and restarting the process. Restarting invalidates every operator session. Omit the key file or set `FSYNC_ADMIN_DISABLE_KEY=true` to disable key login. Remove both the key and admin OIDC settings and restart to disable the API.
 
-This is a single shared operator credential. The audit log distinguishes sessions. For per-operator attribution, use an identity-aware proxy with its own access records. Audit changes are committed with their corresponding writes and persist in the metadata database. Include it in your [backup](../drive/INSTALL.md#backup-and-restore) and keep a separate secure copy of deployment credentials.
+The audit log distinguishes key sessions and attributes OIDC actions to a stable issuer and subject fingerprint. Verified email addresses are display hints. Audit changes are committed with their corresponding writes and persist in the metadata database. Include it in your [backup](../drive/INSTALL.md#backup-and-restore) and keep a separate secure copy of deployment credentials.
 
 ## Integrate with the API
 
@@ -66,6 +88,9 @@ The same-origin JSON endpoints are under `/admin/api`. Send the administrator ke
 
 | Method and path | Operation |
 | --- | --- |
+| `GET /config` | Read which login methods are enabled. The allowlist and provider credentials are private. |
+| `POST /oidc/start` | Send `{}` and keep the returned `state` and `browser` in this tab while visiting `url`. |
+| `POST /oidc/finish` | Check the returned state, then send `state`, `browser`, `code` and the callback's `iss` if present. The proof is single use. |
 | `GET /summary?refresh=true` | Refresh the directory and return totals, namespaces, recent events and instance settings. |
 | `GET /storage` | Sample database statistics and file volume capacity. A missing measurement is null. No paths or connection strings are returned. |
 | `GET /users` | Filter by `q`, `kind` (person or machine), `namespace` or `status`. Page with `offset` and `limit` (maximum 100). |

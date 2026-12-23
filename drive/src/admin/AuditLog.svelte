@@ -25,7 +25,7 @@
   $effect(()=>{void summary.at;void load();});
 </script>
 <div class="op-heading">
-  <div><h1>Audit log</h1><p>Administrator actions, grouped by session ID and shown in local time.</p></div>
+  <div><h1>Audit log</h1><p>Administrator actions, with operator identity, session ID and local time.</p></div>
 </div>
 <section class="op-panel">
   <div class="op-filter">
@@ -33,14 +33,14 @@
   </div>
   {#if error}<div class="op-error" role="alert">{error}</div>{/if}
   <div class="op-scroll"><table class="op-list" aria-label="Audit events">
-    <thead><tr><th>When</th><th>Action</th><th>Account</th><th>Session</th></tr></thead>
+    <thead><tr><th>When</th><th>Action</th><th>Account</th><th>Operator and session</th></tr></thead>
     <tbody>{#each filtered as event (event.id)}
       <tr><td>{timestamp(event.at)}</td><td><strong>{event.action}</strong><p><bdi>{describe(event)}</bdi></p></td>
         <td>{#if event.account}<a class="op-link" href={"#users/"+event.account}>{short(event.account)}</a>{:else}—{/if}</td>
-        <td>{event.actor}</td>
+        <td class="op-actor"><bdi>{event.actor}</bdi></td>
       </tr>
     {/each}</tbody>
   </table></div>
   {#if !filtered.length&&!busy}<div class="op-empty"><ScrollText size={24}/>No matching events.</div>{/if}
-  <div class="op-footer"><span>{entries.length} events loaded</span>{#if more}<Button disabled={busy} class="small" onclick={()=>load(entries.at(-1)?.id)}>Load earlier events</Button>{/if}</div>
+  <div class="op-footer"><span>{entries.length} {entries.length===1?"event":"events"} loaded</span>{#if more}<Button disabled={busy} class="small" onclick={()=>load(entries.at(-1)?.id)}>Load earlier events</Button>{/if}</div>
 </section>

@@ -49,6 +49,7 @@ pub(super) fn assets(dir: Option<&Path>) -> Result<Router, Failure> {
         .route("/drive/oidc/connect", index.clone())
         .route("/admin", index.clone())
         .route("/admin/", index.clone())
+        .route("/admin/oidc/callback", index.clone())
         .route("/link/{space}", index.clone())
         .route("/join/{id}", index);
     for (file, data) in &files {

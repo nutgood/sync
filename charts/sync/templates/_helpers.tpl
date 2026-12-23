@@ -85,6 +85,25 @@ seccompProfile:
 {{- if hasKey $v.persistence.annotations "helm.sh/resource-policy" -}}
 {{ fail "Use persistence.retain to control volume retention" }}
 {{- end -}}
+{{- $a := $v.admin.oidc -}}
+{{- if and $v.admin.enabled (not (or $v.admin.keyLogin $a.enabled)) -}}
+{{ fail "Enable an administrator key or admin OIDC, or set admin.enabled=false" }}
+{{- end -}}
+{{- if $a.enabled -}}
+{{- if not (and $v.admin.enabled (or $a.subjects $a.groups)) -}}
+{{ fail "Admin OIDC requires admin.enabled and at least one subject or group" }}
+{{- end -}}
+{{- if $a.useDrive -}}
+{{- if or (not $v.oidc.enabled) $a.clientId $a.issuer $a.existingSecret $a.caSecret -}}
+{{ fail "admin.oidc.useDrive requires enabled Drive OIDC without separate admin credentials" }}
+{{- end -}}
+{{- else if or (not $a.clientId) (not (regexMatch "^https://[^/[:space:]@?#]+(/[^[:space:]?#]*)?$" $a.issuer)) -}}
+{{ fail "Admin OIDC requires a clientId and HTTPS issuer, or useDrive" }}
+{{- end -}}
+{{- range $name := concat $a.subjects $a.groups -}}
+{{- if or (eq $name "*") (ne $name (trim $name)) -}}{{ fail "Supply exact admin names without wildcards or surrounding whitespace" }}{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if and (not $v.oidc.enabled) (not $v.oidc.localLogin) -}}
 {{ fail "Enable OIDC before turning off local sign-in" }}
 {{- end -}}

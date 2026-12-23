@@ -1,9 +1,9 @@
 <script lang="ts">
   import { Database, HardDrive, HeartPulse, ShieldCheck } from "@lucide/svelte";
   import { binarySize } from "../common";
-  import { percent, timestamp, type AdminApi, type StorageSample, type Summary } from "./api";
+  import { percent, timestamp, type AdminApi, type Operator, type StorageSample, type Summary } from "./api";
 
-  let {api,summary}:{api:AdminApi;summary:Summary}=$props();
+  let {api,summary,operator}:{api:AdminApi;summary:Summary;operator?:Operator}=$props();
   const host=$derived(summary.host);
   let ready=$state<boolean>();
   let up=$state<boolean>();
@@ -108,7 +108,17 @@
       {/if}
       <div><dt>Sync session lifetime</dt><dd>{host.sessionSeconds/60} min</dd></div>
       <div><dt>Forwarded client addresses</dt><dd>{host.proxy?"Trusted proxy":"Ignored"}</dd></div>
+      <div><dt>Administrator key</dt><dd>{host.adminLogin.key?"Enabled":"Disabled"}</dd></div>
+      {#if host.adminLogin.oidc}
+        {const sso=$derived(host.adminLogin.oidc)}
+        <div><dt>Admin OIDC</dt><dd>{sso.name} · {sso.issuer}</dd></div>
+        <div><dt>Admin allowlist</dt><dd>{sso.subjects} {sso.subjects===1?"subject":"subjects"} · {sso.groups} {sso.groups===1?"group":"groups"}</dd></div>
+      {/if}
       <div><dt>Administrator session</dt><dd>30 min idle · 8 hours maximum</dd></div>
+      {#if operator?.method==="oidc"}
+        <div><dt>Signed in as</dt><dd><bdi>{operator.operator}</bdi></dd></div>
+        <div><dt>Session expires by</dt><dd>{timestamp(operator.expires)}</dd></div>
+      {/if}
     </dl>
   </section>
 </div>

@@ -20,6 +20,23 @@ admin:
   # Empty generates one key on the private volume during first start.
   existingSecret: ""
   key: token
+  keyLogin: true
+  oidc:
+    enabled: false
+    useDrive: false
+    # Authorization requires an exact subject or a signed group membership.
+    subjects: []
+    groups: []
+    groupClaim: groups
+    groupScope: groups
+    # Independent provider settings when useDrive is false.
+    issuer: ""
+    clientId: ""
+    name: Single sign-on
+    existingSecret: ""
+    clientSecretKey: client-secret
+    caSecret: ""
+    caKey: ca.crt
 
 oidc:
   enabled: false

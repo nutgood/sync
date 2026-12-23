@@ -1,6 +1,6 @@
 # Sign in with OpenID Connect
 
-Drive can use a single external issuer alongside local accounts or as its only sign-in method. The administrator console uses a [separate operator key](admin.md). Changing the issuer or its subject identifiers creates different identities. An email change alone keeps the same Sync account.
+Drive can use a single external issuer alongside local accounts or as its only sign-in method. The administrator console has a [separate operator policy](admin.md#operator-sign-in-with-openid-connect) and can use its own issuer, the same provider, or an operator key. Changing the issuer or its subject identifiers creates different identities. An email change alone keeps the same Sync account.
 
 ## Connect a provider
 
