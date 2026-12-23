@@ -95,6 +95,17 @@ test_wasm() {
         cargo test --locked --target "$wasm" -p fsync-client -p fsync-document -p fsync-sqlite -p fsync-prolly -p fsync-tree
 }
 
+build_example() {
+    ensure_wasm wasm-bindgen
+    ./crates/fsync-web/build.sh
+    (
+        cd drive
+        ensure_packages
+        npm run build:example
+    )
+    export DRIVE_SDK_TEST=1 DRIVE_BENCH_WEB_BIN="$CARGO_TARGET_DIR/release/drive-web"
+}
+
 build_web() {
     ensure_wasm wasm-bindgen
     cargo build --locked --profile drive-web --target "$wasm" -p fsync-web
@@ -166,6 +177,17 @@ case "${1:-}" in
         test_wasm
         exit 0
         ;;
+    test-sdk)
+        shift
+        check_rust
+        cargo build --locked --release -p drive -p drive-web
+        build_example
+        cd drive
+        export DRIVE_BIN="$server"
+        npm run build:admin
+        ensure_browser
+        exec npm test -- --workers=1 tests/sdk.spec.ts tests/sdk-bench.spec.ts "$@"
+        ;;
     test-helm)
         [[ "${DRIVE_TEST_KIND_CONTEXT:-}" == kind-?* ]] || die 'Set DRIVE_TEST_KIND_CONTEXT to your disposable kind context.'
         check_node
@@ -202,6 +224,7 @@ case "${1:-}" in
         cargo build --locked --release -p drive-web
         export DRIVE_WEB_BIN="$CARGO_TARGET_DIR/release/drive-web"
         test_wasm
+        build_example
         cargo build --locked --release -p fsync-client-native --features oidc --bins
         export DRIVE_SERVICE_BIN="$CARGO_TARGET_DIR/release/fsync-service"
         export DRIVE_NATIVE_BIN="$CARGO_TARGET_DIR/release/fsync"

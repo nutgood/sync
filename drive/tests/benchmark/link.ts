@@ -66,7 +66,9 @@ export async function relay() {
   const port = Number(backend);
   const sockets = new Set<Socket>();
   const up = new Lane(), down = new Lane();
+  let connected = true;
   const server = createServer({allowHalfOpen:true}, client => {
+    if (!connected) { client.destroy(); return; }
     const host = createConnection({host:"127.0.0.1",port,allowHalfOpen:true});
     for (const socket of [client,host]) {
       sockets.add(socket);
@@ -89,6 +91,10 @@ export async function relay() {
       up.mbps = p.up;
       down.mbps = p.down;
       up.delay = down.delay = p.rtt / 2;
+    },
+    online(enabled: boolean) {
+      connected = enabled;
+      if (!enabled) for (const socket of sockets) socket.destroy();
     },
     close() {
       server.close();

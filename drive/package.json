@@ -8,6 +8,7 @@
     "build": "npm run check && vite build",
     "build:drive": "vite build --mode drive --outDir dist-drive",
     "build:admin": "vite build --mode admin --base /admin/ --outDir dist-admin",
+    "build:example": "tsc -p ../crates/fsync-web/example/tsconfig.json && vite build ../crates/fsync-web/example --config ../crates/fsync-web/example/vite.config.mts",
     "report": "node demo/performance/build.mjs",
     "report:check": "npm run report && node demo/performance/check.mjs",
     "report:pdf": "npm run report && node demo/performance/export.mjs",

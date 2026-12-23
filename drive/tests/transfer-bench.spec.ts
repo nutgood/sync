@@ -1,7 +1,7 @@
 // An opt-in end-to-end benchmark. Run with one Playwright worker.
 // Never send a synthetic load to an existing Sync account or host.
-import { createHash, randomBytes } from "node:crypto";
-import { appendFile, open as file, mkdir, stat } from "node:fs/promises";
+import { fingerprints, verifySaved } from "./benchmark/verify";
+import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, register } from "./fixtures";
@@ -12,25 +12,7 @@ import { transferHost } from "./benchmark/host";
 import { profiles, type Profile, type relay } from "./benchmark/link";
 
 const env = process.env;
-const blockSize = 4_000_000;
 const timeout = 40 * 60 * 1000;
-
-async function fingerprints(path:string, size:number, generate=false) {
-  const write = generate && !(await stat(path).catch(() => null));
-  const handle = await file(path, write ? "wx" : "r", 0o600);
-  const hashes:string[] = [];
-  try {
-    for (let i=0; i<size; i+=blockSize) {
-      const length = Math.min(blockSize,size-i);
-      const buf = write ? randomBytes(length) : Buffer.allocUnsafe(length);
-      if (write) await handle.writeFile(buf);
-      else expect((await handle.read(buf,0,length,i)).bytesRead).toBe(length);
-      hashes.push(createHash("sha256").update(buf).digest("hex"));
-    }
-    expect((await handle.stat()).size).toBe(size);
-    return hashes;
-  } finally { await handle.close(); }
-}
 
 // Replace only the OS save dialog. The browser writes to a real OPFS file.
 // Hash after stopping the timer, in bounded blocks even at 1 GB.
@@ -67,18 +49,7 @@ async function receive(page:Page, name:string, size:number, expected:string[]) {
   },{name,size});
   const ms = performance.now() - start;
   await expect(page.getByRole("alert")).toHaveCount(0);
-  const hashes = await page.evaluate(async ({name,blockSize}) => {
-    const root = await navigator.storage.getDirectory();
-    const stored = await (await root.getFileHandle(name)).getFile();
-    const result = [];
-    for (let i=0;i<stored.size;i+=blockSize) {
-      const hash = await crypto.subtle.digest("SHA-256",await stored.slice(i,i+blockSize).arrayBuffer());
-      result.push(Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,"0")).join(""));
-    }
-    // Closing the fresh context discards the complete private file system.
-    return result;
-  },{name,blockSize});
-  expect(hashes).toEqual(expected);
+  await verifySaved(page, name, expected);
   return ms;
 }
 

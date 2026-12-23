@@ -1,0 +1,96 @@
+// Compare a separate app with Drive using the same API, inputs, link,
+// disk-backed browser profiles and byte verification. No Drive UI runs here.
+import { appendFile, mkdir } from "node:fs/promises";
+import { basename, join } from "node:path";
+import type { Page } from "@playwright/test";
+import { expect } from "./fixtures";
+import { test } from "./benchmark/devices";
+import { openDevices, visible } from "./benchmark/sdk";
+import { fingerprints, verifySaved } from "./benchmark/verify";
+import { profiles, type Profile, type relay } from "./benchmark/link";
+
+const env = process.env;
+const timeout = 40 * 60_000;
+const enabled = env.DRIVE_SDK_BENCH === "1";
+const networks = (env.DRIVE_BENCH_NETWORKS || "fiber").split(",") as Profile[];
+const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
+const first = Number(env.DRIVE_BENCH_FIRST || 1);
+const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
+const trials = Array.from({length: repeat}, (_, i) => first + i);
+
+async function transfer(
+  page: Page, peer: Page, profile: string, link: Awaited<ReturnType<typeof relay>>,
+  network: Profile, trial: number, directory: string, mb?: number,
+) {
+  const count = mb ? 1 : 24;
+  const size = mb ? mb * 1_000_000 : 64_000;
+  const total = size * count;
+  const paths = Array.from({length: count}, (_, i) => join(directory,
+    mb ? "bench-" + mb + "-" + trial + ".bin" : "selection-" + trial + "-" + i + ".bin"));
+  const names = paths.map(path => basename(path));
+  const hashes = [];
+  for (const path of paths) hashes.push(await fingerprints(path, size, true));
+
+  console.log("Starting example", network, total, "bytes", trial);
+  const up = link.up.bytes;
+  const start = performance.now();
+  await page.locator("input").setInputFiles(paths);
+  const prepared = await page.evaluate(async () => {
+    const app = window.example;
+    await app.sent;
+    if (app.error) throw app.error;
+    return app.prepared;
+  });
+  const localMs = Math.round(performance.now() - start);
+  const sentAtLocal = link.up.bytes - up;
+  expect(prepared).toBe(total);
+  await visible(peer, names, timeout);
+  const uploadMs = Math.round(performance.now() - start);
+  const sent = link.up.bytes - up;
+  expect(sent).toBeGreaterThanOrEqual(total);
+  const down = link.down.bytes;
+  const save = performance.now();
+  const bytes = await peer.evaluate(names => names.length === 1
+    ? window.example.save(names[0])
+    : window.example.saveSelection(names), names);
+  const downloadMs = Math.round(performance.now() - save);
+  const received = link.down.bytes - down;
+  expect(bytes).toBe(total);
+  expect(received).toBeGreaterThanOrEqual(total);
+  for (const [i, name] of names.entries()) await verifySaved(peer, name, hashes[i]);
+
+  const result = JSON.stringify({
+    backend: "sqlite-files", deployment: "split", profile, network, ...profiles[network],
+    ...(mb ? {mb} : {count, size}), trial, localMs, uploadMs, downloadMs, sentAtLocal, sent, received,
+  });
+  console.log("SDK", result);
+  if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT, result + "\n");
+}
+
+for (const network of enabled ? networks : []) {
+  if (!Object.hasOwn(profiles, network) || !Number.isSafeInteger(first) || first < 1 ||
+      !Number.isSafeInteger(repeat) || repeat < 1 || repeat > 100 ||
+      sizes.some(s => !Number.isSafeInteger(s) || s < 1 || s > 1000)) throw Error("Invalid benchmark settings");
+  // Mirror the selection benchmark's fresh device pair for every repetition.
+  const batches = env.DRIVE_SELECTION_BENCH === "1" ? trials : [];
+  const scenarios = env.DRIVE_TRANSFER_BENCH === "1" ? [...batches, 0] : batches;
+  for (const batch of scenarios) {
+    const title = batch ? "selection " + batch : "files";
+    test("standalone client " + title + " over " + network, async ({devices}, info) => {
+      test.setTimeout(batch ? 10 * 60_000 : timeout * sizes.length * repeat);
+      const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
+      await mkdir(directory, {recursive: true});
+      const {page, peer, profile} = devices;
+      const {link, cleanup} = await openDevices(page, peer);
+      try {
+        link.profile(network);
+        if (batch) await transfer(page, peer, profile, link, network, batch, directory);
+        else for (const trial of trials) for (const mb of sizes) {
+          await transfer(page, peer, profile, link, network, trial, directory, mb);
+        }
+      } finally {
+        await cleanup();
+      }
+    });
+  }
+}
