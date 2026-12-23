@@ -25,6 +25,7 @@ oidc = ["dep:fsync-oidc", "dep:axum"]
 fsync-oidc = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 fsync-client.workspace = true
+fsync-chunk.workspace = true
 fsync-proto.workspace = true
 fsync-crypto.workspace = true
 # client.md C-1.2: rustls (aws-lc-rs provider, platform verifier) + http2.

@@ -1317,6 +1317,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "fsync-chunk",
  "fsync-client",
  "fsync-crypto",
  "fsync-oidc",

@@ -9,10 +9,7 @@ use fsync_client::{Host, HostError, IdTokenSource, Sync as SyncClient, SyncConfi
 use futures_util::future::LocalBoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::clock::NativeClock;
 use crate::error::NativeError;
-use crate::store::FileStore;
-use crate::transport::ReqwestTransport;
 
 /// How long `shutdown` waits for `Sync::run()` to return.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
@@ -74,8 +71,8 @@ impl core::fmt::Debug for NativeHandle {
 }
 
 impl NativeHandle {
-    /// Spawns the client thread, opens `Sync` with [`ReqwestTransport`],
-    /// [`FileStore`]`(data_dir)` and [`NativeClock`], and spawns `sync.run()` (C-19.5).
+    /// Spawns the client thread, opens `Sync` with [`crate::native_host`]
+    /// and spawns `sync.run()` (C-19.5).
     /// Returns once `Sync::open` finished (its error, if any, is returned here).
     pub fn start(
         config: SyncConfig,
@@ -83,9 +80,7 @@ impl NativeHandle {
         id_tokens: Box<dyn IdTokenSourceSend>,
     ) -> Result<NativeHandle, NativeError> {
         Self::start_with(config, move || {
-            let transport = ReqwestTransport::new()?;
-            let store = FileStore::open(&data_dir)?;
-            Ok(Host::new(transport, store, NativeClock).with_id_tokens(IdAdapter(id_tokens)))
+            Ok(crate::native_host(data_dir)?.with_id_tokens(IdAdapter(id_tokens)))
         })
     }
 

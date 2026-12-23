@@ -25,6 +25,7 @@ mod oidc;
 mod realtime;
 pub mod store;
 mod transport;
+mod workers;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,7 @@ pub use store::{FileStore, FileStoreOptions, FileStoreStats};
 pub use transport::{
     CONNECT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, ReqwestTransport, TransportOptions,
 };
+pub use workers::with_native_transfers;
 
 use fsync_client::{Host, SyncConfig};
 
@@ -49,7 +51,11 @@ use fsync_client::{Host, SyncConfig};
 pub fn native_host(data_dir: impl AsRef<std::path::Path>) -> Result<Host, NativeError> {
     let transport = ReqwestTransport::new()?;
     let store = FileStore::open(data_dir)?;
-    Ok(Host::new(transport, store, NativeClock))
+    Ok(with_native_transfers(Host::new(
+        transport,
+        store,
+        NativeClock,
+    )))
 }
 
 /// Opens a `Sync` over [`native_host`] (C-2.9: drive it on a current-thread runtime inside a
