@@ -154,8 +154,14 @@ impl Drive {
                 }
             }
         };
-        while let Some(next) = stream.next().await {
-            crate::host::receive(sink, &next?).await?;
+        // Keep the next read moving while the browser drains one verified
+        // piece. There is still just one ordered write in flight.
+        let mut piece = stream.next().await.transpose()?;
+        while let Some(bytes) = piece {
+            let (_, next) = futures::try_join!(crate::host::receive(sink, &bytes), async {
+                stream.next().await.transpose()
+            })?;
+            piece = next;
         }
         Ok(())
     }
