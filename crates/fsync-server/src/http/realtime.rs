@@ -5,21 +5,25 @@
 //! events of its subscriptions (forwarded by one small task per subscription), its
 //! account's notifications, the kill signal of the hub and a one-second tick (session
 //! expiry, keepalive, inactivity). Requests are processed strictly in arrival order
-//! (S-11.4). Outbound messages go through a bounded queue to a writer task; `LIVE` frames
-//! are dropped when it is full, durable events are recovered from the store (S-11.5,
-//! S-11.6).
+//! (S-11.4). Both the events waiting for the loop ([`events`]) and the messages waiting for
+//! the client ([`outbound`]) are bounded in bytes. For a slow client `LIVE` frames are
+//! dropped first and durable events are read back from the store (S-11.5, S-11.6). The loop
+//! ends the connection when a removal may have been lost that way: the client learns it by
+//! reconnecting.
 //!
 //! The public handler takes [`crate::auth::PublicIp`] so it is charged to the per-IP
 //! bucket (S-7.12); authentication is in-band (S-11.2).
 
+mod events;
+mod outbound;
+
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
@@ -32,8 +36,8 @@ use fsync_proto::realtime::{
     Ack, AckBatch, AckSpace, Challenge, Frame, Message, Notify as NotifyFrame, SubscribeSpace,
     Welcome, batches_body, keyring_body, message_bytes, split_message,
 };
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
+use futures_util::stream::SplitStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -51,7 +55,9 @@ use crate::hub::{
 use crate::ratelimit::live_rate;
 use crate::state::AppState;
 use crate::store::tables;
-use crate::store::{Dir, KeyRange, run_read, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, run_read, run_write};
+use events::{EventQueue, Forwarded};
+use outbound::{Outbox, Room};
 
 /// The WebSocket subprotocol (S-11.1).
 pub const SUBPROTOCOL: &str = "fsync.v1";
@@ -68,17 +74,20 @@ pub const MAX_SUBSCRIPTIONS: usize = 10_000;
 /// Push chunking (S-11.4).
 pub const KEYRING_PER_MESSAGE: usize = 1000;
 /// Byte cap of one `KEYRING` push (at least one entry; INT-1, implementation note
-/// server-review-1). A single entry is at most 16 MiB (`MAX_ENTRY_BYTES`).
-pub const KEYRING_MAX_BYTES: usize = 8 << 20;
+/// server-review-1). A single entry is at most 16 MiB (`MAX_ENTRY_BYTES`). Small enough
+/// for a slow client to receive a push before it takes the connection for dead.
+pub const KEYRING_MAX_BYTES: usize = 2 << 20;
 /// Largest message accepted before `WELCOME` (HELLO and PROVE are small; DOS-4).
 pub const MAX_HANDSHAKE_MESSAGE: usize = 4096;
 pub const BATCHES_PER_MESSAGE: usize = 100;
-pub const BATCHES_MAX_BYTES: usize = 8 << 20;
+pub const BATCHES_MAX_BYTES: usize = 2 << 20;
 /// Largest relayed `LIVE` ciphertext (S-11.4).
 pub const MAX_LIVE_CT: usize = 65_536;
+/// Bytes of a push around each of its entries or records, at most.
+const RECORD_OVERHEAD: usize = 64;
 /// Outbound queue (S-11.6).
 pub const OUT_QUEUE: usize = 256;
-/// How long a durable push may wait for queue space before the connection is closed.
+/// How long a client may stall, besides the time its next message takes at a low rate.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Close codes (S-11.1, S-11.2).
@@ -111,33 +120,6 @@ async fn upgrade(
     ws.max_message_size(MAX_INBOUND)
         .max_frame_size(MAX_INBOUND)
         .on_upgrade(move |socket| run(st, socket))
-}
-
-enum Out {
-    Msg(Bytes),
-    Close(u16, &'static str),
-}
-
-async fn writer(mut sink: SplitSink<WebSocket, WsMessage>, mut rx: mpsc::Receiver<Out>) {
-    while let Some(o) = rx.recv().await {
-        match o {
-            Out::Msg(b) => {
-                if sink.send(WsMessage::Binary(b)).await.is_err() {
-                    break;
-                }
-            }
-            Out::Close(code, reason) => {
-                let _ = sink
-                    .send(WsMessage::Close(Some(CloseFrame {
-                        code,
-                        reason: reason.into(),
-                    })))
-                    .await;
-                break;
-            }
-        }
-    }
-    let _ = sink.close().await;
 }
 
 /// One inbound WebSocket message.
@@ -194,10 +176,9 @@ async fn run(st: AppState, socket: WebSocket) {
         return;
     }
     let (sink, mut stream) = socket.split();
-    let (out_tx, out_rx) = mpsc::channel::<Out>(OUT_QUEUE);
-    let w = tokio::spawn(writer(sink, out_rx));
-    if let Some((lookup, _)) = handshake(&st, &mut stream, &out_tx).await {
-        let mut c = Conn::new(st, lookup, out_tx.clone());
+    let (out, writer) = Outbox::start(sink, OUT_QUEUE, SEND_TIMEOUT);
+    if let Some(lookup) = handshake(&st, &mut stream, &out).await {
+        let mut c = Conn::new(st, lookup, out.clone());
         // Register before re-reading so a concurrent logout either invalidates
         // the read or reaches the registered connection. Cover the gap between
         // HELLO and PROVE as well as a dropped cluster lease.
@@ -211,8 +192,8 @@ async fn run(st: AppState, socket: WebSocket) {
             }
         }
     }
-    drop(out_tx);
-    let _ = w.await;
+    drop(out);
+    writer.finish().await;
 }
 
 /// S-11.2: HELLO → CHALLENGE → PROVE → WELCOME within 10 s; anything else closes 4400,
@@ -220,13 +201,16 @@ async fn run(st: AppState, socket: WebSocket) {
 async fn handshake(
     st: &AppState,
     stream: &mut SplitStream<WebSocket>,
-    out: &mpsc::Sender<Out>,
-) -> Option<(SessionLookup, ())> {
+    out: &Outbox,
+) -> Option<SessionLookup> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let fail = |code: u16, reason: &'static str| {
         let out = out.clone();
-        async move {
-            let _ = out.send(Out::Close(code, reason)).await;
+        async move { out.close(code, reason).await }
+    };
+    let send = |b: Bytes| async move {
+        if let Ok(room) = out.reserve(b.len()).await {
+            let _ = out.send(b, room).await;
         }
     };
     // 1. HELLO
@@ -257,7 +241,7 @@ async fn handshake(
     let lookup = match hello_session(st, &h.session_token).await {
         Ok(l) => l,
         Err(e) => {
-            let _ = out.send(Out::Msg(reject(hello_id, e))).await;
+            send(reject(hello_id, e)).await;
             fail(close::UNAUTHORIZED, "unauthorized").await;
             return None;
         }
@@ -266,12 +250,11 @@ async fn handshake(
         fail(close::HANDSHAKE, "internal error").await;
         return None;
     };
-    let _ = out
-        .send(Out::Msg(encode(
-            hello_id,
-            Frame::Challenge(Challenge { server_nonce }),
-        )))
-        .await;
+    send(encode(
+        hello_id,
+        Frame::Challenge(Challenge { server_nonce }),
+    ))
+    .await;
     // 3. PROVE
     let m = match tokio::time::timeout_at(deadline, next_incoming(stream))
         .await
@@ -295,32 +278,23 @@ async fn handshake(
         .verify_connect_mac(&h.client_nonce, &server_nonce, &p.mac)
         .is_err()
     {
-        let _ = out
-            .send(Out::Msg(reject(
-                prove_id,
-                ApiError::unauthorized().detail("bad connect MAC"),
-            )))
-            .await;
+        send(reject(
+            prove_id,
+            ApiError::unauthorized().detail("bad connect MAC"),
+        ))
+        .await;
         fail(close::UNAUTHORIZED, "unauthorized").await;
         return None;
     }
     // 4. WELCOME
-    let _ = out
-        .send(Out::Msg(encode(
-            prove_id,
-            Frame::Welcome(Welcome {
-                expires: wire_time(lookup.ctx.expires_ms),
-            }),
-        )))
-        .await;
-    Some((lookup, ()))
-}
-
-/// A bus event forwarded to the connection, tagged with its subscription generation.
-struct Forwarded {
-    space: [u8; 16],
-    generation: u64,
-    event: Result<Arc<SpaceEvent>, ()>,
+    send(encode(
+        prove_id,
+        Frame::Welcome(Welcome {
+            expires: wire_time(lookup.ctx.expires_ms),
+        }),
+    ))
+    .await;
+    Some(lookup)
 }
 
 /// Position, access and head come from one snapshot. A receiver opened
@@ -400,9 +374,9 @@ struct Conn {
     st: AppState,
     session: SessionCtx,
     handle: ConnHandle,
-    out: mpsc::Sender<Out>,
+    out: Outbox,
     subs: HashMap<[u8; 16], Sub>,
-    ev_tx: mpsc::Sender<Forwarded>,
+    events: EventQueue,
     ev_rx: mpsc::Receiver<Forwarded>,
     notes: AccountReceiver,
     reauth: tokio::sync::watch::Receiver<u64>,
@@ -420,7 +394,7 @@ enum Flow {
 }
 
 impl Conn {
-    fn new(st: AppState, lookup: SessionLookup, out: mpsc::Sender<Out>) -> Conn {
+    fn new(st: AppState, lookup: SessionLookup, out: Outbox) -> Conn {
         let handle = st.hub.register_conn(
             lookup.ctx.account_id,
             lookup.ctx.device_id,
@@ -428,7 +402,7 @@ impl Conn {
         );
         let notes = st.hub.account_bus(lookup.ctx.account_id);
         let reauth = handle.reauth_receiver();
-        let (ev_tx, ev_rx) = mpsc::channel(4096);
+        let (events, ev_rx) = EventQueue::new();
         let now = tokio::time::Instant::now();
         Conn {
             st,
@@ -436,7 +410,7 @@ impl Conn {
             handle,
             out,
             subs: HashMap::new(),
-            ev_tx,
+            events,
             ev_rx,
             notes,
             reauth,
@@ -463,23 +437,82 @@ impl Conn {
         self.caller().principal
     }
 
-    /// Queues a durable message (waits for space, closes on timeout).
-    async fn send(&mut self, b: Bytes) {
+    /// Waits for room for `bytes` in the outbound queue. `None`: the connection is over.
+    /// A session that ends meanwhile closes it at once, whatever the client reads.
+    async fn reserve(&mut self, bytes: usize) -> Option<Room> {
         if self.closed {
-            return;
+            return None;
         }
-        match tokio::time::timeout(SEND_TIMEOUT, self.out.send(Out::Msg(b))).await {
-            Ok(Ok(())) => {}
-            _ => self.closed = true,
+        if self.handle.is_killed() {
+            self.revoke().await;
+            return None;
+        }
+        if let Some(room) = self.out.try_reserve(bytes) {
+            return Some(room);
+        }
+        let room = tokio::select! {
+            biased;
+            _ = self.handle.killed() => None,
+            room = self.out.reserve(bytes) => Some(room),
+        };
+        match room {
+            Some(Ok(room)) => return Some(room),
+            Some(Err(_)) => self.closed = true,
+            None => self.revoke().await,
+        }
+        None
+    }
+
+    /// Queues a message in the room reserved for it.
+    async fn send_in(&mut self, room: Room, b: Bytes) {
+        let sent = tokio::select! {
+            biased;
+            _ = self.handle.killed() => None,
+            sent = self.out.send(b, room) => Some(sent),
+        };
+        match sent {
+            Some(Ok(())) => {}
+            Some(Err(_)) => self.closed = true,
+            None => self.revoke().await,
+        }
+    }
+
+    /// Queues a message, waiting for as long as the client makes progress.
+    async fn send(&mut self, b: Bytes) {
+        if let Some(room) = self.reserve(b.len()).await {
+            self.send_in(room, b).await;
+        }
+    }
+
+    /// Queues a push of `items`, built once there is room for it.
+    async fn push<T>(
+        &mut self,
+        items: &[T],
+        len: impl Fn(&T) -> usize,
+        build: impl FnOnce(&[T]) -> Vec<u8>,
+    ) {
+        let bytes = items.iter().map(|i| len(i) + RECORD_OVERHEAD).sum();
+        if let Some(room) = self.reserve(bytes).await {
+            self.send_in(room, Bytes::from(build(items))).await;
         }
     }
 
     async fn close(&mut self, code: u16, reason: &'static str) {
         if !self.closed {
-            let _ =
-                tokio::time::timeout(SEND_TIMEOUT, self.out.send(Out::Close(code, reason))).await;
             self.closed = true;
+            self.out.close(code, reason).await;
         }
+    }
+
+    /// The session ended: nothing that is still queued is sent.
+    async fn revoke(&mut self) {
+        self.out.discard();
+        self.close(close::UNAUTHORIZED, "session ended").await;
+    }
+
+    /// The client may have missed the entry that ended its access to a space.
+    async fn access_lost(&mut self) {
+        self.close(close::GOING_AWAY, "membership changed").await;
     }
 
     async fn validate_session(&self) -> Option<Flow> {
@@ -498,11 +531,22 @@ impl Conn {
         while !self.closed {
             let flow = tokio::select! {
                 biased;
-                _ = self.handle.killed() => Flow::Close(close::UNAUTHORIZED, "session ended"),
+                _ = self.handle.killed() => {
+                    self.revoke().await;
+                    Flow::Continue
+                }
+                _ = self.out.disconnected() => {
+                    self.closed = true;
+                    Flow::Continue
+                }
                 m = next_incoming(stream) => {
                     self.last_rx = tokio::time::Instant::now();
                     match m {
-                        Incoming::Binary(b) => self.on_message(b).await,
+                        Incoming::Binary(b) => {
+                            let flow = self.on_message(b).await;
+                            self.last_rx = tokio::time::Instant::now();
+                            flow
+                        }
                         Incoming::Text => Flow::Close(close::UNSUPPORTED, "text messages are not supported"),
                         Incoming::TooBig => Flow::Close(close::TOO_BIG, "message too big"),
                         Incoming::Closed => {
@@ -515,11 +559,16 @@ impl Conn {
                 // before any event committed after it (AUTHZ-2).
                 _ = reauth_requested(&mut self.reauth) => {
                     let all: Vec<[u8; 16]> = self.subs.keys().copied().collect();
-                    self.reauthorize(&all).await;
+                    self.reauthorize(&all, false).await;
                     Flow::Continue
                 }
+                // Before pushes too: a steady stream of them must not outlive the session.
+                _ = tick.tick() => self.on_tick().await,
                 Some(ev) = self.ev_rx.recv() => {
+                    let start = tokio::time::Instant::now();
                     self.on_event(ev).await;
+                    // Nothing is read meanwhile, which is not the client's silence.
+                    self.last_rx += start.elapsed();
                     Flow::Continue
                 }
                 n = self.notes.recv() => {
@@ -538,7 +587,6 @@ impl Conn {
                     }
                     Flow::Continue
                 }
-                _ = tick.tick() => self.on_tick().await,
             };
             if let Flow::Close(code, reason) = flow {
                 self.close(code, reason).await;
@@ -930,7 +978,7 @@ impl Conn {
             let sid = s.space_id.0;
             let generation = self.next_generation;
             self.next_generation += 1;
-            let task = spawn_forwarder(sid, generation, rx, self.ev_tx.clone());
+            let task = self.events.forward(sid, generation, rx);
             self.subs.insert(
                 sid,
                 Sub {
@@ -948,9 +996,13 @@ impl Conn {
     }
 
     /// Pushes everything after the subscription's delivered position from the store
-    /// (backlog, gaps, lag; S-11.4, S-11.5).
+    /// (backlog, gaps, lag; S-11.4, S-11.5), one page at a time. A page is read once the
+    /// outbound queue has room for it.
     async fn catch_up(&mut self, space: [u8; 16]) {
         loop {
+            let Some(room) = self.reserve(PAGE_BYTES).await else {
+                return;
+            };
             let Some(sub) = self.subs.get(&space) else {
                 return;
             };
@@ -958,115 +1010,38 @@ impl Conn {
             let st = self.st.clone();
             let caller = self.caller();
             let r = run_read(self.st.meta.clone(), move |tx| {
-                let now = st.now_ms();
-                caller.ctx()?.require_current(&st, tx, now)?;
-                let a = authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
-                let h = a
-                    .head
-                    .ok_or_else(|| ApiError::internal("space without head"))?;
-                let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
-                if after_n + 1 < h.keyring_len {
-                    let prefix = tables::keyring::prefix1(&space);
-                    let from = tables::keyring::key(&space, after_n + 1);
-                    let mut buf = Vec::new();
-                    let r = KeyRange::prefix(&prefix, &mut buf)
-                        .with_start(std::ops::Bound::Included(from.as_slice()));
-                    let mut size = 0usize;
-                    for (k, row) in tables::keyring::T.scan_capped(
-                        tx,
-                        r,
-                        KEYRING_PER_MESSAGE,
-                        Dir::Asc,
-                        KEYRING_MAX_BYTES,
-                    )? {
-                        if !entries.is_empty() && size + row.entry.len() > KEYRING_MAX_BYTES {
-                            break;
-                        }
-                        size += row.entry.len();
-                        entries.push((tables::keyring::decode_key(&k)?.n, row.entry));
-                    }
-                }
-                let mut records: Vec<(u64, [u8; 32], Vec<u8>)> = Vec::new();
-                if after_seq < h.seq {
-                    if after_seq + 1 < h.oldest_seq {
-                        return Err(ApiError::new(ErrorCode::SeqTruncated)
-                            .oldest_seq(h.oldest_seq)
-                            .space_id(space));
-                    }
-                    let prefix = tables::log::prefix1(&space);
-                    let from = tables::log::key(&space, after_seq + 1);
-                    let mut buf = Vec::new();
-                    let r = KeyRange::prefix(&prefix, &mut buf)
-                        .with_start(std::ops::Bound::Included(from.as_slice()));
-                    let mut size = 0usize;
-                    for (k, row) in tables::log::T.scan_capped(
-                        tx,
-                        r,
-                        BATCHES_PER_MESSAGE,
-                        Dir::Asc,
-                        BATCHES_MAX_BYTES,
-                    )? {
-                        if !records.is_empty() && size + row.batch.len() > BATCHES_MAX_BYTES {
-                            break;
-                        }
-                        size += row.batch.len();
-                        records.push((tables::log::decode_key(&k)?.seq, row.head, row.batch));
-                    }
-                }
-                Ok::<_, ApiError>((entries, records))
+                read_page(tx, &st, &caller, space, after_n, after_seq)
             })
             .await;
-            let (entries, records) = match r {
-                Ok(x) => x,
+            let page = match r {
+                Ok(page) => page,
                 Err(e) => {
+                    self.subs.remove(&space);
                     // After SUBSCRIBE has been acknowledged, a temporary read
                     // failure must make the client reconnect and resume. A
                     // silent unsubscribe would leave a live but stale socket.
                     match e.code() {
-                        ErrorCode::NotMember | ErrorCode::KeyNotHeld | ErrorCode::NotFound => {}
-                        ErrorCode::SeqTruncated => self.send(reject(0, e)).await,
-                        ErrorCode::Unauthorized => {
-                            self.close(close::UNAUTHORIZED, "session ended").await
+                        ErrorCode::NotFound => {}
+                        ErrorCode::NotMember | ErrorCode::KeyNotHeld => self.access_lost().await,
+                        ErrorCode::SeqTruncated => {
+                            drop(room);
+                            self.send(reject(0, e)).await;
                         }
+                        ErrorCode::Unauthorized => self.revoke().await,
                         _ => self.close(close::GOING_AWAY, "backlog unavailable").await,
                     }
-                    self.subs.remove(&space);
                     return;
                 }
             };
-            if entries.is_empty() && records.is_empty() {
-                return;
+            if let Some(push) = page.push {
+                self.send_in(room, push).await;
             }
-            if !entries.is_empty() {
-                let last = entries.last().map(|(n, _)| *n).unwrap_or(after_n);
-                let raw: Vec<&[u8]> = entries.iter().map(|(_, e)| e.as_slice()).collect();
-                let b = message_bytes(
-                    "KEYRING",
-                    0,
-                    &keyring_body(&fsync_proto::ids::SpaceId(space), &raw),
-                );
-                self.send(Bytes::from(b)).await;
-                if let Some(s) = self.subs.get_mut(&space) {
-                    s.delivered_n = s.delivered_n.max(last);
-                }
+            if let Some(sub) = self.subs.get_mut(&space) {
+                sub.delivered_n = page.through_n;
+                sub.delivered_seq = page.through_seq;
+                sub.expiry_ms = page.expiry_ms;
             }
-            if !records.is_empty() {
-                let last = records.last().map(|(s, _, _)| *s).unwrap_or(after_seq);
-                let refs: Vec<(u64, Head, &[u8])> = records
-                    .iter()
-                    .map(|(s, h, b)| (*s, Head(*h), b.as_slice()))
-                    .collect();
-                let b = message_bytes(
-                    "BATCHES",
-                    0,
-                    &batches_body(&fsync_proto::ids::SpaceId(space), &refs),
-                );
-                self.send(Bytes::from(b)).await;
-                if let Some(s) = self.subs.get_mut(&space) {
-                    s.delivered_seq = s.delivered_seq.max(last);
-                }
-            }
-            if self.closed {
+            if self.closed || !page.more {
                 return;
             }
         }
@@ -1074,7 +1049,8 @@ impl Conn {
 
     /// Re-runs `authorize_space(Read)` for `spaces` (spec 14.2, AUTHZ-2): a subscription
     /// the device no longer reaches is dropped; a machine member's expiry is refreshed.
-    async fn reauthorize(&mut self, spaces: &[[u8; 16]]) {
+    /// `delivered`: the client has the keyring entries that may have ended its membership.
+    async fn reauthorize(&mut self, spaces: &[[u8; 16]], delivered: bool) {
         if spaces.is_empty() {
             return;
         }
@@ -1093,14 +1069,14 @@ impl Conn {
             let mut out = Vec::with_capacity(list.len());
             for s in &list {
                 let a = match authorize_space(&st.chains, tx, &p, *s, Need::Read, now) {
-                    Ok(a) => Some(a),
+                    Ok(a) => Ok(a),
                     Err(e)
                         if matches!(
                             e.code(),
                             ErrorCode::NotMember | ErrorCode::KeyNotHeld | ErrorCode::NotFound
                         ) =>
                     {
-                        None
+                        Err(*e.code() == ErrorCode::NotMember)
                     }
                     Err(e) => return Err(e),
                 };
@@ -1121,7 +1097,7 @@ impl Conn {
             Err(e) => {
                 // Never send a queued event on a stale subscription.
                 if *e.code() == ErrorCode::Unauthorized {
-                    self.close(close::UNAUTHORIZED, "session ended").await;
+                    self.revoke().await;
                 } else {
                     self.close(close::GOING_AWAY, "membership unavailable")
                         .await;
@@ -1131,13 +1107,16 @@ impl Conn {
         };
         for (s, res) in results {
             match res {
-                Some(exp) => {
+                Ok(exp) => {
                     if let Some(sub) = self.subs.get_mut(&s) {
                         sub.expiry_ms = exp;
                     }
                 }
-                None => {
-                    self.subs.remove(&s);
+                Err(removed) => {
+                    if self.subs.remove(&s).is_some() && removed && !delivered {
+                        self.access_lost().await;
+                        return;
+                    }
                 }
             }
         }
@@ -1148,69 +1127,38 @@ impl Conn {
     // its final removal entry, never a later entry, then recheck membership
     // before processing the next event, just as on the inline path.
     async fn keyring_range(&mut self, space: [u8; 16], mut first: u32, last: u32) {
-        use std::ops::Bound::Included;
-        while first <= last && !self.closed {
+        while first <= last {
+            let Some(room) = self.reserve(PAGE_BYTES).await else {
+                return;
+            };
             let st = self.st.clone();
             let caller = self.caller();
             let part = run_read(self.st.meta.clone(), move |tx| {
                 caller.ctx()?.require_current(&st, tx, st.now_ms())?;
-                let start = tables::keyring::key(&space, first);
-                let end = tables::keyring::key(&space, last);
-                let range = KeyRange::all()
-                    .with_start(Included(&start))
-                    .with_end(Included(&end));
-                let mut entries = Vec::new();
-                let mut size = 0;
-                for (k, row) in tables::keyring::T.scan_capped(
-                    tx,
-                    range,
-                    KEYRING_PER_MESSAGE,
-                    Dir::Asc,
-                    KEYRING_MAX_BYTES,
-                )? {
-                    if tables::keyring::decode_key(&k)?.n != first + entries.len() as u32 {
-                        return Err(ApiError::internal("missing keyring entry"));
-                    }
-                    if !entries.is_empty() && size + row.entry.len() > KEYRING_MAX_BYTES {
-                        break;
-                    }
-                    size += row.entry.len();
-                    entries.push(row.entry);
+                let entries = keyring_page(tx, &space, first, last)?;
+                if entries.is_empty()
+                    || !entries
+                        .iter()
+                        .map(|e| e.0)
+                        .eq((first..).take(entries.len()))
+                {
+                    return Err(ApiError::internal("missing keyring entry"));
                 }
-                if entries.is_empty() {
-                    return Err(ApiError::internal("keyring unavailable"));
-                }
-                Ok(entries)
+                Ok((entries.len() as u32, keyring_push(space, &entries)))
             })
             .await;
-            let entries = match part {
+            let (count, push) = match part {
                 Ok(v) => v,
-                Err(e) if *e.code() == ErrorCode::Unauthorized => {
-                    self.close(close::UNAUTHORIZED, "session ended").await;
-                    return;
-                }
-                Err(_) => {
-                    self.close(close::GOING_AWAY, "keyring unavailable").await;
-                    return;
-                }
+                Err(e) if *e.code() == ErrorCode::Unauthorized => return self.revoke().await,
+                Err(_) => return self.close(close::GOING_AWAY, "keyring unavailable").await,
             };
-            let raw: Vec<_> = entries.iter().map(Vec::as_slice).collect();
-            let through = first + (entries.len() as u32 - 1);
-            let b = message_bytes(
-                "KEYRING",
-                0,
-                &keyring_body(&fsync_proto::ids::SpaceId(space), &raw),
-            );
-            self.send(Bytes::from(b)).await;
+            self.send_in(room, push).await;
             if let Some(sub) = self.subs.get_mut(&space) {
-                sub.delivered_n = through;
+                sub.delivered_n = first + count - 1;
             }
-            if through == last {
-                break;
-            }
-            first = through + 1;
+            first += count;
         }
-        self.reauthorize(&[space]).await;
+        self.reauthorize(&[space], true).await;
     }
 
     /// S-11.5: one bus event of a subscription.
@@ -1226,7 +1174,9 @@ impl Conn {
             return;
         }
         let space = f.space;
-        let Ok(ev) = f.event else {
+        // Its payload counts against the event budget until this returns.
+        let _room = f.room;
+        let Some(ev) = f.event else {
             // Lagged: re-read from the store.
             self.catch_up(space).await;
             return;
@@ -1257,13 +1207,11 @@ impl Conn {
                     return;
                 }
                 let last = *first_n + entries.len() as u32 - 1;
+                let id = fsync_proto::ids::SpaceId(space);
                 for chunk in keyring_chunks(&new) {
-                    let b = message_bytes(
-                        "KEYRING",
-                        0,
-                        &keyring_body(&fsync_proto::ids::SpaceId(space), chunk),
-                    );
-                    self.send(Bytes::from(b)).await;
+                    let build =
+                        |chunk: &[&[u8]]| message_bytes("KEYRING", 0, &keyring_body(&id, chunk));
+                    self.push(chunk, |e| e.len(), build).await;
                 }
                 if let Some(s) = self.subs.get_mut(&space) {
                     s.delivered_n = last;
@@ -1271,7 +1219,7 @@ impl Conn {
                 // The entries may have removed the member, moved its membership to a key
                 // this device does not hold, or shortened a machine's expiry (spec 14.2,
                 // 7.9; AUTHZ-2): re-authorize before anything else of this space is pushed.
-                self.reauthorize(&[space]).await;
+                self.reauthorize(&[space], true).await;
             }
             SpaceEvent::Batches { records } => {
                 let ds = sub.delivered_seq;
@@ -1291,13 +1239,13 @@ impl Conn {
                     return;
                 }
                 let last = new.last().map(|r| r.0).unwrap_or(ds);
-                for chunk in new.chunks(BATCHES_PER_MESSAGE) {
-                    let b = message_bytes(
-                        "BATCHES",
-                        0,
-                        &batches_body(&fsync_proto::ids::SpaceId(space), chunk),
-                    );
-                    self.send(Bytes::from(b)).await;
+                let id = fsync_proto::ids::SpaceId(space);
+                let len = |r: &(u64, Head, &[u8])| r.2.len();
+                for chunk in chunks(&new, len, BATCHES_PER_MESSAGE, BATCHES_MAX_BYTES) {
+                    let build = |chunk: &[(u64, Head, &[u8])]| {
+                        message_bytes("BATCHES", 0, &batches_body(&id, chunk))
+                    };
+                    self.push(chunk, len, build).await;
                 }
                 if let Some(s) = self.subs.get_mut(&space) {
                     s.delivered_seq = last;
@@ -1305,8 +1253,8 @@ impl Conn {
             }
             SpaceEvent::Live { from, frame } => {
                 if *from != self.id() && !self.closed {
-                    // Dropped when the queue is full (S-11.6).
-                    let _ = self.out.try_send(Out::Msg(frame.clone()));
+                    // Dropped when the queue fills up (S-11.6).
+                    self.out.try_send_transient(frame);
                 }
             }
             SpaceEvent::Removed { subject } => {
@@ -1321,51 +1269,161 @@ impl Conn {
     }
 }
 
-fn spawn_forwarder(
+/// Room to reserve before a page of either kind is read.
+const PAGE_BYTES: usize = 2 * 1024 * 1024 + KEYRING_PER_MESSAGE * RECORD_OVERHEAD;
+const _: () = assert!(KEYRING_MAX_BYTES <= 2 << 20 && BATCHES_MAX_BYTES <= 2 << 20);
+
+/// One push of a subscription's backlog.
+struct Page {
+    /// `None` at the head.
+    push: Option<Bytes>,
+    through_n: u32,
+    through_seq: u64,
+    expiry_ms: Option<Ms>,
+    /// The head was further when this was read.
+    more: bool,
+}
+
+/// The next page after a position: keyring entries while any are missing, then batches.
+fn read_page(
+    tx: &mut (impl ReadTx + ?Sized),
+    st: &AppState,
+    caller: &Caller,
     space: [u8; 16],
-    generation: u64,
-    mut rx: SpaceReceiver,
-    tx: mpsc::Sender<Forwarded>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let event = match rx.recv().await {
-                Ok(e) => Ok(e),
-                Err(broadcast::error::RecvError::Lagged(_)) => Err(()),
-                Err(broadcast::error::RecvError::Closed) => return,
-            };
-            if tx
-                .send(Forwarded {
-                    space,
-                    generation,
-                    event,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
+    after_n: u32,
+    after_seq: u64,
+) -> ApiResult<Page> {
+    let now = st.now_ms();
+    caller.ctx()?.require_current(st, tx, now)?;
+    let a = authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
+    let h = a
+        .head
+        .ok_or_else(|| ApiError::internal("space without head"))?;
+    let mut page = Page {
+        push: None,
+        through_n: after_n,
+        through_seq: after_seq,
+        expiry_ms: a
+            .member
+            .filter(|m| m.kind == "machine")
+            .and_then(|m| m.expiry_ms),
+        more: false,
+    };
+    if after_seq < h.seq && after_seq + 1 < h.oldest_seq {
+        return Err(ApiError::new(ErrorCode::SeqTruncated)
+            .oldest_seq(h.oldest_seq)
+            .space_id(space));
+    }
+    if after_n + 1 < h.keyring_len {
+        let entries = keyring_page(tx, &space, after_n + 1, h.keyring_len - 1)?;
+        let Some((last, _)) = entries.last() else {
+            return Err(ApiError::internal("missing keyring entry"));
+        };
+        page.through_n = *last;
+        page.push = Some(keyring_push(space, &entries));
+    } else if after_seq < h.seq {
+        let records = log_page(tx, &space, after_seq + 1)?;
+        let Some(last) = records.last() else {
+            return Err(ApiError::internal("missing log record"));
+        };
+        page.through_seq = last.0;
+        let refs: Vec<(u64, Head, &[u8])> = records
+            .iter()
+            .map(|(s, h, b)| (*s, Head(*h), b.as_slice()))
+            .collect();
+        let body = batches_body(&fsync_proto::ids::SpaceId(space), &refs);
+        page.push = Some(Bytes::from(message_bytes("BATCHES", 0, &body)));
+    }
+    page.more = page.through_n + 1 < h.keyring_len || page.through_seq < h.seq;
+    Ok(page)
+}
+
+/// Keyring entries `first..=last`, as many as one push takes.
+fn keyring_page(
+    tx: &mut (impl ReadTx + ?Sized),
+    space: &[u8; 16],
+    first: u32,
+    last: u32,
+) -> ApiResult<Vec<(u32, Vec<u8>)>> {
+    use std::ops::Bound::Included;
+    let start = tables::keyring::key(space, first);
+    let end = tables::keyring::key(space, last);
+    let range = KeyRange::all()
+        .with_start(Included(&start))
+        .with_end(Included(&end));
+    let (limit, bytes) = (KEYRING_PER_MESSAGE, KEYRING_MAX_BYTES);
+    let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut size = 0;
+    for (k, row) in tables::keyring::T.scan_capped(tx, range, limit, Dir::Asc, bytes)? {
+        size += row.entry.len();
+        if !entries.is_empty() && size > bytes {
+            break;
         }
-    })
+        entries.push((tables::keyring::decode_key(&k)?.n, row.entry));
+    }
+    Ok(entries)
+}
+
+/// `(seq, head, raw batch)`.
+type StoredRecord = (u64, [u8; 32], Vec<u8>);
+
+/// Log records from `first` on, as many as one push takes.
+fn log_page(
+    tx: &mut (impl ReadTx + ?Sized),
+    space: &[u8; 16],
+    first: u64,
+) -> ApiResult<Vec<StoredRecord>> {
+    let prefix = tables::log::prefix1(space);
+    let from = tables::log::key(space, first);
+    let mut buf = Vec::new();
+    let range =
+        KeyRange::prefix(&prefix, &mut buf).with_start(std::ops::Bound::Included(from.as_slice()));
+    let (limit, bytes) = (BATCHES_PER_MESSAGE, BATCHES_MAX_BYTES);
+    let mut records: Vec<StoredRecord> = Vec::new();
+    let mut size = 0;
+    for (k, row) in tables::log::T.scan_capped(tx, range, limit, Dir::Asc, bytes)? {
+        size += row.batch.len();
+        if !records.is_empty() && size > bytes {
+            break;
+        }
+        records.push((tables::log::decode_key(&k)?.seq, row.head, row.batch));
+    }
+    Ok(records)
+}
+
+fn keyring_push(space: [u8; 16], entries: &[(u32, Vec<u8>)]) -> Bytes {
+    let raw: Vec<&[u8]> = entries.iter().map(|(_, e)| e.as_slice()).collect();
+    let body = keyring_body(&fsync_proto::ids::SpaceId(space), &raw);
+    Bytes::from(message_bytes("KEYRING", 0, &body))
 }
 
 /// Splits keyring entries into `KEYRING` pushes of at most [`KEYRING_PER_MESSAGE`] entries
 /// and [`KEYRING_MAX_BYTES`] (at least one entry each; INT-1).
 pub fn keyring_chunks<'a>(entries: &'a [&'a [u8]]) -> Vec<&'a [&'a [u8]]> {
+    chunks(entries, |e| e.len(), KEYRING_PER_MESSAGE, KEYRING_MAX_BYTES)
+}
+
+/// Splits `items` in order into runs of at most `max_items` and `max_bytes`, or one item.
+fn chunks<T>(
+    items: &[T],
+    len: impl Fn(&T) -> usize,
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<&[T]> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut size = 0usize;
-    for (i, e) in entries.iter().enumerate() {
-        let full = i - start >= KEYRING_PER_MESSAGE || size + e.len() > KEYRING_MAX_BYTES;
+    for (i, item) in items.iter().enumerate() {
+        let full = i - start >= max_items || size + len(item) > max_bytes;
         if i > start && full {
-            out.push(&entries[start..i]);
+            out.push(&items[start..i]);
             start = i;
             size = 0;
         }
-        size += e.len();
+        size += len(item);
     }
-    if start < entries.len() {
-        out.push(&entries[start..]);
+    if start < items.len() {
+        out.push(&items[start..]);
     }
     out
 }
@@ -1400,7 +1458,7 @@ pub fn keyring_ack(r: &KeyringAppendResponse) -> Ack {
 mod tests {
     use super::*;
 
-    /// S-11.4 push chunking, INT-1: at most 1,000 entries and 8 MiB per `KEYRING`
+    /// S-11.4 push chunking, INT-1: at most 1,000 entries and 2 MiB per `KEYRING`
     /// message, at least one entry each, order kept.
     #[test]
     fn keyring_chunks_by_count_and_bytes() {
@@ -1411,8 +1469,8 @@ mod tests {
             c.iter().map(|x| x.len()).collect::<Vec<_>>(),
             [1000, 1000, 500]
         );
-        let big = vec![0u8; 5 << 20];
-        let huge = vec![0u8; 20 << 20];
+        let big = vec![0u8; 5 << 18];
+        let huge = vec![0u8; 5 << 20];
         let entries: Vec<&[u8]> = vec![&big, &big, &small, &huge, &small];
         let c = keyring_chunks(&entries);
         assert_eq!(c.iter().map(|x| x.len()).collect::<Vec<_>>(), [1, 2, 1, 1]);

@@ -1,5 +1,7 @@
 //! The realtime channel (API "Realtime channel"; server.md S-11; spec 12.1, 12.2, 6.6).
 
+#[path = "realtime/backpressure.rs"]
+mod backpressure;
 mod common;
 mod storage_util;
 mod support;
