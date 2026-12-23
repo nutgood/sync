@@ -36,6 +36,8 @@ pub struct S3Config {
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
     pub max_requests: usize,
+    /// Use DeleteObjects. Disable on endpoints that only accept DELETE.
+    pub bulk_delete: bool,
 }
 
 impl Default for S3Config {
@@ -54,6 +56,7 @@ impl Default for S3Config {
             ca_file: None,
             allow_http: false,
             max_requests: 64,
+            bulk_delete: true,
         }
     }
 }
@@ -65,6 +68,7 @@ impl std::fmt::Debug for S3Config {
             .field("custom_endpoint", &self.endpoint.is_some())
             .field("custom_ca", &self.ca_file.is_some())
             .field("max_requests", &self.max_requests)
+            .field("bulk_delete", &self.bulk_delete)
             .finish_non_exhaustive()
     }
 }
@@ -113,6 +117,11 @@ impl S3Config {
             cfg.max_requests = v
                 .parse()
                 .map_err(|_| invalid("invalid FSYNC_S3_MAX_REQUESTS"))?;
+        }
+        if let Some(v) = val("FSYNC_S3_BULK_DELETE") {
+            cfg.bulk_delete = v
+                .parse()
+                .map_err(|_| invalid("invalid FSYNC_S3_BULK_DELETE"))?;
         }
         if let Some(v) = val("FSYNC_S3_ALLOW_HTTP") {
             cfg.allow_http = v
@@ -250,6 +259,7 @@ impl S3Config {
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&self.bucket)
             .with_region(&self.region)
+            .with_disable_bulk_delete(!self.bulk_delete)
             .with_client_options(options)
             .with_retry(RetryConfig {
                 max_retries: 4,

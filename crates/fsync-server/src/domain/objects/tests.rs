@@ -498,3 +498,134 @@ fn records_without_attempts_remain_valid() {
     assert_eq!((row.pending, row.attempts), (true, 0));
     assert_eq!(tables::encode_row(object_reap::TABLE, &row).unwrap(), old);
 }
+
+#[tokio::test]
+async fn upload_published_between_selection_and_fence_survives() {
+    let f = Fixture::new().await;
+    let intent = f.upload(0).await;
+    let key = object_reap::key(intent.deadline, &intent.object);
+    let page = run_read(f.meta.clone(), move |tx| {
+        let bytes = tx.get(object_reap::TABLE, &key)?.unwrap();
+        Ok::<_, StoreError>(vec![(key.clone(), bytes)])
+    })
+    .await
+    .unwrap();
+    f.publish(intent, 1).await.unwrap();
+    let (ready, damaged) = fence_page(&f.meta, &page).await.unwrap();
+    assert!(ready.is_empty());
+    assert_eq!(damaged, 0);
+    assert_eq!(f.current().await.unwrap().object, Some(intent.object));
+    assert_eq!(
+        f.store.len(BlobKey(intent.object)).await.unwrap(),
+        Some(DATA.len() as u64)
+    );
+}
+
+struct Bulk {
+    calls: AtomicUsize,
+    stall: bool,
+}
+
+impl BlobStore for Bulk {
+    fn put(&self, _: BlobKey, _: Bytes) -> Deleted<'_> {
+        unreachable!()
+    }
+    fn get_range(&self, _: BlobKey, _: u64, _: u64) -> BoxFut<'_, Result<Bytes, BlobError>> {
+        unreachable!()
+    }
+    fn len(&self, _: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+        unreachable!()
+    }
+    fn delete(&self, _: BlobKey) -> Deleted<'_> {
+        unreachable!()
+    }
+    fn bulk_delete(&self) -> Option<&dyn crate::blob::BulkDelete> {
+        Some(self)
+    }
+}
+
+impl crate::blob::BulkDelete for Bulk {
+    fn delete_many(&self, keys: Vec<BlobKey>) -> BoxFut<'_, Vec<BlobKey>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(!keys.is_empty() && keys.len() <= BULK_REQUEST);
+        Box::pin(async move {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            // Partial reply, reverse order, extra and duplicate successes.
+            let mut ok: Vec<_> = keys.into_iter().rev().filter(|k| !poisoned(k.0)).collect();
+            ok.extend([BlobKey([8; 32]), BlobKey([8; 32])]);
+            ok
+        })
+    }
+}
+
+#[tokio::test]
+async fn partial_batch_replies_defer_only_missing_keys() {
+    let f = Fixture::new().await;
+    f.queue(10, 1000).await;
+    let store = Arc::new(Bulk {
+        calls: AtomicUsize::new(0),
+        stall: false,
+    });
+    assert!(reap(f.meta.clone(), store.clone(), NOW).await.is_err());
+    assert_eq!(
+        store.calls.load(Ordering::SeqCst),
+        1010usize.div_ceil(BULK_REQUEST)
+    );
+    let remaining = f.queued().await;
+    assert_eq!(remaining.len(), 10);
+    for (at, object, row) in remaining {
+        assert!(poisoned(object) && !row.pending);
+        assert!(at >= NOW + RETRY_MIN);
+        assert_eq!(row.attempts, 1);
+    }
+    assert_eq!(f.gc(NOW + DAY).await, 10);
+}
+
+#[tokio::test]
+async fn timed_out_batch_retains_every_unconfirmed_key() {
+    let f = Fixture::new().await;
+    f.queue(0, 10).await;
+    let store = Arc::new(Bulk {
+        calls: AtomicUsize::new(0),
+        stall: true,
+    });
+    let limits = Limits {
+        delete: Duration::from_millis(5),
+        ..LIMITS
+    };
+    assert!(
+        reap_within(f.meta.clone(), store, NOW, limits)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.gc(NOW).await, 0);
+    assert_eq!(f.gc(NOW + DAY).await, 10);
+}
+
+#[tokio::test]
+async fn unreadable_delete_records_are_neither_executed_nor_lost() {
+    let f = Fixture::new().await;
+    f.queue(0, 400).await;
+    let damaged = object_reap::key(0, &[9; 32]);
+    let key = damaged.clone();
+    run_write(f.meta.clone(), move |tx| {
+        tx.put(object_reap::TABLE, &[0], &[])?;
+        tx.put(object_reap::TABLE, &key, &[0xff])
+    })
+    .await
+    .unwrap();
+    let store = faulty(&f, |_| outcome(true));
+    assert!(reap(f.meta.clone(), store.clone(), NOW).await.is_err());
+    assert_eq!(store.calls.load(Ordering::SeqCst), 400);
+    run_write(f.meta.clone(), move |tx| {
+        assert_eq!(tx.get(object_reap::TABLE, &[0])?, Some(vec![]));
+        assert_eq!(tx.get(object_reap::TABLE, &damaged)?, Some(vec![0xff]));
+        tx.delete(object_reap::TABLE, &[0])?;
+        tx.delete(object_reap::TABLE, &damaged)
+    })
+    .await
+    .unwrap();
+    assert!(f.queued().await.is_empty());
+}

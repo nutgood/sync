@@ -67,6 +67,17 @@ pub trait BlobStore: Send + Sync + 'static {
     fn len(&self, key: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>>;
     /// Idempotent: deleting a missing key is Ok.
     fn delete(&self, key: BlobKey) -> BoxFut<'_, Result<(), BlobError>>;
+
+    /// None selects individual deletes with bounded concurrency.
+    fn bulk_delete(&self) -> Option<&dyn BulkDelete> {
+        None
+    }
+}
+
+/// Optional bulk deletion of immutable generations. Return only confirmed
+/// successes, in any order. The caller retains everything else for retry.
+pub trait BulkDelete: Send + Sync {
+    fn delete_many(&self, keys: Vec<BlobKey>) -> BoxFut<'_, Vec<BlobKey>>;
 }
 
 /// Number of chunk stripe locks (S-2.3).

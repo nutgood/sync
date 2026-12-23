@@ -19,6 +19,7 @@ pub(crate) struct S3BlobStore {
     objects: Arc<dyn ObjectStore>,
     prefix: Path,
     slots: Semaphore,
+    bulk_delete: bool,
     db: Arc<dyn MetaStore>,
     identity: Bytes,
 }
@@ -154,6 +155,7 @@ impl S3BlobStore {
             db,
             identity,
             slots: Semaphore::new(cfg.max_requests),
+            bulk_delete: cfg.bulk_delete,
         })
     }
 
@@ -295,6 +297,48 @@ impl BlobStore for S3BlobStore {
                 Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
                 Err(e) => Err(remote(e, "deleting ciphertext")),
             }
+        })
+    }
+
+    fn bulk_delete(&self) -> Option<&dyn super::BulkDelete> {
+        self.bulk_delete.then_some(self)
+    }
+}
+
+impl super::BulkDelete for S3BlobStore {
+    fn delete_many(&self, keys: Vec<BlobKey>) -> BoxFut<'_, Vec<BlobKey>> {
+        Box::pin(async move {
+            use futures_util::{FutureExt, stream};
+            use std::{collections::HashMap, panic::AssertUnwindSafe};
+            // Each call owns one request permit and fits in one DeleteObjects
+            // request. Match successful replies by path, never by position.
+            let mut pending: HashMap<_, _> =
+                keys.into_iter().map(|key| (self.path(key), key)).collect();
+            if pending.is_empty() || pending.len() > 1000 {
+                return Vec::new();
+            }
+            let Ok(_slot) = self.permit().await else {
+                return Vec::new();
+            };
+            let paths: Vec<_> = pending.keys().cloned().map(Ok).collect();
+            let delete = async {
+                let mut deleted = Vec::with_capacity(pending.len());
+                let mut results = self.objects.delete_stream(stream::iter(paths).boxed());
+                while let Some(result) = results.next().await {
+                    if let Ok(path) = result
+                        && let Some(key) = pending.remove(&path)
+                    {
+                        deleted.push(key);
+                    }
+                }
+                deleted
+            };
+            // A malformed provider reply can panic inside the S3 client's
+            // key mapping. Keep the periodic worker alive and retry safely.
+            AssertUnwindSafe(delete)
+                .catch_unwind()
+                .await
+                .unwrap_or_default()
         })
     }
 }

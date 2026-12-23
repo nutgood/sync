@@ -304,3 +304,34 @@ async fn live_postgres_and_s3() {
     second.s3 = None;
     assert!(crate::open_backends(&second).await.is_err());
 }
+
+#[tokio::test]
+async fn batch_deletion_keeps_other_generations_and_can_be_disabled() {
+    let (_dir, db) = memory_db();
+    let store = Arc::new(InMemory::new());
+    let cfg = config();
+    let s = S3BlobStore::attach(&cfg, db.clone(), store.clone())
+        .await
+        .unwrap();
+    let [a, b, keep] = [1, 2, 3].map(|n| BlobKey([n; 32]));
+    for obj in [a, b, keep] {
+        s.put(obj, Bytes::from_static(b"data")).await.unwrap();
+    }
+    let mut deleted = s.bulk_delete().unwrap().delete_many(vec![b, a, b]).await;
+    deleted.sort_unstable();
+    assert_eq!(deleted, [a, b]);
+    assert_eq!(s.len(a).await.unwrap(), None);
+    assert_eq!(s.len(b).await.unwrap(), None);
+    assert_eq!(s.len(keep).await.unwrap(), Some(4));
+    let mut current = Some(cfg);
+    S3Config::apply_env(&mut current, |var| {
+        (var == "FSYNC_S3_BULK_DELETE").then(|| "false".into())
+    })
+    .unwrap();
+    let s = S3BlobStore::attach(current.as_ref().unwrap(), db, store)
+        .await
+        .unwrap();
+    assert!(s.bulk_delete().is_none());
+    s.delete(keep).await.unwrap();
+    assert_eq!(s.len(keep).await.unwrap(), None);
+}
