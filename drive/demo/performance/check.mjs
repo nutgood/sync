@@ -12,10 +12,12 @@ const engine = { chromium, firefox, webkit }[process.env.DRIVE_BROWSER ?? "chrom
 const browser = await engine.launch({ executablePath: process.env.DRIVE_BROWSER_PATH });
 try {
   const page = await browser.newPage({
-    offline: true,
+    // WebKit also blocks file: navigation in offline mode. Block the network below.
+    offline: engine !== webkit,
     colorScheme: "light",
     viewport: { width: 1440, height: 720 },
   });
+  await page.route(/^https?:/, (route) => route.abort("internetdisconnected"));
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
@@ -36,16 +38,99 @@ try {
     assert.equal(await link.getAttribute("download"), "sync-" + file + ".csv");
     const url = await link.getAttribute("href");
     assert.equal(decodeURIComponent(url.slice(url.indexOf(",") + 1)), data);
+    return data;
+  };
+  const rawRuns = (csv) => {
+    const [names, ...lines] = csv.trim().split(/\r?\n/);
+    const keys = names.split(",");
+    return lines.map((line) => {
+      const fields = line.split(",");
+      return Object.fromEntries(keys.map((k, i) => [k, fields[i]]));
+    });
   };
   const figures = async (...values) => {
     assert.deepEqual(await page.locator(".headline strong").allInnerTexts(), values);
   };
   await page.goto(pathToFileURL(input).href);
+  const network = page.getByLabel("Network profile");
+  const sizes = ["1 MB", "10 MB", "100 MB", "1 GB"];
+  await page.getByRole("heading", { name: "Drive transfers" }).waitFor();
+  assert.equal(await network.inputValue(), "split-fiber");
+  await figures("10.41 s", "8.51 s");
+  const single = rawRuns(await samples("streaming"));
+  const checkRows = async (count) => {
+    const cells = await page.locator("tr.selected td:not(.link-setting)").allInnerTexts();
+    await figures(cells[0], cells[2]);
+    assert.equal(await page.locator(".comparison tbody tr").count(), count);
+  };
+  for (const group of [false, true]) {
+    let rows = single;
+    if (group) {
+      await click("24 files");
+      rows = rawRuns(await samples("selections"));
+      await network.selectOption("split-remote");
+      await figures("3.93 s", "3.24 s");
+    }
+    const links = await network.locator("option").evaluateAll((options) => options.map((e) => e.value));
+    assert.deepEqual(links, ["split-fiber", "split-remote", "local", "fiber", "home", "remote", "mobile"]);
+    for (const link of links) {
+      await network.selectOption(link);
+      for (const size of group ? ["24 files"] : sizes) {
+        await click(size);
+        await checkRows(links.length);
+        const mb = size === "1 GB" ? 1000 : parseInt(size);
+        const expected = [];
+        for (const build of ["before", "after"]) {
+          const trials = rows.filter((r) => r.profile === link && r.build === build &&
+            (group || Number(r.size_mb) === mb));
+          assert.deepEqual(trials.map((r) => r.trial), ["1", "2", "3"]);
+          assert.ok(trials.every((r) => r.deployment === (link.startsWith("split-") ? "split" : "combined")));
+          assert.ok(trials.every((r) => r.revision === (build === "before" ? "3a3f641" : "9f555ee")));
+          const fields = ["local_ms", "upload_ms", "download_ms"];
+          if (!group) fields.unshift("feedback_ms");
+          for (const field of fields) {
+            expected.push(trials.map((r) => Number(r[field]) / 1000));
+          }
+        }
+        const displayed = await page.locator(".method tbody tr").evaluateAll((all) =>
+          all.map((tr) => Array.from(tr.querySelectorAll("td"), (td) => parseFloat(td.textContent))),
+        );
+        assert.deepEqual(displayed, expected, link + " " + size);
+        if (!group) {
+          const notes = await page.locator(".pair .note").allTextContents();
+          const rates = expected.slice(-2).map((times) => {
+            const seconds = times.sort((a, b) => a - b)[1];
+            return ((8 * mb) / seconds).toLocaleString("en-US", { maximumFractionDigits: 1 });
+          });
+          assert.deepEqual(notes.map((note) => note.split(" Mbps")[0]), rates);
+          await click("File sizes");
+          await checkRows(sizes.length);
+          const speeds = await page.locator("tr.selected .speed data").allTextContents();
+          const expectedSpeeds = [2, 3].flatMap((field) =>
+            [0, 4].map((start) => {
+              const seconds = [...expected[start + field]].sort((a, b) => a - b)[1];
+              return (mb / seconds).toLocaleString("en-US", { maximumFractionDigits: 2 });
+            }),
+          );
+          assert.deepEqual(speeds, expectedSpeeds, link + " " + size + " speeds");
+          await click("Profiles");
+        }
+      }
+    }
+  }
+  await click("Compare Home");
+  assert.equal(await network.inputValue(), "home");
+  await click("1 GB");
+  await click("File sizes");
+  await click("Compare 10 MB");
+  assert.equal(await page.getByRole("button", { name: "10 MB", exact: true }).getAttribute("aria-pressed"), "true");
+  await checkRows(sizes.length);
+  await samples("streaming");
+  await enter("transfers");
   await page.getByRole("heading", { name: "File transfers" }).waitFor();
   await figures("12.84 s", "5.78 s");
   await samples("transfers");
   await click("Profiles");
-  const network = page.getByLabel("Network profile");
   for (const objects of [false, true]) {
     if (objects) {
       await network.selectOption("mobile");
@@ -59,14 +144,9 @@ try {
     assert.equal(profiles.length, objects ? 3 : 6);
     for (const profile of profiles) {
       await network.selectOption(profile);
-      for (const size of ["1 MB", "10 MB", "100 MB", "1 GB"]) {
+      for (const size of sizes) {
         await click(size);
-        const cells = await page
-          .locator("tr.selected")
-          .locator("td:not(.link-setting)")
-          .allInnerTexts();
-        await figures(cells[0], cells[2]);
-        assert.equal(await page.locator(".comparison tbody tr").count(), profiles.length);
+        await checkRows(profiles.length);
       }
     }
   }
@@ -122,12 +202,13 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 740, 1024, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["transfers", "office", "realtime", "api", "capacity"]) {
+    for (const tab of ["drive", "transfers", "office", "realtime", "api", "capacity"]) {
       await enter(tab);
+      if (tab === "drive" && width < 740) await click("File sizes");
       await page.locator("details").evaluate((details) => (details.open = true));
       const overflow = await page.evaluate(() => {
         const sizes = document.querySelectorAll(
-          "body,nav,main,.panel,.choices,.bar-row,table,.method",
+          "body,nav,main,.panel,.choices,.choices button,.bar-row,table,.method",
         );
         return Array.from(sizes)
           .filter((el) => el.scrollWidth > el.clientWidth + 2)
@@ -142,10 +223,11 @@ try {
   }
   await page.reload();
   await page.getByRole("heading", { name: "Metadata capacity" }).waitFor();
+  await page.context().close();
   assert.deepEqual(errors, []);
   console.log(
     engine.name(),
-    "verified file, link, storage and API choices, charts, CSV data and widths",
+    "verified Drive, link, storage and API choices, charts, CSV data and widths",
   );
 } finally {
   await browser.close();

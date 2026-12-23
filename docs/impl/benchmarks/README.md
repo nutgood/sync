@@ -1,7 +1,7 @@
 # Performance samples
 
 The [offline report](../../../drive/demo/performance/Performance.svelte)
-reads eight CSV files in this directory. It works directly from disk, with
+reads ten CSV files in this directory. It works directly from disk, with
 no Sync account or network connection. From the project root, run these
 commands with Node 24 and npm.
 
@@ -13,15 +13,23 @@ npm run report
 
 Open `dist/sync-performance.html` at the repository root. Select **Profiles**
 to compare links at one file size. Select **File sizes** to see elapsed
-times and effective rates on a single link. Expand the timing details for
-the individual runs. **CSV** saves the data for the current view. The
-capacity page also links to the chunk samples.
+times and effective rates on a single link. Choose a row label to inspect
+it in the charts. Expand the timing details for the individual runs.
+**CSV** saves the data for the current view. The capacity page also
+links to the chunk samples.
 
 Install Chromium with `./node_modules/.bin/playwright install chromium`
 or set `DRIVE_BROWSER_PATH` to an existing Chromium executable. From
 `drive`, run `npm run report:check` to exercise the offline report and
 compare the exported CSV data with the sources. Run `npm run report:pdf`
-for a 15-page summary at `dist/sync-performance.pdf`.
+for a 21-page summary at `dist/sync-performance.pdf`. For only the six Drive
+pages, pass `--drive` to the exporter after building the HTML.
+
+```sh
+node demo/performance/export.mjs ../dist/sync-performance.html --drive
+```
+
+Both exports use the same output path.
 
 ## What was measured
 
@@ -31,6 +39,8 @@ its own scale. Small differences can reflect variation between runs.
 
 | Data | Samples | Interpretation |
 | --- | ---: | --- |
+| [Drive transfers](streaming.csv) | 168 | Four sizes on five combined-host links and two links with separate Drive and Sync origins. Compare `3a3f641` and `9f555ee` with the same API within a given deployment. See [timing and reproduction](../drive-transfers.md). |
+| [Drive selections](selections.csv) | 42 | The same clients and links with 24 files of 64 kB each. Upload ends when the peer lists all names. Download ends when it saves the ZIP. |
 | [File transfers](transfers.csv) | 144 | Two paired Chromium profiles, four sizes, six link and storage setups, two builds and three trials. See [timing and reproduction](../drive-transfers.md). |
 | [Object transfers](object-transfers.csv) | 72 | Same browser measurements on three links with PostgreSQL 19, a synchronous standby and RustFS on NVMe. Compare `3a3f641` to `c2666a4` within this file. |
 | [Office saves](office-saves.csv) | 6 | Quick edit in Chromium with 270 keystrokes over 30 seconds. Compare whole-document snapshots with the changed XML parts in `aa35089`. Payload bytes count local draft writes. The timer measures Save to confirmation. |
@@ -39,6 +49,12 @@ its own scale. Small differences can reflect variation between runs.
 | [API windows](api.csv) | 216 | Four signed HTTP workloads, three concurrency levels, six configurations and three five-second measurement windows per point. Local development builds based on `d507d62`. |
 | [PostgreSQL metadata](capacity.csv) | 24 | Three samples each for five chunk distributions, files, signed batches and accounts. Bytes include table and index space. |
 | [Chunk counts](capacity-chunks.csv) | 9 | Browser observations for each file size from 1 MB to 1 GB. The 100 kB scenario assumes a single chunk. |
+
+In the Drive report, **split** rows use the signed Linux AMD64 images
+for Drive and a separate Sync API. Other rows use a local build of the
+combined server. All of these tests use fresh on-disk Chromium profiles.
+The Storage report uses earlier experiments and its own builds.
+Compare times within a row.
 
 The browser experiments time file selection to peer visibility and the
 peer's download command to completion. A zero link rate means uncapped.

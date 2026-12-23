@@ -1,18 +1,45 @@
 <script lang="ts">
   import { ArrowDownToLine, ArrowUpFromLine, ChevronDown } from "@lucide/svelte";
-  import { profiles, files, fileSize, network, transferSet, median, clock, fmt } from "./data";
+  import {
+    clock, files, fileSize, fmt, median, network, profiles, size,
+    transferSet, transferTables, values, type TransferSource,
+  } from "./data";
   import Choice from "./Choice.svelte";
   import Pair from "./Pair.svelte";
 
-  let { objects = $bindable(false) } = $props();
-  let profile = $state("local");
-  let mb = $state(1000);
-  const links = $derived(
-    Object.keys(profiles).filter((p) => !objects || ["local", "fiber", "remote"].includes(p)),
+  let { drive = false, objects = $bindable(false), mb = $bindable(1000) } = $props();
+  let selected = $state("");
+  let compare = $state<"profile" | "size">();
+  const group = $derived(drive && mb === 0);
+  const source: TransferSource = $derived(
+    drive ? group ? "selections" : "streaming" : objects ? "object-transfers" : "transfers",
   );
-  const up = $derived(transferSet(objects, profile, mb, "upload_ms"));
-  const down = $derived(transferSet(objects, profile, mb, "download_ms"));
-  const visible = $derived(transferSet(objects, profile, mb, objects ? "visible_ms" : "local_ms"));
+  const samples = $derived(transferTables[source]);
+  const links = $derived(Object.keys(profiles).filter((p) => samples.some((r) => r.profile === p)));
+  const profile = $derived(links.includes(selected) ? selected : drive ? "split-fiber" : "local");
+  const split = $derived(profile.startsWith("split-"));
+  const byProfile = $derived(group || (compare ? compare === "profile" : drive));
+  const label = $derived(group ? "24 files × 64 kB" : fileSize(mb));
+  const choices = files.map((n) => ({ key: String(n), label: fileSize(n) }));
+  const up = $derived(transferSet(source, profile, mb, "upload_ms"));
+  const down = $derived(transferSet(source, profile, mb, "download_ms"));
+  const visible = $derived(transferSet(source, profile, mb, objects ? "visible_ms" : "local_ms"));
+  const feedback = $derived(
+    source === "streaming" ? transferSet(source, profile, mb, "feedback_ms") : null,
+  );
+  function rate(times: number[][]) {
+    return fmt((mb * 8) / median(times[1])) + " Mbps";
+  }
+  const runs = $derived([
+    ...(feedback ? [{ label: "First feedback", times: feedback }] : []),
+    { label: "Ready locally", times: visible },
+    { label: "Upload", times: up },
+    { label: "Download", times: down },
+  ]);
+  const sent = $derived(
+    source === "streaming" ?
+      median(values(samples, "sent_at_local_bytes", { profile, size_mb: mb, build: "after" })) : 0,
+  );
   const dataset = $derived(
     objects
       ? "PostgreSQL 19 and S3"
@@ -20,93 +47,124 @@
         ? "PostgreSQL 19 and NFS"
         : "SQLite and local disk",
   );
-  let byProfile = $state(false);
   const comparisons = $derived(
     (byProfile ? links : files).map((id) => {
       const key = typeof id === "string" ? id : profile;
       const n = typeof id === "number" ? id : mb;
       const times = ["upload_ms", "download_ms"].map((field) => {
-        const [before, after] = transferSet(objects, key, n, field).map(median);
-        return { after, change: 100 * (after / before - 1), speed: n / after };
+        const [before, after] = transferSet(source, key, n, field).map(median);
+        const delta = 100 * (after / before - 1);
+        return { after, change: Math.abs(delta) < 0.05 ? 0 : delta, speeds: [n / before, n / after] };
       });
       return {
         key,
+        size: n,
         name: byProfile ? profiles[key] : fileSize(n),
         selected: profile === key && mb === n,
         times,
       };
     }),
   );
-  function choose(id: string) {
-    if (id === "s3" && !["local", "fiber", "remote"].includes(profile)) profile = "local";
-    objects = id === "s3";
+  const rateChart = $derived(drive && !byProfile);
+  // Keep both directions and all sizes on the same scale for a given link.
+  const fastest = $derived(
+    Math.max(...comparisons.flatMap((row) => row.times.flatMap((entry) => entry.speeds))),
+  );
+  function compareRow(key: string, size: number) {
+    if (byProfile) selected = key;
+    else mb = size;
   }
 </script>
 
 <header class="intro">
   <div>
-    <h1>File transfers</h1>
-    <p>Two paired Chromium browsers · Three trials per build · {dataset}</p>
+    <h1>{drive ? "Drive transfers" : "File transfers"}</h1>
+    <p>
+      {drive ? split ? "Signed images · Separate origins" : "Combined host · Local builds" : "Paired Chromium profiles"}
+      · Three trials per build · {dataset}
+    </p>
   </div>
-  <Choice
-    label="Benchmark"
-    value={objects ? "s3" : "files"}
-    select={choose}
-    options={[
-      { label: "File storage", key: "files" },
-      { label: "Object storage", key: "s3" },
-    ]}
-  />
+  {#if drive}
+    <Choice
+      label="Selection"
+      value={String(mb)}
+      select={(v) => (mb = Number(v))}
+      options={[...choices, { key: "0", label: "24 files" }]}
+    />
+  {:else}
+    <Choice
+      label="Benchmark"
+      value={objects ? "s3" : "files"}
+      select={(v) => {
+        selected = profile;
+        objects = v === "s3";
+      }}
+      options={[
+        { label: "File storage", key: "files" },
+        { label: "Object storage", key: "s3" },
+      ]}
+    />
+  {/if}
 </header>
 <div class="controls">
   <div class="network">
     <label class="select">
       <span class="sr-only">Network profile</span>
-      <select bind:value={profile}>
+      <select value={profile} onchange={(event) => (selected = event.currentTarget.value)}>
         {#each links as name}<option value={name}>{profiles[name]}</option>{/each}
       </select>
       <ChevronDown size={16} />
     </label>
-    <span>{network(objects, profile)}</span>
+    <span>{profile !== "local" && profile !== "nfs" ? "Simulated · " : ""}{network(source, profile)}</span>
   </div>
-  <Choice
-    label="File size"
-    value={String(mb)}
-    select={(v) => (mb = Number(v))}
-    options={files.map((n) => ({ key: String(n), label: fileSize(n) }))}
-  />
+  {#if drive}
+    <span class="hint">{label} · Median elapsed time</span>
+  {:else}
+    <Choice
+      label="File size"
+      value={String(mb)}
+      select={(v) => (mb = Number(v))}
+      options={choices}
+    />
+  {/if}
 </div>
 <div class="two" aria-live="polite">
   <Pair
-    title="Upload time"
+    title={group ? "Upload all 24 files" : "Upload to the other browser"}
     values={up}
     format={clock}
-    note={"Includes " + clock(median(visible[1])) + " until the sender sees the file."}
+    note={feedback
+      ? rate(up) + " · Name shown in " + clock(median(feedback[1])) + " · Ready locally in " + clock(median(visible[1]))
+      : (group ? "All files ready locally in " : "Ready locally in ") + clock(median(visible[1])) + "."}
   />
   <Pair
-    title="Cold download time"
+    title={group ? "Download as ZIP" : "Cold download"}
     values={down}
     format={clock}
     tone="teal"
-    note={"Measured until the other browser finishes saving."}
+    note={group
+      ? "Every archive was unpacked and checked."
+      : (drive ? rate(down) + " · " : "") + "Includes saving. Every block was checked."}
   />
 </div>
 <div class={["panel series transfers", { byProfile }]}>
   <div class="section-head">
     <h2>
-      {byProfile ? fileSize(mb) + " · Change in time" : profiles[profile] + " · Effective speed"}
+      {byProfile ? label + " · Change in time" : profiles[profile] + " · Effective speed"}
     </h2>
-    <Choice
-      label="Compare transfers by"
-      value={byProfile ? "profile" : "size"}
-      select={(v) => (byProfile = v === "profile")}
-      options={[
-        { key: "size", label: "File sizes" },
-        { key: "profile", label: "Profiles" },
-      ]}
-    />
+    {#if !group}
+      <Choice
+        label="Compare transfers by"
+        value={byProfile ? "profile" : "size"}
+        select={(v) => (compare = v === "profile" ? "profile" : "size")}
+        options={[
+          { key: "size", label: "File sizes" },
+          { key: "profile", label: "Profiles" },
+        ]}
+      />
+    {/if}
   </div>
-  <table class="comparison">
+  <table class={["comparison", { rateChart }]}>
     <thead>
       <tr>
         <th scope="col">{byProfile ? "Profile" : "File"}</th>
@@ -118,62 +176,110 @@
       </tr>
     </thead>
     <tbody>
-      {#each comparisons as { key, name, selected, times }}
-        <tr class={{ selected }} aria-current={selected ? "true" : undefined}>
-          <th scope="row">{name}</th>
-          {#if byProfile}<td class="link-setting">{network(objects, key, true)}</td>{/if}
-          {#each times as { after, change, speed }}
+      {#each comparisons as { key, size: rowSize, name, selected: current, times }}
+        <tr class={{ selected: current }} aria-current={current ? "true" : undefined}>
+          <th scope="row">
+            <button
+              type="button"
+              aria-label={"Compare " + name}
+              aria-pressed={current}
+              onclick={() => compareRow(key, rowSize)}
+            >{name}</button>
+          </th>
+          {#if byProfile}<td class="link-setting">{network(source, key, true)}</td>{/if}
+          {#each times as { after, change, speeds }, direction}
             <td>{clock(after)}</td>
             {#if byProfile}
               <td class={{ increase: change < 0, decrease: change > 0 }}>
                 {change > 0 ? "+" : ""}{fmt(change)}%
               </td>
+            {:else if rateChart}
+              <td class={["rate", { teal: direction === 1 }]}>
+                {#each speeds as speed, i}
+                  <div class={["speed", { prior: i === 0 }]}>
+                    <div class="track" aria-hidden="true">
+                      <div class="fill" style:width={100 * speed / fastest + "%"}></div>
+                    </div>
+                    <span><span class="sr-only">{i ? "After" : "Before"} </span><data value={speed}>{fmt(speed, 2)}</data></span>
+                  </div>
+                {/each}
+              </td>
             {:else}
-              <td>{fmt(speed, 2)}</td>
+              <td>{fmt(speeds[1], 2)}</td>
             {/if}
           {/each}
         </tr>
       {/each}
     </tbody>
   </table>
+  {#if rateChart}
+    <p class="caption">
+      The top bar shows the previous speed. The bottom bar shows the new speed.
+      Both directions use the same scale, up to {fmt(fastest, 2)} MB/s.
+    </p>
+  {/if}
 </div>
 
 <details>
   <summary>Timing and individual runs</summary>
   <div class="method">
     <p>
-      The two charts have separate scales. Each median compares builds on the same storage setup and
-      link. The profiles use controlled network conditions on one host. One MB is one million bytes.
+      Each chart compares two builds on the same computer and has its own scale. The table shows
+      elapsed times for the newer build on controlled links. Negative changes mean less time.
+      One MB is one million bytes.
     </p>
     <p>
-      Upload starts at file selection and ends when the peer lists the file. The download begins at
-      the peer’s Download command. The test checks file contents after timing. Upload and download
-      rates divide the file size by elapsed time, including local work. The table shows the newer
-      build. Negative changes mean less time.
+      Upload runs from file selection until the other browser lists {group ? "all files" : "the file"}.
+      Download runs from the menu command through saving. Both include the work of encryption or
+      decryption. The test checks every byte after timing.
     </p>
-    <p>
-      {#if objects}The object storage tests compare 3a3f641 and c2666a4 on PostgreSQL 19 with a
-        synchronous standby and RustFS on NVMe.
-      {:else}The file storage tests compare 7bfbf49 and c3b9a2c. Local NFS uses PostgreSQL 19 and a
+    {#if feedback}
+      <p class="feedback">
+        The median wait for the name to appear went from {clock(median(feedback[0]))} to
+        {clock(median(feedback[1]))}. This measures the page update from the file input event.
+        The file is ready to open after the local save. Drive had sent a median of {size(sent)}
+        by then, including control traffic. Rates use the original file size and total elapsed time.
+      </p>
+    {:else if group}
+      <p>
+        One selection contained 24 different files of 64,000 bytes each. The timed download includes
+        building one ZIP. The test matched all file names and contents.
+      </p>
+    {:else if objects}
+      <p>
+        The object storage tests compare 3a3f641 and c2666a4 on PostgreSQL 19 with a synchronous
+        standby and RustFS on NVMe. File and object storage used different builds.
+      </p>
+    {:else}
+      <p>
+        The file storage tests compare 7bfbf49 and c3b9a2c. Local NFS uses PostgreSQL 19 and a
         RAM-backed NFS 4.1 export. The other profiles use SQLite and local disk.
-      {/if}{" "}File and object storage used different builds.
-    </p>
+      </p>
+    {/if}
+    {#if drive}
+      <p>
+        Both clients (3a3f641 and 9f555ee) used fresh Chromium profiles on disk.
+        <span class="topologies">
+          Split rows use signed Drive images with a separate Sync origin. Other rows use locally
+          built clients with a combined server.
+        </span>
+        Each setup kept its API fixed. A relay simulated bandwidth and delay on one host.
+        Some trials overlapped. Timings exclude Internet routing and TLS.
+      </p>
+    {/if}
     <table>
       <thead>
         <tr>
-          <th scope="col">Elapsed time</th><th scope="col">Run 1</th><th scope="col">Run 2</th><th
-            scope="col"
-          >
-            Run 3
-          </th>
+          <th scope="col">Elapsed time</th>
+          {#each [1, 2, 3] as n}<th scope="col">Run {n}</th>{/each}
         </tr>
       </thead>
       <tbody>
         {#each ["Before", "After"] as build, i}
-          {#each [visible, up, down] as readings, j}
+          {#each runs as run}
             <tr>
-              <th scope="row">{["Listed locally", "Upload", "Download"][j]} · {build}</th>
-              {#each readings[i] as sample}<td>{fmt(sample, 3)} s</td>{/each}
+              <th scope="row">{run.label} · {build}</th>
+              {#each run.times[i] as sample}<td>{fmt(sample, 3)} s</td>{/each}
             </tr>
           {/each}
         {/each}

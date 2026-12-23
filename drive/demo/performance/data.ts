@@ -1,4 +1,6 @@
 // Each download is the original table used to draw that part of the report.
+import streaming from "../../../docs/impl/benchmarks/streaming.csv?raw";
+import selections from "../../../docs/impl/benchmarks/selections.csv?raw";
 import transfers from "../../../docs/impl/benchmarks/transfers.csv?raw";
 import objects from "../../../docs/impl/benchmarks/object-transfers.csv?raw";
 import drafts from "../../../docs/impl/benchmarks/office-saves.csv?raw";
@@ -9,7 +11,9 @@ import storage from "../../../docs/impl/benchmarks/capacity.csv?raw";
 import chunks from "../../../docs/impl/benchmarks/capacity-chunks.csv?raw";
 
 export const sources = {
-  transfers: transfers,
+  streaming,
+  selections,
+  transfers,
   "object-transfers": objects,
   "office-saves": drafts,
   realtime,
@@ -36,8 +40,13 @@ function rows(name: Source, count: number): Row[] {
   });
 }
 
-export const uploadSamples = rows("transfers", 144);
-export const objectSamples = rows("object-transfers", 72);
+export const transferTables = {
+  streaming: rows("streaming", 168),
+  selections: rows("selections", 42),
+  transfers: rows("transfers", 144),
+  "object-transfers": rows("object-transfers", 72),
+};
+export type TransferSource = keyof typeof transferTables;
 export const docSamples = rows("office-saves", 6);
 export const peakSamples = rows("realtime", 6);
 export const pushSamples = rows("pushes", 27);
@@ -48,6 +57,8 @@ export const metrics = ["ops_per_sec", "median_ms", "p95_ms", "p99_ms"] as const
 
 export const files = [1, 10, 100, 1000];
 export const profiles: Record<string, string> = {
+  "split-fiber": "Fiber · split",
+  "split-remote": "Distant · split",
   local: "Local",
   fiber: "Fiber",
   home: "Home",
@@ -90,7 +101,11 @@ export const size = (n: number) =>
       ? sig(n / 1e12) + " TB"
       : n >= 1e9
         ? sig(n / 1e9) + " GB"
-        : sig(n / 1e6) + " MB";
+        : n >= 1e6
+          ? sig(n / 1e6) + " MB"
+          : n >= 1e3
+            ? sig(n / 1e3) + " kB"
+            : fmt(n, 0) + " B";
 export const num = (n: number) =>
   n >= 1e12
     ? sig(n / 1e12) + "T"
@@ -100,16 +115,17 @@ export const num = (n: number) =>
         ? sig(n / 1e6) + "M"
         : fmt(n, 0);
 
-export function transferSet(s3: boolean, profile: string, mb: number, field: string) {
-  const dataset = s3 ? objectSamples : uploadSamples;
-  const sizeKey = s3 ? "mb" : "size_mb";
+export function transferSet(source: TransferSource, profile: string, mb: number, field: string) {
+  const sizeKey = source === "object-transfers" ? "mb" : "size_mb";
   return ["before", "after"].map((build) =>
-    values(dataset, field, { profile, [sizeKey]: mb, build }).map((ms) => ms / 1000),
+    values(transferTables[source], field, {
+      profile, build, ...(source === "selections" ? {} : { [sizeKey]: mb }),
+    }).map((ms) => ms / 1000),
   );
 }
 
-export function network(s3: boolean, profile: string, compact = false) {
-  const data = (s3 ? objectSamples : uploadSamples).find((r) => r.profile === profile);
+export function network(source: TransferSource, profile: string, compact = false) {
+  const data = transferTables[source].find((r) => r.profile === profile);
   if (!data) throw new Error("Unknown network profile");
   const up = data.up_mbit_s ?? data.upload_mbps;
   const down = data.down_mbit_s ?? data.download_mbps;

@@ -4,8 +4,10 @@ import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+const args = process.argv.slice(2);
+const driveOnly = args.includes("--drive");
 const input = resolve(
-  process.argv[2] ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
+  args.find((arg) => arg !== "--drive") ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
 );
 const output = input.replace(/\.html$/, ".pdf");
 if (input === output) throw new Error("Expected a report ending in .html");
@@ -48,35 +50,79 @@ try {
       window.sheets.append(copy);
     }, title);
   };
-  // Show all 36 file size and link combinations. The highlighted rows
-  // provide one before/after example per size and storage experiment.
+  // Compare both links on the first page using the interactive File sizes charts.
+  await click("File sizes");
+  const link = page.getByLabel("Network profile");
+  await link.selectOption("split-fiber");
+  await capture("Drive · Throughput");
+  await link.selectOption("split-remote");
+  await page.evaluate(() => {
+    const sheet = window.sheets.lastElementChild;
+    const first = sheet.querySelector(".series");
+    const second = document.querySelector(".series").cloneNode(true);
+    const label = (root) => root.querySelector(".network > span").textContent;
+    first.querySelector("h2").textContent = label(sheet);
+    second.querySelector("h2").textContent = label(document);
+    first.after(second);
+    sheet.querySelector("h1").textContent = "Upload and download speeds";
+    sheet.querySelectorAll(".controls, .two, .choices").forEach((el) => el.remove());
+    sheet.querySelectorAll(".selected").forEach((row) => {
+      row.classList.remove("selected");
+      row.removeAttribute("aria-current");
+      row.querySelector("button").removeAttribute("aria-pressed");
+    });
+    const notes = sheet.querySelector(".method");
+    notes.firstElementChild.textContent =
+      "Times are medians for the new build. Rates divide file size in decimal megabytes by total elapsed seconds. Each link has its own scale.";
+    notes.querySelector(".feedback").remove();
+    notes.querySelector(".topologies").remove();
+  });
   await click("Profiles");
-  for (const [store, profiles] of [
-    ["File storage", ["local", "remote", "home", "nfs"]],
-    ["Object storage", ["local", "fiber", "remote", "local"]],
+
+  // A page per file size, plus the multi-file upload and ZIP download.
+  for (const [name, profile] of [
+    ["1 GB", "split-fiber"],
+    ["100 MB", "local"],
+    ["10 MB", "home"],
+    ["1 MB", "mobile"],
+    ["24 files", "split-remote"],
   ]) {
-    await click(store);
-    for (const [i, mb] of ["1 GB", "100 MB", "10 MB", "1 MB"].entries()) {
-      await page.getByLabel("Network profile").selectOption(profiles[i]);
-      await click(mb);
-      await capture(store + " · " + mb);
-    }
+    await click(name);
+    await page.getByLabel("Network profile").selectOption(profile);
+    await capture("Drive · " + name);
   }
-  await go("office");
-  await capture("Office · Quick edit");
-  await go("realtime");
-  await capture("Realtime · Slow readers");
-  await click("Throughput");
-  await capture("Realtime · Single reader");
-  await go("api");
-  await capture("API · Operations per second");
-  await click("p99");
-  await capture("API · Tail latency");
-  await click("Storage");
-  await click("Ops/s");
-  await capture("API · Storage");
-  await go("capacity");
-  await capture("Capacity · Planning scenario");
+  if (!driveOnly) {
+    await go("transfers");
+    // Show all 36 file size and link combinations. The highlighted rows
+    // provide one before/after example per size and storage experiment.
+    await click("Profiles");
+    for (const [store, profiles] of [
+      ["File storage", ["local", "remote", "home", "nfs"]],
+      ["Object storage", ["local", "fiber", "remote", "local"]],
+    ]) {
+      await click(store);
+      for (const [i, mb] of ["1 GB", "100 MB", "10 MB", "1 MB"].entries()) {
+        await page.getByLabel("Network profile").selectOption(profiles[i]);
+        await click(mb);
+        await capture(store + " · " + mb);
+      }
+    }
+    await go("office");
+    await capture("Office · Quick edit");
+    await go("realtime");
+    await capture("Realtime · Slow readers");
+    await click("Throughput");
+    await capture("Realtime · Single reader");
+    await go("api");
+    await capture("API · Operations per second");
+    await click("p99");
+    await capture("API · Tail latency");
+    await click("Storage");
+    await click("Ops/s");
+    await capture("API · Storage");
+    await go("capacity");
+    await capture("Capacity · Planning scenario");
+  }
   if (errors.length) throw new Error(errors.join("\n"));
   await page.evaluate(() => {
     const sheets = window.sheets;

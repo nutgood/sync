@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     ArrowLeftRight,
+    HardDrive,
     FileText,
     Radio,
     Activity,
@@ -19,19 +20,23 @@
   import "./performance.css";
 
   const tabs = [
-    { name: "Transfers", icon: ArrowLeftRight, key: "transfers" },
+    { name: "Drive", icon: ArrowLeftRight, key: "drive" },
+    { name: "Storage", icon: HardDrive, key: "transfers" },
     { name: "Office", icon: FileText, key: "office" },
     { name: "Realtime", icon: Radio, key: "realtime" },
     { name: "API", icon: Activity, key: "api" },
     { name: "Capacity", icon: Database, key: "capacity" },
   ];
-  const tabName = () => tabs.find((t) => t.key === location.hash.slice(1))?.key ?? "transfers";
+  const tabName = () => tabs.find((t) => t.key === location.hash.slice(1))?.key ?? "drive";
   let selection = $state(tabName());
   let dark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   let objects = $state(false);
+  let selectionSize = $state(1000);
   let throughput = $state(false);
   let file: Source = $derived.by(() => {
     switch (selection) {
+      case "drive":
+        return selectionSize ? "streaming" : "selections";
       case "office":
         return "office-saves";
       case "realtime":
@@ -88,7 +93,9 @@
   </header>
 
   <main class="shell">
-    {#if selection === "transfers"}
+    {#if selection === "drive"}
+      <Transfers drive bind:mb={selectionSize} />
+    {:else if selection === "transfers"}
       <Transfers bind:objects />
     {:else if selection === "office"}
       <Documents />
