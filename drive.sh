@@ -70,9 +70,9 @@ ensure_wasm_cc() {
 }
 
 ensure_wasm() {
-    local tool=$1 version
+    local tool=$1 sqlite=${2:-1} version
     check_node
-    ensure_wasm_cc
+    if [[ $sqlite == 1 ]]; then ensure_wasm_cc; fi
     if ! compgen -G "$(rustc --print target-libdir --target "$wasm")/libstd-*.rlib" >/dev/null; then
         command -v rustup >/dev/null || die "Install the Rust standard library for $wasm."
         rustup target add "$wasm"
@@ -96,7 +96,7 @@ test_wasm() {
 }
 
 build_sdk() {
-    ensure_wasm wasm-bindgen
+    ensure_wasm wasm-bindgen "${SYNC_WASM_SQLITE:-1}"
     ./crates/fsync-web/build.sh
     (
         cd drive
