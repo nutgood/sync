@@ -241,8 +241,7 @@ impl H {
         Self::start_with(TestOptions::default()).await
     }
 
-    /// Independent listeners, pools and clients against one disposable store.
-    pub async fn cluster_pair() -> (H, H) {
+    pub fn cluster_options() -> TestOptions {
         use fsync_server::{Config, DatabaseConfig, blob::S3Config};
         let mut s3 = None;
         S3Config::apply_env(&mut s3, |name| {
@@ -250,10 +249,17 @@ impl H {
             std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
         })
         .unwrap();
-        let opts = TestOptions {
+        let s3 = s3.expect("set FSYNC_TEST_S3_BUCKET and credentials");
+        assert!(
+            std::env::var("FSYNC_TEST_S3_PREFIX")
+                .is_ok_and(|v| !v.trim_matches('/').trim().is_empty())
+                && !s3.prefix.is_empty(),
+            "supply a disposable FSYNC_TEST_S3_PREFIX"
+        );
+        TestOptions {
             config: Some(Config {
                 cluster: true,
-                s3: Some(s3.expect("set FSYNC_TEST_S3_BUCKET and credentials")),
+                s3: Some(s3),
                 database: DatabaseConfig {
                     url_file: Some(
                         std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
@@ -266,7 +272,12 @@ impl H {
                 ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    /// Independent listeners, pools and clients against one disposable store.
+    pub async fn cluster_pair() -> (H, H) {
+        let opts = Self::cluster_options();
         (H::start_with(opts.clone()).await, H::start_with(opts).await)
     }
 

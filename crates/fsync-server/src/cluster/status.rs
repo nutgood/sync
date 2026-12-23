@@ -29,6 +29,7 @@ pub struct ReplicaSample {
     pub relay_gap_ms: u64,
     pub live_dropped: u64,
     pub database: Option<DatabaseActivity>,
+    pub uploads: Option<crate::http::storage::UploadActivity>,
 }
 
 impl AppState {
@@ -44,6 +45,7 @@ impl AppState {
             relay_gap_ms: c.relay_gap_ms.load(Relaxed),
             live_dropped: c.live_dropped.load(Relaxed),
             database: self.meta.postgres().map(|db| db.activity()),
+            uploads: Some(self.uploads.activity()),
         }
     }
 

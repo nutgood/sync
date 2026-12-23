@@ -17,7 +17,9 @@ Drive and the standalone server both read these variables. The standalone server
 
 A request reserves its declared `Content-Length`, up to the size of its storage reservation, before the server reads the body. Without a declared length it reserves the whole remaining storage reservation. The space becomes available again after the scratch file is removed, including when the client disconnects.
 
-An upload over a limit waits up to five seconds for space. The server then answers with a `Retry-After` header:
+Open **Instance** in the admin console and expand the server to see active requests, scratch bytes reserved, waiting requests, rejected bodies still being read and the total declined since startup. These are local to each server.
+
+An upload over a limit waits up to five seconds for space. A full waiting queue fails immediately. The first two responses below include `Retry-After`.
 
 | Response | Reason |
 | --- | --- |
@@ -25,6 +27,6 @@ An upload over a limit waits up to five seconds for space. The server then answe
 | 503 `unavailable` | The process is at capacity, the disk is full or the upload stalled. |
 | 413 `batch_too_large` | The request can never fit in the configured spool size. Send fewer chunks, or declare the length. |
 
-The bundled clients keep pending files and retry the first two automatically. Other clients should create a new storage reservation before each retry, because the server releases the unused reservation of a signed request that it turns away.
+The bundled clients keep pending files and retry the first two automatically. Start each retry with a new storage reservation. To return unused quota promptly, the server can spend up to five more seconds reading and authenticating a declined body with a declared length up to 64 MiB. This uses a bounded waiting slot and no scratch disk. An incomplete, oversized or unsigned request cannot authorize a release. In that case unused quota returns when the reservation expires. Clients may see a connection reset if the response arrives before they finish sending the body.
 
-Repeated 503 responses with free disk space suggest slow file or object storage: each upload keeps its scratch file until its chunks are stored. Check storage latency before raising the limits.
+Repeated 503 responses with free disk space suggest slow file or object storage. Each upload keeps its scratch file until its chunks are stored. Check storage latency before raising the limits.

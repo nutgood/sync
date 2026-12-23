@@ -49,7 +49,22 @@ struct State {
     bytes: u64,
     uploads: usize,
     waiting: usize,
+    draining: usize,
+    declined: u64,
     accounts: HashMap<[u8; 32], Usage>,
+}
+
+/// No account or request identifiers are exposed in process diagnostics.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UploadActivity {
+    pub bytes: u64,
+    pub capacity: u64,
+    pub active: usize,
+    pub limit: usize,
+    pub waiting: usize,
+    pub draining: usize,
+    pub declined: u64,
 }
 
 #[derive(Default)]
@@ -143,15 +158,19 @@ impl Drop for Permit {
 }
 
 /// A place in the bounded queue, also given up on disconnect.
-struct Waiting<'a> {
+pub(super) struct Waiting<'a> {
     shared: &'a Shared,
     account: [u8; 32],
+    draining: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut state = self.shared.state();
         state.waiting -= 1;
+        if self.draining {
+            state.draining -= 1;
+        }
         state.update(&self.account, |u| u.waiting -= 1);
     }
 }
@@ -176,6 +195,25 @@ impl Uploads {
         (state.bytes, state.uploads)
     }
 
+    pub fn activity(&self) -> UploadActivity {
+        let state = self.0.state();
+        UploadActivity {
+            bytes: state.bytes,
+            capacity: self.0.limits.bytes,
+            active: state.uploads,
+            limit: self.0.limits.uploads,
+            waiting: state.waiting - state.draining,
+            draining: state.draining,
+            declined: state.declined,
+        }
+    }
+
+    /// Reuse a bounded queue slot for a best-effort discard. A saturated
+    /// queue cannot create another unbounded set of request-body readers.
+    pub(super) fn decline(&self, account: [u8; 32]) -> Option<Waiting<'_>> {
+        self.queue(account, true)
+    }
+
     fn try_admit(&self, account: [u8; 32], bytes: u64) -> Result<Permit, Full> {
         self.0
             .state()
@@ -188,18 +226,25 @@ impl Uploads {
             })
     }
 
-    fn queue(&self, account: [u8; 32]) -> Option<Waiting<'_>> {
+    fn queue(&self, account: [u8; 32], draining: bool) -> Option<Waiting<'_>> {
         let mut state = self.0.state();
         let limits = &self.0.limits;
+        if draining {
+            state.declined = state.declined.saturating_add(1);
+        }
         let own = state.accounts.get(&account).map_or(0, |u| u.waiting);
         if state.waiting >= limits.uploads || own >= limits.per_account {
             return None;
         }
         state.waiting += 1;
+        if draining {
+            state.draining += 1;
+        }
         state.accounts.entry(account).or_default().waiting += 1;
         Some(Waiting {
             shared: &self.0,
             account,
+            draining,
         })
     }
 
@@ -218,7 +263,7 @@ impl Uploads {
             Ok(permit) => return Ok(permit),
             Err(full) => full,
         };
-        let Some(_place) = self.queue(account) else {
+        let Some(_place) = self.queue(account, false) else {
             return Err(full.into());
         };
         let deadline = Instant::now() + MAX_WAIT;
@@ -492,6 +537,28 @@ mod tests {
         let state = u.0.state();
         assert_eq!((state.waiting, state.uploads, state.bytes), (0, 0, 0));
         assert!(state.accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn declined_uploads_cannot_bypass_the_queue_limit() {
+        let u = uploads(2, 1);
+        let _active = u.admit(A, MIB).await.unwrap();
+        let discard = u.decline(A).unwrap();
+        assert!(u.decline(A).is_none());
+        let mut waiting = Box::pin(u.admit(B, 64 * MIB));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(u.decline([3; 32]).is_none());
+        let a = u.activity();
+        assert_eq!((a.waiting, a.draining, a.declined), (1, 1, 3));
+        assert_eq!(
+            (a.active, a.limit, a.bytes, a.capacity),
+            (1, 2, MIB, 64 * MIB)
+        );
+        drop(discard);
+        drop(waiting);
+        let a = u.activity();
+        assert_eq!((a.waiting, a.draining, a.declined), (0, 0, 3));
+        assert!(u.decline(B).is_some());
     }
 
     #[tokio::test]

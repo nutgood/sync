@@ -177,6 +177,44 @@ async fn a_stalled_body_times_out() {
     assert_eq!((usage(&h), scratch(&h)), ((0, 0), 0));
 }
 
+/// Saturating one pod's scratch space must not block another pod. The
+/// rejected request holds its queue spot at most five more seconds and
+/// an incomplete body is never allowed to release a storage reservation.
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn admission_is_local_across_replicas() {
+    let mut opts = H::cluster_options();
+    opts.config.as_mut().unwrap().uploads.max_concurrent = 1;
+    let h = H::start_with(opts.clone()).await;
+    let other = H::start_with(opts).await;
+    let (_, s, space) = user(&h, "owner@example.org").await;
+    let hold = stalled(&h, &s, &space, 2_000).await;
+    let rid = reserve(&h, &s, &space, 3_000).await;
+    let target = format!("/v1/spaces/{}/chunks?reservation={rid}", sp(&space));
+    let blocked = SlowPut::start(&h, &s, &target, upload_body(&[&chunk(5, 3_000).0]), 500).await;
+    let activity = || h.srv.server().state().activity().uploads.unwrap();
+    until("the second body queues", || activity().waiting == 1).await;
+    let (c, id) = chunk(2, MIB);
+    let result = upload(&other, &s, &space, &[&c]).await;
+    assert_eq!(result["staged"], json!([hex::encode(id)]));
+    assert_eq!(usage(&other), (0, 0));
+    assert_eq!(usage(&h), (2_000, 1));
+    until("the second body is declined", || activity().draining == 1).await;
+    assert_eq!(activity().declined, 1);
+    let (status, _) = tokio::time::timeout(Duration::from_secs(8), blocked.response())
+        .await
+        .unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(activity().draining, 0);
+    assert_eq!(me_usage(&other, &s).await["account"]["reserved"], 5_000);
+    assert_eq!(hold.rest().await.0, 200);
+    assert_eq!(me_usage(&other, &s).await["account"]["reserved"], 3_000);
+    let res = put_raw(&other, &s, &space, &rid, upload_body(&[&chunk(5, 3_000).0])).await;
+    res.ok();
+    assert_eq!(me_usage(&h, &s).await["account"]["reserved"], 0);
+    assert_eq!((usage(&h), scratch(&h)), ((0, 0), 0));
+}
+
 /// The reference client's window for several spaces and devices at once.
 #[tokio::test]
 async fn default_limits_admit_parallel_clients() {

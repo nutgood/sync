@@ -5,7 +5,7 @@ mod files;
 mod spool;
 mod upload;
 
-pub use spool::Uploads;
+pub use spool::{UploadActivity, Uploads};
 pub use upload::{MAX_CHUNK_BYTES, MAX_ITEMS, Step, UploadParser, body_cap};
 
 use axum::Router;
@@ -320,18 +320,28 @@ async fn decline(
     error: ApiError,
 ) -> ApiError {
     const MAX_DISCARD: u64 = 64 << 20;
+    let Some(_slot) = st.uploads.decline(sctx.writer) else {
+        return error;
+    };
     if body.length().is_none_or(|len| len > MAX_DISCARD) {
         return error;
     }
-    let mut hash = BodyHasher::new();
-    loop {
-        match body.next().await {
-            Ok(Some(frame)) => hash.update(&frame),
-            Ok(None) => break,
-            Err(e) => return e,
+    // Give a rejected upload a short total deadline, independent of the
+    // (resetting) idle timer. Without the full signed body the reservation
+    // must be left alone until it expires.
+    let discard = async {
+        let mut hash = BodyHasher::new();
+        while let Some(frame) = body.next().await? {
+            hash.update(&frame);
         }
-    }
-    if let Err(e) = pending.finish(&hash.finalize()) {
+        Ok::<_, ApiError>(hash.finalize())
+    };
+    let hash = match tokio::time::timeout(std::time::Duration::from_secs(5), discard).await {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(e)) => return e,
+        Err(_) => return error,
+    };
+    if let Err(e) = pending.finish(&hash) {
         return e;
     }
     match release(st, sctx).await {
