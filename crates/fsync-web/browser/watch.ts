@@ -1,4 +1,4 @@
-import type { Change } from "./wire";
+import type { Change } from "./wire.js";
 
 export type WatchOptions = {
   signal?: AbortSignal;

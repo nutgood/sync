@@ -1,5 +1,5 @@
-import { holdTab } from "./lease";
-import { replicaName, type DeviceConfig } from "./wire";
+import { holdTab } from "./lease.js";
+import { replicaName, type DeviceConfig } from "./wire.js";
 
 export async function launch(config: DeviceConfig) {
   // Password-protected replicas get an independent unlock every time.

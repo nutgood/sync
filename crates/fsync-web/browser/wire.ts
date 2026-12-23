@@ -1,5 +1,5 @@
 // Private typed messages between a browser application and its replica.
-import type { Transfers } from "./meter";
+import type { Transfers } from "./meter.js";
 
 export type DeviceConfig = {
   origin: string;
@@ -33,7 +33,7 @@ export type Action = { op: string } & Record<string, unknown>;
 export type Call = {
   id: number; action: Action; files?: Blob[] | Blob; sink?: MessagePort;
 };
-export type ToWorker = { init: DeviceConfig; lease?: string } | Call | { cancel: number } | { close: true };
+export type ToWorker = { init: DeviceConfig; wasm: string; lease?: string } | Call | { cancel: number } | { close: true };
 export type Failure = { name: string; message: string };
 export type FromWorker =
   | { id: number; result: Result<unknown> }

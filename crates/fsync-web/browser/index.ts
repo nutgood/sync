@@ -1,17 +1,17 @@
 /** Sync's browser client. Pass File/Blob handles directly, including for batches. */
-import { connect, type Options, type TransferOptions, type Invoke } from "./connection";
-import { Watches, type WatchOptions } from "./watch";
-import { sqlite } from "./sqlite";
-import type { DatabasePin } from "./sqlite-types";
-import { smallFileLimit, smallReadBudget, smallReadWindow } from "./selection";
-import type { Action, Result, Receipt, Status, WriteId } from "./wire";
+import { connect, type Options, type TransferOptions, type Invoke } from "./connection.js";
+import { Watches, type WatchOptions } from "./watch.js";
+import { sqlite } from "./sqlite.js";
+import type { DatabasePin } from "./sqlite-types.js";
+import { smallFileLimit, smallReadBudget, smallReadWindow } from "./selection.js";
+import type { Action, Result, Receipt, Status, WriteId } from "./wire.js";
 
-export type { Database, SqlParameter, SqlQuery, SqlValue } from "./sqlite";
-export type { Schema, Descriptor, Snapshot, Rule, Merge } from "./sqlite-types";
-export type { WatchOptions } from "./watch";
-export type { Options, TransferOptions } from "./connection";
-export type { Change, Receipt, Status, WriteId } from "./wire";
-export type { Transfers } from "./meter";
+export type { Database, SqlParameter, SqlQuery, SqlValue } from "./sqlite.js";
+export type { Schema, Descriptor, Snapshot, Rule, Merge } from "./sqlite-types.js";
+export type { WatchOptions } from "./watch.js";
+export type { Options, TransferOptions } from "./connection.js";
+export type { Change, Receipt, Status, WriteId } from "./wire.js";
+export type { Transfers } from "./meter.js";
 
 export type Phase =
   | { phase: "newDevice" | "removed" }

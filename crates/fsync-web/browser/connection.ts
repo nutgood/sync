@@ -1,9 +1,13 @@
-import { launch } from "./tabs";
-import { compileModule, Helpers } from "./helpers";
-import { apiOrigin } from "./origin";
-import { passwordKey } from "./password";
-import type { Transfers } from "./meter";
-import type { Action, Call, Change, DeviceConfig, Failure, FromWorker, Result, ToWorker } from "./wire";
+import { launch } from "./tabs.js";
+import { compileModule, Helpers } from "./helpers.js";
+import { apiOrigin } from "./origin.js";
+import { passwordKey } from "./password.js";
+import type { Transfers } from "./meter.js";
+import type { Action, Call, Change, DeviceConfig, Failure, FromWorker, Result, ToWorker } from "./wire.js";
+
+// A bundler may rename the worker and Wasm independently. Pass the final
+// module URL from the entry point so the worker sees the deployment prefix.
+const moduleUrl = new URL("./wasm/sync_bg.wasm", import.meta.url);
 
 export type Options = Omit<DeviceConfig, "password"> & {
   /** Optional local protection. Only a non-extractable key goes to the worker. */
@@ -60,7 +64,7 @@ export async function connect(options: Options) {
     }
     if (!pool) {
       pool = new Helpers(
-        () => compileModule(new URL("./wasm/sync_bg.wasm", import.meta.url)),
+        () => compileModule(moduleUrl),
         () => new Worker(new URL("./transfer.worker.ts", import.meta.url), {type: "module", name: "Sync transfer"}),
       );
       helpers.set(id, pool);
@@ -126,7 +130,7 @@ export async function connect(options: Options) {
     }).finally(() => signal?.removeEventListener("abort", abort));
   }
   try {
-    await request(0, {init: config, lease});
+    await request(0, {init: config, lease, wasm: moduleUrl.href});
   } catch (error) {
     stop(error as Error);
     throw error;

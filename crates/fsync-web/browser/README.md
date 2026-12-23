@@ -1,0 +1,49 @@
+# Sync browser SDK
+
+This package runs the Rust Sync client in a browser worker. It includes
+the worker scripts, WebAssembly module, JavaScript and TypeScript declarations.
+It has no runtime npm dependencies.
+
+For Vite, install the local package archive and import `openSync` from
+`"@fsync/browser"`. For a static site, copy the entire directory to `/sync/`
+and import from `"/sync/index.js"`. Keep all assets on the app origin.
+Serve WebAssembly as `application/wasm`. Use HTTPS or a loopback development
+origin. No Drive service is required.
+
+Register the app's origin and client ID on your Sync server. Provide your
+application's identity and sign-in token callback when opening the replica.
+
+```js
+import { openSync } from "@fsync/browser";
+
+const sync = await openSync({
+  origin: "https://sync.example.com",
+  clientId: "music-web",
+  namespace: "org.example.music",
+  account: signedInUser.id,
+  label: "Music on this browser",
+  getToken: fresh => session.getToken(fresh),
+});
+
+const state = await sync.begin();
+if (state.phase === "ready") {
+  const space = await sync.space("Library");
+  await space.put("/music/live.flac", file);
+  await space.flush();
+  await space.readTo("/music/live.flac", await output.createWritable());
+}
+```
+
+The app supplies the signed-in account, session, file and output handle.
+On first use, handle recovery setup or approve this device from another
+client before opening a space. Never log recovery or sign-in material.
+Keep the account, namespace, client ID and origin stable across reloads.
+
+`put` completes at the durable local save. `flush` additionally waits for
+the space's writes on the server. Keep the client open for background
+sync and call `await sync.close()` when finished. For a selection, use
+`putMany` and `readManyTo`. A download closes its writable stream on success.
+
+See `docs/impl/transfers.md` in the Sync source tree for enrollment,
+progress, offline use, immutable blobs, SQLite and native apps.
+The file-only build omits SQLite. Review `LICENSE.md` before distribution.

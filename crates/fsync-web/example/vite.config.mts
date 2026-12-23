@@ -1,22 +1,10 @@
-import { cpSync } from "node:fs";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Keep Sync external to this app. Serve the same ready-to-use ES module
-// and workers that a consumer would copy into their own static directory.
+// Resolve the locally built package exactly as a consumer would after
+// npm install. Rebundling changes worker and Wasm names independently.
 export default {
-  build: {
-    target: "es2022", assetsInlineLimit: 0,
-    rolldownOptions: {
-      external: ["@fsync/browser"],
-      output: {paths: {"@fsync/browser": "/assets/index.js"}},
-    },
+  resolve: {
+    alias: {"@fsync/browser": fileURLToPath(new URL("../dist/index.js", import.meta.url))},
   },
-  plugins: [{
-    name: "example-sdk",
-    writeBundle(output: {dir: string}) {
-      const source = fileURLToPath(new URL("../dist/", import.meta.url));
-      cpSync(source, resolve(output.dir, "assets"), {recursive: true});
-    },
-  }],
+  build: {target: "es2022"},
 };

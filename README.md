@@ -77,6 +77,8 @@ The same client handles application blobs, offline edits and SQLite changes.
 
 Run `./drive.sh build-sdk` to produce a static browser module with workers,
 WebAssembly and TypeScript declarations under `crates/fsync-web/dist/`.
+Serve it as-is or use `npm pack ./crates/fsync-web/dist` to install
+`@fsync/browser` locally in a Vite app.
 The [file example](crates/fsync-web/example/files.ts) and
 [SQLite example](crates/fsync-web/example/library.ts) import only the public module.
 The [native example](crates/fsync-e2e/examples/transfers.rs) creates two temporary

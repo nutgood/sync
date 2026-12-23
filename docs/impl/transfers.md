@@ -28,13 +28,28 @@ From the workspace root, build the public ES module and TypeScript declarations.
 # For a scalar Wasm build, add SYNC_WASM_SIMD=0
 ```
 
-Copy the **whole** `crates/fsync-web/dist/` directory to a directory such as
-`/sync/` on the application origin. Serve the files together, including the
-worker scripts and `.wasm` with MIME type `application/wasm`. Keep `index.js`
-revalidatable, and retain previously referenced assets while old tabs are
-open. Workers resolve their URLs relative to the module. The example uses
-[an import alias](../../crates/fsync-web/example/vite.config.mts) for this
-directory. No package registry or Drive UI is required at runtime.
+For a Vite or Svelte app, pack the directory and install the resulting
+archive in your project. The package has no runtime npm dependencies.
+
+```sh
+mkdir -p dist
+npm pack ./crates/fsync-web/dist --pack-destination dist --offline
+# In the application directory, use the path to the generated archive.
+npm install /path/to/fsync-browser-0.1.0.tgz
+```
+
+Import `{ openSync }` from `"@fsync/browser"` and call it in the browser.
+The [example](../../crates/fsync-web/example/vite.config.mts) resolves
+that import to the local build. Vite can rename the workers and module,
+including when the app lives under a path prefix. Keep all four assets
+on the application origin. Use the static option if your bundler cannot
+resolve `new URL(..., import.meta.url)` assets.
+
+For a static site, copy the **whole** `crates/fsync-web/dist/` directory
+to `/sync/` and use the import below. Keep `index.js` revalidatable,
+and retain previously referenced assets while old tabs are open.
+Serve `.wasm` as `application/wasm` in either deployment. Use a secure
+context such as HTTPS or a loopback development origin.
 
 [Register the application's origin and client ID](../browser-apps.md#add-a-first-party-browser-app)
 on Sync. Use a fixed API origin and allow the application's workers, Wasm,

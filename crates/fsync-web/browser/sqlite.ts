@@ -1,5 +1,5 @@
-import type { Invoke } from "./connection";
-import type { Changes, Opened, Query, Requests, Schema, Snapshot } from "./sqlite-types";
+import type { Invoke } from "./connection.js";
+import type { Changes, Opened, Query, Requests, Schema, Snapshot } from "./sqlite-types.js";
 
 /** Large integers come back as bigint. BLOBs are complete, unshared
  * byte arrays, ready for file streams and Web Crypto without a copy. */

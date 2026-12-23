@@ -9,7 +9,6 @@ import { changesDatabase, executeSql } from "./sqlite-worker";
 import { Verifiers } from "./verify";
 import { replicaName, type Call, type DeviceConfig, type FromWorker, type Result } from "./wire";
 
-const compile = () => compileModule(new URL("./wasm/sync_bg.wasm", import.meta.url));
 const peers = new Set<Peer>();
 let engine: BrowserClient;
 let host: ReturnType<typeof installHost>;
@@ -42,9 +41,9 @@ async function token(fresh: boolean) {
   return null;
 }
 
-async function initialize(peer: Peer, config: DeviceConfig) {
+async function initialize(peer: Peer, config: DeviceConfig, wasm: string) {
   const {origin, namespace, clientId, label, account, password} = config;
-  initSync({module: await compile()});
+  initSync({module: await compileModule(new URL(wasm))});
   const {Replica} = storage("sync", origin);
   const instance = JSON.stringify([origin, namespace, clientId]);
   const user = "oidc:" + account;
@@ -231,7 +230,7 @@ listen(peer => {
         if (initialized && name !== identity) throw new Error("Different Sync replica.");
         peer.watch(data.lease);
         identity = name;
-        initialized ??= initialize(peer, data.init);
+        initialized ??= initialize(peer, data.init, data.wasm);
         void initialized.then(() => {
           if (!peers.has(peer)) return;
           peer.session = engine.session();

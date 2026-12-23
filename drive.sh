@@ -103,7 +103,6 @@ build_sdk() {
         ensure_packages
         npm run build:sdk
     )
-    cp LICENSE.md crates/fsync-web/dist/
     printf 'Browser SDK built in crates/fsync-web/dist/\n'
 }
 
