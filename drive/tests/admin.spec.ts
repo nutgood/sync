@@ -63,7 +63,7 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     expect(status.status()).toBe(200);
     const {nodes}=await status.json();
     expect(nodes).toHaveLength(1);
-    expect(nodes[0]).toMatchObject({id:0,local:true,ageMs:0,sample:{database:null,connections:0}});
+    expect(nodes[0]).toMatchObject({id:0,local:true,ageMs:0,sample:{database:null,connections:0,uploads:{bytes:0,active:0,capacity:2**31,waiting:0,draining:0,declined:0}}});
     expect(JSON.stringify(nodes)).not.toContain(drive.data);
     const storage=await request.get(api+"/storage",{headers});
     expect(storage.headers()["cache-control"]).toBe("no-store");
@@ -76,6 +76,9 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     await admin(page,drive,key);
     await page.getByRole("navigation").getByRole("link",{name:"Instance"}).click();
     await expect(page.getByText(/^SQLite 3\./)).toBeVisible();
+    const activity=page.getByRole("region",{name:"Server activity"});
+    await activity.locator("summary").click();
+    await expect(activity.getByText("0 B / 2 GiB")).toBeVisible();
     const bar=page.getByRole("progressbar",{name:"Space available to Drive"});
     await expect(bar).toBeVisible();
     await page.route("**/admin/api/storage",route=>route.fulfill({json:{at:Date.now(),database:null,volume:sample.volume}}),{times:1});

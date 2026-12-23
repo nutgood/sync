@@ -185,8 +185,11 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
             await expect(region.getByText("API + workers", {exact:true})).toHaveCount(1);
             await region.locator("summary").first().click();
             await expect(region.getByText("Mean checkout").first()).toBeVisible();
+            await expect(region.getByText("Upload capacity").first()).toBeVisible();
+            await expect(region.getByText("0 B / 2 GiB").first()).toBeVisible();
             await screenshot(panel,"admin-replicas");
             await panel.setViewportSize({width:390,height:844});
+            expect(await panel.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
             await region.locator("summary").first().click();
             await button(panel,"Check now").click();
             await expect(button(panel,"Check now")).toBeEnabled();

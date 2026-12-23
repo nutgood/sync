@@ -50,6 +50,10 @@ export interface Host {
 export interface ReplicaActivity {
   name:string|null; uptimeSecs:number; connections:number; reconnects:number;
   relayPolls:number; relayRecords:number; relayGapMs:number; liveDropped:number;
+  uploads?:{
+    bytes:number; capacity:number; active:number; limit:number;
+    waiting:number; draining:number; declined:number;
+  }|null;
   database:{
     open:number; idle:number; capacity:number; attempts:number; commits:number; conflicts:number;
     failures:number; retries:number; waitUs:number; writeUs:number; checkouts:number;

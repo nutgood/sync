@@ -112,7 +112,7 @@
   </section>
   {/if}
 </div>
-{#if !host.cluster && host.pool}<Replicas {api} {summary}/>{/if}
+{#if !host.cluster}<Replicas {api} {summary}/>{/if}
 <section class="op-panel browsers" aria-label="Browser apps">
   <div class="op-panel-head"><h2><AppWindow size={19}/>Browser apps</h2><span>{host.apps.length} trusted {host.apps.length===1?"origin":"origins"}</span></div>
   {#each host.apps as app (app.clientId)}

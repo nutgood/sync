@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Activity, ChevronDown, RadioTower, RefreshCw, Server, Workflow } from "@lucide/svelte";
   import { count, type AdminApi, type ReplicaActivity, type ReplicasSample, type Summary } from "./api";
+  import { binarySize } from "../common";
   import Button from "../ui/Button.svelte";
 
   let {api,summary}:{api:AdminApi;summary:Summary}=$props();
@@ -41,7 +42,7 @@
 </script>
 
 {#snippet metrics(a:ReplicaActivity)}
-  <div class="metrics" class:cluster>
+  <div class={["metrics",{cluster}]}>
     {#if a.database}
       {const pg=$derived(a.database)}
       <div><h3>Database writes</h3>
@@ -75,6 +76,19 @@
         <div><dt>Reconnects</dt><dd>{count(a.reconnects)}</dd></div>
       </dl></div>
     {/if}
+    {#if a.uploads}
+      {const u=$derived(a.uploads)}
+      <div class="uploads">
+        <h3>Upload capacity</h3>
+        <dl>
+          <div><dt>Active / limit</dt><dd>{count(u.active)} / {count(u.limit)}</dd></div>
+          <div><dt>Scratch space</dt><dd>{binarySize(u.bytes)} / {binarySize(u.capacity)}</dd></div>
+          <div><dt>Waiting</dt><dd>{count(u.waiting)}</dd></div>
+          <div><dt>Draining</dt><dd>{count(u.draining)}</dd></div>
+          <div><dt>Declined</dt><dd>{count(u.declined)}</dd></div>
+        </dl>
+      </div>
+    {/if}
     {#if a.database && Object.keys(a.database.conflictsByTable).length}
       <div class="hot">
         <span>Conflicts by table</span>
@@ -83,13 +97,13 @@
         {/each}
       </div>
     {/if}
-    <p>Totals and averages cover this process’s uptime. Mean retry wait includes queued attempts only.</p>
+    <p>Totals and averages cover this process’s uptime. {#if a.database}Mean retry wait includes queued attempts only. {/if}Scratch space shows bytes reserved by uploads.</p>
   </div>
 {/snippet}
 
-<section class="op-panel processes" aria-label={cluster?"API replicas":"Database activity"}>
+<section class="op-panel processes" aria-label={cluster?"API replicas":"Server activity"}>
   <div class="op-panel-head">
-    <h2>{#if cluster}<Workflow size={19}/>API replicas{:else}<Activity size={19}/>Database activity{/if}</h2>
+    <h2>{#if cluster}<Workflow size={19}/>API replicas{:else}<Activity size={19}/>Server activity{/if}</h2>
     <div class="tools">
       {#if sample}<span>As of {new Date(sample.at).toLocaleTimeString()}</span>{/if}
       <Button icon={RefreshCw} class="small" disabled={pending} onclick={()=>revision++}>{pending?"Checking…":"Check now"}</Button>
@@ -118,12 +132,12 @@
           <span class="node">
             <strong><bdi>{label}</bdi></strong>
             {#if cluster}<small>Session {node.id}{node.local?" · Served this check":""}</small>
-            {:else}<small>PostgreSQL</small>{/if}
+            {:else}<small>{summary.host.backend}</small>{/if}
           </span>
           <span class="role">{node.leader?"API + workers":"API"}</span>
           <span class="stat"><small>Uptime</small>{a?duration(a.uptimeSecs):"—"}</span>
           <span class="stat"><small>Live sockets</small>{a?count(a.connections):"—"}</span>
-          <span class="stat pool"><small>Pool in use</small>{a?.database?count(a.database.open-a.database.idle)+" / "+a.database.capacity:"—"}</span>
+          <span class="stat pool">{#if a?.database}<small>Pool in use</small>{count(a.database.open-a.database.idle)} / {a.database.capacity}{:else}<small>Uploads</small>{a?.uploads?count(a.uploads.active):"—"}{/if}</span>
           {#if cluster}
             <span class={["op-status",{good:!!fresh(node),warn:!fresh(node)}]}>
               {node.ageMs===null||!a?"Awaiting data":!fresh(node)?"Delayed":node.ageMs<1000?"Current":duration(Math.floor(node.ageMs/1000))+" ago"}
@@ -164,7 +178,10 @@
   dl div{display:flex;gap:9px;justify-content:space-between;flex-wrap:wrap}
   div>dt{color:var(--muted)}
   dd{margin:0;font-weight:570}
-  .metrics p,.hot{grid-column:1/-1}
+  .metrics p,.hot,.uploads{grid-column:1/-1}
+  .uploads dl{grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:15px}
+  .uploads dl div{flex-direction:column;gap:4px}
+  .uploads dd{overflow-wrap:anywhere}
   .metrics p{line-height:1.5}
   code{overflow-wrap:anywhere;color:var(--ink);padding:3px 6px;border-radius:4px;background:#f0f4fb}
   @media(max-width:1120px){.glyph{display:none}.metrics,.metrics.cluster{grid-template-columns:repeat(2,minmax(0,1fr))}}
