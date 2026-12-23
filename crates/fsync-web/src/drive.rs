@@ -874,7 +874,7 @@ impl Drive {
                 let target = self
                     .node(space, parent)
                     .await?
-                    .create_file(&name, data, opts)
+                    .create_file_streaming(&name, data, opts)
                     .await?;
                 return Ok(json!(target.id()));
             }

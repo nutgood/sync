@@ -236,6 +236,29 @@ impl Node {
         data: PutSource,
         opts: PutOptions,
     ) -> Result<Node, Error> {
+        self.create_file_inner(name, data, opts, false).await
+    }
+
+    /// Like [`Node::create_file`], but lets a running online client stage
+    /// sealed chunks while reading the file. If the read fails or its name
+    /// is taken, no version is published. Unreferenced staged chunks are
+    /// reclaimed by the server. Local writes never wait for the upload.
+    pub async fn create_file_streaming(
+        &self,
+        name: &str,
+        data: PutSource,
+        opts: PutOptions,
+    ) -> Result<Node, Error> {
+        self.create_file_inner(name, data, opts, true).await
+    }
+
+    async fn create_file_inner(
+        &self,
+        name: &str,
+        data: PutSource,
+        opts: PutOptions,
+        stream: bool,
+    ) -> Result<Node, Error> {
         check_name(name)?;
         let parent = self.id;
         let cell = self.space.check_writable()?;
@@ -252,8 +275,15 @@ impl Node {
                 "an item with that name already exists".into(),
             ));
         }
-        let data = objects::prechunk(&self.space.inner, &cell, data, &opts).await?;
         let node = objects::new_node_id()?;
+        let data = objects::prechunk_file(
+            &self.space.inner,
+            &cell,
+            data,
+            &opts,
+            stream.then_some(node),
+        )
+        .await?;
         self.space
             .staged(format!("upload {name}"), async |inner, c, st| {
                 check_target(st, parent, name, None).await?;

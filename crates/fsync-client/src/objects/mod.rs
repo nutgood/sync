@@ -9,6 +9,7 @@
 
 pub(crate) mod cache;
 pub(crate) mod read;
+pub(crate) mod streaming;
 pub(crate) mod upload;
 
 use std::collections::{BTreeMap, HashMap};
@@ -100,13 +101,25 @@ pub(crate) async fn prechunk(
     data: PutSource,
     opts: &PutOptions,
 ) -> Result<Data, Error> {
+    prechunk_file(inner, cell, data, opts, None).await
+}
+
+pub(crate) async fn prechunk_file(
+    inner: &Inner,
+    cell: &SpaceCell,
+    data: PutSource,
+    opts: &PutOptions,
+    streaming_node: Option<NodeId>,
+) -> Result<Data, Error> {
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
     let e = view.state.current_epoch().ok_or(Error::KeyUnavailable)?;
     let keys = Deriver::new(inner)
         .epoch_keys(&cell.id, e)
         .ok_or(Error::KeyUnavailable)?;
     let media_type = media_type_of(opts);
-    let obj = chunk_source(inner, cell, &keys.dk, data, &media_type).await?;
+    let stream = streaming_node
+        .and_then(|n| streaming::Stream::start(inner, cell, e, keys.stk.node_tag(&n.0)));
+    let obj = chunk_stream(inner, cell, &keys.dk, data, &media_type, stream).await?;
     Ok(Data::Chunked(obj, keys.epoch))
 }
 
@@ -572,13 +585,25 @@ pub(crate) async fn chunk_source(
     data: PutSource,
     media_type: &str,
 ) -> Result<Chunked, Error> {
+    chunk_stream(inner, cell, dk, data, media_type, None).await
+}
+
+async fn chunk_stream(
+    inner: &Inner,
+    cell: &SpaceCell,
+    dk: &DedupKey,
+    data: PutSource,
+    media_type: &str,
+    stream: Option<streaming::Stream>,
+) -> Result<Chunked, Error> {
     let mut sink = ChunkSink::new(inner, cell, dk)?;
+    sink.stream = stream;
     match data {
         PutSource::Bytes(b) => sink.write(&b).await?,
         #[cfg(target_arch = "wasm32")]
         PutSource::Scanned(mut source) => {
             use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
-            // Keep the scanner and writer busy during WebCrypto and IndexedDB
+            // Keep the scanner and writer busy during IndexedDB
             // writes. No manifest or local intent can be committed until all
             // Pending writes are durable. Each slot owns at most one container.
             let mut writes = FuturesUnordered::new();
@@ -594,21 +619,28 @@ pub(crate) async fn chunk_source(
                         .write_scanned(&block.bytes, &cuts)
                         .map_err(chunk_err)?;
                     for chunk in sealed {
-                        sink.lens.insert(chunk.id, chunk.container.len() as u64);
+                        if sink
+                            .lens
+                            .insert(chunk.id, chunk.container.len() as u64)
+                            .is_some()
+                        {
+                            continue;
+                        }
                         writes.push(async move {
                             inner
                                 .db
                                 .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
                                 .await
+                                .map(|()| chunk)
                         });
                         // Poll immediately to start the async host operation.
                         while let Some(Some(r)) = writes.next().now_or_never() {
-                            r?;
+                            sink.stored(r?);
                         }
                         if writes.len() >= 4
                             && let Some(r) = writes.next().await
                         {
-                            r?;
+                            sink.stored(r?);
                         }
                     }
                 } else {
@@ -616,7 +648,7 @@ pub(crate) async fn chunk_source(
                 }
             }
             while let Some(r) = writes.next().await {
-                r?;
+                sink.stored(r?);
             }
         }
         PutSource::Reader(mut r) => {
@@ -639,6 +671,7 @@ struct ChunkSink<'a> {
     fk: FileKey,
     w: ObjectWriter,
     lens: HashMap<ChunkId, u64>,
+    stream: Option<streaming::Stream>,
 }
 
 impl<'a> ChunkSink<'a> {
@@ -650,7 +683,14 @@ impl<'a> ChunkSink<'a> {
             w: ObjectWriter::new(chunking, fk.clone()),
             fk,
             lens: HashMap::new(),
+            stream: None,
         })
+    }
+
+    fn stored(&mut self, chunk: fsync_chunk::SealedChunk) {
+        if let Some(stream) = &mut self.stream {
+            stream.push(self.inner, chunk);
+        }
     }
 
     async fn write(&mut self, b: &[u8]) -> Result<(), Error> {
@@ -658,7 +698,20 @@ impl<'a> ChunkSink<'a> {
         while off < b.len() {
             let p = self.w.write(&b[off..]).map_err(chunk_err)?;
             off += p.consumed;
-            put_sealed(self.inner, &mut self.lens, p.sealed).await?;
+            for chunk in p.sealed {
+                if self
+                    .lens
+                    .insert(chunk.id, chunk.container.len() as u64)
+                    .is_some()
+                {
+                    continue;
+                }
+                self.inner
+                    .db
+                    .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
+                    .await?;
+                self.stored(chunk);
+            }
         }
         Ok(())
     }
@@ -669,6 +722,7 @@ impl<'a> ChunkSink<'a> {
             fk,
             w,
             mut lens,
+            stream: _,
         } = self;
         let f = w.finish(Some(media_type.to_string())).map_err(chunk_err)?;
         let subs: Vec<ChunkId> = match &f.manifest.content {

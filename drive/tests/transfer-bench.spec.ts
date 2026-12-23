@@ -129,6 +129,7 @@ for (const network of enabled ? networks : []) {
           || document.querySelector('[role="alert"]') !== null, "Open " + name,{timeout,polling:20});
         await observe(page);
         const localMs = Math.round(performance.now() - start);
+        const sentAtLocal = link.up.bytes - up;
         await expect(page.getByRole("alert")).toHaveCount(0);
         await observe(peer);
         const uploadMs = Math.round(performance.now() - start);
@@ -141,7 +142,7 @@ for (const network of enabled ? networks : []) {
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
-        const result = JSON.stringify({backend,network,...profiles[network],mb,trial,localMs,uploadMs,downloadMs,sent,received});
+        const result = JSON.stringify({backend,network,...profiles[network],mb,trial,localMs,uploadMs,downloadMs,sentAtLocal,sent,received});
         console.log("TRANSFER",result);
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
       }
