@@ -116,6 +116,22 @@ async fn pending_commit_keeps_file() {
     let state = h.srv.server().state();
     let pending_gc = fsync_server::workers::storage::run_blob_deletes(state).await;
     let after_gc = state.blobs.len(BlobKey(id)).await.unwrap();
+    // Keep trying independent writes beyond one probe interval. None
+    // should create another client stuck waiting for replication.
+    let retry_started = Instant::now();
+    for _ in 0..2 {
+        let replies = timeout(
+            Duration::from_secs(5),
+            futures_util::future::join_all((0..16).map(|_| reserve_raw(&h, &s, &space, 100))),
+        )
+        .await
+        .expect("new writers queued behind stalled replication");
+        for reply in replies {
+            assert_eq!(reply.status, 503);
+        }
+        sleep(Duration::from_millis(1100)).await;
+    }
+    let retry_ms = retry_started.elapsed().as_millis();
     signal(&dir, "timed-out", "resumed").await;
     assert!(pending_gc.is_err(), "a pending publish must defer deletion");
     assert_eq!(request.status, 503);
@@ -126,6 +142,19 @@ async fn pending_commit_keeps_file() {
     })
     .await
     .expect("replication did not complete");
+    let meta = state.meta.clone();
+    tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        while meta.postgres().unwrap().check_replication().is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "writes failed to resume"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .unwrap();
     let have = h
         .sjson(
             &s,
@@ -161,6 +190,6 @@ async fn pending_commit_keeps_file() {
     .await;
     assert_eq!(reply.status, 200);
     assert_eq!(decode_reads(&reply.body), vec![(id, data)]);
-    let result = json!({"request_ms":request_ms,"status":request.status,"retained_bytes":retained,"verified_bytes":50000});
+    let result = json!({"request_ms":request_ms,"status":request.status,"retained_bytes":retained,"verified_bytes":50000,"rejected_writes":32,"retry_window_ms":retry_ms});
     std::fs::write(dir.join("result.json"), result.to_string()).unwrap();
 }

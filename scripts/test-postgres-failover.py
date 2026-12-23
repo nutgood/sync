@@ -294,7 +294,8 @@ def stalled_standby(tmp, primary, standby, clients, streaming):
         print("File written, waiting for the client-side database deadline", flush=True)
         wait_for("uncertain upload", waiting, 165)
         count = int(sql(primary, pending))
-        assert count > 0
+        if count != 1:
+            raise RuntimeError(f"expected one stalled commit, got {count}")
     finally:
         docker("unpause", standby)
     wait_for("active standby", lambda: sql(primary, streaming) == "sync")

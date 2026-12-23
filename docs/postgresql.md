@@ -82,6 +82,22 @@ ORDER BY total_bytes DESC;
 
 Schema 4 uses PostgreSQL snapshots for reads. Writers take advisory locks for table access and lock rows in `fsync_guard` for individual key prefixes. For the reverse chunk-to-space index, a point write takes shared intent on the chunk and exclusive access to the space. Reads inside a writer and range deletions exclude writers across the chunk prefix. This lets separate spaces create many links concurrently while protecting cleanup against missing or newly added links. A range crossing prefixes takes the whole logical table. Locks also cover missing rows. A waiting writer temporarily prevents new readers in other write transactions from taking its slot. A pool connection interrupted while holding such a gate is discarded. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
 
+## Handle a missing synchronous standby
+
+With [synchronous replication](https://www.postgresql.org/docs/19/warm-standby.html#SYNCHRONOUS-REPLICATION), a transaction can already be committed on the primary while the server is still waiting for a standby. Losing the application connection does not settle the outcome. PostgreSQL can keep that backend and its locks. A snapshot taken before the wait ends can miss an uploaded chunk.
+
+After an interrupted write, Sync checks for [IPC SyncRep waits](https://www.postgresql.org/docs/19/monitoring-stats.html) on this role and database. A wait on a Sync session older than one second pauses further application writes and fails the readiness check. The process tests again on demand, at most once a second while stalled. Liveness is independent. Requests that already started can still wait, including up to 65 seconds for a driver operation. Leave database connections available for diagnosis, recovery and in-flight work from terminated pods. The check relies on session statistics and direct connections.
+
+```sql
+SELECT pid, application_name, clock_timestamp() - query_start AS age
+FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event_type = 'IPC'
+  AND wait_event = 'SyncRep'
+ORDER BY age DESC;
+```
+
+Alert on sustained waits and check standby health, disk space and WAL delivery. Restore the configured replication quorum. Avoid repeated application restarts during the outage. Check readiness, new writes and a known download after recovery. A timeout can surface as HTTP 503. Reconcile an ambiguous mutation using its original operation identity. File cleanup and deletion take the same protocol locks as publishing, so an unresolved commit defers deletion of the affected file. Try the [isolated standby drill](scale.md#check-file-safety-when-replication-stalls) before relying on this behavior.
+
 ## Move an existing Drive from SQLite
 
 1. Finish syncing devices and **stop Drive**. Back up the full data directory. Keep the exact public URL, build and configuration. Do a rehearsal on a private copy first.

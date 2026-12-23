@@ -130,6 +130,9 @@ impl PostgresStore {
     /// Reports are advisory and disposable. Never wait in the pool queue for one.
     pub(crate) fn report(&self, pid: i32, sample: &str) -> super::Result<()> {
         use super::pool::Query;
+        if self.standby.suspect() {
+            return Ok(());
+        }
         if let Some(mut conn) = self.pool.as_ref().expect("live pool").try_get() {
             conn.execute(
                 "WITH expired AS (

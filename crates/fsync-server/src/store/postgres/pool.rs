@@ -170,6 +170,25 @@ pub(super) struct Transaction<'a> {
 }
 
 impl Connection {
+    // Inspect only this installation's sessions. A normal synchronous
+    // commit can spend a few milliseconds in the same wait event.
+    pub(super) fn waiting_for_standby(&mut self) -> Result<bool> {
+        self.driver
+            .wait(
+                PROBE,
+                self.client.query_typed_one(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity
+                WHERE datname = current_database() AND usename = session_user
+                  AND application_name = 'fsync-v4'
+                  AND wait_event_type = 'IPC' AND wait_event = 'SyncRep'
+                  AND query_start < statement_timestamp() - interval '1 second')",
+                    &[],
+                ),
+            )?
+            .try_get(0)
+            .map_err(db_error)
+    }
+
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
         self.driver.transaction_open = true;
         let transaction = self.driver.wait(IO, self.client.transaction())?;

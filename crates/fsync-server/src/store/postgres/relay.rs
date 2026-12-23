@@ -12,13 +12,15 @@ impl PostgresStore {
     }
 
     pub(crate) fn expire_relay(&self, horizon: &str, limit: i64) -> Result<u64> {
-        self.get()?.execute(
-            "DELETE FROM fsync_relay WHERE id IN (
+        self.guarded_write(|| {
+            self.get()?.execute(
+                "DELETE FROM fsync_relay WHERE id IN (
                  SELECT id FROM fsync_relay
                   WHERE created < statement_timestamp() - interval '90 seconds'
                     AND pg_visible_in_snapshot(xid, $1::text::pg_snapshot)
                   ORDER BY created LIMIT $2 FOR UPDATE SKIP LOCKED)",
-            &[&horizon, &limit],
-        )
+                &[&horizon, &limit],
+            )
+        })
     }
 }

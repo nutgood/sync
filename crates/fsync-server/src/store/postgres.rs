@@ -12,6 +12,7 @@ pub use locks::WriteRetry;
 use locks::{Access, Locks};
 mod pool;
 mod relay;
+mod standby;
 
 use super::{
     CounterRows, Dir, KeyRange, MetaStore, ReadFn, ReadTx, Rows, StoreError, Table, TableKind,
@@ -264,6 +265,7 @@ pub struct PostgresStore {
     pool: Option<r2d2::Pool<Manager>>,
     queues: locks::Queues,
     totals: activity::Totals,
+    standby: standby::Standby,
     // Keep the dedicated listener on the pool's endpoint, even if a
     // mounted DSN is replaced before the next rolling restart.
     target: (PgConfig, MakeRustlsConnect),
@@ -403,6 +405,7 @@ impl PostgresStore {
             pool: Some(pool),
             queues: locks::Queues::new(),
             totals: activity::Totals::new(),
+            standby: standby::Standby::default(),
             epoch,
             target,
         })
@@ -600,7 +603,7 @@ impl MetaStore for PostgresStore {
     }
     fn write_attempt(&self, retry: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
         let started = std::time::Instant::now();
-        let result = self.execute(false, retry, |tx| f(tx));
+        let result = self.guarded_write(|| self.execute(false, retry, |tx| f(tx)));
         self.totals.finished(started.elapsed(), &result);
         result
     }

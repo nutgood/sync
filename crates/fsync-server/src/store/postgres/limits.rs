@@ -91,37 +91,42 @@ impl PostgresStore {
         cost: f64,
         budget: Budget,
     ) -> Result<Duration> {
-        let mut conn = self.get()?;
-        if let [(key, rate)] = buckets {
-            return take(&mut *conn, key, *rate, cost, budget);
-        }
-        buckets.sort_unstable_by_key(|(k, _)| *k);
-        let mut tx = conn.transaction()?;
-        let mut wait = Duration::ZERO;
-        for (key, rate) in buckets {
-            wait = wait.max(take(&mut tx, key, *rate, cost, budget)?);
-        }
-        if wait.is_zero() {
-            tx.commit()?;
-        } else {
-            tx.rollback()?;
-        }
-        Ok(wait)
+        self.guarded_write(|| {
+            let mut conn = self.get()?;
+            if let [(key, rate)] = buckets {
+                return take(&mut *conn, key, *rate, cost, budget);
+            }
+            buckets.sort_unstable_by_key(|(k, _)| *k);
+            let mut tx = conn.transaction()?;
+            let mut wait = Duration::ZERO;
+            for (key, rate) in buckets {
+                wait = wait.max(take(&mut tx, key, *rate, cost, budget)?);
+            }
+            if wait.is_zero() {
+                tx.commit()?;
+            } else {
+                tx.rollback()?;
+            }
+            Ok(wait)
+        })
     }
 
     pub(crate) fn sweep_limits(&self) -> Result<u64> {
-        let mut conn = self.get()?;
-        let mut total = 0;
-        for budget in [Budget::Protected, Budget::Traffic] {
-            total += conn.execute(&format!(
-                "DELETE FROM {0} WHERE k IN (
-                  SELECT k FROM {0}
-                  WHERE sweep_hour <= floor(extract(epoch FROM statement_timestamp()) / 3600)::bigint
-                  ORDER BY sweep_hour LIMIT 4096 FOR UPDATE SKIP LOCKED)", budget.table()),
-                &[],
-            )?;
-        }
-        Ok(total)
+        self.guarded_write(|| {
+            let mut conn = self.get()?;
+            let mut total = 0;
+            for budget in [Budget::Protected, Budget::Traffic] {
+                let table = budget.table();
+                let sql = format!(
+                    "DELETE FROM {table} WHERE k IN (
+                      SELECT k FROM {table}
+                      WHERE sweep_hour <= floor(extract(epoch FROM statement_timestamp()) / 3600)::bigint
+                      ORDER BY sweep_hour LIMIT 4096 FOR UPDATE SKIP LOCKED)"
+                );
+                total += conn.execute(&sql, &[])?;
+            }
+            Ok(total)
+        })
     }
 }
 

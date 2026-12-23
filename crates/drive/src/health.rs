@@ -32,6 +32,13 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
         // the permit in that task so probes cannot exhaust the blocking pool.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            if state
+                .meta
+                .postgres()
+                .is_some_and(|pg| pg.check_replication().is_err())
+            {
+                return false;
+            }
             if !shared && verify_volume(&state.cfg, state.meta.as_ref()).is_err() {
                 return false;
             }
