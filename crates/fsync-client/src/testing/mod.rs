@@ -103,6 +103,8 @@ pub(crate) struct CountingStore {
     pub inner: crate::store::memory::MemoryStore,
     pub outbox_scans: Rc<Cell<u32>>,
     pub pending_scans: Rc<Cell<u32>>,
+    pub pending_groups: Rc<std::cell::RefCell<Vec<usize>>>,
+    pub fail_pending_group: Rc<Cell<Option<usize>>>,
     pub cache_gets: Rc<Cell<u32>>,
     pub commit_quota: Rc<Cell<bool>>,
     /// Simulate a store committing a prefix of a grouped cache write.
@@ -157,6 +159,28 @@ impl crate::host::LocalStore for CountingStore {
             }
         }
         self.inner.blob_put(kind, id, bytes).await
+    }
+
+    async fn commit_blobs(
+        &self,
+        kind: crate::host::BlobKind,
+        blobs: &[crate::host::BlobWrite<'_>],
+        batch: crate::host::WriteBatch,
+    ) -> Result<(), crate::host::StoreError> {
+        if kind == crate::host::BlobKind::Pending {
+            let mut groups = self.pending_groups.borrow_mut();
+            groups.push(blobs.len());
+            if self.fail_pending_group.get() == Some(groups.len()) {
+                return Err(crate::host::StoreError::QuotaExceeded);
+            }
+        }
+        for blob in blobs {
+            self.blob_put(kind, blob.id, blob.bytes).await?;
+        }
+        if !batch.is_empty() {
+            self.commit(batch).await?;
+        }
+        Ok(())
     }
 
     async fn blob_get(

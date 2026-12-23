@@ -505,6 +505,61 @@ fn paths() {
 
 struct Slow(Vec<u8>, usize);
 
+#[test]
+fn regular_inputs_share_durable_groups_and_fail_before_publication() {
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(crate::testing::TestIdTokens::new("groups@example.org"));
+    let sync = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let bytes = data(8, 22 << 20);
+    for source in [
+        PutSource::Bytes(bytes.clone()),
+        PutSource::Reader(Box::new(Slow(bytes.clone(), 0))),
+    ] {
+        store.pending_groups.borrow_mut().clear();
+        store.fail_pending_group.set(Some(2));
+        assert!(matches!(
+            block_on(space.put("/bad", source, Default::default())),
+            Err(Error::Store(crate::StoreError::QuotaExceeded))
+        ));
+        assert!(block_on(space.node("/bad")).unwrap().is_none());
+        assert!(block_on(space.pending()).unwrap().is_empty());
+    }
+    store.fail_pending_group.set(None);
+    store.pending_groups.borrow_mut().clear();
+    let file = block_on(space.put(
+        "/ok",
+        PutSource::Reader(Box::new(Slow(bytes.clone(), 0))),
+        Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(block_on(file.read_all()).unwrap(), bytes);
+    let groups = store.pending_groups.borrow();
+    assert!((2..=6).contains(&groups.len()), "{groups:?}");
+    assert!(groups.iter().all(|&n| n > 1 && n <= 20));
+}
+
+#[test]
+fn a_bad_source_length_is_an_error_instead_of_a_panic() {
+    struct Bad;
+    impl ByteSource for Bad {
+        fn read<'a>(
+            &'a mut self,
+            _: &'a mut [u8],
+        ) -> crate::LocalFuture<'a, Result<usize, HostError>> {
+            Box::pin(async { Ok(usize::MAX) })
+        }
+    }
+    let (_, _, space) = setup("length@example.org");
+    let result = block_on(space.put("/bad", PutSource::Reader(Box::new(Bad)), Default::default()));
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    assert!(block_on(space.pending()).unwrap().is_empty());
+}
+
 impl ByteSource for Slow {
     fn read<'a>(
         &'a mut self,

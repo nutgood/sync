@@ -9,14 +9,17 @@
 
 pub(crate) mod cache;
 pub(crate) mod read;
+mod staging;
 pub(crate) mod streaming;
+
+use staging::{ChunkSink, chunk_stream};
+pub(crate) use staging::{PendingTails, chunk_source};
 pub(crate) mod upload;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use fsync_chunk::{Content, ObjectWriter};
-use fsync_crypto::secret::{DedupKey, FileKey};
+use fsync_crypto::secret::FileKey;
 use fsync_proto::codec::{Bytes, Encode};
 use fsync_proto::ids::{
     self, AccountId, ChunkId, DeviceId, EdgesHash, ManifestId, NodeId, NodeTag, SpaceId,
@@ -28,7 +31,7 @@ use fsync_proto::op::{
 use fsync_tree::{MetaOp, OpPos, ROOT, TreeOp, TreeState, kind};
 
 use crate::error::Error;
-use crate::host::{BlobKind, BlobWrite, WriteBatch};
+use crate::host::{BlobKind, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
 use crate::keyring::keys::{Deriver, EpochKeys};
 use crate::log::build::{kind_name, plain_meta, plain_tree};
@@ -41,8 +44,6 @@ use crate::{PutOptions, PutSource};
 
 /// Media type of a version whose writer named none (C-10.1 step 5).
 pub(crate) const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
-/// Bytes read from a source per `ObjectWriter::write` round (bounded memory, C-10.1).
-const READ_BUF: usize = 1 << 20;
 
 /// The key seq of a local (uncommitted) version record (C-5.1; Implementation note
 /// client-12): `u64::MAX - intent_id`, above every committed seq and unique per intent.
@@ -577,284 +578,6 @@ pub(crate) struct Chunked {
     pub order: Vec<JobChunk>,
 }
 
-/// C-10.1 step 3: a fresh FK, the selected DK's `SpaceChunking`, the source streamed through
-/// `ObjectWriter` with every sealed container written as a `Pending` blob.
-pub(crate) async fn chunk_source(
-    inner: &Inner,
-    cell: &SpaceCell,
-    dk: &DedupKey,
-    data: PutSource,
-    media_type: &str,
-) -> Result<Chunked, Error> {
-    chunk_stream(inner, cell, dk, data, media_type, None, None).await
-}
-
-async fn chunk_stream(
-    inner: &Inner,
-    cell: &SpaceCell,
-    dk: &DedupKey,
-    data: PutSource,
-    media_type: &str,
-    stream: Option<streaming::Stream>,
-    tails: Option<&mut PendingTails>,
-) -> Result<Chunked, Error> {
-    let mut sink = ChunkSink::new(inner, cell, dk)?;
-    sink.stream = stream;
-    match data {
-        PutSource::Bytes(b) => sink.write(&b).await?,
-        #[cfg(target_arch = "wasm32")]
-        PutSource::Scanned(mut source) => {
-            use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
-            // Each strict IndexedDB commit can require a disk flush. Start
-            // the network probe promptly, then amortize each flush across
-            // a bounded group. At most two groups can be queued, including
-            // the one we're filling. Each can overshoot by one container.
-            let mut writes = FuturesOrdered::new();
-            let mut group = Vec::new();
-            let mut bytes = 0;
-            let budget = match inner.host.stream_window {
-                1..=2 => 2 << 20,
-                3..=4 => 4 << 20,
-                _ => 8 << 20,
-            };
-            let mut limit = if sink.stream.is_some() {
-                2 << 20
-            } else {
-                budget
-            };
-            let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
-            let mut pipeline = sink.w.pipeline(source.sealer());
-            let mut stored = |group: Vec<fsync_chunk::SealedChunk>| {
-                if let Some(stream) = &mut sink.stream {
-                    for chunk in group {
-                        stream.push(inner, chunk);
-                    }
-                }
-            };
-            let tail = loop {
-                let block = source.next_block(first.take().as_deref()).await?;
-                let cuts = block
-                    .candidates
-                    .as_deref()
-                    .filter(|_| !block.bytes.is_empty());
-                let sealed = match cuts {
-                    Some(cuts) => pipeline.push(&block.bytes, cuts).await,
-                    None => pipeline.flush().await,
-                }
-                .map_err(chunk_err)?;
-                for chunk in sealed {
-                    if sink
-                        .lens
-                        .insert(chunk.id, chunk.container.len() as u64)
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    bytes += chunk.container.len();
-                    group.push(chunk);
-                    if bytes >= limit {
-                        writes.push_back(store_pending(inner, std::mem::take(&mut group)));
-                        bytes = 0;
-                        limit = budget;
-                    }
-                    // Start each write now. Only durable groups are
-                    // eligible for early network staging.
-                    while let Some(Some(r)) = writes.next().now_or_never() {
-                        stored(r?);
-                    }
-                    if writes.len() >= 2
-                        && let Some(r) = writes.next().await
-                    {
-                        stored(r?);
-                    }
-                }
-                if cuts.is_none() {
-                    break block.bytes;
-                }
-            };
-            drop(pipeline);
-            if !group.is_empty() {
-                writes.push_back(store_pending(inner, group));
-            }
-            while let Some(r) = writes.next().await {
-                stored(r?);
-            }
-            // A scanner can become unavailable between any two blocks.
-            // Continue serially after flushing all earlier containers.
-            let mut rest = tail;
-            while !rest.is_empty() {
-                sink.write(&rest).await?;
-                rest = source.next_block(None).await?.bytes;
-            }
-        }
-        PutSource::Reader(mut r) => {
-            let mut buf = vec![0u8; READ_BUF];
-            loop {
-                let n = r.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                sink.write(&buf[..n]).await?;
-            }
-        }
-    }
-    sink.finish(media_type, tails).await
-}
-
-/// The writer of [`chunk_source`]: plaintext in, sealed containers out as `Pending` blobs.
-struct ChunkSink<'a> {
-    inner: &'a Inner,
-    fk: FileKey,
-    w: ObjectWriter,
-    lens: HashMap<ChunkId, u64>,
-    stream: Option<streaming::Stream>,
-}
-
-impl<'a> ChunkSink<'a> {
-    fn new(inner: &'a Inner, cell: &SpaceCell, dk: &DedupKey) -> Result<ChunkSink<'a>, Error> {
-        let fk = FileKey::generate()?;
-        let chunking = cell.obj_chunking.borrow_mut().get(dk);
-        Ok(ChunkSink {
-            inner,
-            w: ObjectWriter::new(chunking, fk.clone()),
-            fk,
-            lens: HashMap::new(),
-            stream: None,
-        })
-    }
-
-    fn stored(&mut self, chunk: fsync_chunk::SealedChunk) {
-        if let Some(stream) = &mut self.stream {
-            stream.push(self.inner, chunk);
-        }
-    }
-
-    async fn write(&mut self, b: &[u8]) -> Result<(), Error> {
-        let mut off = 0;
-        while off < b.len() {
-            let p = self.w.write(&b[off..]).map_err(chunk_err)?;
-            off += p.consumed;
-            for chunk in p.sealed {
-                if self
-                    .lens
-                    .insert(chunk.id, chunk.container.len() as u64)
-                    .is_some()
-                {
-                    continue;
-                }
-                self.inner
-                    .db
-                    .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
-                    .await?;
-                self.stored(chunk);
-            }
-        }
-        Ok(())
-    }
-
-    async fn finish(
-        self,
-        media_type: &str,
-        tails: Option<&mut PendingTails>,
-    ) -> Result<Chunked, Error> {
-        let ChunkSink {
-            inner,
-            fk,
-            w,
-            mut lens,
-            stream: _,
-        } = self;
-        let f = w.finish(Some(media_type.to_string())).map_err(chunk_err)?;
-        let subs: Vec<ChunkId> = match &f.manifest.content {
-            Content::Subs(s) => s.iter().map(|r| r.id).collect(),
-            _ => Vec::new(),
-        };
-        for sc in &f.sealed {
-            lens.insert(sc.id, sc.container.len() as u64);
-        }
-        if let Some(tails) = tails {
-            tails.append(inner, f.sealed).await?;
-        } else {
-            store_pending(inner, f.sealed).await?;
-        }
-        let mut order = Vec::with_capacity(f.edges.len() + 1);
-        for c in f.edges.iter().filter(|c| !subs.contains(c)) {
-            order.push(JobChunk(*c, lens.get(c).copied().unwrap_or(0)));
-        }
-        for c in &subs {
-            order.push(JobChunk(*c, lens.get(c).copied().unwrap_or(0)));
-        }
-        let root = ChunkId(f.manifest_id.0);
-        order.push(JobChunk(root, lens.get(&root).copied().unwrap_or(0)));
-        if order.iter().any(|c| c.1 == 0) {
-            return Err(Error::Protocol(
-                "chunk writer did not return a container".into(),
-            ));
-        }
-        Ok(Chunked {
-            manifest_id: f.manifest_id,
-            edges: f.edges,
-            edges_hash: f.edges_hash,
-            size: f.size,
-            fk,
-            order,
-        })
-    }
-}
-
-/// Make all containers durable before any intent can reference them.
-async fn store_pending(
-    inner: &Inner,
-    group: Vec<fsync_chunk::SealedChunk>,
-) -> Result<Vec<fsync_chunk::SealedChunk>, Error> {
-    let values: Vec<_> = group
-        .iter()
-        .map(|c| BlobWrite {
-            id: &c.id.0,
-            bytes: &c.container,
-        })
-        .collect();
-    inner
-        .db
-        .commit_blobs(BlobKind::Pending, &values, WriteBatch::default())
-        .await?;
-    Ok(group)
-}
-
-/// Final chunks and manifests of sibling files can share one disk flush.
-/// A selection is staged only after the last group has become durable.
-#[derive(Default)]
-pub(crate) struct PendingTails {
-    group: Vec<fsync_chunk::SealedChunk>,
-    bytes: usize,
-}
-
-impl PendingTails {
-    async fn append(
-        &mut self,
-        inner: &Inner,
-        chunks: Vec<fsync_chunk::SealedChunk>,
-    ) -> Result<(), Error> {
-        for chunk in chunks {
-            let size = chunk.container.len();
-            if self.group.len() >= 48 || self.bytes + size > 2 * 1024 * 1024 {
-                self.flush(inner).await?;
-            }
-            self.bytes += size;
-            self.group.push(chunk);
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn flush(&mut self, inner: &Inner) -> Result<(), Error> {
-        if !self.group.is_empty() {
-            store_pending(inner, std::mem::take(&mut self.group)).await?;
-            self.bytes = 0;
-        }
-        Ok(())
-    }
-}
-
 /// An object chunked under an older epoch, chunked again under `keys` (the epoch changed
 /// between [`prechunk`] and staging): its plaintext is read back from the local `Pending`
 /// blobs (opened and checked like any read, C-10.4) and the old blobs not reused are
@@ -882,7 +605,7 @@ async fn rechunk(
     if let Some(b) = r.inline() {
         plain.extend_from_slice(b);
     }
-    let mut sink = ChunkSink::new(inner, cell, &keys.dk)?;
+    let mut sink = ChunkSink::new(inner, cell, &keys.dk, None)?;
     if !plain.is_empty() {
         sink.write(&plain).await?;
     }
