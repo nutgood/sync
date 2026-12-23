@@ -70,6 +70,8 @@ PostgreSQL [unlogged tables](https://www.postgresql.org/docs/19/sql-createtable.
 
 ## Rehearse recovery
 
+Start with the [isolated promotion drill](scale.md#test-a-primary-failure-under-load) to check signed writes across a primary crash, including a proxy with silent sockets. Then rehearse the full deployment.
+
 1. Use an isolated database and disposable bucket. Start two APIs and two private browser profiles. Register and pair a device. Route the second profile to the other instance and verify an upload by downloading and comparing the complete file.
 2. Start sign-in on one backend and finish through another. Change access across servers. Stop the current worker leader, check the other becomes leader and verify client reconnection. Restart the first and check there is still one leader. Test ordinary and operator sign-out across both.
 3. Trigger a controlled primary switchover. Track readiness, retry responses and time to reconnect. Check acknowledged writes, reauthenticate where necessary and verify both directions of file transfer. Restore the paired backup separately and repeat. Measure again with realistic traffic and a delayed or partially unavailable bucket.

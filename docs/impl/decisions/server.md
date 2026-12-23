@@ -2480,13 +2480,14 @@ fsync-server grant sign --key FILE --namespace NS --metering none|account
 ```rust
 pub struct TestOptions { pub initial_offset_ms: i64 /* default 0 */,
                          pub rate_limits: bool /* default false */,
-                         pub truncation: bool /* default true */, pub config: Option<Config> }
+                         pub truncation: bool /* default true */,
+                         pub start_workers: bool /* default false */, pub config: Option<Config> }
 pub struct TestServer {
     pub url: String,                     // http://127.0.0.1:<ephemeral>, == discovery `api`
     pub clock: Arc<OffsetClock>,         // S-2.1; clients share clock.offset_handle()
     pub mailer: Arc<MemoryMailer>,
     pub manifests: Arc<StaticManifestFetcher>,
-    pub workers: Workers,                // periodic loop disabled; tests call run_all_once()
+    pub workers: Workers,                // periodic runs only with start_workers, otherwise call run_all_once()
     pub data_dir: tempfile-like guard,
 }
 impl TestServer {

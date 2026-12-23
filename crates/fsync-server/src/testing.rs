@@ -38,6 +38,8 @@ pub struct TestOptions {
     pub initial_offset_ms: i64,
     pub rate_limits: bool,
     pub truncation: bool,
+    /// Run actual scheduled workers and leader election in lifecycle tests.
+    pub start_workers: bool,
     /// Base configuration; `listen`, `public_url`, `data_dir`, the dev issuer, workers
     /// and rate limits are overridden.
     pub config: Option<Config>,
@@ -49,6 +51,7 @@ impl Default for TestOptions {
             initial_offset_ms: 0,
             rate_limits: false,
             truncation: true,
+            start_workers: false,
             config: None,
         }
     }
@@ -105,7 +108,7 @@ impl TestServer {
         cfg.oidc.dev_issuer = !cfg.cluster;
         cfg.oidc.dev_test_endpoints = !cfg.cluster;
         cfg.rate_limit.enabled = opts.rate_limits;
-        cfg.workers.enabled = false;
+        cfg.workers.enabled = opts.start_workers;
         cfg.truncation.enabled = opts.truncation;
         if !cfg
             .metering

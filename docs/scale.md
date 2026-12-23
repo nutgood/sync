@@ -140,6 +140,26 @@ The default server uses temporary SQLite and local files. For PostgreSQL, set `D
 
 The JSONL report appends one row per completed trial. `localMs` ends when the original browser shows the file and `uploadMs` when the paired browser sees it, both measured from file selection. `downloadMs` runs from choosing download through saving the complete file. Each saved block is verified against the original after timing. The receiving client has no payload cached. Server, OS and bucket caches may still be warm. `sent` and `received` count all bytes relayed in the measured direction including protocol overhead. Keep the generated files private, remove the test installation when finished, and never publish test credentials or traces with live headers.
 
+## Test a primary failure under load
+
+The [promotion drill](../scripts/test-postgres-failover.py) runs on a **local** Docker engine. It creates its own private network, PostgreSQL 19 primary, synchronous streaming standby and RustFS test bucket. It uses random credentials, loopback ports and a temporary directory. No production settings are required. The script forcibly stops **only its own primary**, verifies it has stopped, then [promotes the standby](https://www.postgresql.org/docs/19/app-pg-ctl.html). Containers and their disposable storage are removed on exit.
+
+Install Python 3.10 or later, boto3 and the Rust workspace toolchain. From the repository root, run both modes, using new output paths.
+
+```sh
+python3 -m venv /tmp/sync-drill-env
+/tmp/sync-drill-env/bin/python -m pip install boto3
+/tmp/sync-drill-env/bin/python scripts/test-postgres-failover.py --output immediate.json
+/tmp/sync-drill-env/bin/python scripts/test-postgres-failover.py --stall --partitions 256 --output stalled.json
+```
+
+Eight signed HTTP clients alternate between two independently admitted servers. The drill stores each acknowledged batch outside PostgreSQL and replays an ambiguous append with its original device sequence. It exercises the actual worker election and checks for a single leader after recovery. A third API opens the paired storage during resumed traffic. A fresh and a recovered server both read back the log and compare every measured batch. Clients also verify files created before and after promotion.
+
+- `--stall` holds the old TCP sockets open without delivering responses. New connections can reach only the new primary after promotion.
+- `promotion_ms` includes fencing the old primary. `both_readmitted_ms` starts when the first API observes the loss. `new_replica_ms` measures opening the third API through successful discovery. The intervals can overlap. Use `longest_ack_gap_ms` for the longest observed client write interruption.
+- `retries_by_status` counts responses retried by the test, with zero for a two-second client timeout. The drill uses a short, fixed retry delay to measure recovery. Follow the normal retry guidance in applications.
+- Require `verified == acknowledged`, zero `acks_before_readmission`, one leader and no incorrect file bytes. Repeat on representative hardware. The disposable standby runs alone after promotion. The drill excludes standby replacement, regional loss, object service failure and backup restoration. Also test your actual routing layer and cluster manager before deployment.
+
 ## Decide whether to expand
 
 Repeat with a long-lived database at the anticipated key distribution and with the slowest storage tier. Track first-byte and complete transfer times, p95 and p99 request latency, throughput, retries, quota and spool rejections, session revocations, maintenance age, database and object errors, WAL and standby lag. Check the busiest account separately. An extra API server cannot fix a saturated database, disk or bucket.
