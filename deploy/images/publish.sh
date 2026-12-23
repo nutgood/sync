@@ -15,7 +15,6 @@ registry() {
 
 owner=${GITHUB_REPOSITORY_OWNER,,}
 echo "owner=$owner" >> "$GITHUB_OUTPUT"
-source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
 revision=sha-$GITHUB_SHA
 case "$GITHUB_REF" in
     refs/heads/main) aliases=(main latest) ;;
@@ -39,8 +38,6 @@ for image in sync drive sync-host; do
     done
 
     registry docker buildx imagetools create --tag "$ref:$revision" \
-        --annotation "index:org.opencontainers.image.source=$source" \
-        --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
         "$ref:$revision-amd64" "$ref:$revision-arm64"
     digest=$(registry docker buildx imagetools inspect "$ref:$revision" | awk '/^Digest:/ { print $2 }')
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
