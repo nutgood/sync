@@ -16,10 +16,10 @@
 //! (C-5.1 table 2) also compacts the log before it returns, so the old secret is erased
 //! from the file (client.md "Implementation note client-native-2"). Blobs are written to
 //! `blobs/tmp`, synced and renamed into place; the prefix and kind directories are fsynced
-//! until known durable (client.md "Implementation note client-native-3"). I/O is
-//! synchronous inside the async methods (C-19.3: single small writes on a current-thread
-//! runtime).
+//! until known durable (client.md "Implementation note client-native-3"). Independent blob flushes run
+//! concurrently on Tokio. KV writes remain ordered on the client thread.
 
+mod blobs;
 pub(crate) mod fsutil;
 pub mod kvlog;
 
@@ -28,10 +28,10 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use fsync_client::store::table::SECRETS;
-use fsync_client::{BlobKind, LocalStore, StoreError, TableId, WriteBatch, WriteOp};
+use fsync_client::{BlobKind, BlobWrite, LocalStore, StoreError, TableId, WriteBatch, WriteOp};
 use zeroize::Zeroize;
 
 use self::fsutil::{
@@ -190,16 +190,14 @@ impl BlobDirs {
         }
     }
 
-    fn sync(&mut self, dir: &Path) -> io::Result<()> {
-        #[cfg(test)]
-        {
-            if self.fail_sync.as_deref() == Some(dir) {
-                self.fail_sync = None;
-                return Err(io::Error::other("injected directory fsync failure"));
-            }
-            self.synced.push(dir.to_path_buf());
+    #[cfg(test)]
+    fn before_sync(&mut self, dir: &Path) -> io::Result<()> {
+        if self.fail_sync.as_deref() == Some(dir) {
+            self.fail_sync = None;
+            return Err(io::Error::other("injected directory fsync failure"));
         }
-        sync_dir(dir)
+        self.synced.push(dir.to_owned());
+        Ok(())
     }
 }
 
@@ -209,10 +207,12 @@ pub struct FileStore {
     dir: PathBuf,
     opts: FileStoreOptions,
     state: Mutex<State>,
-    /// Blob-directory durability (held for the whole of a `blob_put`).
+    /// Keep publication and deletion ordered across asynchronous flushes.
+    blob_writer: tokio::sync::Mutex<()>,
+    /// Directory durability, accessed only during planning and publication.
     blobs: Mutex<BlobDirs>,
     /// Held for the store's lifetime; the OS releases the lock when it is closed.
-    _lock: File,
+    _lock: Arc<File>,
 }
 
 impl core::fmt::Debug for FileStore {
@@ -333,7 +333,8 @@ impl FileStore {
                 fault: None,
             }),
             blobs: Mutex::new(BlobDirs::default()),
-            _lock: lock,
+            blob_writer: tokio::sync::Mutex::new(()),
+            _lock: Arc::new(lock),
         };
         {
             let mut st = store.lock()?;
@@ -872,70 +873,25 @@ impl LocalStore for FileStore {
         id: &[u8; 32],
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        // A blob is acknowledged only once its entry in `blobs/<kind>/<hh>` and that
-        // directory's entry in `blobs/<kind>` are durable (C-2.4: a committed row may
-        // reference it). Whether *this* call created the prefix directory, or the file,
-        // says nothing about that: an earlier put may have created either and then failed
-        // its fsync. So until a prefix is known durable in this process, every put into it
-        // fsyncs both directories, including a put that finds the blob already present
-        // (Implementation note client-native-3).
-        let mut dirs = self
-            .blobs
-            .lock()
-            .map_err(|_| StoreError::Io("blob lock poisoned by a panic".into()))?;
-        let (parent, path) = self.blob_path(kind, id);
-        let kdir = self.dir.join(BLOBS_DIR).join(kind_dir(kind));
-        let prefix = id[0];
-        let known = dirs.is_durable(kind, prefix);
-        let exists = match fs::symlink_metadata(&path) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io_err("stat", &path, e)),
-        };
-        if exists {
-            if !known {
-                dirs.sync(&parent).map_err(|e| io_err("sync", &parent, e))?;
-                dirs.sync(&kdir).map_err(|e| io_err("sync", &kdir, e))?;
-                dirs.set_durable(kind, prefix, true);
-            }
-            return Ok(());
+        self.commit_blobs(kind, &[BlobWrite { id, bytes }], WriteBatch::default())
+            .await
+    }
+
+    async fn commit_blobs(
+        &self,
+        kind: BlobKind,
+        blobs: &[BlobWrite<'_>],
+        batch: WriteBatch,
+    ) -> Result<(), StoreError> {
+        let _guard = self.blob_writer.lock().await;
+        // The caller bounds bytes. Limit open files for tiny values too.
+        for group in blobs.chunks(32) {
+            self.store_group(kind, group).await?;
         }
-        create_dir_private(&parent).map_err(|e| io_err("create", &parent, e))?;
-        if !known {
-            dirs.sync(&kdir).map_err(|e| io_err("sync", &kdir, e))?;
+        if !batch.is_empty() {
+            self.commit(batch).await?;
         }
-        let rnd = fsync_crypto::rng::random32()
-            .map_err(|e| StoreError::Io(format!("randomness for a temporary name: {e}")))?;
-        let tmp = self
-            .dir
-            .join(BLOBS_DIR)
-            .join(BLOBS_TMP)
-            .join(hex::encode(&rnd[..16]));
-        let mut renamed = false;
-        let r = (|| -> io::Result<()> {
-            let mut f = private_options().write(true).create_new(true).open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_data()?;
-            drop(f);
-            renamed = true;
-            fs::rename(&tmp, &path)?;
-            dirs.sync(&parent)
-        })();
-        match r {
-            Ok(()) => {
-                dirs.set_durable(kind, prefix, true);
-                Ok(())
-            }
-            Err(e) => {
-                if renamed {
-                    // The rename may have landed without its directory fsync: the next
-                    // put into this prefix (which may find this blob present) syncs again.
-                    dirs.set_durable(kind, prefix, false);
-                }
-                let _ = remove_file_if_exists(&tmp);
-                Err(io_err("write blob", &path, e))
-            }
-        }
+        Ok(())
     }
 
     async fn blob_get(&self, kind: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -948,6 +904,7 @@ impl LocalStore for FileStore {
     }
 
     async fn blob_delete(&self, kind: BlobKind, id: &[u8; 32]) -> Result<(), StoreError> {
+        let _guard = self.blob_writer.lock().await;
         // Not fsynced: a delete that is lost in a crash leaves an orphan, which C-5.5
         // collects at the next open.
         let (_, path) = self.blob_path(kind, id);

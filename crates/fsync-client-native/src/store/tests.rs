@@ -811,6 +811,104 @@ async fn blob_put_existing_after_reopen_syncs_once() {
     );
 }
 
+#[tokio::test]
+async fn grouped_blobs_retry_failed_directory_flush_before_committing_any_rows() {
+    let dir = tmp();
+    let store = FileStore::open(dir.path()).unwrap();
+    let kind = BlobKind::Pending;
+    let base = dir.path().join("blobs/p");
+    let mut second = [0x10; 32];
+    second[1] = 5;
+    let blobs = [
+        BlobWrite {
+            id: &[0x10; 32],
+            bytes: b"one",
+        },
+        BlobWrite {
+            id: &second,
+            bytes: b"two",
+        },
+        BlobWrite {
+            id: &[0x88; 32],
+            bytes: b"three",
+        },
+        BlobWrite {
+            id: &second,
+            bytes: b"two",
+        },
+    ];
+    let row = || put(T1, b"group", b"ready");
+    store.blob_fail_next_sync(&base.join("88"));
+    assert!(matches!(
+        store.commit_blobs(kind, &blobs, row()).await,
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(store.get(T1, b"group").await.unwrap(), None);
+    for b in &blobs {
+        assert_eq!(
+            store.blob_get(kind, b.id).await.unwrap().as_deref(),
+            Some(b.bytes)
+        );
+    }
+    store.blob_take_synced();
+    store.commit_blobs(kind, &blobs, row()).await.unwrap();
+    assert_eq!(
+        store.blob_take_synced(),
+        [base.join("10"), base.join("88"), base]
+    );
+    store
+        .commit_blobs(kind, &blobs, WriteBatch::default())
+        .await
+        .unwrap();
+    assert!(store.blob_take_synced().is_empty());
+    drop(store);
+    let reopened = FileStore::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(T1, b"group").await.unwrap(),
+        Some(b"ready".to_vec())
+    );
+    for b in blobs {
+        assert_eq!(
+            reopened.blob_get(kind, b.id).await.unwrap().as_deref(),
+            Some(b.bytes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn grouped_blobs_flush_each_directory_once_and_never_expose_a_failed_batch() {
+    let dir = tmp();
+    let store = FileStore::open(dir.path()).unwrap();
+    let kind = BlobKind::Cache;
+    let base = dir.path().join("blobs/c");
+    let mut other = [7; 32];
+    other[19] = 1;
+    let blobs = [
+        BlobWrite {
+            id: &[7; 32],
+            bytes: b"one",
+        },
+        BlobWrite {
+            id: &other,
+            bytes: b"two",
+        },
+        BlobWrite {
+            id: &[8; 32],
+            bytes: b"three",
+        },
+    ];
+    store.inject_fault(Fault::PartialWrite);
+    let row = put(T1, b"batch", b"done");
+    assert!(store.commit_blobs(kind, &blobs, row).await.is_err());
+    assert_eq!(store.get(T1, b"batch").await.unwrap(), None);
+    let paths = store.blob_take_synced();
+    assert_eq!(paths, [base.clone(), base.join("07"), base.join("08")]);
+    assert_eq!(
+        fs::read_dir(dir.path().join("blobs/tmp")).unwrap().count(),
+        0
+    );
+}
+
 // ------------------------------------------------------------------ permissions (C-2.4)
 
 /// client.md C-2.4 / C-19.3: files 0600 and directories 0700 on unix.
