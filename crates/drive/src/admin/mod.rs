@@ -4,13 +4,10 @@
 mod actions;
 mod directory;
 mod journal;
+mod sessions;
 mod sso;
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -81,15 +78,10 @@ struct Admin {
     key: Option<blake3::Hash>,
     oidc: Option<sso::Policy>,
     limiter: RateLimiter,
-    sessions: Mutex<HashMap<Id, Session>>,
+    sessions: sessions::Sessions,
     directory: directory::Cache,
     storage_checks: Arc<tokio::sync::Semaphore>,
     started: Ms,
-}
-struct Session {
-    operator: Operator,
-    expires: Ms,
-    idle: Ms,
 }
 #[derive(Clone)]
 struct Operator {
@@ -122,6 +114,7 @@ pub fn router(
     }
     let has_key = key.is_some();
     let has_oidc = oidc.is_some();
+    let sessions = sessions::Sessions::new(state, &sites.admin, key.as_ref(), oidc.as_ref())?;
     let admin = Arc::new(Admin {
         state: state.clone(),
         login: config,
@@ -133,7 +126,7 @@ pub fn router(
         key,
         oidc,
         limiter: RateLimiter::new(&Default::default(), state.clock.clone()),
-        sessions: Mutex::new(HashMap::new()),
+        sessions,
         directory: directory::Cache::default(),
         storage_checks: Arc::new(tokio::sync::Semaphore::new(2)),
         started: state.now_ms(),
@@ -225,23 +218,7 @@ async fn issue(admin: &Admin, label: String, provider_expiry: Option<Ms>) -> Rep
             "Administrator session started".into()
         },
     )?;
-    run_write(admin.state.meta.clone(), move |tx| event.record(tx)).await?;
-    let mut sessions = admin.sessions.lock().map_err(|_| UNAVAILABLE)?;
-    sessions.retain(|_, s| s.expires > now && s.idle > now);
-    if sessions.len() >= MAX_SESSIONS {
-        // An authorized operator must be able to recover from an abandoned tab.
-        if let Some(key) = sessions.iter().min_by_key(|(_, s)| s.idle).map(|(k, _)| *k) {
-            sessions.remove(&key);
-        }
-    }
-    sessions.insert(
-        op.key,
-        Session {
-            operator: op,
-            expires,
-            idle: now + IDLE,
-        },
-    );
+    admin.sessions.issue(op, now, expires, event).await?;
     Ok(Json(
         json!({"session":session.as_str(),"expires":expires,"idle":IDLE,"method":method,"operator":label}),
     ))
@@ -250,13 +227,7 @@ async fn issue(admin: &Admin, label: String, provider_expiry: Option<Ms>) -> Rep
 async fn authorize(State(admin): State<Service>, mut req: Request, next: Next) -> Result<Response> {
     let key = digest(bearer(req.headers())?);
     let now = admin.state.now_ms();
-    let operator = {
-        let mut sessions = admin.sessions.lock().map_err(|_| UNAVAILABLE)?;
-        sessions.retain(|_, s| s.expires > now && s.idle > now);
-        let active = sessions.get_mut(&key).ok_or(UNAUTHORIZED)?;
-        active.idle = now + IDLE;
-        active.operator.clone()
-    };
+    let operator = admin.sessions.authorize(key, now).await?;
     req.headers_mut().remove(header::AUTHORIZATION);
     req.extensions_mut().insert(operator);
     Ok(next.run(req).await)
@@ -314,11 +285,6 @@ async fn logout(
     State(admin): State<Service>,
     Extension(op): Extension<Operator>,
 ) -> Result<StatusCode> {
-    admin
-        .sessions
-        .lock()
-        .map_err(|_| UNAVAILABLE)?
-        .remove(&op.key);
     let event = journal::Event::new(
         &op,
         admin.state.now_ms(),
@@ -326,6 +292,6 @@ async fn logout(
         None,
         "Administrator session ended".into(),
     )?;
-    run_write(admin.state.meta.clone(), move |tx| event.record(tx)).await?;
+    admin.sessions.logout(op.key, event).await?;
     Ok(StatusCode::NO_CONTENT)
 }

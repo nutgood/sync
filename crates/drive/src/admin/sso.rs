@@ -127,7 +127,17 @@ impl Policy {
                 "Set FSYNC_ADMIN_OIDC_GROUP_SCOPE to one group scope or an empty string".into(),
             );
         }
-        let provider = Provider::admin(cfg, reuse)?;
+        let mut provider = Provider::admin(cfg, reuse)?;
+        // A login under a different group, claim or subject policy must
+        // restart, even when both processes use the same OIDC client.
+        provider.binding = *blake3::hash(&serde_json::to_vec(&(
+            provider.binding,
+            &subjects,
+            &groups,
+            claim,
+            scope,
+        ))?)
+        .as_bytes();
         Ok(Some(Self {
             scope: (!groups.is_empty() && !scope.is_empty()).then(|| scope.to_owned()),
             claim: claim.to_owned(),
@@ -135,6 +145,10 @@ impl Policy {
             subjects,
             groups,
         }))
+    }
+
+    pub(super) fn binding(&self) -> Id {
+        self.provider.binding
     }
 
     pub(super) fn details(&self) -> Value {
