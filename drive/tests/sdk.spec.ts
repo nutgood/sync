@@ -25,11 +25,11 @@ test("an independent browser app syncs between devices, persists and checks vers
     await reopen(peer);
     expect(await check()).toEqual([0, "ell"]);
     const current = await peer.evaluate(async () => {
-      const {space, sync} = window.example;
+      const {space} = window.example;
       const version = (await space.stat("/hello"))?.version;
       if (!version) throw new Error("Missing version");
       await space.put("/hello", new Blob(["new"]), {expectedVersion: version});
-      await sync.flush();
+      await space.flush();
       const old = await (await space.read("/hello", {version})).text();
       const stale = await space.put("/hello", new Blob(["stale"]), {expectedVersion: version})
         .then(() => true, () => false);
@@ -60,6 +60,8 @@ test("an offline receipt survives reopening and can be discarded or sent after r
     const durable = await page.evaluate(async () => {
       const {space} = window.example;
       const {write} = await space.put("/queued", new Blob(["offline payload"]));
+      const failure = await space.flush().then(() => null, error => error.name);
+      if (failure !== "OfflineError") throw new Error("An offline write appeared settled (" + failure + ")");
       return write;
     });
     await page.evaluate(() => window.example.sync.close());

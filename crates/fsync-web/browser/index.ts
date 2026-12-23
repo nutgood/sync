@@ -156,6 +156,9 @@ function openSpace(invoke: Invoke, space: string, watches: Watches) {
     /** Keep a verified copy on this device. Pass false to remove an explicit selection. */
     pin: (path: string, offline = true) => call<Pin | null>("pin", {path, offline}),
     pending: () => call<Pending[]>("pending"),
+    /** Wait for this space's writes. Reject on a blocked write or lost connection.
+     * Already committed writes stay queued on the device until delivery. */
+    flush: () => call<null>("flush"),
     /** Resolves at the durable local commit. Sync continues delivery in the background. */
     async put(path: string, file: Blob, options: PutOptions = {}) {
       const {ids, write} = await put([{path, file}], options, options.expectedVersion);

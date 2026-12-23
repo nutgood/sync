@@ -72,7 +72,9 @@ enum Command {
         key: String,
     },
     Status,
-    Flush,
+    Flush {
+        space: Option<SpaceId>,
+    },
     Retry,
     Space {
         name: String,
@@ -323,7 +325,11 @@ impl BrowserClient {
                 phase(s).await
             }
             Status => Ok(status(&s.status())),
-            Flush => {
+            Flush { space: Some(id) } => {
+                s.space_by_id(id).await?.flush().await?;
+                Ok(Value::Null)
+            }
+            Flush { space: None } => {
                 s.flush().await?;
                 Ok(status(&s.status()))
             }
