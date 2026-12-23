@@ -22,7 +22,13 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | --- | --- |
 | [Recovery](../../drive/tests/recovery.spec.ts) | Each numbered group matches the downloaded file on a narrow screen. The challenge excludes the fixed prefix. |
 | [Devices](../../drive/tests/devices.spec.ts) | Pair, revoke, take a stopped-server backup, recover on a fresh profile and check the downloaded bytes. |
-| [Transfers](../../drive/tests/transfers.spec.ts) | Download encrypted chunks, check the recent rate, go offline, queue a change and resume. |
+| [Transfers](../../drive/tests/transfers.spec.ts) | Check rates and acknowledgements, send small files in a batch, recover a failed ZIP and reconnect after a local outage. |
+| [Streaming](../../drive/tests/transfer.spec.ts) | Interrupt a save, verify the previous destination, retry a partial response, compare the saved bytes and test constrained devices and unavailable workers. |
+| [Folder listings](../../drive/tests/folder-refresh.spec.ts) | Refresh immediately when idle and coalesce changes during a slow listing. |
+| [Shared tabs](../../drive/tests/tabs.spec.ts) | Close the original tab during an upload, refresh two tabs, verify changes offline and isolate download progress. |
+| [Reload](../../drive/tests/refresh.spec.ts) | Reopen a pending upload across refresh and check that the one-use handoff expires. |
+| [Office](../../drive/tests/office.spec.ts) | Start editing before installation, keep unsaved changes and the edit lock, reopen saved files and verify Writer, Calc and Impress. |
+| [Office hosting](../../drive/tests/office-host.spec.ts) | Check the isolated renderer, optional mirror and disabled or manual installation policies. |
 | [Concurrent edits](../../drive/tests/documents.spec.ts) | Edit offline on two devices, reconnect, merge and compare. |
 | [Sharing](../../drive/tests/sharing.spec.ts) | Isolate shared folders, invite a writer, verify selection direction and remove access. |
 | [SQLite](../../drive/tests/sqlite.spec.ts) | Reconcile competing changes, resolve hidden rows, test migrations and recover pending writes. |
@@ -33,6 +39,12 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [Operator OIDC](../../drive/tests/admin-oidc.spec.ts) | Check separate issuers and callbacks, key fallback, signed group and subject policy, replay rejection and operator attribution. The [optional Dex test](../../drive/tests/compose-dex.smoke.ts) uses real Compose services. |
 | [Native OIDC apps](../../drive/tests/native-app.ts) | Enroll two CLI clients through browser sign-in, approve their separate keys, compare downloaded bytes and verify all three app namespaces in Sync admin. |
 | [Migration](../../drive/tests/postgres.spec.ts) | Copy metadata to PostgreSQL, recover from a new browser, and reject an unrelated object volume. |
+
+### Optional browser checks
+
+- Set `DRIVE_TEST_PREVIOUS_WEB` to an older web bundle to test pending uploads across a storage upgrade. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
+- For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test a fresh, direct vendor download. Both options use disposable profiles.
+- Run the [transfer benchmarks](drive-transfers.md) separately to compare the time until the name appears, the local save, peer visibility and a verified cold download.
 
 ## Exercise PostgreSQL
 

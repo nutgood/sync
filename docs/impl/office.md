@@ -4,7 +4,9 @@ Open a DOCX, XLSX, PPTX, ODT, ODS or ODP file. To start from scratch, choose **N
 
 The first time you open an Office file or choose **New Office file**, Drive starts downloading the full suite in the background. You can type in Quick edit immediately. When the download finishes, choose **Open in Writer**, **Open in Calc** or **Open in Impress** to keep editing the same file with its full menus and toolbars. Your changes, local draft and edit lock follow you. An untouched new file switches automatically.
 
-![Editing a two-page DOCX locally in Drive](drive/office-writer.png)
+![An April survey draft opened in Writer with its full menus, formatting toolbar and ruler](drive/office-full-writer.png)
+
+Already started a file before installation? If you still have it open, use the [Open in Writer button above the draft](drive/office-ready-in-quick.png). If you saved it and closed the tab, reopen the same file and choose **Edit**. You can also [use Quick edit](drive/office-writer.png) again from **File options**.
 
 | Task | How to do it |
 | --- | --- |
