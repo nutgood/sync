@@ -81,7 +81,31 @@ async function receive(page:Page, name:string, size:number, expected:string[]) {
   return ms;
 }
 
+// Let the reader reach full speed before taking the bandwidth away.
+// Keep the same sockets and queued traffic during both switches.
+function slowDownload(link:Awaited<ReturnType<typeof relay>>) {
+  const start=link.down.bytes;
+  const stats={slowedAt:0,restoredAt:0};
+  let restore:NodeJS.Timeout|undefined;
+  const watch=setInterval(()=>{
+    if(link.down.bytes-start<70_000_000) return;
+    clearInterval(watch);
+    stats.slowedAt=link.down.bytes-start;
+    link.profile("narrow");
+    restore=setTimeout(()=>{
+      stats.restoredAt=link.down.bytes-start;
+      link.profile("fiber");
+    },100_000);
+  },8);
+  return {stats,stop(){
+    clearInterval(watch);
+    clearTimeout(restore);
+    link.profile("fiber");
+  }};
+}
+
 const enabled = env.DRIVE_TRANSFER_BENCH === "1";
+const slowdown = env.DRIVE_BENCH_SLOWDOWN === "1";
 const networks = (env.DRIVE_BENCH_NETWORKS || "local,fiber,home,remote,mobile").split(",") as Profile[];
 const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
 const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
@@ -92,6 +116,9 @@ for (const network of enabled ? networks : []) {
     if (!Object.hasOwn(profiles,network) || !Number.isSafeInteger(repeat) || repeat < 1 ||
       !Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(first + repeat) ||
       sizes.some(s=>!Number.isSafeInteger(s)||s<1||s>1000)) throw new Error("Invalid benchmark selection");
+    if (slowdown && (network!=="fiber" || sizes.some(size=>size<200))) {
+      throw new Error("Run the slowdown test on fiber with files of at least 200 MB");
+    }
     test.setTimeout(timeout * sizes.length * repeat);
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
     await mkdir(directory,{recursive:true});
@@ -158,17 +185,26 @@ for (const network of enabled ? networks : []) {
         expect(sent).toBeGreaterThanOrEqual(size);
         console.log("Visible",network,mb,"MB",localMs,uploadMs);
         const down = link.down.bytes;
+        const change = slowdown ? slowDownload(link) : undefined;
         const downloadMs = Math.round(await receive(peer,name,size,hashes).catch(error=>{
           // The runner normally defers failure details until all profiles
           // finish, which may be over an hour later. Never log credentials.
           console.error("Save check failed",network,mb,trial,"bytes received",link.down.bytes-down,
             error instanceof Error ? error.message.split("\n")[0].slice(0,300) : "unknown");
           throw error;
-        }));
+        }).finally(()=>change?.stop()));
+        if (change) {
+          expect(change.stats.slowedAt).toBeGreaterThanOrEqual(70_000_000);
+          expect(change.stats.restoredAt).toBeGreaterThan(change.stats.slowedAt);
+        }
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
-        const result = JSON.stringify({backend,profile,network,...profiles[network],mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received});
+        const result = JSON.stringify({
+          backend,profile,network:change?"fiber-narrow-fiber":network,...profiles[network],
+          mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received,
+          ...(change && {...change.stats,slowProfile:profiles.narrow,slowMs:100_000}),
+        });
         console.log("TRANSFER",result);
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
       }
