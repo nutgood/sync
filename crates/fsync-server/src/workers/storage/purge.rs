@@ -6,10 +6,8 @@
 //! members and their `account_space` rows, positions, checkpoints, objections, lease,
 //! cursors, invitations, reservations (releasing reserved bytes), reachability rows,
 //! writer counters, link tokens, and finally the space's own rows. Reservations and link
-//! tokens have no per-space index: their tables are scanned once, page by page, with a
-//! cursor carried between transactions ([`ScanCursors`]). Every transaction touches at most 1,000 rows,
-//! scanned rows of the unindexed tables included (ROB-6, implementation note
-//! server-review-1).
+//! tokens have per-space reverse indexes. Upgrades backfill these once from read-only
+//! pages and recheck the rows in small transactions before using them.
 
 use crate::clock::{DAY, Ms};
 use crate::domain::manifests::{counter_u64, sub_clamped, unref_manifest_n};
@@ -17,7 +15,9 @@ use crate::domain::quota::release_reservation;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::tables::{self, SpaceRow};
-use crate::store::{CounterRows, Dir, KeyRange, Rows, StoreError, Table, WriteTx, run_write};
+use crate::store::{
+    CounterRows, Dir, KeyRange, Rows, StoreError, Table, WriteTx, run_read, run_write,
+};
 
 use super::BATCH;
 
@@ -78,189 +78,304 @@ fn drain(
     Ok(keys.len())
 }
 
-/// Progress of a full-table scan across purge transactions.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Scan {
-    #[default]
-    Start,
-    /// Continue after this key.
-    After(Vec<u8>),
-    Done,
+/// Backfill only pre-upgrade rows. Creation and removal already maintain the
+/// reverse indexes atomically. Read the row again while writing the index
+/// to avoid resurrecting a reservation or token removed during migration.
+async fn index_existing<V>(
+    db: &std::sync::Arc<dyn crate::MetaStore>,
+    source: tables::MapTable<V>,
+    index: tables::MapTable<tables::Empty>,
+    key: fn(&[u8], &V) -> Result<Vec<u8>, StoreError>,
+) -> Result<(), StoreError>
+where
+    V: serde::Serialize + serde::de::DeserializeOwned + 'static,
+{
+    let marker = [0, index.table.id()];
+    loop {
+        let Some(keys) = run_read(db.clone(), move |tx| {
+            let after = tx.get(Table::Due, &marker)?;
+            let range = match after.as_deref() {
+                None => KeyRange::all(),
+                Some([]) => return Ok::<_, StoreError>(None),
+                Some(k) => KeyRange::after(k),
+            };
+            Ok(Some(source.scan_keys(tx, range, BATCH, Dir::Asc)?))
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        for group in keys.chunks(24) {
+            let group = group.to_vec();
+            run_write(db.clone(), move |tx| {
+                tx.prefetch(&mut group.iter().map(|k| (source.table, k.clone())))?;
+                let mut entries = Vec::new();
+                for k in &group {
+                    if let Some(row) = source.get(tx, k)? {
+                        entries.push(key(k, &row)?);
+                    }
+                }
+                tx.prefetch_for_update(&mut entries.iter().map(|k| (index.table, k.clone())))?;
+                for k in entries {
+                    index.put(tx, &k, &tables::Empty {})?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .await?;
+        }
+        let next = if keys.len() == BATCH {
+            keys.last().unwrap().clone()
+        } else {
+            Vec::new()
+        };
+        let done = next.is_empty();
+        crate::store::deadlines::advance(db, marker, next).await?;
+        if done {
+            return Ok(());
+        }
+    }
 }
 
-/// Where the scans of the unindexed tables stand (kept by [`purge_space`] between
-/// transactions; a restart scans again from the start, which is correct but slower).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScanCursors {
-    pub reservations: Scan,
-    pub link_tokens: Scan,
+async fn build_indexes(db: &std::sync::Arc<dyn crate::MetaStore>) -> Result<(), StoreError> {
+    use tables::{link_token, link_token_by_space, reservation, reservation_by_space};
+    index_existing(db, reservation::T, reservation_by_space::T, |k, row| {
+        Ok(reservation_by_space::key(
+            &row.space_id,
+            &reservation::decode_key(k)?.reservation_id,
+        ))
+    })
+    .await?;
+    index_existing(db, link_token::T, link_token_by_space::T, |k, row| {
+        Ok(link_token_by_space::key(
+            &row.space_id,
+            &link_token::decode_key(k)?.token_hash,
+        ))
+    })
+    .await
 }
 
-/// One purge transaction of at most [`BATCH`] rows. Returns `(rows, done, cursors)`; the
-/// new cursors apply only if the transaction commits.
-pub fn purge_step(
+/// Each phase scans one space prefix. We can skip finished phases while
+/// the worker is running because the space is already closed to writes.
+/// A restart repeats the empty prefix scans and resumes from remaining rows.
+#[derive(Clone, Copy)]
+enum Phase {
+    Manifests,
+    Versions,
+    History,
+    Members,
+    Invitations,
+    Reservations,
+    Chunks,
+    Links,
+    Finish,
+}
+
+fn purge_step(
     tx: &mut (impl WriteTx + ?Sized),
     s: &[u8; 16],
     now: Ms,
-    cursors: &ScanCursors,
-) -> Result<(u64, bool, ScanCursors), StoreError> {
-    let mut cur = cursors.clone();
+    phase: Phase,
+) -> Result<(u64, Option<Phase>), StoreError> {
     let Some(space) = tables::space::T.get(tx, &tables::space::key(s))? else {
-        return Ok((0, true, cur));
+        return Ok((0, None));
     };
     if space.status != "deleted" {
-        return Ok((0, true, cur));
+        return Ok((0, None));
     }
     let owner = space.owner;
-    let p = tables::space::key(s); // the 16-byte prefix shared by every per-space table
-    let mut budget = BATCH;
-    let mut used = 0usize;
-    macro_rules! spend {
-        ($n:expr) => {{
-            let n: usize = $n;
-            used += n;
-            budget = budget.saturating_sub(n);
-            if budget == 0 {
-                return Ok((used as u64, false, cur));
+    let p = tables::space::key(s);
+    let mut buf = Vec::new();
+    // Keep high-fanout writes under the prefix budget even when every
+    // token, account, invitation and chunk has a different prefix.
+    const GROUP: usize = 24;
+    let (n, limit, next) = match phase {
+        Phase::Manifests => {
+            let rows = scan_counter_prefix(tx, Table::SpaceManifest, &p, BATCH)?;
+            let manifests = rows
+                .iter()
+                .map(|(k, _)| Ok(tables::space_manifest::decode_key(k)?.manifest_id))
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            tx.prefetch_for_update(&mut manifests.iter().flat_map(|m| {
+                [
+                    (Table::SpaceManifest, tables::space_manifest::key(s, m)),
+                    (Table::Mroot, tables::mroot::key(&owner, m)),
+                    (Table::Mstate, tables::mstate::key(&owner, m)),
+                    (Table::ChunkRef, tables::chunk_ref::key(&owner, m)),
+                    (Table::ManifestDrop, tables::manifest_drop::key(&owner, m)),
+                    (
+                        Table::ManifestSpace,
+                        tables::manifest_space::key(&owner, m, s),
+                    ),
+                ]
+            }))?;
+            for ((k, n), m) in rows.iter().zip(manifests) {
+                unref_manifest_n(tx, &owner, s, &m, counter_u64(*n), now)?;
+                tx.delete(Table::SpaceManifest, k)?;
             }
-        }};
-    }
-    // 1. Manifest references, to 0 (SI-12: snapshot/view references go only now).
-    for (k, n) in scan_counter_prefix(tx, Table::SpaceManifest, &p, budget)? {
-        let m = tables::space_manifest::decode_key(&k)?.manifest_id;
-        unref_manifest_n(tx, &owner, s, &m, counter_u64(n), now)?;
-        // `add` deletes a counter that reaches 0; a stray non-positive row goes too.
-        tx.delete(Table::SpaceManifest, &k)?;
-        spend!(1);
-    }
-    // 2. Version records.
-    spend!(drain(tx, Table::Version, &p, budget)?);
-    spend!(drain(tx, Table::VersionId, &p, budget)?);
-    // 3. Log: the space's share of log bytes leaves the owner's usage.
-    let mut buf = Vec::new();
-    let rows = tables::log::T.scan(tx, KeyRange::prefix(&p, &mut buf), budget, Dir::Asc)?;
-    let mut bytes = 0u64;
-    for (k, row) in &rows {
-        bytes = bytes.saturating_add(row.batch.len() as u64);
-        tx.delete(Table::Log, k)?;
-    }
-    sub_clamped(
-        tx,
-        tables::ns_used::T,
-        &tables::ns_used::key(&owner, &space.namespace),
-        bytes,
-    )?;
-    spend!(rows.len());
-    spend!(drain(tx, Table::LogHead, &p, budget)?);
-    spend!(drain(tx, Table::Devseq, &p, budget)?);
-    spend!(drain(tx, Table::Devbatch, &p, budget)?);
-    // 4. Keyring: likewise its bytes.
-    let mut buf = Vec::new();
-    let rows = tables::keyring::T.scan(tx, KeyRange::prefix(&p, &mut buf), budget, Dir::Asc)?;
-    let mut bytes = 0u64;
-    for (k, row) in &rows {
-        bytes = bytes.saturating_add(row.entry.len() as u64);
-        tx.delete(Table::Keyring, k)?;
-    }
-    sub_clamped(
-        tx,
-        tables::ns_used::T,
-        &tables::ns_used::key(&owner, &space.namespace),
-        bytes,
-    )?;
-    spend!(rows.len());
-    // 5. Members and their account_space rows.
-    let rows = scan_prefix(tx, Table::Member, &p, budget)?;
-    for (k, _) in &rows {
-        let subj = tables::member::decode_key(k)?.subject_id;
-        tables::account_space::T.delete(tx, &tables::account_space::key(&subj, s))?;
-        tx.delete(Table::Member, k)?;
-    }
-    spend!(rows.len());
-    // 6. Positions, checkpoints, objections, cursors, allowance counters, lease.
-    for t in [
-        Table::Position,
-        Table::Checkpoint,
-        Table::Objection,
-        Table::OverquotaDay,
-    ] {
-        spend!(drain(tx, t, &p, budget)?);
-    }
-    tables::lease::T.delete(tx, &tables::lease::key(s))?;
-    tables::retention_cursor::T.delete(tx, &tables::retention_cursor::key(s))?;
-    // 7. Invitations.
-    let mut buf = Vec::new();
-    let keys = tables::invite_by_space::T.scan_keys(
-        tx,
-        KeyRange::prefix(&p, &mut buf),
-        budget,
-        Dir::Asc,
-    )?;
-    for k in &keys {
-        let id = tables::invite_by_space::decode_key(k)?.invite_id;
-        if let Some(inv) = tables::invite::T.get(tx, &tables::invite::key(&id))? {
-            tables::invite_by_email::T
-                .delete(tx, &tables::invite_by_email::key(&inv.email_lc, &id))?;
+            (rows.len(), BATCH, Phase::Versions)
         }
-        tables::invite::T.delete(tx, &tables::invite::key(&id))?;
-        tx.delete(Table::InviteBySpace, k)?;
-    }
-    spend!(keys.len());
-    // 8. Reservations of the space (no per-space index): one page of the table per
-    // transaction, scanned rows counted against the budget.
-    while cur.reservations != Scan::Done {
-        let r = match &cur.reservations {
-            Scan::After(a) => KeyRange::after(a),
-            _ => KeyRange::all(),
-        };
-        let rows = tables::reservation::T.scan(tx, r, budget, Dir::Asc)?;
-        for (k, row) in &rows {
-            if row.space_id == *s {
-                let id = tables::reservation::decode_key(k)?.reservation_id;
-                release_reservation(tx, &id, row)?;
+        Phase::Versions => {
+            let mut n = 0;
+            for t in [
+                Table::Version,
+                Table::VersionId,
+                Table::LogHead,
+                Table::Devseq,
+                Table::Devbatch,
+            ] {
+                n += drain(tx, t, &p, BATCH - n)?;
+                if n == BATCH {
+                    break;
+                }
             }
+            (n, BATCH, Phase::History)
         }
-        cur.reservations = match rows.last() {
-            Some((k, _)) if rows.len() >= budget => Scan::After(k.clone()),
-            _ => Scan::Done,
-        };
-        spend!(rows.len());
-    }
-    // 9. Reachability rows.
-    let mut buf = Vec::new();
-    let keys =
-        tables::space_chunk::T.scan_keys(tx, KeyRange::prefix(&p, &mut buf), budget, Dir::Asc)?;
-    for k in &keys {
-        let c = tables::space_chunk::decode_key(k)?.chunk_id;
-        tables::chunk_space::T.delete(tx, &tables::chunk_space::key(&c, s))?;
-        tx.delete(Table::SpaceChunk, k)?;
-    }
-    spend!(keys.len());
-    // 10. Writer counters.
-    spend!(drain(tx, Table::WriterUsed, &p, budget)?);
-    spend!(drain(tx, Table::WriterReserved, &p, budget)?);
-    // 11. Link tokens of the space (keyed by token hash), likewise.
-    while cur.link_tokens != Scan::Done {
-        let r = match &cur.link_tokens {
-            Scan::After(a) => KeyRange::after(a),
-            _ => KeyRange::all(),
-        };
-        let rows = tables::link_token::T.scan(tx, r, budget, Dir::Asc)?;
-        for (k, row) in &rows {
-            if row.space_id == *s {
-                tx.delete(Table::LinkToken, k)?;
+        Phase::History => {
+            // Log batches and keyring entries can be large. Bound how many
+            // encoded payloads are resident at once.
+            const RECORDS: usize = 8;
+            let logs =
+                tables::log::T.scan(tx, KeyRange::prefix(&p, &mut buf), RECORDS, Dir::Asc)?;
+            let mut bytes = 0u64;
+            let mut n = logs.len();
+            for (k, row) in logs {
+                bytes = bytes.saturating_add(row.batch.len() as u64);
+                tx.delete(Table::Log, &k)?;
             }
+            if n < RECORDS {
+                let keys = tables::keyring::T.scan(
+                    tx,
+                    KeyRange::prefix(&p, &mut buf),
+                    RECORDS - n,
+                    Dir::Asc,
+                )?;
+                n += keys.len();
+                for (k, row) in keys {
+                    bytes = bytes.saturating_add(row.entry.len() as u64);
+                    tx.delete(Table::Keyring, &k)?;
+                }
+            }
+            sub_clamped(
+                tx,
+                tables::ns_used::T,
+                &tables::ns_used::key(&owner, &space.namespace),
+                bytes,
+            )?;
+            (n, RECORDS, Phase::Members)
         }
-        cur.link_tokens = match rows.last() {
-            Some((k, _)) if rows.len() >= budget => Scan::After(k.clone()),
-            _ => Scan::Done,
-        };
-        spend!(rows.len());
-    }
-    // 12. The space itself.
-    spend!(drain(tx, Table::SpaceChild, &p, budget)?);
-    finish_space(tx, s, &space)?;
-    Ok((used as u64 + 1, true, cur))
+        Phase::Members => {
+            let rows = scan_prefix(tx, Table::Member, &p, GROUP)?;
+            let mut accounts = Vec::new();
+            for (k, _) in &rows {
+                let subj = tables::member::decode_key(k)?.subject_id;
+                accounts.push(tables::account_space::key(&subj, s));
+            }
+            tx.prefetch_for_update(&mut accounts.iter().map(|k| (Table::AccountSpace, k.clone())))?;
+            for ((k, _), account) in rows.iter().zip(accounts) {
+                tx.delete(Table::AccountSpace, &account)?;
+                tx.delete(Table::Member, k)?;
+            }
+            (rows.len(), GROUP, Phase::Invitations)
+        }
+        Phase::Invitations => {
+            let keys = tables::invite_by_space::T.scan_keys(
+                tx,
+                KeyRange::prefix(&p, &mut buf),
+                GROUP,
+                Dir::Asc,
+            )?;
+            for k in &keys {
+                let id = tables::invite_by_space::decode_key(k)?.invite_id;
+                if let Some(inv) = tables::invite::T.get(tx, &tables::invite::key(&id))? {
+                    tables::invite_by_email::T
+                        .delete(tx, &tables::invite_by_email::key(&inv.email_lc, &id))?;
+                }
+                tables::invite::T.delete(tx, &tables::invite::key(&id))?;
+                tx.delete(Table::InviteBySpace, k)?;
+            }
+            (keys.len(), GROUP, Phase::Reservations)
+        }
+        Phase::Reservations => {
+            let keys = tables::reservation_by_space::T.scan_keys(
+                tx,
+                KeyRange::prefix(&p, &mut buf),
+                GROUP,
+                Dir::Asc,
+            )?;
+            for k in &keys {
+                let id = tables::reservation_by_space::decode_key(k)?.reservation_id;
+                if let Some(row) = tables::reservation::T.get(tx, &tables::reservation::key(&id))?
+                    && row.space_id == *s
+                {
+                    release_reservation(tx, &id, &row)?;
+                } else {
+                    tx.delete(Table::ReservationBySpace, k)?;
+                }
+            }
+            (keys.len(), GROUP, Phase::Chunks)
+        }
+        Phase::Chunks => {
+            let keys = tables::space_chunk::T.scan_keys(
+                tx,
+                KeyRange::prefix(&p, &mut buf),
+                GROUP,
+                Dir::Asc,
+            )?;
+            let mut reverse = Vec::new();
+            for k in &keys {
+                let c = tables::space_chunk::decode_key(k)?.chunk_id;
+                reverse.push(tables::chunk_space::key(&c, s));
+            }
+            tx.prefetch_for_update(&mut reverse.iter().map(|k| (Table::ChunkSpace, k.clone())))?;
+            for (k, reverse) in keys.iter().zip(reverse) {
+                tx.delete(Table::ChunkSpace, &reverse)?;
+                tx.delete(Table::SpaceChunk, k)?;
+            }
+            (keys.len(), GROUP, Phase::Links)
+        }
+        Phase::Links => {
+            let keys = tables::link_token_by_space::T.scan_keys(
+                tx,
+                KeyRange::prefix(&p, &mut buf),
+                GROUP,
+                Dir::Asc,
+            )?;
+            for k in &keys {
+                let hash = tables::link_token_by_space::decode_key(k)?.token_hash;
+                let key = tables::link_token::key(&hash);
+                if tables::link_token::T
+                    .get(tx, &key)?
+                    .is_some_and(|r| r.space_id == *s)
+                {
+                    tx.delete(Table::LinkToken, &key)?;
+                }
+                tx.delete(Table::LinkTokenBySpace, k)?;
+            }
+            (keys.len(), GROUP, Phase::Finish)
+        }
+        Phase::Finish => {
+            let mut n = 0;
+            for t in [
+                Table::Position,
+                Table::Checkpoint,
+                Table::Objection,
+                Table::OverquotaDay,
+                Table::WriterUsed,
+                Table::WriterReserved,
+                Table::SpaceChild,
+            ] {
+                n += drain(tx, t, &p, BATCH - n)?;
+                if n == BATCH {
+                    return Ok((n as u64, Some(phase)));
+                }
+            }
+            tables::lease::T.delete(tx, &tables::lease::key(s))?;
+            tables::retention_cursor::T.delete(tx, &tables::retention_cursor::key(s))?;
+            finish_space(tx, s, &space)?;
+            return Ok((n as u64 + 1, None));
+        }
+    };
+    Ok((n as u64, Some(if n == limit { phase } else { next })))
 }
 
 fn finish_space(
@@ -279,31 +394,31 @@ fn finish_space(
 
 /// Purges one space completely (all of its purge transactions).
 pub async fn purge_space(state: &AppState, s: [u8; 16]) -> Result<u64, ApiError> {
+    build_indexes(&state.meta).await?;
     purge_matching(state, s, None).await
 }
 
 async fn purge_matching(state: &AppState, s: [u8; 16], due: Option<Ms>) -> Result<u64, ApiError> {
     let mut total = 0u64;
-    let mut cursors = ScanCursors::default();
+    let mut phase = Phase::Manifests;
     loop {
         let now = state.now_ms();
-        let c = cursors.clone();
-        let (n, done, next) = run_write(state.meta.clone(), move |tx| {
+        let (n, next) = run_write(state.meta.clone(), move |tx| {
             if let Some(at) = due
                 && !tables::space::T
                     .get(tx, &tables::space::key(&s))?
                     .is_some_and(|row| tables::space::T.due(&row) == Some(at))
             {
-                return Ok::<_, ApiError>((0, true, c.clone()));
+                return Ok::<_, ApiError>((0, None));
             }
-            Ok::<_, ApiError>(purge_step(tx, &s, now, &c)?)
+            Ok::<_, ApiError>(purge_step(tx, &s, now, phase)?)
         })
         .await?;
-        cursors = next;
         total += n;
-        if done {
+        let Some(next) = next else {
             return Ok(total);
-        }
+        };
+        phase = next;
     }
 }
 
@@ -311,6 +426,7 @@ async fn purge_matching(state: &AppState, s: [u8; 16], due: Option<Ms>) -> Resul
 pub async fn run(state: &AppState) -> Result<u64, ApiError> {
     use crate::store::deadlines;
     deadlines::backfill(&state.meta, tables::space::T).await?;
+    build_indexes(&state.meta).await?;
     let now = state.now_ms();
     let mut purged = 0;
     loop {
@@ -344,12 +460,10 @@ mod tests {
     use crate::store::tables::{LinkTokenRow, ReservationRow};
     use crate::store::{MetaStore, run_read};
 
-    /// S-9.13 module contract ("transactions of at most 1,000 rows"), ROB-6: the
-    /// reservation and link-token tables, which have no per-space index, are scanned once
-    /// across transactions (cursor), each transaction scanning at most BATCH rows; only the
-    /// space's rows go.
+    /// Upgrade two pages plus a tail of old data. Purge only the selected
+    /// space and recover from a restart after a partially drained index.
     #[tokio::test]
-    async fn unindexed_scans_are_bounded_and_resumed() {
+    async fn reverse_indexes_survive_restarts_and_isolate_each_space() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn MetaStore> =
             Arc::new(SqliteStore::open(dir.path().join("p.sqlite3")).unwrap());
@@ -371,7 +485,7 @@ mod tests {
                 },
             )?;
             for i in 0..total {
-                let sp = if i % 100 == 0 { s } else { other };
+                let sp = if i % 30 == 0 { s } else { other };
                 tables::reservation::T.put(
                     tx,
                     &tables::reservation::key(&format!("r_{i:06}")),
@@ -400,26 +514,38 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut cursors = ScanCursors::default();
+        build_indexes(&store).await.unwrap();
+        build_indexes(&store).await.unwrap();
+        let mut phase = Phase::Manifests;
+        let mut restarted = false;
         let mut steps = 0;
         loop {
-            let c = cursors.clone();
-            let (n, done, next) = run_write(store.clone(), move |tx| {
-                Ok::<_, ApiError>(purge_step(tx, &s, 0, &c)?)
-            })
-            .await
-            .unwrap();
-            assert!(n as usize <= BATCH + 1, "{n} rows in one transaction");
-            cursors = next;
+            let (n, next) = run_write(store.clone(), move |tx| purge_step(tx, &s, 0, phase))
+                .await
+                .unwrap();
+            assert!(n as usize <= BATCH, "{n} rows in one transaction");
             steps += 1;
-            assert!(steps < 20, "the scans make progress");
-            if done {
+            assert!(steps < 30, "the scans make progress");
+            let Some(next) = next else {
                 break;
+            };
+            if !restarted && matches!(phase, Phase::Reservations) {
+                restarted = true;
+                phase = Phase::Manifests;
+            } else {
+                phase = next;
             }
         }
+        assert!(restarted);
         let (res, links) = run_read(store.clone(), move |tx| {
             let r = tables::reservation::T.scan(tx, KeyRange::all(), 10_000, Dir::Asc)?;
             let l = tables::link_token::T.scan(tx, KeyRange::all(), 10_000, Dir::Asc)?;
+            for index in [Table::LinkTokenBySpace, Table::ReservationBySpace] {
+                let remaining = tx.scan(index, KeyRange::all(), 10_000, Dir::Asc)?;
+                assert_eq!(remaining.len(), total - total.div_ceil(30));
+                assert!(remaining.iter().all(|(k, _)| k.starts_with(&other)));
+            }
+            assert_eq!(r.len(), total - total.div_ceil(30));
             Ok::<_, ApiError>((
                 r.iter().filter(|(_, v)| v.space_id == s).count(),
                 (l.len(), l.iter().filter(|(_, v)| v.space_id == s).count()),
@@ -429,6 +555,6 @@ mod tests {
         .unwrap();
         assert_eq!(res, 0);
         assert_eq!(links.1, 0);
-        assert_eq!(links.0, total - total.div_ceil(100));
+        assert_eq!(links.0, total - total.div_ceil(30));
     }
 }

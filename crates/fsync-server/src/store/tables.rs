@@ -1037,6 +1037,7 @@ tables! {
     space_child: SpaceChild, map(Empty), [parent_id: id16, child_id: id16];
     space_by_owner: SpaceByOwner, map(Empty), [owner: id32, space_id: id16];
     link_token: LinkToken, map(LinkTokenRow), [token_hash: id32];
+    link_token_by_space: LinkTokenBySpace, map(Empty), [space_id: id16, token_hash: id32];
     lease: Lease, map(LeaseRow), [space_id: id16], due = |r| Some(r.expires_ms);
     /// Truncation floor (spec 6.7).
     position: Position, map(PositionRow), [space_id: id16, device_id: id16];
@@ -1083,6 +1084,7 @@ tables! {
     blob_delete: BlobDelete, map(Empty), [chunk_id: id32];
     object_reap: ObjectReap, map(ObjectReapRow), [after_ms: ms, object: id32];
     reservation: Reservation, map(ReservationRow), [reservation_id: str];
+    reservation_by_space: ReservationBySpace, map(Empty), [space_id: id16, reservation_id: str];
     reservation_expiry: ReservationExpiry, map(Empty), [expires_ms: ms, reservation_id: str];
     ns_used: NsUsed, counter, [owner: id32, namespace: str];
     ns_reserved: NsReserved, counter, [owner: id32, namespace: str];
@@ -1186,6 +1188,8 @@ mod tests {
             (blob_delete::T.table, TableKind::Map),
             (object_reap::T.table, TableKind::Map),
             (reservation::T.table, TableKind::Map),
+            (reservation_by_space::T.table, TableKind::Map),
+            (link_token_by_space::T.table, TableKind::Map),
             (reservation_expiry::T.table, TableKind::Map),
             (ns_used::T.table, TableKind::Counter),
             (ns_reserved::T.table, TableKind::Counter),

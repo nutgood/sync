@@ -32,6 +32,24 @@ pub struct Due {
     pub deadline: Ms,
 }
 
+/// Store the last covered source key. A concurrent backfill may already
+/// be further ahead. Never overwrite its progress with an earlier cursor.
+pub(crate) async fn advance(
+    db: &Arc<dyn MetaStore>,
+    marker: [u8; 2],
+    next: Vec<u8>,
+) -> Result<(), StoreError> {
+    run_write(db.clone(), move |tx| {
+        if let Some(previous) = tx.get(Table::Due, &marker)?
+            && (previous.is_empty() || (!next.is_empty() && previous >= next))
+        {
+            return Ok(());
+        }
+        tx.put(Table::Due, &marker, &next)
+    })
+    .await
+}
+
 /// Upgrade existing databases incrementally. A marker with an empty
 /// value means the table has been covered once. New inserts behind the
 /// cursor already maintain the index. If interrupted, at most one page
@@ -77,15 +95,7 @@ where
             })
             .await?;
         }
-        run_write(db.clone(), move |tx| {
-            if let Some(previous) = tx.get(Table::Due, &marker)?
-                && (previous.is_empty() || (!next.is_empty() && previous >= next))
-            {
-                return Ok(());
-            }
-            tx.put(Table::Due, &marker, &next)
-        })
-        .await?;
+        advance(db, marker, next).await?;
         if finished {
             return Ok(());
         }

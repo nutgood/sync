@@ -119,6 +119,11 @@ pub fn reserve_tx(
         expires_ms,
     };
     tables::reservation::T.put(tx, &tables::reservation::key(id), &row)?;
+    tables::reservation_by_space::T.put(
+        tx,
+        &tables::reservation_by_space::key(&space, id),
+        &Empty {},
+    )?;
     tables::reservation_expiry::T.put(
         tx,
         &tables::reservation_expiry::key(expires_ms, id),
@@ -196,6 +201,8 @@ pub fn release_reservation(
         left,
     )?;
     tables::reservation::T.delete(tx, &tables::reservation::key(id))?;
+    tables::reservation_by_space::T
+        .delete(tx, &tables::reservation_by_space::key(&row.space_id, id))?;
     tables::reservation_expiry::T.delete(tx, &tables::reservation_expiry::key(row.expires_ms, id))
 }
 

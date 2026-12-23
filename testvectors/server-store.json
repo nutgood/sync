@@ -420,6 +420,16 @@
       "id": 69,
       "kind": "map",
       "name": "due"
+    },
+    {
+      "id": 70,
+      "kind": "map",
+      "name": "reservation_by_space"
+    },
+    {
+      "id": 71,
+      "kind": "map",
+      "name": "link_token_by_space"
     }
   ]
 }

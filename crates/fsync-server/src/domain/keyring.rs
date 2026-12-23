@@ -411,6 +411,11 @@ fn put_member(
     match r.kind {
         MemberKind::Link => {
             if let Some(l) = &r.link {
+                tables::link_token_by_space::T.put(
+                    tx,
+                    &tables::link_token_by_space::key(space, &l.bearer_hash.0),
+                    &tables::Empty {},
+                )?;
                 tables::link_token::T.put(
                     tx,
                     &tables::link_token::key(&l.bearer_hash.0),
@@ -1711,6 +1716,10 @@ fn kind_rules(
             tables::member::T.delete(tx, &tables::member::key(space, &before.member.0))?;
             match &before.link {
                 Some(l) => {
+                    tables::link_token_by_space::T.delete(
+                        tx,
+                        &tables::link_token_by_space::key(space, &l.bearer_hash.0),
+                    )?;
                     tables::link_token::T.delete(tx, &tables::link_token::key(&l.bearer_hash.0))?
                 }
                 None => tables::account_space::T

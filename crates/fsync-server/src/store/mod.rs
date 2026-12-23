@@ -142,6 +142,9 @@ define_tables! {
     Transient = 68, "transient", Map;
     // Time-ordered index for scheduled maintenance and its backfill cursors.
     Due = 69, "due", Map;
+    // Purge reverse indexes, removed with their corresponding source rows.
+    ReservationBySpace = 70, "reservation_by_space", Map;
+    LinkTokenBySpace = 71, "link_token_by_space", Map;
 }
 
 /// Maximum rows per scan (server.md S-3.1: `limit` in 1..=10_000).
@@ -717,11 +720,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// server.md S-3.1/S-4.4: ids are the S-4.4 numbers 1..=65 and extensions 66 through 69, unique, names unique,
+    /// server.md S-3.1/S-4.4: ids are the S-4.4 numbers 1..=65 and extensions 66 through 71, unique, names unique,
     /// `ALL` in id order, counter tables exactly the ones marked Counter.
     #[test]
     fn table_catalogue() {
-        assert_eq!(Table::ALL.len(), 69);
+        assert_eq!(Table::ALL.len(), 71);
         let mut names = HashSet::new();
         for (i, t) in Table::ALL.iter().enumerate() {
             assert_eq!(usize::from(t.id()), i + 1);
@@ -734,7 +737,7 @@ mod tests {
             );
         }
         assert_eq!(Table::from_id(0), None);
-        assert_eq!(Table::from_id(70), None);
+        assert_eq!(Table::from_id(72), None);
         let counters: Vec<&str> = Table::ALL
             .iter()
             .filter(|t| t.kind() == TableKind::Counter)
