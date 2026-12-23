@@ -10,7 +10,7 @@ use std::{fs, io::Write, path::Path};
 
 const MARKER: &str = "postgres-volume";
 const PENDING: &str = ".postgres-volume.pending";
-const ID: &[u8] = b"storage/volume";
+pub(crate) const ID: &[u8] = b"storage/volume";
 const MISMATCH: &str = "PostgreSQL and the data directory do not match. Check the database URL and restore the paired volume.";
 
 fn error(msg: &str) -> StoreError {
@@ -87,6 +87,32 @@ pub fn verify_volume(cfg: &Config, db: &dyn MetaStore) -> Result<(), StoreError>
     })
 }
 
+/// Never import local accounts or reuse a file backend's paths in S3 mode.
+pub(crate) fn check_scratch(cfg: &Config) -> Result<(), StoreError> {
+    let dir = &cfg.data_dir;
+    check_sqlite(dir)?;
+    for path in [cfg.meta_path(), cfg.blobs_dir(), dir.join("drive.sqlite3")] {
+        if path.try_exists().map_err(io)? {
+            return Err(error("use a fresh, private scratch directory for S3"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if rustix::fs::statfs(dir)
+        .map_err(|_| error("cannot inspect scratch directory"))?
+        .f_type
+        == rustix::fs::NFS_SUPER_MAGIC
+    {
+        return Err(error("S3 scratch space must not be shared over NFS"));
+    }
+    let guard = dir.join("s3-scratch");
+    if !guard.try_exists().map_err(io)? {
+        fs::File::create_new(guard)
+            .and_then(|f| f.sync_all())
+            .map_err(io)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn check_sqlite(dir: &Path) -> Result<(), StoreError> {
     if dir.join(MARKER).try_exists().map_err(io)? || dir.join(PENDING).try_exists().map_err(io)? {
         return Err(error(
@@ -105,7 +131,7 @@ fn marker(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     }
 }
 
-fn empty(tx: &mut dyn ReadTx) -> Result<bool, StoreError> {
+pub(crate) fn empty(tx: &mut dyn ReadTx) -> Result<bool, StoreError> {
     for &t in Table::ALL {
         let found = match t.kind() {
             TableKind::Map => !tx.scan(t, KeyRange::all(), 1, Dir::Asc)?.is_empty(),
@@ -225,6 +251,9 @@ fn copy_rows(src: &mut dyn ReadTx, dst: &mut dyn WriteTx) -> Result<(), StoreErr
 /// Offline SQLite to PostgreSQL migration. Hold the exclusive host lock
 /// for the full operation. PostgreSQL must be configured and empty.
 pub async fn migrate_postgres(cfg: &Config) -> Result<(), StoreError> {
+    if cfg.s3.is_some() || cfg.data_dir.join("s3-scratch").try_exists().map_err(io)? {
+        return Err(error("migrate-postgres only migrates local file volumes"));
+    }
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
         let db = PostgresStore::open(&cfg.database)?;

@@ -50,6 +50,8 @@ pub struct Config {
     /// Refuse to start on an unmounted local directory in NFS deployments.
     pub require_nfs: bool,
     pub database: crate::store::DatabaseConfig,
+    /// Shared immutable objects. None retains the local file store.
+    pub s3: Option<crate::blob::S3Config>,
     pub session: SessionConfig,
     pub oidc: OidcConfig,
     pub metering: MeteringConfig,
@@ -73,6 +75,7 @@ impl Default for Config {
             data_dir: PathBuf::from("./data"),
             require_nfs: false,
             database: Default::default(),
+            s3: None,
             session: SessionConfig::default(),
             oidc: OidcConfig::default(),
             metering: MeteringConfig::default(),
@@ -523,6 +526,7 @@ impl Config {
             }
             self.data_dir = PathBuf::from(v);
         }
+        crate::blob::S3Config::apply_env(&mut self.s3, &env).map_err(|e| invalid(e.to_string()))?;
         self.database
             .apply_env(&env)
             .map_err(|e| invalid(e.to_string()))?;
@@ -538,6 +542,14 @@ impl Config {
         self.database
             .validate()
             .map_err(|e| invalid(e.to_string()))?;
+        if let Some(s3) = &self.s3 {
+            if !self.database.enabled() || self.require_nfs {
+                return Err(invalid(
+                    "S3 requires PostgreSQL and separate local scratch space without NFS",
+                ));
+            }
+            s3.validate().map_err(|e| invalid(e.to_string()))?;
+        }
         if self.data_dir.as_os_str().is_empty() {
             return Err(invalid("data_dir must not be empty"));
         }

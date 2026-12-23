@@ -63,6 +63,7 @@ fn vectors() -> Value {
         "medge(O, M, 5)": h(&tables::medge::key(&a, &m, 5)),
         "ns_used(O, ns)": h(&tables::ns_used::key(&a, "org.example.drive")),
         "reservation_expiry(ms, id)": h(&tables::reservation_expiry::key(1_700_000_086_400, "r_AAAAAAAAAAAAAAAAAAAAAA")),
+        "object_reap(ms, object)": h(&tables::object_reap::key(10, &c)),
         "idem_expiry(ms, scope, key)": h(&tables::idem_expiry::key(5, "acct", "k")),
     });
 
@@ -145,7 +146,9 @@ fn vectors() -> Value {
             sent_count: 1,
             last_sent_ms: Some(10),
         }),
-        "blob": row(Table::Blob, &BlobRow { size: 4_326_434, owners: 1 }),
+        "blob": row(Table::Blob, &BlobRow { size: 4_326_434, owners: 1, object: None }),
+        "blob_with_object": row(Table::Blob, &BlobRow { size: 4_326_434, owners: 1, object: Some(c) }),
+        "object_reap": row(Table::ObjectReap, &ObjectReapRow { pending:true }),
         "owner_chunk": row(Table::OwnerChunk, &OwnerChunkRow {
             size: 65_552, space_id: s, namespace: "org.example.drive".into(), writer: a2,
             staged_ms: 12, del_ms: None,

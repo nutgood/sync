@@ -109,7 +109,7 @@ impl ServerDeps {
         let mut cfg = cfg.clone();
         cfg.validate()?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let (meta, blobs) = open_storage(&cfg).await?;
+        let (meta, blobs) = open_backends(&cfg).await?;
         let mailer: Arc<dyn Mailer> = match cfg.mail.kind {
             config::MailKind::Log => Arc::new(LogMailer),
             config::MailKind::Dir => Arc::new(DirMailer::new(
@@ -130,7 +130,7 @@ impl ServerDeps {
         Ok(ServerDeps {
             clock,
             meta,
-            blobs: Arc::new(blobs),
+            blobs,
             mailer,
             manifests: Arc::new(HttpsManifestFetcher::new()?),
             id_tokens: Arc::new(JwksVerifier::new(&cfg.oidc, dev)?),
@@ -255,12 +255,42 @@ pub enum StorageOpenError {
 /// Open only the transactional database. Operator commands must never
 /// clear temporary files while the server is running.
 pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
+    let db = open_database(cfg).await?;
+    if let Some(s3) = &cfg.s3 {
+        blob::s3::S3BlobStore::open(s3, db.clone())
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+    }
+    Ok(db)
+}
+
+async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || -> Result<Arc<dyn MetaStore>, StoreError> {
         cfg.database.validate()?;
         store::check_mount(&cfg.data_dir, cfg.database.enabled(), cfg.require_nfs)?;
         if cfg.require_nfs {
             store::check_mount(&cfg.blobs_dir(), true, true)?;
+        }
+        if let Some(s3) = &cfg.s3 {
+            s3.validate()?;
+            if !cfg.database.enabled() || cfg.require_nfs {
+                return Err(StoreError::Backend(
+                    "S3 requires PostgreSQL and a separate scratch directory".into(),
+                ));
+            }
+            store::volume::check_scratch(&cfg)?;
+            return Ok(Arc::new(PostgresStore::open(&cfg.database)?));
+        }
+        if cfg
+            .data_dir
+            .join("s3-scratch")
+            .try_exists()
+            .map_err(|e| StoreError::Backend(e.to_string()))?
+        {
+            return Err(StoreError::Backend(
+                "S3 configuration missing for this data directory".into(),
+            ));
         }
         if cfg.database.enabled() {
             let db = PostgresStore::open(&cfg.database)?;
@@ -281,8 +311,36 @@ pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreErro
 pub async fn open_storage(
     cfg: &Config,
 ) -> Result<(Arc<dyn MetaStore>, FsBlobStore), StorageOpenError> {
+    if cfg.s3.is_some() {
+        return Err(BlobError::Config(
+            "open_storage is for file volumes, use open_backends for S3",
+        )
+        .into());
+    }
     tokio::fs::create_dir_all(&cfg.data_dir).await?;
     let meta = open_metadata(cfg).await?;
+    reset_tmp(cfg).await?;
+    let blobs = FsBlobStore::open(cfg.blobs_dir()).await?;
+    Ok((meta, blobs))
+}
+
+/// Open the configured metadata and ciphertext backends. A replica's upload
+/// spool is private to that replica, even when its object store is shared.
+pub async fn open_backends(
+    cfg: &Config,
+) -> Result<(Arc<dyn MetaStore>, Arc<dyn BlobStore>), StorageOpenError> {
+    let Some(s3) = &cfg.s3 else {
+        let (meta, files) = open_storage(cfg).await?;
+        return Ok((meta, Arc::new(files)));
+    };
+    tokio::fs::create_dir_all(&cfg.data_dir).await?;
+    let meta = open_database(cfg).await?;
+    let blobs = blob::s3::S3BlobStore::open(s3, meta.clone()).await?;
+    reset_tmp(cfg).await?;
+    Ok((meta, Arc::new(blobs)))
+}
+
+async fn reset_tmp(cfg: &Config) -> Result<(), StorageOpenError> {
     let tmp = cfg.tmp_dir();
     match tokio::fs::remove_dir_all(&tmp).await {
         Ok(()) => {}
@@ -290,8 +348,7 @@ pub async fn open_storage(
         Err(e) => return Err(e.into()),
     }
     tokio::fs::create_dir_all(&tmp).await?;
-    let blobs = FsBlobStore::open(cfg.blobs_dir()).await?;
-    Ok((meta, blobs))
+    Ok(())
 }
 
 #[cfg(test)]

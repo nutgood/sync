@@ -217,7 +217,10 @@ impl From<StoreError> for ApiError {
 
 impl From<BlobError> for ApiError {
     fn from(e: BlobError) -> Self {
-        ApiError::internal(format!("blob: {e}"))
+        match e {
+            BlobError::Unavailable(_) => ApiError::unavailable(),
+            _ => ApiError::internal(format!("blob: {e}")),
+        }
     }
 }
 

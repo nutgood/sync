@@ -711,6 +711,17 @@ pub struct InviteRow {
 pub struct BlobRow {
     pub size: u64,
     pub owners: u32,
+    /// File stores use the logical chunk id. Shared stores use an immutable,
+    /// unique physical key for the lifetime of this allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub object: Option<[u8; 32]>,
+}
+
+/// An uncommitted upload can only become live while its intent is pending.
+/// Fencing the intent or retiring a live allocation makes deletion final.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectReapRow {
+    pub pending: bool,
 }
 
 /// `owner_chunk` value (spec 10.6 `(chunk,"loc")` + `(chunk,"del")`, per owner). Counted
@@ -1047,6 +1058,7 @@ tables! {
     manifest_space: ManifestSpace, map(Empty), [owner: id32, manifest_id: id32, space_id: id16];
     manifest_drop: ManifestDrop, map(ManifestDropRow), [owner: id32, manifest_id: id32];
     blob_delete: BlobDelete, map(Empty), [chunk_id: id32];
+    object_reap: ObjectReap, map(ObjectReapRow), [after_ms: ms, object: id32];
     reservation: Reservation, map(ReservationRow), [reservation_id: str];
     reservation_expiry: ReservationExpiry, map(Empty), [expires_ms: ms, reservation_id: str];
     ns_used: NsUsed, counter, [owner: id32, namespace: str];
@@ -1133,6 +1145,7 @@ mod tests {
             (manifest_space::T.table, TableKind::Map),
             (manifest_drop::T.table, TableKind::Map),
             (blob_delete::T.table, TableKind::Map),
+            (object_reap::T.table, TableKind::Map),
             (reservation::T.table, TableKind::Map),
             (reservation_expiry::T.table, TableKind::Map),
             (ns_used::T.table, TableKind::Counter),

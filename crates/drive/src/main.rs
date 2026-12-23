@@ -20,7 +20,7 @@ use clap::{Parser, Subcommand};
 use drive_web::{Site, assets};
 use fsync_server::clock::system_ms;
 use fsync_server::{
-    Clock, Config, DirMailer, Server, ServerDeps, StaticManifestFetcher, SystemClock, open_storage,
+    Clock, Config, DirMailer, Server, ServerDeps, StaticManifestFetcher, SystemClock, open_backends,
 };
 use identity::Identity;
 use sites::Sites;
@@ -142,7 +142,7 @@ async fn local_services(
     clock: Arc<dyn Clock>,
     login: oidc::Settings,
 ) -> Result<(Arc<Identity>, ServerDeps), Failure> {
-    let (meta, blobs) = open_storage(cfg).await?;
+    let (meta, blobs) = open_backends(cfg).await?;
     let mut identity = Identity::open(meta.clone(), &cfg.data_dir).await?;
     identity.login = login;
     let id = Arc::new(identity);
@@ -152,7 +152,7 @@ async fn local_services(
         ServerDeps {
             clock,
             meta,
-            blobs: Arc::new(blobs),
+            blobs,
             id_tokens: id,
             manifests: Arc::new(StaticManifestFetcher::new()),
             mailer: Arc::new(mailer),
@@ -209,6 +209,8 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     }
     let mut database = fsync_server::store::DatabaseConfig::default();
     database.apply_env(|k| std::env::var(k).ok())?;
+    let mut s3 = None;
+    fsync_server::blob::S3Config::apply_env(&mut s3, |k| std::env::var(k).ok())?;
     fsync_server::store::check_mount(&cli.data, database.enabled(), cli.require_nfs)?;
     create_data(&cli.data)?;
     if cli.wait_for_database > 0 {
@@ -223,6 +225,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             data_dir: cli.data,
             require_nfs: cli.require_nfs,
             database,
+            s3,
             ..Config::default()
         })
         .await?;
@@ -236,6 +239,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             data_dir: cli.data.clone(),
             require_nfs: cli.require_nfs,
             database,
+            s3,
             ..Config::default()
         })
         .await?;
@@ -277,6 +281,8 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     let mut cfg = config(&cli, listener.local_addr()?)?;
     cfg.database = database;
+    cfg.s3 = s3;
+    cfg.validate()?;
     let sites = Sites::load(&cli, &cfg.public_url)?;
     let origin = sites.drive.clone();
     let login = oidc::Settings::from_env(&cfg, &sites)?;

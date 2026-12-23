@@ -305,6 +305,19 @@ pub fn stage_chunk(
     size: u64,
     now: Ms,
 ) -> Result<bool, ApiError> {
+    stage_stored(tx, ctx, chunk, size, now, None)
+}
+
+/// An object key is provided only when publishing a new remote allocation.
+/// If a concurrent writer already owns the chunk, keep that writer's mapping.
+pub(crate) fn stage_stored(
+    tx: &mut (impl WriteTx + ?Sized),
+    ctx: &StageCtx,
+    chunk: &[u8; 32],
+    size: u64,
+    now: Ms,
+    object: Option<[u8; 32]>,
+) -> Result<bool, ApiError> {
     // 1. Reservation still valid and large enough (spec 11.2 step 4).
     let rk = tables::reservation::key(&ctx.reservation_id);
     let mut r = tables::reservation::T
@@ -334,7 +347,11 @@ pub fn stage_chunk(
             )));
         }
         Some(b) => b,
-        None => BlobRow { size, owners: 0 },
+        None => BlobRow {
+            size,
+            owners: 0,
+            object,
+        },
     };
     // 3. The owner's row.
     let ok = tables::owner_chunk::key(&owner, chunk);
@@ -1070,6 +1087,7 @@ pub fn delete_owner_row(
     tx: &mut (impl WriteTx + ?Sized),
     owner: &[u8; 32],
     chunk: &[u8; 32],
+    now: Ms,
 ) -> Result<bool, StoreError> {
     let ok = tables::owner_chunk::key(owner, chunk);
     let Some(row) = tables::owner_chunk::T.get(tx, &ok)? else {
@@ -1119,7 +1137,11 @@ pub fn delete_owner_row(
     blob.owners = blob.owners.saturating_sub(1);
     if blob.owners == 0 {
         tables::blob::T.delete(tx, &bk)?;
-        tables::blob_delete::T.put(tx, &tables::blob_delete::key(chunk), &Empty {})?;
+        if let Some(object) = blob.object {
+            super::objects::retire(tx, &object, now)?;
+        } else {
+            tables::blob_delete::T.put(tx, &tables::blob_delete::key(chunk), &Empty {})?;
+        }
         return Ok(true);
     }
     tables::blob::T.put(tx, &bk, &blob)?;
@@ -1314,7 +1336,16 @@ pub struct ReadTarget {
 /// What a read may serve: each requested chunk with its stored size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadPlan {
-    pub chunks: Vec<([u8; 32], u64)>,
+    pub chunks: Vec<ReadChunk>,
+}
+
+/// The logical id goes on the wire. The physical key belongs to the
+/// same authorized metadata snapshot and is never disclosed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadChunk {
+    pub id: [u8; 32],
+    pub object: crate::BlobKey,
+    pub size: u64,
 }
 
 /// Authorization of `POST …/chunks/read` (S-9.4.7 steps 1-3; spec 10.3 step 2, 7.9):
@@ -1347,16 +1378,22 @@ pub fn authorize_read(
                 format!("the manifest has no edge to chunk {}", hex::encode(c)),
             ));
         }
-        let size = tables::blob::T
+        let blob = tables::blob::T
             .get(tx, &tables::blob::key(c))?
             .ok_or_else(|| {
                 ApiError::with_detail(
                     ErrorCode::NotFound,
                     format!("chunk {} is not stored", hex::encode(c)),
                 )
-            })?
-            .size;
-        out.push((*c, size));
+            })?;
+        if state.blobs.shared() != blob.object.is_some() {
+            return Err(ApiError::internal("ciphertext backend mismatch"));
+        }
+        out.push(ReadChunk {
+            id: *c,
+            object: crate::BlobKey(blob.object.unwrap_or(*c)),
+            size: blob.size,
+        });
     }
     Ok(ReadPlan { chunks: out })
 }

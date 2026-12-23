@@ -631,7 +631,7 @@ async fn owner_row_deletion() {
     env.stage(&a, T0).await.unwrap();
     let c = chunk_id(&a);
     let queued = env
-        .w(move |tx| Ok(delete_owner_row(tx, &O, &c)?))
+        .w(move |tx| Ok(delete_owner_row(tx, &O, &c, 0)?))
         .await
         .unwrap();
     assert!(queued);

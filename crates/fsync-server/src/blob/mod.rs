@@ -2,6 +2,8 @@
 //! server.md S-6) and the chunk stripe locks (S-2.3).
 
 pub mod fs;
+pub mod s3;
+pub use s3::{S3Auth, S3Config};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -27,6 +29,10 @@ impl BlobKey {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BlobError {
+    #[error("object store configuration: {0}")]
+    Config(&'static str),
+    #[error("object storage unavailable during {0}")]
+    Unavailable(&'static str),
     #[error("not found")]
     NotFound,
     #[error("range out of bounds")]
@@ -37,6 +43,17 @@ pub enum BlobError {
 
 /// Immutable-object store (S-6.1).
 pub trait BlobStore: Send + Sync + 'static {
+    /// A shared object store publishes unique generations through metadata.
+    /// File stores use their existing single-writer content-addressed layout.
+    fn shared(&self) -> bool {
+        false
+    }
+
+    /// Check that the backend is still attached to the expected installation.
+    fn check(&self) -> BoxFut<'_, Result<(), BlobError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Store immutable bytes. Idempotent: if the key exists with the same length, Ok.
     fn put(&self, key: BlobKey, data: Bytes) -> BoxFut<'_, Result<(), BlobError>>;
     /// Bytes `[offset, offset+len)`. A range beyond the object is `BlobError::Range`.

@@ -54,6 +54,8 @@ tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
 rustls = "0.23.49"
 webpki-roots = "1.0.12"
+# 0.14.3 raised the minimum supported Rust version to 1.95.
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
 
 [dev-dependencies]
 serde_json.workspace = true

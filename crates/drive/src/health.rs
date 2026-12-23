@@ -24,11 +24,15 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
         let Ok(permit) = gate.acquire_owned().await else {
             return false;
         };
+        let shared = state.blobs.shared();
+        if shared && state.blobs.check().await.is_err() {
+            return false;
+        }
         // A hard-mounted NFS operation can wait past the HTTP deadline. Keep
         // the permit in that task so probes cannot exhaust the blocking pool.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if verify_volume(&state.cfg, state.meta.as_ref()).is_err() {
+            if !shared && verify_volume(&state.cfg, state.meta.as_ref()).is_err() {
                 return false;
             }
             let mut exists = false;

@@ -325,6 +325,22 @@ async fn store_and_stage(
     let mut failure = None;
     let mut staged: Vec<ChunkId> = Vec::new();
     for v in &verified {
+        if st.blobs.shared() {
+            let bytes = match v.at {
+                Some(at) => Some(spool.read(at, v.len).await?),
+                None => None,
+            };
+            match crate::domain::objects::upload(&st, &sctx, &principal, v.chunk_id, v.len, bytes)
+                .await
+            {
+                Ok(()) => staged.push(ChunkId(v.chunk_id)),
+                Err(error) => {
+                    failure = Some((v.chunk_id, error));
+                    break;
+                }
+            }
+            continue;
+        }
         let _g = st.chunk_locks.lock(&v.chunk_id).await;
         let mut wrote = false;
         if let Some(at) = v.at {
@@ -408,7 +424,8 @@ async fn read(
     .await?;
     // Segment ranges (SI-26): only when bounds are given; the whole chunk otherwise.
     let mut ranges = Vec::with_capacity(plan.chunks.len());
-    for ((c, size), rc) in plan.chunks.iter().zip(&req.chunks) {
+    for (chunk, rc) in plan.chunks.iter().zip(&req.chunks) {
+        let (c, size) = (&chunk.id, &chunk.size);
         let r = if rc.first_segment.is_none() && rc.last_segment.is_none() {
             0..*size
         } else {
@@ -419,20 +436,20 @@ async fn read(
                 ))
             })?
         };
-        ranges.push((*c, r));
+        ranges.push((*c, chunk.object, r));
     }
     let blobs = st.blobs.clone();
     let stream = futures_util::stream::unfold(0usize, move |i| {
         let blobs = blobs.clone();
         let item = ranges.get(i / 2).cloned();
         async move {
-            let (c, r) = item?;
+            let (c, object, r) = item?;
             let len = r.end - r.start;
             let out: Result<Bytes, std::io::Error> = if i % 2 == 0 {
                 Ok(Bytes::from(chunk_read_prefix(&ChunkId(c), len)))
             } else {
                 blobs
-                    .get_range(BlobKey(c), r.start, len)
+                    .get_range(object, r.start, len)
                     .await
                     .map_err(std::io::Error::other)
             };

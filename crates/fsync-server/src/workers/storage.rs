@@ -296,7 +296,7 @@ async fn sweep_chunks(state: &AppState, which: ChunkIndex) -> Result<u64, ApiErr
                     ChunkIndex::Deleted => r.del_ms == Some(at),
                 });
                 if indexed && unreferenced(tx, &owner, &chunk)? {
-                    let q = delete_owner_row(tx, &owner, &chunk)?;
+                    let q = delete_owner_row(tx, &owner, &chunk, now)?;
                     return Ok::<_, ApiError>((true, q));
                 }
                 match which {
@@ -336,6 +336,14 @@ pub async fn run_gc(state: &AppState) -> Result<u64, ApiError> {
 /// that no `blob[C]` row came back (a concurrent upload), delete the file, then the queue
 /// row. Runs until the queue is empty.
 pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
+    if state.blobs.shared() {
+        return crate::domain::objects::reap(
+            state.meta.clone(),
+            state.blobs.clone(),
+            state.now_ms(),
+        )
+        .await;
+    }
     let mut total = 0u64;
     loop {
         let keys = run_read(state.meta.clone(), |tx| {
