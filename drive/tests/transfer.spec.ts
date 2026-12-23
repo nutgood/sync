@@ -115,6 +115,52 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
   } finally { await next.close(); }
 });
 
+test("a broken response retries just the unfinished group once and discards partial bytes",async ({drive,page,browser}) => {
+  await register(page,drive.setup,"forest");
+  const data=randomBytes(140_000);
+  const name="Fragment.bin";
+  await add(page,name,data,"application/octet-stream");
+  await sync(page);
+  const next=await browser.newPage();
+  try {
+    await inspectWorker(next);
+    await pair(page,next,drive.origin,"forest");
+    await expect(open(next,name)).toBeVisible();
+    const probe=await next.workers()[0].evaluateHandle(()=>{
+      const original=globalThis.fetch.bind(globalThis);
+      const state={attempts:0,interrupted:false,sameGroup:false};
+      let interruptedBody:BodyInit|null|undefined;
+      globalThis.fetch=async(input,init)=>{
+        if(!String(input).endsWith("/chunks/read")) return original(input,init);
+        state.attempts++;
+        if(state.attempts<=2) throw new TypeError("No connection");
+        // The fresh device reads the manifest first. Cut the data group
+        // after a partial body, then require a retry of that same request.
+        if(state.attempts===5) state.sameGroup=!!interruptedBody && interruptedBody===init?.body;
+        const res=await original(input,init);
+        if(state.attempts!==4) return res;
+        interruptedBody=init?.body;
+        const partial=new Uint8Array(await res.arrayBuffer()).slice(0,7000);
+        return new Response(new ReadableStream({
+          start(controller){controller.enqueue(partial);},
+          pull(controller){
+            state.interrupted=true;
+            controller.error(new TypeError("Connection lost during response"));
+          },
+        }),{status:res.status,headers:res.headers});
+      };
+      return state;
+    });
+    await action(next,name,"Download");
+    await expect(next.getByRole("alert")).toContainText(/connection|offline/i);
+    expect(await probe.evaluate(s=>s.attempts)).toBe(2);
+    await button(next,"Dismiss error").click();
+    const saved=await bytes(next,()=>action(next,name,"Download"));
+    expect(saved.data.equals(data)).toBe(true);
+    expect(await probe.jsonValue()).toEqual({attempts:5,interrupted:true,sameGroup:true});
+  } finally {await next.close();}
+});
+
 test("closing a preview during a cache write still records the stored chunk",async ({drive,page,browser}) => {
   await register(page,drive.setup,"lake");
   await newFolder(page,"Letters");
