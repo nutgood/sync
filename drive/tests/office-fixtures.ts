@@ -31,7 +31,7 @@ export function packageBytes(root:string,parts:Record<string,string>){
 export function docx(extra:Record<string,string>={}) {
   return packageBytes("word/document.xml",{
     "word/document.xml":'<w:document xmlns:w="'+word+'"><w:body>'+
-      '<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Survey </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>notes</w:t></w:r></w:p>'+
+      '<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t xml:space="preserve">Survey </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>notes</w:t></w:r></w:p>'+
       '<w:p><w:r><w:t>Meet at the north pier.</w:t></w:r></w:p>'+
       '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'+
       '<w:p><w:r><w:t>Second page</w:t></w:r></w:p></w:body></w:document>',

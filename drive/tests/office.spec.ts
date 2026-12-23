@@ -616,6 +616,51 @@ test("installing Office during Quick edit keeps the open document and its unsave
   } finally {await host.cleanup();}
 });
 
+test("an imported DOCX and a saved Quick edit file can both move into Writer after installation",async({page,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  const assets:string[]=[];
+  await host.start();
+  try {
+    page.on("request",r=>{if(r.url().startsWith(host.origin+"/office/v1/assets/")) assets.push(r.url());});
+    await saveData(page);
+    await register(page,host.setup);
+    await create(page,"Document","Morning tides");
+    await field(page,"Paragraph 1").fill("Morning tides");
+    await field(page,"Paragraph 2").fill("Saved before installation.");
+    await button(page,"Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await button(page,"Close file").click();
+    await sync(page);
+    await add(page,"Survey.docx",docx(),"application/octet-stream");
+    await open(page,"Survey.docx").click();
+    await button(page,"Edit").click();
+    await field(page,"Paragraph 2").fill("Imported from the pier.");
+    expect(assets).toHaveLength(0);
+    await button(page,"Get Office").click();
+    await button(page,"Install Office").click();
+    const editor=page.frameLocator('iframe[title="Office editor"]').locator("canvas");
+    await expect(editor).toBeFocused({timeout:60_000});
+    await page.keyboard.type("April ");
+    const word=await downloadParts(page,"Survey.docx");
+    const text=word["word/document.xml"].replace(/<[^>]*>/g,"");
+    expect(text).toContain("April Survey notes");
+    expect(text).toContain("Imported from the pier.");
+    await sync(page);
+    await page.reload();
+    await open(page,"Morning tides.odt").click();
+    await button(page,"Edit").click();
+    await expect(editor).toBeFocused({timeout:40_000});
+    await expect(page.getByText("Full editor",{exact:true})).toBeVisible();
+    await page.keyboard.type("Spring ");
+    const odt=await downloadParts(page,"Morning tides.odt");
+    expect(odt["content.xml"].replace(/<[^>]*>/g,"")).toContain("Spring Morning tides");
+    expect(odt["content.xml"]).toContain("Saved before installation.");
+    expect(assets).toHaveLength(manifest.length);
+  } finally {await host.cleanup();}
+});
+
 test("Office starts on first use, contacts the vendor directly, and respects cancellation",async({page,context,browserName})=>{
   test.skip(browserName!=="chromium","Requires WebGL in a worker");
   const host=new Instance();
