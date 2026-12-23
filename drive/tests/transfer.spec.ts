@@ -244,35 +244,38 @@ test("an interrupted upload repairs a gap without losing later acknowledged chun
   const peer=await browser.newPage();
   const name="Sound archive.bin";
   const file=info.outputPath(name);
-  // Keep this under the early streaming threshold. Exercise a gap between
-  // parallel requests from a committed outbox job, after local preparation.
-  const contents=randomBytes(12*1024*1024+11);
+  // Stay below early streaming (16 MiB) but exceed a probe plus one
+  // full group. The gap must be in the parallel part of the durable job.
+  const contents=randomBytes(15*1024*1024+11);
   await writeFile(file,contents);
   try {
     await pair(page,peer,drive.origin,"marsh");
     let requested=0, laterAccepted=false;
     let release!:()=>void;
-    const accepted=new Promise<void>(resolve=>{release=resolve;});
+    const repair=new Promise<void>(resolve=>{release=resolve;});
     await context.route("**/chunks?reservation=*",async route=>{
       const position=++requested;
-      if(position===1){
-        // Force a real gap in the staged prefix. No later group may
-        // make the file visible until the first one has been repaired.
-        await accepted;
+      if(position===1) return route.continue(); // bandwidth probe
+      if(position===2){
+        // Later acknowledgements cannot advance the durable prefix
+        // while this one is missing.
+        await repair;
         return route.abort("connectionreset");
       }
-      if(position===2){
+      if(position===3){
         const response=await route.fetch();
         laterAccepted=response.ok();
         await route.fulfill({response});
-        release();
         return;
       }
       return route.continue();
     });
-    await field(page,"Select files to upload").setInputFiles(file);
-    await expect(open(page,name)).toBeVisible({timeout:30_000});
-    await expect.poll(()=>laterAccepted,{timeout:15_000}).toBe(true);
+    try {
+      await field(page,"Select files to upload").setInputFiles(file);
+      await expect(open(page,name)).toBeVisible({timeout:30_000});
+      await expect.poll(()=>laterAccepted,{timeout:15_000}).toBe(true);
+      await expect(open(peer,name)).toHaveCount(0);
+    } finally { release(); }
     await expect(open(peer,name)).toBeVisible({timeout:50_000});
     await context.unroute("**/chunks?reservation=*");
     const saved=await bytes(peer,()=>action(peer,name,"Download"),60_000);

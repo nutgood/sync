@@ -24,18 +24,16 @@ impl Pace {
         // One sample includes the reservation round trip. Stay conservative
         // on slow uplinks, but do not treat latency as a hard bandwidth cap.
         let per_second = bytes.saturating_mul(1000) / elapsed_ms.max(1);
-        // A reservation can easily push a 10 Mbps sample below 1 MiB/s.
-        // Keep a second request ready when two maximum-size containers
-        // still fit comfortably within the request deadline.
-        let width = if per_second < 512 << 10 {
-            1
-        } else {
-            (per_second / (512 << 10)).clamp(2, 8) as usize
-        };
+        // Allow one request per 256 KiB/s of measured bandwidth. Even
+        // maximum-sized indivisible chunks can share the uplink at this
+        // rate without approaching the sixty-second request timeout.
+        let width = (per_second / (256 << 10)).clamp(1, 8) as usize;
+        // Amortize the reservation and PUT over about twelve seconds
+        // of traffic across all slots until full-size groups fit.
         let bytes = if per_second >= 4 << 20 {
             GROUP_BYTES
         } else {
-            (per_second * 4 / width as u64).clamp(1 << 20, GROUP_BYTES)
+            (per_second * 12 / width as u64).clamp(1 << 20, GROUP_BYTES)
         };
         Self { width, bytes }
     }
@@ -310,12 +308,12 @@ mod tests {
     #[test]
     fn the_probe_sets_a_bounded_upload_budget() {
         let slow = Pace::measured(2 << 20, 8_000);
-        assert_eq!((slow.width, slow.bytes), (1, 1 << 20));
+        assert_eq!((slow.width, slow.bytes), (1, 3 << 20));
         let mobile = Pace::measured(1 << 20, 1_200);
-        assert_eq!(mobile.width, 2);
-        assert!((1 << 20..2 << 20).contains(&mobile.bytes));
+        assert_eq!(mobile.width, 3);
+        assert!((3 << 20..4 << 20).contains(&mobile.bytes));
         let medium = Pace::measured(2 << 20, 1_600);
-        assert_eq!((medium.width, medium.bytes), (2, 5 << 19));
+        assert_eq!((medium.width, medium.bytes), (5, 3 << 20));
         let fast = Pace::measured(2 << 20, 0);
         assert_eq!((fast.width, fast.bytes), (8, GROUP_BYTES));
     }

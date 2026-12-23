@@ -315,11 +315,11 @@ impl Groups {
     }
 }
 
-// Aim for acknowledgements every few seconds even with a slow uplink.
+// Target twelve seconds per acknowledgement on a slow uplink.
 // Use this request's effective share of the link, including contention with
 // the other requests. Preserve the minimum of one indivisible container.
 fn next_limit(bytes: u64, ms: u64) -> u64 {
-    (bytes.saturating_mul(4_000) / ms.max(1)).clamp(1 << 20, GROUP_BYTES)
+    (bytes.saturating_mul(12_000) / ms.max(1)).clamp(1 << 20, GROUP_BYTES)
 }
 
 async fn put_local_group(
@@ -369,16 +369,12 @@ async fn send_groups(
 ) -> Result<(), Error> {
     let mut pending = FuturesUnordered::new();
     let mut completed = Acknowledgements::default();
-    let mut limit = if job.chunks[groups.next..].iter().map(|c| c.1).sum::<u64>() > GROUP_BYTES {
-        2 << 20
-    } else {
-        GROUP_BYTES
+    // A restart, small file or offline write can enter the outbox without
+    // a sample. Keep the first request small enough for a 1 Mbps link.
+    let (mut width, mut limit) = match pace {
+        Some(pace) => (inner.host.stream_window.min(pace.width), pace.bytes),
+        None => (1, 4 << 20),
     };
-    let mut width = UPLOAD_WINDOW.min(inner.host.stream_window);
-    if let Some(pace) = pace {
-        width = inner.host.stream_window.min(pace.width);
-        limit = pace.bytes;
-    }
     let mut failure = None;
     let locality = job.locality;
     loop {
@@ -407,7 +403,7 @@ async fn send_groups(
             continue;
         }
         limit = next_limit(bytes, elapsed);
-        if pace.is_some() {
+        if bytes > 0 {
             let sample = super::streaming::Pace::measured(bytes, elapsed);
             width = width.max(sample.width).min(inner.host.stream_window);
         }
@@ -647,7 +643,7 @@ mod tests {
     #[test]
     fn target_adapts_to_slow_links_and_always_makes_progress() {
         assert_eq!(next_limit(2 << 20, 100), GROUP_BYTES);
-        assert_eq!(next_limit(2 << 20, 4_000), 2 << 20);
+        assert_eq!(next_limit(2 << 20, 4_000), 6 << 20);
         assert_eq!(next_limit(2 << 20, 40_000), 1 << 20);
         let id = ChunkId([5; 32]);
         let mut plan = Groups {
