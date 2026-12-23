@@ -566,3 +566,30 @@ test("optional full editor renders, exports, saves offline and reuses verified b
     expect(thirdParty).toEqual([]);
   } finally {await host.cleanup();}
 });
+
+test("installing Office during Quick edit keeps the open document and its unsaved text",async({page,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  await host.start();
+  try {
+    await register(page,host.setup);
+    await create(page,"Document","Shoreline survey");
+    await field(page,"Paragraph 1").fill("Shoreline survey");
+    await field(page,"Paragraph 2").fill("Values recorded before the full editor started.");
+    await button(page,"Get Office").click();
+    await button(page,"Install Office").click();
+    const frame=page.frameLocator('iframe[title="Office editor"]');
+    await expect(page.getByText("Writer",{exact:true})).toBeVisible({timeout:60_000});
+    await expect(button(page,"Save")).toBeEnabled();
+    await expect(frame.locator("canvas")).toBeFocused();
+    await expect(field(page,"Paragraph 1")).toHaveCount(0);
+    await page.keyboard.type("January ");
+    await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+    await screenshot(page,"office-quick-to-writer");
+    const files=await downloadParts(page,"Shoreline survey.odt");
+    // Writer can put the inserted words in a separate styled span.
+    expect(files["content.xml"].replace(/<[^>]*>/g,"")).toContain("January Shoreline survey");
+    expect(files["content.xml"]).toContain("Values recorded before the full editor started.");
+  } finally {await host.cleanup();}
+});

@@ -133,7 +133,8 @@
   }
   function installed(){
     settings=false;
-    if(view) void view.fullPreview(true).catch(e=>{if(view) view.warning=message(e);});
+    if(view?.editor) void view.useFullEditor();
+    else if(view) void view.fullPreview(true).catch(e=>{if(view) view.warning=message(e);});
     else notify("Office is ready");
   }
   function key(e:KeyboardEvent){
@@ -189,6 +190,16 @@
           <MonitorDown size={17}/><span>Keep the original layout, edit formulas and export PDFs with the full editor.</span>
           <button class="link" onclick={configure}>Get Office</button>
           <IconButton label="Dismiss" onclick={()=>hideOffer=true}><X size={16}/></IconButton>
+        </div>
+      {:else if edit && !v.full && !edit.stopped && runtime?.available}
+        <div class="band">
+          <MonitorDown size={17}/>
+          <span>{runtime.phase || (runtime.ready || runtime.cached ? "The full editor is ready. Your edits will come with you." : "Quick edit changes text and existing values.")}</span>
+          {#if runtime.cached || runtime.ready}
+            <Button disabled={!!v.working || v.switching || edit.saving} onclick={()=>v.useFullEditor()}>Open in {v.app}</Button>
+          {:else}
+            <Button onclick={configure}>Get Office</Button>
+          {/if}
         </div>
       {:else if v.basicVisible && (v.basic?.limited || edit && !v.full) && !hideOffer}
         <div class="band"><span>{v.basic?.limited?"Showing part of the file.":"Quick edit changes text and existing values."} Layout and graphics may differ from the original.</span>

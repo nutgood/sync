@@ -2,6 +2,9 @@
 // the parent. All later messages travel over a single private port.
 "use strict";
 const canvas = document.getElementById("qtcanvas");
+// Qt tries to focus its canvas during startup, even inside a hidden
+// frame. Keep keystrokes in Quick edit until the document has opened.
+canvas.inert=true;
 var Module;
 const start = event => {
   if (window === parent || event.source !== parent || !event.ports[0]) return;

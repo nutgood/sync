@@ -34,7 +34,7 @@ export const office:FileHandler<Basic>={
     if(full){
       await runtime.open(source,extension(file)!,page);
       return {
-        commit:view.ext==="ods"||view.ext==="xlsx"?()=>runtime.commit():undefined,
+        commit:()=>runtime.commit(),
         snapshot:()=>runtime.snapshot(), close:()=>runtime.close(), exportPdf:()=>runtime.exportPdf(),
       };
     }

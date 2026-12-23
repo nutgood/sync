@@ -9,6 +9,7 @@ Module.uno_main.then(port=>{
     try { FS.unlink(name); } catch { /* Not yet written. */ }
   }
   const clean=()=>{
+    canvas.inert=true;
     erase(path);
     erase("/tmp/preview.pdf");
     path="";
@@ -42,6 +43,7 @@ Module.uno_main.then(port=>{
       if(data.failed || data.id!==id) throw Error();
       if(op==="open") {
         window.dispatchEvent(new Event("resize"));
+        canvas.inert=false;
         canvas.focus();
       }
       const file=op==="save" ? path : op==="pdf" || op==="render" ? "/tmp/preview.pdf" : null;
