@@ -3,11 +3,13 @@ import { writeFile } from "node:fs/promises";
 import { inspectWorker, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, sync } from "./actions";
 
-test("a new device saves a file above the streaming threshold intact",async ({drive,page,browser},info) => {
+test("a new device saves a file above the streaming threshold intact",async ({drive,page,browser,browserName},info) => {
   test.setTimeout(180_000);
   const name = "Field recording.bin";
   const file = info.outputPath(name);
-  const original = randomBytes(65*1024*1024+117);
+  // Cross the ordinary 128 MiB cache budget for the worker and fallback
+  // checks. The other engines still cross the streaming save threshold.
+  const original = randomBytes((browserName==="chromium"?129:65)*1024*1024+117);
   await writeFile(file,original);
   await register(page,drive.setup,"river");
   await field(page,"Select files to upload").setInputFiles(file);
@@ -50,18 +52,62 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
       expect(previous).toBe("Existing file");
       await next.context().unroute("**/chunks/read");
       await button(next,"Dismiss error").click();
-      await action(next,name,"Download");
-      await expect(next.locator(".transfer")).toHaveCount(0,{timeout:60_000});
-      expect(await next.getByRole("alert").allTextContents()).toEqual([]);
-      const saved = await next.evaluate(async name => {
-        const dir = await navigator.storage.getDirectory();
-        const handle = await dir.getFileHandle(name);
-        const file = await handle.getFile();
-        const hash = await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
-        return {size:file.size,hash:[...new Uint8Array(hash)]};
-      },name);
-      expect(saved.size).toBe(original.length);
-      expect(saved.hash).toEqual([...createHash("sha256").update(original).digest()]);
+      const verifySave = async()=>{
+        await action(next,name,"Download");
+        await expect(next.locator(".transfer")).toHaveCount(0,{timeout:60_000});
+        expect(await next.getByRole("alert").allTextContents()).toEqual([]);
+        const saved = await next.evaluate(async name => {
+          const dir = await navigator.storage.getDirectory();
+          const handle = await dir.getFileHandle(name);
+          const file = await handle.getFile();
+          const hash = await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
+          return {size:file.size,hash:[...new Uint8Array(hash)]};
+        },name);
+        expect(saved.size).toBe(original.length);
+        expect(saved.hash).toEqual([...createHash("sha256").update(original).digest()]);
+      };
+      if(browserName==="chromium"){
+        // Make the capability decision deterministic on smaller CI machines.
+        await next.workers()[0].evaluate(()=>{
+          Object.defineProperty(navigator,"hardwareConcurrency",{value:8});
+          Object.defineProperty(navigator,"deviceMemory",{value:8, configurable:true});
+        });
+        const probe=await next.evaluateHandle(()=>{
+          const stats={created:0,closed:0,blocked:false,failed:0};
+          const Original=Worker;
+          window.Worker=class extends Original {
+            private reader:boolean;
+            constructor(url:string|URL,options?:WorkerOptions){
+              const reader=options?.name==="Drive download verifier";
+              if(reader && stats.blocked){stats.failed++;throw Error("Worker unavailable");}
+              super(url,options);
+              this.reader=reader;
+              if(reader) stats.created++;
+            }
+            terminate(){
+              if(this.reader) stats.closed++;
+              super.terminate();
+            }
+          };
+          return stats;
+        });
+        await verifySave();
+        const {created,closed}=await probe.jsonValue();
+        expect(created).toBeGreaterThan(0);
+        expect(created).toBeLessThanOrEqual(4);
+        expect(closed).toBe(created);
+        await probe.evaluate(stats=>{stats.blocked=true;});
+        await verifySave();
+        const blocked=await probe.jsonValue();
+        expect(blocked.failed).toBeGreaterThan(0);
+
+        // On a small device Drive should never try to start the helper pool.
+        await next.workers()[0].evaluate(()=>{
+          Object.defineProperty(navigator,"deviceMemory",{value:2});
+        });
+        await verifySave();
+        expect(await probe.jsonValue()).toEqual(blocked);
+      } else await verifySave();
     } else {
       const saved = await bytes(next,() => action(next,name,"Download"),60_000);
       expect(saved.data.equals(original)).toBe(true);

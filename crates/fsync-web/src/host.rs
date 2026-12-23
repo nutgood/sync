@@ -32,6 +32,28 @@ fn bytes(b: &[u8]) -> Uint8Array {
     Uint8Array::from(b)
 }
 
+pub struct Verifier(pub JsValue);
+
+impl fsync_client::ChunkVerifier for Verifier {
+    fn verify<'a>(
+        &'a self,
+        reference: &'a fsync_chunk::ChunkRef,
+        sealed: &'a [u8],
+    ) -> LocalFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            let args = args![
+                &self.0,
+                bytes(&reference.id.0),
+                bytes(reference.key.expose_secret()),
+                bytes(&reference.nonce),
+                reference.len,
+                bytes(sealed)
+            ];
+            as_bytes(call("verifyChunk", args).await.ok()?).ok()
+        })
+    }
+}
+
 fn message(err: JsValue) -> String {
     err.as_string()
         .or_else(|| {

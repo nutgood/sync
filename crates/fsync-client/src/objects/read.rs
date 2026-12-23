@@ -242,13 +242,19 @@ pub(crate) async fn pin_object(
 }
 
 /// An ordered, bounded window of local lookups and HTTP requests. Only
-/// immutable data is prefetched. Authentication, output, pinning and all cache
-/// writes are performed in order, so cancellation never drops a cache update.
+/// immutable data is prefetched. Output, pinning and cache writes are
+/// ordered, so cancellation never drops a cache update.
 struct Prepared {
     group: Vec<ReadSpan>,
     have: HashMap<ChunkId, Vec<u8>>,
     plan: HashMap<ChunkId, Option<(u32, u32)>>,
     fetched: HashMap<ChunkId, Vec<u8>>,
+}
+
+enum Incoming {
+    Containers(Prepared),
+    #[cfg(target_arch = "wasm32")]
+    Verified(Vec<Vec<u8>>),
 }
 
 struct Source {
@@ -260,9 +266,31 @@ struct Source {
 pub(crate) struct Reader {
     source: Rc<Source>,
     spans: VecDeque<ReadSpan>,
-    pending: FuturesOrdered<LocalBoxFuture<'static, Result<Prepared, Error>>>,
-    prepared: VecDeque<Result<Prepared, Error>>,
+    pending: FuturesOrdered<LocalBoxFuture<'static, Result<Incoming, Error>>>,
+    prepared: VecDeque<Result<Incoming, Error>>,
     stream_bytes: u64,
+    #[cfg(target_arch = "wasm32")]
+    verifier: Option<Rc<dyn crate::ChunkVerifier>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl crate::ReadStream {
+    /// Initialize this read with a trusted local verifier. The verifier
+    /// receives only full chunks of this stream above the cache budget.
+    pub async fn verify_with(
+        &mut self,
+        verifier: impl crate::ChunkVerifier + 'static,
+    ) -> Result<(), Error> {
+        if self.state.reader.is_none() && !self.state.done {
+            self.state.init().await?;
+        }
+        if let Some(reader) = self.state.reader.as_mut()
+            && reader.stream_bytes > self.state.inner.config.policy.cache_limit_bytes
+        {
+            reader.verifier = Some(Rc::new(verifier));
+        }
+        Ok(())
+    }
 }
 
 impl Reader {
@@ -274,6 +302,8 @@ impl Reader {
             pending: FuturesOrdered::new(),
             prepared: VecDeque::new(),
             stream_bytes: range.1.saturating_sub(range.0),
+            #[cfg(target_arch = "wasm32")]
+            verifier: None,
         }
     }
 
@@ -315,8 +345,30 @@ impl Reader {
             let group = self.take_group(limit);
             let source = self.source.clone();
             let host = inner.clone();
-            self.pending
-                .push_back(async move { source.prepare(&host, group, false).await }.boxed_local());
+            #[cfg(target_arch = "wasm32")]
+            let verifier = self
+                .verifier
+                .as_ref()
+                .filter(|_| {
+                    group
+                        .iter()
+                        .all(|span| span.take == source.opened.refs[span.chunk].len)
+                })
+                .cloned();
+            self.pending.push_back(
+                async move {
+                    let prepared = source.prepare(&host, group, false).await?;
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(verifier) = verifier {
+                        return source
+                            .verify(&prepared, verifier.as_ref())
+                            .await
+                            .map(Incoming::Verified);
+                    }
+                    Ok(Incoming::Containers(prepared))
+                }
+                .boxed_local(),
+            );
         }
     }
 
@@ -340,7 +392,11 @@ impl Reader {
         // would evict every small file and its own first chunks. Explicit pins
         // and bounded previews retain their normal caching policy.
         let cache = self.stream_bytes <= inner.config.policy.cache_limit_bytes;
-        self.source.open(inner, prepared, None, cache).await
+        match prepared {
+            Incoming::Containers(prepared) => self.source.open(inner, prepared, None, cache).await,
+            #[cfg(target_arch = "wasm32")]
+            Incoming::Verified(plain) => Ok(plain),
+        }
     }
 
     pub(crate) async fn next_group(&mut self, inner: &Inner) -> Result<Vec<Vec<u8>>, Error> {
@@ -434,6 +490,39 @@ impl Source {
             plan,
             fetched,
         })
+    }
+
+    // A whole-file download above the cache budget has no cache or pin
+    // writes to order. Each span still needs its own authenticated ref,
+    // even when several spans point to the same ciphertext.
+    #[cfg(target_arch = "wasm32")]
+    async fn verify(
+        &self,
+        prepared: &Prepared,
+        verifier: &dyn crate::ChunkVerifier,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut work = futures::stream::iter(&prepared.group)
+            .map(|span| async {
+                let reference = &self.opened.refs[span.chunk];
+                let container = prepared
+                    .have
+                    .get(&span.id)
+                    .or_else(|| prepared.fetched.get(&span.id))
+                    .ok_or_else(|| Error::Protocol("chunk missing".into()))?;
+                if let Some(data) = verifier.verify(reference, container).await
+                    && data.len() == reference.len as usize
+                {
+                    return Ok(data);
+                }
+                open_data_chunk(reference, container)
+                    .map_err(|e| Error::Protocol(format!("data chunk: {e}")))
+            })
+            .buffered(4);
+        let mut out = Vec::with_capacity(prepared.group.len());
+        while let Some(piece) = work.next().await {
+            out.push(piece?);
+        }
+        Ok(out)
     }
 
     async fn open(

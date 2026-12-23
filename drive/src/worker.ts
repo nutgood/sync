@@ -6,6 +6,7 @@ import { safeName, smallFileLimit, upload, zipReadWindow } from "./model";
 import { drafts } from "./office/drafts";
 import { extension, isPdf, maxFile } from "./office/formats";
 import { Scans } from "./scan";
+import { Verifiers, type VerifyInput } from "./verify";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import { Connections, type Client } from "./ports";
@@ -62,7 +63,7 @@ async function reloadTicket(client:Client) {
 }
 
 let paused = false;
-type Download = { remaining?:number; progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
+type Download = { verifiers?:Verifiers; remaining?:number; progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
 let closing = false;
 let removed = false;
 
@@ -370,6 +371,9 @@ const host = {
   blobDeleteMany: (kind: number, ids: string[]) => store().deleteBlobs(kind,ids),
   blobDelete: (kind: number, id: string) => store().deleteBlob(kind, id),
   blobList: (kind: number) => store().listBlobs(kind),
+  verifyChunk(pool:Verifiers,...input:VerifyInput) {
+    return pool.verify(...input);
+  },
   async scanBlock(...args: Parameters<Scans["read"]>) {
     const block=await scans.read(...args);
     reportProgress(args[0],args[1]+block[0].length);
@@ -576,6 +580,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
       if (request.op === "read" && request.downloadSize) {
+        download.verifiers = new Verifiers(client,signal);
         const total = request.downloadSize;
         let done = 0, last = 0;
         download.progress = n => {
@@ -611,6 +616,8 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       } catch (err) {
         await writer?.abort(err instanceof Error ? err : new Error("Download interrupted.")).catch(() => {});
         throw err;
+      } finally {
+        download.verifiers?.close();
       }
     }
     case "signOut":

@@ -15,12 +15,12 @@ export class WorkerStartError extends Error {
 }
 
 // WebAssembly.Module can only be cloned inside the same agent cluster.
-// Compile once for all of the tab's scanners. The WASM asset is immutable.
-let scannerModule:Promise<WebAssembly.Module>|undefined;
-function compileScanner() {
-  return scannerModule ??= WebAssembly.compileStreaming(fetch(
+// Compile once for all of the tab's upload and download helpers. The WASM asset is immutable.
+let helperModule:Promise<WebAssembly.Module>|undefined;
+function compileHelper() {
+  return helperModule ??= WebAssembly.compileStreaming(fetch(
     new URL("./wasm/sync_bg.wasm",import.meta.url),{credentials:"omit",mode:"same-origin",redirect:"error"},
-  )).catch(err=>{scannerModule=undefined;throw err;});
+  )).catch(err=>{helperModule=undefined;throw err;});
 }
 
 export class Bridge {
@@ -31,6 +31,7 @@ export class Bridge {
   private id?: string;
   private life = new AbortController();
   private helpers = new Set<Worker>();
+  private verifiers = new Set<Worker>();
   private latest = new Map<string, DriveEvent>();
   private failure: Error = new WorkerStartError();
   private next = 0;
@@ -72,6 +73,11 @@ export class Bridge {
         else this.stopHelpers();
         return;
       }
+      if ("verify" in data) {
+        if (data.verify) this.startHelper(data.verify, true);
+        else this.stopHelpers(this.verifiers);
+        return;
+      }
       if ("transfers" in data) {
         this.transfers.set(data.transfers);
         return;
@@ -97,27 +103,30 @@ export class Bridge {
   }
 
   // Shared workers cannot create nested workers in every browser. Lend
-  // the engine a direct MessagePort to a scanner. The UI does not relay
-  // file slices or scanner keys, even when the tab showing progress changes.
-  private startHelper(port:MessagePort) {
+  // the engine a direct MessagePort to each helper. The UI does not relay
+  // file slices, scanning material or per-chunk download keys.
+  private startHelper(port:MessagePort, verify=false) {
+    const group=verify ? this.verifiers : this.helpers;
     const fail = () => { port.postMessage(null); port.close(); };
     try {
-      const helper = new Worker(new URL("./scan.worker.ts",import.meta.url),{type:"module",name:"Drive file scanner"});
-      this.helpers.add(helper);
+      const helper = verify ?
+        new Worker(new URL("./verify.worker.ts",import.meta.url),{type:"module",name:"Drive download verifier"}) :
+        new Worker(new URL("./scan.worker.ts",import.meta.url),{type:"module",name:"Drive file scanner"});
+      group.add(helper);
       helper.onerror = e => { e.preventDefault(); fail(); };
       helper.onmessage = async () => {
         helper.onmessage = null;
         try {
-          const module=await compileScanner();
-          if (this.helpers.has(helper)) helper.postMessage({port,module},[port]);
+          const module=await compileHelper();
+          if (group.has(helper)) helper.postMessage({port,module},[port]);
         } catch { fail(); }
       };
     } catch { fail(); }
   }
 
-  private stopHelpers() {
-    this.helpers.forEach(worker => worker.terminate());
-    this.helpers.clear();
+  private stopHelpers(group = this.helpers) {
+    group.forEach(worker => worker.terminate());
+    group.clear();
   }
 
   static async describe(id:string) {
@@ -186,6 +195,7 @@ export class Bridge {
       this.worker.close();
     }
     this.stopHelpers();
+    this.stopHelpers(this.verifiers);
     this.worker = null;
     this.host = undefined;
     this.listeners.clear();

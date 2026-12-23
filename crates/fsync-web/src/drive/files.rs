@@ -154,6 +154,14 @@ impl Drive {
                 }
             }
         };
+        // Only an explicit download supplies a private worker pool. Avoid
+        // extra browser workers on constrained and unknown hardware.
+        if super::stream_window() >= 8
+            && let Ok(pool) = js_sys::Reflect::get(sink, &"verifiers".into())
+            && pool.is_object()
+        {
+            stream.verify_with(crate::host::Verifier(pool)).await?;
+        }
         // Keep the next read moving while the browser drains one verified
         // piece. There is still just one ordered write in flight.
         let mut piece = stream.next().await.transpose()?;

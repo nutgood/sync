@@ -205,6 +205,20 @@ pub struct DirEntry {
     pub deleted: bool,
 }
 
+/// Optional trusted local adapter for [`fsync_chunk::open_data_chunk`].
+/// Receives a single chunk key and its ciphertext. Only the authenticated
+/// plaintext from that function may be returned. None requests synchronous
+/// verification, including on worker startup or processing errors.
+#[cfg(target_arch = "wasm32")]
+pub trait ChunkVerifier {
+    /// Authenticate a complete data chunk, or request the in-process fallback.
+    fn verify<'a>(
+        &'a self,
+        reference: &'a fsync_chunk::ChunkRef,
+        sealed: &'a [u8],
+    ) -> LocalFuture<'a, Option<Vec<u8>>>;
+}
+
 /// A block and optional candidate boundaries from the browser's local workers.
 #[cfg(target_arch = "wasm32")]
 pub struct ScannedBlock {
