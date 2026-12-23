@@ -35,7 +35,10 @@ reject 'FSYNC_OIDC_'
 reject 'FSYNC_ADMIN_OIDC'
 accept 'FSYNC_ADMIN_TOKEN_FILE'
 accept 'name: DRIVE_OFFICE'
+accept 'value: "auto"'
 reject '/opt/office'
+render --set-string web.office.mode=ask
+accept 'value: "ask"'
 render --set-string web.office.mode=off
 accept 'value: "off"'
 render --set web.office.mode=local --set web.office.existingClaim=office-runtime

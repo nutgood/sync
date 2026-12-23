@@ -7,7 +7,7 @@
   import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import Modal from "../ui/Modal.svelte";
-  import Spinner from "../ui/Spinner.svelte";
+  import Progress from "./Progress.svelte";
   import { readDraft } from "./recovery";
   import { uninstall } from "./assets";
   import type { Runtime } from "./runtime.svelte";
@@ -24,7 +24,7 @@
     if(busy) return;
     busy=true;
     error="";
-    try {await work();} catch(e){error=message(e);}
+    try {await work();} catch(e){if(!(e instanceof DOMException && e.name==="AbortError")) error=message(e);}
     finally {busy=false;}
   }
   onMount(()=>{
@@ -34,11 +34,12 @@
     });
   });
   const install=()=>run(async()=>{
-    await runtime.prepare(true);
+    await runtime.prepare("install");
     if(runtime.cached) installed();
   });
   const remove=()=>run(async()=>{
     await uninstall();
+    runtime.setManual(true);
     reset();
     close();
   });
@@ -60,14 +61,16 @@
       {#if runtime.mode==="off"}
         <p>The host has disabled the full editor.</p>
       {:else if runtime.available===false}
-        <p>This browser can’t start the full editor. It needs shared memory and WebGL in a worker. You can still use Quick edit.</p>
-      {:else if runtime.cached && !runtime.phase}
+        <p>{runtime.requirement || "This browser couldn’t start Office."} You can still use Quick edit.</p>
+      {:else if runtime.phase}
+        <Progress {runtime}/>
+      {:else if runtime.cached}
         <p class="ready"><Check size={16}/> Installed in this browser</p>
         <p>Open a file while online to keep editing in this tab without a connection. Your browser can clear downloaded components when it runs out of space.</p>
         <Button disabled={busy} onclick={remove}>Remove download</Button>
       {:else if runtime.available}
         <p>Use LibreOffice for formatting, formulas, slide editing, full page layouts and PDF export. Files stay on your device while you edit.</p>
-        {#if runtime.mode==="ask"}
+        {#if runtime.mode==="ask" || runtime.mode==="auto"}
           <p>Installing connects to <b>cdn.zetaoffice.net</b> for the editor only. The download receives no names or file contents.</p>
         {:else}
           <p>The editor downloads from this Drive host.</p>
@@ -80,7 +83,18 @@
           <Button class="primary" icon={ArrowDownToLine} disabled={busy} onclick={install}>Install Office</Button>
         {/if}
       {/if}
-      {#if runtime.phase || busy && !runtime.available}<p class="progress" role="status"><Spinner/>{runtime.phase || "Checking browser support…"}</p>{/if}
+      {#if busy && runtime.available===undefined}<Progress {runtime}/>{/if}
+      {#if runtime.available && (runtime.mode==="auto" || runtime.mode==="local")}
+        {#if runtime.metered}
+          <p>Data Saver is on. Choose Install Office to download the editor.</p>
+        {:else}
+          <label class="auto">
+            <input type="checkbox" checked={!runtime.manual} disabled={busy || !!runtime.phase}
+              onchange={event=>runtime.setManual(!event.currentTarget.checked)}/>
+            Download automatically when I open or create an Office file
+          </label>
+        {/if}
+      {/if}
     </div>
     {#if drafts.length}
       <h3>Encrypted drafts</h3>
@@ -117,8 +131,9 @@
   p{margin:0 0 12px}
   .engine{background:#f4f7fb;border-radius:14px;padding:19px 20px;margin-bottom:18px}
   h3{margin:0 0 7px;font-size:15px;color:var(--ink)}
-  .progress,.row,.ready{display:flex;align-items:center;gap:8px}
-  .progress{margin:14px 0 0}
+  .auto,.row,.ready{display:flex;align-items:center;gap:8px}
+  .auto{margin:14px 0 0;line-height:1.4;cursor:pointer}
+  .auto input{flex:none;width:16px;height:16px;accent-color:var(--blue)}
   .ready{color:var(--green);font-weight:600}
   .row{padding:9px 0;border-bottom:1px solid var(--line)}
   .name{min-width:0;flex:1;font-weight:570;color:var(--ink)}

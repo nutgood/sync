@@ -27,7 +27,8 @@ Module.zetajs.then(z=>{
     const active=++generation;
     // A change can arrive during an export. Use an edit counter in Drive
     // and acknowledge only edits captured by that particular snapshot.
-    listener=z.unoObject([css.util.XModifyListener, css.document.XDocumentEventListener],{
+    listener=z.unoObject([css.util.XModifyListener, css.document.XDocumentEventListener, css.view.XSelectionChangeListener],{
+      selectionChanged(){if(active===generation) report({type:"selection"});},
       modified(){
         if(active===generation && !writing && model.isModified()) report({type:"modified"});
       },
@@ -42,6 +43,7 @@ Module.zetajs.then(z=>{
         }
       },
     });
+    if(kind==="calc") model.getCurrentController().addSelectionChangeListener(listener);
     model.addModifyListener(listener);
     model.addDocumentEventListener(listener);
   }

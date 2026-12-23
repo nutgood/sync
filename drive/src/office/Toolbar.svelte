@@ -39,7 +39,7 @@
   function action(fn:()=>unknown){ menu=false;fn(); }
   function edit(){
     if(editFull && !active) settings();
-    else void view.edit(!!editFull);
+    else void view.editPreferred();
   }
 </script>
 
@@ -53,7 +53,9 @@
     <div class="meta">
       {#if busy || view.preparing}<Spinner size={12}/>{:else if statusText==="Saved"}<Check size={13}/>{:else}<LockKeyhole size={12}/>{/if}
       <span aria-live="polite">{statusText}</span>
-      {#if view.full}<strong>{view.app}</strong>{/if}
+      {#if view.full}<strong>{view.app}</strong>{:else if allowed && active && !editor && runtime.ready}
+        <strong class="ready">{view.app} ready</strong>
+      {/if}
       <span class="privacy-note">End-to-end encrypted</span>
     </div>
   </div>
@@ -66,7 +68,8 @@
         <Button icon={Play} class="present" disabled={busy} onclick={present}>Present</Button>
       {/if}
       {#if allowed && (editFull||!view.basic||view.basic.editable)}
-        <Button icon={Pencil} class="primary" disabled={busy || view.reading && !view.pdf && !view.basic} onclick={edit}>Edit</Button>
+        <Button icon={Pencil} class="primary" title={active?"Edit in "+view.app:undefined}
+          disabled={busy || view.reading && !view.pdf && !view.basic} onclick={edit}>Edit</Button>
       {/if}
     {:else if !editor.stopped}
       <Button icon={Save} class="primary" disabled={busy || editor.conflict} onclick={()=>editor.save()}>Save</Button>
@@ -114,7 +117,9 @@
   h2{margin:0;font:680 15px/1.4 var(--title);white-space:nowrap;text-overflow:ellipsis;overflow:hidden;letter-spacing:-.02em}
   .meta{gap:5px;white-space:nowrap;color:var(--muted);font-size:11.5px;margin-top:3px}
   .meta span{overflow:hidden;text-overflow:ellipsis}
-  .privacy-note::before{content:"·";margin-right:6px}
+  .meta strong{display:inline-flex;align-items:center;gap:5px;color:var(--ink);font-weight:570}
+  .meta strong::before,.privacy-note::before{content:"·";color:var(--muted)}
+  .privacy-note::before{margin-right:6px}
   .actions{gap:5px}
   .actions :global(.button){margin-left:6px;padding:8px 16px;min-height:36px}
   .more{position:relative}
@@ -124,7 +129,7 @@
   .popup :global(svg){color:var(--muted)}
   @media(max-width:760px){
     header{padding:10px 6px;gap:7px}
-    .privacy-note,.actions :global(.large){display:none}
+    .privacy-note,.ready,.actions :global(.large){display:none}
     h2{font-size:14px}
     .actions{gap:2px}
     .actions :global(.button){padding:7px 11px;margin-left:1px;font-size:13px}

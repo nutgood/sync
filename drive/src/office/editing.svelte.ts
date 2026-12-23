@@ -57,6 +57,7 @@ export class Editing {
   private inputSequence=0;
   enteringCell=$state(false);
   dirty=$derived(this.edits!==this.local || this.enteringCell);
+  untouched=$derived(this.edits===0 && !this.draft && !this.savedAt);
   private queue=Promise.resolve();
   private timer?:ReturnType<typeof setTimeout>;
   private publish?:ReturnType<typeof setTimeout>;

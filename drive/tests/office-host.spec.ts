@@ -14,7 +14,7 @@ test("only an opaque networkless Office frame can run the local engine",async({d
   expect(top.headers()["cross-origin-embedder-policy"]).toBe("credentialless");
   expect(csp).not.toContain("'unsafe-eval'");
   expect(csp).not.toContain("zetaoffice");
-  expect((await (await request.get(drive.origin+"/office/v1/mode")).text())).toBe("ask");
+  expect((await (await request.get(drive.origin+"/office/v1/mode")).text())).toBe("auto");
   for (const name of ["editor","download"]) {
     const res=await request.get(drive.origin+"/office/v1/"+name);
     expect(res.ok()).toBeTruthy();
@@ -50,6 +50,16 @@ test("only an opaque networkless Office frame can run the local engine",async({d
     return {access,local,network};
   });
   expect(result).toEqual({access:false,local:false,network:false});
+});
+
+test("hosts can still require an explicit installation",async({request})=>{
+  const host=new Instance([],{DRIVE_OFFICE:"ask"});
+  try {
+    await host.start();
+    expect(await (await request.get(host.origin+"/office/v1/mode")).text()).toBe("ask");
+    expect((await request.get(host.origin+"/office/v1/download")).ok()).toBeTruthy();
+    expect((await request.get(host.origin+"/office/v1/assets/soffice.wasm")).status()).toBe(404);
+  } finally {await host.cleanup();}
 });
 
 test("disabled Office serves neither the editor nor installer, even with a cache",async({request})=>{

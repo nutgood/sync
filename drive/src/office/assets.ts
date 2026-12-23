@@ -2,20 +2,23 @@
 // credentials and drafts all use the account worker's encrypted storage.
 import manifest from "./engine.json";
 
-export type Source="off" | "ask" | "local";
+export type Source="off" | "auto" | "ask" | "local";
 export type EngineFiles=Record<string,Blob>;
 export const assetRoot="/office/v1/";
+type Component=typeof manifest[number];
+type Received=(item:Component,bytes:number)=>void;
+type Status=(phase:string,bytes?:number)=>void;
+export const packageSize=manifest.reduce((size,item)=>size+item.size,0);
 const cacheName="drive-office-v1";
-const key=(item:typeof manifest[number])=>assetRoot+"verified/"+encodeURIComponent(item.sha256);
+const key=(item:Component)=>assetRoot+"verified/"+encodeURIComponent(item.sha256);
 const lock="drive-office-install";
 const badPackage="The Office download didn’t match this version of Drive. You can still use Quick edit. Ask your administrator to update Drive or restore its matching Office mirror.";
 const failed="Office couldn’t finish downloading. Check the connection and try again.";
-const stopped=()=>new DOMException("Cancelled","AbortError");
 
 export async function source():Promise<Source> {
   const response=await fetch(assetRoot+"mode",{credentials:"omit",redirect:"error",cache:"no-store"});
   const mode=await response.text();
-  if(!response.ok || (mode!=="ask" && mode!=="off" && mode!=="local")) throw Error("Office is unavailable on this host.");
+  if(!response.ok || (mode!=="auto" && mode!=="ask" && mode!=="off" && mode!=="local")) throw Error("Office is unavailable on this host.");
   return mode;
 }
 
@@ -45,35 +48,40 @@ export function frame(path:"editor"|"download") {
   return iframe;
 }
 
-// Only this frame can contact the vendor. Its one-shot input is a reply
-// port, with no Drive path, settings or document.
-function download(signal:AbortSignal){
-  if(signal.aborted) return Promise.reject(stopped());
+// The installer has a separate network policy. It can request only the
+// public files named in its own script. The editor never uses this port.
+function download(missing:Component[],signal:AbortSignal,received:Received){
+  if(signal.aborted) return Promise.reject(signal.reason);
   const shell=frame("download");
   shell.hidden=true;
   const {port1,port2}=new MessageChannel();
   let cleanup=()=>{};
   return new Promise<EngineFiles>((resolve,reject)=>{
-    const cancel=()=>reject(stopped());
+    const cancel=()=>reject(signal.reason);
     signal.addEventListener("abort",cancel,{once:true});
-    const timer=setTimeout(()=>reject(Error(failed)),300000);
     cleanup=()=>{
-      clearTimeout(timer);
       signal.removeEventListener("abort",cancel);
       port1.close();
       shell.remove();
     };
     const files:EngineFiles=Object.create(null);
     shell.onerror=()=>reject(Error(failed));
-    shell.onload=()=>shell.contentWindow?.postMessage(null,"*",[port2]);
+    shell.onload=()=>shell.contentWindow?.postMessage({components:missing.map(it=>it.name)},"*",[port2]);
     port1.onmessage=({data})=>{
-      const part=manifest.find(v=>v.name===data?.name);
-      if(!part || !(data.blob instanceof Blob) || part.size!==data.blob.size) {
-        reject(Error(data?.failed?failed:badPackage));
+      if(data?.failed){reject(Error(failed));return;}
+      const part=missing.find(v=>v.name===data?.name);
+      if(!part) return; // An older installer may return the whole package.
+      if(Number.isSafeInteger(data.loaded) && data.loaded>=0 && data.loaded<=part.size){
+        received(part,data.loaded);
+        return;
+      }
+      if(!(data.blob instanceof Blob) || part.size!==data.blob.size) {
+        reject(Error(badPackage));
         return;
       }
       files[part.name]=data.blob;
-      if(manifest.every(v=>files[v.name])) resolve(files);
+      received(part,part.size);
+      if(missing.every(v=>files[v.name])) resolve(files);
     };
     document.body.append(shell);
   }).finally(()=>cleanup());
@@ -89,59 +97,107 @@ async function verified(asset:typeof manifest[number],blob:Blob){
   return btoa(String.fromCharCode(...new Uint8Array(hash)))===asset.sha256;
 }
 
-async function read(cache:Cache|undefined){
+async function read(storage:Cache|undefined,signal:AbortSignal){
   const files:EngineFiles=Object.create(null);
-  if(cache) {
+  if(storage) {
     for(const item of manifest){
-      const entry=await cache.match(key(item)).catch(()=>undefined);
-      if(!entry) return null;
-      const blob=await entry.blob();
+      signal.throwIfAborted();
+      const blob=await storage.match(key(item)).then(entry=>entry?.blob()).catch(()=>undefined);
+      if(!blob) continue;
       if(!await verified(item,blob)){
-        await cache.delete(key(item));
-        return null;
+        await storage.delete(key(item)).catch(()=>{});
+        continue;
       }
       files[item.name]=blob.slice(0,blob.size,media(item.name));
     }
-    return files;
   }
-  return null;
+  return files;
 }
 
-async function fromHost(signal:AbortSignal){
+async function fromHost(missing:Component[],signal:AbortSignal,received:Received){
   const files:EngineFiles=Object.create(null);
-  await Promise.all(manifest.map(async item=>{
+  await Promise.all(missing.map(async item=>{
     const r=await fetch(assetRoot+"assets/"+item.name,{credentials:"omit",redirect:"error",signal,cache:"no-store"});
-    if(!r.ok) throw Error(failed);
-    files[item.name]=await r.blob();
+    if(!r.ok || !r.body) throw Error(failed);
+    let loaded=0;
+    const stream=r.body.pipeThrough(new TransformStream({
+      transform(part,sink){
+        loaded+=part.byteLength;
+        if(loaded>item.size) throw Error(badPackage);
+        received(item,loaded);
+        sink.enqueue(part);
+      },
+    }));
+    files[item.name]=await new Response(stream).blob();
   }));
   return files;
 }
 
-export function collect(mode:Exclude<Source,"off">, allowDownload:boolean, signal:AbortSignal, status:(text:string)=>void){
+async function fetchMissing(mode:Exclude<Source,"off">,missing:Component[],signal:AbortSignal,status:Status){
+  const attempt=new AbortController();
+  const stop=()=>attempt.abort(signal.reason);
+  signal.throwIfAborted();
+  signal.addEventListener("abort",stop,{once:true});
+  // Bound stalls, not the total time on a slow connection. Report decoded
+  // bytes so gzip mirrors and direct downloads share the same denominator.
+  let timer:ReturnType<typeof setTimeout>;
+  const progress=(loaded:number)=>{
+    clearTimeout(timer);
+    timer=setTimeout(()=>attempt.abort(Error(failed)),120_000);
+    status("Downloading Office…",loaded);
+  };
+  const parts=new Map<string,number>();
+  let total=packageSize-missing.reduce((sum,item)=>sum+item.size,0);
+  progress(total);
+  const received:Received=(item,n)=>{
+    const last=parts.get(item.name)??0;
+    if(n-last<512*1024 && n!==item.size) return;
+    parts.set(item.name,n);
+    total+=n-last;
+    progress(total);
+  };
+  try {
+    return await (mode==="local"?fromHost:download)(missing,attempt.signal,received);
+  } catch(err){
+    if(attempt.signal.aborted) throw attempt.signal.reason;
+    throw err instanceof Error && err.message===badPackage?err:Error(failed);
+  } finally {
+    clearTimeout(timer!);
+    signal.removeEventListener("abort",stop);
+    attempt.abort();
+  }
+}
+
+export function collect(mode:Exclude<Source,"off">, allowDownload:()=>boolean, signal:AbortSignal, status:Status){
+  status("Waiting for Office…");
   return navigator.locks.request(lock,{signal},async()=>{
     status("Checking Office files…");
     const storage=await cache();
-    const cached=await read(storage);
-    if(cached) return {files:cached,cached:true};
-    if(!allowDownload) throw Error("Install Office on this browser to start the full editor.");
-    status("Downloading Office…");
-    const files=await (mode==="ask"?download(signal):fromHost(signal));
+    const files=await read(storage,signal);
+    const missing=manifest.filter(item=>!files[item.name]);
+    if(!missing.length) return {files,cached:true};
+    if(!allowDownload()) throw Error("Install Office on this browser to start the full editor.");
+    const fresh=await fetchMissing(mode,missing,signal,status);
     status("Verifying Office files…");
     // Verify sequentially to limit peak allocations on mobile browsers.
-    for(const item of manifest){
+    for(const item of missing){
       signal.throwIfAborted();
-      const blob=files[item.name];
+      const blob=fresh[item.name];
       if(!await verified(item,blob)) throw Error(badPackage);
       files[item.name]=blob.slice(0,blob.size,media(item.name));
     }
     let saved=false;
     if(storage) {
       try {
-        for(const item of manifest) await storage.put(key(item),new Response(files[item.name]));
+        for(const item of missing){
+          signal.throwIfAborted();
+          await storage.put(key(item),new Response(files[item.name]));
+        }
         saved=true;
       } catch {
-        // A full or ephemeral browser can still edit in this tab.
-        await caches.delete(cacheName).catch(()=>{});
+        // A full or ephemeral browser can still edit in this tab. Keep
+        // verified parts so the next attempt only fetches missing ones.
+        signal.throwIfAborted();
       }
     }
     return {files,cached:saved};

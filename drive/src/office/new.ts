@@ -15,15 +15,29 @@ const bodies={
     ('<table:table-row>'+'<table:table-cell><text:p/></table:table-cell>'.repeat(8)+'</table:table-row>').repeat(40)+
     '</table:table></office:spreadsheet>',
   odp:'<office:presentation><draw:page draw:name="Slide 1" draw:master-page-name="Default">'+
-    '<draw:frame svg:x="2cm" svg:y="5cm" svg:width="22cm" svg:height="2.8cm"><draw:text-box><text:p text:style-name="Title">Presentation title</text:p></draw:text-box></draw:frame>'+
-    '<draw:frame svg:x="2cm" svg:y="8cm" svg:width="22cm" svg:height="2cm"><draw:text-box><text:p>Add a subtitle</text:p></draw:text-box></draw:frame>'+
+    '<draw:frame draw:style-name="TextBox" svg:x="2cm" svg:y="5cm" svg:width="24cm" svg:height="2.8cm"><draw:text-box><text:p text:style-name="SlideTitle"><text:span text:style-name="SlideTitleText">Presentation title</text:span></text:p></draw:text-box></draw:frame>'+
+    '<draw:frame draw:style-name="TextBox" svg:x="2cm" svg:y="8cm" svg:width="24cm" svg:height="2cm"><draw:text-box><text:p text:style-name="Subtitle"><text:span text:style-name="SubtitleText">Add a subtitle</text:span></text:p></draw:text-box></draw:frame>'+
     '</draw:page></office:presentation>',
 };
+
+// Impress gives unstyled frames a solid fill. Specify both the frame and
+// text so a Quick edit title keeps its hierarchy in the full application.
+function slideText(name:string,size:string,color:string,bold=false){
+  return '<style:style style:name="'+name+'" style:family="paragraph">'+
+    '<style:paragraph-properties fo:text-align="center"/></style:style>'+
+    '<style:style style:name="'+name+'Text" style:family="text">'+
+    '<style:text-properties fo:color="'+color+'" fo:font-size="'+size+'" fo:font-weight="'+(bold?"bold":"normal")+'"/></style:style>';
+}
 
 export function blank(format:NewFormat){
   const type=formats[format].mime;
   const title=format==="odp"?"36pt":"23pt";
-  const content='<office:document-content'+namespace+'><office:body>'+bodies[format]+'</office:body></office:document-content>';
+  const frames=format==="odp" ? '<office:automatic-styles>'+
+    '<style:style style:name="TextBox" style:family="graphic">'+
+    '<style:graphic-properties draw:stroke="none" draw:fill="none" draw:textarea-vertical-align="middle"/></style:style>'+
+    slideText("SlideTitle",title,"#193760",true)+slideText("Subtitle","22pt","#536682")+
+    '</office:automatic-styles>' : "";
+  const content='<office:document-content'+namespace+'>'+frames+'<office:body>'+bodies[format]+'</office:body></office:document-content>';
   const style='<office:document-styles'+namespace+'><office:styles>'+
     '<style:style style:name="Title" style:family="paragraph"><style:text-properties fo:color="#193760" fo:font-size="'+title+'" fo:font-weight="bold"/></style:style>'+
     '</office:styles><office:automatic-styles><style:page-layout style:name="Screen"><style:page-layout-properties '+

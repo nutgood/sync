@@ -6,8 +6,10 @@
   import Button from "../ui/Button.svelte";
   import Modal from "../ui/Modal.svelte";
   import { blank, type NewFormat } from "./new";
+  import Progress from "./Progress.svelte";
+  import type { Runtime } from "./runtime.svelte";
 
-  let {bridge,folder,close,open}:{bridge:Bridge;folder:Folder;close:()=>void;open:(file:Item)=>void}=$props();
+  let {bridge,folder,close,open,runtime}:{bridge:Bridge;folder:Folder;runtime?:Runtime;close:()=>void;open:(file:Item)=>void}=$props();
   const types=[
     {ext:"odt",label:"Document",icon:FileText},
     {ext:"ods",label:"Spreadsheet",icon:FileSpreadsheet},
@@ -48,6 +50,10 @@
     {/snippet}
     <label>Name<input data-focus required bind:value={name} placeholder="File name" disabled={busy}/></label>
     <p>Saved as an encrypted OpenDocument file in <bdi>{folder.name}</bdi>.</p>
+    {#if runtime?.phase}
+      <Progress {runtime}/>
+      {#if runtime.downloaded!==undefined}<p>You can start in Quick edit while Office downloads{runtime.mode==="local"?"":" from cdn.zetaoffice.net"}.</p>{/if}
+    {/if}
     {#if error}<p role="alert">{error}</p>{/if}
     <div class="modal-actions">
       <Button disabled={busy} onclick={close}>Cancel</Button>

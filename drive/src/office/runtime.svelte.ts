@@ -1,5 +1,6 @@
 import { collect, frame, installed, source, type Source } from "./assets";
 import type { Extension } from "./formats";
+import { message } from "../bridge";
 
 export type Notice="input"|"accepted"|"modified"|"save"|"closed";
 type Command="commit"|"open"|"close"|"save"|"pdf"|"render";
@@ -7,6 +8,15 @@ const failed="The Office engine stopped. Your most recent saved copy is still in
 const unsupported="The full editor needs WebGL in a worker and support for shared memory. Use the lightweight editor on this browser.";
 const canceled=()=>new DOMException("Cancelled","AbortError");
 const timeout=60_000;
+const preference="drive-office-manual";
+function manual(){
+  try {return localStorage.getItem(preference)==="1";}
+  catch {return false;}
+}
+function saveData(){
+  const network=(navigator as Navigator & {connection?:{saveData?:boolean}}).connection;
+  return network?.saveData===true;
+}
 
 interface Reply {
   id?:number;
@@ -21,7 +31,16 @@ export class Runtime {
   mode=$state<Source>();
   cached=$state(false);
   available=$state<boolean>();
+  requirement=$state("");
   phase=$state("");
+  downloaded=$state<number>();
+  issue=$state("");
+  manual=$state(manual());
+  readonly metered=saveData();
+  automatic=$derived((this.mode==="auto" || this.mode==="local") && !this.manual && !this.metered);
+  private transfer?:AbortController;
+  private background=false;
+  private updates?:BroadcastChannel;
   private iframe?:HTMLIFrameElement;
   private port?:MessagePort;
   private life=new AbortController();
@@ -34,7 +53,44 @@ export class Runtime {
   get disposed(){return this.life.signal.aborted;}
   private pending?:{id:number;done:(reply:Reply)=>void;fail:(e:Error)=>void};
   onNotice?:(type:Notice)=>void;
-  constructor(private box:HTMLElement){}
+  constructor(private box:HTMLElement){
+    try {
+      this.updates=new BroadcastChannel("drive-office-cache-v1");
+      this.updates.onmessage=()=>{
+        this.manual=manual();
+        if(this.manual && this.background) this.transfer?.abort();
+        // Another tab finished installing or removed the package. Check
+        // storage ourselves and verify the actual bytes before any use.
+        void installed().then(cached=>{if(!this.phase) this.cached=cached;});
+      };
+    } catch { /* Storage may be partitioned or unavailable. */ }
+  }
+
+  setManual(value:boolean){
+    this.manual=value;
+    try {
+      if(value) localStorage.setItem(preference,"1");
+      else localStorage.removeItem(preference);
+    } catch { /* Retain the preference in the current tab. */ }
+    this.updates?.postMessage(null);
+  }
+
+  cancel(){
+    this.setManual(true);
+    this.transfer?.abort();
+  }
+
+  // Called only for a signed-in user's open or create gesture. Background
+  // thumbnails and public links must never initiate an engine download.
+  async preload(){
+    try {
+      await this.inspect();
+      if(!this.available || this.ready || this.issue) return;
+      if(this.automatic || this.cached) await this.prepare(this.automatic?"auto":"cache");
+    } catch(err){
+      if(!this.disposed && !(err instanceof DOMException && err.name==="AbortError")) this.issue=message(err);
+    }
+  }
 
   private listen = ({data}:MessageEvent<Reply>)=>{
     const t=data?.type;
@@ -77,10 +133,13 @@ export class Runtime {
     this.life.signal.throwIfAborted();
     this.mode=mode;
     this.cached=cached;
-    if(mode==="off" || !navigator.locks || !globalThis.crossOriginIsolated || typeof SharedArrayBuffer!=="function"){
-      this.available=false;
-      return;
+    if(mode==="off"){this.available=false;return;}
+    if(!globalThis.isSecureContext || !globalThis.crossOriginIsolated || typeof SharedArrayBuffer!=="function"){
+      this.requirement="Full Office needs an isolated browser tab. Open Drive over HTTPS and check the host’s isolation headers.";
+    } else if(!navigator.locks) {
+      this.requirement="Full Office needs a browser that supports Web Locks.";
     }
+    if(this.requirement){this.available=false;return;}
     const shell=this.iframe=frame("editor");
     const {port1,port2}=new MessageChannel();
     this.port=port1;
@@ -95,28 +154,56 @@ export class Runtime {
       this.box.append(shell);
     });
     this.available=status.type==="supported";
-    if(!this.available){shell.remove();port1.close();}
+    if(!this.available){
+      this.requirement="Full Office needs WebGL in a worker. Try enabling hardware acceleration or opening Drive in a current desktop browser.";
+      shell.remove();
+      port1.close();
+    }
   }
 
-  async prepare(allowDownload=false){
+  async prepare(policy:"cache"|"auto"|"install"="cache"){
     await this.inspect();
-    if(!this.available) throw Error(unsupported);
-    if(!this.boot) this.boot=this.launch(allowDownload).catch(e=>{this.boot=undefined;throw e;});
+    if(!this.available) throw Error(this.requirement || unsupported);
+    if(!this.boot) this.boot=this.launch(policy).catch(e=>{this.boot=undefined;throw e;});
     return this.boot;
   }
 
-  private async launch(allowDownload:boolean){
-    if(this.mode!=="ask"&&this.mode!=="local") throw Error(unsupported);
+  private async launch(policy:"cache"|"auto"|"install"){
+    if(!this.mode || this.mode==="off") throw Error(unsupported);
+    this.issue="";
+    const transfer=this.transfer=new AbortController();
+    this.background=policy==="auto";
+    // Another tab can cancel while this tab waits for the installer lock.
+    // Re-read the preference under that lock before making any requests.
+    const allowDownload=()=>{
+      if(policy==="auto" && (manual() || !this.automatic)) throw canceled();
+      return policy!=="cache";
+    };
     try {
-      const {files,cached}=await collect(this.mode,allowDownload,this.life.signal,v=>this.phase=v);
+      const {files,cached}=await collect(this.mode,allowDownload,transfer.signal,(phase,bytes)=>{
+        this.phase=phase;
+        this.downloaded=bytes;
+      });
+      transfer.signal.throwIfAborted();
+      this.transfer=undefined;
+      const announce=cached && !this.cached;
       this.cached=cached;
+      if(announce) this.updates?.postMessage(null);
       this.phase="Starting Office…";
       const {scripts}=await import("./scripts");
       this.life.signal.throwIfAborted();
       const state=await this.receive(0,()=>this.port!.postMessage({...files,...scripts()}));
       if(state.type!=="ready") throw Error(failed);
       this.ready=true;
-    } finally {this.phase="";}
+    } catch(err){
+      if(!this.disposed) this.cached=await installed();
+      throw err;
+    } finally {
+      this.phase="";
+      this.downloaded=undefined;
+      this.background=false;
+      this.transfer=undefined;
+    }
   }
 
   private run(op:Command, blob?:Blob, ext?:Extension, page=1){
@@ -158,6 +245,9 @@ export class Runtime {
   async snapshot(){return (await this.run("save"))!;}
   dispose(error?:Error){
     this.life.abort();
+    this.transfer?.abort();
+    this.updates?.close();
+    this.updates=undefined;
     this.pending?.fail(error??canceled());
     this.iframe?.remove();
     this.port?.close();

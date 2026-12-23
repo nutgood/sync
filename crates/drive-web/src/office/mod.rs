@@ -1,5 +1,5 @@
 //! The editor and downloader are distinct opaque origins. Only the second
-//! can reach a distribution server, and only with explicit user consent.
+//! can reach the public distribution server when the host allows it.
 //! Neither frame receives account credentials or a handle to the replica.
 use std::ffi::OsStr;
 use std::path::Path;
@@ -70,15 +70,13 @@ pub(crate) fn router(source: Option<&OsStr>) -> Result<Router, Failure> {
         "off"
     } else {
         app = frame(app, "/office/v1/editor", ENGINE, true)?;
-        match source.filter(|p| !p.is_empty() && *p != OsStr::new("ask")) {
-            None => {
-                app = frame(app, "/office/v1/download", INSTALLER, false)?;
-                "ask"
-            }
-            Some(dir) => {
-                app = local(app, Path::new(dir))?;
-                "local"
-            }
+        let ask = source == Some(OsStr::new("ask"));
+        if let Some(dir) = source.filter(|s| !s.is_empty() && !ask && *s != OsStr::new("auto")) {
+            app = local(app, Path::new(dir))?;
+            "local"
+        } else {
+            app = frame(app, "/office/v1/download", INSTALLER, false)?;
+            if ask { "ask" } else { "auto" }
         }
     };
     Ok(app.route("/office/v1/mode", get(move || async move { mode })))
@@ -88,7 +86,7 @@ pub(crate) fn router(source: Option<&OsStr>) -> Result<Router, Failure> {
 /// Keep large binaries out of the executable and the web server's heap.
 fn local(mut app: Router, dir: &Path) -> Result<Router, Failure> {
     if !dir.is_absolute() || !dir.symlink_metadata()?.is_dir() {
-        return Err("DRIVE_OFFICE must be ask, off, or an absolute directory".into());
+        return Err("DRIVE_OFFICE must be auto, ask, off, or an absolute directory".into());
     }
     for name in NAMES {
         let path = dir.join(format!("{name}.gz"));

@@ -8,10 +8,12 @@
   import { ROOT, type Draft, type Folder, type Item, type SyncStatus } from "../types";
   import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
+  import Spinner from "../ui/Spinner.svelte";
   import Modal from "../ui/Modal.svelte";
   import Canvas from "./Canvas.svelte";
   import Create from "./Create.svelte";
   import Settings from "./Settings.svelte";
+  import Progress from "./Progress.svelte";
   import Toolbar from "./Toolbar.svelte";
   import { Runtime } from "./runtime.svelte";
   import { supported } from "./formats";
@@ -82,11 +84,27 @@
     const v=view=new View(session,file,engine(),{edit:canEdit(file),change,copied});
     desk.showModal();
     void v.start().then(async()=>{
-      if(edit && view===v && !v.failure) await v.edit(!!v.runtime.available && (v.runtime.cached || v.runtime.ready));
+      if(edit && view===v && !v.failure) await v.editPreferred();
     });
   }
-  export function configure(){engine();settings=true;}
-  export function start(folder:Folder){create=folder;}
+  export function configure(){
+    const current=engine();
+    if(view) view.runtime=current;
+    settings=true;
+  }
+  async function retry(v:View){
+    const current=engine();
+    v.runtime=current;
+    current.issue="";
+    await current.preload();
+    if(view!==v || !current.ready) return;
+    if(v.editor) await v.useFullEditor();
+    else await v.fullPreview(false).catch(e=>v.warning=message(e));
+  }
+  export function start(folder:Folder){
+    create=folder;
+    if(!viewer) void engine().preload();
+  }
   export function queue(list:Target[]){
     // Upload completion never waits for optional previews. Generate one at
     // a time from the exact uploaded version, then release all plaintext.
@@ -173,8 +191,9 @@
         {const draft=$derived(v.draft)}
         <div class="band recovery">
           {#if v.warning}<span role="alert">{v.warning}</span>{/if}
+          {#if runtime?.phase}<Progress {runtime}/>{/if}
           <span>Encrypted draft from {date(draft.meta.time,true)}{draft.meta.version!==v.file.version?" · Original changed":""}</span>
-          {#if canEdit(v.file)}<Button class="primary" disabled={!!v.working} onclick={()=>v.edit(!!runtime?.available && (runtime.ready||runtime.cached),true)}>Recover draft</Button>{/if}
+          {#if canEdit(v.file)}<Button class="primary" disabled={!!v.working} onclick={()=>v.editPreferred(true)}>Recover draft</Button>{/if}
           {#if v.warning && canEdit(v.file) && runtime?.available && runtime.cached}
             <Button disabled={!!v.working} onclick={()=>v.edit(false,true)}>Quick edit draft</Button>
           {/if}
@@ -185,6 +204,24 @@
         <div class="band issue" role="alert"><span>{v.warning}</span><IconButton label="Dismiss" onclick={()=>v.warning=""}><X size={17}/></IconButton></div>
       {:else if v.basic?.readonly}
         <div class="band"><span>Protected, signed and macro-enabled files are limited to text preview.</span></div>
+      {:else if v.ext && !viewer && !v.full && !v.failure && runtime?.phase}
+        <div class="band loading">
+          <Progress {runtime}/>
+          {#if runtime.downloaded!==undefined}
+            <span class="source">From {runtime.mode==="local"?"this Drive host":"cdn.zetaoffice.net"} · {edit?"You can keep editing.":"Quick edit is available."}</span>
+          {/if}
+        </div>
+      {:else if v.ext && !viewer && !v.full && !v.failure && runtime?.issue && !hideOffer}
+        <div class="band issue" role="alert">
+          <span>{runtime.issue}</span>
+          <Button disabled={!!v.working} onclick={()=>retry(v)}>Retry Office</Button>
+          <IconButton label="Dismiss" onclick={()=>hideOffer=true}><X size={16}/></IconButton>
+        </div>
+      {:else if v.ext && !viewer && !v.full && !v.failure && runtime?.requirement && !hideOffer}
+        <div class="band">
+          <span>{runtime.requirement} Quick edit is still available.</span>
+          <IconButton label="Dismiss" onclick={()=>hideOffer=true}><X size={16}/></IconButton>
+        </div>
       {:else if v.ext && !edit && !v.failure && !hideOffer && !viewer && runtime?.available && !runtime.ready && !runtime.cached}
         <div class="band">
           <MonitorDown size={17}/><span>Keep the original layout, edit formulas and export PDFs with the full editor.</span>
@@ -194,7 +231,7 @@
       {:else if edit && !v.full && !edit.stopped && runtime?.available}
         <div class="band">
           <MonitorDown size={17}/>
-          <span>{runtime.phase || (runtime.ready || runtime.cached ? "The full editor is ready. Your edits will come with you." : "Quick edit changes text and existing values.")}</span>
+          <span>{runtime.ready || runtime.cached ? "Keep editing this file with the full Office tools." : "Quick edit changes text and existing values."}</span>
           {#if runtime.cached || runtime.ready}
             <Button disabled={!!v.working || v.switching || edit.saving} onclick={()=>v.useFullEditor()}>Open in {v.app}</Button>
           {:else}
@@ -210,7 +247,11 @@
     <!-- A document can receive focus while opening. Inert would silently
          drop the first keystrokes when the editor reports readiness. -->
     <div class={["engine",{active:!!view?.full,loading:!!view?.working}]} bind:this={host}
-      inert={!view?.full || !!view?.editor?.stopped}></div>
+      inert={!view?.full || !!view?.editor?.stopped}>
+      {#if view?.full && (!view.editor || view.switching)}
+        <div class="boot" role="status"><Spinner size={19}/>Opening {view.app}…</div>
+      {/if}
+    </div>
     {#if view && !view.full}
       <Canvas {view} {presenting} finish={end}/>
     {/if}
@@ -218,7 +259,7 @@
 </dialog>
 
 {#if create}
-  <Create {bridge} folder={create} close={()=>create=undefined} open={file=>{create=undefined;change();void tick().then(()=>open(file,true));}}/>
+  <Create {bridge} {runtime} folder={create} close={()=>create=undefined} open={file=>{create=undefined;change();void tick().then(()=>open(file,true));}}/>
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
 {:else if discard && view}
@@ -238,9 +279,13 @@
   .engine{position:absolute;inset:68px 0 0;visibility:hidden;pointer-events:none}
   .engine.active{position:relative;inset:auto;visibility:visible;pointer-events:auto;flex:1;min-height:0}
   .engine.active.loading{pointer-events:none}
+  .boot{position:absolute;inset:0;z-index:1;display:flex;align-items:center;justify-content:center;gap:9px;color:var(--muted);background:#f6f8fb;font-size:14px}
   .engine :global(iframe){display:block;border:0;width:100%;height:100%;background:white}
   .band{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:5px 12px;padding:3px 14px;background:#f5f8ff;border-bottom:1px solid #dce6fa;color:#425982;font-size:12.5px}
   .band span{padding:7px 0}
+  .band .source{font-size:12px;white-space:nowrap}
+  .band.loading{gap:8px 24px}
+  @media(max-width:820px){.band .source{display:none}}
   .link{color:var(--blue);font-weight:650;text-decoration:underline;text-underline-offset:3px}
   .band.issue,.recovery{padding:9px 16px;background:#fff8e9;border-color:#f5e2b6;color:#7c500c}
   .band :global(.button){padding:6px 9px;font-size:12px;min-height:31px}

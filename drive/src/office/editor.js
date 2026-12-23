@@ -3,12 +3,47 @@
 "use strict";
 Module.uno_main.then(port=>{
   const drive=Module.drivePort;
-  let active, path="";
+  // Calc applies cursor keys asynchronously. A formula typed immediately
+  // after one can otherwise start in the previous cell. Let Calc handle the
+  // navigation and release the next keystrokes on its selection change.
+  let active, path="", pending, timer;
+  const keys=[];
+  function moved(discard=false){
+    if(!pending) return;
+    const finish=pending;
+    pending=undefined;
+    clearTimeout(timer);
+    const buffered=keys.splice(0);
+    if(!discard) for(const [target,event] of buffered) target.dispatchEvent(event);
+    finish.done();
+  }
+  function ordered(event){
+    if(!event.isTrusted || !/\.(ods|xlsx)$/.test(path) || event.isComposing) return;
+    if(!keys.length && event.type==="keydown" && event.key.startsWith("Arrow")){
+      if(!pending){
+        let done;
+        const ready=new Promise(resolve=>{done=resolve;});
+        pending={ready,done};
+      }
+      clearTimeout(timer);
+      // A cursor already at a boundary may never change selection.
+      timer=setTimeout(moved,180);
+      return;
+    }
+    if(!pending || (!keys.length && (event.type!=="keydown" || event.key.length!==1 ||
+        event.ctrlKey || event.metaKey || event.altKey))) return;
+    if(!keys.length) editingCell();
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    keys.push([event.target,new KeyboardEvent(event.type,event)]);
+  }
+  for(const name of ["keydown","keypress","keyup"]) window.addEventListener(name,ordered,true);
   function erase(name){
     if(!name) return;
     try { FS.unlink(name); } catch { /* Not yet written. */ }
   }
   const clean=()=>{
+    moved(true);
     canvas.inert=true;
     erase(path);
     erase("/tmp/preview.pdf");
@@ -19,6 +54,7 @@ Module.uno_main.then(port=>{
     if(active) {fail(data.id);return;}
     active=data;
     try {
+      if(keys.length) await pending.ready;
       if(data.op==="open"||data.op==="render") {
         if(!/^(docx|odt|xlsx|ods|pptx|odp)$/.test(data.ext) || path) throw Error();
         path="/tmp/drive."+data.ext;
@@ -32,6 +68,7 @@ Module.uno_main.then(port=>{
     }
   };
   port.onmessage=({data})=>{
+    if(data.type==="selection"){moved();return;}
     if(data.type){
       if(data.type==="closed") clean();
       drive.postMessage({type:data.type});
@@ -76,7 +113,7 @@ Module.uno_main.then(port=>{
       event.preventDefault();
       event.stopImmediatePropagation();
       drive.postMessage({type:"save"});
-    } else if(/\.(ods|xlsx)$/.test(path)){
+    } else if(event.isTrusted && /\.(ods|xlsx)$/.test(path)){
       // Tab belongs to Calc. Browser focus traversal would send the
       // following cell's keystrokes outside the sandbox.
       if(event.key==="Tab") event.preventDefault();

@@ -104,10 +104,10 @@ export class View {
     if(!viewer && !basic.readonly) void this.fullPreview(false).catch(()=>{});
   }
   private async warm(){
-    try {
-      await this.runtime.inspect();
-      if(this.runtime.available && this.runtime.cached && !this.signal.aborted) await this.runtime.prepare();
-    } catch(err){this.warning=message(err);}
+    await this.runtime.preload();
+    if(this.runtime.ready && this.basic && !this.basic.readonly && !this.signal.aborted && !this.working) {
+      await this.fullPreview(false).catch(()=>{});
+    }
   }
   private async thumbnail(view:Basic,publish:boolean){
     try {
@@ -148,7 +148,7 @@ export class View {
       await this.runtime.inspect();
       if(!explicit && (!this.runtime.available || (!this.runtime.cached && !this.runtime.ready))) return;
       this.preparing=true;
-      await this.runtime.prepare(explicit);
+      await this.runtime.prepare(explicit?"install":"cache");
       this.signal.throwIfAborted();
       const basic=await this.parse();
       if(this.editor || this.full || this.signal.aborted || basic.readonly || generation!==this.generation) return;
@@ -179,6 +179,24 @@ export class View {
     }
     if(!this.signal.aborted) this.options.change();
   }
+  async editPreferred(recover=false){
+    const runtime=this.runtime;
+    // A small document can finish parsing before the cache and capability
+    // checks. Wait for those checks only, never for a new download.
+    await runtime.inspect().catch(()=>{});
+    if(this.signal.aborted || this.working) return;
+    const full=!!runtime.available && (runtime.ready || runtime.cached);
+    await this.edit(full,recover);
+    if(full || recover || !runtime.automatic || !runtime.available) return;
+    await runtime.preload();
+    // An untouched new document can go directly to the suite. Never
+    // replace a field under the user's cursor or switch a deliberate
+    // Quick edit session when a download finishes in another tab.
+    if(this.signal.aborted || !runtime.ready || !this.editor?.untouched || document.hidden ||
+      document.activeElement?.matches("input, textarea, [contenteditable]") ||
+      document.querySelectorAll("dialog[open]").length!==1) return;
+    await this.useFullEditor();
+  }
   async edit(full:boolean,recover=false){
     if(this.working || this.editor || !this.options.edit || !this.ext) return;
     this.working="Opening editor…";
@@ -201,7 +219,7 @@ export class View {
       const basic=recovery??await this.parse();
       if(basic.readonly) throw Error("This file is read-only.");
       this.signal.throwIfAborted();
-      if(full) await this.runtime.prepare(true);
+      if(full) await this.runtime.prepare(this.runtime.automatic?"auto":"cache");
       this.full=full;
       this.page=Math.min(this.page,full?this.count:basic.pages.length||1);
       await tick();
@@ -252,7 +270,7 @@ export class View {
     let started=false;
     try {
       // Leave text fields usable throughout the download and startup.
-      await this.runtime.prepare(true);
+      await this.runtime.prepare(this.runtime.automatic?"auto":"cache");
       if(this.signal.aborted || this.full || this.working || this.editor!==editor) return;
       started=true;
       this.working="Opening "+this.app+"…";
@@ -265,6 +283,7 @@ export class View {
       this.listen(editor);
       basic.dispose();
       this.basic=undefined;
+      this.sourceView=undefined;
     } catch(err){
       this.full=false;
       this.warning=message(err);

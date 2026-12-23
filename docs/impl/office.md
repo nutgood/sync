@@ -2,13 +2,15 @@
 
 Open a DOCX, XLSX, PPTX, ODT, ODS or ODP file. To start from scratch, choose **New Office file**. On narrow screens, open the arrow beside **Upload** to find it. Choose a document, spreadsheet or presentation and give it a name. New files use [OpenDocument packages](https://docs.oasis-open.org/office/OpenDocument/v1.3/os/part2-packages/OpenDocument-v1.3-os-part2-packages.html). **New document** still creates a [collaborative document](documents.md) with a separate data model.
 
+The first time you open an Office file or choose **New Office file**, Drive starts downloading the full suite in the background. You can type in Quick edit immediately. When the download finishes, choose **Open in Writer**, **Open in Calc** or **Open in Impress** to keep editing the same file with its full menus and toolbars. Your changes, local draft and edit lock follow you. An untouched new file switches automatically.
+
 ![Editing a two-page DOCX locally in Drive](drive/office-writer.png)
 
 | Task | How to do it |
 | --- | --- |
 | Read | Open a file. Use the controls at the bottom to change page, sheet or slide, zoom or fit a whole page. |
 | Make a quick change | Select **Edit**. With the full suite installed, choose **File options → Quick edit** for the lightweight editor when available. |
-| Format text, calculate formulas or edit slides | Choose **Get Office** or open the account menu and choose **Office settings**. Install the optional suite, then choose **Edit**. |
+| Format text, calculate formulas or edit slides | Choose **Edit** to use the installed suite. In Quick edit, choose **Open in Writer**, **Open in Calc** or **Open in Impress**. For manual installation choose **Get Office** or **Office settings**. |
 | Present | Open a deck and choose **Present**. Use the arrow keys, Space or the on-screen controls. Escape ends the presentation. Slides are static. |
 | Download | Download the original, download your changes while editing, or use **File options → Export PDF** in the full layout or editor. A PDF opens as a read-only preview. |
 | Find text | Type at least two characters in Drive search. It looks in file names and in the text of available document previews. Choose **Search more** for the next set. |
@@ -46,9 +48,12 @@ Set `DRIVE_OFFICE` on the service that serves the Drive UI. In a split deploymen
 
 | Setting | Behavior |
 | --- | --- |
-| `ask` (default) | Only an explicit installation contacts `cdn.zetaoffice.net`. A separate installer frame requests four public files. The vendor can observe the browser's IP address and normal connection metadata. |
+| `auto` (default) | On first Office use after sign-in, the browser requests four public files directly from `cdn.zetaoffice.net`. The vendor can observe the browser's IP address and normal connection metadata. |
+| `ask` | Require explicit installation before contacting the vendor. |
 | `off` | Disable the full editor and the installer on this host. Quick edit and PDF viewing remain available. |
-| Absolute directory | Serve a local mirror. The external installer is disabled. Each browser still chooses when to install. |
+| Absolute directory | Download on first Office use from a read-only local mirror. The external installer is disabled. |
+
+Sign-in, folder browsing, uploaded-file indexing, PDFs and public links never start a download of the suite. Browsers reporting Data Saver wait for an explicit installation. **Cancel** stops a download and disables automatic downloads for this browser. You can change that preference in **Office settings**. Concurrent tabs share the download through a browser lock. If a component is missing, only missing or invalid components are fetched again.
 
 Allow about 251 MiB of browser cache for the optional engine and additional memory while it runs. The cache contains only public engine files. Every load verifies exact lengths and SHA-256 digests against the [release manifest](../../drive/src/office/engine.json). Installation can serve just the current tab if persistent caching fails. **Remove download** in Office settings removes cached components for this Drive origin across accounts. Already running tabs can continue using their in-memory copy.
 
@@ -81,7 +86,7 @@ web:
     existingClaim: drive-office-v1
 ```
 
-To disable the full suite set `web.office.mode` to `"off"` and leave `existingClaim` empty. To verify the deployed mode, GET `/office/v1/mode` on Drive. The body is `ask`, `off` or `local`.
+To disable the full suite set `web.office.mode` to `"off"` and leave `existingClaim` empty. To verify the deployed mode, GET `/office/v1/mode` on Drive. The body is `auto`, `ask`, `off` or `local`.
 
 ### Components and sources
 
@@ -92,4 +97,4 @@ The standard images omit the optional Office binaries. The browser code uses [Ze
 - The editor and PDF viewer accept files up to 64 MiB. The package reader checks paths, duplicate names, declared lengths and checksums, and limits unpacked data to 192 MiB and 6,000 entries. It rejects DTDs, XML entity declarations and unsupported packages. Use the original download for password-encrypted files. Files identified as signed, macro-enabled or protected have at most a text preview.
 - Quick edit changes existing text and cell values. It preserves unrelated package parts. The lightweight view approximates pages and omits graphics. Formula cells are read-only and can show cached values before editing. A changed input clears cached results across sheets. Open the full suite to recalculate. Some complex documents require the full editor or a desktop app.
 - Shared PDF derivatives have a 32 MiB limit. The thumbnail and search text together have a 192 KiB limit. Use the original to verify any converted or exported layout.
-- See the [file handler interface](../../drive/src/office/handlers.ts), [preview checks](../../crates/fsync-web/src/drive/previews.rs), [browser tests](../../drive/tests/office.spec.ts) and [isolation tests](../../drive/tests/office-host.spec.ts). Set `DRIVE_TEST_OFFICE_DIR` to a verified mirror to run the optional Chromium installation and offline test. The standard tests use local files and require no vendor download.
+- See the [file handler interface](../../drive/src/office/handlers.ts), [preview checks](../../crates/fsync-web/src/drive/previews.rs), [browser tests](../../drive/tests/office.spec.ts) and [isolation tests](../../drive/tests/office-host.spec.ts). Set `DRIVE_TEST_OFFICE_DIR` to a verified mirror to run the optional Chromium installation and offline test. The standard tests use local files and require no vendor download. Set `DRIVE_TEST_OFFICE_CDN=1` to additionally verify the current vendor package in a fresh Chromium profile.
