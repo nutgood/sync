@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
-use crate::host::Browser;
+use crate::host;
 
 mod developer;
 mod document;
@@ -100,39 +100,14 @@ fn link_error(err: Error) -> JsValue {
 }
 
 fn config(origin: &str, label: &str) -> SyncConfig {
-    let mut cfg = SyncConfig::new(origin, NAMESPACE, CLIENT, label);
-    cfg.allow_http = origin.starts_with("http://");
+    let mut cfg = host::config(origin, NAMESPACE, CLIENT, label);
     // This namespace is served with the matching Drive client. Generic Sync
     // clients continue to write v1 until their deployment opts in.
     cfg.policy.compact_pages = true;
     cfg.policy.mount_meta_prefix = Some(STAR_PREFIX.to_owned());
-    cfg.policy.cache_limit_bytes = 128 << 20;
     // An admin always sees and explicitly approves the verified recipient.
     cfg.policy.auto_complete_invites = AutoComplete::Never;
     cfg
-}
-
-// Expand the bounded prefetch window only with explicit evidence of headroom.
-// An omitted or coarsened device-memory hint is common on mobile browsers.
-pub(crate) fn browser_capacity() -> (f64, Option<f64>) {
-    let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
-        return (4., None);
-    };
-    let number = |name: &str| js_sys::Reflect::get(&nav, &name.into()).ok()?.as_f64();
-    (
-        number("hardwareConcurrency").unwrap_or(4.),
-        number("deviceMemory"),
-    )
-}
-
-fn stream_window() -> usize {
-    let (cores, memory) = browser_capacity();
-    match memory {
-        Some(gib) if gib <= 2. => 2,
-        Some(gib) if gib >= 8. && cores >= 8. => 8,
-        _ if cores <= 2. => 2,
-        _ => 4,
-    }
 }
 
 #[wasm_bindgen]
@@ -142,9 +117,7 @@ impl Drive {
         label: String,
         web_origin: Option<String>,
     ) -> Result<Drive, JsValue> {
-        let host = Host::new(Browser, Browser, Browser)
-            .with_stream_window(stream_window())
-            .with_id_tokens(Browser);
+        let host = host::device_host();
         let sync = Sync::open(config(&origin, &label), host.clone())
             .await
             .map_err(public_error)?;
@@ -170,8 +143,7 @@ impl Drive {
             return Err(js_sys::Error::new("Open this link on the host that created it.").into());
         };
         let url = format!("{origin}/link/{rest}");
-        let host =
-            Host::new(Browser, MemoryStore::new(), Browser).with_stream_window(stream_window());
+        let host = host::browser_host(MemoryStore::new());
         let client = Sync::open_link(config(&origin, "Link viewer"), host.clone(), &url)
             .await
             .map_err(link_error)?;
@@ -905,9 +877,7 @@ impl Drive {
                     .into_iter()
                     .zip(blobs.iter())
                     .map(|(item, file)| {
-                        let data = fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(
-                            file, 0,
-                        )));
+                        let data = host::source(file);
                         let opts = fsync_client::PutOptions {
                             media_type: item.media,
                             mtime_ms: Some(item.modified),
@@ -927,14 +897,7 @@ impl Drive {
                 modified,
                 replace,
             } => {
-                // Small files fit in the first few outbox groups. An extra
-                // streaming probe would add a round trip with little overlap.
-                let stream = js_sys::Reflect::get(&transfer, &"size".into())
-                    .ok()
-                    .and_then(|size| size.as_f64())
-                    .is_some_and(|bytes| bytes >= 16. * 1024. * 1024.);
-                let data =
-                    fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(transfer, 0)));
+                let data = host::source(transfer);
                 let opts = fsync_client::PutOptions {
                     media_type: media,
                     mtime_ms: modified,
@@ -946,11 +909,7 @@ impl Drive {
                     return Ok(json!(node));
                 }
                 let parent = self.node(space, parent).await?;
-                let target = if stream {
-                    parent.create_file_streaming(&name, data, opts).await?
-                } else {
-                    parent.create_file(&name, data, opts).await?
-                };
+                let target = parent.create_file(&name, data, opts).await?;
                 return Ok(json!(target.id()));
             }
             SaveOffice {
@@ -959,8 +918,7 @@ impl Drive {
                 version,
                 media,
             } => {
-                let data =
-                    fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(transfer, 0)));
+                let data = host::source(transfer);
                 let opts = fsync_client::PutOptions {
                     media_type: Some(media),
                     ..Default::default()

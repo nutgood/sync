@@ -1,6 +1,6 @@
 //! Small applications of the lower-level APIs. Only the worker sees the raw
 //! log, envelopes and blob descriptors. The UI receives sanitized projections.
-use fsync_client::{DeviceId, Error, ManifestId, PutSource, SpaceId, streams::Entry};
+use fsync_client::{DeviceId, Error, ManifestId, SpaceId, streams::Entry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -122,7 +122,7 @@ impl Drive {
         } else {
             &media
         };
-        let source = PutSource::Reader(Box::new(crate::host::Upload(transfer, 0)));
+        let source = crate::host::source(transfer);
         let blob = self
             .space(space)
             .await?
@@ -138,10 +138,8 @@ impl Drive {
         id: ManifestId,
         sink: &JsValue,
     ) -> Result<(), Error> {
-        let mut reader = self.space(space).await?.blobs().get_by_id(id, None).await?;
-        while let Some(next) = reader.next().await {
-            crate::host::receive(sink, &next?).await?;
-        }
+        let stream = self.space(space).await?.blobs().get_by_id(id, None).await?;
+        crate::host::read_to(stream, sink).await?;
         Ok(())
     }
 

@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 #![cfg(target_arch = "wasm32")]
 
+#[cfg(feature = "drive")]
 mod drive;
-mod host;
+pub mod host;
 mod scanner;
 mod verify;

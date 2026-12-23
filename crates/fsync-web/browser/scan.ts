@@ -58,6 +58,12 @@ export class Scans {
     this.slots=[];
   }
 
+  release(file: Blob) {
+    if (this.source !== file) return false;
+    this.close();
+    return true;
+  }
+
   close() {
     this.releaseSlots();
     this.source=undefined;

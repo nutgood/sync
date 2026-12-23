@@ -19,11 +19,11 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
   const upload=browserName!=="chromium" ? null : await page.workers()[0].evaluateHandle(()=>{
     Object.defineProperty(navigator,"hardwareConcurrency",{value:16});
     Object.defineProperty(navigator,"deviceMemory",{value:8});
-    const host=Reflect.get(globalThis,"driveHost");
+    const host=Reflect.get(globalThis,"syncHost");
     const stats={seals:0,good:0,blocks:0,serial:false};
     let release!:()=>void;
     const second=new Promise<void>(resolve=>{release=resolve;});
-    Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
+    Reflect.set(globalThis,"syncHost",async(op:string,args:unknown[])=>{
       if(op==="sealChunk"){
         const n=++stats.seals;
         const value=await host(op,args);
@@ -241,8 +241,8 @@ test("closing a preview during a cache write still records the stored chunk",asy
       self.addEventListener("message",e => {
         if (state.held && "cancelPreview" in e.data) state.cancelled = true;
       });
-      const host = Reflect.get(globalThis,"driveHost");
-      Reflect.set(globalThis,"driveHost",async (op:string,args:unknown[]) => {
+      const host = Reflect.get(globalThis,"syncHost");
+      Reflect.set(globalThis,"syncHost",async (op:string,args:unknown[]) => {
         const result = await host(op,args);
         if (!state.held && op === "commitBlobs" && args[0] === 1) {
           const group = args[1] as [string,Uint8Array][];

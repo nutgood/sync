@@ -141,7 +141,7 @@ impl Drive {
         version: Option<VersionId>,
         sink: &wasm_bindgen::JsValue,
     ) -> Result<(), Error> {
-        let mut stream = match &self.session {
+        let stream = match &self.session {
             Session::Link(link) if space == link.space_id() && version.is_none() => {
                 link.read_node(node).await?
             }
@@ -154,23 +154,7 @@ impl Drive {
                 }
             }
         };
-        // Only an explicit download supplies a private worker pool. Avoid
-        // extra browser workers on constrained and unknown hardware.
-        if super::stream_window() >= 8
-            && let Ok(pool) = js_sys::Reflect::get(sink, &"verifiers".into())
-            && pool.is_object()
-        {
-            stream.verify_with(crate::host::Verifier(pool)).await?;
-        }
-        // Keep the next read moving while the browser drains one verified
-        // piece. There is still just one ordered write in flight.
-        let mut piece = stream.next().await.transpose()?;
-        while let Some(bytes) = piece {
-            let (_, next) = futures::try_join!(crate::host::receive(sink, &bytes), async {
-                stream.next().await.transpose()
-            })?;
-            piece = next;
-        }
+        crate::host::read_to(stream, sink).await?;
         Ok(())
     }
 

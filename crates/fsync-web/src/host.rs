@@ -1,9 +1,9 @@
 //! Adapter to the worker's asynchronous browser primitives. Binary data crosses
 //! this boundary as owned typed arrays, never as strings or JSON numbers.
 use fsync_client::{
-    BlobKind, BlobWrite, ByteSource, Clock, HostError, HttpRequest, HttpResponse, IdTokenSource,
-    LocalFuture, LocalStore, RealtimeConnection, StoreError, TableId, Transport, TransportError,
-    WriteBatch, WriteOp,
+    BlobKind, BlobWrite, ByteSink, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse,
+    IdTokenSource, LocalFuture, LocalStore, PutSource, ReadStream, RealtimeConnection, StoreError,
+    SyncConfig, TableId, TransferWorkers, Transport, TransportError, WriteBatch, WriteOp,
 };
 use js_sys::{Array, Date, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -11,14 +11,18 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 extern "C" {
     type AbortController;
+    #[wasm_bindgen(js_name = Blob)]
+    type MemoryBlob;
+    #[wasm_bindgen(constructor, catch, js_class = "Blob")]
+    fn new(parts: &Array) -> Result<MemoryBlob, JsValue>;
     #[wasm_bindgen(constructor)]
     fn new() -> AbortController;
     #[wasm_bindgen(method)]
     fn abort(this: &AbortController);
 
-    #[wasm_bindgen(catch, js_name = driveHost)]
+    #[wasm_bindgen(catch, js_name = syncHost)]
     pub async fn call(op: &str, args: Array) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = driveHost)]
+    #[wasm_bindgen(catch, js_name = syncHost)]
     fn start(op: &str, args: Array) -> Result<js_sys::Promise, JsValue>;
 }
 
@@ -34,7 +38,7 @@ fn bytes(b: &[u8]) -> Uint8Array {
     Uint8Array::from(b)
 }
 
-pub struct Verifier(pub JsValue);
+struct Verifier(JsValue);
 
 impl fsync_client::ChunkVerifier for Verifier {
     fn verify<'a>(
@@ -326,15 +330,95 @@ impl LocalStore for Browser {
     }
 }
 
+// Expand the bounded prefetch window only with explicit evidence of headroom.
+// An omitted or coarsened device-memory hint is common on mobile browsers.
+pub(crate) fn browser_capacity() -> (f64, Option<f64>) {
+    let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
+        return (4., None);
+    };
+    let number = |name: &str| js_sys::Reflect::get(&nav, &name.into()).ok()?.as_f64();
+    (
+        number("hardwareConcurrency").unwrap_or(4.),
+        number("deviceMemory"),
+    )
+}
+
+fn stream_window() -> usize {
+    let (cores, memory) = browser_capacity();
+    match memory {
+        Some(gib) if gib <= 2. => 2,
+        Some(gib) if gib >= 8. && cores >= 8. => 8,
+        _ if cores <= 2. => 2,
+        _ => 4,
+    }
+}
+
+/// Shared defaults for a browser replica. Keep cache policy independent
+/// from the application's namespace, page format and invitation policy.
+pub fn config(origin: &str, namespace: &str, client: &str, label: &str) -> SyncConfig {
+    let mut cfg = SyncConfig::new(origin, namespace, client, label);
+    cfg.allow_http = origin.starts_with("http://");
+    cfg.policy.cache_limit_bytes = 128 << 20;
+    cfg
+}
+
+/// Use browser storage and the worker's ID token provider.
+pub fn device_host() -> Host {
+    browser_host(Browser).with_id_tokens(Browser)
+}
+
+/// Build a host with custom storage (including memory-only link sessions).
+pub fn browser_host(store: impl LocalStore + 'static) -> Host {
+    Host::new(Browser, store, Browser)
+        .with_stream_window(stream_window())
+        .with_transfer_workers(Browser)
+}
+
+/// Turn a browser File or Blob into a bounded source. File bytes stay in
+/// the browser's backing store until individual worker slices are read.
+pub fn source(file: JsValue) -> PutSource {
+    PutSource::Scanned(Box::new(Upload(file, 0)))
+}
+
+impl TransferWorkers for Browser {
+    fn prepare(&self, input: PutSource) -> PutSource {
+        // Application snapshots (including SQLite changes) already live in
+        // memory. Limit the temporary Blob copy to the event-size ceiling.
+        if let PutSource::Bytes(data) = &input
+            && (4 << 20..=fsync_client::streams::MAX_ENTRY_BYTES).contains(&data.len())
+            && stream_window() >= 4
+            && let Ok(file) = MemoryBlob::new(&Array::of1(&bytes(data)))
+        {
+            return source(file.into());
+        }
+        input
+    }
+}
+
 /// A File/Blob is sliced in the worker. Only the current slice enters WASM memory.
 pub struct Upload(pub JsValue, pub u64);
 
+impl Drop for Upload {
+    fn drop(&mut self) {
+        // Also release helpers for operations without a UI file picker,
+        // including failure or cancellation before the final block.
+        let _ = start("releaseSource", args![self.0.clone()]);
+    }
+}
+
 impl fsync_client::ScannedSource for Upload {
+    fn size_hint(&self) -> Option<u64> {
+        let size = js_sys::Reflect::get(&self.0, &"size".into())
+            .ok()?
+            .as_f64()?;
+        (size.is_finite() && size >= 0.).then(|| (size as u64).saturating_sub(self.1))
+    }
+
     fn sealer(&self) -> Option<fsync_chunk::StartSeal> {
         let size = js_sys::Reflect::get(&self.0, &"size".into())
             .ok()?
             .as_f64()?;
-        let (cores, memory) = crate::drive::browser_capacity();
+        let (cores, memory) = browser_capacity();
         if size < 128. * 1024. * 1024. || cores < 16. || memory? < 8. {
             return None;
         }
@@ -375,7 +459,10 @@ impl fsync_client::ScannedSource for Upload {
                 .get(0)
                 .dyn_into::<Uint8Array>()
                 .map_err(|_| invalid())?;
-            if data.length() as usize > block {
+            if data.length() as usize > block
+                || fsync_client::ScannedSource::size_hint(self)
+                    .is_some_and(|left| u64::from(data.length()) != left.min(block as u64))
+            {
                 return Err(invalid());
             }
             let hints = pair.get(1);
@@ -421,9 +508,33 @@ impl ByteSource for Upload {
     }
 }
 
-pub async fn receive(sink: &JsValue, data: &[u8]) -> Result<(), fsync_client::Error> {
-    call("receive", args![sink.clone(), bytes(data)])
-        .await
-        .map_err(|e| HostError::Other(message(e)))?;
+struct Destination<'a>(&'a JsValue);
+
+impl ByteSink for Destination<'_> {
+    fn write<'a>(&'a mut self, data: &'a [u8]) -> LocalFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            call("receive", args![self.0.clone(), bytes(data)])
+                .await
+                .map_err(|e| HostError::Other(message(e)))?;
+            Ok(())
+        })
+    }
+}
+
+/// Stream verified data into an ordered browser sink. An explicit download
+/// can lend its private pool of verification workers on capable devices.
+pub async fn read_to(mut stream: ReadStream, sink: &JsValue) -> Result<u64, fsync_client::Error> {
+    if stream_window() >= 8
+        && let Ok(pool) = js_sys::Reflect::get(sink, &"verifiers".into())
+        && pool.is_object()
+    {
+        stream.verify_with(Verifier(pool)).await?;
+    }
+    stream.read_to(&mut Destination(sink)).await
+}
+
+#[cfg(feature = "drive")]
+pub(crate) async fn receive(sink: &JsValue, data: &[u8]) -> Result<(), fsync_client::Error> {
+    Destination(sink).write(data).await?;
     Ok(())
 }

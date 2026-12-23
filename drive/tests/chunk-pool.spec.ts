@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { ChunkPool, type SealInput } from "../src/chunk-pool";
+import { ChunkPool, type SealInput } from "../../crates/fsync-web/browser/chunk-pool";
 
 function chunk(n:number):SealInput {
   return [new Uint8Array(32).fill(n),new Uint8Array(19),new Uint8Array([n])];

@@ -1,3 +1,4 @@
+import { compileModule, Helpers } from "../../crates/fsync-web/browser/helpers";
 import { advertise, canShareTabs } from "./tabs";
 import { syncOrigin } from "./endpoint";
 import { writable } from "svelte/store";
@@ -14,14 +15,7 @@ export class WorkerStartError extends Error {
   constructor() { super("Drive couldn’t start. Reload this page to get the current app."); }
 }
 
-// WebAssembly.Module can only be cloned inside the same agent cluster.
-// Compile once for all of the tab's upload and download helpers. The WASM asset is immutable.
-let helperModule:Promise<WebAssembly.Module>|undefined;
-function compileHelper() {
-  return helperModule ??= WebAssembly.compileStreaming(fetch(
-    new URL("./wasm/sync_bg.wasm",import.meta.url),{credentials:"omit",mode:"same-origin",redirect:"error"},
-  )).catch(err=>{helperModule=undefined;throw err;});
-}
+const compileHelper = () => compileModule(new URL("./wasm/sync_bg.wasm",import.meta.url));
 
 export class Bridge {
   readonly transfers = writable(emptyTransfers());
@@ -30,8 +24,10 @@ export class Bridge {
   private host?: SharedWorker | Worker;
   private id?: string;
   private life = new AbortController();
-  private helpers = new Set<Worker>();
-  private verifiers = new Set<Worker>();
+  private helpers = new Helpers(compileHelper, () =>
+    new Worker(new URL("./transfer.worker.ts",import.meta.url),{type:"module",name:"Drive file scanner"}));
+  private verifiers = new Helpers(compileHelper, () =>
+    new Worker(new URL("./transfer.worker.ts",import.meta.url),{type:"module",name:"Drive download verifier"}));
   private latest = new Map<string, DriveEvent>();
   private failure: Error = new WorkerStartError();
   private next = 0;
@@ -69,13 +65,13 @@ export class Bridge {
         return;
       }
       if ("scan" in data) {
-        if (data.scan) this.startHelper(data.scan);
-        else this.stopHelpers();
+        if (data.scan) this.helpers.connect(data.scan);
+        else this.helpers.close();
         return;
       }
       if ("verify" in data) {
-        if (data.verify) this.startHelper(data.verify, true);
-        else this.stopHelpers(this.verifiers);
+        if (data.verify) this.verifiers.connect(data.verify);
+        else this.verifiers.close();
         return;
       }
       if ("transfers" in data) {
@@ -100,33 +96,6 @@ export class Bridge {
       this.listeners.forEach(fn => fn({ type: "fatal", message: "The drive worker stopped unexpectedly." }));
       this.stop();
     };
-  }
-
-  // Shared workers cannot create nested workers in every browser. Lend
-  // the engine a direct MessagePort to each helper. The UI does not relay
-  // file slices, scanning material or per-chunk keys.
-  private startHelper(port:MessagePort, verify=false) {
-    const group=verify ? this.verifiers : this.helpers;
-    const fail = () => { port.postMessage(null); port.close(); };
-    try {
-      const helper = verify ?
-        new Worker(new URL("./verify.worker.ts",import.meta.url),{type:"module",name:"Drive download verifier"}) :
-        new Worker(new URL("./scan.worker.ts",import.meta.url),{type:"module",name:"Drive file scanner"});
-      group.add(helper);
-      helper.onerror = e => { e.preventDefault(); fail(); };
-      helper.onmessage = async () => {
-        helper.onmessage = null;
-        try {
-          const module=await compileHelper();
-          if (group.has(helper)) helper.postMessage({port,module},[port]);
-        } catch { fail(); }
-      };
-    } catch { fail(); }
-  }
-
-  private stopHelpers(group = this.helpers) {
-    group.forEach(worker => worker.terminate());
-    group.clear();
   }
 
   static async describe(id:string) {
@@ -194,8 +163,8 @@ export class Bridge {
       this.worker.postMessage({detach:true} satisfies WorkerMessage);
       this.worker.close();
     }
-    this.stopHelpers();
-    this.stopHelpers(this.verifiers);
+    this.helpers.close();
+    this.verifiers.close();
     this.worker = null;
     this.host = undefined;
     this.listeners.clear();

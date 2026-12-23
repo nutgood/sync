@@ -52,8 +52,8 @@ test("a second selection queues in its own destination while encryption is busy"
     let resume!:()=>void;
     const pause=new Promise<void>(done=>resume=done);
     const state={resume,held:false};
-    const host=Reflect.get(globalThis,"driveHost");
-    Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
+    const host=Reflect.get(globalThis,"syncHost");
+    Reflect.set(globalThis,"syncHost",async(op:string,args:unknown[])=>{
       if(op==="scanBlock" && Number(args[1])>=4*1024*1024) { state.held=true; await pause; }
       return host(op,args);
     });
@@ -209,8 +209,8 @@ test("small siblings share a pending upload with separate exports, and naming er
     await page.context().setOffline(true);
     const writes = await page.workers()[0].evaluateHandle(()=>{
       const groups:number[] = [];
-      const host = Reflect.get(globalThis,"driveHost");
-      Reflect.set(globalThis,"driveHost",(op:string,args:unknown[])=>{
+      const host = Reflect.get(globalThis,"syncHost");
+      Reflect.set(globalThis,"syncHost",(op:string,args:unknown[])=>{
         if (op==="commitBlobs" && args[0]===2) groups.push((args[1] as unknown[]).length);
         if (op==="blobPut" && args[0]===2) groups.push(1);
         return host(op,args);
@@ -270,9 +270,9 @@ test("a failed ZIP member leaves no partial archive and the next download succee
     let downloads=0;
     peer.on("download",()=>downloads++);
     await peer.workers()[0].evaluate(()=>{
-      const host=Reflect.get(globalThis,"driveHost");
+      const host=Reflect.get(globalThis,"syncHost");
       let members=0;
-      Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
+      Reflect.set(globalThis,"syncHost",async(op:string,args:unknown[])=>{
         if(op==="receive" && (args[0] as {remaining?:number}).remaining!==undefined && ++members===3)
           throw new Error("Interrupted ZIP member");
         return host(op,args);

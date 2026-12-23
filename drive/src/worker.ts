@@ -1,12 +1,12 @@
 import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { prepare, claim, discard, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
-import { TransferMeter, transferTime } from "./transfers";
+import { installHost, type Download } from "../../crates/fsync-web/browser/host";
+import { sleep } from "../../crates/fsync-web/browser/network";
 import { safeName, smallFileLimit, upload, zipReadWindow } from "./model";
 import { drafts } from "./office/drafts";
 import { extension, isPdf, maxFile } from "./office/formats";
-import { Scans } from "./scan";
-import { Verifiers, type VerifyInput } from "./verify";
+import { Verifiers } from "../../crates/fsync-web/browser/verify";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import { Connections, type Client } from "./ports";
@@ -14,13 +14,10 @@ import type { DriveEvent, Entry, Login, OpenDrive, Packet, RequestData, StagedFi
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const connections = new Connections();
-const scans = new Scans(() => connections.scanner());
-const meter = new TransferMeter(transfers => connections.notify({ transfers }));
 const event = (data: DriveEvent) => {
   if (data.type==="fatal") closing=true;
   connections.notify({ event:data });
 };
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const ready = init().then(() => true, () => false);
 type Bytes = Uint8Array<ArrayBuffer>;
 
@@ -63,7 +60,6 @@ async function reloadTicket(client:Client) {
 }
 
 let paused = false;
-type Download = { verifiers?:Verifiers; remaining?:number; progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
 let closing = false;
 let removed = false;
 
@@ -187,174 +183,19 @@ async function signOut() {
   }
 }
 
-function validate(url: string, socket = false) {
-  const expected = socket ? origin.replace(/^http/, "ws") : origin;
-  const parsed = new URL(url);
-  if (parsed.origin !== expected || parsed.username || parsed.password) {
-    throw new Error("Drive can only connect to its configured Sync server.");
-  }
-  return parsed;
-}
-
-async function responseBytes(res: Response, activity: ReturnType<TransferMeter["request"]>) {
-  // Reject unbounded responses before copying them into 32-bit WASM memory.
-  const limit = 64 * 1024 * 1024;
-  const hint = Number(res.headers.get("content-length"));
-  // A read response normally has a known length. Avoid holding a second
-  // copy of a whole group. Encoded bodies and proxies can report a different
-  // length, so the cap is always enforced on the actual bytes read.
-  let direct = Number.isSafeInteger(hint) && hint > 0 && hint <= 10*1024*1024 ?
-    new Uint8Array(hint) : undefined;
-  const chunks: Bytes[] = [];
-  let size = 0;
-  const reader = res.body?.getReader();
-  if (reader) {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > limit) {
-        await reader.cancel();
-        throw new Error("Response exceeded the browser limit.");
-      }
-      if (res.ok) activity?.received(chunk.value.byteLength);
-      const offset = size - chunk.value.byteLength;
-      if (direct && size <= direct.length) direct.set(chunk.value,offset);
-      else {
-        if (direct) {
-          chunks.push(direct.subarray(0,offset));
-          direct = undefined;
-        }
-        chunks.push(chunk.value);
-      }
-    }
-  }
-  const bytes = direct ? direct.subarray(0,size) : new Uint8Array(size);
-  let at = 0;
-  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-  return bytes;
-}
-
-async function http(method: string, url: string, headers: [string, string][], body: Bytes,
-  timeout: number, controller: AbortController) {
-  const timer = setTimeout(() => controller.abort(), timeout);
-  let activity: ReturnType<TransferMeter["request"]>;
-  let completed: Response | undefined;
-  try {
-    const target = validate(url);
-    activity = meter.request(target, method, body.length);
-    // Blob-backed PUTs let the browser stream from its own backing store.
-    // Reuse the same body if a safe setup request needs a replay.
-    const payload = method === "PUT" && body.length >= 256*1024 ? new Blob([body]) : body;
-    const sendRequest = () => fetch(target, {
-      method, headers, body: body.length ? payload : undefined,
-      ...directRequest, signal: controller.signal, cache: "no-store",
-    });
-    const reading = method === "POST" && target.pathname.endsWith("/chunks/read");
-    for (let attempt = 0; ; attempt++) {
-      let res: Response | undefined;
-      try {
-        const started = transferTime();
-        res = await sendRequest();
-        const bytes = await responseBytes(res, activity);
-        if (res.ok) meter.contacted(started);
-        completed = res;
-        return [res.status, Array.from(res.headers), bytes];
-      } catch (err) {
-        if (attempt || closing || controller.signal.aborted) throw err;
-        // A broken response stream can arrive after the headers. Only repeat
-        // this immutable chunk group, from byte zero, inside its original
-        // deadline. No bytes from a partial response reach the Rust reader.
-        if (reading) {
-          if ((res && !res.ok) || !(err instanceof TypeError ||
-              (err instanceof DOMException && err.name === "NetworkError"))) throw err;
-        } else {
-          // A network switch can interrupt setup after consuming the invite.
-          // Only replay a safe or keyed request before receiving headers.
-          const safe = method === "GET" || (method === "POST" &&
-            headers.some(([name]) => name === "idempotency-key"));
-          if (res || !identity || running || !safe) throw err;
-        }
-        await sleep(reading ? 150 : 350);
-        if (closing) throw err;
-        controller.signal.throwIfAborted();
-      }
-    }
-  } catch (err) {
-    if (controller.signal.aborted) throw "timeout";
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    activity?.finish(completed, controller.signal.aborted);
-  }
-}
-
-class Connection {
-  private frames: Bytes[] = [];
-  private queued = 0;
-  private ended = false;
-  private receiver?: (data: Bytes | null) => void;
-
-  constructor(private ws: WebSocket) {
-    ws.binaryType = "arraybuffer";
-    ws.onmessage = ({ data }) => {
-      if (!(data instanceof ArrayBuffer) || this.queued + data.byteLength > 32 * 1024 * 1024 || this.frames.length >= 512) {
-        this.close();
-        return;
-      }
-      const bytes = new Uint8Array(data);
-      if (this.receiver) {
-        const receive = this.receiver;
-        this.receiver = undefined;
-        receive(bytes);
-      } else {
-        this.frames.push(bytes);
-        this.queued += bytes.length;
-      }
-    };
-    ws.onclose = () => this.end();
-  }
-
-  static async open(url: string) {
-    if (typeof WebSocket === "undefined") return null;
-    const ws = new WebSocket(validate(url, true), "fsync.v1");
-    const connection = new Connection(ws);
-    return new Promise<Connection>((resolve, reject) => {
-      const timer = setTimeout(() => { ws.close(); reject(new Error("WebSocket timed out.")); }, 15_000);
-      ws.onopen = () => {
-        clearTimeout(timer);
-        if (ws.protocol === "fsync.v1") resolve(connection);
-        else { ws.close(); reject(new Error("Unexpected sync protocol.")); }
-      };
-      ws.onerror = () => { clearTimeout(timer); reject(new Error("WebSocket disconnected.")); };
-    });
-  }
-
-  send(frame: Bytes) {
-    if (this.ws.readyState !== WebSocket.OPEN) throw new Error("WebSocket is closed.");
-    this.ws.send(frame);
-  }
-
-  recv() {
-    const frame = this.frames.shift();
-    if (frame) { this.queued -= frame.length; return frame; }
-    if (this.ended) return null;
-    if (this.receiver) throw new Error("Concurrent WebSocket reads.");
-    return new Promise<Bytes | null>(resolve => { this.receiver = resolve; });
-  }
-
-  private end() { this.ended = true; this.receiver?.(null); this.receiver = undefined; }
-  close() { this.end(); this.ws.close(); }
-}
-
 function store() {
   if (!db) throw new Error("Device storage is locked.");
   return db;
 }
 
-// wasm-bindgen's JS imports. These are worker globals only. Never dispatch
-// arbitrary property names from UI messages or from network responses.
-const host = {
+const { meter, stage: prepareFiles, releaseSlots } = installHost({
+  origin, store,
+  closing: () => closing,
+  initializing: () => !!identity && !running,
+  scanner: () => connections.scanner(),
+  stopScanners: () => connections.stopScanners(),
+  activity: transfers => connections.notify({ transfers }),
+  progress: reportProgress,
   sessionIdToken() {
     // Sync can renew an established device using a new signed challenge.
     // Only an explicit signin_required challenge should interrupt an upload.
@@ -377,59 +218,9 @@ const host = {
     }
     return loginToken.value;
   },
-  sleep, http,
-  connect: Connection.open,
-  send: (conn: Connection, frame: Bytes) => conn.send(frame),
-  recv: (conn: Connection) => conn.recv(),
-  close: (conn: Connection) => conn.close(),
-  get: (key: string) => store().ordered(() => store().get(key)),
-  scan: (start: string, end: string | undefined, limit: number) => store().ordered(() => store().scan(start, end, limit)),
-  commit: (ops: Parameters<Replica["commit"]>[0]) => store().ordered(() => store().commit(ops)),
-  blobPut: (kind: number, id: string, data: Bytes) => store().putBlob(kind, id, data),
-  commitBlobs(kind: number, group: [string, Bytes][], ops: Parameters<Replica["commit"]>[0]) {
-    const replica = store();
-    const write = () => replica.commitBlobs(kind, group, ops);
-    return ops.length ? replica.ordered(write) : write();
-  },
-  blobGet: (kind: number, id: string) => store().getBlob(kind, id),
-  blobDeleteMany: (kind: number, ids: string[]) => store().deleteBlobs(kind,ids),
-  blobDelete: (kind: number, id: string) => store().deleteBlob(kind, id),
-  blobList: (kind: number) => store().listBlobs(kind),
-  verifyChunk(pool:Verifiers,...input:VerifyInput) {
-    return pool.verify(...input);
-  },
-  sealChunk(key:Bytes,nonce:Bytes,chunk:Bytes) {
-    return scans.seal(key,nonce,chunk);
-  },
-  async scanBlock(...args: Parameters<Scans["read"]>) {
-    const block=await scans.read(...args);
-    reportProgress(args[0],args[1]+block[0].length);
-    return block;
-  },
-  async slice(file: Blob, start: number, size: number) {
-    const chunk = new Uint8Array(await file.slice(start, start + size).arrayBuffer());
-    reportProgress(file,start+chunk.length);
-    return chunk;
-  },
-  async receive(download: Download, bytes: Bytes) {
-    download.signal?.throwIfAborted();
-    if (download.remaining!==undefined) {
-      if (bytes.byteLength>download.remaining) throw new Error("File changed while preparing ZIP.");
-      download.remaining-=bytes.byteLength;
-    }
-    if (download.writer) await download.writer.write(bytes);
-    else download.chunks.push(bytes);
-    download.progress?.(bytes.byteLength);
-  },
-};
-
-Object.assign(globalThis, {
-  driveNotify: (raw: string) => event(JSON.parse(raw)),
-  driveHost: async (op: keyof typeof host, args: unknown[]) => {
-    if (!Object.hasOwn(host, op)) throw new Error("Unknown host operation.");
-    return Reflect.apply(host[op], undefined, args);
-  },
 });
+
+Object.assign(globalThis, { driveNotify: (raw: string) => event(JSON.parse(raw)) });
 
 async function command(request: object, transfer?: Blob | File[] | Download, cancelled?: Promise<void>) {
   if (!engine) throw new Error("Drive is locked.");
@@ -437,15 +228,7 @@ async function command(request: object, transfer?: Blob | File[] | Download, can
 }
 
 async function stage(request: object, source: Blob | File[]) {
-  // WebKit may expose IndexedDB without StorageManager in workers.
-  // Quota preflight is advisory. The durable write still checks errors.
-  const size = Array.isArray(source) ? source.reduce((n,file)=>n+file.size,0) : source.size;
-  const { usage, quota } = await navigator.storage?.estimate?.().catch(() => undefined) ?? {};
-  if (quota && usage != null && size > quota - usage)
-    throw new Error("There is not enough browser storage to stage this file.");
-  meter.preparing(true);
-  try { return await command(request, source); }
-  finally { scans.close(); connections.stopScanners(); meter.preparing(false); }
+  return prepareFiles(source, () => command(request, source));
 }
 
 async function handle(client:Client, { request, blob, stream }: Packet, signal?: AbortSignal) {
@@ -766,4 +549,4 @@ connections.listen(ready,(client,data) => {
   const key = lane(data);
   if (key) void enqueue(key,run);
   else void run();
-},()=>scans.releaseSlots());
+},releaseSlots);

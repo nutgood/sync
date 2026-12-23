@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 
 use fsync_client::machine::{MachineGrant, MachineMember, MachineRegistration};
 use fsync_client::{
-    AccountId, AccountStatus, Clock, Error, Host, MemoryStore, NodeId, NodeKind, PutOptions,
-    PutSource, Role, Space, SpaceId, Sync,
+    AccountId, AccountStatus, Clock, Error, MemoryStore, NodeId, NodeKind, PutOptions, PutSource,
+    Role, Space, SpaceId, Sync,
 };
 use fsync_tree::ROOT;
 use serde_json::{Value, json};
 
-use super::{Browser, Command, Drive, NAMESPACE, config};
+use super::{Command, Drive, NAMESPACE, config};
+use crate::host::Browser;
 
 pub(super) type Services = BTreeMap<AccountId, Service>;
 
@@ -276,7 +277,7 @@ impl Drive {
         }
         let mut cfg = config(&self.origin, label);
         cfg.policy.cache_limit_bytes = 8 << 20;
-        let service = Sync::open(cfg, Host::new(Browser, MemoryStore::new(), Browser)).await?;
+        let service = Sync::open(cfg, crate::host::browser_host(MemoryStore::new())).await?;
         let request = service.prepare_machine(owner_id).await?;
         let registry = owner.machines();
         let account = match registry.register(&request, label).await {

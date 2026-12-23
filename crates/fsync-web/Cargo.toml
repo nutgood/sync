@@ -15,7 +15,8 @@ workspace = true
 [features]
 # Use BLAKE3's WebAssembly SIMD backend in modern browsers. Embedders with
 # older Wasm engines can still build the scalar module without defaults.
-default = ["simd"]
+default = ["simd", "drive"]
+drive = ["dep:fsync-sqlite", "dep:fsync-tree"]
 simd = ["blake3/wasm32_simd"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -23,8 +24,8 @@ blake3 = { workspace = true, optional = true }
 fsync-client.workspace = true
 fsync-chunk.workspace = true
 fsync-crypto.workspace = true
-fsync-sqlite.workspace = true
-fsync-tree.workspace = true
+fsync-sqlite = { workspace = true, optional = true }
+fsync-tree = { workspace = true, optional = true }
 fsync-proto.workspace = true
 futures.workspace = true
 hex.workspace = true

@@ -1,7 +1,11 @@
-import type { Client } from "./ports";
 import { ChunkPool, type VerifyInput } from "./chunk-pool";
 
 export type { VerifyInput };
+
+export interface HelperOwner {
+  readonly closed: boolean;
+  send(message: {verify: MessagePort | null}, transfer?: Transferable[]): void;
+}
 
 // One pool per uncached download. The owning document can cancel it
 // independently of other tabs reading the same file.
@@ -9,7 +13,7 @@ export class Verifiers {
   private pool:ChunkPool;
   private abort=()=>this.close();
 
-  constructor(private client:Client, private signal?:AbortSignal) {
+  constructor(private client:HelperOwner, private signal?:AbortSignal) {
     this.pool=new ChunkPool(()=>{
       const {port1,port2}=new MessageChannel();
       this.client.send({verify:port2},[port2]);

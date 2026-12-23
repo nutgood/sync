@@ -1,3 +1,5 @@
+import { smallSiblings } from "../../crates/fsync-web/browser/selection";
+export { smallFileLimit } from "../../crates/fsync-web/browser/selection";
 import type { Bridge } from "./bridge";
 import { ROOT, type CallMap, type Entry, type Folder, type Id, type Item, type Space } from "./types";
 
@@ -137,24 +139,7 @@ export async function fromDrop(data: DataTransfer): Promise<UploadFile[]> {
 }
 
 type UploadCommand = <K extends "list"|"mkdir"|"upload">(op:K,fields:CallMap[K][0],blob?:Blob)=>Promise<CallMap[K][1]>;
-export const smallFileLimit=256*1024;
 export const zipReadWindow=6;
-
-// Only group consecutive siblings. Keep replacements, ordering across
-// directories and large streams on their existing independent paths.
-function smallSiblings(files: UploadFile[], start: number) {
-  const { path } = files[start];
-  const siblings: File[] = [];
-  let size=0;
-  for (let i=start; i<files.length && siblings.length<24; i++) {
-    const next=files[i];
-    if (next.file.size>smallFileLimit || size+next.file.size>1792*1024 ||
-        next.path.length!==path.length || path.some((p,j)=>p!==next.path[j])) break;
-    siblings.push(next.file);
-    size+=next.file.size;
-  }
-  return siblings;
-}
 
 export async function upload(call: UploadCommand, here: Folder, files: UploadFile[],
   progress: (file: File, index: number) => void,
