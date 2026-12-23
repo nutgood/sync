@@ -1,0 +1,211 @@
+//! Bounded PostgreSQL I/O for synchronous store callbacks on blocking threads.
+//!
+//! Like postgres::Client, each pooled connection drives tokio-postgres with
+//! its own current-thread runtime. Here we also own the socket driver and can
+//! discard it immediately. TCP keepalives cannot detect a proxy which still
+//! acknowledges packets but cannot reach the primary.
+
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use lru::LruCache;
+use tokio::{runtime::Runtime, sync::watch, time::timeout};
+use tokio_postgres::{
+    Client, IsolationLevel, Row, Statement,
+    types::{ToSql, Type},
+};
+
+use super::{MakeRustlsConnect, PgConfig, Result, StoreError, db_error, failure};
+
+const CONNECT: Duration = Duration::from_secs(8);
+const PROBE: Duration = Duration::from_secs(3);
+// Leave time for the database's own 60s statement deadline to fire first.
+const IO: Duration = Duration::from_secs(65);
+
+pub(super) struct Manager {
+    pub config: PgConfig,
+    pub tls: MakeRustlsConnect,
+    pub epoch: watch::Sender<u64>,
+}
+
+pub(super) struct Connection {
+    driver: Driver,
+    client: Client,
+}
+
+pub(super) struct Driver {
+    runtime: Runtime,
+    epoch: watch::Receiver<u64>,
+    failed: bool,
+    statements: LruCache<String, Statement>,
+}
+
+impl Driver {
+    fn stale(&self) -> bool {
+        self.failed || self.epoch.has_changed().unwrap_or(true)
+    }
+
+    fn wait<T>(
+        &mut self,
+        duration: Duration,
+        task: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        if self.stale() {
+            return Err(failure("PostgreSQL connection expired"));
+        }
+        let result = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.epoch.changed() => None,
+                response = timeout(duration, task) => response.ok(),
+            }
+        });
+        match result {
+            Some(reply) => reply.map_err(db_error),
+            None => {
+                // A sent COMMIT might still have succeeded. Never return a
+                // serialization conflict or attempt an automatic replay here.
+                self.failed = true;
+                Err(failure("PostgreSQL operation interrupted"))
+            }
+        }
+    }
+
+    fn prepare(&mut self, client: &Client, sql: &str) -> Result<Statement> {
+        if let Some(statement) = self.statements.get(sql) {
+            return Ok(statement.clone());
+        }
+        let statement = self.wait(IO, client.prepare(sql))?;
+        self.statements.put(sql.to_owned(), statement.clone());
+        Ok(statement)
+    }
+}
+
+impl r2d2::ManageConnection for Manager {
+    type Connection = Connection;
+    type Error = StoreError;
+
+    fn connect(&self) -> Result<Connection> {
+        let mut driver = Driver {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| failure("PostgreSQL driver unavailable"))?,
+            epoch: self.epoch.subscribe(),
+            failed: false,
+            statements: LruCache::new(NonZeroUsize::new(64).unwrap()),
+        };
+        let (client, wire) = driver.wait(CONNECT, self.config.connect(self.tls.clone()))?;
+        driver.runtime.spawn(async move {
+            let _ = wire.await;
+        });
+        Ok(Connection { driver, client })
+    }
+
+    fn is_valid(&self, conn: &mut Connection) -> Result<()> {
+        conn.driver.wait(PROBE, conn.client.batch_execute(""))
+    }
+
+    fn has_broken(&self, conn: &mut Connection) -> bool {
+        conn.driver.stale() || conn.client.is_closed()
+    }
+}
+
+pub(super) struct Transaction<'a> {
+    driver: &'a mut Driver,
+    transaction: tokio_postgres::Transaction<'a>,
+}
+
+impl Connection {
+    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        let transaction = self.driver.wait(IO, self.client.transaction())?;
+        Ok(Transaction {
+            driver: &mut self.driver,
+            transaction,
+        })
+    }
+
+    pub fn serializable(&mut self, read_only: bool) -> Result<Transaction<'_>> {
+        // A DEFERRABLE read could wait behind every outstanding writer.
+        // Acquire a regular serializable snapshot and retry conflicts.
+        let start = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::Serializable)
+            .read_only(read_only)
+            .deferrable(false)
+            .start();
+        let transaction = self.driver.wait(IO, start)?;
+        Ok(Transaction {
+            driver: &mut self.driver,
+            transaction,
+        })
+    }
+}
+
+impl Transaction<'_> {
+    pub fn commit(self) -> Result<()> {
+        self.driver.wait(IO, self.transaction.commit())
+    }
+
+    pub fn rollback(self) -> Result<()> {
+        self.driver.wait(IO, self.transaction.rollback())
+    }
+}
+
+type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
+
+pub(super) trait Query {
+    fn parts(&mut self) -> (&mut Driver, &Client);
+
+    fn batch_execute(&mut self, sql: &str) -> Result<()> {
+        let (driver, client) = self.parts();
+        driver.wait(IO, client.batch_execute(sql))
+    }
+
+    fn execute(&mut self, sql: &str, params: Params<'_>) -> Result<u64> {
+        let (driver, client) = self.parts();
+        let statement = driver.prepare(client, sql)?;
+        driver.wait(IO, client.execute(&statement, params))
+    }
+
+    fn query_one(&mut self, sql: &str, params: Params<'_>) -> Result<Row> {
+        let (driver, client) = self.parts();
+        let statement = driver.prepare(client, sql)?;
+        driver.wait(IO, client.query_one(&statement, params))
+    }
+
+    fn query_typed_one(
+        &mut self,
+        sql: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Row> {
+        let (driver, client) = self.parts();
+        driver.wait(IO, client.query_typed_one(sql, params))
+    }
+
+    fn query_opt(&mut self, sql: &str, params: Params<'_>) -> Result<Option<Row>> {
+        let (driver, client) = self.parts();
+        let statement = driver.prepare(client, sql)?;
+        driver.wait(IO, client.query_opt(&statement, params))
+    }
+
+    fn query(&mut self, sql: &str, params: Params<'_>) -> Result<Vec<Row>> {
+        let (driver, client) = self.parts();
+        let statement = driver.prepare(client, sql)?;
+        driver.wait(IO, client.query(&statement, params))
+    }
+}
+
+impl Query for Connection {
+    fn parts(&mut self) -> (&mut Driver, &Client) {
+        (&mut self.driver, &self.client)
+    }
+}
+
+impl Query for Transaction<'_> {
+    fn parts(&mut self) -> (&mut Driver, &Client) {
+        (self.driver, self.transaction.client())
+    }
+}

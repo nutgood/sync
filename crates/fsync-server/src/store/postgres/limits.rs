@@ -1,10 +1,10 @@
 //! Shared token buckets. Only short-lived, per-request traffic allowances
 //! can reset on primary loss. All sign-in, invitation, enrollment, reset and
 //! recovery limits use logged rows with the normal durability policy.
-use super::{PostgresStore, Result, db_error};
+use super::{PostgresStore, Result, pool::Query};
 use crate::ratelimit::{Budget, Rate};
-use postgres::{GenericClient, types::Type};
 use std::time::Duration;
+use tokio_postgres::types::Type;
 
 // ON CONFLICT DO UPDATE ... WHERE false still takes the row lock and
 // generates WAL. A materialized denial skips the INSERT altogether. The
@@ -44,7 +44,7 @@ impl Budget {
 }
 
 fn take(
-    conn: &mut impl GenericClient,
+    conn: &mut impl Query,
     key: &[u8; 32],
     rate: Rate,
     cost: f64,
@@ -57,18 +57,16 @@ fn take(
         Budget::Protected => take_sql!("fsync_rate"),
         Budget::Traffic => take_sql!("fsync_traffic"),
     };
-    let row = conn
-        .query_typed_one(
-            sql,
-            &[
-                (&&key[..], Type::BYTEA),
-                (&rate.burst, Type::FLOAT8),
-                (&cost, Type::FLOAT8),
-                (&per_ms, Type::FLOAT8),
-                (&ttl, Type::INT8),
-            ],
-        )
-        .map_err(db_error)?;
+    let row = conn.query_typed_one(
+        sql,
+        &[
+            (&&key[..], Type::BYTEA),
+            (&rate.burst, Type::FLOAT8),
+            (&cost, Type::FLOAT8),
+            (&per_ms, Type::FLOAT8),
+            (&ttl, Type::INT8),
+        ],
+    )?;
     if let Some(ms) = row.get::<_, Option<i64>>(0) {
         return Ok(Duration::from_millis(ms.max(0) as u64));
     }
@@ -78,7 +76,7 @@ fn take(
         &format!("SELECT tokens + greatest(0, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint - at_ms) * $2::float8
            FROM {} WHERE k = $1", budget.table()),
         &[&&key[..], &per_ms],
-    ).map_err(db_error)?;
+    )?;
     let tokens: f64 = row.map_or(rate.burst, |r| r.get(0));
     Ok(Duration::from_millis(
         (((cost - tokens) / per_ms).ceil() as u64).max(1),
@@ -98,15 +96,15 @@ impl PostgresStore {
             return take(&mut *conn, key, *rate, cost, budget);
         }
         buckets.sort_unstable_by_key(|(k, _)| *k);
-        let mut tx = conn.transaction().map_err(db_error)?;
+        let mut tx = conn.transaction()?;
         let mut wait = Duration::ZERO;
         for (key, rate) in buckets {
             wait = wait.max(take(&mut tx, key, *rate, cost, budget)?);
         }
         if wait.is_zero() {
-            tx.commit().map_err(db_error)?;
+            tx.commit()?;
         } else {
-            tx.rollback().map_err(db_error)?;
+            tx.rollback()?;
         }
         Ok(wait)
     }
@@ -121,7 +119,7 @@ impl PostgresStore {
                   WHERE sweep_hour <= floor(extract(epoch FROM statement_timestamp()) / 3600)::bigint
                   ORDER BY sweep_hour LIMIT 4096 FOR UPDATE SKIP LOCKED)", budget.table()),
                 &[],
-            ).map_err(db_error)?;
+            )?;
         }
         Ok(total)
     }

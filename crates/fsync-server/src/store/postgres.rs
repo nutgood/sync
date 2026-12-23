@@ -3,20 +3,21 @@
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
 mod limits;
+mod pool;
 mod relay;
 
 use super::{
     CounterRows, Dir, KeyRange, MetaStore, ReadFn, ReadTx, Rows, StoreError, Table, TableKind,
     WriteFn, WriteTx, check_limit, require_kind,
 };
-use postgres::{IsolationLevel, Transaction, error::SqlState};
-use r2d2_postgres::PostgresConnectionManager;
+use pool::{Manager, Query, Transaction};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
 use std::path::{Path, PathBuf};
 use std::{ops::Bound, sync::Arc, time::Duration};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{
     Config as PgConfig,
     config::{SslMode, TargetSessionAttrs},
@@ -24,7 +25,6 @@ use tokio_postgres::{
 use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
-type Manager = PostgresConnectionManager<MakeRustlsConnect>;
 type Result<T, E = StoreError> = std::result::Result<T, E>;
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -231,9 +231,10 @@ pub struct PostgresStore {
     // Keep the dedicated listener on the pool's endpoint, even if a
     // mounted DSN is replaced before the next rolling restart.
     target: (PgConfig, MakeRustlsConnect),
+    epoch: tokio::sync::watch::Sender<u64>,
 }
 
-fn db_error(err: postgres::Error) -> StoreError {
+fn db_error(err: tokio_postgres::Error) -> StoreError {
     match err.code() {
         Some(&SqlState::T_R_SERIALIZATION_FAILURE | &SqlState::T_R_DEADLOCK_DETECTED) => {
             StoreError::Conflict
@@ -283,12 +284,17 @@ impl PostgresStore {
     pub fn open(options: &DatabaseConfig) -> Result<Self> {
         let (config, tls) = options.connection()?;
         let target = (config.clone(), tls.clone());
+        let epoch = tokio::sync::watch::channel(0).0;
         let pool = r2d2::Pool::builder()
             .max_size(options.pool_size)
             .min_idle(Some(1))
             .connection_timeout(Duration::from_secs(10))
             .error_handler(Box::new(r2d2::NopErrorHandler))
-            .build(Manager::new(config.into(), tls))
+            .build(Manager {
+                config,
+                tls,
+                epoch: epoch.clone(),
+            })
             .map_err(|_| {
                 failure(
                     "cannot connect to PostgreSQL, check host, credentials and TLS configuration",
@@ -296,24 +302,23 @@ impl PostgresStore {
             })?;
         let store = Self {
             pool: Some(pool),
+            epoch,
             target,
         };
         {
             let mut conn = store.get()?;
-            let mut tx = conn.transaction().map_err(db_error)?;
+            let mut tx = conn.transaction()?;
             tx.batch_execute(
                 "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
-            )
-            .map_err(db_error)?;
-            tx.batch_execute(SCHEMA).map_err(db_error)?;
+            )?;
+            tx.batch_execute(SCHEMA)?;
             let version: i32 = tx
-                .query_one("SELECT version FROM fsync_schema WHERE singleton", &[])
-                .map_err(db_error)?
+                .query_one("SELECT version FROM fsync_schema WHERE singleton", &[])?
                 .get(0);
             if version != 1 {
                 return Err(failure("unsupported PostgreSQL schema version"));
             }
-            tx.commit().map_err(db_error)?;
+            tx.commit()?;
         }
         Ok(store)
     }
@@ -330,11 +335,17 @@ impl PostgresStore {
             .map_err(|_| failure("PostgreSQL pool timed out"))
     }
 
+    /// Interrupt in-flight I/O and discard all checkouts of the old primary.
+    /// New connections subscribe to the current generation.
+    pub(crate) fn disconnect(&self) {
+        self.epoch.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     pub(crate) fn verify_primary(&self) -> Result<()> {
         let alive: bool = self.get()?.query_one(
             "SELECT NOT (pg_is_in_recovery() OR current_setting('transaction_read_only')::boolean)",
             &[],
-        ).map_err(db_error)?.get(0);
+        )?.get(0);
         if alive {
             Ok(())
         } else {
@@ -344,16 +355,7 @@ impl PostgresStore {
 
     fn execute(&self, read: bool, f: impl FnOnce(&mut PgTx<'_>) -> Result<()>) -> Result<()> {
         let mut conn = self.get()?;
-        let transaction = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::Serializable)
-            // DEFERRABLE can delay every session lookup and readiness probe
-            // behind an unrelated writer. Retry a late serialization failure
-            // instead of waiting to acquire a "safe" snapshot.
-            .deferrable(false)
-            .read_only(read)
-            .start()
-            .map_err(db_error)?;
+        let transaction = conn.serializable(read)?;
         let mut tx = PgTx {
             transaction,
             error: None,
@@ -365,13 +367,13 @@ impl PostgresStore {
             let _ = tx.transaction.rollback();
             return Err(e);
         }
-        tx.transaction.commit().map_err(db_error)
+        tx.transaction.commit()
     }
 }
 
 impl Drop for PostgresStore {
     fn drop(&mut self) {
-        // Closing a synchronous postgres Client drives its private runtime.
+        // Each pooled connection owns a private current-thread runtime.
         // The last Arc can be released inside the server's async runtime.
         if tokio::runtime::Handle::try_current().is_ok() {
             let pool = self.pool.take();
@@ -389,13 +391,11 @@ impl MetaStore for PostgresStore {
         // Sample the live connection before setting a read-only transaction.
         // A read-only transaction would hide a writable primary.
         let mut conn = self.get()?;
-        let status = conn
-            .query_one(
-                "SELECT current_setting('server_version_num')::int4,
+        let status = conn.query_one(
+            "SELECT current_setting('server_version_num')::int4,
                     NOT (pg_is_in_recovery() OR current_setting('transaction_read_only')::boolean)",
-                &[],
-            )
-            .map_err(db_error)?;
+            &[],
+        )?;
         let n: i32 = status.get(0);
         let version = format!("{}.{}", n / 10000, n % 10000);
         let writable = status.get(1);
@@ -486,7 +486,7 @@ impl PgTx<'_> {
         r
     }
 
-    fn range<T: postgres::types::FromSqlOwned>(
+    fn range<T: tokio_postgres::types::FromSqlOwned>(
         &mut self,
         t: Table,
         range: KeyRange<'_>,
@@ -504,7 +504,7 @@ impl PgTx<'_> {
                 Dir::Desc => "DESC",
             };
             let id = i16::from(t.id());
-            let mut args: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&id];
+            let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&id];
             for k in &values {
                 args.push(k);
             }
@@ -514,8 +514,7 @@ impl PgTx<'_> {
                 "SELECT k,{column} FROM {predicate} ORDER BY k {order} LIMIT ${}",
                 args.len()
             );
-            tx.query(&sql, &args)
-                .map_err(db_error)?
+            tx.query(&sql, &args)?
                 .iter()
                 .map(|row| {
                     Ok((
@@ -535,8 +534,7 @@ impl ReadTx for PgTx<'_> {
             tx.query_opt(
                 &format!("SELECT v FROM {} WHERE t=$1 AND k=$2", table(t)),
                 &[&i16::from(t.id()), &key],
-            )
-            .map_err(db_error)?
+            )?
             .map(|r| r.try_get(0).map_err(db_error))
             .transpose()
         })
@@ -551,8 +549,7 @@ impl ReadTx for PgTx<'_> {
                 .query_opt(
                     "SELECT n FROM fsync_counter WHERE t=$1 AND k=$2",
                     &[&i16::from(t.id()), &key],
-                )
-                .map_err(db_error)?
+                )?
                 .map(|r| r.try_get(0).map_err(db_error))
                 .transpose()?
                 .unwrap_or(0))
@@ -575,18 +572,14 @@ impl WriteTx for PgTx<'_> {
             let payload = match signal {
                 super::Signal::Ordered(data) => data,
                 super::Signal::Live(seal) => {
-                    let pid = tx
-                        .query_one("SELECT pg_backend_pid()", &[])
-                        .map_err(db_error)?
-                        .get(0);
+                    let pid = tx.query_one("SELECT pg_backend_pid()", &[])?.get(0);
                     let fragments = seal(pid)?;
                     tx.query(
                         "SELECT pg_notify('fsync_live_v1', part)
                                 FROM unnest($1::text[]) WITH ORDINALITY AS p(part, n)
                                 ORDER BY n",
                         &[&fragments],
-                    )
-                    .map_err(db_error)?;
+                    )?;
                     return Ok(());
                 }
             };
@@ -596,8 +589,7 @@ impl WriteTx for PgTx<'_> {
                 "INSERT INTO fsync_relay(payload)
                  SELECT part FROM unnest($1::bytea[]) WITH ORDINALITY AS p(part,n) ORDER BY n",
                 &[&payload],
-            )
-            .map_err(db_error)?;
+            )?;
             Ok(())
         })
     }
@@ -612,8 +604,7 @@ impl WriteTx for PgTx<'_> {
                     table(t)
                 ),
                 &[&i16::from(t.id()), &key, &value],
-            )
-            .map_err(db_error)?;
+            )?;
             Ok(())
         })
     }
@@ -622,8 +613,7 @@ impl WriteTx for PgTx<'_> {
             tx.execute(
                 &format!("DELETE FROM {} WHERE t=$1 AND k=$2", table(t)),
                 &[&i16::from(t.id()), &key],
-            )
-            .map_err(db_error)?;
+            )?;
             Ok(())
         })
     }
@@ -631,12 +621,11 @@ impl WriteTx for PgTx<'_> {
         self.op(|tx| {
             let (predicate, values) = bounds(t, r);
             let id = i16::from(t.id());
-            let mut args: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&id];
+            let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&id];
             for k in &values {
                 args.push(k);
             }
-            tx.execute(&format!("DELETE FROM {predicate}"), &args)
-                .map_err(db_error)?;
+            tx.execute(&format!("DELETE FROM {predicate}"), &args)?;
             Ok(())
         })
     }
@@ -649,15 +638,13 @@ impl WriteTx for PgTx<'_> {
                     "INSERT INTO fsync_counter(t,k,n) VALUES($1,$2,$3)
                  ON CONFLICT (t,k) DO UPDATE SET n=fsync_counter.n + EXCLUDED.n RETURNING n",
                     &[&id, &key, &delta],
-                )
-                .map_err(db_error)?
+                )?
                 .get(0);
             if n == 0 {
                 tx.execute(
                     "DELETE FROM fsync_counter WHERE t=$1 AND k=$2",
                     &[&id, &key],
-                )
-                .map_err(db_error)?;
+                )?;
             }
             Ok(())
         })
@@ -667,6 +654,58 @@ impl WriteTx for PgTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    fn live_pool_loss_interrupts_queries_and_invalidates_idle_connections() {
+        let cfg = DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            pool_size: 3,
+            ..Default::default()
+        };
+        let db = PostgresStore::open(&cfg).unwrap();
+        let idle = db.get().unwrap();
+        let mut working = db.get().unwrap();
+        let mut observer = db.get().unwrap();
+        let pid: i32 = working
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
+        drop(idle);
+        let job = std::thread::spawn(move || working.batch_execute("SELECT pg_sleep(30)"));
+        let start = std::time::Instant::now();
+        loop {
+            let running: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity
+                    WHERE pid=$1 AND state='active' AND query LIKE 'SELECT pg_sleep%')",
+                    &[&pid],
+                )
+                .unwrap()
+                .get(0);
+            if running {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lost = std::time::Instant::now();
+        db.disconnect();
+        // A stale checkout must not be reused, even for a read. Never mark
+        // an interrupted operation as a retryable serialization failure.
+        assert!(matches!(
+            observer.query_one("SELECT 1", &[]),
+            Err(StoreError::Backend(_))
+        ));
+        assert!(matches!(job.join().unwrap(), Err(StoreError::Backend(_))));
+        db.verify_primary().unwrap();
+        assert!(lost.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn tcp_defaults_allow_fast_failover_and_respect_overrides() {

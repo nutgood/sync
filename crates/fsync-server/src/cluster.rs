@@ -98,10 +98,20 @@ impl AppState {
 /// Stop taking traffic during loss of the session. A live process must
 /// still answer its liveness probe while it waits for a new primary.
 pub(crate) async fn available(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if !state.serving() && req.uri().path() != "/healthz" {
+    if req.uri().path() == "/healthz" {
+        return next.run(req).await;
+    }
+    let mut epoch = state.coordination.restarts();
+    if !state.serving() {
         return ApiError::unavailable().into_response();
     }
-    next.run(req).await
+    // A request might be waiting for a pool slot, a backend query or a
+    // long poll. A lost session must release it even behind a TCP proxy.
+    tokio::select! {
+        biased;
+        _ = epoch.changed() => ApiError::unavailable().into_response(),
+        response = next.run(req) => response,
+    }
 }
 
 #[derive(Default)]
@@ -147,6 +157,9 @@ async fn supervise(state: AppState, started: Startup) {
             delay = 1;
         }
         state.coordination.disconnect();
+        if let Some(pg) = state.meta.postgres() {
+            pg.disconnect();
+        }
         if state.coordination.stopping.load(Ordering::Acquire) {
             return;
         }
