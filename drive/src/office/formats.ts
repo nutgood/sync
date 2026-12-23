@@ -18,3 +18,10 @@ export function extension(item:{name:string;media?:string|null}):Extension|undef
   if(item.name.includes(".") && suffix && Object.hasOwn(formats,suffix)) return suffix as Extension;
   return extensions.find(ext=>formats[ext].mime===mime);
 }
+
+export function isPdf(file:{name:string;media?:string|null}){
+  return file.media?.split(";")[0].toLowerCase()==="application/pdf" || /\.pdf$/i.test(file.name);
+}
+export function supported(file:{kind:string;name:string;size:number|null;media?:string|null;deleted:boolean}){
+  return file.kind==="file" && !file.deleted && !!file.size && file.size<=maxFile && !!(extension(file)||isPdf(file));
+}

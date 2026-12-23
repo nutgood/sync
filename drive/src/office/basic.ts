@@ -1,0 +1,120 @@
+import { Archive, type PackageParts } from "./archive";
+import { formats, type Extension } from "./formats";
+import { all, attr, create, documentPages, drawNS, first, parse, slide, tableNS, type Line, type Page } from "./xml";
+import { grid, inlineText, table } from "./sheets";
+
+function ordered(meta:Document,relations:Document|undefined,presentation:boolean){
+  const nodes=all(meta,presentation?"sldId":"sheet");
+  const map=new Map<string,string>();
+  for(const item of relations?all(relations,"Relationship"):[]){
+    const target=attr(item,"Target")?.replace(/^\/?(ppt|xl)\//,"");
+    if(target && attr(item,"TargetMode")!=="External") map.set(attr(item,"Id")??"",target);
+  }
+  return nodes.flatMap((n,index)=>{
+    if(attr(n,"state")?.toLowerCase().includes("hidden")) return [];
+    const id=Array.from(n.attributes).find(a=>a.localName==="id" && !!a.namespaceURI);
+    const path=map.get(id?.value??"") ?? (presentation?"slides/slide":"worksheets/sheet")+(index+1)+".xml";
+    const title=attr(n,"name")||"Sheet "+(index+1);
+    return [{path:(presentation?"ppt/":"xl/")+path,title}];
+  });
+}
+
+export function pageText(page:Page){
+  return page.rows ? [page.title,...page.rows.map(row=>row.cells.map(c=>c.text).join("  "))].join("\n")
+    : page.lines.map(line=>line.text).join("\n");
+}
+
+export class Basic {
+  private files=new Archive();
+  private docs=new Map<string,Document>();
+  private changes=new Set<string>();
+  pages:Page[]=[];
+  readonly=false;
+  limited=false;
+  constructor(public ext:Extension){}
+  async load(blob:Blob){
+    try {
+      const pkg=await this.files.open(blob,this.ext);
+      this.readonly=pkg.readonly;
+      this.limited=pkg.limited;
+      if(!this.limited) this.read(pkg);
+      if(!this.pages.length) this.limited=true;
+      return this;
+    } catch(error){this.dispose();throw error;}
+  }
+  private read({parts}:PackageParts){
+    let budget=35_000;
+    const doc=(path:string)=>{
+      const xml=parts[path];
+      if(!xml) {this.limited=true;return;}
+      // Large or exceptionally dense XML is left for the full suite.
+      budget-=xml.split("<",budget+2).length;
+      if(budget<0) {this.limited=true;return;}
+      const d=parse(xml);
+      this.docs.set(path,d);
+      return d;
+    };
+    const accept=(path:string,pages:Page[])=>{
+      for(const page of pages){
+        const watch=(line:Line)=>{
+          const write=line.write;
+          if(!write || this.readonly) {line.write=undefined;return;}
+          line.write=value=>{
+            if(value===line.text) return;
+            const clean=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,"");
+            write(clean);
+            this.changes.add(path);
+            line.text=clean;
+          };
+        };
+        for(const line of page.lines) watch(line);
+        for(const row of page.rows??[]) for(const c of row.cells) watch(c);
+        if(page.rows && (page.rows.length>=2000 || page.rows.some(r=>r.cells.some(c=>c.col>=255)))) this.limited=true;
+        this.pages.push(page);
+      }
+    };
+    const ext=this.ext;
+    if(ext==="odt" || ext==="ods" || ext==="odp" || ext==="docx"){
+      const path=ext==="docx"?"word/document.xml":"content.xml";
+      const content=doc(path);
+      if(!content) return;
+      const pages=ext==="odp" ? all(content,"page",drawNS).map((p,i)=>slide(p,i+1,true)) :
+        ext==="ods" ? all(content,"table",tableNS).map((t,i)=>table(t,i+1)) : documentPages(content,ext==="odt");
+      accept(path,pages);
+      return;
+    }
+    const presentation=ext==="pptx";
+    const main=presentation?"ppt/presentation.xml":"xl/workbook.xml";
+    const meta=doc(main);
+    if(!meta) return;
+    const refs=doc(presentation?"ppt/_rels/presentation.xml.rels":"xl/_rels/workbook.xml.rels");
+    const shared=parts["xl/sharedStrings.xml"] && doc("xl/sharedStrings.xml");
+    const strings=shared ? all(shared,"si").map(inlineText) : [];
+    const dirty=()=>{
+      const calc=first(meta,"calcPr")??create(meta.documentElement,"calcPr");
+      calc.setAttribute("fullCalcOnLoad","1");
+      this.changes.add(main);
+    };
+    for(const {path,title} of ordered(meta,refs,presentation)){
+      const part=doc(path);
+      if(!part) continue;
+      if(presentation && attr(part.documentElement,"show")==="0") continue;
+      accept(path,[presentation?slide(part.documentElement,this.pages.length+1,false):grid(part,title,strings,dirty)]);
+    }
+  }
+  get text(){return this.pages.map(pageText).join("\n").slice(0,32_000);}
+  get editable(){
+    return !this.readonly && this.pages.some(page=>page.lines.some(l=>l.write)||page.rows?.some(row=>row.cells.some(c=>c.write)));
+  }
+  get kind(){return formats[this.ext].kind;}
+  async snapshot(){
+    const serializer=new XMLSerializer();
+    const changes:Record<string,string>={};
+    for(const path of this.changes) changes[path]=serializer.serializeToString(this.docs.get(path)!);
+    return this.files.save(changes);
+  }
+  dispose(){
+    this.files.dispose();
+    this.docs.clear();
+  }
+}
