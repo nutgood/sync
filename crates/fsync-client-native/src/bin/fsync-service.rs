@@ -5,11 +5,11 @@
 
 use clap::{Parser, Subcommand};
 use fsync_client::{
-    AccountId, AccountStatus, ByteSource, Host, HostError, NodeKind, PutOptions, PutSource, Role,
-    Space, SpaceId, Sync, SyncConfig, machine::MachineMember,
+    AccountId, AccountStatus, NodeKind, PutOptions, Role, Space, SpaceId, Sync, SyncConfig,
+    machine::MachineMember,
 };
-use fsync_client_native::{FileStore, NativeClock, ReqwestTransport};
-use futures_util::future::LocalBoxFuture;
+use fsync_client_native::{FileMode, file_source, native_host, save_file};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -18,7 +18,6 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use tokio::io::AsyncReadExt;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CONFIG: &str = "service.json";
@@ -152,11 +151,7 @@ async fn open(path: &Path, profile: &Profile) -> Result<Sync> {
     config.allow_http = profile.origin.starts_with("http://");
     config.policy.use_realtime = false;
     config.policy.compact_pages = profile.namespace == DRIVE;
-    let host = Host::new(
-        ReqwestTransport::new()?,
-        FileStore::open(path.join("replica"))?,
-        NativeClock,
-    );
+    let host = native_host(path.join("replica"))?;
     Ok(Sync::open(config, host).await?)
 }
 
@@ -174,21 +169,6 @@ fn save_new(dest: &Path, bytes: &[u8]) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist_noclobber(dest)?;
     Ok(())
-}
-
-struct Source(tokio::fs::File);
-impl ByteSource for Source {
-    fn read<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> LocalBoxFuture<'a, std::result::Result<usize, HostError>> {
-        Box::pin(async move {
-            self.0
-                .read(buf)
-                .await
-                .map_err(|e| HostError::Other(e.to_string()))
-        })
-    }
 }
 
 fn check_pending(sync: &Sync) -> Result<()> {
@@ -372,83 +352,77 @@ async fn run(cli: Cli) -> Result<Value> {
             return Err("select the nested space by ID".into());
         }
     }
-    let value = match cli.command {
-        Command::List { path } => {
-            let entries = folder
-                .list(&path)
-                .await?
-                .into_iter()
-                .filter(|e| !e.deleted)
-                .map(|e| {
-                    let kind = match e.kind {
-                        NodeKind::Folder => "folder",
-                        NodeKind::File => "file",
-                        NodeKind::Document => "document",
-                        NodeKind::Mount => "mount",
-                        _ => "other",
-                    };
-                    json!({"name":e.name, "kind":kind, "node":e.node_id})
-                })
-                .collect::<Vec<_>>();
-            json!({"space":space,"entries":entries})
-        }
-        Command::Get { path, output } => {
-            let node = folder.node(&path).await?.ok_or("file not found")?;
-            if node.space().id() != space {
-                return Err("select the nested space by ID".into());
+    sync.with_transfers(async {
+        let value = match cli.command {
+            Command::List { path } => {
+                let entries = folder
+                    .list(&path)
+                    .await?
+                    .into_iter()
+                    .filter(|e| !e.deleted)
+                    .map(|e| {
+                        let kind = match e.kind {
+                            NodeKind::Folder => "folder",
+                            NodeKind::File => "file",
+                            NodeKind::Document => "document",
+                            NodeKind::Mount => "mount",
+                            _ => "other",
+                        };
+                        json!({"name":e.name, "kind":kind, "node":e.node_id})
+                    })
+                    .collect::<Vec<_>>();
+                json!({"space":space,"entries":entries})
             }
-            let mut temp = temporary(&output)?;
-            let mut stream = node.read(None);
-            let mut size = 0u64;
-            while let Some(part) = stream.next().await {
-                let bytes = part?;
-                temp.write_all(&bytes)?;
-                size += bytes.len() as u64;
-            }
-            temp.as_file().sync_all()?;
-            temp.persist_noclobber(&output)?;
-            json!({"output":output,"bytes":size})
-        }
-        Command::Put {
-            input,
-            path,
-            media_type,
-            replace,
-        } => {
-            let source = PutSource::Reader(Box::new(Source(tokio::fs::File::open(input).await?)));
-            let options = PutOptions {
-                media_type,
-                ..Default::default()
-            };
-            let node = if let Some(node) = folder.node(&path).await? {
-                if !replace {
-                    return Err("file already exists. Use --replace to add a version".into());
-                }
+            Command::Get { path, output } => {
+                let node = folder.node(&path).await?.ok_or("file not found")?;
                 if node.space().id() != space {
                     return Err("select the nested space by ID".into());
                 }
-                node.write(source, options).await?;
-                node
-            } else {
-                folder.put(&path, source, options).await?
-            };
-            json!({"path":path,"node":node.id()})
-        }
-        Command::Mkdir { path } => {
-            let node = folder.mkdir(&path).await?;
-            json!({"path":path,"node":node.id()})
-        }
-        Command::Checkpoint => {
-            if !member.checkpointer {
-                return Err("checkpoint permission required".into());
+                let size = save_file(node.read(None), &output, FileMode::CreateNew).await?;
+                json!({"output":output,"bytes":size})
             }
-            json!({"seq":folder.checkpoint_now().await?.seq})
-        }
-        _ => unreachable!(),
-    };
-    sync.flush().await?;
-    check_pending(&sync)?;
-    Ok(value)
+            Command::Put {
+                input,
+                path,
+                media_type,
+                replace,
+            } => {
+                let source = file_source(input).await?;
+                let options = PutOptions {
+                    media_type,
+                    ..Default::default()
+                };
+                let node = if let Some(node) = folder.node(&path).await? {
+                    if !replace {
+                        return Err("file already exists. Use --replace to add a version".into());
+                    }
+                    if node.space().id() != space {
+                        return Err("select the nested space by ID".into());
+                    }
+                    node.write(source, options).await?;
+                    node
+                } else {
+                    folder.put(&path, source, options).await?
+                };
+                json!({"path":path,"node":node.id()})
+            }
+            Command::Mkdir { path } => {
+                let node = folder.mkdir(&path).await?;
+                json!({"path":path,"node":node.id()})
+            }
+            Command::Checkpoint => {
+                if !member.checkpointer {
+                    return Err("checkpoint permission required".into());
+                }
+                json!({"seq":folder.checkpoint_now().await?.seq})
+            }
+            _ => unreachable!(),
+        };
+        sync.flush().await?;
+        check_pending(&sync)?;
+        Ok(value)
+    })
+    .await
 }
 
 #[tokio::main(flavor = "current_thread")]

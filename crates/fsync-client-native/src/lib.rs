@@ -19,6 +19,7 @@ mod clock;
 pub mod conformance;
 mod dev_oidc;
 mod error;
+mod files;
 mod handle;
 #[cfg(feature = "oidc")]
 mod oidc;
@@ -33,6 +34,7 @@ mod tests;
 pub use clock::NativeClock;
 pub use dev_oidc::DevIssuerTokens;
 pub use error::NativeError;
+pub use files::{FileMode, Writer, file_source, save_file};
 pub use handle::{IdTokenSourceSend, NativeHandle};
 #[cfg(feature = "oidc")]
 pub use oidc::LoopbackLogin;

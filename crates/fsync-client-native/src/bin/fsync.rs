@@ -6,17 +6,16 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use fsync_client::{
-    AccountStatus, Delivery, EnrollmentOutcome, EnrollmentRequest, Host, KeyChoice,
-    MasterKeyCeremony, NodeKind, PutOptions, PutSource, Role, ShareOptions, SignUpOutcome, Sync,
-    SyncConfig,
+    AccountStatus, Delivery, EnrollmentOutcome, EnrollmentRequest, KeyChoice, MasterKeyCeremony,
+    NodeKind, PutOptions, Role, ShareOptions, SignUpOutcome, Sync, SyncConfig,
 };
-use fsync_client_native::{DevIssuerTokens, FileStore, NativeClock, ReqwestTransport};
+use fsync_client_native::{DevIssuerTokens, FileMode, file_source, native_host, save_file};
 
 /// Default app namespace of the CLI (spec 14.3 reverse-DNS).
 const DEFAULT_NAMESPACE: &str = "org.fsync.cli";
@@ -301,51 +300,6 @@ async fn approve(
     Ok(())
 }
 
-/// Writes `bytes` to `dest` via a new temporary file (random name, `create_new`, mode 0600
-/// on unix, so a planted file or symlink is never followed) and a rename.
-fn write_atomically(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = dest
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("destination has no file name"))?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut attempt = 0;
-    let (tmp, mut f) = loop {
-        let rnd = fsync_crypto::rng::random32().map_err(std::io::Error::other)?;
-        let tmp = dir.join(format!(
-            ".{}.{}.fsync-tmp",
-            name.to_string_lossy(),
-            hex::encode(&rnd[..8])
-        ));
-        match opts.open(&tmp) {
-            Ok(f) => break (tmp, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    let r = (|| {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, dest)
-    })();
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
-}
-
 async fn read_line(prompt: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         print!("{prompt}");
@@ -441,10 +395,12 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
             println!("declined {enrollment_id}");
         }
         Cmd::Put { local, path } => {
-            let bytes = std::fs::read(&local).map_err(|x| format!("{}: {x}", local.display()))?;
+            let source = file_source(&local)
+                .await
+                .map_err(|x| format!("{}: {x}", local.display()))?;
             let space = sync.space(space_name).await.map_err(e)?;
             space
-                .put(&path, PutSource::Bytes(bytes), PutOptions::default())
+                .put(&path, source, PutOptions::default())
                 .await
                 .map_err(e)?;
             sync.flush().await.map_err(e)?;
@@ -458,9 +414,10 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
                 .await
                 .map_err(e)?
                 .ok_or_else(|| format!("{path}: not found"))?;
-            let bytes = node.read_all().await.map_err(e)?;
-            write_atomically(&local, &bytes).map_err(|x| format!("{}: {x}", local.display()))?;
-            println!("wrote {} bytes to {}", bytes.len(), local.display());
+            let count = save_file(node.read(None), &local, FileMode::Replace)
+                .await
+                .map_err(|x| format!("{}: {x}", local.display()))?;
+            println!("wrote {count} bytes to {}", local.display());
         }
         Cmd::Ls { path } => {
             let space = sync.space(space_name).await.map_err(e)?;
@@ -566,9 +523,7 @@ async fn main_async(cli: Cli) -> Result<(), String> {
     let mut config = SyncConfig::new(&cli.instance, &cli.namespace, &cli.client_id, &cli.label);
     config.allow_http = cli.allow_http;
     config.policy.use_realtime = !cli.no_realtime;
-    let transport = ReqwestTransport::new().map_err(|e| e.to_string())?;
-    let store = FileStore::open(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
-    let mut host = Host::new(transport, store, NativeClock);
+    let mut host = native_host(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
     if let Some(email) = &cli.dev_email {
         let issuer = cli
             .issuer
@@ -752,32 +707,5 @@ mod tests {
         assert_eq!(parse_role("reader"), Ok(Role::Reader));
         assert_eq!(parse_role("admin"), Ok(Role::Admin));
         assert!(parse_role("owner").is_err());
-    }
-
-    #[test]
-    fn atomic_write() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("out.bin");
-        write_atomically(&p, b"one").unwrap();
-        write_atomically(&p, b"two").unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"two");
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
-    }
-
-    /// Adversarial: a planted symlink at the old fixed temporary name is not followed.
-    #[cfg(unix)]
-    #[test]
-    fn atomic_write_ignores_planted_symlink() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let victim = d.path().join("victim");
-        std::fs::write(&victim, b"precious").unwrap();
-        std::os::unix::fs::symlink(&victim, d.path().join(".out.bin.fsync-tmp")).unwrap();
-        let p = d.path().join("out.bin");
-        write_atomically(&p, b"data").unwrap();
-        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
-        assert_eq!(std::fs::read(&p).unwrap(), b"data");
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
     }
 }
