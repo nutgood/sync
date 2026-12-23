@@ -11,4 +11,6 @@ mod drive;
 pub mod host;
 mod scanner;
 mod session;
+#[cfg(feature = "sqlite")]
+mod sql;
 mod verify;

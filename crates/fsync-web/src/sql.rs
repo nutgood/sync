@@ -2,7 +2,6 @@
 //! execution stay inside the worker. A handle is scoped to this login and
 //! represents one exact application snapshot, including offline edits.
 
-use super::Drive;
 use fsync_client::{ByteSource, Error, Role, SpaceId};
 use fsync_sqlite::{
     Conflict, Database, Error as SqlError, MAX_IMAGE_BYTES, Migration, Query, Schema,
@@ -11,11 +10,13 @@ use fsync_sqlite::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+#[cfg(not(feature = "drive"))]
+use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
 const MAX_HANDLES: usize = 4;
 #[derive(Default)]
-pub(super) struct Sessions {
+struct Sessions {
     next: u32,
     open: BTreeMap<u32, (SpaceId, Database)>,
     preview: Option<(SpaceId, u32, Migration)>,
@@ -193,6 +194,55 @@ fn results(query: Query) -> Value {
     json!({"columns":query.columns, "total":query.rows.len(),"rows":shown, "writable":query.writable})
 }
 
+// Applications get actual query values, including entire BLOBs. Only the
+// inspector and conflict/migration previews truncate cells and rows. Binary
+// parameters and results live in an array alongside the JSON message.
+fn query_results(query: Query, _transfer: &JsValue) -> Result<Value, Error> {
+    #[cfg(feature = "drive")]
+    return Ok(results(query));
+
+    #[cfg(not(feature = "drive"))]
+    {
+        let buffers = _transfer
+            .dyn_ref::<js_sys::Array>()
+            .ok_or_else(|| invalid("Missing SQLite buffers"))?;
+        let rows = query
+            .rows
+            .iter()
+            .map(|row| {
+                Value::Array(
+                    row.iter()
+                        .map(|c| match c {
+                            Cell::Blob(bytes) => {
+                                let index =
+                                    buffers.push(&js_sys::Uint8Array::from(bytes.as_slice())) - 1;
+                                json!({"buffer":index})
+                            }
+                            _ => cell(c),
+                        })
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(
+            json!({"columns":query.columns, "total":rows.len(),"rows":rows, "writable":query.writable}),
+        )
+    }
+}
+
+fn binding(v: Value, _transfer: &JsValue) -> Result<Cell, Error> {
+    #[cfg(not(feature = "drive"))]
+    if let Some(index) = v.get("buffer").and_then(Value::as_u64) {
+        let bytes = _transfer
+            .dyn_ref::<js_sys::Array>()
+            .and_then(|list| u32::try_from(index).ok().map(|i| list.get(i)))
+            .and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok())
+            .ok_or_else(|| invalid("Missing SQLite parameter"))?;
+        return Ok(Cell::Blob(bytes.to_vec()));
+    }
+    parameter(v)
+}
+
 fn conflict(c: &Conflict) -> Value {
     match c {
         Conflict::Cell {
@@ -264,7 +314,7 @@ fn state(handle: u32, db: &Database) -> Value {
         .collect::<Vec<_>>();
     let pin = db.pin_status().map(|pin| {
         json!({
-            "bytes":pin.bytes, "events":pin.events,"state":super::pins::state(pin.state)
+            "bytes":pin.bytes, "events":pin.events,"state":crate::session::pin_state(pin.state)
         })
     });
     json!({"handle":handle, "pin":pin, "transactions":s.transactions,"rows":s.rows,"pending":s.pending,"through":s.through,
@@ -392,7 +442,7 @@ impl Sessions {
         let handle = self
             .next
             .checked_add(1)
-            .ok_or_else(|| invalid("Reopen the drive to continue"))?;
+            .ok_or_else(|| invalid("Reopen the client to continue"))?;
         self.next = handle;
         let mut value = state(handle, &db);
         value["tables"] = json!(db.tables());
@@ -406,20 +456,31 @@ impl Sessions {
     }
 }
 
-impl Drive {
-    pub(super) async fn database(
+#[derive(Default)]
+pub(crate) struct Databases(futures::lock::Mutex<Sessions>);
+
+impl Databases {
+    pub(crate) async fn dispatch(
         &self,
-        space: SpaceId,
+        s: fsync_client::Space,
         action: Action,
         transfer: JsValue,
     ) -> Result<Value, Error> {
-        let s = self.space(space).await?;
+        let space = s.id();
         let info = s.verified_info()?;
         let reader = info.role == Role::Reader;
         if info.fault.is_some() {
             return Err(Error::SpaceFaulted(space));
         }
-        let mut sessions = self.databases.lock().await;
+        let mut sessions = self.0.lock().await;
+        // The SDK exposes long-lived application handles. Never evict one
+        // implicitly or initialize a database that the caller cannot use.
+        if !cfg!(feature = "drive")
+            && sessions.open.len() >= MAX_HANDLES
+            && matches!(action, Action::Open { .. } | Action::CommitMigration { .. })
+        {
+            return Err(invalid("Close a database before opening another one."));
+        }
         let handle = match &action {
             Action::Unpin { name, version } => {
                 // Local removal works without rediscovering or executing
@@ -620,7 +681,11 @@ impl Drive {
                 sql, params, read, ..
             } => {
                 let bindings = params
-                    .map(|p| p.into_iter().map(parameter).collect::<Result<Vec<_>, _>>())
+                    .map(|p| {
+                        p.into_iter()
+                            .map(|v| binding(v, &transfer))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
                     .transpose()?;
                 let q = if reader || read.unwrap_or(false) {
                     db.query(&sql, params_from_iter(bindings.unwrap_or_default()))
@@ -630,7 +695,7 @@ impl Drive {
                     db.batch(&sql).await
                 }
                 .map_err(error)?;
-                return Ok(json!({"state":state(handle,db),"query":results(q)}));
+                return Ok(json!({"state":state(handle,db),"query":query_results(q, &transfer)?}));
             }
             Action::Resolve { .. } | Action::Adjust { .. } if reader => {
                 return Err(invalid("Read-only space"));
@@ -675,7 +740,7 @@ impl Drive {
                 .map_err(error)?;
                 let q = version.query(&sql, []).map_err(error)?;
                 return Ok(
-                    json!({"query":results(q),"rows":version.rows(),"rejected":version.rejected().len(),"conflicts":version.conflicts().len()}),
+                    json!({"query":query_results(q, &transfer)?,"rows":version.rows(),"rejected":version.rejected().len(),"conflicts":version.conflicts().len()}),
                 );
             }
             Action::Export { .. } | Action::Recover { .. } => {

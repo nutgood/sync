@@ -16,7 +16,8 @@ workspace = true
 # Use BLAKE3's WebAssembly SIMD backend in modern browsers. Embedders with
 # older Wasm engines can still build the scalar module without defaults.
 default = ["simd", "drive"]
-drive = ["dep:fsync-sqlite", "dep:fsync-tree"]
+drive = ["sqlite", "dep:fsync-tree"]
+sqlite = ["dep:fsync-sqlite"]
 simd = ["blake3/wasm32_simd"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

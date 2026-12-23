@@ -5,13 +5,12 @@ import { compileModule } from "./helpers";
 import { installHost, type Download } from "./host";
 import { listen, shared, type Peer } from "./peers";
 import { storage, supportsKeyStorage } from "./store";
+import { changesDatabase, executeSql } from "./sqlite-worker";
 import { Verifiers } from "./verify";
 import { replicaName, type Call, type DeviceConfig, type FromWorker, type Result } from "./wire";
 
 const compile = () => compileModule(new URL("./wasm/sync_bg.wasm", import.meta.url));
 const peers = new Set<Peer>();
-const active = new Set<number>();
-let next = 0;
 let engine: BrowserClient;
 let host: ReturnType<typeof installHost>;
 let identity: string;
@@ -108,13 +107,24 @@ function destination(port: MessagePort, signal: AbortSignal) {
 }
 
 async function execute(
-  peer: Peer, key: number, {id, action, files, sink}: Call, signal: AbortSignal,
+  peer: Peer, {id, action, files, sink}: Call, signal: AbortSignal,
 ): Promise<Result<unknown>> {
   signal.throwIfAborted();
   const run = async (payload?: unknown) => JSON.parse(
-    await engine.execute(key, JSON.stringify(action), payload),
+    await peer.session!.execute(id, JSON.stringify(action), payload),
   ) as Result<unknown>;
 
+  if (action.op === "sql") {
+    const write = changesDatabase(action.action);
+    if (write) upload = {peer, id, report() {}};
+    try {
+      const result = await executeSql(action.action, run, files);
+      if (write) broadcast({event: {type: "changed", space: action.space as string}});
+      return result;
+    } finally {
+      if (write) upload = undefined;
+    }
+  }
   if (files) {
     let prepared = 0;
     let previous = 0;
@@ -158,19 +168,15 @@ async function execute(
 }
 
 function schedule(peer: Peer, data: Call) {
-  // Different documents can issue the same request number simultaneously.
-  do { next = (next + 1) >>> 0; } while (!next || active.has(next));
-  const key = next;
   const id = data.id;
   const controller = new AbortController();
   let started = false;
-  active.add(key);
   function finish() {
-    active.delete(key);
     peer.jobs.delete(id);
+    if (peer.closed) peer.release();
   }
   peer.jobs.set(id, () => {
-    if (started) engine.cancel(key);
+    if (started) peer.session?.cancel(id);
     controller.abort();
     if (!started) {
       data.files = undefined;
@@ -182,16 +188,20 @@ function schedule(peer: Peer, data: Call) {
     if (controller.signal.aborted) return;
     started = true;
     try {
-      const result = await execute(peer, key, data, controller.signal);
+      const result = await execute(peer, data, controller.signal);
       peer.send({id, result});
       if (result.write) broadcast({event: {type: "changed", space: result.write.space}});
     } catch (error) {
       peer.send({id, error: failure(error)});
     } finally { finish(); }
   };
-  // Only uploads share the scanner pool. Reads, status, cancellation
-  // and outbox delivery remain independent of this queue.
-  if (data.files) writes = writes.then(task, task);
+  // Serialize users of the scanner pool. Local queries need no scanner
+  // and can run during a file upload. Preserve SQL order within a tab.
+  const write = () => writes = writes.then(task, task);
+  if (data.action.op === "sql") {
+    const work = changesDatabase(data.action.action) ? write : task;
+    peer.sql = peer.sql.then(work, work);
+  } else if (data.files) void write();
   else void task();
 }
 
@@ -222,7 +232,8 @@ listen(peer => {
         identity = name;
         initialized ??= initialize(peer, data.init);
         void initialized.then(() => {
-          peer.joined = true;
+          if (!peers.has(peer)) return;
+          peer.session = engine.session();
           peer.send({id: 0, result: {value: null}});
         }, error => {
           peer.send({fatal: failure(error)});

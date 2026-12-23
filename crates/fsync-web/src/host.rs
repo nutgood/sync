@@ -533,7 +533,7 @@ pub async fn read_to(mut stream: ReadStream, sink: &JsValue) -> Result<u64, fsyn
     stream.read_to(&mut Destination(sink)).await
 }
 
-#[cfg(feature = "drive")]
+#[cfg(feature = "sqlite")]
 pub(crate) async fn receive(sink: &JsValue, data: &[u8]) -> Result<(), fsync_client::Error> {
     Destination(sink).write(data).await?;
     Ok(())

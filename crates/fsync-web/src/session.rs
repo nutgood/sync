@@ -32,3 +32,15 @@ pub(crate) async fn phase(s: &Sync) -> Result<Value, Error> {
         AccountStatus::NoAccount => Err(Error::NoAccount),
     }
 }
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn pin_state(s: fsync_client::PinState) -> &'static str {
+    use fsync_client::PinState;
+    match s {
+        PinState::Ready => "ready",
+        PinState::Refreshing => "refreshing",
+        PinState::StorageFull => "storageFull",
+        PinState::TooLarge => "tooLarge",
+        PinState::Unavailable => "unavailable",
+    }
+}

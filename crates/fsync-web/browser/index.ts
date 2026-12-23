@@ -1,8 +1,11 @@
 /** Sync's browser client. Pass File/Blob handles directly, including for batches. */
 import { connect, type Options, type TransferOptions, type Invoke } from "./connection";
+import { sqlite } from "./sqlite";
 import { smallFileLimit, smallReadWindow } from "./selection";
 import type { Action, Result, Receipt, Status, WriteId } from "./wire";
 
+export type { Database, SqlParameter, SqlQuery, SqlValue } from "./sqlite";
+export type { Schema, Descriptor, Snapshot, Rule, Merge } from "./sqlite-types";
 export type { Options, TransferOptions } from "./connection";
 export type { Change, Receipt, Status, WriteId } from "./wire";
 export type { Transfers } from "./meter";
@@ -128,6 +131,7 @@ function openSpace(invoke: Invoke, space: string) {
     stream(invoke, {op: "getBlob", space, id}, destination, options);
   return {
     id: space,
+    sqlite: sqlite(invoke, space),
     list: (path = "/") => call<Entry[]>("list", {path}),
     stat,
     pending: () => call<Pending[]>("pending"),

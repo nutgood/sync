@@ -1,12 +1,11 @@
+import type { DatabasePin } from "../../crates/fsync-web/browser/sqlite-types";
+export type { DatabasePin } from "../../crates/fsync-web/browser/sqlite-types";
 import type { CursorUpdate, Participant } from "./liveCursor";
 export const ROOT = "0".repeat(32);
 export type Id = string;
 export type PinState = "ready" | "refreshing" | "storageFull" | "tooLarge" | "unavailable";
 export interface PinInfo {
   space: Id; node: Id; files: number; documents: number; bytes: number; skipped: number; state: PinState;
-}
-export interface DatabasePin {
-  bytes: number; events: number; state: PinState;
 }
 export interface OfflineDatabase extends DatabasePin {
   space: Id; name: string; version: number;

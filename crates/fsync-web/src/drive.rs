@@ -16,6 +16,7 @@ use wasm_bindgen::prelude::*;
 use crate::{
     host,
     session::{self, status},
+    sql,
 };
 
 mod developer;
@@ -25,7 +26,6 @@ mod machine;
 mod pins;
 mod previews;
 mod sharing;
-mod sql;
 mod views;
 
 const HOME: &str = "My drive";
@@ -55,7 +55,7 @@ pub struct Drive {
     // sequence of list/scan requests, so live pushes cannot skip or repeat rows.
     page: RefCell<Option<(SpaceId, Directory)>>,
     services: RefCell<machine::Services>,
-    databases: futures::lock::Mutex<sql::Sessions>,
+    databases: sql::Databases,
 }
 
 fn public_error(err: Error) -> JsValue {
@@ -130,7 +130,7 @@ impl Drive {
             host,
             origin,
             page: RefCell::default(),
-            databases: futures::lock::Mutex::default(),
+            databases: sql::Databases::default(),
             services: RefCell::default(),
         })
     }
@@ -156,7 +156,7 @@ impl Drive {
             host,
             origin,
             page: RefCell::default(),
-            databases: futures::lock::Mutex::default(),
+            databases: sql::Databases::default(),
             services: RefCell::default(),
         })
     }
@@ -588,7 +588,12 @@ impl Drive {
     async fn dispatch(&self, cmd: Command, transfer: JsValue) -> Result<Value, Error> {
         use Command::*;
         match cmd {
-            Sql { space, action } => return self.database(space, action, transfer).await,
+            Sql { space, action } => {
+                return self
+                    .databases
+                    .dispatch(self.space(space).await?, action, transfer)
+                    .await;
+            }
             Resume => {
                 // A page refresh may reopen an existing device, never enroll
                 // or create one. Check server-side removal before exposing data.

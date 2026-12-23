@@ -1,10 +1,17 @@
 // Headless fixture. Nothing in the SDK includes this test entry point.
 import { connect, upload, download } from "./files";
-import type { Change, Space, Sync, Transfers } from "../browser";
+import { library } from "./library";
+import type { Database, Change, Space, Sync, Transfers } from "../browser";
 
 class Example {
   sync!: Sync;
   space!: Space;
+  db!: Database;
+
+  async loadLibrary(create = false) {
+    this.db = await library(this.space, create);
+    return this.db.state.rows;
+  }
   events: Change[] = [];
   activity?: Transfers;
   error?: Error;

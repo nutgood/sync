@@ -1,3 +1,4 @@
+import type { BrowserClient } from "./wasm/sync";
 import type { FromWorker, ToWorker } from "./wire";
 
 type Port = MessagePort | DedicatedWorkerGlobalScope;
@@ -14,7 +15,14 @@ export function listen(attach: (peer: Peer) => void) {
 export class Peer {
   readonly life = new AbortController();
   readonly jobs = new Map<number, () => void>();
-  joined = false;
+  session?: BrowserClient;
+  sql = Promise.resolve();
+  get joined() { return !!this.session; }
+  release() {
+    if (this.jobs.size) return;
+    this.session?.free();
+    this.session = undefined;
+  }
 
   constructor(private port: Port) {}
   receive(callback: (data: ToWorker) => void, disconnect: () => void) {
@@ -37,6 +45,7 @@ export class Peer {
   close() {
     if (!this.closed) this.send({id: 0, result: {value: null}});
     this.life.abort();
+    this.release();
     this.port.onmessage = this.port.onmessageerror = null;
     if (shared) this.port.close();
   }

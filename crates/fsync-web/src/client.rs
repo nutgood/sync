@@ -21,6 +21,8 @@ use crate::{
 pub struct BrowserClient {
     sync: Sync,
     requests: RefCell<HashMap<u32, Transfer>>,
+    #[cfg(feature = "sqlite")]
+    databases: crate::sql::Databases,
 }
 
 fn error(e: Error) -> JsValue {
@@ -114,6 +116,10 @@ enum Command {
     Blobs {
         space: SpaceId,
     },
+    Sql {
+        space: SpaceId,
+        action: Value,
+    },
 }
 
 #[wasm_bindgen]
@@ -128,10 +134,13 @@ impl BrowserClient {
         let sync = Sync::open(config, host::device_host())
             .await
             .map_err(error)?;
-        Ok(Self {
-            sync,
-            requests: RefCell::default(),
-        })
+        Ok(Self::new(sync))
+    }
+
+    /// Each connected document gets independent database handles and
+    /// cancellation state. The replica, transport and outbox are shared.
+    pub fn session(&self) -> BrowserClient {
+        Self::new(self.sync.clone())
     }
 
     pub async fn execute(
@@ -222,6 +231,15 @@ impl BrowserClient {
 }
 
 impl BrowserClient {
+    fn new(sync: Sync) -> Self {
+        Self {
+            sync,
+            requests: RefCell::default(),
+            #[cfg(feature = "sqlite")]
+            databases: crate::sql::Databases::default(),
+        }
+    }
+
     async fn node(&self, space: SpaceId, path: &str) -> Result<Node, Error> {
         self.sync
             .space_by_id(space)
@@ -425,6 +443,21 @@ impl BrowserClient {
                     .get_by_id(id, range)
                     .await?;
                 Ok(json!(host::read_to(stream, &payload).await?))
+            }
+            #[cfg(feature = "sqlite")]
+            Sql { space, action } => {
+                let action = serde_json::from_value(action)
+                    .map_err(|_| Error::InvalidArgument("Invalid SQLite request".into()))?;
+                self.databases
+                    .dispatch(s.space_by_id(space).await?, action, payload)
+                    .await
+            }
+            #[cfg(not(feature = "sqlite"))]
+            Sql { space, action } => {
+                let _ = (space, action);
+                Err(Error::InvalidArgument(
+                    "This Sync build has SQLite disabled. Rebuild with SYNC_WASM_SQLITE=1.".into(),
+                ))
             }
             Blobs { space } => {
                 let entries = s.space_by_id(space).await?.blobs().list().await?;

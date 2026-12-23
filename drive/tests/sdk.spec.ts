@@ -198,3 +198,77 @@ test("a dedicated worker handles batches and reads when tab sharing is unavailab
     expect(received).toEqual({total: 10, pieces: ["again", "again"], counts: [5, 10]});
   } finally { await cleanup(); }
 });
+
+test("an application database syncs complete BLOBs and reconciles offline SQL changes", async ({devices}) => {
+  const {page, peer} = devices;
+  const {link, cleanup, reopen} = await openDevices(page, peer);
+  try {
+    const sent = link.up.bytes;
+    const expected = await page.evaluate(async () => {
+      const app = window.example;
+      await app.loadLibrary(true);
+      const bytes = new Uint8Array(5_000_000);
+      for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536));
+      await app.db.execute("INSERT INTO tracks VALUES (?,?,0,?),(?,?,0,?)", [
+        1, "first", bytes.subarray(0, bytes.length / 2),
+        9007199254740993n, "second", bytes.subarray(bytes.length / 2),
+      ]);
+      await app.sync.flush();
+      return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))];
+    });
+    expect(link.up.bytes - sent).toBeGreaterThanOrEqual(5_000_000);
+    await expect.poll(() => peer.evaluate(async () => {
+      const {space, sync} = window.example;
+      await sync.flush();
+      return (await space.sqlite.catalogue()).map(d => d.name);
+    })).toContain("library");
+    expect(await peer.evaluate(() => window.example.loadLibrary())).toBe(2);
+    const actual = await peer.evaluate(async () => {
+      const {db} = window.example;
+      const {rows} = await db.query("SELECT id, cover FROM tracks ORDER BY id");
+      const data = new Uint8Array(5_000_000);
+      for (const [i, [id, bytes]] of rows.entries()) {
+        if (id !== [1, 9007199254740993n][i] || !(bytes instanceof Uint8Array) || bytes.length !== 2_500_000)
+          throw new Error("Incorrect SQLite result");
+        data.set(bytes, i * bytes.length);
+      }
+      return [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))];
+    });
+    expect(actual).toEqual(expected);
+    link.online(false);
+    for (const [i, tab] of [page, peer].entries()) {
+      const local = await tab.evaluate(async n => {
+        const {db} = window.example;
+        await db.execute("UPDATE tracks SET plays = plays + ? WHERE id = 1", [n]);
+        return (await db.query("SELECT plays FROM tracks WHERE id = 1")).rows[0][0];
+      }, i + 2);
+      expect(local).toBe(i + 2);
+    }
+    link.online(true);
+    for (const tab of [page, peer]) await tab.evaluate(() => window.example.sync.flush());
+    for (const tab of [page, peer]) {
+      await expect.poll(() => tab.evaluate(async () => {
+        const {db, sync} = window.example;
+        await sync.flush();
+        const {conflictCount, pending} = await db.refresh();
+        const {rows} = await db.query("SELECT plays FROM tracks WHERE id = 1");
+        return {conflictCount, pending, plays: rows[0][0]};
+      }), {timeout: 30_000}).toEqual({conflictCount: 0, pending: 0, plays: 5});
+    }
+    await reopen(peer);
+    const check = await peer.evaluate(async () => {
+      const app = window.example;
+      await app.loadLibrary();
+      const {db} = app;
+      const result = await db.query("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<350) SELECT x FROM n");
+      const data = await db.export();
+      const descriptor = await app.space.sqlite.inspect(data);
+      const plays = (await db.query("SELECT plays FROM tracks WHERE id = 1")).rows[0][0];
+      const blocked = await db.query("DELETE FROM tracks").then(() => false, () => true);
+      await db.close();
+      return {last: result.rows[349]?.[0], plays, blocked, full: data.size >= 5_000_000,
+        table: descriptor.schema.ddl.includes("tracks")};
+    });
+    expect(check).toEqual({last: 350, plays: 5, blocked: true, full: true, table: true});
+  } finally { await cleanup(); }
+});

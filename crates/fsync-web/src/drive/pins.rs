@@ -1,18 +1,10 @@
 //! Local, device-only selections for the Drive worker.
-use fsync_client::{Error, NodeInfo, PinInfo, PinState, SpaceId};
+use fsync_client::{Error, NodeInfo, PinInfo, SpaceId};
 use serde_json::{Value, json};
 
 use super::Drive;
 
-pub(super) fn state(s: PinState) -> &'static str {
-    match s {
-        PinState::Ready => "ready",
-        PinState::Refreshing => "refreshing",
-        PinState::StorageFull => "storageFull",
-        PinState::TooLarge => "tooLarge",
-        PinState::Unavailable => "unavailable",
-    }
-}
+pub(super) use crate::session::pin_state as state;
 
 pub(super) fn summary(p: PinInfo) -> Value {
     json!({"space":p.space, "node":p.node, "files":p.files, "documents":p.documents, "bytes":p.bytes,
