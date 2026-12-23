@@ -1,7 +1,11 @@
 //! A single ordered path from host input to durable ciphertext. Reading,
 //! scanning, disk flushes and network requests have separate bounded queues.
 //! Only a completed disk write can supply data to early upload.
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use fsync_chunk::{Content, ObjectWriter, SealedChunk};
 use fsync_crypto::secret::{DedupKey, FileKey};
@@ -20,15 +24,24 @@ use crate::{Error, LocalFuture, PutSource};
 #[derive(Default)]
 pub(crate) struct Staging {
     users: Rc<RefCell<HashMap<ChunkId, usize>>>,
+    abandoned: Rc<RefCell<HashSet<ChunkId>>>,
     deleting: futures::lock::Mutex<()>,
 }
 
 pub(crate) struct Hold {
     users: Rc<RefCell<HashMap<ChunkId, usize>>>,
     ids: Vec<ChunkId>,
+    abandoned: Option<Rc<RefCell<HashSet<ChunkId>>>>,
+    file: Option<Rc<streaming::File>>,
 }
 
 impl Hold {
+    /// The outbox now owns these containers, including after a restart.
+    pub(super) fn committed(&mut self) {
+        self.abandoned = None;
+        self.file = None;
+    }
+
     fn add(&mut self, id: ChunkId) {
         *self.users.borrow_mut().entry(id).or_default() += 1;
         self.ids.push(id);
@@ -37,12 +50,19 @@ impl Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            file.cancel();
+        }
+        let mut abandoned = self.abandoned.as_ref().map(|ids| ids.borrow_mut());
         let mut users = self.users.borrow_mut();
         for id in &self.ids {
             if let Some(n) = users.get_mut(id) {
                 *n -= 1;
                 if *n == 0 {
                     users.remove(id);
+                    if let Some(ids) = &mut abandoned {
+                        ids.insert(*id);
+                    }
                 }
             }
         }
@@ -73,6 +93,28 @@ pub(crate) async fn release_pending(inner: &Inner, mut ids: Vec<ChunkId>) -> Res
     Ok(())
 }
 
+/// Drop cannot await storage. Revisit abandoned groups after cancellation
+/// and before the next write or sync, even without a running network loop.
+/// If collection itself fails or is cancelled, keep the candidates for retry.
+pub(crate) async fn reap(inner: &Inner) -> Result<(), Error> {
+    struct Retry<'a>(&'a RefCell<HashSet<ChunkId>>, HashSet<ChunkId>);
+    impl Drop for Retry<'_> {
+        fn drop(&mut self) {
+            if !self.1.is_empty() {
+                self.0.borrow_mut().extend(self.1.drain());
+            }
+        }
+    }
+    let pending = &inner.staging.abandoned;
+    if pending.borrow().is_empty() {
+        return Ok(());
+    }
+    let mut batch = Retry(pending, pending.take());
+    release_pending(inner, batch.1.iter().copied().collect()).await?;
+    batch.1.clear();
+    Ok(())
+}
+
 /// C-10.1 step 3: a fresh FK, the selected DK's `SpaceChunking`, the source streamed through
 /// `ObjectWriter` with every sealed container written as a `Pending` blob.
 pub(crate) async fn chunk_source(
@@ -94,58 +136,66 @@ pub(super) async fn chunk_stream(
     stream: Option<streaming::Stream>,
     tails: Option<&mut PendingTails>,
 ) -> Result<Chunked, Error> {
-    let mut sink = ChunkSink::new(inner, cell, dk, stream)?;
-    let data = match &inner.host.workers {
-        Some(workers) => workers.prepare(data),
-        None => data,
-    };
-    match data {
-        PutSource::Bytes(b) => sink.write(&b).await?,
-        PutSource::Scanned(mut source) => {
-            let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
-            let mut pipeline = sink.w.pipeline(source.sealer());
-            let mut rest = loop {
-                let block = source.next_block(first.take().as_deref()).await?;
-                let Some(cuts) = block
-                    .candidates
-                    .as_deref()
-                    .filter(|_| !block.bytes.is_empty())
-                else {
+    reap(inner).await?;
+    let result = async {
+        let mut sink = ChunkSink::new(inner, cell, dk, stream)?;
+        let data = match &inner.host.workers {
+            Some(workers) => workers.prepare(data),
+            None => data,
+        };
+        match data {
+            PutSource::Bytes(b) => sink.write(&b).await?,
+            PutSource::Scanned(mut source) => {
+                let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
+                let mut pipeline = sink.w.pipeline(source.sealer());
+                let mut rest = loop {
+                    let block = source.next_block(first.take().as_deref()).await?;
+                    let Some(cuts) = block
+                        .candidates
+                        .as_deref()
+                        .filter(|_| !block.bytes.is_empty())
+                    else {
+                        sink.pending
+                            .push(pipeline.flush().await.map_err(chunk_err)?)
+                            .await?;
+                        break block.bytes;
+                    };
                     sink.pending
-                        .push(pipeline.flush().await.map_err(chunk_err)?)
+                        .push(pipeline.push(&block.bytes, cuts).await.map_err(chunk_err)?)
                         .await?;
-                    break block.bytes;
+                    inner.transfers.prepared(block.bytes.len());
                 };
-                sink.pending
-                    .push(pipeline.push(&block.bytes, cuts).await.map_err(chunk_err)?)
-                    .await?;
-                inner.transfers.prepared(block.bytes.len());
-            };
-            // A helper can stop between any two blocks. Flush its earlier
-            // seals before switching to the same writer's serial state.
-            drop(pipeline);
-            while !rest.is_empty() {
-                sink.write(&rest).await?;
-                rest = source.next_block(None).await?.bytes;
-            }
-        }
-        PutSource::Reader(mut reader) => {
-            let mut buf = vec![0u8; fsync_chunk::chunker::SCAN_BLOCK];
-            loop {
-                let n = reader.read(&mut buf).await?;
-                if n == 0 {
-                    break;
+                // A helper can stop between any two blocks. Flush its earlier
+                // seals before switching to the same writer's serial state.
+                drop(pipeline);
+                while !rest.is_empty() {
+                    sink.write(&rest).await?;
+                    rest = source.next_block(None).await?.bytes;
                 }
-                let block = buf.get(..n).ok_or_else(|| {
-                    Error::InvalidArgument(
-                        "byte source returned more than the requested size".into(),
-                    )
-                })?;
-                sink.write(block).await?;
+            }
+            PutSource::Reader(mut reader) => {
+                let mut buf = vec![0u8; fsync_chunk::chunker::SCAN_BLOCK];
+                loop {
+                    let n = reader.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    let block = buf.get(..n).ok_or_else(|| {
+                        Error::InvalidArgument(
+                            "byte source returned more than the requested size".into(),
+                        )
+                    })?;
+                    sink.write(block).await?;
+                }
             }
         }
+        sink.finish(media_type, tails).await
     }
-    sink.finish(media_type, tails).await
+    .await;
+    if result.is_err() {
+        let _ = reap(inner).await;
+    }
+    result
 }
 
 type Write<'a> = LocalFuture<'a, Result<Vec<SealedChunk>, Error>>;
@@ -175,6 +225,8 @@ impl<'a> PendingWrites<'a> {
             inner,
             hold: Hold {
                 users: inner.staging.users.clone(),
+                abandoned: Some(inner.staging.abandoned.clone()),
+                file: stream.as_ref().map(streaming::Stream::file),
                 ids: Vec::new(),
             },
             // Send the first throughput probe without waiting for a full group.

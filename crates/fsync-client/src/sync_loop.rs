@@ -470,6 +470,7 @@ struct FlushPass {
 }
 
 async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<FlushPass, Error> {
+    crate::objects::reap(inner).await?;
     let mut pass = FlushPass::default();
     let spaces: BTreeSet<SpaceId> = inner
         .db
@@ -525,6 +526,7 @@ async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<
 /// `Sync::flush` (C-3.1): drives catch-up and the outbox until every followed space is
 /// caught up with the position read at call time and the outbox is empty or blocked.
 pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
+    crate::objects::reap(inner).await?;
     if inner.ready_identity().is_err() {
         return Ok(());
     }

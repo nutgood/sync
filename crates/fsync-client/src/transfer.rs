@@ -138,17 +138,24 @@ impl Transfer {
         }
         state.progress.borrow_mut().phase = Active;
         let _guard = Running(state);
-        futures::pin_mut!(work);
-        let result = poll_fn(|cx| {
-            if state.stop.get() {
-                return Poll::Ready(Err(HostError::Cancelled.into()));
-            }
-            state.wake.replace(Some(cx.waker().clone()));
-            let slot = &inner.transfers.active;
-            let _restore = Restore(slot, slot.replace(Some(state.clone())));
-            work.as_mut().poll(cx)
-        })
-        .await;
+        let result = {
+            futures::pin_mut!(work);
+            poll_fn(|cx| {
+                if state.stop.get() {
+                    return Poll::Ready(Err(HostError::Cancelled.into()));
+                }
+                state.wake.replace(Some(cx.waker().clone()));
+                let slot = &inner.transfers.active;
+                let _restore = Restore(slot, slot.replace(Some(state.clone())));
+                work.as_mut().poll(cx)
+            })
+            .await
+        };
+        // The work future and its staging holds have been dropped. Do not
+        // hide the original operation error behind a temporary storage error.
+        if result.is_err() {
+            let _ = crate::objects::reap(&inner).await;
+        }
         let mut p = state.progress.borrow_mut();
         if matches!(p.phase, Active | Committing) {
             p.phase = match &result {

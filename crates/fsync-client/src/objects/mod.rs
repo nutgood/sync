@@ -14,7 +14,7 @@ pub(crate) mod streaming;
 pub(crate) mod upload;
 
 use staging::{ChunkSink, chunk_stream};
-pub(crate) use staging::{PendingTails, Staging, chunk_source, release_pending};
+pub(crate) use staging::{PendingTails, Staging, chunk_source, reap, release_pending};
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -592,6 +592,9 @@ impl Stage {
             },
         )
         .await?;
+        for mut hold in self.holds {
+            hold.committed();
+        }
         // C-11.2 without a rebuild per write: the stage's fork already holds the layer plus
         // this intent at the next provisional position, so it becomes the layer, unless the
         // layer changed since the stage forked it (only `enqueue`'s own invalidation may
@@ -680,7 +683,7 @@ pub(crate) async fn rechunk(
     }
     let new = sink.finish(media_type, None).await?;
     drop(old.hold);
-    release_pending(inner, old.order.into_iter().map(|c| c.0).collect()).await?;
+    reap(inner).await?;
     Ok(new)
 }
 

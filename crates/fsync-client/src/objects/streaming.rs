@@ -72,11 +72,34 @@ impl Phase {
     }
 }
 
-struct File {
+pub(super) struct File {
     space: SpaceId,
     epoch: u32,
     locality: [u8; 32],
     phase: Cell<Phase>,
+    abort: RefCell<Option<oneshot::Sender<()>>>,
+    stopped: Shared<oneshot::Receiver<()>>,
+}
+
+impl File {
+    fn new(space: SpaceId, epoch: u32, locality: [u8; 32]) -> Self {
+        let (abort, stopped) = oneshot::channel();
+        Self {
+            space,
+            epoch,
+            locality,
+            phase: Cell::new(Phase::First),
+            abort: RefCell::new(Some(abort)),
+            stopped: stopped.shared(),
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.phase.set(Phase::Failed);
+        if let Some(tx) = self.abort.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 struct Group {
@@ -212,12 +235,7 @@ impl Start {
     pub(super) fn begin(self, cell: &SpaceCell, epoch: u32, locality: [u8; 32]) -> Stream {
         Stream {
             skip: self.0,
-            file: Rc::new(File {
-                space: cell.id,
-                epoch,
-                locality,
-                phase: Cell::new(Phase::First),
-            }),
+            file: Rc::new(File::new(cell.id, epoch, locality)),
             chunks: Vec::new(),
             bytes: 0,
         }
@@ -225,6 +243,10 @@ impl Start {
 }
 
 impl Stream {
+    pub(super) fn file(&self) -> Rc<File> {
+        self.file.clone()
+    }
+
     pub(super) fn push(&mut self, inner: &Inner, chunk: SealedChunk) {
         self.skip = self.skip.saturating_sub(chunk.container.len() as u64);
         if self.skip > 0 {
@@ -317,7 +339,14 @@ pub(crate) async fn run(inner: &Inner) {
     inner.streaming.limit.set(limit);
     *inner.streaming.sender.borrow_mut() = Some(tx);
     rx.for_each_concurrent(limit, |group| async move {
-        if send(inner, &group).await.is_err() {
+        // Dropping the send future also drops the host request. A cancelled
+        // input must not occupy the link or hold back the next upload.
+        if let futures::future::Either::Right((Err(_), _)) = futures::future::select(
+            group.file.stopped.clone(),
+            std::pin::pin!(send(inner, &group)),
+        )
+        .await
+        {
             group.file.phase.set(Phase::Failed);
         }
         let _ = group.done.send(());
@@ -398,15 +427,11 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         queue.limit.set(1);
         *queue.sender.borrow_mut() = Some(tx);
-        let file = Rc::new(File {
-            space: space.id(),
-            epoch: 0,
-            locality: [1; 32],
-            phase: Cell::new(Phase::Ready(Pace {
-                width: 4,
-                bytes: GROUP_BYTES,
-            })),
-        });
+        let file = Rc::new(File::new(space.id(), 0, [1; 32]));
+        file.phase.set(Phase::Ready(Pace {
+            width: 4,
+            bytes: GROUP_BYTES,
+        }));
         queue.offer(&file, Vec::new());
         let first = block_on(rx.next()).unwrap();
         assert!(
@@ -592,6 +617,71 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_stalled_write_stops_queued_network_requests() {
+        let (srv, sync, space) = setup("abandoned@example.org");
+        sync.inner.set_online(true);
+        let before = srv.state.borrow().chunks.len();
+        let mut worker = Box::pin(run(&sync.inner));
+        assert!(worker.as_mut().now_or_never().is_none());
+        let (_end, rx) = oneshot::channel();
+        let input = Paused {
+            bytes: data(33, 8 << 20),
+            offset: 0,
+            end: rx,
+        };
+        let root = block_on(space.node("/")).unwrap().unwrap();
+        let mut write = Box::pin(root.create_file_streaming(
+            "abandoned",
+            PutSource::reader(input),
+            Default::default(),
+        ));
+        assert!(write.as_mut().now_or_never().is_none());
+        assert!(!sync.inner.streaming.receipts.borrow().is_empty());
+        drop(write);
+        assert!(worker.as_mut().now_or_never().is_none());
+        block_on(sync.flush()).unwrap();
+        assert_eq!(before, srv.state.borrow().chunks.len());
+        assert!(
+            block_on(sync.inner.db.blob_list(crate::BlobKind::Pending))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(block_on(space.pending()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelled_upload_reclaims_its_disk_space_before_returning() {
+        let (_, sync, space) = setup("abort@example.org");
+        let pending = || {
+            let mut chunks = block_on(sync.inner.db.blob_list(crate::BlobKind::Pending)).unwrap();
+            chunks.sort();
+            chunks
+        };
+        let shared = data(71, 9 << 20);
+        let keep = block_on(space.put("/keep", shared.clone().into(), Default::default())).unwrap();
+        let durable = pending();
+        let (_end, rx) = oneshot::channel();
+        let input = Paused {
+            bytes: [shared.clone(), data(72, 13 << 20)].concat(),
+            offset: 0,
+            end: rx,
+        };
+        let job = sync.transfer();
+        let mut write =
+            Box::pin(job.run(space.put("/abort", PutSource::reader(input), Default::default())));
+        assert!(write.as_mut().now_or_never().is_none());
+        assert!(pending().len() > durable.len());
+        assert!(job.cancel());
+        assert!(matches!(
+            block_on(write),
+            Err(crate::Error::Host(HostError::Cancelled))
+        ));
+        assert!(pending() == durable, "cancel left staged files on disk");
+        assert_eq!(block_on(keep.read_all()).unwrap().len(), shared.len());
+        assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+    }
+
+    #[test]
     fn interrupted_input_never_publishes_or_registers_a_manifest() {
         let (srv, sync, space) = setup("stream@example.org");
         sync.inner.set_online(true);
@@ -634,6 +724,11 @@ mod tests {
         assert!(block_on(write).is_err());
         assert!(block_on(space.pending()).unwrap().is_empty());
         assert!(block_on(space.node("/test")).unwrap().is_none());
+        assert!(
+            block_on(sync.inner.db.blob_list(crate::BlobKind::Pending))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
