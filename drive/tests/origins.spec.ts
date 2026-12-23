@@ -5,7 +5,7 @@ import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { button, field, add, bytes, createLink, edit, heading, open, screenshot, sync } from "./actions";
-import { expect, finishSetup, Instance, password, register, test } from "./fixtures";
+import { expect, finishSetup, Instance, register, test } from "./fixtures";
 import { loopbackPort } from "./ports";
 import { Provider } from "./oidc-provider";
 
@@ -158,11 +158,8 @@ test("operator and Drive OIDC callbacks return to their own origins", async ({ p
   try {
     await page.goto(server.setup);
     await button(page, "Continue with Northwind").click();
-    await expect(heading(page, "Protect this browser")).toBeVisible();
+    await expect(heading(page, "Save your recovery key")).toBeVisible();
     expect(provider.lastAuthorization!.get("redirect_uri")).toBe(app + "/drive/oidc/callback");
-    await field(page, "Browser password").fill(password);
-    await field(page, "Confirm browser password").fill(password);
-    await button(page, "Continue").click();
     await finishSetup(page);
     await page.goto(api + "/admin/");
     await expect(page.getByRole("link", { name: "Open Drive" })).toHaveAttribute("href", app);

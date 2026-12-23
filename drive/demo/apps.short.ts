@@ -1,5 +1,5 @@
 // Two real Rust CLI replicas use one user and separate public OIDC clients.
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
@@ -50,10 +50,6 @@ test("Drive, two native OIDC clients and a per-user namespace directory", async 
     await tap(owner, "Continue with Dex");
     await login(owner);
     await submit(owner);
-    const local = randomUUID();
-    for (const label of ["Browser password", "Confirm browser password"])
-      await field(owner, label).fill(local);
-    await tap(owner, "Continue");
     await finishSetup(owner);
     await add(owner, "Travel budget.txt", "A file in the Drive namespace.");
     await sync(owner);

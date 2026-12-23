@@ -6,7 +6,7 @@ export interface LoginOptions {
   oidc:{name:string; issuer:string; syncClients:number; registration:"invite"|"open"}|null;
 }
 export interface ServerConfig extends LoginOptions {salt:string}
-type Pending = {state:string; browser:string; channel?:string};
+type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean};
 type Result = {grant:OidcGrant} | {error:string};
 const storageKey="drive.oidc.pending";
 
@@ -24,7 +24,7 @@ async function request<T>(path:string,data?:unknown) {
 
 export function configuration() { return request<ServerConfig>("config"); }
 
-export async function redirectToProvider(invite?:string,channel?:string) {
+export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false) {
   const {url,state,browser}=await request<Pending & {url:string}>("oidc/start",{invite:invite||undefined});
   const target=new URL(url);
   if (!["http:","https:"].includes(target.protocol) || !state || target.searchParams.get("state")!==state) {
@@ -32,7 +32,7 @@ export async function redirectToProvider(invite?:string,channel?:string) {
   }
   // The binding lives only across this one navigation. Do not store an
   // invitation, join URL, provider token, password or Drive login grant.
-  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel}));
+  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel,requestPassword}));
   location.replace(target.href);
 }
 
@@ -54,7 +54,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
   const saved=sessionStorage.getItem(storageKey);
   sessionStorage.removeItem(storageKey);
   if (!saved) throw new Error("This sign-in has expired. Start again in the same tab.");
-  const {state,browser,channel}:Pending=JSON.parse(saved);
+  const {state,browser,channel,requestPassword}:Pending=JSON.parse(saved);
   try {
     if (params.getAll("state").length!==1 || params.get("state")!==state || params.getAll("iss").length>1) {
       throw new Error("This response doesn’t match your sign-in. Please start again.");
@@ -64,6 +64,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
     }
     const grant=await request<OidcGrant>("oidc/finish",{code:params.get("code"),state,browser,iss:params.get("iss")});
     grant.expires=Date.now()+grant.lifetime-5000;
+    grant.requestPassword=requestPassword===true;
     if (!channel) return grant;
     deliver(channel,{grant});
     return null;

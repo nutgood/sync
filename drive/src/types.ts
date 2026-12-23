@@ -155,8 +155,9 @@ type WithInvite = { space: Id; invite: Id };
 type None = Record<never, never>;
 export type OidcGrant = {
   token:string; lifetime:number; expires:number; replica:string; provider:string; username:string; emailUnverified?:boolean;
+  requestPassword?:boolean;
 };
-export type Login = { username: string; password: string; invite?: string; label: string; oidc?:OidcGrant };
+export type Login = { username: string; password: string; invite?: string; label: string; oidc?:OidcGrant; protection?:import("./store").Protection };
 type ShareURL = { space: Id; url: string };
 export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
 export type CallMap = {

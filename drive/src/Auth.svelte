@@ -2,7 +2,7 @@
   import { numberedGroups, recoveryFile, restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
   import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, redirectToProvider, type ServerConfig } from "./oidc";
-  import { hasBrowserPassword } from "./store";
+  import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Download, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
   import AuthFrame from "./ui/AuthFrame.svelte";
   import RemovedDevice from "./RemovedDevice.svelte";
@@ -23,7 +23,10 @@
   let options=$state.raw<ServerConfig>();
   let provider=$derived(options?.oidc);
   let oidc=$state.raw<OidcGrant>();
-  let known=$state(false);
+  let protection=$state<BrowserLock>("new");
+  let extra=$state(false);
+  const known=$derived(protection==="password" || protection==="legacy");
+  const prompt=$derived(known || extra);
   let repeat=$state("");
   let loading=$state(true);
   let returned=$state(false);
@@ -58,10 +61,16 @@
     }
   });
   async function prepare(grant:OidcGrant) {
-    known=await hasBrowserPassword(options!.salt,grant.replica);
+    try { protection=await browserLock(options!.salt,grant.replica); }
+    catch(e) { discardGrant(grant); throw e; }
+    extra=protection==="password" || grant.requestPassword===true;
     invite=retryInvite=repeat=password="";
     username=grant.username;
     oidc=grant;
+    if (!prompt) {
+      busy=false;
+      await action("login");
+    }
   }
   async function load(url:URL|null) {
     error="";
@@ -87,9 +96,9 @@
     try {
       if (join) {
         popup=new AbortController();
-        await prepare(await connectInWindow(popup.signal));
+        await prepare({...await connectInWindow(popup.signal),requestPassword:extra});
       } else {
-        await redirectToProvider(invite);
+        await redirectToProvider(invite,undefined,extra);
       }
     } catch(e) {error=message(e);}
     finally {popup=undefined;busy=false;}
@@ -102,6 +111,8 @@
     phase = undefined;
     if (oidc) {discardGrant(oidc);oidc=undefined;username="";}
     key = repeat = password = error = "";
+    protection="new";
+    extra=false;
     recovering = busy = check = handingOff = false;
   }
 
@@ -151,6 +162,7 @@
         }) : undefined;
         result = await b.call("login",{
           username:username.trim().toLowerCase(),password,oidc,invite:submitted || undefined,
+          protection:oidc ? (extra ? "password":"automatic") : undefined,
           label:label.trim() || browser + (mobile ? " on mobile" : " on desktop"),
         }).finally(off);
         retryInvite = "";
@@ -171,7 +183,7 @@
       } else if (op==="login" && oidc) {
         client?.stop(); client=null;
         password=repeat="";
-        known=await hasBrowserPassword(options!.salt,oidc.replica).catch(()=>known);
+        protection=await browserLock(options!.salt,oidc.replica).catch(()=>protection);
       } else if (op !== "recover") back();
       error = message(err);
     } finally {
@@ -279,18 +291,39 @@
     {/if}
   {:else if phase?.phase === "ready"}
     <p class="inline"><Spinner/>Verifying your drive…</p>
+  {:else if oidc && !prompt}
+    <div class="symbol"><ShieldCheck/></div>
+    <h1>Opening Drive</h1>
+    <p>Signed in as <strong><bdi>{oidc.username}</bdi></strong> through <bdi>{oidc.provider}</bdi>.</p>
+    {#if busy}
+      <p class="inline"><Spinner/>Unlocking this browser…</p>
+    {:else}
+      {@render feedback()}
+      <Button class="primary wide" onclick={()=>void action("login")}>Try again</Button>
+      {#if protection==="new"}
+        <button class="text-button" type="button" onclick={()=>{extra=true;error="";}}>Use a browser password</button>
+      {/if}
+      {@render goBack()}
+    {/if}
   {:else if oidc}
     <div class="symbol"><ShieldCheck/></div>
     <h1>{known?"Unlock this browser":"Protect this browser"}</h1>
     <p>Signed in as <strong><bdi>{oidc.username}</bdi></strong>{oidc.emailUnverified?" (unverified email)":""} through <bdi>{oidc.provider}</bdi>.</p>
-    <p>{known?"Enter the browser password you chose on this device.":"Choose a password for the encrypted copy on this browser. Use a different password from your sign-in provider."} It stays on this device.</p>
+    <p>{known ? "Enter the password for the encrypted copy on this browser." : "Choose a separate password for this browser. You’ll need it after signing in with your provider."} It stays on this device.</p>
     <form onsubmit={e=>{e.preventDefault();void action("login");}}>
       <label>Browser password
         <input type="password" required minlength={known?1:12} maxlength={256} id="browser-password"
           autocomplete={known?"current-password":"new-password"} bind:value={password}
           placeholder={known?"Browser password":"At least 12 characters"}/>
       </label>
-      {#if !known}
+      {#if known}
+        <label class="protection">
+          <input type="checkbox" disabled={busy} bind:checked={extra}/>
+          <span>Keep requiring a browser password
+            <small>{extra ? "You’ll enter it each time you sign in here." : "After this unlock, provider sign-in alone will unlock Drive on this browser. Only use this on a trusted device."}</small>
+          </span>
+        </label>
+      {:else}
         <label>Confirm browser password
           <input type="password" required minlength={12} maxlength={256} autocomplete="new-password" bind:value={repeat}/>
         </label>
@@ -321,12 +354,18 @@
     <h1>{setup ? "Create your drive" : "Sign in to Drive"}</h1>
     <p>{join ? "Sign in to the account invited to this shared item." : setup ?
       provider?"Use your sign-in provider"+(options.local?" or choose a local username and password.":".") :
-      "Choose a username and password for this server." : "Use your account on this server to access your files."}</p>
+      "Choose a username and password for this server." : provider && !options.local ? "Use your "+provider.name+" account to access your files." : "Use your account on this server to access your files."}</p>
     {#if notice && !error}<div class="notice">{notice}</div>{/if}
     {#if provider}
       <Button class={options.local?"wide":"primary wide"} icon={ShieldCheck} disabled={busy} onclick={startProvider}>
         Continue with {provider.name}
       </Button>
+      <label class="protection">
+        <input type="checkbox" disabled={busy} bind:checked={extra}/>
+        <span>Require a browser password
+          <small>{extra?"Adds a separate password on this device.":"Drive remembers a key here. Add a password if you share this browser."}</small>
+        </span>
+      </label>
       {#if options.local}<div class="login-divider">or use a local account</div>{:else}{@render feedback()}{/if}
     {/if}
     {#if options.local}
@@ -364,6 +403,9 @@
 </AuthFrame>
 
 <style>
+  .protection { display:flex; flex-direction:row; gap:10px; align-items:start; line-height:1.4; cursor:pointer; font-size:14px; font-weight:550 }
+  .protection input { width:16px; height:16px; margin:2px 0; flex:none; accent-color:var(--blue) }
+  .protection small { display:block; font-weight:400; font-size:12px; line-height:1.5; color:var(--muted); margin-top:3px }
   .login-divider { display:flex; gap:12px; align-items:center; color:var(--muted); font-size:12px }
   .login-divider::before,.login-divider::after { content:""; flex:1; height:1px; background:var(--line) }
 </style>

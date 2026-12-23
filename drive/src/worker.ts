@@ -69,18 +69,19 @@ async function signIn(input: Login) {
   const username = oidc?.replica ?? input.username;
   const { salt } = await auth("config");
   if (typeof salt !== "string" || !/^[0-9a-f]{64}$/.test(salt)) throw new Error("Invalid host configuration.");
-  const password = await passwordKey(input.password);
+  const password = !oidc || input.password ? await passwordKey(input.password) : undefined;
   input.password = "";
   if (oidc && (oidc.expires<=Date.now() || !/^oidc:[a-f0-9]{64}$/.test(username))) {
     throw new Error("Your sign-in has expired. Sign in again with your provider.");
   }
   const { token, lifetime } = oidc ?? await auth("login", {
-    username, credential: await credential(password,salt,username), invite,
+    username, credential: await credential(password!,salt,username), invite,
   });
   identity = { username, salt };
   loginToken = { value: token, expires: oidc?.expires ?? (Date.now() + lifetime - 5000) };
   if (invite) event({ type: "registered" });
-  db = await Replica.open(password,salt,username,raw=>prepareReload({
+  const unlock = oidc ? { mode:input.protection ?? "automatic", password } : password!;
+  db = await Replica.open(unlock,salt,username,raw=>prepareReload({
     username,salt,label,display:oidc?.username??username,provider:oidc?.provider,emailUnverified:oidc?.emailUnverified,
     unlock:Array.from(raw), token:loginToken,
   }));

@@ -161,9 +161,10 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
     await login(
       1,
       "Choose an identity",
-      "Open the invitation on a new device. Local accounts are available here, alongside sign-in through this host’s configured OpenID provider.",
+      "Sign in through the host’s OpenID provider. Alex opts into an extra browser password for this shared computer.",
       owner,
       async () => {
+        await owner.getByRole("checkbox", { name: /Require a browser password/ }).check();
         await point(button(owner, "Continue with Dex"));
         await wait(760);
         await tap(owner, "Continue with Dex");

@@ -1,3 +1,5 @@
+import { syncOrigin } from "./endpoint";
+
 // The Rust host uses lowercase hex(table byte || key). A hex range has exactly
 // the same order as its byte range. All values are sealed. Two tables also have
 // user-controlled names in their keys, so keep their sorted keys in memory only.
@@ -106,10 +108,67 @@ async function databaseName(instance:string,user:string) {
   return "drive-v1-" + hex(new Uint8Array(id));
 }
 
-export async function hasBrowserPassword(instance:string,user:string) {
+// A signed-in OIDC user may authorize this browser to unlock its local
+// replica automatically. The random data key is never sent to the provider.
+// Only the wrapping method changes when switching to or from a password.
+export type Protection = "automatic" | "password";
+export type BrowserLock = Protection | "new" | "legacy";
+type Envelope = {version:1; box:Bytes} & (
+  {mode:"automatic"; key:CryptoKey} | {mode:"password"}
+);
+export type ProviderUnlock = {mode:Protection; password?: CryptoKey};
+
+const damaged = () => new Error("This browser’s unlock data is incomplete. Keep its data and use another browser to recover.");
+const wrong = () => new Error("Couldn’t unlock this browser. Check your browser password. You can also recover on a different browser with your recovery key.");
+
+function lockType(envelope:Envelope|undefined,check:Bytes|undefined):BrowserLock {
+  if (envelope===undefined) return check===undefined?"new":"legacy";
+  if (!check || envelope?.version!==1 || !(envelope.box instanceof Uint8Array)) throw damaged();
+  if (envelope.mode==="automatic" && envelope.key instanceof CryptoKey &&
+      !envelope.key.extractable && envelope.key.type==="secret" && envelope.key.algorithm.name==="AES-GCM") return "automatic";
+  if (envelope.mode==="password") return "password";
+  throw damaged();
+}
+
+export async function browserLock(instance:string,user:string) {
   const db=await openDatabase(await databaseName(instance,user));
-  try { return !!await read<Bytes>(db,"salt","unlock"); }
-  finally { db.close(); }
+  try {
+    return lockType(await read<Envelope>(db,"salt","protection"),await read<Bytes>(db,"salt","unlock"));
+  } finally { db.close(); }
+}
+
+type Device = {instance:string; user:string; salt:string};
+const wrapContext = (d:Device) => JSON.stringify(["drive-unlock-v1",location.origin,syncOrigin,d.instance,d.user,d.salt]);
+
+async function passwordWrap(password: CryptoKey | undefined, d:Device) {
+  if (!password) throw wrong();
+  return crypto.subtle.deriveKey(derivation("local-wrap",d.instance,d.user,d.salt),
+    password,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+}
+
+async function providerKey(d:Device, source:ProviderUnlock, envelope:Envelope|undefined, check:Bytes|undefined) {
+  const mode=lockType(envelope,check);
+  if (mode==="new") return crypto.getRandomValues(new Uint8Array(32));
+  if (!envelope) {
+    // Releases before local envelopes derived the data key from the password.
+    if (!source.password) throw wrong();
+    return new Uint8Array(await crypto.subtle.deriveBits(derivation("device",d.instance,d.user,d.salt),source.password,256));
+  }
+  const key=envelope.mode==="automatic"?envelope.key:await passwordWrap(source.password,d);
+  try {
+    const raw=await unseal(key,wrapContext(d),envelope.box);
+    if (raw.length!==32) { raw.fill(0); throw damaged(); }
+    return raw;
+  } catch { throw envelope.mode==="password"?wrong():damaged(); }
+}
+
+async function protect(d:Device, raw:Bytes, source:ProviderUnlock):Promise<Envelope> {
+  if (source.mode==="password") {
+    const key=await passwordWrap(source.password,d);
+    return {mode:"password",version:1,box:await seal(key,wrapContext(d),raw)};
+  }
+  const key=await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  return {mode:"automatic",version:1,key,box:await seal(key,wrapContext(d),raw)};
 }
 
 export class Replica {
@@ -118,59 +177,67 @@ export class Replica {
 
   private constructor(private db: IDBDatabase, private key: CryptoKey) {}
 
-  static async open(source: CryptoKey | Bytes, instance: string, user: string,
-    onUnlock: (raw:Bytes)=>Promise<void>) {
+  static async open(source:CryptoKey|Bytes|ProviderUnlock, instance:string, user:string,
+    onUnlock:(raw:Bytes)=>Promise<void>) {
     const name = await databaseName(instance,user);
     await exclusive(name);
     const db = await openDatabase(name);
-    let salt = await read<string>(db, "salt", "device");
-    if (!salt) {
-      if (source instanceof Uint8Array) {
-        db.close();
-        throw new Error("This browser's replica has changed.");
-      }
-      if (await result(db.transaction("rows").objectStore("rows").count())) {
-        throw new Error("Missing device salt. Keep your browser data and recover on another device.");
-      }
-      const fresh = hex(crypto.getRandomValues(new Uint8Array(32)));
-      await write(db, "salt", s => s.add(fresh, "device"));
-      salt = fresh;
-    }
-    // Derive the same key as the original PBKDF2/AES-GCM deriveKey call.
-    // Import non-extractably, then seal and erase the short-lived input.
-    const raw = source instanceof Uint8Array ? source :
-      new Uint8Array(await crypto.subtle.deriveBits(derivation("device", instance, user, salt),source,256));
+    let raw:Bytes|undefined;
     try {
-      const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
-      const replica = await Replica.readIndex(db,key,user,source instanceof Uint8Array);
+      const oidc=user.startsWith("oidc:");
+      const restoring=source instanceof Uint8Array;
+      const login=!restoring && !(source instanceof CryptoKey) ? source : undefined;
+      if (!restoring && oidc!==!!login) throw damaged();
+
+      const previous=await read<string>(db,"salt","device");
+      const check=oidc ? await read<Bytes>(db,"salt","unlock") : undefined;
+      const envelope=oidc ? await read<Envelope>(db,"salt","protection") : undefined;
+      if (!previous || (oidc && !check)) {
+        // A lost key must never be replaced underneath pending local edits.
+        if (restoring || check || envelope ||
+          await result(db.transaction("rows").objectStore("rows").count()) ||
+          await result(db.transaction("blobs").objectStore("blobs").count())) throw damaged();
+      }
+      const salt=previous ?? hex(crypto.getRandomValues(new Uint8Array(32)));
+      if(!/^[a-f0-9]{64}$/.test(salt)) throw damaged();
+      const device={instance,user,salt};
+      raw=source instanceof Uint8Array ? source :
+        source instanceof CryptoKey ? new Uint8Array(await crypto.subtle.deriveBits(derivation("device",instance,user,salt),source,256)) :
+        await providerKey(device,source,envelope,check);
+      if (raw.byteLength!==32) throw damaged();
+      const key=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
+      if (check) {
+        try { await unseal(key,"browser-unlock",check); }
+        catch { throw login?.password ? wrong() : damaged(); }
+      }
+
+      // Authenticate the previous record and encrypted index *before* changing
+      // protection. A wrong password or an aborted write leaves both untouched.
+      const replica=await Replica.readIndex(db,key);
+      const created=oidc && !check ? await seal(key,"browser-unlock",crypto.getRandomValues(new Uint8Array(32))) : undefined;
+      const protection=login && login.mode!==envelope?.mode ? await protect(device,raw,login) : undefined;
+      if (!previous || created || protection) {
+        try {
+          await write(db,"salt",s=>{
+            if(!previous) s.add(salt,"device");
+            if(created) s.add(created,"unlock");
+            if(protection) s.put(protection,"protection");
+          });
+        } catch(e) {
+          if (protection?.mode==="automatic" && e instanceof DOMException && e.name==="DataCloneError")
+            throw new Error("This browser cannot remember a key. Choose a browser password to continue.");
+          throw e;
+        }
+      }
       await onUnlock(raw);
       return replica;
     } catch (err) {
       db.close();
       throw err;
-    } finally { raw.fill(0); }
+    } finally { raw?.fill(0); }
   }
 
-  private static async readIndex(db:IDBDatabase,key:CryptoKey,user:string,restoring:boolean) {
-    if (user.startsWith("oidc:")) {
-      // A local unlock phrase is never presented to the identity provider.
-      // Verify it before opening the replica, including an interrupted setup.
-      const check = await read<Bytes>(db,"salt","unlock");
-      if (check) {
-        try { await unseal(key,"browser-unlock",check); }
-        catch {
-          db.close();
-          throw new Error("Couldn’t unlock this browser. Check your browser password. You can also recover on a different browser with your recovery key.");
-        }
-      } else {
-        if (restoring || await result(db.transaction("rows").objectStore("rows").count())) {
-          db.close();
-          throw new Error("Missing unlock record. Keep your data and recover on another browser.");
-        }
-        const encrypted=await seal(key,"browser-unlock",crypto.getRandomValues(new Uint8Array(32)));
-        await write(db,"salt",store=>store.add(encrypted,"unlock"));
-      }
-    }
+  private static async readIndex(db:IDBDatabase,key:CryptoKey) {
     const replica = new Replica(db, key);
     for (const prefix of privateTables) {
       const names = await result(db.transaction("rows").objectStore("rows").getAllKeys(

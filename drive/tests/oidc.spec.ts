@@ -48,7 +48,6 @@ async function choosePassword(page:Page) {
 async function enroll(page:Page,url:string) {
   await page.goto(url);
   await authButton(page).click();
-  await choosePassword(page);
   return finishSetup(page);
 }
 
@@ -107,6 +106,7 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
     await authButton(page).click();
     await expect(page.getByRole("alert")).toContainText("setup link");
     await page.goto(drive.setup);
+    await page.getByRole("checkbox",{name:/Require a browser password/}).check();
     await authButton(page).click();
     await expect(heading(page,"Protect this browser")).toBeVisible();
     await screenshot(page,"oidc-protect");
@@ -143,7 +143,6 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
     const second=await browser.newPage();
     await second.goto(drive.origin);
     await authButton(second).click();
-    await choosePassword(second);
     await button(second,"Use recovery key").click();
     await field(second,"Recovery key").fill(recovery);
     await button(second,"Recover access").click();
@@ -159,6 +158,120 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
   }finally{await close();}
 });
 
+// Inspect only the type of local protection. Never export browser keys.
+async function protection(page:Page,damage=false) {
+  return page.evaluate(async damage=>{
+    const replicas=(await indexedDB.databases()).filter(x=>x.name?.startsWith("drive-v1-"));
+    if (replicas.length!==1) throw new Error("Expected the same device replica");
+    const db=await new Promise<IDBDatabase>((resolve,reject)=>{
+      const req=indexedDB.open(replicas[0].name!);
+      req.onerror=()=>reject(req.error);
+      req.onsuccess=()=>resolve(req.result);
+    });
+    try {
+      const tx=db.transaction("salt",damage?"readwrite":"readonly");
+      const table=tx.objectStore("salt");
+      const key=table.get("protection");
+      const device=table.get("device");
+      if (damage) key.onsuccess=()=>table.put({...key.result,key:undefined},"protection");
+      await new Promise<void>((resolve,reject)=>{
+        tx.oncomplete=()=>resolve();
+        tx.onabort=()=>reject(tx.error);
+      });
+      const envelope=key.result;
+      return {device:device.result,mode:envelope?.mode??"legacy",key:envelope?.key?.extractable??null};
+    } finally {db.close();}
+  },damage);
+}
+
+test("OIDC remembers a device by default and can turn password protection on and off",async({page})=>{
+  const {drive,provider,close}=await start({open:true});
+  try {
+    await enroll(page,drive.origin);
+    await add(page,"Draft.md","Proof of continuity");
+    await sync(page);
+    const original=await protection(page);
+    expect(original).toMatchObject({mode:"automatic",key:false});
+    await signOut(page);
+    await page.reload();
+    await expect(authButton(page)).toBeVisible();
+    expect(provider.exchanges).toBe(1);
+    await authButton(page).click();
+    await expect(open(page,"Draft.md")).toBeVisible();
+    expect(provider.exchanges).toBe(2);
+    await signOut(page);
+
+    await page.getByRole("checkbox",{name:/Require a browser password/}).check();
+    await authButton(page).click();
+    await choosePassword(page);
+    await expect(open(page,"Draft.md")).toBeVisible();
+    expect(await protection(page)).toEqual({...original,mode:"password",key:null});
+    await signOut(page);
+
+    await authButton(page).click();
+    const keep=page.getByRole("checkbox",{name:/Keep requiring a browser password/});
+    await expect(keep).toBeChecked();
+    await keep.uncheck();
+    await field(page,"Browser password").fill(phrase);
+    await button(page,"Unlock Drive").click();
+    await expect(open(page,"Draft.md")).toBeVisible();
+    expect(await protection(page)).toEqual(original);
+    await signOut(page);
+    await authButton(page).click();
+    await expect(open(page,"Draft.md")).toBeVisible();
+    await signOut(page);
+
+    // A missing wrapping key must not silently reset the device.
+    await protection(page,true);
+    await authButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("unlock data is incomplete");
+    expect(await protection(page)).toEqual({...original,key:null});
+  }finally{await close();}
+});
+
+test("an older password-protected OIDC replica upgrades in place with unsent files",async({page,context})=>{
+  test.skip(!process.env.DRIVE_TEST_LEGACY_WEB,"Set DRIVE_TEST_LEGACY_WEB to the previous web build");
+  const {drive,close}=await start({open:true});
+  try {
+    await drive.stop();
+    await drive.start(false,process.env.DRIVE_TEST_LEGACY_WEB);
+    await page.goto(drive.origin);
+    await authButton(page).click();
+    await choosePassword(page);
+    await finishSetup(page);
+    await sync(page);
+    const original=await protection(page);
+    expect(original.mode).toBe("legacy");
+    await context.setOffline(true);
+    await add(page,"Pending.md","Saved before the upgrade");
+    await page.getByRole("button",{name:/Account menu for/}).click();
+    await page.getByRole("menuitem",{name:"Sign out",exact:true}).click();
+    await button(page,"Sign out anyway").click();
+    await page.goto("about:blank");
+    await drive.stop();
+    await drive.start(false);
+    await context.setOffline(false);
+
+    await page.goto(drive.origin);
+    await authButton(page).click();
+    await expect(page.getByRole("checkbox",{name:/Keep requiring a browser password/})).not.toBeChecked();
+    await screenshot(page,"oidc-upgrade");
+    await field(page,"Browser password").fill(randomUUID());
+    await button(page,"Unlock Drive").click();
+    await expect(page.getByRole("alert")).toContainText("Couldn’t unlock");
+    expect(await protection(page)).toEqual(original);
+    await field(page,"Browser password").fill(phrase);
+    await button(page,"Unlock Drive").click();
+    await expect(open(page,"Pending.md")).toBeVisible();
+    expect(await protection(page)).toEqual({...original,mode:"automatic",key:false});
+    await sync(page);
+    await signOut(page);
+    await authButton(page).click();
+    await open(page,"Pending.md").click();
+    await expect(dialog(page)).toContainText("Saved before the upgrade");
+  }finally{await close();}
+});
+
 test("public OIDC clients can require provider login, cancel and recover from state loss",async({page,request,browser})=>{
   const operator=randomBytes(32).toString("hex");
   const {drive,provider,close}=await start({only:true,public:true,open:true,operator});
@@ -167,6 +280,7 @@ test("public OIDC clients can require provider login, cancel and recover from st
     await page.goto(drive.origin);
     await expect(authButton(page)).toBeVisible();
     await expect(field(page,"Username")).toHaveCount(0);
+    await screenshot(page,"oidc-default");
     await expect(button(page,"Use a setup link")).toHaveCount(0);
     provider.deny=true;
     await authButton(page).click();
@@ -199,8 +313,6 @@ test("public OIDC clients can require provider login, cancel and recover from st
     await page.getByRole("menuitem",{name:"Sign out",exact:true}).click();
     provider.verified=true;
     await authButton(page).click();
-    await field(page,"Browser password").fill(phrase);
-    await button(page,"Unlock Drive").click();
     await menu.click();
     await expect(page.getByText("Unverified email",{exact:true})).toHaveCount(0);
     await button(admin,"Refresh data").click();
@@ -268,8 +380,6 @@ test("a display-only OIDC address cannot accept an email invitation",async ({pag
     await button(page,"Create invitation").click();
     await guest.goto(await field(page,"Private invitation").inputValue());
     await authButton(guest).click();
-    await field(guest,"Browser password").fill(phrase);
-    await button(guest,"Unlock Drive").click();
     await button(guest,"Accept invitation").click();
     await expect(dialog(guest).getByRole("alert")).toContainText("Verify your email in Northwind");
     await expect(open(guest,"Private.txt")).toHaveCount(0);
@@ -291,8 +401,6 @@ test("a verified OIDC email can accept an encrypted invitation from a local acco
     await button(page,"Manage access").click();
     await guest.goto(invitation);
     await authButton(guest).click();
-    await field(guest,"Browser password").fill(phrase);
-    await button(guest,"Unlock Drive").click();
     await button(guest,"Accept invitation").click();
     const id=await dialog(guest).locator("code").innerText();
     await button(guest,"Done").click();
