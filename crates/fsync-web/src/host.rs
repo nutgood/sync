@@ -18,6 +18,8 @@ extern "C" {
 
     #[wasm_bindgen(catch, js_name = driveHost)]
     pub async fn call(op: &str, args: Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = driveHost)]
+    fn start(op: &str, args: Array) -> Result<js_sys::Promise, JsValue>;
 }
 
 macro_rules! args {
@@ -306,6 +308,26 @@ impl LocalStore for Browser {
 pub struct Upload(pub JsValue, pub u64);
 
 impl fsync_client::ScannedSource for Upload {
+    fn sealer(&self) -> Option<fsync_chunk::StartSeal> {
+        let size = js_sys::Reflect::get(&self.0, &"size".into())
+            .ok()?
+            .as_f64()?;
+        let (cores, memory) = crate::drive::browser_capacity();
+        if size < 128. * 1024. * 1024. || cores < 16. || memory? < 8. {
+            return None;
+        }
+        Some(Box::new(|key, nonce, data| {
+            // Start eagerly. Waiting for the Rust future to be polled would
+            // serialize the workers when the writer drains them in order.
+            let result = start(
+                "sealChunk",
+                args![bytes(key.expose_secret()), bytes(nonce), bytes(data)],
+            )
+            .map(wasm_bindgen_futures::JsFuture::from);
+            Box::pin(async move { as_bytes(result.ok()?.await.ok()?).ok() })
+        }))
+    }
+
     fn next_block<'a>(
         &'a mut self,
         keys: Option<&'a [u8; 176]>,

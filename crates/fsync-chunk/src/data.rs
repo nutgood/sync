@@ -62,16 +62,7 @@ pub fn seal_data_chunk(
     space: &SpaceChunking,
     data: &[u8],
 ) -> Result<(ChunkRef, SealedChunk), ChunkError> {
-    if data.is_empty() {
-        return Err(ChunkError::Empty);
-    }
-    if data.len() as u64 > MAX_CHUNK {
-        return Err(ChunkError::TooLarge);
-    }
-    let dk = space.dedup_key();
-    let h = Zeroizing::new(dk.chunk_mac(data));
-    let ck = dk.chunk_key(&h);
-    let nonce = nonce_prefix(&h);
+    let (ck, nonce) = data_material(space, data)?;
     let container = container::seal(&ck.as_aead_key(), &nonce, data)?;
     let id = chunk_id(&container);
     Ok((
@@ -83,6 +74,21 @@ pub fn seal_data_chunk(
         },
         SealedChunk { id, container },
     ))
+}
+
+pub(crate) fn data_material(
+    space: &SpaceChunking,
+    data: &[u8],
+) -> Result<(ChunkKey, [u8; 19]), ChunkError> {
+    if data.is_empty() {
+        return Err(ChunkError::Empty);
+    }
+    if data.len() as u64 > MAX_CHUNK {
+        return Err(ChunkError::TooLarge);
+    }
+    let dk = space.dedup_key();
+    let h = Zeroizing::new(dk.chunk_mac(data));
+    Ok((dk.chunk_key(&h), nonce_prefix(&h)))
 }
 
 /// Opens a whole data chunk (C-9.4): `|container| = container_len(r.len)`,

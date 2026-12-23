@@ -104,7 +104,7 @@ export class Bridge {
 
   // Shared workers cannot create nested workers in every browser. Lend
   // the engine a direct MessagePort to each helper. The UI does not relay
-  // file slices, scanning material or per-chunk download keys.
+  // file slices, scanning material or per-chunk keys.
   private startHelper(port:MessagePort, verify=false) {
     const group=verify ? this.verifiers : this.helpers;
     const fail = () => { port.postMessage(null); port.close(); };

@@ -24,3 +24,13 @@ impl FileScanner {
         self.0.candidates(block, first)
     }
 }
+
+#[wasm_bindgen]
+pub fn seal_upload(key: &mut [u8], nonce: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let key_bytes = key
+        .as_ref()
+        .try_into()
+        .map(fsync_crypto::secret::ChunkKey::from_bytes);
+    key.fill(0);
+    fsync_chunk::container::seal(&key_bytes.ok()?.as_aead_key(), nonce.try_into().ok()?, data).ok()
+}

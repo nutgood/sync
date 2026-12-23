@@ -608,47 +608,62 @@ async fn chunk_stream(
             // Pending writes are durable. Each slot owns at most one container.
             let mut writes = FuturesUnordered::new();
             let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
-            loop {
+            let mut pipeline = sink.w.pipeline(source.sealer());
+            let mut stored = |chunk| {
+                if let Some(stream) = &mut sink.stream {
+                    stream.push(inner, chunk);
+                }
+            };
+            let tail = loop {
                 let block = source.next_block(first.take().as_deref()).await?;
-                if block.bytes.is_empty() {
-                    break;
+                let cuts = block
+                    .candidates
+                    .as_deref()
+                    .filter(|_| !block.bytes.is_empty());
+                let sealed = match cuts {
+                    Some(cuts) => pipeline.push(&block.bytes, cuts).await,
+                    None => pipeline.flush().await,
                 }
-                if let Some(cuts) = block.candidates {
-                    let sealed = sink
-                        .w
-                        .write_scanned(&block.bytes, &cuts)
-                        .map_err(chunk_err)?;
-                    for chunk in sealed {
-                        if sink
-                            .lens
-                            .insert(chunk.id, chunk.container.len() as u64)
-                            .is_some()
-                        {
-                            continue;
-                        }
-                        writes.push(async move {
-                            inner
-                                .db
-                                .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
-                                .await
-                                .map(|()| chunk)
-                        });
-                        // Poll immediately to start the async host operation.
-                        while let Some(Some(r)) = writes.next().now_or_never() {
-                            sink.stored(r?);
-                        }
-                        if writes.len() >= 4
-                            && let Some(r) = writes.next().await
-                        {
-                            sink.stored(r?);
-                        }
+                .map_err(chunk_err)?;
+                for chunk in sealed {
+                    if sink
+                        .lens
+                        .insert(chunk.id, chunk.container.len() as u64)
+                        .is_some()
+                    {
+                        continue;
                     }
-                } else {
-                    sink.write(&block.bytes).await?;
+                    writes.push(async move {
+                        inner
+                            .db
+                            .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
+                            .await
+                            .map(|()| chunk)
+                    });
+                    // Poll immediately to start the async host operation.
+                    while let Some(Some(r)) = writes.next().now_or_never() {
+                        stored(r?);
+                    }
+                    if writes.len() >= 4
+                        && let Some(r) = writes.next().await
+                    {
+                        stored(r?);
+                    }
                 }
-            }
+                if cuts.is_none() {
+                    break block.bytes;
+                }
+            };
+            drop(pipeline);
             while let Some(r) = writes.next().await {
-                sink.stored(r?);
+                stored(r?);
+            }
+            // A scanner can become unavailable between any two blocks.
+            // Continue serially after flushing all earlier containers.
+            let mut rest = tail;
+            while !rest.is_empty() {
+                sink.write(&rest).await?;
+                rest = source.next_block(None).await?.bytes;
             }
         }
         PutSource::Reader(mut r) => {
