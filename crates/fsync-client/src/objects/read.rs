@@ -261,6 +261,7 @@ pub(crate) struct Reader {
     source: Rc<Source>,
     spans: VecDeque<ReadSpan>,
     pending: FuturesOrdered<LocalBoxFuture<'static, Result<Prepared, Error>>>,
+    prepared: VecDeque<Result<Prepared, Error>>,
     stream_bytes: u64,
 }
 
@@ -271,6 +272,7 @@ impl Reader {
             source: Rc::new(Source { s, base, opened }),
             spans,
             pending: FuturesOrdered::new(),
+            prepared: VecDeque::new(),
             stream_bytes: range.1.saturating_sub(range.0),
         }
     }
@@ -284,7 +286,7 @@ impl Reader {
     }
 
     pub(crate) fn done(&self) -> bool {
-        self.spans.is_empty() && self.pending.is_empty()
+        self.spans.is_empty() && self.pending.is_empty() && self.prepared.is_empty()
     }
 
     fn take_group(&mut self, limit: u64) -> Vec<ReadSpan> {
@@ -305,16 +307,35 @@ impl Reader {
 
     /// Streams may own futures between calls. A dedicated pin or copy instead
     /// borrows the host, and consumes one group at a time.
-    async fn next_stream_group(&mut self, inner: &Rc<Inner>) -> Result<Vec<Vec<u8>>, Error> {
+    fn refill(&mut self, inner: &Rc<Inner>) {
         let limit = READ_GROUP_MAX.min(super::upload::GROUP_BYTES);
-        while !self.spans.is_empty() && self.pending.len() < inner.host.stream_window {
+        while !self.spans.is_empty()
+            && self.pending.len() + self.prepared.len() < inner.host.stream_window
+        {
             let group = self.take_group(limit);
             let source = self.source.clone();
             let host = inner.clone();
             self.pending
                 .push_back(async move { source.prepare(&host, group, false).await }.boxed_local());
         }
-        let prepared = self.pending.next().await.ok_or(Error::NotFound)??;
+    }
+
+    // Advance the lookups while an earlier group is being written. Waiting
+    // until all its pieces have drained makes the browser fetch in waves.
+    // Charge completed groups to the same window and deliver errors in order.
+    fn prefetch(&mut self, inner: &Rc<Inner>) {
+        self.refill(inner);
+        while let Some(Some(result)) = self.pending.next().now_or_never() {
+            self.prepared.push_back(result);
+        }
+    }
+
+    async fn next_stream_group(&mut self, inner: &Rc<Inner>) -> Result<Vec<Vec<u8>>, Error> {
+        self.refill(inner);
+        let prepared = match self.prepared.pop_front() {
+            Some(result) => result?,
+            None => self.pending.next().await.ok_or(Error::NotFound)??,
+        };
         // A sequential transfer larger than the entire opportunistic cache
         // would evict every small file and its own first chunks. Explicit pins
         // and bounded previews retain their normal caching policy.
@@ -566,6 +587,9 @@ impl StreamState {
     /// The next piece of plaintext (C-3.6 `ReadStream::next`).
     pub(crate) async fn next(&mut self) -> Option<Result<Vec<u8>, Error>> {
         if let Some(p) = self.ready.pop_front() {
+            if let Some(r) = self.reader.as_mut() {
+                r.prefetch(&self.inner);
+            }
             return Some(Ok(p));
         }
         if self.done {
@@ -607,5 +631,63 @@ impl StreamState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::tests::setup;
+    use fsync_chunk::{SpaceChunking, seal_data_chunk};
+    use fsync_crypto::secret::DedupKey;
+    use pollster::block_on;
+
+    #[test]
+    fn completed_prefetches_keep_their_slots_and_order() {
+        let (_, sync, space) = setup("prefetch@example.org");
+        let inner = &sync.inner;
+        let width = inner.host.stream_window;
+        // Use two repeated containers, so even many groups cost just two
+        // entries in the fake store. The halves differ to expose reordering.
+        let keys = SpaceChunking::new(&DedupKey::from_bytes([3; 32]));
+        let mut refs = Vec::new();
+        for byte in [1, 2] {
+            let (r, sealed) = seal_data_chunk(&keys, &vec![byte; 1 << 20]).unwrap();
+            block_on(
+                inner
+                    .db
+                    .blob_put(BlobKind::Pending, &r.id.0, &sealed.container),
+            )
+            .unwrap();
+            refs.extend(std::iter::repeat_n(r, width * 5));
+        }
+        let size = (refs.len() as u64) << 20;
+        let opened = Opened {
+            manifest_id: ManifestId([1; 32]),
+            manifest: Manifest {
+                size,
+                media_type: None,
+                content: Content::Chunks(refs.clone()),
+            },
+            refs,
+        };
+        let mut reader = Reader::new(space.id(), None, opened, (0, size));
+        let mut count = 0;
+        while !reader.done() {
+            for _ in 0..8 {
+                reader.prefetch(inner);
+                assert!(reader.pending.len() + reader.prepared.len() <= width);
+            }
+            if count == 0 {
+                assert_eq!(reader.prepared.len(), width);
+                assert!(!reader.spans.is_empty());
+            }
+            for bytes in block_on(reader.next_stream_group(inner)).unwrap() {
+                assert_eq!(bytes.len(), 1 << 20);
+                assert_eq!(bytes[0], if count < width * 5 { 1 } else { 2 });
+                count += 1;
+            }
+        }
+        assert_eq!(count, width * 10);
     }
 }
