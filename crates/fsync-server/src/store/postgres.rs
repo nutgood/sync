@@ -328,6 +328,7 @@ fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
                     "stop all older Sync servers before the PostgreSQL schema 3 upgrade",
                 ));
             }
+            tx.batch_execute(SCHEMA)?;
             // No guard row contains application data. A version 2 table,
             // when present, had fewer rows. Rebuild on first pool checkout.
             tx.batch_execute("TRUNCATE fsync_guard")?;
@@ -361,8 +362,8 @@ impl PostgresStore {
                 "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
             )?;
             layout::ensure(&mut tx, options.partitions)?;
-            tx.batch_execute(SCHEMA)?;
             check_schema(&mut tx)?;
+            layout::check_auxiliary(&mut tx)?;
             tx.commit()?;
         }
         let pool = r2d2::Pool::builder()
@@ -855,6 +856,48 @@ impl WriteTx for PgTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opening a CLI or adding an API server cannot wait on an unrelated
+    /// transaction which holds RowExclusiveLock on the relay or a rate table.
+    #[test]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    fn live_open_while_events_and_matching_rate_updates_are_pending() {
+        use std::{sync::mpsc, time::Instant};
+        let cfg = DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            pool_size: 2,
+            ..Default::default()
+        };
+        let db = PostgresStore::open(&cfg).unwrap();
+        let mut conn = db.get().unwrap();
+        let mut writer = conn.transaction().unwrap();
+        writer
+            .batch_execute(
+                "INSERT INTO fsync_relay(payload) VALUES ('before');
+            INSERT INTO fsync_rate VALUES ('test-open', 1, 1, 1);
+            INSERT INTO fsync_traffic VALUES ('test-open', 1, 1, 1);",
+            )
+            .unwrap();
+        let (send, recv) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let start = Instant::now();
+            let second = PostgresStore::open(&cfg).unwrap();
+            send.send(start.elapsed()).unwrap();
+            drop(second);
+        });
+        let opened = recv.recv_timeout(Duration::from_secs(2));
+        writer.rollback().unwrap();
+        thread.join().unwrap();
+        println!(
+            "concurrent open: {:?}",
+            opened.expect("startup blocked writers")
+        );
+    }
 
     #[test]
     #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]

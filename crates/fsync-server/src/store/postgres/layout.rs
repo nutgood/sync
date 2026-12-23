@@ -55,7 +55,53 @@ fn create(tx: &mut Transaction<'_>, n: u16) -> Result<()> {
             }
         }
     }
-    tx.batch_execute(&sql)
+    tx.batch_execute(&sql)?;
+    tx.batch_execute(super::SCHEMA)
+}
+
+/// Verify the small coordination tables through the catalog. In particular,
+/// CREATE INDEX IF NOT EXISTS would request ShareLock even when the index
+/// already exists, queuing all relay and budget updates behind a new process.
+pub(super) fn check_auxiliary(tx: &mut Transaction<'_>) -> Result<()> {
+    let valid: bool = tx
+        .query_one(
+            "WITH expected(name, unlogged) AS (VALUES
+            ('fsync_transient', true), ('fsync_replica_stats', true),
+            ('fsync_relay', true), ('fsync_rate', false),
+            ('fsync_traffic', true), ('fsync_guard', true)
+        ), indexes(tbl, idx) AS (VALUES
+            ('fsync_relay', 'fsync_relay_xid'),
+            ('fsync_relay', 'fsync_relay_expiry'),
+            ('fsync_rate', 'fsync_rate_expiry'),
+            ('fsync_traffic', 'fsync_traffic_expiry')
+        )
+        SELECT NOT EXISTS (
+            SELECT FROM expected e WHERE NOT EXISTS (
+                SELECT FROM pg_class c JOIN pg_index i ON i.indrelid = c.oid
+                WHERE c.oid = to_regclass(e.name) AND c.relkind = 'r'
+                AND c.relnamespace = (SELECT relnamespace FROM pg_class
+                                      WHERE oid = 'fsync_schema'::regclass)
+                AND ((e.unlogged AND c.relpersistence = 'u')
+                     OR (NOT e.unlogged AND c.relpersistence = 'p'))
+                AND i.indisprimary AND i.indisvalid AND i.indisready
+            )
+        ) AND NOT EXISTS (
+            SELECT FROM indexes x WHERE NOT EXISTS (
+                SELECT FROM pg_index i WHERE i.indrelid = to_regclass(x.tbl)
+                AND i.indexrelid = to_regclass(x.idx)
+                AND i.indisvalid AND i.indisready
+            )
+        )",
+            &[],
+        )?
+        .try_get(0)
+        .map_err(db_error)?;
+    if !valid {
+        return Err(failure(
+            "incomplete PostgreSQL coordination tables or indexes, check the database and restore a consistent backup",
+        ));
+    }
+    Ok(())
 }
 
 /// Under the same migration lock and transaction as the schema version.
@@ -178,6 +224,15 @@ mod tests {
         )
         .unwrap();
         ensure(&mut tx, Some(16)).unwrap();
+        check_auxiliary(&mut tx).unwrap();
+        tx.batch_execute("ALTER INDEX fsync_relay_xid RENAME TO missing_xid")
+            .unwrap();
+        assert!(check_auxiliary(&mut tx).is_err());
+        tx.batch_execute("ALTER INDEX missing_xid RENAME TO fsync_relay_xid; ALTER TABLE fsync_traffic RENAME TO missing_traffic").unwrap();
+        assert!(check_auxiliary(&mut tx).is_err());
+        tx.batch_execute("ALTER TABLE missing_traffic RENAME TO fsync_traffic")
+            .unwrap();
+        check_auxiliary(&mut tx).unwrap();
         ensure(&mut tx, None).unwrap();
         ensure(&mut tx, Some(16)).unwrap();
         for n in [1, 8, 32] {
