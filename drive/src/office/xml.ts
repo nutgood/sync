@@ -9,6 +9,7 @@ export type Line={
   role?:"heading"|"title"|"subtitle";
   bold?:boolean;
   italic?:boolean;
+  tableCell?:Element;
   write?:(value:string)=>void;
 };
 export type Cell=Line & {col:number;numeric?:boolean;formula?:string};
@@ -191,10 +192,15 @@ export function documentPages(doc:Document,odf:boolean){
     if(!odf && p.namespaceURI!==root.namespaceURI) continue;
     if(embedded(p,root)) continue;
     const line=paragraph(p,!odf,odf);
+    const cell=p.parentElement;
+    if(cell?.localName===(odf?"table-cell":"tc") && cell.parentElement?.localName===(odf?"table-row":"tr")){
+      line.tableCell=cell;
+    }
     for(let el=p.parentElement;el && el!==root;el=el.parentElement){
       if(protectedRuns.has(el.localName) || attr(el,"protected")==="true") line.write=undefined;
     }
-    const n=Math.max(1,Math.ceil(line.text.length/88))+(line.role?1:0);
+    const sameRow=line.tableCell && line.tableCell.parentElement===page.lines.at(-1)?.tableCell?.parentElement;
+    const n=sameRow?0:(Math.max(1,Math.ceil(line.text.length/88))+(line.role?1:0));
     if(count && (count+n>42 || first(p,"pageBreakBefore") || first(p,"lastRenderedPageBreak") || first(p,"soft-page-break"))) page=next();
     if(line.text || !first(p,"br")) {page.lines.push(line);count+=n;}
     if(all(p,"br").some(b=>attr(b,"type")==="page")) page=next();

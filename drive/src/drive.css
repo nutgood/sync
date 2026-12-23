@@ -130,6 +130,7 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 .type-icon { display:flex; align-items:center; color:#8090ab; justify-content:center }
 .type-text { color:#397bef }
 .type-document { color:#5a56cf }
+@media (max-width:1150px) { .title-row .new-office { display:none } }
 @media (max-width:1010px) { .title-row .new-document { display:none } }
 .type-sheet { color:#149867 }
 .type-word { color:#326add }

@@ -405,6 +405,7 @@
             {#if canWrite}
               <div class="button-group">
                 <Button icon={NotebookPen} class="new-document" disabled={!!job} onclick={() => show({kind:"newDocument",folder:here})}>New document</Button>
+                <Button icon={PanelsTopLeft} class="new-office" disabled={!!job} onclick={()=>void office(w=>w.start(here))}>New Office file</Button>
                 <Button icon={FolderPlus} disabled={!!job} onclick={() => show({kind:"folder",folder:here})}>New folder</Button>
                 <div class="split">
                   <Button icon={Upload} class="primary" disabled={!!job} onclick={() => picker?.click()}>Upload</Button>

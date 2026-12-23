@@ -25,7 +25,7 @@
       <small>Formulas are read-only. Open the full editor to recalculate.</small>
     </div>
   {/if}
-  <table bind:this={table}>
+  <table bind:this={table} style:min-width={(columns*10+3.5)+"em"}>
     <thead><tr>
       <th aria-label="Row"></th>
       {#each Array(columns) as _,i}<th scope="col">{letter(i)}</th>{/each}
@@ -39,7 +39,7 @@
             {const label=$derived(letter(i)+row.index)}
             <td class={{numeric:c?.numeric,formula:!!c?.formula}} title={c?.formula??c?.text}>
               {#if c && change && c.write}
-                <input value={c.text} aria-label={label} data-cell={r+"-"+i} maxlength="32767"
+                <input size="1" value={c.text} aria-label={label} data-cell={r+"-"+i} maxlength="32767"
                   oninput={e=>change?.(c,e.currentTarget.value)} onkeydown={e=>move(e,r,i)}
                   onfocus={()=>selection=label}/>
               {:else}<span>{change && c?.formula ? c.formula : c?.text || c?.formula || ""}</span>{/if}
@@ -59,21 +59,26 @@
 </section>
 
 <style>
-  .sheet{width:max-content;min-width:100%;min-height:100%;background:white}
-  table{border-spacing:0;width:100%;font-size:1em;color:#193046;font-variant-numeric:tabular-nums}
+  .sheet{width:100%;min-height:100%;background:white}
+  table{table-layout:fixed;border-spacing:0;width:100%;font-size:1em;color:#193046;font-variant-numeric:tabular-nums}
   td,th{border:solid #dde6e8;border-width:0 1px 1px 0;min-width:10em;height:2.7em;padding:0;background:white}
   th{font-weight:550;background:#edf4f3;color:#44645f;text-align:center;font-size:.86em}
   thead th{position:sticky;top:0;z-index:2}
   th:first-child{position:sticky;left:0;z-index:1;min-width:3.5em;width:3.5em}
   thead th:first-child{z-index:3}
-  .sheet td span,.sheet td input{display:block;padding:.55em .85em;height:100%;margin:0;font:inherit;color:inherit;background:transparent;border:0;border-radius:0;text-align:inherit;width:100%;max-width:38em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .sheet td span,.sheet td input{box-sizing:border-box;min-width:0;display:block;padding:.55em .85em;height:100%;margin:0;font:inherit;color:inherit;background:transparent;border:0;border-radius:0;text-align:inherit;width:100%;max-width:38em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
   .sheet td input:focus{background:#fbfffe;box-shadow:inset 0 0 0 2px #0c8665}
   td.numeric,td.formula{text-align:right}
   td.formula{font-weight:600;background:#edf8f2}
   tbody tr:first-child td{font-weight:650;color:#1b5946;background:#f3f9f6}
-  .note,footer{display:flex;align-items:center;gap:20px;background:white;border-bottom:1px solid var(--line);padding:.8em 1em}
+  .note,footer{position:sticky;left:0;display:flex;align-items:center;gap:20px;background:white;border-bottom:1px solid var(--line);padding:.8em 1em}
   .note span{min-width:7em;font-weight:600}
   small{color:var(--muted)}
   footer{justify-content:center;position:sticky;bottom:0}
   footer button{color:var(--blue);font-weight:600}
+  @media(max-width:650px){
+    .note,footer{gap:10px;padding:.7em .8em}
+    .note span{min-width:0;flex:none}
+    .note small{font-size:12px}
+  }
 </style>
