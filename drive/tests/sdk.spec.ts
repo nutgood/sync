@@ -200,6 +200,7 @@ test("a dedicated worker handles batches and reads when tab sharing is unavailab
 });
 
 test("an application database syncs complete BLOBs and reconciles offline SQL changes", async ({devices}) => {
+  test.skip(process.env.SYNC_WASM_SQLITE === "0", "File-only build");
   const {page, peer} = devices;
   const {link, cleanup, reopen} = await openDevices(page, peer);
   try {

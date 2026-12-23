@@ -6,7 +6,8 @@ import { relay } from "./link";
 // Both deployments run on loopback with a fresh account. In split mode,
 // only Sync traffic uses the shaped link. The UI loads before timing.
 export async function transferHost(settings: NodeJS.ProcessEnv = {}, root?: string, clientId?: string) {
-  const { DRIVE_BENCH_WEB_BIN: bin, DRIVE_BENCH_WEB: assets } = process.env;
+  const { DRIVE_BENCH_WEB: assets, DRIVE_BENCH_WEB_BIN, DRIVE_WEB_BIN } = process.env;
+  const bin = DRIVE_BENCH_WEB_BIN || (clientId ? DRIVE_WEB_BIN : undefined);
   if (clientId && !bin) throw Error("A standalone browser app requires a separate web server");
   const server = new Instance(bin ? ["--api-only"] : [], { ...settings }, root);
   const link = await relay().catch(async (error) => {

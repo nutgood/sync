@@ -9,6 +9,7 @@
     ],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {"@fsync/browser": ["../crates/fsync-web/browser/index.ts"]},
     "isolatedModules": true,
     "strict": true,
     "skipLibCheck": true,

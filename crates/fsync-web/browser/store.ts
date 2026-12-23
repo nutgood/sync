@@ -34,9 +34,7 @@ export async function supportsKeyStorage() {
   } catch { return false; }
 }
 
-export function passwordKey(password: string) {
-  return crypto.subtle.importKey("raw", text.encode(password), "PBKDF2", false, ["deriveBits", "deriveKey"]);
-}
+export { passwordKey } from "./password";
 
 export type Protection = "automatic" | "password";
 export type BrowserLock = Protection | "new" | "legacy";

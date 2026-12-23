@@ -1,7 +1,7 @@
 // Headless fixture. Nothing in the SDK includes this test entry point.
 import { connect, upload, download } from "./files";
 import { library } from "./library";
-import type { Database, Change, Space, Sync, Transfers } from "../browser";
+import type { Database, Change, Space, Sync, Transfers } from "@fsync/browser";
 
 class Example {
   sync!: Sync;

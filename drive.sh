@@ -95,15 +95,22 @@ test_wasm() {
         cargo test --locked --target "$wasm" -p fsync-client -p fsync-document -p fsync-sqlite -p fsync-prolly -p fsync-tree
 }
 
-build_example() {
+build_sdk() {
     ensure_wasm wasm-bindgen
     ./crates/fsync-web/build.sh
     (
         cd drive
         ensure_packages
-        npm run build:example
+        npm run build:sdk
     )
-    export DRIVE_SDK_TEST=1 DRIVE_BENCH_WEB_BIN="$CARGO_TARGET_DIR/release/drive-web"
+    cp LICENSE.md crates/fsync-web/dist/
+    printf 'Browser SDK built in crates/fsync-web/dist/\n'
+}
+
+build_example() {
+    build_sdk
+    (cd drive && npm run build:example)
+    export DRIVE_SDK_TEST=1 DRIVE_WEB_BIN="$CARGO_TARGET_DIR/release/drive-web"
 }
 
 build_web() {
@@ -175,6 +182,12 @@ case "${1:-}" in
         [[ $# == 1 ]] || die 'Usage: drive.sh test-wasm'
         check_rust
         test_wasm
+        exit 0
+        ;;
+    build-sdk)
+        [[ $# == 1 ]] || die 'Usage: drive.sh build-sdk'
+        check_rust
+        build_sdk
         exit 0
         ;;
     test-sdk)

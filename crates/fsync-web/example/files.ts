@@ -1,6 +1,6 @@
 // A complete file data path for a browser application. The caller owns
 // authentication, device enrollment and the choice of files/destination.
-import { openSync, type Options, type Space, type TransferOptions } from "../browser";
+import { openSync, type Options, type Space, type TransferOptions } from "@fsync/browser";
 
 export function connect(options: Omit<Options, "clientId" | "namespace">) {
   return openSync({...options, clientId: "transfer-example", namespace: "org.example.transfer"});

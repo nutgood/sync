@@ -1,4 +1,9 @@
 {
   "extends": "../browser/tsconfig.json",
-  "include": ["*.ts", "../browser/*.ts"]
+  "compilerOptions": {
+    "paths": {"@fsync/browser": ["../dist/index.d.ts"]},
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "skipLibCheck": false
+  },
+  "include": ["*.ts"]
 }

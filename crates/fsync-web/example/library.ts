@@ -1,6 +1,6 @@
 // A local SQLite schema belongs to the application. Devices reconcile
 // each counter by adding independent increments, including offline edits.
-import type { Schema, Space } from "../browser";
+import type { Schema, Space } from "@fsync/browser";
 
 export const schema: Schema = {
   version: 1,

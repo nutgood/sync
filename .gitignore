@@ -26,6 +26,9 @@
 /drive/dist-admin/
 /drive/src/wasm/
 /crates/fsync-web/browser/wasm/
+/crates/fsync-web/dist/
+/crates/fsync-web/browser/.vite/
+/crates/fsync-web/example/.vite/
 /crates/fsync-web/example/dist/
 /drive/test-results/
 /drive/playwright-report/

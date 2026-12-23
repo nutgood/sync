@@ -1,7 +1,7 @@
 import { launch } from "./tabs";
 import { compileModule, Helpers } from "./helpers";
 import { apiOrigin } from "./origin";
-import { passwordKey } from "./store";
+import { passwordKey } from "./password";
 import type { Transfers } from "./meter";
 import type { Action, Call, Change, DeviceConfig, Failure, FromWorker, Result, ToWorker } from "./wire";
 
