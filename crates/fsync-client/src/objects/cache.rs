@@ -170,6 +170,33 @@ struct Small {
     saved: Cell<bool>,
 }
 
+impl Writes {
+    // Limit extra copies by bytes as well as count. A selection of tiny
+    // manifests should not fall back to a separate fsync per file once
+    // there are more than sixteen readers.
+    fn enqueue(&self, blob: &BlobWrite<'_>) -> Option<Rc<Small>> {
+        let mut waiting = self.waiting.borrow_mut();
+        let mut bytes = blob.bytes.len();
+        waiting.retain(|entry| {
+            let Some(entry) = entry.upgrade() else {
+                return false;
+            };
+            bytes += entry.bytes.len();
+            true
+        });
+        if waiting.len() >= 32 || bytes > 4 << 20 {
+            return None;
+        }
+        let request = Rc::new(Small {
+            id: *blob.id,
+            bytes: blob.bytes.to_vec(),
+            saved: Cell::new(false),
+        });
+        waiting.push(Rc::downgrade(&request));
+        Some(request)
+    }
+}
+
 async fn put_group(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
     let [blob] = group else {
         return commit(inner, group).await;
@@ -181,23 +208,9 @@ async fn put_group(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> 
     if let Some(_active) = writes.active.try_lock() {
         return commit(inner, group).await;
     }
-    // At most 16 extra copies of 256 KiB. Cancelled futures release
-    // their buffers immediately unless another writer already took them.
-    if writes.waiting.borrow().len() >= 16 {
-        writes
-            .waiting
-            .borrow_mut()
-            .retain(|r| r.strong_count() != 0);
-        if writes.waiting.borrow().len() >= 16 {
-            return commit(inner, group).await;
-        }
-    }
-    let request = Rc::new(Small {
-        id: *blob.id,
-        bytes: blob.bytes.to_vec(),
-        saved: Cell::new(false),
-    });
-    writes.waiting.borrow_mut().push(Rc::downgrade(&request));
+    let Some(request) = writes.enqueue(blob) else {
+        return commit(inner, group).await;
+    };
     let _active = writes.active.lock().await;
     if request.saved.get() {
         return Ok(());
@@ -376,6 +389,26 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_cache_waiters_share_a_byte_and_count_budget() {
+        let writes = Writes::default();
+        let data = vec![1; 256 << 10];
+        let add = |n| {
+            writes.enqueue(&BlobWrite {
+                id: &[1; 32],
+                bytes: &data[..n],
+            })
+        };
+        let mut large: Vec<_> = (0..16).map(|_| add(data.len()).unwrap()).collect();
+        assert!(add(1).is_none());
+        large.pop();
+        let small: Vec<_> = (0..17).map(|_| add(1024).unwrap()).collect();
+        assert!(add(1).is_none());
+        drop((small, large));
+        let burst: Vec<_> = (0..24).map(|_| add(64_100).unwrap()).collect();
+        assert_eq!(writes.waiting.borrow().len(), burst.len());
+    }
 
     #[test]
     fn replacement_excludes_refreshes_and_is_side_effect_free() {

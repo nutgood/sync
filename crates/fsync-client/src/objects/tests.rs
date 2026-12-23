@@ -1576,6 +1576,17 @@ fn concurrent_cache_writes_share_commits_and_survive_cancellation() {
             let entry = store.blob_get(BlobKind::Cache, &[n; 32]).await.unwrap();
             assert_eq!(entry, matches!(n, 3 | 4 | 7).then_some(vec![n; 64]));
         }
+
+        store.cache_groups.borrow_mut().clear();
+        store.stall_cache.set(true);
+        let mut active = Box::pin(put(8));
+        assert!(poll!(&mut active).is_pending());
+        let mut batch = Box::pin(futures::future::try_join_all((9..33).map(put)));
+        assert!(poll!(&mut batch).is_pending());
+        drop(active);
+        store.stall_cache.set(false);
+        batch.await.unwrap();
+        assert_eq!(*store.cache_groups.borrow(), [1, 24]);
     });
 }
 
