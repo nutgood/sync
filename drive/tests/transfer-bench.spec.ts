@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, Instance, register, test } from "./fixtures";
 import { action, field, pair } from "./actions";
+import { benchmarkSave } from "./benchmark/save";
 import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
 
 const env = process.env;
@@ -38,21 +39,20 @@ async function receive(page:Page, name:string, size:number, expected:string[]) {
     Object.defineProperty(window,"showSaveFilePicker",{configurable:true,value:async ({suggestedName}:{suggestedName:string}) =>
       (await navigator.storage.getDirectory()).getFileHandle(suggestedName,{create:true})});
   });
-  const saved = !streaming ? page.waitForEvent("download",{timeout}) : undefined;
   // Position the file before starting the menu-to-disk timer. A long run
   // eventually needs to scroll the list to reveal the next file.
   await page.getByRole("button",{name:"More actions for " + name,exact:true}).scrollIntoViewIfNeeded();
   await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
   const start = performance.now();
-  await action(page,name,"Download");
-  if (saved) {
-    const d = await saved;
+  if (!streaming) {
+    const d = await benchmarkSave(page,()=>action(page,name,"Download"),timeout);
     const path = await d.path();
     const ms = performance.now() - start;
     expect(await fingerprints(path,size)).toEqual(expected);
     await d.delete();
     return ms;
   }
+  await action(page,name,"Download");
   await page.evaluate(async ({name,size}) => {
     const dir = await navigator.storage.getDirectory();
     for (;;) {

@@ -12,6 +12,8 @@ export const profiles = {
   mobile: { up: 10, down: 40, rtt: 90 },
   // Opt in with a smaller file to exercise the first-request budget.
   limited: { up: 2, down: 20, rtt: 80 },
+  // Verify that the download window fits the transport deadline.
+  narrow: { up: 100, down: 3, rtt: 100 },
 } as const;
 export type Profile = keyof typeof profiles;
 
