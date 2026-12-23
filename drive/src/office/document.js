@@ -1,0 +1,107 @@
+// Runs on the UNO thread in the sandbox, separately from the UI thread.
+// Use a fixed in-memory path. A Drive name is never a path or a URL here.
+"use strict";
+Module.zetajs.then(z=>{
+  const css=z.uno.com.sun.star;
+  const desktop=css.frame.Desktop.create(z.getUnoComponentContext());
+  const port=z.mainPort;
+  const report=message=>port.postMessage(message);
+  const prop=(Name,Value)=>new css.beans.PropertyValue({Name,Value});
+  const short=n=>new z.Any(z.type.short,n);
+  const kinds={
+    docx:["writer","text.TextDocument"], odt:["writer","text.TextDocument"],
+    xlsx:["calc","sheet.SpreadsheetDocument"], ods:["calc","sheet.SpreadsheetDocument"],
+    pptx:["impress","presentation.PresentationDocument"], odp:["impress","presentation.PresentationDocument"],
+  };
+  let doc=null, kind, generation=0, listener, writing=false;
+  const close=()=>{
+    if(!doc) return;
+    generation++;
+    const current=doc;
+    doc=null;
+    listener=null;
+    current.setModified(false);
+    current.close(true);
+  };
+  function listen(model){
+    const active=++generation;
+    // A change can arrive during an export. Use an edit counter in Drive
+    // and acknowledge only edits captured by that particular snapshot.
+    listener=z.unoObject([css.util.XModifyListener, css.document.XDocumentEventListener],{
+      modified(){
+        if(active===generation && !writing) report({type:"modified"});
+      },
+      documentEventOccured(e){
+        if(active===generation && !writing && e.EventName==="OnSaveDone") report({type:"save"});
+      },
+      disposing(){
+        if(active===generation) {
+          generation++;
+          doc=null;
+          report({type:"closed"});
+        }
+      },
+    });
+    model.addModifyListener(listener);
+    model.addDocumentEventListener(listener);
+  }
+  function load(ext,hidden,page) {
+    if(!Object.hasOwn(kinds,ext)) throw Error();
+    const [type,service]=kinds[ext];
+    kind=type;
+    const model=desktop.loadComponentFromURL("file:///tmp/drive."+ext,"_blank",0,[
+      prop("Hidden",hidden),prop("Silent",true),
+      prop("MacroExecutionMode",short(css.document.MacroExecMode.NEVER_EXECUTE)),
+      prop("UpdateDocMode",short(css.document.UpdateDocMode.NO_UPDATE)),
+      prop("ReadOnly",hidden),prop("AsTemplate",false),
+    ]);
+    if(!model) throw Error();
+    doc=model;
+    if(!doc.supportsService("com.sun.star."+service)) {
+      close();
+      throw Error();
+    }
+    if(hidden) return;
+    const ctrl=doc.getCurrentController();
+    ctrl.getFrame().getContainerWindow().FullScreen=true;
+    if(page>1) {
+      try {
+        if(kind==="writer") ctrl.getViewCursor().jumpToPage(page);
+        if(kind==="impress") ctrl.setCurrentPage(doc.getDrawPages().getByIndex(page-1));
+        if(kind==="calc") ctrl.setActiveSheet(doc.getSheets().getByIndex(page-1));
+      } catch { /* Page positions change during layout and pagination. */ }
+    }
+    listen(doc);
+  }
+  function pdf(){
+    doc.storeToURL("file:///tmp/preview.pdf",[
+      prop("FilterName",kind+"_pdf_Export"),prop("Overwrite",true)
+    ]);
+  }
+  port.onmessage=({data:{id,op,ext,page}})=>{
+    try {
+      switch(op) {
+        case "open": load(ext,false,page); break;
+        case "render":
+          try {load(ext,true,1); pdf();}
+          finally {close();}
+          break;
+        case "pdf": pdf(); break;
+        case "save":
+          writing=true;
+          try {doc.store();}
+          finally {writing=false;}
+          break;
+        case "close": close(); break;
+        default: throw Error();
+      }
+      report({id,op});
+    } catch {
+      if(op==="open") {
+        try {close();} catch { /* The loader already disposed the model. */ }
+      }
+      report({id,failed:true});
+    }
+  };
+  report({type:"ready"});
+});

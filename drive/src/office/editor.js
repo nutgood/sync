@@ -1,0 +1,68 @@
+// The iframe's UI thread owns the virtual filesystem. No user-controlled
+// strings reach the script loader, filesystem, or an external endpoint.
+"use strict";
+Module.uno_main.then(port=>{
+  const drive=Module.drivePort;
+  let active, path="";
+  function erase(name){
+    if(!name) return;
+    try { FS.unlink(name); } catch { /* Not yet written. */ }
+  }
+  const clean=()=>{
+    erase(path);
+    erase("/tmp/preview.pdf");
+    path="";
+  };
+  const fail=id=>drive.postMessage({id,failed:true});
+  drive.onmessage=async({data})=>{
+    if(active) {fail(data.id);return;}
+    active=data;
+    try {
+      if(data.op==="open"||data.op==="render") {
+        if(!/^(docx|odt|xlsx|ods|pptx|odp)$/.test(data.ext) || path) throw Error();
+        path="/tmp/drive."+data.ext;
+        FS.writeFile(path,new Uint8Array(await data.blob.arrayBuffer()));
+      }
+      port.postMessage({id:data.id,op:data.op,ext:data.ext,page:data.page});
+    } catch {
+      active=null;
+      if(data.op==="open" || data.op==="render") clean();
+      fail(data.id);
+    }
+  };
+  port.onmessage=({data})=>{
+    if(data.type){
+      drive.postMessage({type:data.type});
+      return;
+    }
+    const {id,op}=active;
+    active=null;
+    try {
+      if(data.failed || data.id!==id) throw Error();
+      if(op==="open") {
+        window.dispatchEvent(new Event("resize"));
+        canvas.focus();
+      }
+      const file=op==="save" ? path : op==="pdf" || op==="render" ? "/tmp/preview.pdf" : null;
+      let blob;
+      if(file) {
+        if(FS.stat(file).size>64*1024*1024) throw Error();
+        blob=new Blob([FS.readFile(file)],{type:op==="save"?"application/octet-stream":"application/pdf"});
+      }
+      drive.postMessage({id,blob});
+    } catch {
+      fail(id);
+    } finally {
+      erase("/tmp/preview.pdf");
+      if(op==="close" || op==="render" || (op==="open" && data.failed)) clean();
+    }
+  };
+  canvas.addEventListener("wheel",event=>event.preventDefault(),{passive:false});
+  window.addEventListener("keydown",event=>{
+    if((event.ctrlKey||event.metaKey) && event.code==="KeyS") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      drive.postMessage({type:"save"});
+    }
+  },true);
+});

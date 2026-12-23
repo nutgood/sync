@@ -66,7 +66,9 @@ def rust_packages(package, target, *features):
 def web_packages():
     packages = json.loads((WEB / "package-lock.json").read_text())["packages"]
     for name, info in packages.items():
-        if not name or info.get("dev"):
+        # PDF.js declares native optional canvas bindings for Node. No
+        # platform binary or Node canvas adapter ships in the web build.
+        if not name or info.get("dev") or name.startswith("node_modules/@napi-rs/canvas"):
             continue
         path = WEB / name
         pkg = json.loads((path / "package.json").read_text())
