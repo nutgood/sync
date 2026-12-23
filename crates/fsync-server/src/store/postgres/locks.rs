@@ -19,8 +19,8 @@
 //! callback takes one MVCC snapshot and can be ordered at that snapshot.
 //! A conflict identifies the precise lock to queue on before the next
 //! attempt. Only these predeclared locks can block, in ascending order.
-//! All locks discovered inside the callback are nonblocking. Bulk operations
-//! escalate only within the affected logical table. All writers must follow
+//! All locks discovered inside the callback are nonblocking. Point requests never escalate
+//! to an exclusive table lock, even for a very large fan-out. All writers must follow
 //! the protocol, including maintenance and imports.
 
 use std::collections::{BTreeMap, HashMap};
@@ -34,8 +34,32 @@ use super::{KeyRange, Query, Result, StoreError, Table, Transaction};
 // One-bigint locks occupy a separate namespace from the two-int session
 // locks. Use a stable encoding across processes and software upgrades.
 const NAMESPACE: i64 = 0x5359_0000_0000_0000;
-const MAX_PREFIXES: usize = 64;
-const PER_TABLE: usize = 32;
+
+// PostgreSQL truncates unlogged relations on crash or promotion. Fill
+// the same deterministic, non-sensitive rows once on the new primary.
+// New connections may race with each other, so check again under lock.
+pub(super) fn ensure_guards(conn: &mut super::pool::Connection) -> Result<()> {
+    let mut tx = conn.transaction()?;
+    tx.batch_execute("SELECT pg_advisory_xact_lock(65109, 4)")?;
+    tx.execute(
+        "INSERT INTO fsync_guard (slot)
+         SELECT generate_series(1, $1::int) WHERE NOT EXISTS (SELECT FROM fsync_guard)",
+        &[&SLOTS],
+    )?;
+    tx.commit()
+}
+
+// PostgreSQL tuple locks are tracked on disk instead of taking one
+// shared-memory entry per prefix. A collision may serialize independent
+// keys. It never allows a conflicting read or write to escape.
+const SLOTS: i32 = 262144;
+
+fn physical(key: i64) -> i32 {
+    let table = (key >> 32) as u8;
+    let hash = key as u32 ^ u32::from(table).wrapping_mul(0x9e3779b9);
+    (hash % SLOTS as u32) as i32 + 1
+}
+
 // All retries share one queueing budget, including time in the local queue.
 const LOCK_BUDGET: Duration = Duration::from_secs(4);
 
@@ -191,9 +215,17 @@ impl Locks {
             // At most two keys per conflict (intent and prefix). All
             // blocking acquisitions use the same total order. An upgrade
             // during a callback always uses a try-lock, never a wait.
+            let mut guards = BTreeMap::new();
             for (&key, &write) in &retry.needed {
-                tx.prelock(key, write, retry.remaining()?)?;
+                if key & 0xffff_ffff == 0 {
+                    tx.prelock(key, write, false, retry.remaining()?)?;
+                } else {
+                    *guards.entry(physical(key)).or_insert(false) |= write;
+                }
                 locks.held.insert(key, write);
+            }
+            for (slot, write) in guards {
+                tx.prelock(i64::from(slot), write, true, retry.remaining()?)?;
             }
         }
         Ok(locks)
@@ -221,13 +253,6 @@ impl Locks {
         if self.enough(root, true) {
             return None;
         }
-        let slot = slot.filter(|&key| {
-            self.held.contains_key(&key)
-                || (self.held.len() < MAX_PREFIXES
-                    && (self.held.len() < PER_TABLE
-                        || self.held.keys().filter(|&&k| k >> 32 == root >> 32).count()
-                            < PER_TABLE))
-        });
         let Some(slot) = slot else {
             return Some((root, root, true));
         };
@@ -249,11 +274,13 @@ impl Locks {
             return Ok(());
         };
         let sql = if write {
-            "SELECT pg_try_advisory_xact_lock_shared($1),pg_try_advisory_xact_lock($2)"
+            "SELECT pg_try_advisory_xact_lock_shared($1), EXISTS(
+                SELECT FROM fsync_guard WHERE slot=$2 FOR UPDATE SKIP LOCKED)"
         } else {
-            "SELECT pg_try_advisory_xact_lock_shared($1),pg_try_advisory_xact_lock_shared($2)"
+            "SELECT pg_try_advisory_xact_lock_shared($1), EXISTS(
+                SELECT FROM fsync_guard WHERE slot=$2 FOR SHARE SKIP LOCKED)"
         };
-        let row = tx.query_one(sql, &[&root, &slot])?;
+        let row = tx.query_one(sql, &[&root, &physical(slot)])?;
         if !row.get::<_, bool>(0) {
             return self.conflict(root, false);
         }
@@ -264,9 +291,8 @@ impl Locks {
         Ok(())
     }
 
-    /// Compute the same requests as point accesses, then acquire all
-    /// missing locks in one round trip. Never execute a data statement
-    /// before every result is successful. Any failure poisons the callback.
+    /// Acquire the table intents and all prefix rows in one round trip.
+    /// SKIP LOCKED never permits an incomplete page to reach the caller.
     pub fn acquire_page(
         &mut self,
         tx: &mut Transaction<'_>,
@@ -274,32 +300,49 @@ impl Locks {
         write: bool,
     ) -> Result<()> {
         let mut requests = BTreeMap::new();
+        let mut roots = Vec::new();
         for (table, key) in page {
             if let Some((root, slot, exclusive)) = self.request(Access::Key(*table, key, write)) {
-                requests.entry(root).or_insert(false);
-                *requests.entry(slot).or_default() |= exclusive;
+                roots.push(root);
+                requests.insert(physical(slot), slot);
                 self.held.insert(slot, exclusive);
             }
         }
         if requests.is_empty() {
             return Ok(());
         }
-        let (keys, modes): (Vec<i64>, Vec<bool>) = requests.into_iter().unzip();
-        let rows = tx.query(
-            "SELECT k, exclusive_lock, CASE WHEN exclusive_lock
-                THEN pg_try_advisory_xact_lock(k) ELSE pg_try_advisory_xact_lock_shared(k) END
-             FROM unnest($1::bigint[], $2::boolean[]) AS locks(k, exclusive_lock)",
-            &[&keys, &modes],
-        )?;
-        if rows.len() != keys.len() {
+        roots.sort_unstable();
+        roots.dedup();
+        let slots: Vec<_> = requests.keys().copied().collect();
+        let sql = if write {
+            "SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
+             UNION ALL SELECT slot::bigint, true FROM
+              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[]) FOR UPDATE SKIP LOCKED) AS held"
+        } else {
+            "SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
+             UNION ALL SELECT slot::bigint, true FROM
+              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[]) FOR SHARE SKIP LOCKED) AS held"
+        };
+        let rows = tx.query(sql, &[&roots, &slots])?;
+        let mut intents = 0;
+        for row in rows {
+            let key: i64 = row.get(0);
+            if key >= NAMESPACE {
+                if !row.get::<_, bool>(1) {
+                    return self.conflict(key, false);
+                }
+                intents += 1;
+            } else {
+                requests.remove(&(key as i32));
+            }
+        }
+        if intents != roots.len() {
             return Err(StoreError::Backend(
-                "incomplete PostgreSQL lock response".into(),
+                "incomplete PostgreSQL intent response".into(),
             ));
         }
-        for row in rows {
-            if !row.get::<_, bool>(2) {
-                return self.conflict(row.get(0), row.get(1));
-            }
+        if let Some(&slot) = requests.values().next() {
+            return self.conflict(slot, write);
         }
         Ok(())
     }

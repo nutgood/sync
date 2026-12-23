@@ -107,11 +107,18 @@ impl r2d2::ManageConnection for Manager {
 
     fn connect(&self) -> Result<Connection> {
         let mut conn = self.bootstrap()?;
-        let row = conn
-            .driver
-            .wait(PROBE, conn.client.query_typed_one(super::VERSION_SQL, &[]))?;
+        let row = conn.driver.wait(
+            PROBE,
+            conn.client.query_typed_one(
+                "SELECT version, EXISTS(SELECT FROM fsync_guard) FROM fsync_schema WHERE singleton",
+                &[],
+            ),
+        )?;
         if row.try_get::<_, i32>(0).map_err(db_error)? != super::VERSION {
             return Err(failure("unsupported PostgreSQL schema version"));
+        }
+        if !row.try_get::<_, bool>(1).map_err(db_error)? {
+            super::locks::ensure_guards(&mut conn)?;
         }
         Ok(conn)
     }
@@ -166,17 +173,34 @@ impl Transaction<'_> {
     /// conflict. An unknown failure after mutations (especially COMMIT)
     /// must not cause a replay. Set the remaining budget before taking
     /// each lock. PostgreSQL interprets zero as no timeout.
-    pub fn prelock(&mut self, key: i64, write: bool, remaining: Duration) -> Result<()> {
+    pub fn prelock(
+        &mut self,
+        key: i64,
+        write: bool,
+        guard: bool,
+        remaining: Duration,
+    ) -> Result<()> {
         let ms = remaining.as_millis().max(1).to_string();
-        let sql = "WITH prior AS MATERIALIZED (SELECT current_setting('lock_timeout') old),
-            budget AS MATERIALIZED (SELECT old, set_config('lock_timeout', $3, true) FROM prior),
-            acquired AS MATERIALIZED (SELECT old, CASE WHEN $2 THEN pg_advisory_xact_lock($1)
-                       ELSE pg_advisory_xact_lock_shared($1) END FROM budget)
-            SELECT set_config('lock_timeout', old, true) FROM acquired";
+        let acquire = match (guard, write) {
+            (false, false) => "SELECT old, pg_advisory_xact_lock_shared($1) FROM budget",
+            (false, true) => "SELECT old, pg_advisory_xact_lock($1) FROM budget",
+            (true, false) => {
+                "SELECT old FROM budget CROSS JOIN LATERAL (SELECT slot FROM fsync_guard WHERE slot=$1::bigint AND budget.old IS NOT NULL FOR SHARE) AS g"
+            }
+            (true, true) => {
+                "SELECT old FROM budget CROSS JOIN LATERAL (SELECT slot FROM fsync_guard WHERE slot=$1::bigint AND budget.old IS NOT NULL FOR UPDATE) AS g"
+            }
+        };
+        let sql = format!(
+            "WITH prior AS MATERIALIZED (SELECT current_setting('lock_timeout') old),
+            budget AS MATERIALIZED (SELECT old, set_config('lock_timeout', $2, true) FROM prior),
+            acquired AS MATERIALIZED ({acquire})
+            SELECT set_config('lock_timeout', old, true) FROM acquired"
+        );
         let (driver, client) = self.parts();
-        let query = driver.prepare(client, sql)?;
+        let query = driver.prepare(client, &sql)?;
         let acquired = driver.wait(IO, async {
-            match client.query_one(&query, &[&key, &write, &ms]).await {
+            match client.query_one(&query, &[&key, &ms]).await {
                 Ok(_) => Ok(true),
                 Err(e) if e.code() == Some(&super::SqlState::LOCK_NOT_AVAILABLE) => Ok(false),
                 Err(e) => Err(e),

@@ -1070,3 +1070,126 @@ async fn postgres_contended_space_returns_retry_after() {
     );
     h.sget(&session, &path).await.ok();
 }
+
+/// Exercise a large mounted tree on one replica while unrelated tenants
+/// fetch logs through a second pool. See docs/scale.md for the fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE, FSYNC_TEST_S3_* and fresh FSYNC_BENCH_OUTPUT"]
+async fn mounted_tree_isolation() {
+    use std::{
+        fs::OpenOptions,
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(std::env::var_os("FSYNC_BENCH_OUTPUT").unwrap())
+        .unwrap();
+    let secs = std::env::var("FSYNC_BENCH_SECONDS")
+        .unwrap_or_else(|_| "5".into())
+        .parse::<u64>()
+        .unwrap();
+    let limit = std::env::var("FSYNC_BENCH_STALL_MS")
+        .unwrap_or_else(|_| "1000".into())
+        .parse::<f64>()
+        .unwrap();
+    let (h, other) = H::cluster_pair().await;
+    let other = Arc::new(other);
+    let tag = hex::encode(&common::rand32()[..8]);
+    let (a, s) = person(&h, &format!("owner{tag}@example.org")).await;
+    let mut parent = create(&h, &a, &s, &[]).await;
+    let (manifest, hash) = register_manifest(&h, &a, &parent).await;
+    let mut readers = Vec::new();
+    for i in 0..8 {
+        let (b, session) = person(&other, &format!("{i}{tag}@example.org")).await;
+        let space = create(&other, &b, &session, &[]).await;
+        readers.push((session, format!("/v1/spaces/{}/log?after=0", space.hex())));
+    }
+    let readers = Arc::new(readers);
+    let activity = || h.srv.server().state().activity().database.unwrap();
+    let mut previous = 0;
+    for children in [10, 40, 200] {
+        let start = Instant::now();
+        let before = activity().table_writes;
+        for _ in previous..children {
+            let (mut child, genesis) = parent.child_genesis(&a, &a);
+            let epoch = child.epoch(&a, false);
+            let checkpoint = child.checkpoint(0, [0; 32], manifest, hash, &a);
+            keyring(
+                &h,
+                &s,
+                keyring_append(vec![genesis, epoch, checkpoint], vec![], vec![], None),
+            )
+            .await
+            .ok();
+        }
+        let create_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(children - previous);
+        let create_locks = activity().table_writes - before;
+        previous = children;
+        for work in ["idle", "invite"] {
+            let before = activity();
+            let done = Arc::new(AtomicBool::new(false));
+            let mut jobs = vec![];
+            for i in 0..readers.len() {
+                let (other, readers, done) = (other.clone(), readers.clone(), done.clone());
+                jobs.push(tokio::spawn(async move {
+                    let mut times = Vec::new();
+                    let (session, path) = &readers[i];
+                    while !done.load(Ordering::Relaxed) {
+                        let start = Instant::now();
+                        other.sget(session, path).await.ok();
+                        times.push(start.elapsed().as_micros() as u64);
+                    }
+                    times
+                }));
+            }
+            let start = Instant::now();
+            let mut appends = 0;
+            if work == "idle" {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            } else {
+                while start.elapsed() < Duration::from_secs(secs) {
+                    let id = common::rand32()[..16].try_into().unwrap();
+                    let expiry = (h.now_ms() / 1000 + 86400) as u64;
+                    let e = parent.invite(id, "guest@example.org", Role::Reader, expiry, &a);
+                    keyring(&h, &s, keyring_append(vec![e], vec![], vec![], None))
+                        .await
+                        .ok();
+                    appends += 1;
+                }
+            }
+            let duration = start.elapsed().as_secs_f64();
+            done.store(true, Ordering::Relaxed);
+            let mut times = vec![];
+            for job in jobs {
+                times.extend(job.await.unwrap());
+            }
+            times.sort_unstable();
+            let ms = |p: usize| times[((times.len() - 1) * p).div_ceil(100)] as f64 / 1000.;
+            let locks = activity().table_writes - before.table_writes;
+            let result = serde_json::json!({
+                "work":work,"children":children,"seconds":duration,"appends":appends,"table_writes":locks,
+                "avg_create_ms":create_ms,"create_table_writes":create_locks,"reads":times.len(),
+                "median_ms":ms(50),"p95_ms":ms(95),"p99_ms":ms(99),"worst_ms":ms(100)
+            });
+            println!("{result}");
+            writeln!(output, "{result}").unwrap();
+            if limit > 0. {
+                assert_eq!(create_locks + locks, 0, "{result}");
+                assert!(ms(99) < limit / 2. && ms(100) < limit, "{result}");
+            }
+        }
+    }
+    let locks = activity().table_writes;
+    h.sdelete(&s, &format!("/v1/spaces/{}", parent.hex()))
+        .await
+        .ok();
+    if limit > 0. {
+        assert_eq!(activity().table_writes, locks, "delete escalated");
+    }
+}

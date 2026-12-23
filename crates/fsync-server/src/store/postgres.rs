@@ -288,6 +288,7 @@ const SCHEMA: &str = "
       sweep_hour bigint NOT NULL
     ) WITH (fillfactor=75);
     CREATE INDEX IF NOT EXISTS fsync_traffic_expiry ON fsync_traffic (sweep_hour);
+    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_guard (slot integer PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS fsync_counter (
       t smallint NOT NULL, k bytea NOT NULL, n bigint NOT NULL, PRIMARY KEY (t,k)
     );";

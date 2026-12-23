@@ -341,7 +341,7 @@ async fn empty_ranges_exclude_phantoms_across_pools_but_leave_other_prefixes_fre
 
 #[tokio::test]
 #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
-async fn bulk_write_escalates_without_partial_visibility() {
+async fn bulk_points_do_not_escalate_but_broad_ranges_still_exclude_other_writers() {
     let db = open().await;
     let mut jobs = tokio::task::JoinSet::new();
     for batch in 0..3u8 {
@@ -360,7 +360,9 @@ async fn bulk_write_escalates_without_partial_visibility() {
     while let Some(job) = jobs.join_next().await {
         job.unwrap();
     }
-    run_write::<_, StoreError, _>(db, |tx| {
+    // Hundreds of distinct keys never require a table-wide lock.
+    assert_eq!(db.postgres().unwrap().activity().table_writes, 0);
+    run_write::<_, StoreError, _>(db.clone(), |tx| {
         for batch in 0..3u8 {
             let prefix = [batch];
             let mut buf = vec![];
@@ -375,6 +377,7 @@ async fn bulk_write_escalates_without_partial_visibility() {
     })
     .await
     .unwrap();
+    assert_eq!(db.postgres().unwrap().activity().table_writes, 1);
 }
 
 #[tokio::test]
