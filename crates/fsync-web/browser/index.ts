@@ -2,6 +2,7 @@
 import { connect, type Options, type TransferOptions, type Invoke } from "./connection";
 import { Watches, type WatchOptions } from "./watch";
 import { sqlite } from "./sqlite";
+import type { DatabasePin } from "./sqlite-types";
 import { smallFileLimit, smallReadWindow } from "./selection";
 import type { Action, Result, Receipt, Status, WriteId } from "./wire";
 
@@ -48,6 +49,18 @@ export type Metadata = {
   media: string | null;
   version: string | null;
   conflict: boolean;
+  pin: {direct: boolean; state: DatabasePin["state"]} | null;
+};
+export type Pin = {
+  space: string; node: string; state: DatabasePin["state"];
+  files: number; documents: number; bytes: number; skipped: number;
+};
+export type Pins = {
+  items: Pin[];
+  databases: (DatabasePin & {space: string; name: string; version: number})[];
+  /** Deduplicated storage in bytes. Independent of the opportunistic cache. */
+  used: number;
+  limit: number;
 };
 export type BlobEntry = {id: string; name: string; size: number; media: string};
 export type Input = {path: string; file: Blob};
@@ -140,6 +153,8 @@ function openSpace(invoke: Invoke, space: string, watches: Watches) {
     watch: (path: string, receive: (entries: Entry[]) => void, options?: WatchOptions) =>
       watches.watch(() => list(path), receive, options),
     stat,
+    /** Keep a verified copy on this device. Pass false to remove an explicit selection. */
+    pin: (path: string, offline = true) => call<Pin | null>("pin", {path, offline}),
     pending: () => call<Pending[]>("pending"),
     /** Resolves at the durable local commit. Sync continues delivery in the background. */
     async put(path: string, file: Blob, options: PutOptions = {}) {
@@ -247,6 +262,11 @@ export async function openSync(options: Options) {
     /** Drive the outbox to completion or a blocked write. Check the returned status. */
     flush: () => call<Status>("flush"),
     retry: () => call<null>("retry"),
+    /** Read this device's offline selections without a network request. */
+    pins: () => call<Pins>("pins"),
+    refreshPins: () => call<Pins>("refreshPins"),
+    /** Release a selection by ID even when its original path is unavailable. */
+    unpin: ({space, node}: Pick<Pin, "space" | "node">) => call<null>("unpin", {space, node}),
     discard: ({space, intent}: WriteId) => call<null>("discard", {space, intent}),
     space: async (name: string) => openSpace(invoke, await call<string>("space", {name}), watches),
     close() {

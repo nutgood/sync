@@ -22,6 +22,7 @@ export type Result<T> = { value: T; write?: Receipt };
 export type Change =
   | { type: "status"; status: Status }
   | { type: "changed"; space: string }
+  | { type: "pins"; space: string }
   | { type: "conflict"; space: string; node: string }
   | { type: "enrollment" }
   | { type: "verificationFailed"; space: string | null }

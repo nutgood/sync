@@ -307,10 +307,24 @@ test("directory subscriptions deliver offline writes and discards and stop on ab
   } finally { await cleanup(); }
 });
 
-test("the newest download and pending file survive evictions and an offline restart", async ({devices}) => {
+test("a pin, the newest download and a pending file survive eviction and an offline restart", async ({devices}) => {
   const {page, peer} = devices;
   const {link, cleanup} = await openDevices(page, peer);
   try {
+    await page.evaluate(async () => {
+      await window.example.space.put("/favorite", new Blob(["keep offline"]));
+    });
+    await visible(peer, ["favorite"], 15_000);
+    const pin = await peer.evaluate(async () => {
+      const {space, sync} = window.example;
+      const item = await space.pin("/favorite");
+      if (!item) throw new Error("Missing selection");
+      const pins = await sync.refreshPins();
+      if (pins.items[0]?.node !== item.node || pins.used <= 0) throw new Error("Pin not retained");
+      return item;
+    });
+    expect(pin).toMatchObject({state: "ready", files: 1, bytes: 12});
+    expect(await page.evaluate(async () => (await window.example.sync.pins()).items)).toHaveLength(0);
     // Both files fit individually. Together they exceed the 128 MiB cache.
     let expected: number[] = [];
     for (const name of ["older", "current"]) {
@@ -348,5 +362,16 @@ test("the newest download and pending file survive evictions and an offline rest
       };
     });
     expect(check).toEqual({digest: expected, draft: "stored offline", pending: 1, evicted: true});
+    const saved = await peer.evaluate(async item => {
+      const {space, sync} = window.example;
+      const text = await (await space.read("/favorite")).text();
+      // The draft changed the tree generation. Revalidate the saved
+      // selection against the new local tree, still without a network.
+      await sync.refreshPins();
+      const pin = (await space.stat("/favorite"))?.pin;
+      await sync.unpin(item);
+      return {text, pin, remaining: (await sync.pins()).items.length};
+    }, pin);
+    expect(saved).toEqual({text: "keep offline", pin: {direct: true, state: "ready"}, remaining: 0});
   } finally { await cleanup(); }
 });

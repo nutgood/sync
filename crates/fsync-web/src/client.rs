@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap};
 
 use fsync_client::{
     AccountStatus, EnrollmentOutcome, EnrollmentRequest, Error, Event, HostError, KeyChoice,
-    ManifestId, Node, NodeKind, PutOptions, SpaceId, Sync, Transfer, VersionId,
+    ManifestId, Node, NodeId, NodeKind, PutOptions, SpaceId, Sync, Transfer, VersionId,
 };
 use futures::future::{Either, select};
 use serde::Deserialize;
@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::{
     host,
-    session::{phase, status},
+    session::{offline, phase, pin_state, pin_summary, status},
 };
 
 #[wasm_bindgen]
@@ -91,6 +91,17 @@ enum Command {
     Stat {
         space: SpaceId,
         path: String,
+    },
+    Pins,
+    RefreshPins,
+    Pin {
+        space: SpaceId,
+        path: String,
+        offline: bool,
+    },
+    Unpin {
+        space: SpaceId,
+        node: NodeId,
     },
     Write {
         space: SpaceId,
@@ -219,6 +230,7 @@ impl BrowserClient {
                 }
                 Event::Tamper { space, .. } => json!({"type":"verificationFailed","space":space}),
                 Event::EnrollmentRequested { .. } => json!({"type":"enrollment"}),
+                Event::PinsChanged { space } => json!({"type":"pins","space":space}),
                 _ => continue,
             };
             emit.call1(&JsValue::UNDEFINED, &value.to_string().into())?;
@@ -365,10 +377,34 @@ impl BrowserClient {
                     return Ok(Value::Null);
                 };
                 let info = node.space().directory().await?.entry(node.id()).await?;
+                let pin = node
+                    .pin_status()
+                    .map(|p| json!({"direct":p.direct,"state":pin_state(p.state)}));
                 Ok(
                     json!({"id":info.id,"name":info.name,"size":info.size,"media":info.media_type,
-                    "version":info.version,"conflict":info.conflict}),
+                    "version":info.version,"conflict":info.conflict,"pin":pin}),
                 )
+            }
+            Pins | RefreshPins => {
+                if matches!(request, RefreshPins) {
+                    s.refresh_pins().await?;
+                }
+                offline(s, s.pins()?.into_iter().map(pin_summary).collect())
+            }
+            Pin {
+                space,
+                path,
+                offline,
+            } => Ok(s
+                .space_by_id(space)
+                .await?
+                .pin(&path, offline)
+                .await?
+                .map(pin_summary)
+                .unwrap_or(Value::Null)),
+            Unpin { space, node } => {
+                s.space_by_id(space).await?.pin_node(node, false).await?;
+                Ok(Value::Null)
             }
             Write {
                 space,

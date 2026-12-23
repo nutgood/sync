@@ -4,12 +4,7 @@ use serde_json::{Value, json};
 
 use super::Drive;
 
-pub(super) use crate::session::pin_state as state;
-
-pub(super) fn summary(p: PinInfo) -> Value {
-    json!({"space":p.space, "node":p.node, "files":p.files, "documents":p.documents, "bytes":p.bytes,
-        "skipped":p.skipped, "state":state(p.state)})
-}
+pub(super) use crate::session::{pin_state as state, pin_summary as summary};
 
 impl Drive {
     pub(super) fn entry_in(&self, space: SpaceId, n: &NodeInfo) -> Value {
@@ -44,12 +39,6 @@ impl Drive {
             item["entry"] = self.saved_entry(pin).await.unwrap_or(Value::Null);
             items.push(item);
         }
-        let (used, limit) = device.pin_usage();
-        let databases: Vec<_> = device.stream_pins()?.into_iter().filter_map(|p| {
-            let name = p.name.strip_prefix("org.fsync.sqlite/")?;
-            Some(json!({"space":p.space, "name":name, "version":p.version, "state":state(p.state),
-                "bytes":p.bytes, "events":p.events}))
-        }).collect();
-        Ok(json!({"items":items,"databases":databases, "used":used, "limit":limit}))
+        crate::session::offline(device, items)
     }
 }
