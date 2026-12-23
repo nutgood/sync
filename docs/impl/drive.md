@@ -28,7 +28,8 @@ data. Use a host you trust to serve the code that handles your keys.
    same document on the second device and type at different positions.
    Watch the [live cursors](live.md) and check that both edits appear.
    [Document editing](documents.md) also covers restoring a version and
-   downloading plain text.
+   downloading plain text. **Writer copy** makes an independent Office
+   file in **My drive** with the current text and formatting.
 4. **Try a network outage.** Close the editor and choose **Make available
    offline** from the document's menu. Do the same for **Travel plans**.
    Check **Offline files** for a green check on each selection. Keep the
@@ -99,7 +100,9 @@ only exports the files and documents in the tree.
 3. The [Sync client](../../crates/fsync-client/src/) verifies the session and log, uploads encrypted objects and commits the write. The [Drive executable](../../crates/drive/src/main.rs) serves the app, the local identity service and the Sync HTTP and WebSocket endpoints on one origin. The [server](../../crates/fsync-server/) stores metadata in SQLite or [PostgreSQL](../postgresql.md) and encrypted objects in local files.
 4. Other enrolled devices receive updates and catch up to a verified log position. Each device verifies and opens the requested data locally. Directory traversal uses IDs, so same-name siblings and concurrent edits can be handled independently. A stale text edit can be saved as a copy.
 
-[Transfer benchmarks](drive-transfers.md) measure local preparation, peer visibility and cold downloads from 1 MB to 1 GB across six storage and network profiles.
+Drive groups up to 24 consecutive files in the same folder when each is at most 256 KiB and the group totals at most 1,792 KiB. They share one signed change and can be exported individually while pending. A conflicting name triggers individual retries so the rest can still upload. A ZIP download can read up to six members in parallel while writing them in order.
+
+[Transfer benchmarks](drive-transfers.md) measure first feedback, local preparation, peer visibility and cold downloads from 1 MB to 1 GB. The selection tests also time uploads and ZIP downloads for 24 files.
 
 The `drive-web` Cargo profile enables whole-program optimization. It favors smaller code for the browser adapter and async client while leaving the chunker, compression and cryptography on the speed-oriented release settings. The launcher omits the WebAssembly debugging name section.
 
@@ -113,7 +116,9 @@ For a local account, the [browser store](../../drive/src/store.ts) uses separate
 
 Cached, pending and pinned Sync objects already contain authenticated ciphertext. Drive stores these bytes directly in version 2 blob records. It still verifies the requested chunks before returning file contents. A copy of the browser store can reveal which ciphertext is also present on the host. Keep the browser profile and the Drive origin trusted.
 
-The browser can open older, locally wrapped objects without a database rewrite. Before rolling back to a build that predates version 2 records, finish syncing pending changes and export any edits that cannot sync. Older builds cannot read new blob records. Keep the current build available for recovery.
+Drive commits groups of pending containers in strict IndexedDB transactions. Only durable groups can enter an early upload. A storage failure leaves the file unpublished. The download cache writes verified data and the corresponding size records in the same transaction. Drive can still save the file if that optional cache runs out of room.
+
+Drive opens older, locally wrapped objects without a database rewrite. Use a rollback build that can read both formats, such as `8aeb4e6`. This matters even when the server has no database migration. An older browser build may be unable to open pending files. Finish syncing or export any unsent work before reverting further. Keep the compatible build and the browser profile available for recovery.
 
 The worker keeps the short-lived login token in memory. A signed device challenge can renew an unlocked session during the host's 30-day device proof window. A fresh sign-in challenge prompts for a local account password or opens a provider sign-in window. Signing out stops the worker and leaves the encrypted local replica on that browser. Web Locks permit a single writer per account and browser profile.
 
@@ -136,6 +141,8 @@ When another tab remains open, the replacement page can rejoin the active worker
 A non-extractable one-use Web Crypto key is stored in IndexedDB. The sealed payload stays in memory until the page is hidden for navigation, when it passes through tab-scoped session storage. The replacement document removes the payload immediately. Only a reload within 90 seconds can claim it. Claiming deletes the corresponding key in one read/write transaction. AES-GCM binds the payload to the client, origin, endpoint and key identifier. Unclaimed keys are bounded and swept on the next insertion. The feature requires both storage mechanisms and assumes a trusted browser and trusted application code. It does not protect a compromised origin or a copied live browser profile.
 
 When starting a new worker, Drive checks the instance salt, requires an existing enrolled replica and checks the device with Sync before displaying files. A refresh cannot register a user, add a device or bypass a required login. Pending local writes remain encrypted in the replica. Admin checks authorization again on the server. Sign-out, removal or a failed check returns to sign-in. A browser crash or discarded tab can skip the page transition and require another login. Save unsent editor text before refreshing. A link viewer never gets a handoff. The [refresh checks](../../drive/tests/refresh.spec.ts) cover pending uploads, replay and revocation.
+
+Drive discards partial responses and can retry an interrupted, immutable chunk request once within its original deadline. Browser downloads use up to three groups per file. After verified data has arrived, a connection failure can trigger one automatic resume. The reader cancels the remaining requests and probes the new speed from the next byte of the same version. It never retries a verification failure. A persistent outage aborts the save and leaves an existing destination intact.
 
 The worker retries a failed fetch once during startup for GET requests and POST requests carrying an idempotency key. The original timeout still applies. It never automatically resubmits a one-use setup link. If registration was interrupted, sign in again in the same browser profile to [continue with the original account keys](decisions/client.md#implementation-note-client-24-resuming-account-and-root-creation). The [registration tests](../../drive/tests/auth.spec.ts) lose real server replies before checking retries and recovery.
 

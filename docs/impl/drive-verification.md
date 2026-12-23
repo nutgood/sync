@@ -23,7 +23,7 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [Recovery](../../drive/tests/recovery.spec.ts) | Each numbered group matches the downloaded file on a narrow screen. The challenge excludes the fixed prefix. |
 | [Devices](../../drive/tests/devices.spec.ts) | Pair, revoke, take a stopped-server backup, recover on a fresh profile and check the downloaded bytes. |
 | [Transfers](../../drive/tests/transfers.spec.ts) | Check rates and acknowledgements, send small files in a batch, recover a failed ZIP and reconnect after a local outage. |
-| [Streaming](../../drive/tests/transfer.spec.ts) | Interrupt a save, verify the previous destination, retry a partial response, compare the saved bytes and test constrained devices and unavailable workers. |
+| [Streaming](../../drive/tests/transfer.spec.ts) | Interrupt a save, verify the previous destination, recover an unread range, compare the saved bytes and test constrained devices and unavailable workers. |
 | [Folder listings](../../drive/tests/folder-refresh.spec.ts) | Refresh immediately when idle and coalesce changes during a slow listing. |
 | [Shared tabs](../../drive/tests/tabs.spec.ts) | Close the original tab during an upload, refresh two tabs, verify changes offline and isolate download progress. |
 | [Reload](../../drive/tests/refresh.spec.ts) | Reopen a pending upload across refresh and check that the one-use handoff expires. |
@@ -42,7 +42,7 @@ WebKit needs an active network interface even when all traffic stays on loopback
 
 ### Optional browser checks
 
-- Set `DRIVE_TEST_PREVIOUS_WEB` to an older web bundle to test pending uploads across a storage upgrade. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
+- Set `DRIVE_TEST_PREVIOUS_WEB` to an older web bundle to test pending uploads across a storage upgrade. For the reverse direction, set `DRIVE_TEST_ROLLBACK_WEB` to a compatible fallback bundle. The [refresh tests](../../drive/tests/refresh.spec.ts) then stage unsent data, replace the UI on the same origin and verify the finished file on a second device. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
 - For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test a fresh, direct vendor download. Both options use disposable profiles.
 - Run the [transfer benchmarks](drive-transfers.md) separately to compare the time until the name appears, the local save, peer visibility and a verified cold download.
 
