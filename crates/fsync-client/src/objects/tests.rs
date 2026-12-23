@@ -1298,3 +1298,165 @@ fn acknowledged_upload_survives_cache_quota() {
     );
     assert_eq!(block_on(file.read_all()).unwrap(), bytes);
 }
+
+#[test]
+fn small_siblings_share_one_put_and_keep_individual_manifests() {
+    let (srv, sync, space) = setup("selection@example.org");
+    let parent = block_on(space.node("/")).unwrap().unwrap();
+    let mut sources = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..24 {
+        let name = format!("item-{i}.bin");
+        // Duplicate some content. Include both inline and external chunks.
+        let body = data(i / 2, if i == 0 { 0 } else { 64_000 });
+        sources.push((
+            name.clone(),
+            PutSource::Bytes(body.clone()),
+            PutOptions::default(),
+        ));
+        expected.push((name, body));
+    }
+    let nodes = block_on(parent.create_files(sources)).unwrap();
+    let pending = block_on(space.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].staged_files, 24);
+    assert_eq!(
+        block_on(sync.export_pending_files(space.id(), pending[0].intent)).unwrap(),
+        expected
+    );
+    for (node, (name, body)) in nodes.iter().zip(&expected) {
+        assert_eq!(block_on(node.path()).unwrap(), Some(format!("/{name}")));
+        assert_eq!(&block_on(node.read_all()).unwrap(), body);
+    }
+    let offset = srv.state.borrow().log.len();
+    block_on(sync.flush()).unwrap();
+    assert_eq!(sync.status().pending_bytes, 0);
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    {
+        let state = srv.state.borrow();
+        let requests = &state.log[offset..];
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(m, p)| *m == crate::host::Method::Put && p.ends_with("/chunks"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, p)| p.ends_with("/edges"))
+                .count(),
+            24
+        );
+    }
+    let peer = crate::testing::flows::second_device(&srv, &sync, "selection@example.org");
+    let other = block_on(peer.space("files")).unwrap();
+    for (name, body) in expected {
+        let node = block_on(other.node(&format!("/{name}"))).unwrap().unwrap();
+        assert_eq!(block_on(node.read_all()).unwrap(), body);
+    }
+}
+
+fn selected(name: &str, bytes: Vec<u8>) -> (String, PutSource, PutOptions) {
+    (
+        name.to_owned(),
+        PutSource::Bytes(bytes),
+        PutOptions::default(),
+    )
+}
+
+#[test]
+fn a_partial_selection_never_overwrites_an_intervening_create() {
+    let (_, _, space) = setup("interleave@example.org");
+    let parent = block_on(space.node("/")).unwrap().unwrap();
+    assert!(
+        block_on(parent.create_files(vec![selected("a", vec![1]), selected("a", vec![2])]))
+            .is_err()
+    );
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    struct DuringRead(Option<crate::Node>);
+    impl ByteSource for DuringRead {
+        fn read<'a>(
+            &'a mut self,
+            _: &'a mut [u8],
+        ) -> crate::LocalFuture<'a, Result<usize, HostError>> {
+            Box::pin(async move {
+                let Some(parent) = self.0.take() else {
+                    return Err(HostError::Cancelled);
+                };
+                parent
+                    .create_file("b", PutSource::Bytes(vec![3]), PutOptions::default())
+                    .await
+                    .unwrap();
+                Ok(0)
+            })
+        }
+    }
+    for concurrent in [None, Some(parent.clone())] {
+        let read = PutSource::Reader(Box::new(DuringRead(concurrent)));
+        assert!(
+            block_on(parent.create_files(vec![
+                selected("a", vec![1]),
+                ("b".to_owned(), read, PutOptions::default()),
+            ]))
+            .is_err()
+        );
+        assert!(block_on(space.node("/a")).unwrap().is_none());
+    }
+    let winner = block_on(space.node("/b")).unwrap().unwrap();
+    assert_eq!(block_on(winner.read_all()).unwrap(), vec![3]);
+    assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+}
+
+#[test]
+fn grouped_jobs_recover_from_quota_and_missing_edges_or_cancel_together() {
+    let (srv, sync, space) = setup("group-retry@example.org");
+    let root = block_on(space.node("/")).unwrap().unwrap();
+    let inputs = || {
+        vec![
+            selected("a", data(3, 50_000)),
+            selected("b", data(4, 60_000)),
+        ]
+    };
+    block_on(root.create_files(inputs())).unwrap();
+    let pending = block_on(space.pending()).unwrap();
+    block_on(space.cancel_pending(pending[0].intent)).unwrap();
+    assert!(block_on(space.list("/")).unwrap().is_empty());
+    assert_eq!(sync.status().pending_bytes, 0);
+    let nodes = block_on(root.create_files(inputs())).unwrap();
+    srv.set_quota(Some(0));
+    block_on(sync.flush()).unwrap();
+    let blocked = block_on(space.pending()).unwrap();
+    assert_eq!(
+        blocked[0].blocked,
+        Some(fsync_proto::ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(
+        block_on(sync.export_pending_files(space.id(), blocked[0].intent))
+            .unwrap()
+            .len(),
+        2
+    );
+    srv.set_quota(None);
+    let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hit = dropped.clone();
+    let other = srv.clone();
+    srv.set_intercept(move |req| {
+        if req.url.contains("/edges") && !hit.replace(true) {
+            let ids: Vec<_> = other.state.borrow().chunks.keys().copied().collect();
+            for id in ids {
+                other.drop_chunk(&id);
+            }
+        }
+        None
+    });
+    block_on(sync.retry_blocked()).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(dropped.get());
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    assert_eq!(sync.status().pending_bytes, 0);
+    for node in nodes {
+        assert!(block_on(node.versions()).unwrap()[0].seq.is_some());
+    }
+}

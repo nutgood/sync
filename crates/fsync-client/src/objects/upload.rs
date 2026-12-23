@@ -324,21 +324,20 @@ fn next_limit(bytes: u64, ms: u64) -> u64 {
 async fn put_local_group(
     inner: &Inner,
     t: &Target,
-    locality: [u8; 32],
-    group: Vec<ChunkId>,
+    group: impl ExactSizeIterator<Item = (ChunkId, [u8; 32])>,
 ) -> Result<(), Error> {
     let mut owned = Vec::with_capacity(group.len());
     // Start independent IndexedDB reads together within this group's
     // existing ciphertext budget. Keep the wire order deterministic.
     let mut reads = futures::stream::iter(group)
-        .map(|id| async move { (id, local_chunk(inner, &id).await) })
+        .map(|(id, locality)| async move { (id, locality, local_chunk(inner, &id).await) })
         .buffered(4);
-    while let Some((id, bytes)) = reads.next().await {
-        owned.push((id, bytes?));
+    while let Some((id, locality, bytes)) = reads.next().await {
+        owned.push((id, locality, bytes?));
     }
     let items: Vec<_> = owned
         .iter()
-        .map(|(id, b)| (*id, locality, b.as_slice()))
+        .map(|(id, locality, b)| (*id, *locality, b.as_slice()))
         .collect();
     put_group(inner, t, &items).await
 }
@@ -391,7 +390,8 @@ async fn send_groups(
             };
             pending.push(async move {
                 let started = inner.now_ms();
-                let result = put_local_group(inner, t, locality, group).await;
+                let result =
+                    put_local_group(inner, t, group.into_iter().map(|id| (id, locality))).await;
                 let elapsed = inner.now_ms().saturating_sub(started);
                 (start, end, result, next_limit(bytes, elapsed))
             });
@@ -465,6 +465,65 @@ async fn upload_job(
     save_job(inner, owner, job, n).await
 }
 
+// Small files from a single transaction can share a have query, reservation
+// and PUT. Keep per-file manifests and localities and the normal retry path.
+const SMALL_FILE_BYTES: u64 = 2 << 20;
+const SMALL_FILE_COUNT: usize = 24;
+
+async fn send_small_files(
+    inner: &Inner,
+    owner: Owner<'_>,
+    t: &Target,
+    jobs: &mut Vec<UploadJob>,
+) -> Result<(), Error> {
+    if jobs.len() <= 1 {
+        return match jobs.pop() {
+            None => Ok(()),
+            Some(mut job) => upload_job(inner, owner, t, &mut job).await,
+        };
+    }
+    let mut seen = HashSet::new();
+    let mut group = Vec::new();
+    for job in jobs.iter() {
+        for &JobChunk(id, _) in &job.chunks {
+            if seen.insert(id) {
+                group.push((id, job.locality));
+            }
+        }
+    }
+    let ids: Vec<_> = group.iter().map(|item| item.0).collect();
+    let held = have(inner, t, &ids).await?;
+    group.retain(|item| !held.contains(&item.0));
+    put_local_group(inner, t, group.into_iter()).await?;
+
+    // Only independent edge registrations overlap. Persist results one at
+    // a time via the usual cancellation check and pending-byte accounting.
+    let mut edges = futures::stream::iter(jobs.drain(..))
+        .map(|job| async move {
+            let result =
+                register_edges(inner, t, &job.manifest_id, &job.edges, &job.edges_hash).await;
+            (job, result)
+        })
+        .buffer_unordered(UPLOAD_WINDOW);
+    while let Some((mut job, result)) = edges.next().await {
+        match result {
+            Ok(()) => {
+                job.edges_done = true;
+                let end = job.chunks.len();
+                save_job(inner, owner, &mut job, end).await?;
+            }
+            Err(Error::Server {
+                code: ErrorCode::MissingChunk,
+                ..
+            }) => {
+                upload_job(inner, owner, t, &mut job).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Runs every upload job of `intent` (C-10.2), resuming at `uploaded`.
 pub(crate) async fn run_uploads(
     inner: &Inner,
@@ -472,6 +531,12 @@ pub(crate) async fn run_uploads(
     intent: &Intent,
 ) -> Result<(), Error> {
     let t = Target::of(cell);
+    let owner = Owner {
+        cell,
+        intent: intent.id,
+    };
+    let mut small = Vec::new();
+    let mut bytes = 0;
     for m in &intent.uploads {
         let Some(mut job) = inner
             .db
@@ -484,18 +549,25 @@ pub(crate) async fn run_uploads(
                 intent.id
             )));
         };
-        upload_job(
-            inner,
-            Owner {
-                cell,
-                intent: intent.id,
-            },
-            &t,
-            &mut job,
-        )
-        .await?;
+        if job.edges_done {
+            continue;
+        }
+        if intent.uploads.len() == 1 {
+            return upload_job(inner, owner, &t, &mut job).await;
+        }
+        let size = job.chunks.iter().map(|c| c.1).sum::<u64>();
+        if job.uploaded != 0 || bytes + size > SMALL_FILE_BYTES || small.len() == SMALL_FILE_COUNT {
+            send_small_files(inner, owner, &t, &mut small).await?;
+            bytes = 0;
+        }
+        if job.uploaded != 0 || size > SMALL_FILE_BYTES {
+            upload_job(inner, owner, &t, &mut job).await?;
+        } else {
+            bytes += size;
+            small.push(job);
+        }
     }
-    Ok(())
+    send_small_files(inner, owner, &t, &mut small).await
 }
 
 /// Every chunk some upload job still lists (shared chunks between pending versions), from
