@@ -10,8 +10,15 @@ const conflict="Another tab changed the local draft. Download your changes befor
 // protect a slower save that finishes after another tab takes over.
 export async function drafts(db:Replica, edit:Edit, blob?:Blob) {
   if(edit.op==="drafts") return db.ordered(async()=>{
-    const rows=await db.scan("om",undefined,256);
-    return rows.map(([,data])=>decode(data as Uint8Array)).sort((a,b)=>b.time-a.time);
+    const list:Draft[]=[];
+    let start="om";
+    for(;;){
+      const rows=await db.scan(start,"om~",256);
+      for(const [,data] of rows) list.push(decode(data as Uint8Array));
+      if(rows.length<256) break;
+      start=String(rows[rows.length-1][0])+"\0";
+    }
+    return list.sort((a,b)=>b.time-a.time);
   });
   const {space,node}=edit;
   const index="om"+space+":"+node;

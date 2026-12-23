@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate";
 import { docx, pptx, xlsx } from "./office-fixtures";
-import { expect, register, test, Instance } from "./fixtures";
+import { credentials, expect, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, sync } from "./actions";
 import { blank, type NewFormat } from "../src/office/new";
 import type { Page } from "@playwright/test";
@@ -85,6 +85,43 @@ test("an interrupted edit survives an offline tab close and can be recovered fro
   await expect(second.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
   await button(second,"Close file").click();
   await sync(second);
+});
+
+test("a removed browser can export its only local Office draft before clearing the device",async({page,drive,browser})=>{
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  await sync(page);
+  const remote=await browser.newContext();
+  try {
+    const author=await remote.newPage();
+    await pair(page,author,drive.origin);
+    await open(author,"Fieldwork.odt").click();
+    await button(author,"Edit").click();
+    await field(author,"Paragraph 1").fill("Unpublished marsh observations");
+    await expect(author.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+    await author.close();
+    await button(page,"Devices").click();
+    await button(page,"Remove").click();
+    await button(page,"Remove device").click();
+    await expect(page.getByText("Second browser",{exact:true})).toHaveCount(0);
+    await button(page,"Close").click();
+    const revoked=await remote.newPage();
+    await revoked.goto(drive.origin);
+    await credentials(revoked,"robin",false);
+    await expect(revoked.getByRole("heading",{name:"This browser was removed"})).toBeVisible();
+    await expect(revoked.getByText(/No pending changes/)).toHaveCount(0);
+    await expect(revoked.getByRole("region",{name:"Office drafts"})).toContainText("Fieldwork.odt");
+    await button(revoked,"Clear removed device data").click();
+    await button(revoked,"Keep local data").click();
+    const draft=await bytes(revoked,()=>button(revoked,"Download draft").click());
+    expect(draft.name).toBe("Fieldwork.odt");
+    expect(content(draft.data)).toContain("Unpublished marsh observations");
+    await button(revoked,"Clear removed device data").click();
+    await button(revoked,"Discard and clear").click();
+    await expect(button(revoked,"Sign in")).toBeVisible();
+    await open(page,"Fieldwork.odt").click();
+    await expect(page.getByText("Untitled document",{exact:true})).toBeVisible();
+  } finally {await remote.close();}
 });
 
 test("encrypted previews can be searched on a second device and follow replacement versions",async({page,browser,drive})=>{

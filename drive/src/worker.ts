@@ -404,7 +404,7 @@ async function command(request: object, transfer?: Blob | Download, cancelled?: 
 async function handle(client:Client, { request, blob, stream }: Packet, signal?: AbortSignal) {
   if (!await ready) throw new Error("Drive could not start.");
   signal?.throwIfAborted();
-  if (removed && !["pending","exportPending","forgetRemoved","signOut"].includes(request.op)) {
+  if (removed && !["pending","exportPending","drafts","latestDraft","forgetRemoved","signOut"].includes(request.op)) {
     throw new Error("This browser was removed. Only local recovery is available.");
   }
   switch (request.op) {
