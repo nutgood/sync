@@ -35,7 +35,7 @@ async function prepareReload(saved:Saved) {
   } finally { saved.unlock.fill(0); }
 }
 let paused = false;
-type Download = { chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
+type Download = { progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
 let closing = false;
 let removed = false;
 
@@ -359,6 +359,7 @@ const host = {
     download.signal?.throwIfAborted();
     if (download.writer) await download.writer.write(bytes);
     else download.chunks.push(bytes);
+    download.progress?.(bytes.byteLength);
   },
 };
 
@@ -451,16 +452,33 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
       if (quota && usage != null && blob.size > quota - usage) {
         throw new Error("There is not enough browser storage to stage this file.");
       }
+      meter.preparing(true);
       try { return await command(request, blob); }
-      finally { scans.close(); }
+      finally { scans.close(); meter.preparing(false); }
     }
     case "read": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
+      if (request.op === "read" && request.downloadSize) {
+        const total = request.downloadSize;
+        let done = 0, last = 0;
+        download.progress = n => {
+          done += n;
+          const now = performance.now();
+          if (done >= total || now-last >= 80) {
+            last = now;
+            event({type:"downloadProgress",done,total});
+          }
+        };
+      }
       try {
         const cancelled = signal && new Promise<void>(done =>
           signal.addEventListener("abort",() => done(),{once:true}));
-        const result = await command(request, download, cancelled);
+        // The save dialog's estimate belongs to the UI. Pass only the
+        // authenticated read target to the strict Rust command decoder.
+        const target = request.op === "read" ?
+          { op:"read", space:request.space, node:request.node, version:request.version } : request;
+        const result = await command(target, download, cancelled);
         signal?.throwIfAborted();
         await writer?.close();
         const body = new Blob(download.chunks);

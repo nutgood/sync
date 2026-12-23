@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { action, add, button, bytes, dialog, open, pair, screenshot, sync } from "./actions";
+import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 import { expect, register, test } from "./fixtures";
 
 test("sync details measure encrypted reads and distinguish local changes from a running upload", async ({ drive, page, browser }) => {
@@ -35,4 +35,79 @@ test("sync details measure encrypted reads and distinguish local changes from a 
   } finally {
     await peer.close();
   }
+});
+
+test("a second selection queues in its own destination while encryption is busy",async({drive,page})=>{
+  await register(page,drive.setup,"tide");
+  await newFolder(page,"Working copies");
+  await sync(page);
+  const gate=await page.workers()[0].evaluateHandle(()=>{
+    let resume!:()=>void;
+    const pause=new Promise<void>(done=>resume=done);
+    const state={resume,held:false};
+    const host=Reflect.get(globalThis,"driveHost");
+    Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
+      if(op==="scanBlock") { state.held=true; await pause; }
+      return host(op,args);
+    });
+    return state;
+  });
+  const choose = (name:string,size:number) => field(page,"Select files to upload").setInputFiles({
+    name, mimeType:"application/octet-stream", buffer:randomBytes(size),
+  });
+  try {
+    await choose("Field study.bin",4*1024*1024);
+    await expect.poll(()=>gate.evaluate(s=>s.held)).toBe(true);
+    await expect(page.locator("#sync-status")).toHaveText("Preparing file");
+    await expect(page.locator(".transfer")).toContainText("Encrypting on device");
+    await open(page,"Working copies").click();
+    await expect(page.getByRole("heading",{name:"Working copies"})).toBeVisible();
+    await expect(button(page,"Upload")).toBeEnabled();
+    await choose("Second.bin",62_000);
+    await expect(page.locator(".transfer")).toContainText("+1 queued");
+    await screenshot(page,"transfer-queue");
+  } finally { await gate.evaluate(s=>s.resume()); }
+  await expect(open(page,"Second.bin")).toBeVisible();
+  await expect(open(page,"Field study.bin")).toHaveCount(0);
+  await page.goBack();
+  await expect(open(page,"Field study.bin")).toBeVisible();
+  await expect(open(page,"Second.bin")).toHaveCount(0);
+});
+
+test("remaining bytes decrease on acknowledgement and the progress panel stays usable",async({drive,page,context,browserName})=>{
+  test.skip(browserName !== "chromium","Requires interception of worker requests.");
+  await register(page,drive.setup,"inlet");
+  await sync(page);
+  let release!:()=>void,first!:()=>void,count=0;
+  const rest=new Promise<void>(done=>release=done);
+  const initial=new Promise<void>(done=>first=done);
+  await context.route("**/chunks?reservation=*",async route=>{
+    await (++count<=4 ? initial : rest);
+    await route.continue();
+  });
+  try {
+    await add(page,"Field survey.bin",randomBytes(24*1024*1024),"application/octet-stream");
+    const buttonProgress=button(page,"Show upload progress");
+    await expect(buttonProgress).toContainText("remaining");
+    const remaining=buttonProgress.locator(".info > span").first();
+    const before=await remaining.innerText();
+    await expect.poll(()=>count).toBe(4);
+    first();
+    await expect.poll(()=>count).toBeGreaterThan(4);
+    await expect(remaining).not.toHaveText(before);
+    await expect(buttonProgress).toContainText("/s");
+    await screenshot(page,"transfer-progress");
+    await page.setViewportSize({width:390,height:844});
+    await expect(buttonProgress).toBeVisible();
+    expect(await buttonProgress.evaluate(el => {
+      const r=el.getBoundingClientRect(), toast=document.querySelector(".toast");
+      return el.scrollWidth<=el.clientWidth && r.left>=0 && r.right<=innerWidth &&
+        (!toast || toast.getBoundingClientRect().bottom<r.top);
+    })).toBe(true);
+    await buttonProgress.click();
+    await expect(dialog(page)).toContainText("Uploading encrypted data");
+    await button(page,"Close").click();
+  } finally { first(); release(); }
+  await sync(page);
+  await expect(button(page,"Show upload progress")).toHaveCount(0);
 });

@@ -120,11 +120,21 @@ test("closing a preview during a cache write still records the stored chunk",asy
   } finally { await next.close(); }
 });
 
-test("an unavailable scanner worker falls back to the serial uploader",async({drive,page,context,browser})=>{
-  await context.route("**/scan.worker-*.js",route=>route.abort());
+test("an unavailable scanner worker falls back to the serial uploader",async({drive,page,browser})=>{
   await register(page,drive.setup,"ferry");
+  const attempts = await page.workers()[0].evaluateHandle(()=>{
+    // Nested worker requests do not necessarily reach Playwright's router.
+    // Force the construction failure inside the actual sync worker.
+    const probe = {count:0};
+    Object.defineProperty(navigator,"hardwareConcurrency",{value:4,configurable:true});
+    Reflect.set(globalThis,"Worker",class {
+      constructor(){ probe.count++; throw new Error("Scanner unavailable"); }
+    });
+    return probe;
+  });
   const data=randomBytes(3*1024*1024+23);
   await add(page,"Offline scanner.bin",data,"application/octet-stream");
+  expect(await attempts.evaluate(p=>p.count)).toBeGreaterThan(0);
   await sync(page);
   const peer=await browser.newPage();
   try {

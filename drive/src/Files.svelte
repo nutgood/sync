@@ -49,6 +49,7 @@
   import IconButton from "./ui/IconButton.svelte";
   import Modal from "./ui/Modal.svelte";
   import Privacy from "./ui/Privacy.svelte";
+  import TransferTray from "./TransferTray.svelte";
   import Spinner from "./ui/Spinner.svelte";
 
   type Dialog = {kind:"sync" | "devices" | "developer" | "views" | "leave"}
@@ -87,6 +88,9 @@
   let menu = $state.raw<Popover>();
   let toast = $state("");
   let job = $state("");
+  let preparing = $state("");
+  let queued = $state(0);
+  let saving = $state(false);
   let skipped = $state.raw<string[]>([]);
   let grid = $state(true);
   let dropping = $state(false);
@@ -170,28 +174,46 @@
 
   async function perform(label: string, run: () => Promise<void>) {
     if (job) return;
-    job = label; drive.error = ""; drive.progress = {done:0,total:0};
+    job = label; drive.error = "";
     try { await run(); }
     catch (err) { if (!(err instanceof Error && err.name === "AbortError")) drive.error = message(err); }
     finally { job = ""; drive.changed(); }
   }
 
+  // Capture the destination and filesystem entries during the gesture. Keep
+  // local writes ordered, but let the user navigate, download or add another
+  // selection without waiting for this one to finish.
+  let batches = Promise.resolve();
   function transfer(batch: () => Promise<UploadFile[]>, update?: Item) {
     if (!canWrite && !update) return;
-    // Pin the selected folder before awaiting a file picker or directory walk.
     const destination = here;
-    void perform("Preparing files…",async () => {
+    const selection = batch().then(files => ({files}), error => ({error}));
+    if (!queued) {
       skipped = [];
-      const batchFiles = await batch();
-      if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
-      const errors = await upload(bridge,destination,batchFiles,(file,i) => {
-        job = (i + 1) + " of " + batchFiles.length + " · " + file.name;
-        drive.progress = {done:0,total:file.size};
-      },update);
-      if (errors.length) skipped = errors;
-      else success(update ? "New version saved locally" : batchFiles.length === 1 ? "File saved locally" : batchFiles.length + " files saved locally");
-      // The persistent outbox and run loop take over once each file is staged.
-      // Don't keep the transfer UI locked behind other spaces or a slow network.
+      drive.error = "";
+      drive.progress = {done:0,total:0};
+    }
+    queued++;
+    batches = batches.then(async () => {
+      try {
+        const result = await selection;
+        if ("error" in result) throw result.error;
+        const batchFiles = result.files;
+        if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
+        const errors = await upload(bridge,destination,batchFiles,(file,i) => {
+          preparing = batchFiles.length > 1 ? (i+1) + " of " + batchFiles.length + " · " + file.name : file.name;
+          drive.progress = {done:0,total:file.size};
+        },update);
+        if (errors.length) skipped = [...skipped,...errors];
+        else success(update ? "New version saved locally" : batchFiles.length === 1 ? "File saved locally" : batchFiles.length + " files saved locally");
+      } catch (err) {
+        drive.error = message(err);
+      } finally {
+        queued--;
+        preparing = "";
+        drive.progress = {done:0,total:0};
+        drive.changed();
+      }
     });
   }
   function pick(input: HTMLInputElement, file?: Item) {
@@ -200,9 +222,14 @@
     if (files.length) transfer(async () => files,file);
   }
   function save(items: Item[]) {
-    void perform("Preparing download…",async () => {
-      if (items.length === 1 && (items[0].kind === "file" || items[0].kind === "document")) await download(bridge,items[0]);
-      else await downloadZip(bridge,items,spaces);
+    const singleFile = items.length === 1 && (items[0].kind === "file" || items[0].kind === "document");
+    void perform(singleFile ? items[0].name : "Preparing ZIP…",async () => {
+      saving = singleFile;
+      drive.downloadProgress = { done:0,total:singleFile ? items[0].size ?? 0 : 0 };
+      try {
+        if (singleFile) await download(bridge,items[0]);
+        else await downloadZip(bridge,items,spaces);
+      } finally { saving=false; }
     });
   }
   async function saveFolder() {
@@ -251,7 +278,7 @@
   }
 </script>
 
-<svelte:window onkeydown={key} onbeforeunload={e => {if (job || status?.pending) { e.preventDefault(); e.returnValue = true; }}}
+<svelte:window onkeydown={key} onbeforeunload={e => {if (job || queued || status?.pending) { e.preventDefault(); e.returnValue = true; }}}
   ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
   ondragover={e => {e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canWrite && !job && !dialog ? "copy" : "none";}}
   ondrop={drop}/>
@@ -326,7 +353,7 @@
               onclick={() => show({kind:"sync"})}>
               {#if !status?.online || drive.paused}<CloudOff size={19}/>
               {:else if status?.blocked || status?.faults}<CircleAlert size={18}/>
-              {:else if status?.pending || $transfers.uploading || $transfers.downloading || $transfers.publishing || $transfers.checking}<Spinner size={17}/>{:else}<CloudCheck size={20}/>{/if}
+              {:else if status?.pending || $transfers.preparing || $transfers.uploading || $transfers.downloading || $transfers.publishing || $transfers.checking}<Spinner size={17}/>{:else}<CloudCheck size={20}/>{/if}
               <span id="sync-status">{statusMessage}</span>
             </button>
           {/if}
@@ -465,7 +492,7 @@
           <Option icon={Bot} action={() => show({kind:"machines"})}>Service accounts</Option>
           <Option icon={Cloud} action={() => show({kind:"sync"})}>Sync details</Option>
           <Option icon={SquareTerminal} disabled={!syncSpace?.root} action={() => show({kind:"developer"})}>Developer tools</Option><hr/>
-          <Option icon={LogOut} disabled={!!job} action={() => status?.pending ? show({kind:"leave"}) : onLock()}>Sign out</Option>
+          <Option icon={LogOut} disabled={!!job || !!queued} action={() => status?.pending ? show({kind:"leave"}) : onLock()}>Sign out</Option>
         {:else}
           <Option icon={FileUp} action={() => picker?.click()}>Upload files</Option>
           <Option icon={FolderUp} action={() => folders?.click()}>Upload folder</Option>
@@ -510,12 +537,10 @@
         history={viewer ? undefined : () => {if (dialog?.kind === "preview") show({kind:"versions",file:dialog.file});}}/>
     {/if}
     {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
-    {#if job}
-      <div class="transfer" role="status">
-        <div class="inline"><Spinner/><span class="single-line">{job}</span></div>
-        {#if drive.progress.total > 0}<progress value={drive.progress.done} max={drive.progress.total}></progress>{/if}
-      </div>
-    {:else if toast}
+    <TransferTray {job} file={preparing} {queued} {saving} progress={drive.progress}
+      download={drive.downloadProgress} {status} traffic={$transfers} paused={drive.paused}
+      details={!viewer && syncSpace && !dialog ? () => show({kind:"sync"}) : undefined}/>
+    {#if !job && !queued && toast}
       <div class="toast" role="status"><Check size={17}/>{toast}</div>
     {/if}
   </div>

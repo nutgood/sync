@@ -4,7 +4,7 @@ import type { Pending, SyncStatus } from "./types";
 // paths nor response contents, and never persist activity between sessions.
 export function emptyTransfers() {
   return {
-    uploading: 0, downloading: 0, publishing: 0, checking: 0,
+    preparing: false, uploading: 0, downloading: 0, publishing: 0, checking: 0,
     up: 0, down: 0, upRate: 0, downRate: 0,
     lastContact: 0, lastCheck: 0, lastUpload: 0, lastDownload: 0, lastCommit: 0,
     delay: "", retryAt: 0,
@@ -99,6 +99,11 @@ export class TransferMeter {
     }
   }
 
+  preparing(value: boolean) {
+    this.data.preparing = value;
+    this.publish();
+  }
+
   request(url: URL, method: string, bytes: number) {
     const lane: Lane | null = method === "PUT" && url.pathname.endsWith("/chunks") ? "uploading" :
       method === "POST" && url.pathname.endsWith("/chunks/read") ? "downloading" :
@@ -151,6 +156,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
   if (t.uploading) return "Uploading";
   if (t.publishing) return "Publishing";
   if (t.downloading) return "Downloading";
+  if (t.preparing) return "Preparing file";
   if (status.pending) {
     if (t.delay) return "Retry pending";
     if (t.checking) return "Checking changes";

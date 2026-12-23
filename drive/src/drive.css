@@ -160,12 +160,13 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 .drag-overlay,.scrim { position:fixed; inset:0; z-index:25; background:#13254952; backdrop-filter:blur(2px) }
 .drag-overlay { display:grid; place-items:center; pointer-events:none }
 .drag-overlay > div { text-align:center; display:grid; gap:14px; place-items:center; padding:45px; border-radius:22px; color:var(--blue); background:white; box-shadow:0 10px 30px #1b366e29; overflow-wrap:anywhere; max-width:85vw }
-.transfer,.toast { position:fixed; bottom:24px; z-index:22; background:#1b2946; color:white; border-radius:13px; font-size:13px; padding:14px 20px; box-shadow:0 6px 30px #14244a1c; max-width:calc(100vw - 36px) }
+.toast { position:fixed; bottom:24px; z-index:22; background:#1b2946; color:white; border-radius:13px; font-size:13px; padding:14px 20px; box-shadow:0 6px 30px #14244a1c; max-width:calc(100vw - 36px) }
 .toast { display:flex; align-items:center; justify-content:center; gap:11px; left:50%; transform:translateX(-50%); width:max-content; overflow-wrap:anywhere }
 .toast svg { color:#61ddb4 }
-.transfer { right:24px; width:325px }
-.transfer progress { margin:12px 0 2px }
-.transfer progress::-webkit-progress-value { background:#6c9eff }
+.app:has(.tray .task+.task) .drive-body { padding-bottom:285px }
+@media (max-width:1120px) {
+  .tray ~ .toast { bottom:calc(120px + env(safe-area-inset-bottom)) }
+}
 
 .editor { width:min(700px,calc(100vw - 28px)) }
 .editor-text { font:14px/1.6 ui-monospace,monospace; min-height:120px; max-height:43dvh; tab-size:4 }
@@ -272,8 +273,7 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
   .preview-stage pre { font-size:13px; padding:14px }
   .preview-footer .button { padding:8px; font-size:12px; gap:5px }
   .preview-footer .button-group { gap:6px }
-  .toast,.transfer { bottom:15px }
-  .transfer { right:18px }
+  .toast { bottom:15px }
   .properties dd { font-size:12px }
 }
 @media(max-width:540px) {

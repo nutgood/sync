@@ -130,6 +130,7 @@ export type DriveEvent =
   | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" | "resumed" }
   | { type: "alert" | "fatal"; message: string }
   | { type: "progress"; done: number; total: number }
+  | { type: "downloadProgress"; done: number; total: number }
   | { type: "registered" | "setupInterrupted" };
 
 export type IndexMode = "type" | "size";
@@ -217,7 +218,7 @@ export type CallMap = {
   restoreDocument: [Target & { name: string }, DocumentState];
   docPresence: [Target & { update: CursorUpdate }, Participant[]];
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
-  read: [Target & { version?: Id }, Blob];
+  read: [Target & { version?: Id; downloadSize?: number }, Blob];
   relocate: [Target & { parent: Id; name: string }, void];
   star: [Target & { on: boolean }, void];
   pin: [Target & { on: boolean }, PinInfo | null];

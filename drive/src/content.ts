@@ -35,7 +35,7 @@ export async function download(bridge: Bridge, file: Item, version?: Version) {
   const params = { ...target(file), version: version?.id };
   const name = version?.name || file.name;
   const size = version?.size ?? file.size ?? 0;
-  await saveDownload(name, size, stream => bridge.call("read", params, undefined, stream));
+  await saveDownload(name, size, stream => bridge.call("read", {...params,downloadSize:size}, undefined, stream));
 }
 
 export async function saveDownload(name: string, size: number, receive: (stream?: WritableStream) => Promise<Blob>) {

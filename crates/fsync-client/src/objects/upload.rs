@@ -14,7 +14,9 @@ use crate::config::{HAVE_SLICE_MAX, UPLOAD_REQUEST_MAX};
 use crate::error::Error;
 use crate::host::{BlobKind, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
-use crate::store::{Intent, JobChunk, UploadJob, pending_obj_key, put_rec, table};
+use crate::store::{
+    Intent, IntentState, JobChunk, UploadJob, outbox_key, pending_obj_key, put_rec, table,
+};
 
 /// `missing_chunk` on edges: redo have/upload at most this often (C-17.4).
 const MISSING_CHUNK_RETRIES: u32 = 3;
@@ -218,21 +220,62 @@ async fn local_chunk(inner: &Inner, id: &ChunkId) -> Result<Vec<u8>, Error> {
     )))
 }
 
-/// Persists a job's progress. A job whose row is gone was cancelled with its intent
-/// (C-16.5): nothing is written back and the upload stops (`NotFound`).
-async fn save_job(inner: &Inner, s: &SpaceId, job: &UploadJob) -> Result<(), Error> {
-    let k = pending_obj_key(s, &job.manifest_id);
-    if inner.db.get(table::PENDING_OBJ, &k).await?.is_none() {
+/// Only the writer of this intent may advance or rewind its cursor.
+#[derive(Clone, Copy)]
+struct Owner<'a> {
+    cell: &'a SpaceCell,
+    intent: u64,
+}
+
+fn moved_bytes(chunks: &[JobChunk], from: usize, to: usize) -> u64 {
+    chunks[from.min(to)..from.max(to)].iter().map(|c| c.1).sum()
+}
+
+/// Record the acknowledged prefix and the remaining byte count together.
+/// Serialize just this local commit with cancellation. Never hold the space
+/// mutex across a network request or recreate a discarded job (C-16.5).
+async fn save_job(
+    inner: &Inner,
+    owner: Owner<'_>,
+    job: &mut UploadJob,
+    end: usize,
+) -> Result<(), Error> {
+    let _state = owner.cell.state.lock().await;
+    let key = outbox_key(&owner.cell.id, owner.intent);
+    let Some(mut intent) = inner.db.get_rec::<Intent>(table::OUTBOX, &key).await? else {
+        return Err(Error::NotFound);
+    };
+    if intent.state != IntentState::Uploading || !intent.uploads.contains(&job.manifest_id) {
         return Err(Error::NotFound);
     }
+    let start = (job.uploaded as usize).min(job.chunks.len());
+    let moved = moved_bytes(&job.chunks, start, end);
+    let before = intent.pending_bytes;
+    intent.pending_bytes = if end >= start {
+        before.saturating_sub(moved)
+    } else {
+        before.saturating_add(moved)
+    };
+    job.uploaded = end as u64;
     let mut b = WriteBatch::default();
     put_rec(
         &mut b,
         table::PENDING_OBJ,
-        pending_obj_key(s, &job.manifest_id),
+        pending_obj_key(&owner.cell.id, &job.manifest_id),
         job,
     );
+    if before != intent.pending_bytes {
+        put_rec(&mut b, table::OUTBOX, key, &intent);
+    }
     inner.db.commit(b).await?;
+    if before != intent.pending_bytes {
+        inner.update_status(|s| {
+            s.pending_bytes = s
+                .pending_bytes
+                .saturating_sub(before)
+                .saturating_add(intent.pending_bytes);
+        });
+    }
     Ok(())
 }
 
@@ -297,7 +340,7 @@ async fn put_local_group(
 
 async fn send_groups(
     inner: &Inner,
-    owner: &SpaceId,
+    owner: Owner<'_>,
     t: &Target,
     job: &mut UploadJob,
     mut groups: Groups,
@@ -334,8 +377,7 @@ async fn send_groups(
             failure = Some(err);
         } else {
             limit = estimate;
-            job.uploaded = end as u64;
-            failure = save_job(inner, owner, job).await.err();
+            failure = save_job(inner, owner, job, end).await.err();
         }
     }
     failure.map_or(Ok(()), Err)
@@ -344,9 +386,9 @@ async fn send_groups(
 /// C-10.2 for one job, resuming at `uploaded`; `uploaded` is persisted after each group and
 /// `edges_done` at the end. `missing_chunk` from the edges call resets `uploaded` and redoes
 /// have/upload (at most 3 times, C-17.4).
-pub(crate) async fn upload_job(
+async fn upload_job(
     inner: &Inner,
-    owner: &SpaceId,
+    owner: Owner<'_>,
     t: &Target,
     job: &mut UploadJob,
 ) -> Result<(), Error> {
@@ -368,14 +410,13 @@ pub(crate) async fn upload_job(
                 ..
             }) if retries < MISSING_CHUNK_RETRIES => {
                 retries += 1;
-                job.uploaded = 0;
-                save_job(inner, owner, job).await?;
+                save_job(inner, owner, job, 0).await?;
             }
             Err(e) => return Err(e),
         }
     }
     job.edges_done = true;
-    save_job(inner, owner, job).await
+    save_job(inner, owner, job, n).await
 }
 
 /// Runs every upload job of `intent` (C-10.2), resuming at `uploaded`.
@@ -397,7 +438,16 @@ pub(crate) async fn run_uploads(
                 intent.id
             )));
         };
-        upload_job(inner, &cell.id, &t, &mut job).await?;
+        upload_job(
+            inner,
+            Owner {
+                cell,
+                intent: intent.id,
+            },
+            &t,
+            &mut job,
+        )
+        .await?;
     }
     Ok(())
 }

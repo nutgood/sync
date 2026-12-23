@@ -32,6 +32,7 @@ export class DriveState {
   linkError = $state("");
   linkOffline = $state(false);
   progress = $state.raw({done:0,total:0});
+  downloadProgress = $state.raw({done:0,total:0});
   private tick = $state(0);
   private pages: Location[] = [];
   private index = 0;
@@ -109,6 +110,7 @@ export class DriveState {
           case "alert": this.error = e.message; break;
           case "enrollment": this.pairing = true; break;
           case "progress": this.progress = e; break;
+          case "downloadProgress": this.downloadProgress = e; break;
         }
       });
       history.replaceState({page:0},"","/");
