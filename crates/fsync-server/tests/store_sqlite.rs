@@ -482,6 +482,36 @@ fn persists_across_reopen() {
     assert_eq!(counter(&s, Table::NsSpaces, b"ns"), 3);
 }
 
+/// Upgraded databases require writers that maintain the new secondary indexes.
+#[test]
+fn upgrade_v1_preserves_existing_rows_and_installs_the_new_catalogue() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("meta.sqlite3");
+    drop(SqliteStore::open(&path).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(
+        "DROP TABLE due; DROP TABLE reservation_by_space;
+        DROP TABLE link_token_by_space; UPDATE _schema SET version=1;
+        INSERT INTO account (k,v) VALUES (x'61', x'31');",
+    )
+    .unwrap();
+    drop(c);
+    let db = SqliteStore::open(&path).unwrap();
+    assert_eq!(get(&db, Table::Account, b"a"), Some(b"1".to_vec()));
+    for t in [
+        Table::Due,
+        Table::LinkTokenBySpace,
+        Table::ReservationBySpace,
+    ] {
+        assert_eq!(get(&db, t, b"a"), None);
+    }
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let v: i64 = c
+        .query_row("SELECT version FROM _schema", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+}
+
 /// server.md S-5.3: a database whose schema version is newer than the binary's is
 /// rejected at open.
 #[test]
@@ -490,7 +520,7 @@ fn newer_schema_rejected() {
     let path = d.path().join("meta.sqlite3");
     drop(SqliteStore::open(&path).unwrap());
     let c = rusqlite::Connection::open(&path).unwrap();
-    c.execute("UPDATE _schema SET version = 2", []).unwrap();
+    c.execute("UPDATE _schema SET version = 3", []).unwrap();
     drop(c);
     let e = SqliteStore::open(&path).unwrap_err();
     assert!(

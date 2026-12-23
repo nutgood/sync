@@ -19,7 +19,8 @@ use super::{
 };
 
 /// Schema version written to `_schema` (S-5.3).
-pub const SCHEMA_VERSION: i64 = 1;
+// Version 2 requires new writers to maintain the expiry and purge indexes.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Tunables of [`SqliteStore`]. `Default` is the S-5 configuration.
 #[derive(Clone, Debug)]
@@ -130,7 +131,12 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
                     "database schema version {v} is newer than this binary's {SCHEMA_VERSION}"
                 )));
             }
-            [_] => {}
+            [1] => {
+                conn.execute("UPDATE _schema SET version = ?1", [SCHEMA_VERSION])
+                    .map_err(map_err)?;
+            }
+            [SCHEMA_VERSION] => {}
+            [_] => return Err(StoreError::Backend("unknown SQLite schema version".into())),
             _ => return Err(StoreError::Backend("_schema has more than one row".into())),
         }
         for t in Table::ALL {
