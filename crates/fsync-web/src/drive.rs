@@ -256,6 +256,7 @@ enum Command {
         action: sql::Action,
     },
     Begin,
+    Resume,
     Confirm {
         answers: [(u8, String); 2],
     },
@@ -582,6 +583,19 @@ impl Drive {
         use Command::*;
         match cmd {
             Sql { space, action } => return self.database(space, action, transfer).await,
+            Resume => {
+                // A page refresh may reopen an existing device, never enroll
+                // or create one. Check server-side removal before exposing data.
+                let s = self.device()?;
+                if !matches!(s.account_status(), AccountStatus::Ready { .. })
+                    || s.devices().removed().await?
+                {
+                    return Err(Error::InvalidArgument(
+                        "Sign in to check this browser.".into(),
+                    ));
+                }
+                return self.phase().await;
+            }
             Begin => {
                 let s = self.device()?;
                 if matches!(

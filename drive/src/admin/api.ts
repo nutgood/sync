@@ -1,3 +1,4 @@
+import { arriving, claim, discard, leave, prepare, type Handoff } from "../reload";
 import { binarySize } from "../common";
 
 export type Section = "overview" | "users" | "services" | "namespaces" | "invitations" | "audit" | "instance";
@@ -133,10 +134,11 @@ function returnProof(params:URLSearchParams) {
   return {state,browser,code:params.get("code"),iss:params.get("iss")};
 }
 
-// This session is intentionally scoped to the current tab and document.
-// No cookies or web storage, including for the operator's long-term key.
+// Only the short-lived session participates in a one-use refresh handoff.
+// The operator key never leaves the initial sign-in request.
 export class AdminApi {
   #session="";
+  #handoff?:Handoff;
   #idle=0;
   #expires=0;
   #timer?:ReturnType<typeof setTimeout>;
@@ -148,6 +150,8 @@ export class AdminApi {
     this.#timer=setTimeout(() => { this.clear(); this.expired(); },Math.max(0,ms));
   }
   private clear() {
+    discard(this.#handoff);
+    this.#handoff=undefined;
     this.#session="";
     clearTimeout(this.#timer);
   }
@@ -157,14 +161,36 @@ export class AdminApi {
   async finishProvider(params:URLSearchParams) {
     return this.accept(await signInRequest<Ticket>("oidc/finish",returnProof(params)));
   }
-  private accept(data:Ticket):Operator {
+  private async accept(data:Ticket):Promise<Operator> {
+    this.#handoff=await prepare("admin",data,data.expires);
     this.#session=data.session;
     this.#idle=data.idle;
     this.#expires=data.expires;
     this.touch();
     return {method:data.method,operator:data.operator,expires:data.expires};
   }
+  async restore() {
+    const handoff=arriving("admin");
+    if (!handoff) return;
+    try {
+      const data=await claim<Ticket>("admin",handoff);
+      if (Date.now() >= data.expires) return;
+      // Authenticate against the server before revealing any console data.
+      const summary=await this.request<Summary>("/summary?refresh=true","GET",undefined,data.session);
+      return {operator:await this.accept(data),summary};
+    } catch { this.clear(); return; }
+  }
+  suspend() {
+    if (!this.#handoff || Date.now() >= this.#expires) {
+      this.signOut();
+      return;
+    }
+    leave("admin",this.#handoff);
+    this.#handoff=undefined;
+    this.clear();
+  }
   signOut() {
+    leave("admin");
     const token=this.#session;
     this.clear();
     if (token) void fetch("/admin/api/session",{

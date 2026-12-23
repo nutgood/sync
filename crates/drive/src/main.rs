@@ -106,8 +106,8 @@ fn config(cli: &Cli, listen: SocketAddr) -> Result<Config, Failure> {
         ..Config::default()
     };
     cfg.oidc.dev_issuer = false;
-    // Use Sync's 30-day device proof window for open browsers. Unlocking
-    // local keys after a reload or sign-out always requires the password.
+    // Refreshing a tab reuses the existing device proof window. A new
+    // login after sign-out must unlock the local replica again.
     cfg.rate_limit.trust_forwarded_for = cli.trust_proxy;
     cfg.plans.plan[0].quota.clone_from(&cli.quota);
     cfg.validate()?;

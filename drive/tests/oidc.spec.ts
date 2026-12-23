@@ -114,6 +114,10 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
     const recovery=await finishSetup(page);
     await add(page,"Field notes.md","The north trail reopens tomorrow.");
     await sync(page);
+    const authorizations=provider.authorizations;
+    await page.reload();
+    await expect(open(page,"Field notes.md")).toBeVisible();
+    expect(provider.authorizations).toBe(authorizations);
     await expect(page.getByRole("button",{name:"Account menu for "+provider.email})).toBeVisible();
     await signOut(page);
     const saved=await page.evaluate(()=>JSON.stringify([sessionStorage,localStorage,document.cookie]));

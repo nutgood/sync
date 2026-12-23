@@ -70,6 +70,13 @@
           await refresh();
         } catch(e) {if (id===revision) warning=errorText(e);}
       }
+      if (!params) {
+        const saved=await api.restore();
+        if (saved && id===revision) {
+          operator=saved.operator;
+          summary=saved.summary;
+        }
+      }
       options=await loginOptions();
     } catch(e) {if (!authenticated) warning=errorText(e);}
     finally {loading=false;}
@@ -119,9 +126,19 @@
   }
   onMount(()=> {
     void initialize(callback);
-    const leave=()=>logout();
+    const leave=()=> {
+      ++revision;
+      api.suspend();
+      operator=summary=undefined;
+      secret="";
+    };
+    const show=(e:PageTransitionEvent)=>{if(e.persisted) location.reload();};
     window.addEventListener("pagehide",leave);
-    return () => window.removeEventListener("pagehide",leave);
+    window.addEventListener("pageshow",show);
+    return () => {
+      window.removeEventListener("pagehide",leave);
+      window.removeEventListener("pageshow",show);
+    };
   });
   onDestroy(()=>clearTimeout(toastTimer));
 </script>

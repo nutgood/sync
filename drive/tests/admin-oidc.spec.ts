@@ -79,6 +79,12 @@ test("a dedicated identity provider grants admin access without enabling Drive O
     await signIn(page).click();
     await expect(heading(page,"Audit log")).toBeVisible();
     await expect(page.getByRole("table")).toContainText("Signed out");
+    const exchanges=p.exchanges;
+    await page.reload();
+    await expect(heading(page,"Audit log")).toBeVisible();
+    await expect(page.getByRole("table")).toContainText(p.email+" · OIDC ");
+    expect(p.exchanges).toBe(exchanges);
+    await button(page,"Sign out").click();
     await page.reload();
     await expect(signIn(page)).toBeEnabled();
     // The original setup invitation and the Drive account directory are untouched.

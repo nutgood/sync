@@ -63,6 +63,12 @@ the default HTTP or HTTPS port when it generates links. Only one tab at a
 time can unlock an account in the same browser profile. Use separate
 profiles for a two-device demo.
 
+Refreshing a signed-in tab reopens the current account without another
+password prompt. Pending writes stay in the encrypted replica. Finish
+saving any open editor before reloading. Signing out locks the device.
+A new tab, an expired or revoked session, or a browser that blocks local
+storage can require another sign-in. See [refresh behavior](../docs/impl/drive.md#refreshing-a-tab).
+
 Sign in online. Use **Make available offline** for files, folders and
 collaborative documents. For a [database](../docs/impl/sqlite.md#prepare-for-disconnection),
 open it in **App data** and select **Keep database offline**. Check

@@ -193,6 +193,7 @@ test("removal after login expiry locks an open editor and preserves local upload
   const gate = new Promise<void>(done => resume = done);
   try {
     await pair(page,other,drive.origin);
+    await signOut(other);
     const login = await shortLogin(other.context());
     await other.reload();
     await credentials(other,"robin",false);

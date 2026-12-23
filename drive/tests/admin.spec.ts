@@ -85,6 +85,10 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     const persisted=await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage,document.cookie]));
     expect(persisted.includes(key)).toBe(false);
     await page.reload();
+    await expect(heading(page,"Instance")).toBeVisible();
+    await expect(bar).toBeVisible();
+    await button(page,"Sign out").click();
+    await page.reload();
     await expect(heading(page,"Administrator sign-in")).toBeVisible();
     expect((await request.delete(api+"/session",{headers})).status()).toBe(204);
     expect((await request.get(api+"/users",{headers})).status()).toBe(401);

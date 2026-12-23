@@ -10,9 +10,11 @@ test("setup, encrypted local replica, lock ownership and reload", async ({ drive
   await credentials(other, "robin", false);
   await expect(other.getByRole("alert")).toContainText("another tab");
   await other.close();
-  await page.reload();
-  await credentials(page, "robin", false);
-  await expect(page.getByRole("heading", {name:"My drive",exact:true})).toBeVisible();
+  for (let i=0;i<3;i++) {
+    await page.reload();
+    await expect(page.getByRole("heading", {name:"My drive",exact:true})).toBeVisible();
+    expect(await page.evaluate(()=>[localStorage.length,sessionStorage.length])).toEqual([0,0]);
+  }
 });
 
 test("pairing can switch directly to recovery without another sign-in",async ({drive,page,browser}) => {

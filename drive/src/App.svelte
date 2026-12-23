@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { arriving, discard, leave, type Handoff } from "./reload";
   import { ShieldAlert } from "@lucide/svelte";
   import Auth from "./Auth.svelte";
   import { connectInWindow } from "./oidc";
@@ -28,6 +29,8 @@
   const viewing = !!link;
   let join = $state(url.pathname.startsWith("/join/") ? url.href : null);
   url.hash = url.search = "";
+  let resumePass:Handoff|undefined;
+  let restoring = $state(false);
   let bridge: Bridge | null = null;
   let session = $state.raw<Session | null>(null);
   let notice = $state("");
@@ -48,6 +51,9 @@
   });
 
   function reset(text = "") {
+    discard(resumePass);
+    resumePass=undefined;
+    leave("drive");
     popup?.abort();
     popup = undefined;
     renewing = false;
@@ -66,15 +72,32 @@
   async function signOut() {
     if (!session || locking) return;
     locking = true;
+    discard(resumePass);
+    resumePass=undefined;
+    leave("drive");
     try { await session.bridge.signOut(); reset(); }
     catch { reset("This browser is locked. The host could not confirm sign-out, so its session may remain until expiry."); }
   }
 
   async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>, provider?:string) {
     const home = await client.call("home");
+    resumePass=await client.call("handoff");
     bridge = client;
     session = {bridge:client,home,username,provider,account:phase.account,viewer:false,join};
     join = null;
+  }
+
+  async function restoreDevice(pass:Handoff) {
+    restoring=true;
+    const client=new Bridge();
+    bridge=client;
+    try {
+      const {display,provider,phase}=await client.call("resume",{handoff:pass});
+      await ready(client,display,phase,provider);
+    } catch {
+      discard(pass);
+      reset("Sign in to reopen this drive. Your saved changes are still in this browser.");
+    } finally { restoring=false; }
   }
 
   async function view(secret: string) {
@@ -93,8 +116,16 @@
     }
   }
   onMount(() => {
+    const pass=arriving("drive");
+    if (pass && secure && !link && !join && !invite && !handoff) void restoreDevice(pass);
+    else discard(pass);
     if (link && secure) void view(link);
-    function hide() { bridge?.stop(); }
+    function hide() {
+      if (session && !session.viewer && !refresh && !locking) leave("drive",resumePass);
+      else discard(resumePass);
+      resumePass=undefined;
+      bridge?.stop();
+    }
     function restore(e: PageTransitionEvent) { if (e.persisted) location.reload(); }
     function capture() {
       const token = new URLSearchParams(location.hash.slice(1)).get("setup");
@@ -119,7 +150,11 @@
       discarding = false;
       reset(e.message);
     }
-    if (e.type === "reauth") refresh = true;
+    if (e.type === "reauth") {
+      // The worker can reseal after successful interactive reauthentication.
+      resumePass=undefined;
+      refresh = true;
+    }
   }));
 
   async function renew() {
@@ -132,6 +167,7 @@
       const oidc=current.provider ? await connectInWindow(controller.signal) : undefined;
       if (popup!==controller) return;
       await current.bridge.call("renew",{password,oidc});
+      resumePass=await current.bridge.call("handoff");
       refresh = false;
       failure = "";
     } catch (err) { if(popup===controller) failure = message(err); }
@@ -181,6 +217,8 @@
   <LinkUnavailable problem={viewerError} retry={retryLink ? () => view(retryLink) : undefined}/>
 {:else if retryLink}
   <AuthFrame><ReloadDrive path={retryLink}/></AuthFrame>
+{:else if restoring}
+  <AuthFrame><div class="inline"><Spinner/>Reopening Drive…</div></AuthFrame>
 {:else if locking || (!session && viewing)}
   <AuthFrame><div class="inline"><Spinner/>{locking ? "Signing out…" : "Opening encrypted link…"}</div></AuthFrame>
 {:else if session}

@@ -118,12 +118,17 @@ export class Replica {
 
   private constructor(private db: IDBDatabase, private key: CryptoKey) {}
 
-  static async open(password: CryptoKey, instance: string, user: string) {
+  static async open(source: CryptoKey | Bytes, instance: string, user: string,
+    onUnlock: (raw:Bytes)=>Promise<void>) {
     const name = await databaseName(instance,user);
     await exclusive(name);
     const db = await openDatabase(name);
     let salt = await read<string>(db, "salt", "device");
     if (!salt) {
+      if (source instanceof Uint8Array) {
+        db.close();
+        throw new Error("This browser's replica has changed.");
+      }
       if (await result(db.transaction("rows").objectStore("rows").count())) {
         throw new Error("Missing device salt. Keep your browser data and recover on another device.");
       }
@@ -131,8 +136,22 @@ export class Replica {
       await write(db, "salt", s => s.add(fresh, "device"));
       salt = fresh;
     }
-    const key = await crypto.subtle.deriveKey(derivation("device", instance, user, salt), password,
-      { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    // Derive the same key as the original PBKDF2/AES-GCM deriveKey call.
+    // Import non-extractably, then seal and erase the short-lived input.
+    const raw = source instanceof Uint8Array ? source :
+      new Uint8Array(await crypto.subtle.deriveBits(derivation("device", instance, user, salt),source,256));
+    try {
+      const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
+      const replica = await Replica.readIndex(db,key,user,source instanceof Uint8Array);
+      await onUnlock(raw);
+      return replica;
+    } catch (err) {
+      db.close();
+      throw err;
+    } finally { raw.fill(0); }
+  }
+
+  private static async readIndex(db:IDBDatabase,key:CryptoKey,user:string,restoring:boolean) {
     if (user.startsWith("oidc:")) {
       // A local unlock phrase is never presented to the identity provider.
       // Verify it before opening the replica, including an interrupted setup.
@@ -144,7 +163,7 @@ export class Replica {
           throw new Error("Couldn’t unlock this browser. Check your browser password. You can also recover on a different browser with your recovery key.");
         }
       } else {
-        if (await result(db.transaction("rows").objectStore("rows").count())) {
+        if (restoring || await result(db.transaction("rows").objectStore("rows").count())) {
           db.close();
           throw new Error("Missing unlock record. Keep your data and recover on another browser.");
         }

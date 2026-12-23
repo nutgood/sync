@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { credentials, expect, password, register, shortLogin, test } from "./fixtures";
+import { expect, password, register, shortLogin, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, pair, sync } from "./actions";
 
 async function root(page: Page) {
@@ -245,7 +245,6 @@ test("Restore as keeps a replacement and the trashed version after reload",async
   await expect(dialog(page)).toHaveCount(0);
   await sync(page);
   await page.reload();
-  await credentials(page,"blair",false);
   await checkFile(page,"draft.txt","replacement");
   await checkFile(page,"first draft.txt","original");
   await checkFile(page,"taken.txt","existing");

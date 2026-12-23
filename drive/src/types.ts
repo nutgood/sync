@@ -161,6 +161,8 @@ export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
 export type CallMap = {
   sql: [InSpace & {action: import("./database/api").Action}, unknown];
   login: [Login, Phase];
+  resume: [{handoff:import("./reload").Handoff}, {phase:Extract<Phase,{phase:"ready"}>;display:string;provider?:string}];
+  handoff: [None, import("./reload").Handoff | undefined];
   renew: [{password:string; oidc?:OidcGrant}, void];
   defer: [None, void];
   link: [{url: string}, void];

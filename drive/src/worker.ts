@@ -1,4 +1,5 @@
 import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
+import { prepare, claim, discard, type Handoff } from "./reload";
 import { TransferMeter } from "./transfers";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
@@ -20,6 +21,17 @@ let engine: Drive | undefined;
 let running: Promise<void> | undefined;
 let loginToken: { value: string; expires: number } | undefined;
 let identity: { username: string; salt: string } | undefined;
+const reloadScope="drive:"+origin;
+let handoff:Handoff|undefined;
+type Saved = {
+  username:string; salt:string; label:string; display:string; provider?:string;
+  unlock:number[]; token?:{value:string;expires:number};
+};
+async function prepareReload(saved:Saved) {
+  try {
+    handoff=await prepare(reloadScope,saved,Date.now()+30*24*60*60*1000);
+  } finally { saved.unlock.fill(0); }
+}
 let paused = false;
 type Download = { chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
 let closing = false;
@@ -66,15 +78,37 @@ async function signIn(input: Login) {
   identity = { username, salt };
   loginToken = { value: token, expires: oidc?.expires ?? (Date.now() + lifetime - 5000) };
   if (invite) event({ type: "registered" });
-  db = await Replica.open(password, salt, username);
+  db = await Replica.open(password,salt,username,raw=>prepareReload({
+    username,salt,label,display:oidc?.username??username,provider:oidc?.provider,
+    unlock:Array.from(raw), token:loginToken,
+  }));
   engine = await Drive.open(origin, label, scope.location.origin);
   const phase = await command({ op: "begin" });
   removed = phase.phase === "removed";
   return phase;
 }
 
-// The local replica stays open over a session refresh. Never cache a password
-// or persistent login proof for silent sign-in, even inside the worker.
+async function resume(pass:Handoff) {
+  if (engine || db) throw new Error("This browser already has a session.");
+  const saved=await claim<Saved>(reloadScope,pass);
+  const {salt,username,token,display,provider,label}=saved;
+  try {
+    // A new installation at the same address must not inherit a session.
+    if ((await auth("config")).salt!==salt) throw new Error("This server has changed.");
+    loginToken=token && token.expires>Date.now()?token:undefined;
+    identity={username,salt};
+    db=await Replica.open(new Uint8Array(saved.unlock),salt,username,()=>prepareReload(saved));
+    engine=await Drive.open(origin,label,scope.location.origin);
+    const phase=await command({op:"resume"});
+    if (phase.phase!=="ready") throw new Error("Sign in again.");
+    return {phase,display,provider};
+  } catch (err) {
+    discard(handoff);
+    throw err;
+  } finally { saved.unlock.fill(0); }
+}
+
+// A refresh never supplies a password or grants a new login lifetime.
 async function renew(input: Pick<Login,"password"|"oidc">) {
   if (closing || !identity || !running) throw new Error("Sign in again to reconnect.");
   const {username,salt} = identity;
@@ -93,12 +127,22 @@ async function renew(input: Pick<Login,"password"|"oidc">) {
     const {token,lifetime} = await auth("login",{username,credential:proof});
     loginToken = { value:token, expires:Date.now() + lifetime - 5000 };
   }
+  const previous=handoff;
+  handoff=undefined;
+  if (previous) {
+    try {
+      const saved=await claim<Saved>(reloadScope,previous);
+      await prepareReload({...saved,token:loginToken});
+    } catch { /* Continue the running session without a reload handoff. */ }
+  }
   paused = false;
   event({ type:"resumed" });
 }
 
 async function signOut() {
   closing = true;
+  discard(handoff);
+  handoff=undefined;
   try {
     engine?.shutdown();
     if (running) await Promise.race([running, sleep(1500)]);
@@ -309,6 +353,8 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
   }
   switch (request.op) {
     case "login": return signIn(request);
+    case "resume": return resume(request.handoff);
+    case "handoff": return running && !closing && !removed && !paused ? handoff : undefined;
     case "renew": return renew(request);
     case "defer":
       paused = true;
