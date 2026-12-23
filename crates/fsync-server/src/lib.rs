@@ -175,6 +175,7 @@ impl Server {
             rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),
             metering: Arc::new(nsmanifest::MeteringKeys::from_config(&cfg.metering)),
             uploads: http::storage::Uploads::new(&cfg.uploads),
+            realtime: http::realtime::Realtime::new(&cfg.realtime),
             cfg,
             clock: deps.clock,
             meta: deps.meta,
@@ -247,6 +248,12 @@ impl Server {
         let listener = listener.tap_io(|socket| {
             if let Err(error) = socket.set_nodelay(true) {
                 tracing::warn!(%error, "could not disable TCP buffering");
+            }
+            // The kernel would otherwise queue megabytes for a client that does not read.
+            // This leaves data in flight, and so throughput, unlimited.
+            #[cfg(target_os = "linux")]
+            if let Err(error) = socket2::SockRef::from(&*socket).set_tcp_notsent_lowat(128 << 10) {
+                tracing::warn!(%error, "could not limit unsent TCP data");
             }
         });
         axum::serve(

@@ -67,6 +67,7 @@ pub struct Config {
     pub mail: MailConfig,
     pub rate_limit: RateLimitConfig,
     pub uploads: UploadConfig,
+    pub realtime: RealtimeConfig,
     pub workers: WorkersConfig,
     pub truncation: TruncationConfig,
     /// `FSYNC_LOG` (tracing env-filter); environment only, not in the file.
@@ -93,6 +94,7 @@ impl Default for Config {
             mail: MailConfig::default(),
             rate_limit: RateLimitConfig::default(),
             uploads: UploadConfig::default(),
+            realtime: RealtimeConfig::default(),
             workers: WorkersConfig::default(),
             truncation: TruncationConfig::default(),
             log_filter: "info".into(),
@@ -375,6 +377,21 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// Reads a number from an environment variable. An empty one keeps the default.
+fn number<T: std::str::FromStr>(
+    env: impl Fn(&str) -> Option<String>,
+    var: &'static str,
+    to: &mut T,
+) -> Result<(), ConfigError> {
+    if let Some(v) = env(var).filter(|v| !v.is_empty()) {
+        *to = v.parse().map_err(|_| ConfigError::Env {
+            var,
+            msg: "expected a whole number".into(),
+        })?;
+    }
+    Ok(())
+}
+
 /// Limits on upload bodies held in local scratch space, per process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -410,19 +427,6 @@ impl UploadConfig {
 
     /// Applies the `FSYNC_UPLOAD_*` variables. Empty values keep the default.
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
-        fn number<T: std::str::FromStr>(
-            env: impl Fn(&str) -> Option<String>,
-            var: &'static str,
-            to: &mut T,
-        ) -> Result<(), ConfigError> {
-            if let Some(v) = env(var).filter(|v| !v.is_empty()) {
-                *to = v.parse().map_err(|_| ConfigError::Env {
-                    var,
-                    msg: "expected a whole number".into(),
-                })?;
-            }
-            Ok(())
-        }
         if let Some(v) = env("FSYNC_UPLOAD_SPOOL_SIZE").filter(|v| !v.is_empty()) {
             self.spool_size = v;
         }
@@ -455,6 +459,77 @@ impl UploadConfig {
         }
         if !(1..=3600).contains(&self.idle_timeout_secs) {
             return Err(invalid("uploads.idle_timeout_secs must be 1 to 3600"));
+        }
+        Ok(())
+    }
+}
+
+/// Limits on realtime connections, per process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RealtimeConfig {
+    /// Connections open at once, including those not authenticated yet.
+    pub max_connections: usize,
+    /// Most bytes queued for all connections together.
+    pub queue_bytes: u64,
+    /// Spaces subscribed to at once by all connections together.
+    pub max_subscriptions: usize,
+}
+
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        // For a process with 2 GiB of memory.
+        RealtimeConfig {
+            max_connections: 2048,
+            queue_bytes: 128 << 20,
+            max_subscriptions: 131_072,
+        }
+    }
+}
+
+impl RealtimeConfig {
+    /// Applies the `FSYNC_REALTIME_*` variables. Empty values keep the default.
+    pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        const QUEUE_BYTES: &str = "FSYNC_REALTIME_QUEUE_BYTES";
+        if let Some(v) = env(QUEUE_BYTES).filter(|v| !v.is_empty()) {
+            let bytes = v.parse().ok().or_else(|| parse_quota(&v));
+            self.queue_bytes = bytes.ok_or_else(|| ConfigError::Env {
+                var: QUEUE_BYTES,
+                msg: "expected bytes, or a size such as 128MiB".into(),
+            })?;
+        }
+        number(
+            &env,
+            "FSYNC_REALTIME_MAX_CONNECTIONS",
+            &mut self.max_connections,
+        )?;
+        number(
+            &env,
+            "FSYNC_REALTIME_MAX_SUBSCRIPTIONS",
+            &mut self.max_subscriptions,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=1_000_000).contains(&self.max_connections) {
+            return Err(invalid("realtime.max_connections must be 1 to 1000000"));
+        }
+        // Half of what is shared must have room for the largest keyring entry.
+        if !((64 << 20)..=(4 << 30) - 1).contains(&self.queue_bytes) {
+            return Err(invalid(
+                "realtime.queue_bytes must be at least 64 MiB and less than 4 GiB",
+            ));
+        }
+        if self.queue_bytes / (self.max_connections as u64) < 16 << 10 {
+            return Err(invalid(
+                "realtime.queue_bytes must be at least 16 KiB per connection of realtime.max_connections",
+            ));
+        }
+        // One connection may subscribe to 10,000 spaces.
+        if !(10_000..=100_000_000).contains(&self.max_subscriptions) {
+            return Err(invalid(
+                "realtime.max_subscriptions must be 10000 to 100000000",
+            ));
         }
         Ok(())
     }
@@ -626,6 +701,7 @@ impl Config {
             .apply_env(&env)
             .map_err(|e| invalid(e.to_string()))?;
         self.uploads.apply_env(&env)?;
+        self.realtime.apply_env(&env)?;
         if let Some(v) = env(ENV_CLUSTER) {
             self.cluster = v.parse().map_err(|_| ConfigError::Env {
                 var: ENV_CLUSTER,
@@ -770,6 +846,7 @@ impl Config {
         }
 
         self.uploads.validate()?;
+        self.realtime.validate()?;
 
         // Rate limits.
         let r = &self.rate_limit;
@@ -936,6 +1013,50 @@ mod tests {
             let mut c = Config::default();
             let set = c.apply_env(|k| (k == var).then(|| bad.into()));
             assert!(set.and_then(|()| c.validate()).is_err(), "{var}={bad}");
+        }
+    }
+
+    #[test]
+    fn realtime_limits() {
+        let mut c = Config::from_toml_str("[realtime]\nmax_subscriptions = 20000").unwrap();
+        let set = |c: &mut Config, vars: &[(&str, &str)]| {
+            let find = |k: &str| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string());
+            c.apply_env(find).and_then(|()| c.validate())
+        };
+        set(&mut c, &[("FSYNC_REALTIME_MAX_CONNECTIONS", "")]).unwrap();
+        let mut want = RealtimeConfig {
+            max_subscriptions: 20_000,
+            ..RealtimeConfig::default()
+        };
+        assert_eq!(
+            (want.max_connections, want.queue_bytes),
+            (2048, 134_217_728)
+        );
+        assert_eq!(c.realtime, want);
+        for size in ["536870912", "512MiB"] {
+            let vars = [
+                ("FSYNC_REALTIME_QUEUE_BYTES", size),
+                ("FSYNC_REALTIME_MAX_CONNECTIONS", "10000"),
+                ("FSYNC_REALTIME_MAX_SUBSCRIPTIONS", "640000"),
+            ];
+            set(&mut c, &vars).unwrap();
+        }
+        want.queue_bytes = 512 << 20;
+        want.max_connections = 10_000;
+        want.max_subscriptions = 640_000;
+        assert_eq!(c.realtime, want);
+        for (var, value) in [
+            ("FSYNC_REALTIME_QUEUE_BYTES", "63MiB"),
+            ("FSYNC_REALTIME_QUEUE_BYTES", "4GiB"),
+            ("FSYNC_REALTIME_QUEUE_BYTES", "128 MB"),
+            ("FSYNC_REALTIME_MAX_CONNECTIONS", "0"),
+            // Less than 16 KiB each.
+            ("FSYNC_REALTIME_MAX_CONNECTIONS", "8193"),
+            ("FSYNC_REALTIME_MAX_CONNECTIONS", "many"),
+            ("FSYNC_REALTIME_MAX_SUBSCRIPTIONS", "9999"),
+        ] {
+            let mut c = Config::default();
+            assert!(set(&mut c, &[(var, value)]).is_err(), "{var}={value}");
         }
     }
 

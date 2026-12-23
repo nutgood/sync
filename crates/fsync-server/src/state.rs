@@ -44,6 +44,8 @@ pub struct AppInner {
     pub chunk_locks: ChunkLocks,
     /// Admission of upload bodies to this process's scratch disk.
     pub uploads: crate::http::storage::Uploads,
+    /// Limits and use of this process's realtime connections.
+    pub realtime: crate::http::realtime::Realtime,
     /// Bounded scratch for file staging and optional parallel read-ahead.
     pub(crate) file_batches: tokio::sync::Semaphore,
     pub(crate) read_ahead: Arc<tokio::sync::Semaphore>,

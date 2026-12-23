@@ -9,21 +9,22 @@
 //! the client ([`outbound`]) are bounded in bytes. For a slow client `LIVE` frames are
 //! dropped first and durable events are read back from the store (S-11.5, S-11.6). The loop
 //! ends the connection when a removal may have been lost that way: the client learns it by
-//! reconnecting.
+//! reconnecting. All connections of the process share the limits of [`Realtime`].
 //!
 //! The public handler takes [`crate::auth::PublicIp`] so it is charged to the per-IP
 //! bucket (S-7.12); authentication is in-band (S-11.2).
 
+mod budget;
 mod events;
 mod outbound;
+mod socket;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
-use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
@@ -36,9 +37,7 @@ use fsync_proto::realtime::{
     Ack, AckBatch, AckSpace, Challenge, Frame, Message, Notify as NotifyFrame, SubscribeSpace,
     Welcome, batches_body, keyring_body, message_bytes, split_message,
 };
-use futures_util::StreamExt;
-use futures_util::stream::SplitStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::auth::session::{SessionLookup, lookup_session};
@@ -56,8 +55,11 @@ use crate::ratelimit::live_rate;
 use crate::state::AppState;
 use crate::store::tables;
 use crate::store::{Dir, KeyRange, ReadTx, run_read, run_write};
-use events::{EventQueue, Forwarded};
+use budget::Share;
+pub use budget::{Realtime, RealtimeActivity};
+use events::{EventQueue, Forwarded, Queued};
 use outbound::{Outbox, Room};
+use socket::{Inbox, Incoming, Outgoing, Received};
 
 /// The WebSocket subprotocol (S-11.1).
 pub const SUBPROTOCOL: &str = "fsync.v1";
@@ -85,10 +87,15 @@ pub const BATCHES_MAX_BYTES: usize = 2 << 20;
 pub const MAX_LIVE_CT: usize = 65_536;
 /// Bytes of a push around each of its entries or records, at most.
 const RECORD_OVERHEAD: usize = 64;
+/// The rest of a push, at most.
+const PUSH_OVERHEAD: usize = 128;
 /// Outbound queue (S-11.6).
 pub const OUT_QUEUE: usize = 256;
-/// How long a client may stall, besides the time its next message takes at a low rate.
+/// How long a client may take none of what is written to it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Suggested wait after an upgrade refused for lack of capacity.
+const RETRY_AFTER_SECS: u64 = 10;
 
 /// Close codes (S-11.1, S-11.2).
 pub mod close {
@@ -104,49 +111,25 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// `GET /v1/realtime`: requires the `fsync.v1` subprotocol (else 400
-/// `invalid_request`).
-async fn upgrade(
-    State(st): State<AppState>,
-    _ip: PublicIp,
-    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> Response {
-    let Ok(ws) = ws else {
-        return ApiError::invalid("a WebSocket upgrade is required").into_response();
+/// `invalid_request`) and a free connection slot (else 503 `unavailable`).
+async fn upgrade(State(st): State<AppState>, _ip: PublicIp, request: Request) -> Response {
+    let (response, socket) = match socket::upgrade(request) {
+        Ok(upgrade) => upgrade,
+        Err(e) => return e.into_response(),
     };
-    let ws = ws.protocols([SUBPROTOCOL]);
-    if ws.selected_protocol().is_none() {
-        return ApiError::invalid("the fsync.v1 subprotocol is required").into_response();
-    }
-    ws.max_message_size(MAX_INBOUND)
-        .max_frame_size(MAX_INBOUND)
-        .on_upgrade(move |socket| run(st, socket))
-}
-
-/// One inbound WebSocket message.
-enum Incoming {
-    Binary(Bytes),
-    Text,
-    TooBig,
-    Closed,
-}
-
-async fn next_incoming(stream: &mut SplitStream<WebSocket>) -> Incoming {
-    loop {
-        match stream.next().await {
-            None => return Incoming::Closed,
-            Some(Ok(WsMessage::Binary(b))) => return Incoming::Binary(b),
-            Some(Ok(WsMessage::Text(_))) => return Incoming::Text,
-            Some(Ok(WsMessage::Close(_))) => return Incoming::Closed,
-            Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
-            Some(Err(e)) => {
-                let s = e.to_string();
-                if s.contains("too long") || s.contains("Space limit") || s.contains("capacity") {
-                    return Incoming::TooBig;
-                }
-                return Incoming::Closed;
-            }
+    let Some(share) = st.realtime.admit() else {
+        return ApiError::unavailable()
+            .detail("too many realtime connections")
+            .retry_after(RETRY_AFTER_SECS)
+            .into_response();
+    };
+    tokio::spawn(async move {
+        if let Some(socket) = socket.await {
+            let (sink, inbox) = socket::split(socket);
+            run(st, share, sink, inbox).await;
         }
-    }
+    });
+    response
 }
 
 fn encode(id: u64, frame: Frame) -> Bytes {
@@ -155,6 +138,10 @@ fn encode(id: u64, frame: Frame) -> Bytes {
 
 fn reject(id: u64, e: ApiError) -> Bytes {
     encode(id, Frame::Reject(e.into_problem()))
+}
+
+fn live_too_big() -> ApiError {
+    ApiError::invalid("LIVE ct larger than 65,536 bytes")
 }
 
 /// The session behind a `HELLO` (S-11.2 step 2).
@@ -170,15 +157,15 @@ struct Pending {
     server_nonce: [u8; 32],
 }
 
-async fn run(st: AppState, socket: WebSocket) {
+async fn run(st: AppState, share: Arc<Share>, sink: Outgoing, mut inbox: Inbox) {
     let mut restarts = st.coordination.restarts();
     if !st.serving() {
         return;
     }
-    let (sink, mut stream) = socket.split();
-    let (out, writer) = Outbox::start(sink, OUT_QUEUE, SEND_TIMEOUT);
-    if let Some(lookup) = handshake(&st, &mut stream, &out).await {
-        let mut c = Conn::new(st, lookup, out.clone());
+    let (out, writer) = Outbox::start(sink, share.clone(), OUT_QUEUE, SEND_TIMEOUT);
+    if let Some(lookup) = handshake(&st, &mut inbox, &out).await {
+        inbox.authenticated(share.clone());
+        let mut c = Conn::new(st, share, lookup, out.clone());
         // Register before re-reading so a concurrent logout either invalidates
         // the read or reaches the registered connection. Cover the gap between
         // HELLO and PROVE as well as a dropped cluster lease.
@@ -188,7 +175,7 @@ async fn run(st: AppState, socket: WebSocket) {
             tokio::select! {
                 biased;
                 _ = restarts.changed() => c.close(close::GOING_AWAY, "server restarting").await,
-                _ = c.main_loop(&mut stream) => {}
+                _ = c.main_loop(&mut inbox) => {}
             }
         }
     }
@@ -198,11 +185,7 @@ async fn run(st: AppState, socket: WebSocket) {
 
 /// S-11.2: HELLO → CHALLENGE → PROVE → WELCOME within 10 s; anything else closes 4400,
 /// authentication failures `REJECT unauthorized` and close 4401.
-async fn handshake(
-    st: &AppState,
-    stream: &mut SplitStream<WebSocket>,
-    out: &Outbox,
-) -> Option<SessionLookup> {
+async fn handshake(st: &AppState, inbox: &mut Inbox, out: &Outbox) -> Option<SessionLookup> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let fail = |code: u16, reason: &'static str| {
         let out = out.clone();
@@ -214,15 +197,14 @@ async fn handshake(
         }
     };
     // 1. HELLO
-    let m = match tokio::time::timeout_at(deadline, next_incoming(stream))
-        .await
-        .ok()
-    {
-        Some(Incoming::Binary(b)) if b.len() > MAX_HANDSHAKE_MESSAGE => {
+    let m = match tokio::time::timeout_at(deadline, inbox.next()).await.ok() {
+        Some(Incoming::Binary(m)) if m.bytes.len() <= MAX_HANDSHAKE_MESSAGE => {
+            fsync_proto::from_slice::<Message>(&m.bytes).ok()
+        }
+        Some(Incoming::Binary(_) | Incoming::TooBig) => {
             fail(close::TOO_BIG, "handshake message too big").await;
             return None;
         }
-        Some(Incoming::Binary(b)) => fsync_proto::from_slice::<Message>(&b).ok(),
         Some(Incoming::Text) => {
             fail(close::UNSUPPORTED, "text messages are not supported").await;
             return None;
@@ -256,12 +238,9 @@ async fn handshake(
     ))
     .await;
     // 3. PROVE
-    let m = match tokio::time::timeout_at(deadline, next_incoming(stream))
-        .await
-        .ok()
-    {
-        Some(Incoming::Binary(b)) if b.len() <= MAX_HANDSHAKE_MESSAGE => {
-            fsync_proto::from_slice::<Message>(&b).ok()
+    let m = match tokio::time::timeout_at(deadline, inbox.next()).await.ok() {
+        Some(Incoming::Binary(m)) if m.bytes.len() <= MAX_HANDSHAKE_MESSAGE => {
+            fsync_proto::from_slice::<Message>(&m.bytes).ok()
         }
         _ => None,
     };
@@ -362,6 +341,7 @@ struct Sub {
     delivered_seq: u64,
     /// A machine member's expiry: pushes stop after it (spec 7.9).
     expiry_ms: Option<Ms>,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Drop for Sub {
@@ -372,6 +352,7 @@ impl Drop for Sub {
 
 struct Conn {
     st: AppState,
+    share: Arc<Share>,
     session: SessionCtx,
     handle: ConnHandle,
     out: Outbox,
@@ -394,7 +375,7 @@ enum Flow {
 }
 
 impl Conn {
-    fn new(st: AppState, lookup: SessionLookup, out: Outbox) -> Conn {
+    fn new(st: AppState, share: Arc<Share>, lookup: SessionLookup, out: Outbox) -> Conn {
         let handle = st.hub.register_conn(
             lookup.ctx.account_id,
             lookup.ctx.device_id,
@@ -402,10 +383,11 @@ impl Conn {
         );
         let notes = st.hub.account_bus(lookup.ctx.account_id);
         let reauth = handle.reauth_receiver();
-        let (events, ev_rx) = EventQueue::new();
+        let (events, ev_rx) = EventQueue::new(share.clone());
         let now = tokio::time::Instant::now();
         Conn {
             st,
+            share,
             session: lookup.ctx,
             handle,
             out,
@@ -491,7 +473,11 @@ impl Conn {
         len: impl Fn(&T) -> usize,
         build: impl FnOnce(&[T]) -> Vec<u8>,
     ) {
-        let bytes = items.iter().map(|i| len(i) + RECORD_OVERHEAD).sum();
+        let bytes = PUSH_OVERHEAD
+            + items
+                .iter()
+                .map(|i| len(i) + RECORD_OVERHEAD)
+                .sum::<usize>();
         if let Some(room) = self.reserve(bytes).await {
             self.send_in(room, Bytes::from(build(items))).await;
         }
@@ -515,6 +501,13 @@ impl Conn {
         self.close(close::GOING_AWAY, "membership changed").await;
     }
 
+    /// The process has no room for what the client asked. It may find some elsewhere, or
+    /// later.
+    async fn shed(&mut self) {
+        self.share.shed();
+        self.close(close::GOING_AWAY, "server busy").await;
+    }
+
     async fn validate_session(&self) -> Option<Flow> {
         match lookup_session(&self.st, self.session.token_hash).await {
             Ok(_) => None,
@@ -525,7 +518,7 @@ impl Conn {
         }
     }
 
-    async fn main_loop(&mut self, stream: &mut SplitStream<WebSocket>) {
+    async fn main_loop(&mut self, inbox: &mut Inbox) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while !self.closed {
@@ -539,16 +532,20 @@ impl Conn {
                     self.closed = true;
                     Flow::Continue
                 }
-                m = next_incoming(stream) => {
+                m = inbox.next() => {
                     self.last_rx = tokio::time::Instant::now();
                     match m {
-                        Incoming::Binary(b) => {
-                            let flow = self.on_message(b).await;
+                        Incoming::Binary(m) => {
+                            let flow = self.on_message(m).await;
                             self.last_rx = tokio::time::Instant::now();
                             flow
                         }
                         Incoming::Text => Flow::Close(close::UNSUPPORTED, "text messages are not supported"),
                         Incoming::TooBig => Flow::Close(close::TOO_BIG, "message too big"),
+                        Incoming::Busy => {
+                            self.shed().await;
+                            Flow::Continue
+                        }
                         Incoming::Closed => {
                             self.closed = true;
                             Flow::Continue
@@ -609,13 +606,16 @@ impl Conn {
         Flow::Continue
     }
 
-    /// S-11.4: one client message.
-    async fn on_message(&mut self, b: Bytes) -> Flow {
-        let (ty, id, body) = match split_message(&b) {
-            Ok((t, i, body)) => (t.to_string(), i, body.to_vec()),
+    /// S-11.4: one client message. It may be large, so it is dropped before a reply waits
+    /// for the client.
+    async fn on_message(&mut self, message: Received) -> Flow {
+        let b = &message.bytes;
+        let (ty, id, body) = match split_message(b) {
+            Ok((t, i, body)) => (t.to_string(), i, b.slice_ref(body)),
             Err(e) => {
-                self.send(reject(0, ApiError::invalid(format!("message: {e}"))))
-                    .await;
+                let reply = reject(0, ApiError::invalid(format!("message: {e}")));
+                drop(message);
+                self.send(reply).await;
                 return Flow::Continue;
             }
         };
@@ -626,11 +626,14 @@ impl Conn {
             }
             "PONG" => Flow::Continue,
             "APPEND" => {
-                if let Err(e) = self.charge().await {
-                    self.send(reject(id, e)).await;
-                    return Flow::Continue;
-                }
-                let r = self.append(Bytes::from(body)).await;
+                let r = match self.charge().await {
+                    Ok(()) => self.append(body).await,
+                    Err(e) => {
+                        drop(body);
+                        Err(e)
+                    }
+                };
+                drop(message);
                 let reply = match r {
                     Ok((seq, head)) => encode(
                         id,
@@ -646,11 +649,12 @@ impl Conn {
                 Flow::Continue
             }
             "KEYRING_APPEND" => {
-                if let Err(e) = self.charge().await {
-                    self.send(reject(id, e)).await;
-                    return Flow::Continue;
-                }
-                let reply = match append_keyring(&self.st, self.caller(), &body).await {
+                let r = match self.charge().await {
+                    Ok(()) => append_keyring(&self.st, self.caller(), &body).await,
+                    Err(e) => Err(e),
+                };
+                drop((message, body));
+                let reply = match r {
                     Ok(r) => encode(id, Frame::Ack(keyring_ack(&r))),
                     Err(e) => reject(id, e),
                 };
@@ -658,11 +662,19 @@ impl Conn {
                 Flow::Continue
             }
             "LIVE" => {
-                self.live(id, &b, &body).await;
+                // The envelope and the other members of a LIVE take far less.
+                if message.bytes.len() > MAX_LIVE_CT + 4096 {
+                    drop((message, body));
+                    self.send(reject(id, live_too_big())).await;
+                } else {
+                    self.live(id, &message.bytes, &body).await;
+                }
                 Flow::Continue
             }
             "SUBSCRIBE" | "UNSUBSCRIBE" | "HELLO" | "PROVE" => {
-                let m = match fsync_proto::from_slice::<Message>(&b) {
+                let m = fsync_proto::from_slice::<Message>(b);
+                drop((message, body));
+                let m = match m {
                     Ok(m) => m,
                     Err(e) => {
                         self.send(reject(id, ApiError::invalid(format!("{ty}: {e}"))))
@@ -695,6 +707,8 @@ impl Conn {
                 }
             }
             _ => {
+                drop((message, body));
+                let ty: String = ty.chars().take(64).collect();
                 self.send(reject(
                     id,
                     ApiError::invalid(format!("unknown or unexpected message type {ty}")),
@@ -763,11 +777,7 @@ impl Conn {
             return;
         }
         if m.ct.len() > MAX_LIVE_CT {
-            self.send(reject(
-                id,
-                ApiError::invalid("LIVE ct larger than 65,536 bytes"),
-            ))
-            .await;
+            self.send(reject(id, live_too_big())).await;
             return;
         }
         let key = format!("live:{}:{}", self.id(), hex::encode(space));
@@ -891,10 +901,12 @@ impl Conn {
         let st = self.st.clone();
         let caller = self.caller();
         let list = spaces.to_vec();
+        let turn = self.share.subscribe_turn().await;
         run_read(self.st.meta.clone(), move |tx| {
             validate_positions(tx, &st, &caller, &list, st.now_ms()).map(|_| ())
         })
         .await?;
+        drop(turn);
         let mut pending = Vec::with_capacity(spaces.len());
         for part in spaces.chunks(GROUP) {
             // Listen before the final head read. Unchanged subscriptions
@@ -907,6 +919,7 @@ impl Conn {
             let st = self.st.clone();
             let caller = self.caller();
             let group = part.to_vec();
+            let _turn = self.share.subscribe_turn().await;
             let starts = run_write(self.st.meta.clone(), move |tx| {
                 let now = st.now_ms();
                 let starts = validate_positions(tx, &st, &caller, &group, now)?;
@@ -963,6 +976,10 @@ impl Conn {
             .await;
             return;
         }
+        let Some(mut slots) = self.share.subscriptions(spaces.len()) else {
+            self.shed().await;
+            return;
+        };
         let pending = match self.prepare_subscriptions(&spaces).await {
             Ok(e) => e,
             Err(e) => {
@@ -975,6 +992,9 @@ impl Conn {
             if self.closed {
                 return;
             }
+            let Some(slot) = slots.split(1) else {
+                return;
+            };
             let sid = s.space_id.0;
             let generation = self.next_generation;
             self.next_generation += 1;
@@ -987,6 +1007,7 @@ impl Conn {
                     delivered_n: s.keyring_n,
                     delivered_seq: s.seq,
                     expiry_ms: start.expiry_ms,
+                    _slot: slot,
                 },
             );
             if start.backlog {
@@ -997,10 +1018,11 @@ impl Conn {
 
     /// Pushes everything after the subscription's delivered position from the store
     /// (backlog, gaps, lag; S-11.4, S-11.5), one page at a time. A page is read once the
-    /// outbound queue has room for it.
+    /// outbound queue has room for it, a small one while the process is short of memory.
     async fn catch_up(&mut self, space: [u8; 16]) {
+        let mut bytes = self.page_bytes();
         loop {
-            let Some(room) = self.reserve(PAGE_BYTES).await else {
+            let Some(room) = self.reserve(bytes).await else {
                 return;
             };
             let Some(sub) = self.subs.get(&space) else {
@@ -1009,10 +1031,12 @@ impl Conn {
             let (after_n, after_seq) = (sub.delivered_n, sub.delivered_seq);
             let st = self.st.clone();
             let caller = self.caller();
+            let turn = self.share.read_turn().await;
             let r = run_read(self.st.meta.clone(), move |tx| {
-                read_page(tx, &st, &caller, space, after_n, after_seq)
+                read_page(tx, &st, &caller, space, (after_n, after_seq), bytes)
             })
             .await;
+            drop(turn);
             let page = match r {
                 Ok(page) => page,
                 Err(e) => {
@@ -1033,6 +1057,10 @@ impl Conn {
                     return;
                 }
             };
+            if let Some(needs) = page.needs {
+                bytes = needs;
+                continue;
+            }
             if let Some(push) = page.push {
                 self.send_in(room, push).await;
             }
@@ -1044,6 +1072,15 @@ impl Conn {
             if self.closed || !page.more {
                 return;
             }
+            bytes = bytes.min(PAGE_BYTES).max(self.page_bytes());
+        }
+    }
+
+    fn page_bytes(&self) -> usize {
+        if self.share.scarce() {
+            self.share.floor()
+        } else {
+            PAGE_BYTES
         }
     }
 
@@ -1127,15 +1164,17 @@ impl Conn {
     // its final removal entry, never a later entry, then recheck membership
     // before processing the next event, just as on the inline path.
     async fn keyring_range(&mut self, space: [u8; 16], mut first: u32, last: u32) {
+        let mut bytes = self.page_bytes();
         while first <= last {
-            let Some(room) = self.reserve(PAGE_BYTES).await else {
+            let Some(room) = self.reserve(bytes).await else {
                 return;
             };
             let st = self.st.clone();
             let caller = self.caller();
+            let turn = self.share.read_turn().await;
             let part = run_read(self.st.meta.clone(), move |tx| {
                 caller.ctx()?.require_current(&st, tx, st.now_ms())?;
-                let entries = keyring_page(tx, &space, first, last)?;
+                let entries = keyring_page(tx, &space, first, last, bytes)?;
                 if entries.is_empty()
                     || !entries
                         .iter()
@@ -1144,11 +1183,19 @@ impl Conn {
                 {
                     return Err(ApiError::internal("missing keyring entry"));
                 }
-                Ok((entries.len() as u32, keyring_push(space, &entries)))
+                Ok(match oversized(entries.iter().map(|e| e.1.len()), bytes) {
+                    Some(needs) => Err(needs),
+                    None => Ok((entries.len() as u32, keyring_push(space, &entries))),
+                })
             })
             .await;
+            drop(turn);
             let (count, push) = match part {
-                Ok(v) => v,
+                Ok(Ok(v)) => v,
+                Ok(Err(needs)) => {
+                    bytes = needs;
+                    continue;
+                }
                 Err(e) if *e.code() == ErrorCode::Unauthorized => return self.revoke().await,
                 Err(_) => return self.close(close::GOING_AWAY, "keyring unavailable").await,
             };
@@ -1157,6 +1204,7 @@ impl Conn {
                 sub.delivered_n = first + count - 1;
             }
             first += count;
+            bytes = bytes.min(PAGE_BYTES).max(self.page_bytes());
         }
         self.reauthorize(&[space], true).await;
     }
@@ -1174,12 +1222,13 @@ impl Conn {
             return;
         }
         let space = f.space;
-        // Its payload counts against the event budget until this returns.
-        let _room = f.room;
-        let Some(ev) = f.event else {
-            // Lagged: re-read from the store.
-            self.catch_up(space).await;
-            return;
+        let (ev, _room) = match f.event {
+            Queued::Event(ev, room) => (ev, room),
+            Queued::Resync(resync) => {
+                resync.start();
+                self.catch_up(space).await;
+                return;
+            }
         };
         match &*ev {
             SpaceEvent::LogAdvanced { seq } => {
@@ -1269,14 +1318,16 @@ impl Conn {
     }
 }
 
-/// Room to reserve before a page of either kind is read.
-const PAGE_BYTES: usize = 2 * 1024 * 1024 + KEYRING_PER_MESSAGE * RECORD_OVERHEAD;
-const _: () = assert!(KEYRING_MAX_BYTES <= 2 << 20 && BATCHES_MAX_BYTES <= 2 << 20);
+/// Size of the pushes read from the store.
+const PAGE_BYTES: usize = BATCHES_MAX_BYTES;
 
 /// One push of a subscription's backlog.
 struct Page {
     /// `None` at the head.
     push: Option<Bytes>,
+    /// Instead of a push: one entry or record is larger than the page. Wait for this size
+    /// without holding it.
+    needs: Option<usize>,
     through_n: u32,
     through_seq: u64,
     expiry_ms: Option<Ms>,
@@ -1290,8 +1341,8 @@ fn read_page(
     st: &AppState,
     caller: &Caller,
     space: [u8; 16],
-    after_n: u32,
-    after_seq: u64,
+    (after_n, after_seq): (u32, u64),
+    bytes: usize,
 ) -> ApiResult<Page> {
     let now = st.now_ms();
     caller.ctx()?.require_current(st, tx, now)?;
@@ -1301,6 +1352,7 @@ fn read_page(
         .ok_or_else(|| ApiError::internal("space without head"))?;
     let mut page = Page {
         push: None,
+        needs: None,
         through_n: after_n,
         through_seq: after_seq,
         expiry_ms: a
@@ -1315,17 +1367,25 @@ fn read_page(
             .space_id(space));
     }
     if after_n + 1 < h.keyring_len {
-        let entries = keyring_page(tx, &space, after_n + 1, h.keyring_len - 1)?;
+        let entries = keyring_page(tx, &space, after_n + 1, h.keyring_len - 1, bytes)?;
         let Some((last, _)) = entries.last() else {
             return Err(ApiError::internal("missing keyring entry"));
         };
+        page.needs = oversized(entries.iter().map(|e| e.1.len()), bytes);
+        if page.needs.is_some() {
+            return Ok(page);
+        }
         page.through_n = *last;
         page.push = Some(keyring_push(space, &entries));
     } else if after_seq < h.seq {
-        let records = log_page(tx, &space, after_seq + 1)?;
+        let records = log_page(tx, &space, after_seq + 1, bytes)?;
         let Some(last) = records.last() else {
             return Err(ApiError::internal("missing log record"));
         };
+        page.needs = oversized(records.iter().map(|r| r.2.len()), bytes);
+        if page.needs.is_some() {
+            return Ok(page);
+        }
         page.through_seq = last.0;
         let refs: Vec<(u64, Head, &[u8])> = records
             .iter()
@@ -1338,12 +1398,19 @@ fn read_page(
     Ok(page)
 }
 
+/// Size of a push of these payloads if it is larger than `bytes`.
+fn oversized(payloads: impl Iterator<Item = usize>, bytes: usize) -> Option<usize> {
+    let size = PUSH_OVERHEAD + payloads.map(|len| len + RECORD_OVERHEAD).sum::<usize>();
+    (size > bytes).then_some(size)
+}
+
 /// Keyring entries `first..=last`, as many as one push takes.
 fn keyring_page(
     tx: &mut (impl ReadTx + ?Sized),
     space: &[u8; 16],
     first: u32,
     last: u32,
+    bytes: usize,
 ) -> ApiResult<Vec<(u32, Vec<u8>)>> {
     use std::ops::Bound::Included;
     let start = tables::keyring::key(space, first);
@@ -1351,11 +1418,11 @@ fn keyring_page(
     let range = KeyRange::all()
         .with_start(Included(&start))
         .with_end(Included(&end));
-    let (limit, bytes) = (KEYRING_PER_MESSAGE, KEYRING_MAX_BYTES);
+    let limit = KEYRING_PER_MESSAGE;
     let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut size = 0;
+    let mut size = PUSH_OVERHEAD;
     for (k, row) in tables::keyring::T.scan_capped(tx, range, limit, Dir::Asc, bytes)? {
-        size += row.entry.len();
+        size += row.entry.len() + RECORD_OVERHEAD;
         if !entries.is_empty() && size > bytes {
             break;
         }
@@ -1372,17 +1439,18 @@ fn log_page(
     tx: &mut (impl ReadTx + ?Sized),
     space: &[u8; 16],
     first: u64,
+    bytes: usize,
 ) -> ApiResult<Vec<StoredRecord>> {
     let prefix = tables::log::prefix1(space);
     let from = tables::log::key(space, first);
     let mut buf = Vec::new();
     let range =
         KeyRange::prefix(&prefix, &mut buf).with_start(std::ops::Bound::Included(from.as_slice()));
-    let (limit, bytes) = (BATCHES_PER_MESSAGE, BATCHES_MAX_BYTES);
+    let limit = BATCHES_PER_MESSAGE;
     let mut records: Vec<StoredRecord> = Vec::new();
-    let mut size = 0;
+    let mut size = PUSH_OVERHEAD;
     for (k, row) in tables::log::T.scan_capped(tx, range, limit, Dir::Asc, bytes)? {
-        size += row.batch.len();
+        size += row.batch.len() + RECORD_OVERHEAD;
         if !records.is_empty() && size > bytes {
             break;
         }

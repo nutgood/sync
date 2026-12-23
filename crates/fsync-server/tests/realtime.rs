@@ -3,6 +3,8 @@
 #[path = "realtime/backpressure.rs"]
 mod backpressure;
 mod common;
+#[path = "realtime/limits.rs"]
+mod limits;
 mod storage_util;
 mod support;
 

@@ -291,6 +291,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     cfg.cluster = cli.cluster;
     cfg.replica_name = cli.replica_name.clone();
     cfg.uploads.apply_env(|k| std::env::var(k).ok())?;
+    cfg.realtime.apply_env(|k| std::env::var(k).ok())?;
     cfg.validate()?;
     let sites = Sites::load(&cli, &cfg.public_url)?;
     let origin = sites.drive.clone();
