@@ -16,6 +16,12 @@ web:
   # Enable a separate, stateless Drive service with its own hostname.
   enabled: false
   publicUrl: http://127.0.0.1:8081
+  # Applies to the Drive UI in both combined and separate deployments.
+  # "ask" offers a browser download, "off" disables it, and "local"
+  # serves the verified files on a dedicated read-only claim.
+  office:
+    mode: ask
+    existingClaim: ""
   image:
     repository: drive-web
     tag: local

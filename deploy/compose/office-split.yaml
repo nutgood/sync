@@ -1,0 +1,12 @@
+# Mount a verified static mirror on the service that serves the Drive UI.
+services:
+  drive-web:
+    environment:
+      DRIVE_OFFICE: /opt/office
+    volumes:
+      - type: bind
+        source: ${DRIVE_OFFICE_DIR:?Set DRIVE_OFFICE_DIR to the prepared Office mirror on the host}
+        target: /opt/office
+        read_only: true
+        bind:
+          create_host_path: false

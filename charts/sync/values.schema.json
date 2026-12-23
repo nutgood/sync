@@ -68,10 +68,19 @@
     "web": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "publicUrl", "image", "replicas", "resources"],
+      "required": ["enabled", "publicUrl", "image", "replicas", "resources", "office"],
       "properties": {
         "enabled": { "type": "boolean" },
         "publicUrl": { "$ref": "#/properties/publicUrl" },
+        "office": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "existingClaim"],
+          "properties": {
+            "mode": { "type": "string", "enum": ["ask", "local", "off"] },
+            "existingClaim": { "$ref": "#/definitions/name" }
+          }
+        },
         "image": { "$ref": "#/properties/image" },
         "tlsSecret": { "$ref": "#/definitions/name" },
         "replicas": { "type": "integer", "minimum": 1 },

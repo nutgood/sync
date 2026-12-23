@@ -110,6 +110,8 @@ spec:
               value: "true"
             - name: FSYNC_PUBLIC_URL
               value: {{ $v.publicUrl | quote }}
+            {{- else }}
+            {{- include "sync.officeEnv" $v.web.office | nindent 12 }}
             {{- end }}
             {{- with $v.browserApps }}
             - name: FSYNC_BROWSER_APPS
@@ -235,6 +237,9 @@ spec:
             failureThreshold: 4
           resources: {{ toYaml $v.resources | nindent 12 }}
           volumeMounts:
+            {{- if and (not $v.web.enabled) $v.web.office.existingClaim }}
+            {{- include "sync.officeMount" $v.web.office | nindent 12 }}
+            {{- end }}
             - name: data
               mountPath: /data
             - name: tmp
@@ -285,6 +290,9 @@ spec:
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
         {{- if not $v.maintenance }}
+        {{- if and (not $v.web.enabled) $v.web.office.existingClaim }}
+        {{- include "sync.officeVolume" $v.web.office | nindent 8 }}
+        {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

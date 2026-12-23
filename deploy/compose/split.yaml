@@ -27,6 +27,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
+      DRIVE_OFFICE: ${DRIVE_OFFICE:-ask}
       DRIVE_PUBLIC_URL: ${DRIVE_PUBLIC_URL:-http://127.0.0.1:${DRIVE_UI_PORT:-8081}}
       FSYNC_PUBLIC_URL: ${FSYNC_PUBLIC_URL:-http://127.0.0.1:${DRIVE_PORT:-8080}}
     networks: [web]

@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile.drive
     environment:
       DRIVE_PUBLIC_URL: ${DRIVE_PUBLIC_URL:-http://127.0.0.1:${DRIVE_PORT:-8080}}
+      DRIVE_OFFICE: ${DRIVE_OFFICE:-ask}
       DRIVE_TRUST_PROXY: ${DRIVE_TRUST_PROXY:-false}
     ports:
       - "127.0.0.1:${DRIVE_PORT:-8080}:8080"

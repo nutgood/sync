@@ -79,6 +79,13 @@ seccompProfile:
 {{- if not (regexMatch "^[a-z]" (include "sync.fullname" .)) -}}
 {{ fail "Use a release name or fullnameOverride beginning with a letter" }}
 {{- end -}}
+{{- $office := $v.web.office -}}
+{{- if ne (eq $office.mode "local") (not (empty $office.existingClaim)) -}}
+{{ fail "Set web.office.existingClaim exactly when web.office.mode is local" }}
+{{- end -}}
+{{- if eq $office.existingClaim (default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim) -}}
+{{ fail "Use a dedicated read-only Office claim separate from the Sync data volume" }}
+{{- end -}}
 {{- $origins := list (lower $v.publicUrl) -}}
 {{- $clients := list "drive-web" -}}
 {{- if $v.admin.publicUrl -}}
@@ -177,4 +184,22 @@ seccompProfile:
 {{- if and $v.networkPolicy.enabled (not $v.networkPolicy.ingressFrom) -}}
 {{ fail "Set networkPolicy.ingressFrom to the clients or gateways that should reach Drive" }}
 {{- end -}}
+{{- end -}}
+
+{{- define "sync.officeEnv" -}}
+- name: DRIVE_OFFICE
+  value: {{ ternary "/opt/office" .mode (eq .mode "local") | quote }}
+{{- end -}}
+
+{{- define "sync.officeMount" -}}
+- name: office
+  mountPath: /opt/office
+  readOnly: true
+{{- end -}}
+
+{{- define "sync.officeVolume" -}}
+- name: office
+  persistentVolumeClaim:
+    claimName: {{ .existingClaim | quote }}
+    readOnly: true
 {{- end -}}

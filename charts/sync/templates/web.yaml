@@ -46,6 +46,7 @@ spec:
           securityContext:
             {{- include "sync.security" . | nindent 12 }}
           env:
+            {{- include "sync.officeEnv" $web.office | nindent 12 }}
             - name: DRIVE_PUBLIC_URL
               value: {{ $web.publicUrl | quote }}
             - name: FSYNC_PUBLIC_URL
@@ -66,6 +67,12 @@ spec:
             periodSeconds: 15
             timeoutSeconds: 5
           resources: {{ toYaml $web.resources | nindent 12 }}
+          {{- if $web.office.existingClaim }}
+          volumeMounts:
+            {{- include "sync.officeMount" $web.office | nindent 12 }}
+      volumes:
+        {{- include "sync.officeVolume" $web.office | nindent 8 }}
+          {{- end }}
       topologySpreadConstraints:
         - topologyKey: kubernetes.io/hostname
           maxSkew: 1

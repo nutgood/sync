@@ -81,6 +81,8 @@ For a private CA use `init admin-oidc-ca` and `FSYNC_ADMIN_OIDC_CA_FILE=/run/syn
 
 Run [the API and Drive on separate origins](../../docs/browser-apps.md) with `-f deploy/compose/split.yaml`. Use a [PostgreSQL and NFS deployment](../../docs/nfs.md) with the additional `-f deploy/compose/nfs.yaml` file. For backups and restores export `SYNC_COMPOSE_SPLIT=true` when using the split profile and `SYNC_NFS_VOLUME` when using NFS. Always use the same Compose project name.
 
+The [Office guide](../../docs/impl/office.md#local-mirror) shows how to prepare a verified local mirror. Set `DRIVE_OFFICE_DIR` to its absolute path and add `-f deploy/compose/office.yaml` for the combined host or `-f deploy/compose/office-split.yaml` after the split profile. Without a mirror, `DRIVE_OFFICE=ask` lets users opt into the optional vendor download. Use `DRIVE_OFFICE=off` to keep only built-in viewing and Quick edit.
+
 ## Data and credentials
 
 | Volume | Contents | Mounted by |

@@ -34,6 +34,20 @@ reject 'kind: Secret'
 reject 'FSYNC_OIDC_'
 reject 'FSYNC_ADMIN_OIDC'
 accept 'FSYNC_ADMIN_TOKEN_FILE'
+accept 'name: DRIVE_OFFICE'
+reject '/opt/office'
+render --set-string web.office.mode=off
+accept 'value: "off"'
+render --set web.office.mode=local --set web.office.existingClaim=office-runtime
+accept 'claimName: "office-runtime"'
+accept 'mountPath: /opt/office'
+render --set web.enabled=true --set image.repository=sync-api --set web.office.mode=local --set web.office.existingClaim=office-runtime
+[ "$(grep -c 'name: DRIVE_OFFICE' "$out")" = 1 ]
+[ "$(grep -c 'claimName: "office-runtime"' "$out")" = 1 ]
+invalid --set web.office.mode=local
+invalid --set web.office.mode=local --set web.office.existingClaim=team-sync-data
+invalid --set web.office.existingClaim=office-runtime
+invalid --set web.office.mode=download
 render --set admin.oidc.enabled=true --set admin.oidc.issuer=https://id.example.org --set admin.oidc.clientId=ops \
     --set 'admin.oidc.groups[0]=operators' --set admin.oidc.existingSecret=sync-operators --set admin.keyLogin=false --set admin.publicUrl=https://ops.example.org
 accept 'FSYNC_ADMIN_OIDC_GROUPS'

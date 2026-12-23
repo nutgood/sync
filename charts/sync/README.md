@@ -69,7 +69,9 @@ kubectl -n files wait --for=condition=Ready cluster.postgresql.cnpg.io/team-sync
 helm test team -n files --logs
 ```
 
-The web pods have no storage mount, service account token, database access or OIDC credentials. Set `networkPolicy.enabled=true` and configure `networkPolicy.ingressFrom` to restrict inbound traffic and deny web pod egress on clusters that enforce NetworkPolicy. The browser talks to the API. List extra first-party [browser apps](../../docs/browser-apps.md) in `browserApps`, each with a unique `origin` and `clientId`. An additional application needs its own deployment. The chart only serves Drive.
+The web pods have no storage mount by default. They receive no service account token, database access or OIDC credentials. Set `networkPolicy.enabled=true` and configure `networkPolicy.ingressFrom` to restrict inbound traffic and deny web pod egress on clusters that enforce NetworkPolicy. The browser talks to the API. List extra first-party [browser apps](../../docs/browser-apps.md) in `browserApps`, each with a unique `origin` and `clientId`. An additional application needs its own deployment. The chart only serves Drive.
+
+For [Office](../../docs/impl/office.md#local-mirror), the default `web.office.mode: ask` lets each browser approve its own download of the full editor. Use `"off"` to disable the optional suite. For a local mirror choose `local` and set `web.office.existingClaim` to a separate claim containing the four verified gzip files. The chart mounts it read-only on the web service. A split deployment needs a volume readable by every web replica.
 
 Keep at least two web replicas for rolling updates. The API uses Recreate with a single writer when using a file volume. A PostgreSQL standby or another web replica cannot take over object writes. The [offline backup](#back-up-both-stores) procedure removes the web deployment during maintenance.
 

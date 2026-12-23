@@ -63,6 +63,7 @@ services:
         condition: service_healthy
     environment:
       DRIVE_PUBLIC_URL: ${DRIVE_PUBLIC_URL:-http://127.0.0.1:${DRIVE_PORT:-8080}}
+      DRIVE_OFFICE: ${DRIVE_OFFICE:-ask}
       DRIVE_TRUST_PROXY: ${DRIVE_TRUST_PROXY:-false}
       FSYNC_DATABASE_URL: postgresql://sync@postgres:5432/sync?sslmode=disable
       FSYNC_DATABASE_PASSWORD_FILE: /run/sync/app/password
