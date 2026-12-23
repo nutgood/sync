@@ -25,6 +25,7 @@ Omit the CA setting for certificates issued by a public CA. In another terminal 
 | `FSYNC_DATABASE_URL` | Inline alternative. Avoid embedding passwords in environment variables. |
 | `FSYNC_DATABASE_PASSWORD_FILE` | Optional separate password. Supplying the password twice is an error. |
 | `FSYNC_DATABASE_CA_FILE` | PEM trust roots for a private CA. The hostname must match the certificate. |
+| `FSYNC_DATABASE_PARTITIONS` | Optional fixed count per metadata table. Default 1 on an empty database. See [sizing](#size-the-metadata-tables). |
 | `FSYNC_DATABASE_POOL_SIZE` | Maximum connections per process, 1–128, default 12. Leave spare capacity for operator commands and maintenance. |
 
 The default requires TLS with server identity verification. The Rust connector also verifies both chain and host for `sslmode=require`. Use `sslmode=disable` only on a trusted isolated network or local socket. A CA file and disabled TLS are incompatible. Changing a connection secret requires a process restart.
@@ -32,6 +33,33 @@ The default requires TLS with server identity verification. The Rust connector a
 Drive requires a writable database endpoint. For a newly provisioned primary you can pass `--wait-for-database 240` to allow up to four minutes for the initial connection. The driver checks that new connections accept writes, including replacements after a failover. Existing in-flight requests can still fail during an outage. Monitor readiness with `drive healthcheck --connect 127.0.0.1:8080`.
 
 For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file` and `pool_size`. Startup creates the schema inside a transaction protected by an advisory lock. Durable protocol records use `fsync_kv` and `fsync_counter`, with the same value encodings as the SQLite store. `fsync_schema` records the storage and coordination version. Use a direct connection to the writable primary. Session-level admission and worker locks and the LIVE listener require session affinity.
+
+## Size the metadata tables
+
+A fresh database uses a single table for maps and a single table for counters. Start there for a personal or homelab deployment. For larger installations, measure the expected number of retained chunks, versions and signed log entries. A petabyte of large media files can require much less database space than a petabyte of small files. Run the [storage measurements](scale.md) against disposable infrastructure before choosing a layout.
+
+For **a fresh PostgreSQL database only**, set `FSYNC_DATABASE_PARTITIONS` to a power of two from 1 to 256 before first startup. The same setting works on an empty PostgreSQL destination for a SQLite import. A value of 1 means ordinary tables. Larger values split each of `fsync_kv` and `fsync_counter` into that many [range partitions](https://www.postgresql.org/docs/19/ddl-partitioning.html) on the binary key, using equal ranges of its first byte. Each partition has a primary index on the logical table number and key. The result keeps the same transaction and ordering rules on one primary. Rates, locks and event delivery stay in separate tables.
+
+Omitting the variable on later starts detects the layout. An explicit mismatch or a missing range fails startup. Changing a setting cannot repartition an existing store. Back up and restore **every** partition, its indexes and the matching file volume or object prefix. Never drop or detach a partition to reclaim space. It contains live rows from multiple users and logical tables.
+
+Plan for the **largest individual relation**, including its growth during maintenance. With standard 8 KiB blocks the [PostgreSQL limits](https://www.postgresql.org/docs/19/limits.html) include 32 TB per relation and fewer than 2³² separately stored large values per table in practice. Check each partition's heap, primary index and [TOAST](https://www.postgresql.org/docs/19/storage-toast.html) storage independently. Keys can concentrate under one owner, namespace, space or timestamp. Count and monitor actual data per partition. More partitions add planning and locking work. Test peak traffic and restore times and provision [lock capacity](https://www.postgresql.org/docs/19/runtime-config-locks.html) on primary and standbys before adopting a high count.
+
+```sql
+WITH roots AS (
+  SELECT oid FROM pg_class
+  WHERE oid IN ('fsync_kv'::regclass, 'fsync_counter'::regclass)
+), leaves AS (
+  SELECT coalesce(p.relid, roots.oid) AS oid FROM roots
+  LEFT JOIN LATERAL pg_partition_tree(roots.oid) p ON p.isleaf
+)
+SELECT c.oid::regclass AS relation,
+       pg_relation_size(c.oid) AS heap_bytes,
+       pg_indexes_size(c.oid) AS index_bytes,
+       coalesce(pg_total_relation_size(nullif(c.reltoastrelid, 0)), 0) AS toast_bytes,
+       pg_total_relation_size(c.oid) AS total_bytes
+FROM leaves JOIN pg_class c USING (oid)
+ORDER BY total_bytes DESC;
+```
 
 ## Upgrade an existing PostgreSQL deployment
 

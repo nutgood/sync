@@ -5,6 +5,7 @@
 mod activity;
 pub use activity::DatabaseActivity;
 mod batch;
+mod layout;
 mod limits;
 mod locks;
 pub use locks::WriteRetry;
@@ -43,6 +44,9 @@ pub struct DatabaseConfig {
     pub password_file: Option<PathBuf>,
     pub ca_file: Option<PathBuf>,
     pub pool_size: u32,
+    /// Optional fixed metadata layout for new databases. Existing layouts
+    /// are detected automatically and can never be changed in place.
+    pub partitions: Option<u16>,
 }
 
 impl Default for DatabaseConfig {
@@ -53,6 +57,7 @@ impl Default for DatabaseConfig {
             password_file: None,
             ca_file: None,
             pool_size: 12,
+            partitions: None,
         }
     }
 }
@@ -62,6 +67,7 @@ impl std::fmt::Debug for DatabaseConfig {
         f.debug_struct("DatabaseConfig")
             .field("postgres", &self.enabled())
             .field("pool_size", &self.pool_size)
+            .field("partitions", &self.partitions)
             .field("custom_ca", &self.ca_file.is_some())
             .finish()
     }
@@ -101,6 +107,12 @@ impl DatabaseConfig {
         if let Some(v) = env("FSYNC_DATABASE_CA_FILE") {
             self.ca_file = Some(v.into());
         }
+        if let Some(v) = env("FSYNC_DATABASE_PARTITIONS") {
+            self.partitions = Some(
+                v.parse()
+                    .map_err(|_| failure("invalid FSYNC_DATABASE_PARTITIONS"))?,
+            );
+        }
         if let Some(v) = env("FSYNC_DATABASE_POOL_SIZE") {
             self.pool_size = v
                 .parse()
@@ -115,6 +127,12 @@ impl DatabaseConfig {
         }
         if !self.enabled() && (self.password_file.is_some() || self.ca_file.is_some()) {
             return Err(failure("database credentials require a PostgreSQL URL"));
+        }
+        if let Some(n) = self.partitions {
+            if !self.enabled() {
+                return Err(failure("metadata partitions require PostgreSQL"));
+            }
+            layout::validate(n)?;
         }
         if !(1..=128).contains(&self.pool_size) {
             return Err(failure("database pool_size must be 1..=128"));
@@ -258,13 +276,6 @@ fn db_error(err: tokio_postgres::Error) -> StoreError {
 pub(crate) const VERSION_SQL: &str = "SELECT version FROM fsync_schema WHERE singleton";
 pub(crate) const VERSION: i32 = 3;
 const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS fsync_schema (
-      singleton boolean PRIMARY KEY CHECK (singleton), version integer NOT NULL
-    );
-    INSERT INTO fsync_schema VALUES (true, 3) ON CONFLICT DO NOTHING;
-    CREATE TABLE IF NOT EXISTS fsync_kv (
-      t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
-    );
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
@@ -288,10 +299,7 @@ const SCHEMA: &str = "
       sweep_hour bigint NOT NULL
     ) WITH (fillfactor=75);
     CREATE INDEX IF NOT EXISTS fsync_traffic_expiry ON fsync_traffic (sweep_hour);
-    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_guard (slot integer PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS fsync_counter (
-      t smallint NOT NULL, k bytea NOT NULL, n bigint NOT NULL, PRIMARY KEY (t,k)
-    );";
+    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_guard (slot integer PRIMARY KEY);";
 
 /// The database version also identifies the locking and relay protocols.
 /// Version 1 used SSI. Development builds with version 2 had incompatible
@@ -352,6 +360,7 @@ impl PostgresStore {
             tx.batch_execute(
                 "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
             )?;
+            layout::ensure(&mut tx, options.partitions)?;
             tx.batch_execute(SCHEMA)?;
             check_schema(&mut tx)?;
             tx.commit()?;

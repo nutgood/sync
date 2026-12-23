@@ -22,6 +22,23 @@ fn configuration_is_explicit_and_redacted() {
     c.url_file = Some("another".into());
     assert!(c.validate().is_err());
     c.url_file = None;
+    for n in ["0", "3", "257", "65536", "auto"] {
+        assert!(
+            c.apply_env(|key| (key == "FSYNC_DATABASE_PARTITIONS").then(|| n.into()))
+                .is_err()
+        );
+    }
+    c.apply_env(|key| (key == "FSYNC_DATABASE_PARTITIONS").then(|| "16".into()))
+        .unwrap();
+    assert_eq!(c.partitions, Some(16));
+    assert!(
+        DatabaseConfig {
+            partitions: Some(8),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
     c.pool_size = 0;
     assert!(c.validate().is_err());
 }
@@ -53,6 +70,9 @@ async fn open() -> Arc<dyn MetaStore> {
                 .into(),
         ),
         ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+        partitions: std::env::var("FSYNC_TEST_DATABASE_PARTITIONS")
+            .ok()
+            .map(|v| v.parse().unwrap()),
         ..Default::default()
     };
     cfg.wait_for_primary(Duration::from_secs(10)).await.unwrap();
