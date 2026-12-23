@@ -368,6 +368,9 @@ pub struct AccountRow {
     /// From the newest verified ID token.
     pub email: String,
     pub email_verified: bool,
+    /// A private display hint for the operator. Never part of a public profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_email: Option<String>,
     pub plan: String,
     pub created_ms: Ms,
     pub status: AccountStatus,
@@ -1232,6 +1235,7 @@ mod tests {
             subject: "sub".into(),
             email: "a@b.c".into(),
             email_verified: true,
+            unverified_email: None,
             plan: "standard".into(),
             created_ms: 1_700_000_000_000,
             status: AccountStatus::Active,

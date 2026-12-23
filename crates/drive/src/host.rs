@@ -43,6 +43,8 @@ pub struct LoginToken {
     pub issuer: String,
     pub subject: String,
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_email: Option<String>,
     pub expires: Ms,
     pub issued: Ms,
 }
@@ -216,6 +218,7 @@ fn import_local(tx: &mut dyn WriteTx, path: &Path) -> Result<String, Failure> {
                 client_id: None,
                 issuer: format!("urn:drive:{salt}"),
                 email: Some(format!("{subject}@drive.invalid")),
+                unverified_email: None,
                 subject,
                 expires,
                 issued: 0,

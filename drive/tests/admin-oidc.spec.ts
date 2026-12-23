@@ -137,8 +137,7 @@ test("operators can use an exact issuer subject or fall back to their key after 
     await signIn(page).click();
     await expect(heading(page,"Overview")).toBeVisible();
     await button(page,"Show menu").click();
-    await expect(page.getByRole("complementary")).not.toContainText(p.email);
-    await expect(page.getByRole("complementary")).toContainText("Operator");
+    await expect(page.getByRole("complementary")).toContainText(p.email+" (unverified)");
   }finally{await close();}
 });
 

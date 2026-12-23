@@ -79,11 +79,11 @@
     catch { reset("This browser is locked. The host could not confirm sign-out, so its session may remain until expiry."); }
   }
 
-  async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>, provider?:string) {
+  async function ready(client: Bridge, username: string, phase: Extract<Phase,{phase:"ready"}>, provider?:string, emailUnverified?:boolean) {
     const home = await client.call("home");
     resumePass=await client.call("handoff");
     bridge = client;
-    session = {bridge:client,home,username,provider,account:phase.account,viewer:false,join};
+    session = {bridge:client,home,username,provider,emailUnverified,account:phase.account,viewer:false,join};
     join = null;
   }
 
@@ -92,8 +92,8 @@
     const client=new Bridge();
     bridge=client;
     try {
-      const {display,provider,phase}=await client.call("resume",{handoff:pass});
-      await ready(client,display,phase,provider);
+      const {display,provider,emailUnverified,phase}=await client.call("resume",{handoff:pass});
+      await ready(client,display,phase,provider,emailUnverified);
     } catch {
       discard(pass);
       reset("Sign in to reopen this drive. Your saved changes are still in this browser.");
@@ -167,6 +167,7 @@
       const oidc=current.provider ? await connectInWindow(controller.signal) : undefined;
       if (popup!==controller) return;
       await current.bridge.call("renew",{password,oidc});
+      if (oidc && session===current) session={...current,username:oidc.username,emailUnverified:oidc.emailUnverified};
       resumePass=await current.bridge.call("handoff");
       refresh = false;
       failure = "";

@@ -146,6 +146,7 @@ impl IdTokenVerifier for Identity {
             Ok(VerifiedIdentity {
                 issuer: row.issuer,
                 email: row.email,
+                unverified_email: row.unverified_email,
                 subject: row.subject,
                 issued_ms: row.issued,
                 exp_ms: row.expires,
@@ -293,6 +294,7 @@ async fn authenticate_as(
         client_id: Some(client_id.to_owned()),
         issuer: id.issuer(),
         email: Some(format!("{name}@drive.invalid")),
+        unverified_email: None,
         subject: name,
         issued: now,
         expires: now + TOKEN_MS,

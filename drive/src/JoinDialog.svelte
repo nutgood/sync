@@ -8,7 +8,7 @@
   import CopyButton from "./ui/CopyButton.svelte";
   import Modal from "./ui/Modal.svelte";
 
-  let { bridge, account, initial, close, changed }: SheetProps & { account: string; initial?: string } = $props();
+  let { bridge, account, initial, close, changed, unverifiedProvider }: SheetProps & { account: string; initial?: string; unverifiedProvider?: string } = $props();
   let url = $state(untrack(() => initial ?? ""));
   let invitation = $state.raw<Incoming>();
   let error = $state("");
@@ -29,7 +29,9 @@
         changed();
       }
     } catch (e) {
-      error = message(e);
+      error = invitation && unverifiedProvider
+        ? "Verify your email in " + unverifiedProvider + " and sign in again to accept email invitations."
+        : message(e);
     } finally {
       busy = false;
     }

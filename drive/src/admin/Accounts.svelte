@@ -60,7 +60,7 @@
           {#each data.users as u (u.id)}
             <tr>
               <td><a class="op-account-link" href={"#"+section+"/"+u.id}><Avatar user={u}/>
-                <div class="op-grow"><strong><bdi>{u.name}</bdi></strong><span>{services?short(u.id):u.source+" · "+u.plan}</span></div></a>
+                <div class="op-grow"><strong><bdi>{u.name}</bdi></strong><span>{services?short(u.id):u.source+(u.emailUnverified?" · Unverified email":"")+" · "+u.plan}</span></div></a>
               </td>
               <td><span class={["op-status",{good:status(u)==="Active",warn:status(u).includes("uspended")}]}>{status(u)}</span></td>
               <td>

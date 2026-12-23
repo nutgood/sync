@@ -34,6 +34,8 @@ pub struct VerifiedIdentity {
     pub subject: String,
     /// Only when `email_verified` is true.
     pub email: Option<String>,
+    /// An optional private display hint. It has no authority in the protocol.
+    pub unverified_email: Option<String>,
     /// Token issuance, checked again in the session write transaction
     /// against operator requests for a fresh sign-in.
     pub issued_ms: Ms,
@@ -316,6 +318,7 @@ impl JwksVerifier {
             issuer: iss,
             subject: c.sub,
             email,
+            unverified_email: None,
             issued_ms: iat_ms,
             exp_ms,
             audiences,

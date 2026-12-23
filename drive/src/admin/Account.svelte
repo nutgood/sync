@@ -62,7 +62,7 @@
       <Avatar user={u}/>
       <div class="op-grow">
         <div class="op-name"><h1><bdi>{u.name}</bdi></h1><span class={["op-status",{good:status(u)==="Active",warn:status(u).includes("uspended")}]}>{status(u)}</span></div>
-        <p>{u.source} {person?"account":"identity"} · Created {timestamp(u.created)}{u.email && u.email!==u.name?" · "+u.email:""}</p>
+        <p>{u.source} {person?"account":"identity"}{u.emailUnverified?" · Unverified email":""} · Created {timestamp(u.created)}{u.email && u.email!==u.name?" · "+u.email:""}</p>
       </div>
       <div class="op-actions">
         {#if !locked}

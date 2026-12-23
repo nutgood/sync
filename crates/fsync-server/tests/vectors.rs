@@ -76,6 +76,7 @@ fn vectors() -> Value {
             subject: String::new(),
             email: "ops@example.com".into(),
             email_verified: false,
+            unverified_email: None,
             plan: "standard".into(),
             created_ms: 1_700_000_000_000,
             status: AccountStatus::Active,

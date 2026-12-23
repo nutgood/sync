@@ -63,7 +63,8 @@
   let {session,onLock,onRenew}: {session:Session; onLock:()=>void; onRenew:()=>void} = $props();
 
   const initialSession = untrack(() => session);
-  const {bridge,viewer,home,username,account,join} = initialSession;
+  const {bridge,viewer,home,account,join} = initialSession;
+  const username=$derived(session.username);
   const drive = new DriveState(initialSession);
   const loc = $derived(drive.loc);
   const spaces = $derived(drive.spaces);
@@ -452,7 +453,14 @@
       <Menu at={menu.at} close={() => menu = undefined}>
         {#if menu.kind === "file"}{@render fileOptions(menu.file)}
         {:else if menu.kind === "user"}
-          <div class="menu-id"><strong>{username}</strong><small>{short(account)}</small></div>
+          <div class="menu-id">
+            <strong><bdi>{username}</bdi></strong>
+            {#if session.emailUnverified}
+              <span class="unverified">Unverified email</span>
+              <small>Verify your address in <bdi>{session.provider}</bdi> to receive email invitations.</small>
+            {/if}
+            <small>{short(account)}</small>
+          </div>
           <Option icon={MonitorSmartphone} action={() => show({kind:"devices"})}>Devices</Option>
           <Option icon={Bot} action={() => show({kind:"machines"})}>Service accounts</Option>
           <Option icon={Cloud} action={() => show({kind:"sync"})}>Sync details</Option>
@@ -474,7 +482,7 @@
       {#key syncSpace.id}<DeveloperDialog {...act} space={syncSpace}/>{/key}
     {:else if dialog?.kind === "views" && syncSpace}
       {#key syncSpace.id}<ViewsDialog {...act} space={syncSpace} {status} {open}/>{/key}
-    {:else if dialog?.kind === "join"}<JoinDialog {...act} initial={dialog.initial} {account}/>
+    {:else if dialog?.kind === "join"}<JoinDialog {...act} initial={dialog.initial} {account} unverifiedProvider={session.emailUnverified?session.provider:undefined}/>
     {:else if dialog?.kind === "leave"}
       <Modal title="Sign out before sync finishes?" onClose={close}>
         <p>Unsynced changes stay in this browser. Sign back in here to finish syncing. Clearing browser data can erase them.</p>

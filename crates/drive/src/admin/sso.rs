@@ -195,7 +195,13 @@ pub(super) async fn finish(State(admin): State<Service>, Json(input): Json<Finis
     // issuer/subject fingerprint across address changes and reassignments.
     let key = tables::identity::key(&id.issuer, &id.subject);
     let fingerprint = hex::encode(&blake3::hash(&key).as_bytes()[..10]);
-    let who = id.email.as_deref().unwrap_or("Operator");
+    let who = id
+        .email
+        .or_else(|| {
+            id.unverified_email
+                .map(|address| format!("{address} (unverified)"))
+        })
+        .unwrap_or_else(|| "Operator".to_owned());
     let label = format!("{who} · OIDC {fingerprint}");
     let expires = id.exp_ms;
     drop(grant.id_token);

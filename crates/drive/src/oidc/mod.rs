@@ -165,6 +165,7 @@ impl Settings {
             issuer: id.issuer.clone(),
             subject: id.subject.clone(),
             email: None,
+            unverified_email: None,
             issued: id.issued_ms,
             expires: id.exp_ms,
         };
@@ -343,9 +344,11 @@ async fn finish(
     let key = tables::identity::key(&issuer, &principal.subject);
     let fingerprint = blake3::hash(&key).to_hex();
     let replica = format!("oidc:{fingerprint}");
+    let unverified = principal.unverified_email.is_some();
     let name = principal
         .email
         .clone()
+        .or_else(|| principal.unverified_email.clone())
         .unwrap_or_else(|| format!("SSO {}", &fingerprint[..10]));
     let open = p.open;
     let row = LoginToken {
@@ -353,6 +356,7 @@ async fn finish(
         issuer,
         subject: principal.subject,
         email: principal.email,
+        unverified_email: principal.unverified_email,
         issued,
         expires: issued + TOKEN_MS,
     };
@@ -393,6 +397,6 @@ async fn finish(
     .map_err(|_| STORAGE)?;
     outcome?;
     Ok(Json(
-        json!({"token":access,"lifetime":TOKEN_MS,"replica":replica,"username":name,"provider":p.name}),
+        json!({"token":access,"lifetime":TOKEN_MS,"replica":replica,"username":name,"provider":p.name,"emailUnverified":unverified}),
     ))
 }

@@ -18,7 +18,7 @@
   let {invite = $bindable(),join,notice,onReady,takeHandoff}: {
     invite:string; join:string | null; notice:string;
     takeHandoff:()=>URL|null;
-    onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>,provider?:string) => Promise<void>;
+    onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>,provider?:string,emailUnverified?:boolean) => Promise<void>;
   } = $props();
   let options=$state.raw<ServerConfig>();
   let provider=$derived(options?.oidc);
@@ -111,7 +111,7 @@
     password = repeat = key = "";
     if (result.phase === "ready") {
       handingOff = true;
-      try { await onReady(b,oidc?.username ?? username.trim().toLowerCase(),result,oidc?.provider); }
+      try { await onReady(b,oidc?.username ?? username.trim().toLowerCase(),result,oidc?.provider,oidc?.emailUnverified); }
       catch (err) { handingOff = false; back(); error = message(err); }
     } else if (result.phase === "pairing") {
       await finish(b,await b.call("wait"),id);
@@ -271,7 +271,7 @@
         <button type="button" class="text-button" onclick={() => {recovering = false; key = error = "";}} disabled={busy}>Use another device instead</button>
       </form>
     {:else}
-      <p>You’re signed in as <strong>{username}</strong>. To decrypt your files, approve this browser on a device you trust or use your recovery key.</p>
+      <p>You’re signed in as <strong><bdi>{username}</bdi></strong>{oidc?.emailUnverified?" (unverified email)":""}. To decrypt your files, approve this browser on a device you trust or use your recovery key.</p>
       {@render feedback()}
       <Button icon={MonitorSmartphone} class="primary wide" disabled={busy} onclick={() => void action("pair")}>Pair with another device</Button>
       <Button icon={KeyRound} class="wide" disabled={busy} onclick={() => recovering = true}>Use recovery key</Button>
@@ -282,7 +282,7 @@
   {:else if oidc}
     <div class="symbol"><ShieldCheck/></div>
     <h1>{known?"Unlock this browser":"Protect this browser"}</h1>
-    <p>Signed in as <strong><bdi>{oidc.username}</bdi></strong> through <bdi>{oidc.provider}</bdi>.</p>
+    <p>Signed in as <strong><bdi>{oidc.username}</bdi></strong>{oidc.emailUnverified?" (unverified email)":""} through <bdi>{oidc.provider}</bdi>.</p>
     <p>{known?"Enter the browser password you chose on this device.":"Choose a password for the encrypted copy on this browser. Use a different password from your sign-in provider."} It stays on this device.</p>
     <form onsubmit={e=>{e.preventDefault();void action("login");}}>
       <label>Browser password

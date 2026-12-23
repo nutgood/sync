@@ -74,7 +74,7 @@
       {#each summary.largest as user (user.id)}
         <a href={"#users/"+user.id}>
           <Avatar {user}/>
-          <div class="op-grow"><strong><bdi>{user.name}</bdi></strong><span>{user.namespaces} namespace{user.namespaces===1?"":"s"}</span></div>
+          <div class="op-grow"><strong><bdi>{user.name}</bdi></strong><span>{user.emailUnverified?"Unverified email · ":""}{user.namespaces} namespace{user.namespaces===1?"":"s"}</span></div>
           <strong>{binarySize(user.stored)}</strong><ChevronRight size={15}/>
         </a>
       {:else}<div class="op-empty"><Users size={25}/>Create a one-use invitation to get started.</div>{/each}

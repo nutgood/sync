@@ -49,6 +49,7 @@ struct User {
     id: String,
     name: String,
     email: String,
+    email_unverified: bool,
     source: String,
     kind: AccountKind,
     owner: Option<String>,
@@ -182,12 +183,24 @@ fn snapshot(tx: &mut dyn ReadTx, state: &AppState) -> DbResult<Directory> {
         let id = t::account::decode_key(k)?.account_id;
         let row: t::AccountRow = t::decode_row(Table::Account, v)?;
         let local = row.issuer.starts_with("urn:drive:");
+        let quota = usage::quota_of(&state.cfg, &row);
+        let plan_quota = usage::plan_of(&state.cfg, &row)
+            .and_then(|p| p.quota_bytes())
+            .unwrap_or(0);
+        let unverified = !local && !row.email_verified && row.unverified_email.is_some();
+        let email = if local {
+            String::new()
+        } else if unverified {
+            row.unverified_email.unwrap_or_default()
+        } else {
+            row.email
+        };
         let name = if row.kind == AccountKind::Machine {
             "Service account".to_owned()
-        } else if local || row.email.is_empty() {
+        } else if email.is_empty() {
             row.subject.clone()
         } else {
-            row.email.clone()
+            email.clone()
         };
         let source = if row.kind == AccountKind::Machine {
             "Service"
@@ -196,16 +209,13 @@ fn snapshot(tx: &mut dyn ReadTx, state: &AppState) -> DbResult<Directory> {
         } else {
             "OIDC"
         };
-        let quota = usage::quota_of(&state.cfg, &row);
-        let plan_quota = usage::plan_of(&state.cfg, &row)
-            .and_then(|p| p.quota_bytes())
-            .unwrap_or(0);
         users.insert(
             id,
             User {
                 id: hex::encode(id),
                 name,
-                email: if local { String::new() } else { row.email },
+                email,
+                email_unverified: unverified,
                 source: source.into(),
                 kind: row.kind,
                 owner: row.owner.map(hex::encode),

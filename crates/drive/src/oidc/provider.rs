@@ -30,6 +30,9 @@ pub(super) fn identity(id: fsync_oidc::Identity) -> VerifiedIdentity {
         email: id
             .email
             .filter(|v| !v.to_ascii_lowercase().ends_with("@drive.invalid")),
+        unverified_email: id
+            .unverified_email
+            .filter(|v| !v.to_ascii_lowercase().ends_with("@drive.invalid")),
         issued_ms: id.issued_ms,
         exp_ms: id.exp_ms,
         audiences: vec![id.audience],

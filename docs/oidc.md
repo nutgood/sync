@@ -58,7 +58,7 @@ In **Sync admin → Invitations**, create a link. Open it in the browser that wi
 
 A password for the encrypted browser replica is local to that profile. Drive never sends it to the identity provider or the host. On a different device, sign in through the same issuer, choose a local password, then pair with an existing device or enter the recovery key. If you forget the browser password, preserve the original profile and recover in a new one. Unsynced edits in the locked profile still require the original password.
 
-Registration is keyed by the exact issuer and subject. Local accounts and provider identities stay separate, even with matching names. For sharing, enter a local username or the recipient's verified provider email. Only an ID token with a verified email supplies a new sharing address. The owner still verifies the recipient's account ID before granting keys.
+Registration is keyed by the exact issuer and subject. Local accounts and provider identities stay separate, even with matching names. For sharing, enter a local username or the recipient's verified provider email. Drive and Sync admin show the address from a signed ID token even if the provider has not verified it. An **Unverified email** label marks these addresses. If the provider supplies no address, Drive shows a stable SSO identifier. Only a verified email can receive invitations or account notices. After verifying an address at the provider, sign in again to refresh it. The owner still verifies the recipient's account ID before granting keys.
 
 ## Native Sync applications
 

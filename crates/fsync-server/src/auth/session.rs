@@ -167,7 +167,12 @@ pub fn lookup_session_tx(
             account_id: row.account_id,
             device_id: row.device_id,
             kind: acct.kind,
-            email: row.email.clone(),
+            // A stale session cannot keep accepting mail invitations after a
+            // newer sign-in changed the address or removed its verified status.
+            email: row
+                .email
+                .clone()
+                .filter(|e| acct.email_verified && *e == acct.email),
             expires_ms: row.expires_ms,
         },
     })
@@ -302,9 +307,20 @@ pub async fn create(
                             update_email_index(tx, &account, &acct, e)?;
                             acct.email = e.clone();
                             acct.email_verified = true;
+                            acct.unverified_email = None;
                             tables::account::T.put(tx, &ak, &acct)?;
                         }
                         email = Some(e.clone());
+                    } else if let Some(display) = &id.unverified_email
+                        && (acct.email_verified || acct.unverified_email.as_ref() != Some(display))
+                    {
+                        // Do not treat omission of the optional email scope as a
+                        // change. An explicit unverified address clears routing.
+                        remove_email_index(tx, &account, &acct)?;
+                        acct.email.clear();
+                        acct.email_verified = false;
+                        acct.unverified_email = Some(display.clone());
+                        tables::account::T.put(tx, &ak, &acct)?;
                     }
                     tables::device_signin::T.put(
                         tx,
@@ -376,17 +392,26 @@ pub fn update_email_index(
     old: &AccountRow,
     new_email: &str,
 ) -> Result<(), crate::store::StoreError> {
+    remove_email_index(tx, account, old)?;
+    tables::email_index::T.put(
+        tx,
+        &tables::email_index::key(&new_email.to_ascii_lowercase(), account),
+        &tables::Empty {},
+    )
+}
+
+fn remove_email_index(
+    tx: &mut (impl WriteTx + ?Sized),
+    account: &[u8; 32],
+    old: &AccountRow,
+) -> Result<(), crate::store::StoreError> {
     if old.email_verified && !old.email.is_empty() {
         tables::email_index::T.delete(
             tx,
             &tables::email_index::key(&old.email.to_ascii_lowercase(), account),
         )?;
     }
-    tables::email_index::T.put(
-        tx,
-        &tables::email_index::key(&new_email.to_ascii_lowercase(), account),
-        &tables::Empty {},
-    )
+    Ok(())
 }
 
 enum ProveOutcome {

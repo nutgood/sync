@@ -3,7 +3,7 @@ import { binarySize } from "../common";
 
 export type Section = "overview" | "users" | "services" | "namespaces" | "invitations" | "audit" | "instance";
 export interface User {
-  id:string; name:string; email:string; kind:"person" | "machine"; source:string; owner:string | null;
+  id:string; name:string; email:string; emailUnverified:boolean; kind:"person" | "machine"; source:string; owner:string | null;
   status:"active" | "suspended" | "reset"; revoked:boolean; ownerSuspended:boolean; created:number;
   plan:string; quota:number; planQuota:number; customQuota:boolean; used:number; stored:number; reserved:number;
   sessions:number; lastSeen:number|null; spaces:number; namespaces:number;

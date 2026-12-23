@@ -24,7 +24,7 @@ let identity: { username: string; salt: string } | undefined;
 const reloadScope="drive:"+origin;
 let handoff:Handoff|undefined;
 type Saved = {
-  username:string; salt:string; label:string; display:string; provider?:string;
+  username:string; salt:string; label:string; display:string; provider?:string; emailUnverified?:boolean;
   unlock:number[]; token?:{value:string;expires:number};
 };
 async function prepareReload(saved:Saved) {
@@ -79,7 +79,7 @@ async function signIn(input: Login) {
   loginToken = { value: token, expires: oidc?.expires ?? (Date.now() + lifetime - 5000) };
   if (invite) event({ type: "registered" });
   db = await Replica.open(password,salt,username,raw=>prepareReload({
-    username,salt,label,display:oidc?.username??username,provider:oidc?.provider,
+    username,salt,label,display:oidc?.username??username,provider:oidc?.provider,emailUnverified:oidc?.emailUnverified,
     unlock:Array.from(raw), token:loginToken,
   }));
   engine = await Drive.open(origin, label, scope.location.origin);
@@ -101,7 +101,7 @@ async function resume(pass:Handoff) {
     engine=await Drive.open(origin,label,scope.location.origin);
     const phase=await command({op:"resume"});
     if (phase.phase!=="ready") throw new Error("Sign in again.");
-    return {phase,display,provider};
+    return {phase,display,provider,emailUnverified:saved.emailUnverified};
   } catch (err) {
     discard(handoff);
     throw err;
@@ -132,6 +132,10 @@ async function renew(input: Pick<Login,"password"|"oidc">) {
   if (previous) {
     try {
       const saved=await claim<Saved>(reloadScope,previous);
+      if (input.oidc) {
+        saved.display=input.oidc.username;
+        saved.emailUnverified=input.oidc.emailUnverified;
+      }
       await prepareReload({...saved,token:loginToken});
     } catch { /* Continue the running session without a reload handoff. */ }
   }

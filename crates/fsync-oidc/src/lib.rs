@@ -36,7 +36,10 @@ use Error::{Invalid as INVALID, Unavailable as UNAVAILABLE};
 pub struct Identity {
     pub issuer: String,
     pub subject: String,
+    /// Only an address whose ownership was verified by the issuer.
     pub email: Option<String>,
+    /// For labeled display only. Never an identity, recipient or grant.
+    pub unverified_email: Option<String>,
     pub issued_ms: i64,
     pub exp_ms: i64,
     pub audience: String,
@@ -445,16 +448,18 @@ impl Provider {
             return Err(INVALID);
         }
 
-        let email = claims
-            .email()
-            .filter(|_| claims.email_verified() == Some(true))
-            .map(|v| v.as_str().to_owned())
-            .filter(|v| {
-                v.len() <= 254
-                    && v.contains('@')
-                    && !v.chars().any(|c| c.is_control() || c.is_whitespace())
-            });
+        let email = claims.email().map(|v| v.as_str().to_owned()).filter(|v| {
+            v.len() <= 254
+                && v.contains('@')
+                && !v.chars().any(|c| c.is_control() || c.is_whitespace())
+        });
+        let (email, unverified_email) = if claims.email_verified() == Some(true) {
+            (email, None)
+        } else {
+            (None, email)
+        };
         Ok(Identity {
+            unverified_email,
             issuer: claims.issuer().as_str().to_owned(),
             subject,
             email,

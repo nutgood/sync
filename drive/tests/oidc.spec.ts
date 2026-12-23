@@ -159,8 +159,9 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
   }finally{await close();}
 });
 
-test("public OIDC clients can require provider login, cancel and recover from state loss",async({page,request})=>{
-  const {drive,provider,close}=await start({only:true,public:true,open:true});
+test("public OIDC clients can require provider login, cancel and recover from state loss",async({page,request,browser})=>{
+  const operator=randomBytes(32).toString("hex");
+  const {drive,provider,close}=await start({only:true,public:true,open:true,operator});
   try{
     expect((await request.post(drive.origin+"/drive/login",{data:{username:"alex",credential:"a".repeat(64)}})).status()).toBe(403);
     await page.goto(drive.origin);
@@ -177,9 +178,35 @@ test("public OIDC clients can require provider login, cancel and recover from st
     provider.dropState=false;
     provider.verified=false;
     await enroll(page,drive.origin);
-    await expect(page.getByRole("button",{name:/Account menu for SSO /})).toBeVisible();
-    await expect(page.getByText(provider.email)).toHaveCount(0);
+    const menu = page.getByRole("button",{name:"Account menu for "+provider.email});
+    await menu.click();
+    await expect(page.getByText("Unverified email",{exact:true})).toBeVisible();
+    await expect(page.getByText(provider.email,{exact:true})).toBeVisible();
+    await screenshot(page,"oidc-display");
+    await page.reload();
+    await menu.click();
+    await expect(page.getByText("Unverified email",{exact:true})).toBeVisible();
     expect(provider.exchanges).toBe(1);
+
+    const admin=await browser.newPage();
+    await admin.goto(drive.origin+"/admin/");
+    await field(admin,"Administrator key").fill(operator);
+    await button(admin,"Sign in to admin").click();
+    await admin.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
+    await admin.getByRole("link",{name:"Details for "+provider.email}).click();
+    await expect(admin.getByText(/Unverified email/)).toBeVisible();
+    await screenshot(admin,"oidc-account");
+    await page.getByRole("menuitem",{name:"Sign out",exact:true}).click();
+    provider.verified=true;
+    await authButton(page).click();
+    await field(page,"Browser password").fill(phrase);
+    await button(page,"Unlock Drive").click();
+    await menu.click();
+    await expect(page.getByText("Unverified email",{exact:true})).toHaveCount(0);
+    await button(admin,"Refresh data").click();
+    await expect(admin.getByText(/Unverified email/)).toHaveCount(0);
+    await expect(heading(admin,provider.email)).toBeVisible();
+    await admin.close();
   }finally{await close();}
 });
 
@@ -225,6 +252,28 @@ test("a signed-in device can renew with its provider without losing an open edit
     await expect(dialog(page)).toContainText(draft);
     expect(provider.exchanges).toBe(3);
   }finally {await close();}
+});
+
+test("a display-only OIDC address cannot accept an email invitation",async ({page,browser})=>{
+  const {drive,provider,close}=await start({open:true});
+  const guest=await browser.newPage();
+  try {
+    await register(page,drive.setup,"jordan");
+    provider.verified=false;
+    await enroll(guest,drive.origin);
+    await signOut(guest);
+    await add(page,"Private.txt","Still private");
+    await action(page,"Private.txt","Share");
+    await field(page,"Username or email").fill(provider.email);
+    await button(page,"Create invitation").click();
+    await guest.goto(await field(page,"Private invitation").inputValue());
+    await authButton(guest).click();
+    await field(guest,"Browser password").fill(phrase);
+    await button(guest,"Unlock Drive").click();
+    await button(guest,"Accept invitation").click();
+    await expect(dialog(guest).getByRole("alert")).toContainText("Verify your email in Northwind");
+    await expect(open(guest,"Private.txt")).toHaveCount(0);
+  } finally {await guest.close();await close();}
 });
 
 test("a verified OIDC email can accept an encrypted invitation from a local account",async({page,browser})=>{
