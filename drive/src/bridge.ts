@@ -81,7 +81,7 @@ export class Bridge {
         if (e.type==="status" || e.type==="staging" || e.type==="progress" || e.type==="downloadProgress") this.latest.set(e.type,e);
         if (e.type === "paused" || e.type === "reauth") this.latest.set("paused",e);
         if (e.type === "resumed") this.latest.delete("paused");
-        if (e.type === "fatal") this.latest.set("fatal",e);
+        if (e.type === "fatal" || e.type === "signedOut") this.latest.set("fatal",e);
         this.listeners.forEach(fn => fn(e));
         return;
       }

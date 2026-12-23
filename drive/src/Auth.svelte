@@ -2,7 +2,7 @@
   import { numberedGroups, recoveryFile, restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
   import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, redirectToProvider, type ServerConfig } from "./oidc";
-  import { observeOpen } from "./tabs";
+  import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Download, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
   import AuthFrame from "./ui/AuthFrame.svelte";
@@ -16,10 +16,11 @@
   import { Bridge, WorkerStartError, message } from "./bridge";
   import type { Phase, OidcGrant } from "./types";
 
-  let {invite = $bindable(),join,notice,onReady,onOpen,takeHandoff}: {
+  let {invite = $bindable(),join,notice,rejoin,onReady,onOpen,takeHandoff}: {
     invite:string; join:string | null; notice:string;
     takeHandoff:()=>URL|null;
-    onOpen?:(()=>void);
+    rejoin?:string;
+    onOpen?:(id?:string)=>void;
     onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>,provider?:string,emailUnverified?:boolean) => Promise<void>;
   } = $props();
   let options=$state.raw<ServerConfig>();
@@ -95,11 +96,26 @@
     const callback=takeHandoff();
     void load(callback);
     if (callback || !onOpen) return;
-    return observeOpen(()=>{
-      // Don't replace an invitation, password, or in-progress sign-in.
-      if (!busy && !client && !oidc && !invite && !join && !notice && !error &&
-          !settingUp && !username && !password && !extra && !handingOff) onOpen?.();
+    // Don't replace an invitation, password, or in-progress sign-in. After a
+    // deliberate sign-out, only rejoin the same account on a fresh sign-in.
+    let listening=true;
+    const idle=()=>listening && !busy && !client && !oidc && !invite && !join &&
+      !error && !settingUp && !username && !password && !extra && !handingOff;
+    const stop=observeOpen(async()=>{
+      if (!idle()) return;
+      if (!rejoin) {
+        if (!notice) onOpen?.();
+        return;
+      }
+      const profiles=await Promise.allSettled((await openSessions()).map(id=>Bridge.describe(id)));
+      for (const profile of profiles) {
+        if (profile.status==="fulfilled" && profile.value.account===rejoin && idle()) {
+          onOpen?.(profile.value.id);
+          return;
+        }
+      }
     });
+    return ()=>{ listening=false; stop?.(); };
   });
   async function startProvider() {
     error=password="";

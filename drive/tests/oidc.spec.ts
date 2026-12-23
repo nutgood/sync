@@ -292,9 +292,13 @@ test("two tabs share one OIDC grant, with no provider visit on attach or refresh
     await other.getByRole("menuitem",{name:"Sign out",exact:true}).click();
     await expect(authButton(page)).toBeVisible();
     await expect(authButton(other)).toBeVisible();
-    await page.reload();
-    await expect(authButton(page)).toBeVisible();
+    await other.reload();
+    await expect(authButton(other)).toBeVisible();
     expect(provider.exchanges).toBe(1);
+    await authButton(other).click();
+    await expect(open(other,"Outline.txt")).toBeVisible();
+    await expect(open(page,"Outline.txt")).toBeVisible();
+    expect(provider.exchanges).toBe(2);
   } finally {await close();}
 });
 

@@ -37,6 +37,7 @@
   let bridge: Bridge | null = null;
   let session = $state.raw<Session | null>(null);
   let notice = $state("");
+  let rejoin = $state<string>();
   let viewerError = $state("");
   let retryLink = $state("");
   let locking = $state(false);
@@ -53,7 +54,8 @@
     return () => { if (draft === read) draft = undefined; };
   });
 
-  function reset(text = "") {
+  function reset(text = "", previous?:string) {
+    rejoin = previous;
     discard(resumePass);
     resumePass=undefined;
     leave("drive");
@@ -79,7 +81,8 @@
     discard(resumePass);
     resumePass=undefined;
     leave("drive");
-    try { await session.bridge.signOut(); reset(); }
+    const account = session.account;
+    try { await session.bridge.signOut(); reset("", account); }
     catch { reset("This browser is locked. The host could not confirm sign-out, so its session may remain until expiry."); }
   }
 
@@ -166,11 +169,11 @@
     };
   });
   $effect(() => session?.bridge.on(e => {
-    if (e.type === "fatal") {
+    if (e.type === "fatal" || e.type === "signedOut") {
       // Lock immediately on revocation, even when a draft needs saving.
       rescued = draft?.() ?? null;
       discarding = false;
-      reset(e.message);
+      reset(e.message, e.type === "signedOut" ? session?.account : undefined);
     }
     if (e.type === "resumed" && session) {
       const current=session;
@@ -293,8 +296,8 @@
     </Modal>
   {/if}
 {:else}
-  <Auth {takeHandoff} bind:invite {join} {notice} onReady={signedIn}
-    onOpen={separate ? undefined : ()=>void openBrowser()}/>
+  <Auth {takeHandoff} bind:invite {join} {notice} {rejoin} onReady={signedIn}
+    onOpen={separate ? undefined : id=>void openBrowser(undefined,id)}/>
 {/if}
 
 <style>

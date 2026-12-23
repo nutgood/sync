@@ -149,6 +149,13 @@ test("idle tabs join on sign-in while different accounts and sign-outs stay isol
   await expect.poll(()=>writers(page)).toBe(1);
   await signOut(page);
   await expect(button(idle,"Sign in")).toBeVisible();
+  await credentials(page,"river",false);
+  await expect(open(idle,"River files")).toBeVisible();
+  await expect(button(other,"Sign in")).toBeVisible();
+  await expect(button(choice,"Sign in")).toBeVisible();
+  await credentials(other,"willow",false);
+  await expect(open(choice,"Willow files")).toBeVisible();
+  await expect(open(page,"Willow files")).toHaveCount(0);
 });
 
 test("a dedicated worker and a newer shared worker cannot race the same replica",async({drive,page,context})=>{

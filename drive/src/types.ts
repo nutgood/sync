@@ -129,7 +129,7 @@ export type DriveEvent =
   | { type: "status"; status: SyncStatus }
   | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" }
   | { type:"resumed"; username?:string; emailUnverified?:boolean }
-  | { type: "alert" | "fatal"; message: string }
+  | { type: "alert" | "fatal" | "signedOut"; message: string }
   | { type:"staging"; count:number; file:string }
   | { type: "progress"; done: number; total: number }
   | { type: "downloadProgress"; done: number; total: number }

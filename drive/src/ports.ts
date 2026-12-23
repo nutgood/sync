@@ -115,7 +115,7 @@ export class Connections {
   }
 
   lockOthers(owner:Client) {
-    const event:DriveEvent = {type:"fatal",message:"Signed out in another tab."};
+    const event:DriveEvent = {type:"signedOut",message:"Signed out in another tab."};
     for (const client of this.clients) if (client!==owner) {
       client.send({event});
       client.close();
