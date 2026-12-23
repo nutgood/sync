@@ -275,6 +275,18 @@ fn db_error(err: tokio_postgres::Error) -> StoreError {
         Some(&SqlState::T_R_SERIALIZATION_FAILURE | &SqlState::T_R_DEADLOCK_DETECTED) => {
             StoreError::Conflict
         }
+        Some(
+            &SqlState::ADMIN_SHUTDOWN
+            | &SqlState::CRASH_SHUTDOWN
+            | &SqlState::CANNOT_CONNECT_NOW
+            | &SqlState::TOO_MANY_CONNECTIONS,
+        ) => StoreError::Interrupted,
+        Some(code) if code.code().starts_with("08") => StoreError::Interrupted,
+        None if err.is_closed()
+            || std::error::Error::source(&err).is_some_and(|e| e.is::<std::io::Error>()) =>
+        {
+            StoreError::Interrupted
+        }
         Some(code) => failure(format!(
             "PostgreSQL statement failed (SQLSTATE {})",
             code.code()
@@ -1124,9 +1136,10 @@ mod tests {
         // an interrupted operation as a retryable serialization failure.
         assert!(matches!(
             observer.query_one("SELECT 1", &[]),
-            Err(StoreError::Backend(_))
+            Err(StoreError::Interrupted)
         ));
-        assert!(matches!(job.join().unwrap(), Err(StoreError::Backend(_))));
+        assert!(matches!(job.join().unwrap(), Err(StoreError::Interrupted)));
+        assert!(!StoreError::Interrupted.is_retryable());
         db.verify_primary().unwrap();
         assert!(lost.elapsed() < Duration::from_secs(3));
     }

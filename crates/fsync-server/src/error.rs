@@ -209,9 +209,10 @@ impl From<ErrorCode> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
-            StoreError::Conflict | StoreError::PoolBusy | StoreError::Superseded => {
-                ApiError::unavailable()
-            }
+            StoreError::Conflict
+            | StoreError::PoolBusy
+            | StoreError::Interrupted
+            | StoreError::Superseded => ApiError::unavailable(),
             other => ApiError::internal(format!("store: {other}")),
         }
     }
@@ -321,7 +322,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["retry_after"], 7);
 
-        for error in [StoreError::Conflict, StoreError::PoolBusy] {
+        for error in [
+            StoreError::Conflict,
+            StoreError::PoolBusy,
+            StoreError::Interrupted,
+        ] {
             let r = ApiError::from(error).into_response();
             assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(r.headers()[header::RETRY_AFTER], "1");

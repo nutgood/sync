@@ -53,7 +53,7 @@ impl Driver {
         task: impl Future<Output = Result<T, tokio_postgres::Error>>,
     ) -> Result<T> {
         if self.stale() {
-            return Err(failure("PostgreSQL connection expired"));
+            return Err(StoreError::Interrupted);
         }
         let result = self.runtime.block_on(async {
             tokio::select! {
@@ -68,7 +68,7 @@ impl Driver {
                 // A sent COMMIT might still have succeeded. Never return a
                 // serialization conflict or attempt an automatic replay here.
                 self.failed = true;
-                Err(failure("PostgreSQL operation interrupted"))
+                Err(StoreError::Interrupted)
             }
         }
     }

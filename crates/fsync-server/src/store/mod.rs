@@ -273,6 +273,10 @@ pub enum StoreError {
     /// Surface as temporary unavailability without multiplying the wait.
     #[error("database pool is busy")]
     PoolBusy,
+    /// A lost connection can leave the commit outcome unknown. Report
+    /// temporary unavailability, but never replay the transaction here.
+    #[error("database operation interrupted")]
+    Interrupted,
     /// An operation lost its claim. Retrying the same transaction cannot
     /// regain ownership. The client may retry the entire request.
     #[error("request was superseded")]
