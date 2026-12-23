@@ -2,6 +2,7 @@ import { unzipSync } from "fflate";
 import { docx, odf, pptx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, signOut, sync } from "./actions";
+import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
 import type { Page } from "@playwright/test";
@@ -391,6 +392,58 @@ test("protected documents remain read-only and invalid packages keep a download 
     expect(download.data.equals(data)).toBe(true);
     await button(page,"Close file").click();
   }
+});
+
+test("discard after failed full recovery leaves the original as the only Quick edit source",async({page,context,drive,browserName})=>{
+  test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  await sync(page);
+  const tab=await context.newPage();
+  await tab.route("**/office/v1/mode",route=>route.fulfill({body:"local"}));
+  await tab.route("**/office/v1/assets/*",route=>route.fulfill({body:"wrong version"}));
+  await tab.goto(drive.origin);
+  await expect(open(tab,"Fieldwork.odt")).toBeVisible();
+  await open(page,"Fieldwork.odt").click();
+  await button(page,"Edit").click();
+  await field(page,"Paragraph 1").fill("Never save this part");
+  await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+  await page.close();
+  // Installed metadata with an incomplete cache forces recovery to go
+  // through verification. The mirror cannot supply the missing build.
+  await tab.evaluate(async entries=>{
+    const cache=await caches.open("drive-office-v1");
+    for(const asset of entries) await cache.put("/office/v1/verified/"+encodeURIComponent(asset.sha256),new Response("partial"));
+  },manifest);
+  await open(tab,"Fieldwork.odt").click();
+  await expect(tab.getByText(/Install Office on this browser/)).toBeVisible();
+  await button(tab,"Recover draft").click();
+  await expect(tab.getByText(/matching Office mirror/)).toBeVisible();
+  await button(tab,"Discard").click();
+  await button(tab,"Discard draft").click();
+  await button(tab,"File options").click();
+  await button(tab,"Quick edit").click();
+  await expect(field(tab,"Paragraph 1")).toHaveValue("Untitled document");
+  await field(tab,"Paragraph 2").fill("Later edit");
+  const doc=await downloadParts(tab,"Fieldwork.odt");
+  expect(doc["content.xml"]).toContain("Later edit");
+  expect(doc["content.xml"]).not.toContain("Never save this part");
+});
+
+test("an incompatible Office mirror leaves Quick edit usable and caches nothing",async({drive,page,browserName})=>{
+  test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  await page.route("**/office/v1/mode",route=>route.fulfill({body:"local"}));
+  await page.route("**/office/v1/assets/*",route=>route.fulfill({body:"unexpected release"}));
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  await open(page,"Fieldwork.odt").click();
+  await button(page,"Get Office").click();
+  await button(page,"Install Office").click();
+  await expect(page.getByRole("alert")).toContainText("matching Office mirror");
+  expect(await page.evaluate(async()=>(await (await caches.open("drive-office-v1")).keys()).length)).toBe(0);
+  await button(page,"Done").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"Paragraph 1")).toHaveValue("Untitled document");
 });
 
 test("optional full editor renders, exports, saves offline and reuses verified browser assets",async({page,context,browserName})=>{

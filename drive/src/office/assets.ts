@@ -8,7 +8,7 @@ export const assetRoot="/office/v1/";
 const cacheName="drive-office-v1";
 const key=(item:typeof manifest[number])=>assetRoot+"verified/"+encodeURIComponent(item.sha256);
 const lock="drive-office-install";
-const badPackage="The Office component didn’t match this version of Drive. Check the installation or update Drive.";
+const badPackage="The Office download didn’t match this version of Drive. You can still use Quick edit. Ask your administrator to update Drive or restore its matching Office mirror.";
 const failed="Office couldn’t finish downloading. Check the connection and try again.";
 const stopped=()=>new DOMException("Cancelled","AbortError");
 
