@@ -12,6 +12,7 @@
   import Modal from "../ui/Modal.svelte";
   import Canvas from "./Canvas.svelte";
   import Create from "./Create.svelte";
+  import type { WriterSource } from "./new";
   import Settings from "./Settings.svelte";
   import Progress from "./Progress.svelte";
   import Toolbar from "./Toolbar.svelte";
@@ -30,7 +31,7 @@
   let runtime=$state.raw<Runtime>();
   let view=$state.raw<View>();
   let settings=$state(false);
-  let create=$state.raw<Folder>();
+  let create=$state.raw<{folder:Folder;name:string;source?:WriterSource;done?:()=>void}>();
   let presenting=$state(false);
   let discard=$state(false);
   let hideOffer=$state(false);
@@ -101,9 +102,20 @@
     if(v.editor) await v.useFullEditor();
     else await v.fullPreview(false).catch(e=>v.warning=message(e));
   }
-  export function start(folder:Folder){
-    create=folder;
+  export function start(folder:Folder,name=""){
+    create={folder,name};
     if(!viewer) void engine().preload();
+  }
+  export function copyDocument(source:WriterSource,done:()=>void){
+    if(viewer || create || view || !alive) return;
+    create={folder:{space:session.home,node:ROOT,name:"My drive"},name:source.name.replace(/\.odt$/i,""),source,done};
+    void engine().preload();
+  }
+  function created(file:Item){
+    create?.done?.();
+    create=undefined;
+    change();
+    void tick().then(()=>open(file,true));
   }
   export function queue(list:Target[]){
     // Upload completion never waits for optional previews. Generate one at
@@ -259,7 +271,7 @@
 </dialog>
 
 {#if create}
-  <Create {bridge} {runtime} folder={create} close={()=>create=undefined} open={file=>{create=undefined;change();void tick().then(()=>open(file,true));}}/>
+  <Create {bridge} {runtime} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
 {:else if discard && view}

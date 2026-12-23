@@ -17,7 +17,7 @@
   import { anchor, type MenuAnchor, type Order } from "./library";
   import type { Session } from "./session";
   import { fromDrop, fromPicker, isAdmin, itemKey, reference, restoreItem, target, titles, writable, type UploadFile } from "./model";
-  import { ROOT, type Folder, type Item, type OfflineDatabase } from "./types";
+  import { ROOT, type DocumentState, type Folder, type Item, type OfflineDatabase } from "./types";
   import Details from "./Details.svelte";
   import AppData from "./database/AppData.svelte";
   import { Client as DatabaseClient } from "./database/api";
@@ -72,12 +72,34 @@
   type OfficeModule = typeof import("./office/Workspace.svelte").default;
   let Office=$state.raw<OfficeModule>();
   let workspace=$state.raw<ReturnType<OfficeModule>>();
+  async function loadOffice(){
+    Office??=(await import("./office/Workspace.svelte")).default;
+    await tick();
+    return workspace;
+  }
   async function office(run:(api:ReturnType<OfficeModule>)=>void,background=false) {
     try {
-      Office??=(await import("./office/Workspace.svelte")).default;
-      await tick();
-      if(workspace) run(workspace);
+      const api=await loadOffice();
+      if(api) run(api);
     } catch(err) {if(!background) drive.error=message(err);}
+  }
+  async function startOffice(name:string) {
+    const current=dialog;
+    if (current?.kind!=="newDocument") return;
+    const api=await loadOffice();
+    if (api && dialog===current) {
+      close();
+      api.start(current.folder,name);
+    }
+  }
+  async function copyDocument({runs,fields,items}:DocumentState) {
+    const current=dialog;
+    if (viewer || current?.kind!=="document") return;
+    const api=await loadOffice();
+    if (current!==dialog) return;
+    api?.copyDocument({name:current.file.name,state:{runs,fields,items}},()=>{
+      if (dialog===current) close();
+    });
   }
   const loc = $derived(drive.loc);
   const spaces = $derived(drive.spaces);
@@ -564,9 +586,10 @@
           <Button class="danger" onclick={onLock}>Sign out anyway</Button>
         </div>
       </Modal>
-    {:else if dialog?.kind === "newDocument"}<NameDialog {...act} folder={dialog.folder} openDocument={open}/>
+    {:else if dialog?.kind === "newDocument"}<NameDialog {...act} folder={dialog.folder} openDocument={open} openOffice={startOffice}/>
     {:else if dialog?.kind === "document"}
       <DocumentEditor {...act} file={dialog.file} {status} canEdit={canEdit(dialog.file)}
+        writerCopy={viewer?undefined:copyDocument}
         share={canShare(dialog.file) ? () => {if (dialog?.kind === "document") show({kind:"share",file:dialog.file});} : undefined}/>
     {:else if dialog?.kind === "folder"}<NameDialog {...act} folder={dialog.folder}/>
     {:else if dialog?.kind === "note"}<Editor {...act} folder={dialog.folder} {home}/>

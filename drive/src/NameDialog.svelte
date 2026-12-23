@@ -7,8 +7,8 @@
   import type { Folder, Item } from "./types";
   import type { SheetProps } from "./content";
 
-  let { bridge, close, changed, success, folder, file, openDocument }:
-    SheetProps & { folder: Folder; file?: Item; openDocument?: (file:Item) => void } = $props();
+  let { bridge, close, changed, success, folder, file, openDocument, openOffice }:
+    SheetProps & { folder: Folder; file?: Item; openDocument?: (file:Item) => void; openOffice?:(name:string)=>Promise<void> } = $props();
   let name = $state(untrack(() => file?.name ?? ""));
   const task = new DialogTask();
   const title = $derived(openDocument ? "New collaborative document" : file?.deleted ? "Restore as" : file ? "Rename" : "New folder");
@@ -43,6 +43,12 @@
     <label>{openDocument ? "Document name" : file ? "Name" : "Folder name"}
       <input required data-focus bind:value={name} disabled={task.busy} autocomplete="off" />
     </label>
+    {#if openOffice}
+      <p>Write together with live cursors, or
+        <button class="text-button" type="button" disabled={task.busy}
+          onclick={()=>task.run(async()=>{await openOffice?.(name.trim());})}>create an Office file instead</button>.
+      </p>
+    {/if}
     {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
     <div class="modal-actions">
       <Button disabled={task.busy} onclick={close}>Cancel</Button>

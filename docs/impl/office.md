@@ -6,7 +6,9 @@ The first time you open an Office file or choose **New Office file**, Drive star
 
 ![An April survey draft opened in Writer with its full menus, formatting toolbar and ruler](drive/office-full-writer.png)
 
-Already started a file before installation? If you still have it open, use the [Open in Writer button above the draft](drive/office-ready-in-quick.png). If you saved it and closed the tab, reopen the same file and choose **Edit**. You can also [use Quick edit](drive/office-writer.png) again from **File options**.
+If you started an Office file before installation, use the [Open in Writer button above the draft](drive/office-ready-in-quick.png). If you saved it and closed the tab, reopen the same file and choose **Edit**. You can also [use Quick edit](drive/office-writer.png) again from **File options**.
+
+If you chose **New document**, you can switch to **create an Office file instead** before saving. Drive keeps the name and folder. For an existing collaborative document, choose [Writer copy](documents.md#make-a-writer-copy). This creates a separate, editable .odt file in **My drive** and keeps the original shared document intact.
 
 | Task | How to do it |
 | --- | --- |

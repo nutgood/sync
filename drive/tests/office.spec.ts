@@ -1,7 +1,7 @@
 import { unzipSync } from "fflate";
 import { docx, odf, pptx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
-import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, signOut, sync } from "./actions";
+import { action, add, button, bytes, choose, createLink, field, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
@@ -910,4 +910,54 @@ test("retry after a failed Office download opens the edited file without losing 
     expect(body).toContain("Final First draft");
     expect(body).toContain("Typed during retry");
   } finally {hold.resolve();await host.cleanup();}
+});
+
+test("a collaborative document started before installation opens as an independent file in Writer",async({page,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  test.setTimeout(120_000);
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  await host.start();
+  try {
+    const requested:string[]=[];
+    page.on("request",req=>{if(req.url().includes("/office/v1/assets/")) requested.push(req.url());});
+    await register(page,host.setup);
+    await button(page,"New document").click();
+    await field(page,"Document name").fill("Coastal walk");
+    await button(page,"Create document").click();
+    const editor=page.getByRole("textbox",{name:"Document text"});
+    const original="Walk north along the coast.";
+    await editor.fill(original);
+    expect(requested).toHaveLength(0);
+    await button(page,"Writer copy").click();
+    await expect(field(page,"Name")).toHaveValue("Coastal walk");
+    await screenshot(page,"office-writer-copy");
+    await button(page,"Create copy and edit").click();
+    await expect(page.getByText("Writer",{exact:true})).toBeVisible({timeout:60_000});
+    const frame=page.frameLocator('iframe[title="Office editor"]');
+    await expect(frame.locator("canvas")).toBeFocused();
+    await page.keyboard.type("Day 1. ");
+    await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+    const docs=await downloadParts(page,"Coastal walk.odt");
+    expect(docs["content.xml"].replace(/<[^>]*>/g,"")).toContain("Day 1. "+original);
+    expect(requested).toHaveLength(manifest.length);
+    await open(page,"Coastal walk").click();
+    await expect(editor).toHaveText(original);
+  } finally {await host.cleanup();}
+});
+
+test("switching from New document to Office keeps the chosen name and folder",async({page,drive})=>{
+  await register(page,drive.setup);
+  await newFolder(page,"Fieldwork");
+  await open(page,"Fieldwork").click();
+  await button(page,"New document").click();
+  await field(page,"Document name").fill("Wildlife survey");
+  await button(page,"create an Office file instead").click();
+  await expect(field(page,"Name")).toHaveValue("Wildlife survey");
+  await expect(page.getByRole("dialog",{name:"New Office file"})).toContainText("Fieldwork");
+  await button(page,"Create and edit").click();
+  await expect(field(page,"Paragraph 1")).toBeEditable();
+  await button(page,"Close file").click();
+  await expect(open(page,"Wildlife survey.odt")).toBeVisible();
+  await expect(open(page,"Wildlife survey")).toHaveCount(0);
 });

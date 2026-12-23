@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import {
-    Bold, Check, Code, Download, Highlighter, History, Italic, List, Share2, Tag,
+    Bold, Check, Code, Download, FileText, Highlighter, History, Italic, List, Share2, Tag,
     Underline, UsersRound, WifiOff, X,
   } from "@lucide/svelte";
   import { saveBlob } from "./common";
@@ -19,8 +19,9 @@
   import Modal from "./ui/Modal.svelte";
   import Spinner from "./ui/Spinner.svelte";
 
-  let { bridge, file, close, changed, canEdit, status, share }:
-    SheetProps & { file:Item; canEdit:boolean; status:SyncStatus|null; share?:()=>void } = $props();
+  let { bridge, file, close, changed, canEdit, status, share, writerCopy }:
+    SheetProps & { file:Item; canEdit:boolean; status:SyncStatus|null; share?:()=>void;
+      writerCopy?:(state:DocumentState)=>Promise<void> } = $props();
   const doc = untrack(() => new DocumentSession(bridge,file,changed));
   const task = new DialogTask();
   const register = trackDraft();
@@ -141,6 +142,12 @@
       if (await doc.version("restoreDocument",tag)) preview = undefined;
     });
   }
+  function copyDocument() {
+    void task.run(async () => {
+      if (!writerCopy || !await doc.save() || !active || !doc.state) return;
+      await writerCopy(doc.state);
+    });
+  }
   function download() {
     if (!visible) return;
     saveBlob(documentBlob(visible,preview ? undefined : doc.draft),documentName(file.name));
@@ -178,6 +185,9 @@
         <IconButton label="Fields and list" aria-pressed={panel === "data"} onclick={() => toggle("data")}><List size={18}/></IconButton>
         <IconButton label="Document versions" aria-pressed={panel === "versions"} onclick={() => toggle("versions")}><History size={18}/></IconButton>
         <IconButton label="Download plain text" onclick={download}><Download size={17}/></IconButton>
+        {#if writerCopy && !preview}
+          <Button class="small" icon={FileText} disabled={task.busy || doc.composing} onclick={copyDocument}>Writer copy</Button>
+        {/if}
         {#if share && !preview}
           <Button class="small primary" icon={Share2} disabled={task.busy} onclick={() => dismiss(share)}>Share</Button>
         {/if}
@@ -263,6 +273,7 @@
   :global(.modal.document-editor .modal-inner) { gap:14px }
   .toolbar,.formats,.tools,.footer,.save,.people,.version-line,.tag { display:flex; align-items:center; gap:6px }
   .toolbar,.version-line,.footer { flex-wrap:wrap; gap:8px }
+  .tools { flex-wrap:wrap; justify-content:flex-end }
   .tools,.footer :global(.button) { margin-left:auto }
   .toolbar { border-block:1px solid var(--line); padding:7px 0 }
   .toolbar :global(.icon-button[aria-pressed=true]),.tag[aria-pressed=true] { color:var(--blue); background:var(--selected) }

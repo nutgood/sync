@@ -1,7 +1,7 @@
 import { unzipSync } from "fflate";
 import type { Page } from "@playwright/test";
 import { mapSelection, scalarLength, splice, utf16Offset } from "../src/document";
-import { diagnose, expect, register, test } from "./fixtures";
+import { diagnose, expect, Instance, register, test } from "./fixtures";
 import { action, button, bytes, choose, createLink, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 
 const text = (page:Page) => page.getByRole("textbox",{name:"Document text"});
@@ -221,6 +221,7 @@ test("an anonymous document link stays read-only and follows changes across a sh
     await expect(text(viewer)).toHaveAttribute("aria-readonly","true");
     await expect(button(viewer,"Share")).toHaveCount(0);
     await expect(button(viewer,"Document versions")).toHaveCount(0);
+    await expect(button(viewer,"Writer copy")).toHaveCount(0);
     await screenshot(viewer,"document-shared");
     await open(page,name).click();
     const literal = " 🌲 <b>is text</b>";
@@ -233,4 +234,62 @@ test("an anonymous document link stays read-only and follows changes across a sh
     expect(exported.data.toString()).toBe(note + literal);
     expect(await viewer.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);
   } finally { await viewer.close(); }
+});
+
+test("a Writer copy preserves formatting and unsaved text without changing the collaborative original",async({page})=>{
+  const host=new Instance([],{DRIVE_OFFICE:"ask"});
+  await host.start();
+  try {
+    await register(page,host.setup,"meadow");
+    await newFolder(page,"River diary.odt");
+    await create(page,"River diary");
+    const start="A  walk by the river";
+    await text(page).fill(start);
+    await saved(page);
+    await select(page,"walk");
+    await button(page,"Bold").click();
+    await expect(text(page).locator(".bold")).toHaveText("walk");
+    await button(page,"Fields and list").click();
+    await field(page,"Field name").fill("Route");
+    await field(page,"Field value").fill("South & west");
+    await button(page,"Add field").click();
+    await field(page,"List item").fill("Pack lunch");
+    await button(page,"Add item").click();
+    await expect(dialog(page).getByText("Pack lunch",{exact:true})).toBeVisible();
+    await button(page,"Close panel").click();
+    const end=" & back <at noon> 🌿";
+    await insert(page,end);
+    await button(page,"Writer copy").click();
+    const modal=page.getByRole("dialog",{name:"Make a Writer copy"});
+    await expect(modal).toContainText("My drive");
+    await expect(field(page,"Name")).toHaveValue("River diary");
+    await button(page,"Cancel").click();
+    await expect.poll(()=>text(page).textContent()).toBe(start+end);
+    await button(page,"Writer copy").click();
+    await button(page,"Create copy and edit").click();
+    await expect(modal.getByRole("alert")).toBeVisible();
+    await field(page,"Name").fill("Nature walk.odt");
+    await button(page,"Create copy and edit").click();
+    await expect(field(page,"Paragraph 1")).toHaveValue(start+end);
+    await expect(field(page,"Paragraph 3")).toHaveValue("Route: South & west");
+    await expect(field(page,"Paragraph 5")).toHaveValue("• Pack lunch");
+    await field(page,"Paragraph 3").fill("Route: Round trip");
+    await button(page,"Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await button(page,"Close file").click();
+    await open(page,"Nature walk.odt").click();
+    const savedFile=await bytes(page,()=>button(page,"Download original").click());
+    const xml=new TextDecoder().decode(unzipSync(savedFile.data)["content.xml"]);
+    expect(xml).toContain('fo:font-weight="bold"');
+    expect(xml).toMatch(/<text:span [^>]*>walk<\/text:span>/);
+    expect(xml).toContain("&lt;at noon");
+    expect(xml).toContain("Round trip");
+    await button(page,"Close file").click();
+    await open(page,"River diary").click();
+    await expect.poll(()=>text(page).textContent()).toBe(start+end);
+    await button(page,"Fields and list").click();
+    await expect(dialog(page).getByText("South & west",{exact:true})).toBeVisible();
+    await button(page,"Done").click();
+    await sync(page);
+  } finally {await host.cleanup();}
 });

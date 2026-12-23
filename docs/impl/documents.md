@@ -33,6 +33,19 @@ Check **Offline files** for readiness. This keeps the current verified replica
 available across ordinary cache eviction. A named version can still need its
 own snapshot. See [offline selection and storage limits](offline.md).
 
+## Make a Writer copy
+
+In a signed-in browser, open the document and choose [**Writer copy**](drive/office-writer-copy.png).
+Drive saves your pending edits before taking a snapshot. Choose a name
+and select **Create copy and edit**. The new .odt file goes into **My drive**,
+even if the original is in a shared folder. You can keep editing while the
+[full Office suite](office.md) downloads.
+
+The copy keeps text, paragraph breaks, bold, italic, underline, highlight
+and inline code styling. Fields and list items appear as text at the end.
+The original keeps its collaborators, cursors and named versions.
+Edits to the two documents are independent.
+
 ## Run two real clients
 
 From the workspace root, run the [executable example](../../crates/fsync-e2e/examples/documents.rs).
