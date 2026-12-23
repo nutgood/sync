@@ -362,7 +362,14 @@ export function storage(domain: string, syncOrigin: string,
           if (name === "delete") updated.delete(key);
           else updated.set(key, real);
         }
-        mutations.push([real, name === "put" ? await seal(this.key, "row:" + real, op[2]) : undefined]);
+        mutations.push([real, name === "put" ? op[2] : undefined]);
+      }
+      // Resolve private keys in edit order, then seal independent rows in
+      // bounded batches. Only ciphertext enters the write transaction.
+      for (let i = 0; i < mutations.length; i += 16) {
+        await Promise.all(mutations.slice(i, i + 16).map(async row => {
+          if (row[1]) row[1] = await seal(this.key, "row:" + row[0], row[1]);
+        }));
       }
       const tables = containers ? (mutations.length ? ["rows", "blobs"] : "blobs") : "rows";
       await writeTransaction(this.db, tables, tx => {
