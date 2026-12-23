@@ -74,9 +74,9 @@ pub use directory::{Directory, NodeInfo};
 pub use error::{Error, TamperCheck, TamperReport};
 pub use events::{Event, EventStream, NewAccountWarning, Status};
 pub use host::{
-    BlobKind, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse, IdTokenSource,
-    LocalStore, Method, RealtimeConnection, StoreError, TableId, Transport, TransportError,
-    WriteBatch, WriteOp,
+    BlobKind, BlobWrite, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse,
+    IdTokenSource, LocalStore, Method, RealtimeConnection, StoreError, TableId, Transport,
+    TransportError, WriteBatch, WriteOp,
 };
 pub use inner::SpaceStatus;
 pub use live::{LiveOp, LiveOps, LiveUpdate, Presence};

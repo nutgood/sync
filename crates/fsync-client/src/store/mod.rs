@@ -15,7 +15,7 @@ use fsync_proto::ids::{
     AccountId, BatchId, DeviceId, EdgesHash, Head, InviteId, ManifestId, NodeId, SpaceId, VersionId,
 };
 
-use crate::host::{BlobKind, DynStore, StoreError, TableId, WriteBatch};
+use crate::host::{BlobKind, BlobWrite, DynStore, StoreError, TableId, WriteBatch};
 
 /// Implements `KEYS`, `Encode` and strict `Decode` for a record whose fields are all
 /// required text keys, listed in canonical key order (C-5.2).
@@ -1155,6 +1155,18 @@ impl Db {
         bytes: &[u8],
     ) -> Result<(), StoreError> {
         self.store.blob_put(k, id, bytes).await
+    }
+
+    pub(crate) async fn blob_put_many(
+        &self,
+        kind: BlobKind,
+        blobs: &[BlobWrite<'_>],
+    ) -> Result<(), StoreError> {
+        match blobs {
+            [] => Ok(()),
+            [blob] => self.store.blob_put(kind, blob.id, blob.bytes).await,
+            _ => self.store.blob_put_many(kind, blobs).await,
+        }
     }
 
     pub(crate) async fn blob_get(

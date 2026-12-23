@@ -20,7 +20,7 @@ use fsync_proto::ids::{ChunkId, ManifestId, NodeId, SpaceId, VersionId};
 use crate::config::READ_GROUP_MAX;
 use crate::error::Error;
 use crate::events::Event;
-use crate::host::BlobKind;
+use crate::host::{BlobKind, BlobWrite};
 use crate::inner::Inner;
 use crate::objects::Material;
 
@@ -630,6 +630,10 @@ impl Source {
             *uses.entry(sp.id).or_default() += 1;
         }
         let mut out = Vec::with_capacity(group.len());
+        // Keep newly verified whole containers until this bounded group
+        // is complete. Never cache a partial range or an unverified body.
+        let cache = cache && pin.is_none();
+        let mut verified = Vec::new();
         for sp in &group {
             let r = &self.opened.refs[sp.chunk];
             let data_start =
@@ -669,7 +673,7 @@ impl Source {
                     sink.keep(inner, sp.id, &b).await?;
                 } else {
                     if cache {
-                        crate::objects::cache::put_verified_read(inner, &sp.id.0, &b).await?;
+                        verified.push(sp.id);
                     }
                     out.push(take_plain(plain, x, y)?);
                 }
@@ -678,10 +682,22 @@ impl Source {
             if let Some(n) = uses.get_mut(&sp.id) {
                 *n -= 1;
                 if *n == 0 {
-                    have.remove(&sp.id);
+                    if !cache {
+                        have.remove(&sp.id);
+                    }
                     segs.remove(&sp.id);
                 }
             }
+        }
+        if !verified.is_empty() {
+            let entries: Vec<_> = verified
+                .iter()
+                .map(|id| BlobWrite {
+                    id: &id.0,
+                    bytes: &have[id],
+                })
+                .collect();
+            super::cache::put_optional_group(inner, &entries).await?;
         }
         Ok(out)
     }

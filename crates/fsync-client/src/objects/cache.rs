@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::Error;
-use crate::host::{BlobKind, StoreError, WriteBatch};
+use crate::host::{BlobKind, BlobWrite, StoreError, WriteBatch};
 use crate::inner::Inner;
 use crate::store::{cache_size_key, encode_uint, meta_key, table};
 
@@ -69,45 +69,82 @@ pub(super) use put_optional as put_verified_read;
 
 /// Verified downloads and acknowledged uploads can be fetched again if the cache is full.
 pub(crate) async fn put_optional(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> Result<(), Error> {
-    let size = bytes.len() as u64;
-    if size > inner.config.policy.cache_limit_bytes || inner.pins.contains(id) {
+    put_optional_group(inner, &[BlobWrite { id, bytes }]).await
+}
+
+/// Commit verified blobs together, then their size rows. Reads and
+/// acknowledged uploads remain usable when there is no cache space.
+pub(super) async fn put_optional_group(
+    inner: &Inner,
+    group: &[BlobWrite<'_>],
+) -> Result<(), Error> {
+    let eligible: Vec<_> = group
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.bytes.len() as u64 <= inner.config.policy.cache_limit_bytes
+                && !inner.pins.contains(b.id)
+        })
+        .collect();
+    if eligible.is_empty() {
         return Ok(());
     }
-    match put(inner, id, bytes).await {
+    match put_group(inner, &eligible).await {
         Err(Error::Store(StoreError::QuotaExceeded)) => {}
         result => return result,
     }
-    // Free at least one container's worth if available, then retry at most once.
+    // Free one group's worth if available and retry once.
+    let size = eligible.iter().map(|b| b.bytes.len() as u64).sum();
     let limit = inner.cache_lru.borrow().total.saturating_sub(size);
     match evict_to(inner, limit).await {
         Err(Error::Store(StoreError::QuotaExceeded)) => return Ok(()),
         result => result?,
     }
-    match put(inner, id, bytes).await {
+    match put_group(inner, &eligible).await {
         Err(Error::Store(StoreError::QuotaExceeded)) => Ok(()),
         result => result,
     }
 }
 
-/// Stores verified ciphertext as a `Cache` blob and evicts beyond the limit (C-10.6). Its
-/// size is recorded in `meta."cache\0" || id` (after the blob, C-2.4 rule), so opening
-/// never reads cached blobs to size the LRU (Implementation note client-21).
+/// Store a verified container even if it will be evicted immediately.
 pub(crate) async fn put(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> Result<(), Error> {
-    inner.db.blob_put(BlobKind::Cache, id, bytes).await?;
-    let size = bytes.len() as u64;
-    if !inner.cache_lru.borrow().has(id, size) {
-        let mut b = WriteBatch::default();
-        b.put(table::META, cache_size_key(id), encode_uint(size));
-        if let Err(err) = inner.db.commit(b).await {
-            // A failed size row would leave the blob outside the LRU.
-            if err == StoreError::QuotaExceeded {
-                inner.db.blob_delete(BlobKind::Cache, id).await?;
-                inner.cache_lru.borrow_mut().remove(id);
+    put_group(inner, &[BlobWrite { id, bytes }]).await
+}
+
+async fn put_group(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
+    // C-2.4 requires durable blobs before the size rows. A crash between
+    // commits is repaired by load(). No borrow across a storage await.
+    let result = async {
+        inner.db.blob_put_many(BlobKind::Cache, group).await?;
+        let mut batch = WriteBatch::default();
+        for blob in group {
+            let size = blob.bytes.len() as u64;
+            if !inner.cache_lru.borrow().has(blob.id, size) {
+                batch.put(table::META, cache_size_key(blob.id), encode_uint(size));
             }
-            return Err(err.into());
         }
+        inner.db.commit(batch).await
     }
-    inner.cache_lru.borrow_mut().touch(*id, size);
+    .await;
+    if let Err(err) = result {
+        if err == StoreError::QuotaExceeded {
+            // A host may have written a prefix. Only remove untracked
+            // blobs, leaving previously cached copies available.
+            let new: Vec<_> = group
+                .iter()
+                .filter(|b| !inner.cache_lru.borrow().index.contains_key(b.id))
+                .map(|b| *b.id)
+                .collect();
+            inner.db.blob_delete_many(BlobKind::Cache, &new).await?;
+        }
+        return Err(err.into());
+    }
+    for blob in group {
+        inner
+            .cache_lru
+            .borrow_mut()
+            .touch(*blob.id, blob.bytes.len() as u64);
+    }
     evict(inner).await
 }
 
@@ -143,9 +180,7 @@ async fn evict_to(inner: &Inner, limit: u64) -> Result<(), Error> {
     if victims.is_empty() {
         return Ok(());
     }
-    for id in &victims {
-        inner.db.blob_delete(BlobKind::Cache, id).await?;
-    }
+    inner.db.blob_delete_many(BlobKind::Cache, &victims).await?;
     let mut b = WriteBatch::default();
     for id in &victims {
         b.delete(table::META, cache_size_key(id));

@@ -361,6 +361,20 @@ export class Replica {
     await write(this.db, "blobs", s => s.put(data, key));
   }
 
+  // Keep per-id records and the same strict durability boundary. A
+  // group only succeeds after the entire IndexedDB transaction commits.
+  async putBlobs(kind:number, group:[string,Bytes][]) {
+    if (!isContainer(kind)) {
+      for (const [id,bytes] of group) await this.putBlob(kind,id,bytes);
+      return;
+    }
+    await write(this.db,"blobs",s=>{
+      for (const [id,ciphertext] of group) {
+        s.put({version:2,ciphertext} satisfies Container,kind+":"+id);
+      }
+    });
+  }
+
   async getBlob(kind: number, id: string) {
     const key = kind + ":" + id;
     const data = await read<Container | Bytes>(this.db, "blobs", key);
