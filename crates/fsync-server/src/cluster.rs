@@ -38,6 +38,8 @@ pub(crate) struct Coordination {
     ready: AtomicBool,
     stopping: AtomicBool,
     probe: Arc<tokio::sync::Semaphore>,
+    pub(crate) wake: tokio::sync::Notify,
+    pub(crate) live_dropped: std::sync::atomic::AtomicU64,
     leader: AtomicBool,
     restart: watch::Sender<u64>,
     pid: std::sync::atomic::AtomicI32,
@@ -51,6 +53,8 @@ impl Coordination {
             ready: AtomicBool::new(!required),
             stopping: AtomicBool::new(false),
             probe: Arc::new(tokio::sync::Semaphore::new(1)),
+            wake: tokio::sync::Notify::new(),
+            live_dropped: std::sync::atomic::AtomicU64::new(0),
             leader: AtomicBool::new(false),
             restart: watch::channel(0).0,
             pid: std::sync::atomic::AtomicI32::new(0),
@@ -177,7 +181,7 @@ async fn session(state: &AppState, started: &mut Option<Startup>) -> io::Result<
         .map_err(disconnected)?;
     // Poll the driver in this future so cancellation always drops the
     // connection (and both advisory locks), even during a reconnect.
-    let (tx, rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel(1024);
     let driver = async {
         loop {
             let msg = poll_fn(|cx| connection.poll_message(cx))
@@ -185,20 +189,29 @@ async fn session(state: &AppState, started: &mut Option<Startup>) -> io::Result<
                 .ok_or_else(|| disconnected(()))?
                 .map_err(disconnected)?;
             if let tokio_postgres::AsyncMessage::Notification(n) = msg
-                && let Some(event) = events::ticket(n)
+                && n.channel() == "fsync_live_v1"
             {
-                // Never pause polling the driver while awaiting a query on it.
-                // A listener falling behind must force a fresh subscription.
-                tx.try_send(event)
-                    .map_err(|_| io::Error::other("cluster event backlog full"))?;
+                // Only best-effort LIVE enters this bounded queue. Dropping a
+                // fragment is safe, and must never interrupt durable delivery.
+                match tx.try_reserve() {
+                    Ok(slot) => slot.send(events::Ticket {
+                        payload: n.payload().to_owned(),
+                        sender: n.process_id(),
+                        received: tokio::time::Instant::now(),
+                    }),
+                    Err(_) => {
+                        state
+                            .coordination
+                            .live_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
     };
     tokio::select! {
         result = driver => result,
-        result = participate(state, started, &client) => result,
-        result = events::receive(state, &client, rx), if state.cfg.cluster => result,
-        result = events::expire(state, &client), if state.cfg.cluster => result,
+        result = participate(state, started, &client, rx) => result,
     }
 }
 
@@ -206,6 +219,7 @@ async fn participate(
     state: &AppState,
     started: &mut Option<Startup>,
     client: &Client,
+    rx: mpsc::Receiver<events::Ticket>,
 ) -> io::Result<()> {
     let admission = if state.cfg.cluster {
         "SELECT pg_backend_pid(), pg_try_advisory_lock_shared(65109, 2)"
@@ -228,13 +242,10 @@ async fn participate(
         timeout(TIMEOUT, state.coordination.live.join(client))
             .await
             .map_err(disconnected)??;
-        timeout(
-            TIMEOUT,
-            client.batch_execute("LISTEN fsync_events_v1; LISTEN fsync_live_v1"),
-        )
-        .await
-        .map_err(disconnected)?
-        .map_err(disconnected)?;
+        timeout(TIMEOUT, client.batch_execute("LISTEN fsync_live_v1"))
+            .await
+            .map_err(disconnected)?
+            .map_err(disconnected)?;
     }
 
     // The listener uses a dedicated connection. Also prove an ordinary
@@ -261,6 +272,20 @@ async fn participate(
     .map_err(disconnected)?
     .map_err(disconnected)??;
 
+    let beats = heartbeat(state, started, client, pid);
+    if state.cfg.cluster {
+        events::relay(state, rx, beats).await
+    } else {
+        beats.await
+    }
+}
+
+async fn heartbeat(
+    state: &AppState,
+    started: &mut Option<Startup>,
+    client: &Client,
+    pid: i32,
+) -> io::Result<()> {
     let mut tick = interval(HEARTBEAT);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut workers = None;
@@ -276,9 +301,8 @@ async fn participate(
             TIMEOUT,
             client.query_one(
                 "SELECT pg_backend_pid() = $1 AND NOT pg_is_in_recovery()
-                 AND (NOT $3::bool OR (SELECT count(*) = 2 FROM pg_listening_channels() channel
-                         WHERE channel IN ('fsync_events_v1', 'fsync_live_v1')))
-                 ,
+                 AND (NOT $3::bool OR EXISTS (SELECT FROM pg_listening_channels() channel
+                         WHERE channel = 'fsync_live_v1')),
                 CASE WHEN $2::bool THEN pg_try_advisory_lock(65109, 3)
                      ELSE false END",
                 &[&pid, &candidate, &state.cfg.cluster],

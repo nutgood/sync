@@ -36,6 +36,10 @@ pub enum SpaceEvent {
     Batches {
         records: Vec<(u64, [u8; 32], Bytes)>,
     },
+    /// A large cluster commit. Subscribed sockets refill from the log.
+    LogAdvanced { seq: u64 },
+    /// An exact keyring range, up to and including a possible removal.
+    KeyringRange { first_n: u32, last_n: u32 },
     /// A pre-encoded `LIVE` message from connection `from` (never echoed to it, SI-43).
     #[serde(skip)]
     Live { from: ConnId, frame: Bytes },

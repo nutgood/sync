@@ -3,6 +3,7 @@
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
 mod limits;
+mod relay;
 
 use super::{
     CounterRows, Dir, KeyRange, MetaStore, ReadFn, ReadTx, Rows, StoreError, Table, TableKind,
@@ -257,9 +258,11 @@ const SCHEMA: &str = "
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_relay (
-      id bytea PRIMARY KEY, pid integer NOT NULL DEFAULT pg_backend_pid(),
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
       created timestamptz NOT NULL DEFAULT clock_timestamp(), payload bytea NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS fsync_relay_xid ON fsync_relay (xid);
     CREATE INDEX IF NOT EXISTS fsync_relay_expiry ON fsync_relay (created);
     CREATE TABLE IF NOT EXISTS fsync_rate (
       k bytea PRIMARY KEY, tokens double precision NOT NULL, at_ms bigint NOT NULL,
@@ -582,15 +585,12 @@ impl WriteTx for PgTx<'_> {
                     return Ok(());
                 }
             };
-            // NOTIFY is database-wide and payloads are small. Only expose a
-            // random row id. Account identifiers, events and ciphertext are
-            // readable only to the application role.
-            let id =
-                crate::ids::random_bytes::<16>().map_err(|_| failure("could not name event"))?;
-            tx.query_one(
-                "INSERT INTO fsync_relay (id, payload) VALUES ($1, $2)
-                 RETURNING pg_notify('fsync_events_v1', encode(id, 'hex'))",
-                &[&&id[..], &payload],
+            // Never issue NOTIFY on the WAL-flushing path. Committing writers
+            // must remain able to group their WAL and standby flushes.
+            tx.execute(
+                "INSERT INTO fsync_relay(payload)
+                 SELECT part FROM unnest($1::bytea[]) WITH ORDINALITY AS p(part,n) ORDER BY n",
+                &[&payload],
             )
             .map_err(db_error)?;
             Ok(())

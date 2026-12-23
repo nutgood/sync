@@ -181,3 +181,134 @@ async fn live_cluster_commit_order_rollback_and_no_live_rows() {
     drop(client);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn live_cluster_late_commit_survives_cleanup_and_live_flood() {
+    use crate::{Effect, StoreError, hub::NotifyKind};
+    let _db = DATABASE.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let a = node(root.path(), "a", true).await;
+    let b = node(root.path(), "b", true).await;
+    let _a = start(&a).await.unwrap();
+    let _b = start(&b).await.unwrap();
+    let (config, tls) = a.meta.postgres().unwrap().target();
+    let (mut client, driver) = config.connect(tls).await.unwrap();
+    let task = tokio::spawn(driver);
+    let account = crate::ids::random_bytes().unwrap();
+    let mut notes = b.hub.account_bus(account);
+    let mut restart = b.coordination.restarts();
+    let mut payload = vec![1];
+    ciborium::into_writer(
+        &[Effect::notify(account, NotifyKind::SpaceAdded, "late")],
+        &mut payload,
+    )
+    .unwrap();
+    let tx = client.transaction().await.unwrap();
+    let id: i64 = tx.query_one(
+        "INSERT INTO fsync_relay (payload, created) VALUES ($1, now() - interval '3 minutes') RETURNING id",
+        &[&payload],
+    ).await.unwrap().get(0);
+    // A different backend takes the cleanup snapshot while the old row is
+    // still invisible. Other commits must reach subscribers in the meantime.
+    let meta = a.meta.clone();
+    let horizon =
+        tokio::task::spawn_blocking(move || meta.postgres().unwrap().relay_snapshot().unwrap())
+            .await
+            .unwrap();
+    a.write_effects(move |_| {
+        Ok::<_, StoreError>((
+            (),
+            (0..140)
+                .map(|i| Effect::notify(account, NotifyKind::SpaceAdded, i.to_string()))
+                .collect(),
+        ))
+    })
+    .await
+    .unwrap();
+    for i in 0..140 {
+        assert_eq!(
+            timeout(TIMEOUT, notes.recv()).await.unwrap().unwrap().r#ref,
+            i.to_string()
+        );
+    }
+    tx.commit().await.unwrap();
+    let meta = a.meta.clone();
+    tokio::task::spawn_blocking(move || {
+        meta.postgres()
+            .unwrap()
+            .expire_relay(&horizon, 2048)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        client
+            .query_opt("SELECT FROM fsync_relay WHERE id=$1", &[&id])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        timeout(TIMEOUT, notes.recv()).await.unwrap().unwrap().r#ref,
+        "late"
+    );
+    // Far more ephemeral messages than fit in the bounded LIVE queue.
+    // They must never evict a durable revocation or restart the node.
+    let handle = b.hub.register_conn(account, [9; 16], [7; 32]);
+    client
+        .batch_execute(
+            "SELECT pg_notify('fsync_live_v1', i::text) FROM generate_series(1, 12000) AS s(i)",
+        )
+        .await
+        .unwrap();
+    a.write_effects(move |_| {
+        Ok::<_, StoreError>((
+            (),
+            vec![Effect::Kill(crate::hub::KillSelector::Account(account))],
+        ))
+    })
+    .await
+    .unwrap();
+    wait_for(|| handle.is_killed()).await;
+    assert!(!restart.has_changed().unwrap());
+    assert!(
+        notes.try_recv().is_err(),
+        "late row must be delivered only once"
+    );
+    // Prove a subsequent horizon does release the old committed row.
+    let meta = a.meta.clone();
+    tokio::task::spawn_blocking(move || {
+        let pg = meta.postgres().unwrap();
+        let horizon = pg.relay_snapshot().unwrap();
+        pg.expire_relay(&horizon, 2048).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        client
+            .query_opt("SELECT FROM fsync_relay WHERE id=$1", &[&id])
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An incompatible event cannot be skipped on an open socket. The new
+    // connection starts with a fresh snapshot, so the bad row cannot loop.
+    client
+        .execute(
+            "INSERT INTO fsync_relay(payload) VALUES ($1)",
+            &[&vec![255u8]],
+        )
+        .await
+        .unwrap();
+    timeout(TIMEOUT, restart.changed()).await.unwrap().unwrap();
+    wait_for(|| b.serving()).await;
+    sleep(Duration::from_millis(250)).await;
+    assert!(!restart.has_changed().unwrap());
+    b.coordination.stop();
+    sleep(HEARTBEAT + Duration::from_millis(100)).await;
+    assert!(!b.serving());
+    drop(client);
+    task.await.unwrap().unwrap();
+}

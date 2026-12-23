@@ -978,7 +978,17 @@ async fn live_cluster_realtime_across_replicas() {
     let request = reader.signed_at(&bs, Method::GET, &url, vec![], None, reader.ts());
     let poll = tokio::spawn(async move { request.send().await.unwrap().bytes().await.unwrap() });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let first = commit(&writer, &s, &mut sp, &a, 1).await;
+    let mut relay = reader.srv.server().state().hub.space_bus(sp.id);
+    let first = sp.batch(&a, vec![big_tree_op(1, sp.cur_epoch(), 128 * 1024)]);
+    writer
+        .scbor(&s, &format!("/v1/spaces/{}/log", sp.hex()), first.clone())
+        .await
+        .ok();
+    sp.committed(&first);
+    assert!(matches!(
+        &*relay.recv().await.unwrap(),
+        fsync_server::hub::SpaceEvent::LogAdvanced { seq: 1 }
+    ));
     let body = tokio::time::timeout(Duration::from_secs(3), poll)
         .await
         .unwrap()
@@ -1007,6 +1017,10 @@ async fn live_cluster_realtime_across_replicas() {
     let Frame::Keyring(k) = wb.recv().await.frame else {
         panic!("missing removal")
     };
+    assert!(matches!(
+        &*relay.recv().await.unwrap(),
+        fsync_server::hub::SpaceEvent::KeyringRange { .. }
+    ));
     assert_eq!(k.entries.len(), 2);
     wb.quiet(Duration::from_millis(300)).await;
     let result = writer

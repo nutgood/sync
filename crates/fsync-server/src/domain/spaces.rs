@@ -325,7 +325,9 @@ pub async fn log_get(
         match tokio::time::timeout_at(deadline, bus.recv()).await {
             Err(_) => break,
             Ok(Ok(ev)) => match &*ev {
-                SpaceEvent::Batches { .. } | SpaceEvent::Deleted => break,
+                SpaceEvent::Batches { .. }
+                | SpaceEvent::LogAdvanced { .. }
+                | SpaceEvent::Deleted => break,
                 _ => continue,
             },
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => break,

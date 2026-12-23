@@ -1,109 +1,238 @@
-//! Ordered realtime relay. A transaction writes its effects once, without
-//! mail, and NOTIFY carries only a random row identifier. All replicas,
-//! including the sender, deliver in PostgreSQL commit order. The durable
-//! log remains authoritative on reconnect. The relay keeps no file chunks,
-//! session credentials, mail or plaintext documents.
+//! A transactional outbox for durable effects. PostgreSQL serializes the
+//! commits of notifying transactions, including their synchronous standby
+//! waits. Only ephemeral LIVE uses NOTIFY. A dedicated reader follows
+//! changes in visibility, not the largest sequence number it happened to see.
+//! The authoritative log is still the source of truth after a reconnect.
 
 use std::io;
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, interval, timeout};
-use tokio_postgres::{Client, Notification};
+use tokio::time::{Instant, interval, sleep, timeout};
+use tokio_postgres::{Client, Statement};
 
 use super::{TIMEOUT, disconnected};
+use crate::hub::SpaceEvent;
 use crate::{AppState, Effect, StoreError, WriteTx};
 
-/// Mails are never serialized. Mixed calls leave them on the submitting
-/// node, and a failed/retried transaction does not send any effects.
-pub(crate) fn enqueue(tx: &mut dyn WriteTx, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
-    let shared: Vec<_> = effects
-        .iter()
-        .filter(|e| !matches!(e, Effect::Mail(_)))
-        .collect();
-    if !shared.is_empty() {
-        let mut buf = Vec::new();
-        ciborium::into_writer(&shared, &mut buf)
-            .map_err(|_| StoreError::Backend("cannot encode cluster event".into()))?;
-        tx.broadcast(crate::store::Signal::Ordered(&buf))?;
-        effects.retain(|e| matches!(e, Effect::Mail(_)));
+const FORMAT: u8 = 1;
+const MAX_INLINE: usize = 4096;
+const MAX_LAG: Duration = Duration::from_secs(20);
+// Longer than the maximum gap between two complete reads. The janitor
+// must have *seen* a commit for at least this long before deleting it.
+const GRACE: Duration = Duration::from_secs(45);
+
+/// Keep small pushes inline. Replicas without subscribers never need to
+/// fetch the (potentially many MiB) contents of a large log or key change.
+fn compact(effect: &mut Effect, budget: &mut usize) {
+    let Effect::Space(_, event) = effect else {
+        return;
+    };
+    match event {
+        SpaceEvent::Batches { records } if !records.is_empty() => {
+            let bytes = records.iter().map(|r| r.2.len() + 80).sum::<usize>();
+            if bytes > *budget {
+                *event = SpaceEvent::LogAdvanced {
+                    seq: records[records.len() - 1].0,
+                };
+            } else {
+                *budget -= bytes;
+            }
+        }
+        SpaceEvent::Keyring { first_n, entries } if !entries.is_empty() => {
+            let bytes = entries.iter().map(|e| e.len() + 8).sum::<usize>();
+            if bytes > *budget {
+                *event = SpaceEvent::KeyringRange {
+                    first_n: *first_n,
+                    last_n: *first_n + (entries.len() as u32 - 1),
+                };
+            } else {
+                *budget -= bytes;
+            }
+        }
+        _ => {}
     }
-    Ok(())
+}
+
+/// Mail stays local and is never serialized, even for a mixed transaction.
+/// Split large administrative operations into bounded batches. All rows
+/// become visible in one snapshot or none do.
+pub(crate) fn enqueue(tx: &mut dyn WriteTx, effects: &mut Vec<Effect>) -> Result<bool, StoreError> {
+    let mut budget = MAX_INLINE;
+    let shared: Vec<_> = effects
+        .iter_mut()
+        .filter(|e| !matches!(e, Effect::Mail(_)))
+        .map(|e| {
+            compact(e, &mut budget);
+            &*e
+        })
+        .collect();
+    if shared.is_empty() {
+        return Ok(false);
+    }
+    let mut parts = Vec::new();
+    for batch in shared.chunks(64) {
+        let mut buf = vec![FORMAT];
+        ciborium::into_writer(batch, &mut buf)
+            .map_err(|_| StoreError::Backend("cannot encode cluster event".into()))?;
+        parts.push(buf);
+    }
+    tx.broadcast(crate::store::Signal::Ordered(&parts))?;
+    effects.retain(|e| matches!(e, Effect::Mail(_)));
+    Ok(true)
 }
 
 pub(super) struct Ticket {
-    signal: Signal,
-    sender: i32,
-    received: Instant,
+    pub payload: String,
+    pub sender: i32,
+    pub received: Instant,
 }
 
-enum Signal {
-    Ordered([u8; 16]),
-    Live(String),
-}
+// Only top-level transaction IDs are recorded. Relative to a previous
+// snapshot a newly visible transaction either had no ID yet (>= xmax)
+// or was in progress (xip). The sets are disjoint and indexable. A long
+// open writer neither blocks later changes nor gets skipped at commit.
+// Read the new snapshot and all effects under one statement snapshot.
+// IDs order changes to the same head, assigned while still holding its
+// row lock, and order the parts of a transaction. Independent commits can
+// become visible in either order. No high-water ID cursor is involved.
+const POLL: &str = "
+    SELECT 0::bigint AS id, pg_current_snapshot()::text, NULL::bytea
+    UNION ALL
+    SELECT id, NULL, payload FROM fsync_relay
+        WHERE xid >= pg_snapshot_xmax($1::text::pg_snapshot)
+    UNION ALL
+    SELECT id, NULL, payload FROM fsync_relay
+        WHERE xid = ANY(ARRAY(SELECT pg_snapshot_xip($1::text::pg_snapshot)))
+    ORDER BY id";
 
-pub(super) fn ticket(n: Notification) -> Option<Ticket> {
-    let signal = match n.channel() {
-        "fsync_events_v1" if n.payload().len() == 32 => {
-            let mut key = [0; 16];
-            hex::decode_to_slice(n.payload(), &mut key).ok()?;
-            Signal::Ordered(key)
-        }
-        "fsync_live_v1" => Signal::Live(n.payload().to_owned()),
-        _ => return None,
+fn decode(payload: &[u8]) -> io::Result<Vec<Effect>> {
+    let Some((&FORMAT, body)) = payload.split_first() else {
+        return Err(io::Error::other("incompatible cluster event version"));
     };
-    Some(Ticket {
-        signal,
-        sender: n.process_id(),
-        received: Instant::now(),
-    })
+    ciborium::from_reader(body).map_err(|_| io::Error::other("invalid cluster event"))
 }
 
-pub(super) async fn receive(
+async fn poll(
     state: &AppState,
     client: &Client,
-    mut rx: mpsc::Receiver<Ticket>,
-) -> io::Result<()> {
-    let query = timeout(
-        TIMEOUT,
-        client.prepare("SELECT payload FROM fsync_relay WHERE id=$1 AND pid=$2"),
-    )
-    .await
-    .map_err(disconnected)?
-    .map_err(disconnected)?;
-    let mut live = super::live::Buffer::default();
-    while let Some(t) = rx.recv().await {
-        let key = match t.signal {
-            Signal::Ordered(key) => key,
-            Signal::Live(part) => {
-                if t.received.elapsed() <= Duration::from_secs(2) {
-                    live.receive(state, t.sender, &part);
-                }
-                continue;
-            }
-        };
-        if t.received.elapsed() > Duration::from_secs(20) {
-            return Err(io::Error::other("stale cluster event backlog"));
-        }
-        // The backend PID is supplied by PostgreSQL. A notification sent
-        // from a different backend cannot replay a captured row id.
-        let Some(row) = timeout(TIMEOUT, client.query_opt(&query, &[&&key[..], &t.sender]))
-            .await
-            .map_err(disconnected)?
-            .map_err(disconnected)?
-        else {
-            continue;
-        };
-        let payload: &[u8] = row.try_get(0).map_err(disconnected)?;
-        let effects: Vec<Effect> = ciborium::from_reader(payload)
-            .map_err(|_| io::Error::other("incompatible cluster event"))?;
-        state.apply_effects(effects).await;
+    query: &Statement,
+    previous: &str,
+) -> io::Result<String> {
+    let rows = client
+        .query_raw(query, [previous])
+        .await
+        .map_err(disconnected)?;
+    tokio::pin!(rows);
+    let snapshot: String = rows
+        .try_next()
+        .await
+        .map_err(disconnected)?
+        .ok_or_else(|| disconnected(()))?
+        .try_get(1)
+        .map_err(disconnected)?;
+    while let Some(row) = rows.try_next().await.map_err(disconnected)? {
+        let payload: &[u8] = row.try_get(2).map_err(disconnected)?;
+        state.apply_effects(decode(payload)?).await;
     }
-    Err(disconnected(()))
+    Ok(snapshot)
 }
 
-/// Bound retention even if normal storage maintenance has been disabled.
-pub(super) async fn expire(state: &AppState, client: &Client) -> io::Result<()> {
+async fn receive(
+    state: &AppState,
+    client: &Client,
+    query: Statement,
+    mut previous: String,
+    mut rx: mpsc::Receiver<Ticket>,
+) -> io::Result<()> {
+    let mut live = super::live::Buffer::default();
+    let mut waiting = Vec::with_capacity(256);
+    let mut last = Instant::now();
+    loop {
+        // Coalesce local wakeups and short bursts of presence. Remote
+        // writers need no signalling. Also serve HTTP long polls promptly.
+        let delay = if state.hub.connection_count() > 0 {
+            25
+        } else {
+            100
+        };
+        tokio::select! {
+            _ = sleep(Duration::from_millis(delay)) => {},
+            _ = state.coordination.wake.notified() => {},
+            Some(first) = rx.recv() => waiting.push(first),
+        }
+        if last.elapsed() < Duration::from_millis(2) {
+            tokio::time::sleep_until(last + Duration::from_millis(2)).await;
+        }
+        while waiting.len() < 256 {
+            let Ok(ticket) = rx.try_recv() else { break };
+            waiting.push(ticket);
+        }
+        let now = Instant::now();
+        if now.duration_since(last) > MAX_LAG {
+            return Err(io::Error::other("stale cluster cursor"));
+        }
+        previous = timeout(TIMEOUT, poll(state, client, &query, &previous))
+            .await
+            .map_err(disconnected)??;
+        last = now;
+        // All durable changes committed before these notifications (including
+        // removals) have been processed. Later frames wait for the next poll.
+        for t in waiting.drain(..) {
+            if t.received.elapsed() <= Duration::from_secs(2) {
+                live.receive(state, t.sender, &t.payload);
+            }
+        }
+    }
+}
+
+/// Establish a cursor before the first heartbeat can admit traffic. The
+/// connection and driver have the same cancellation lifetime as the lease.
+pub(super) async fn relay(
+    state: &AppState,
+    rx: mpsc::Receiver<Ticket>,
+    heartbeat: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let (mut options, tls) = state
+        .meta
+        .postgres()
+        .ok_or_else(|| disconnected(()))?
+        .target();
+    options.application_name("fsync-events");
+    let (client, driver) = timeout(TIMEOUT, options.connect(tls))
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+    let work = async {
+        let (query, row) = timeout(TIMEOUT, async {
+            tokio::try_join!(
+                client.prepare(POLL),
+                client.query_one("SELECT pg_current_snapshot()::text", &[])
+            )
+        })
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+        let initial: String = row.try_get(0).map_err(disconnected)?;
+        tokio::select! {
+            result = heartbeat => result,
+            result = receive(state, &client, query, initial, rx) => result,
+            result = expire(state) => result,
+        }
+    };
+    tokio::select! {
+        _ = driver => Err(disconnected(())),
+        result = work => result,
+    }
+}
+
+/// Deletion never shares a connection with admission or event delivery.
+/// On failure the next sweep retries and the log remains available.
+async fn expire(state: &AppState) -> io::Result<()> {
+    const LIMIT: i64 = 2048;
+    let mut horizon = None::<String>;
+    let mut candidate = None::<(Instant, String)>;
     let mut tick = interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -111,22 +240,37 @@ pub(super) async fn expire(state: &AppState, client: &Client) -> io::Result<()> 
         if !state.serving() || (state.cfg.workers.enabled && !state.worker_leader()) {
             continue;
         }
-        loop {
-            let n = timeout(
-                TIMEOUT,
-                client.execute(
-                    "DELETE FROM fsync_relay WHERE id IN (
-                   SELECT id FROM fsync_relay
-                   WHERE created < statement_timestamp() - interval '90 seconds'
-                   ORDER BY created LIMIT 2048 FOR UPDATE SKIP LOCKED)",
-                    &[],
-                ),
-            )
-            .await
-            .map_err(disconnected)?
-            .map_err(disconnected)?;
-            if n < 2048 {
-                break;
+        if candidate
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= GRACE)
+        {
+            horizon = candidate.take().map(|(_, s)| s);
+        }
+        if candidate.is_none() {
+            let meta = state.meta.clone();
+            match tokio::task::spawn_blocking(move || meta.postgres().unwrap().relay_snapshot())
+                .await
+            {
+                Ok(Ok(s)) => candidate = Some((Instant::now(), s)),
+                _ => tracing::warn!("cannot read cluster retention horizon"),
+            }
+        }
+        if let Some(cursor) = &horizon {
+            loop {
+                let cursor = cursor.clone();
+                let meta = state.meta.clone();
+                let count = tokio::task::spawn_blocking(move || {
+                    meta.postgres().unwrap().expire_relay(&cursor, LIMIT)
+                })
+                .await;
+                match count {
+                    Ok(Ok(n)) if n == LIMIT as u64 => tokio::task::yield_now().await,
+                    Ok(Ok(_)) => break,
+                    _ => {
+                        tracing::warn!("cannot expire cluster events");
+                        break;
+                    }
+                }
             }
         }
     }

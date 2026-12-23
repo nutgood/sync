@@ -1044,6 +1044,70 @@ impl Conn {
         }
     }
 
+    // Large keyring updates travel as an exact range through the cluster.
+    // The subscription was valid immediately before this event. Include
+    // its final removal entry, never a later entry, then recheck membership
+    // before processing the next event, just as on the inline path.
+    async fn keyring_range(&mut self, space: [u8; 16], mut first: u32, last: u32) {
+        use std::ops::Bound::Included;
+        while first <= last && !self.closed {
+            let st = self.st.clone();
+            let caller = self.caller();
+            let part = run_read(self.st.meta.clone(), move |tx| {
+                caller.ctx()?.require_current(&st, tx, st.now_ms())?;
+                let start = tables::keyring::key(&space, first);
+                let end = tables::keyring::key(&space, last);
+                let range = KeyRange::all()
+                    .with_start(Included(&start))
+                    .with_end(Included(&end));
+                let mut entries = Vec::new();
+                let mut size = 0;
+                for (k, row) in tables::keyring::T.scan(tx, range, KEYRING_PER_MESSAGE, Dir::Asc)? {
+                    if tables::keyring::decode_key(&k)?.n != first + entries.len() as u32 {
+                        return Err(ApiError::internal("missing keyring entry"));
+                    }
+                    if !entries.is_empty() && size + row.entry.len() > KEYRING_MAX_BYTES {
+                        break;
+                    }
+                    size += row.entry.len();
+                    entries.push(row.entry);
+                }
+                if entries.is_empty() {
+                    return Err(ApiError::internal("keyring unavailable"));
+                }
+                Ok(entries)
+            })
+            .await;
+            let entries = match part {
+                Ok(v) => v,
+                Err(e) if *e.code() == ErrorCode::Unauthorized => {
+                    self.close(close::UNAUTHORIZED, "session ended").await;
+                    return;
+                }
+                Err(_) => {
+                    self.close(close::GOING_AWAY, "keyring unavailable").await;
+                    return;
+                }
+            };
+            let raw: Vec<_> = entries.iter().map(Vec::as_slice).collect();
+            let through = first + (entries.len() as u32 - 1);
+            let b = message_bytes(
+                "KEYRING",
+                0,
+                &keyring_body(&fsync_proto::ids::SpaceId(space), &raw),
+            );
+            self.send(Bytes::from(b)).await;
+            if let Some(sub) = self.subs.get_mut(&space) {
+                sub.delivered_n = through;
+            }
+            if through == last {
+                break;
+            }
+            first = through + 1;
+        }
+        self.reauthorize(&[space]).await;
+    }
+
     /// S-11.5: one bus event of a subscription.
     async fn on_event(&mut self, f: Forwarded) {
         let Some(sub) = self.subs.get(&f.space) else {
@@ -1063,6 +1127,19 @@ impl Conn {
             return;
         };
         match &*ev {
+            SpaceEvent::LogAdvanced { seq } => {
+                if *seq > sub.delivered_seq {
+                    self.catch_up(space).await;
+                }
+            }
+            SpaceEvent::KeyringRange { first_n, last_n } => {
+                if *first_n > sub.delivered_n.saturating_add(1) {
+                    self.catch_up(space).await;
+                } else if *last_n > sub.delivered_n {
+                    self.keyring_range(space, sub.delivered_n + 1, *last_n)
+                        .await;
+                }
+            }
             SpaceEvent::Keyring { first_n, entries } => {
                 let dn = sub.delivered_n;
                 if *first_n > dn.saturating_add(1) {

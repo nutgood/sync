@@ -318,7 +318,7 @@ pub trait ReadTx {
 /// Transaction-ordered effects for the PostgreSQL relay. Ephemeral messages
 /// may only travel via the notification channel, never in a database row.
 pub enum Signal<'a> {
-    Ordered(&'a [u8]),
+    Ordered(&'a [Vec<u8>]),
     Live(&'a dyn Fn(i32) -> Result<Vec<String>, StoreError>),
 }
 

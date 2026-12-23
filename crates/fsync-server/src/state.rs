@@ -5,9 +5,9 @@
 //! verified account chains and keyrings (S-8) and the worker kick handles.
 //!
 //! **Effects after commit (S-2.3).** A write closure never performs I/O other than the
-//! store; it returns `(T, Vec<Effect>)` and the caller runs [`AppState::apply_effects`]
-//! after the commit, in order (and, for space-log operations, before releasing the
-//! sequencer guard).
+//! store. It returns `(T, Vec<Effect>)` and the caller runs [`AppState::apply_effects`]
+//! after commit. In a cluster the relay records effects in the same transaction
+//! while the sequencer guard and database row locks are still held.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -95,7 +95,7 @@ impl Effect {
 
 impl AppState {
     /// Commits a change and its realtime effects together. PostgreSQL
-    /// publishes in commit order. Only the writing node sends mail.
+    /// publishes dependent changes in order. Only the writing node sends mail.
     pub async fn write_effects<T, E, F>(&self, mut f: F) -> Result<T, E>
     where
         T: Send + 'static,
@@ -103,14 +103,15 @@ impl AppState {
         F: FnMut(&mut dyn crate::WriteTx) -> Result<(T, Vec<Effect>), E> + Send + 'static,
     {
         let shared = self.cfg.cluster;
-        let (value, local) = crate::run_write(self.meta.clone(), move |tx| {
+        let (value, local, queued) = crate::run_write(self.meta.clone(), move |tx| {
             let (value, mut effects) = f(tx)?;
-            if shared {
-                crate::cluster::enqueue(tx, &mut effects)?;
-            }
-            Ok::<_, E>((value, effects))
+            let queued = shared && crate::cluster::enqueue(tx, &mut effects)?;
+            Ok::<_, E>((value, effects, queued))
         })
         .await?;
+        if queued {
+            self.coordination.wake.notify_one();
+        }
         self.apply_effects(local).await;
         Ok(value)
     }
