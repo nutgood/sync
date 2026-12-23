@@ -149,7 +149,7 @@ fn vectors() -> Value {
         }),
         "blob": row(Table::Blob, &BlobRow { size: 4_326_434, owners: 1, object: None }),
         "blob_with_object": row(Table::Blob, &BlobRow { size: 4_326_434, owners: 1, object: Some(c) }),
-        "object_reap": row(Table::ObjectReap, &ObjectReapRow { pending:true }),
+        "object_reap": row(Table::ObjectReap, &ObjectReapRow { pending: true, attempts: 0 }),
         "owner_chunk": row(Table::OwnerChunk, &OwnerChunkRow {
             size: 65_552, space_id: s, namespace: "org.example.drive".into(), writer: a2,
             staged_ms: 12, del_ms: None,

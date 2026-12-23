@@ -1,9 +1,12 @@
 use super::*;
+use crate::blob::{BlobError, BoxFut};
 use crate::domain::manifests::delete_owner_row;
 use crate::store::tables::{BlobRow, ReservationRow};
 use crate::{BlobStore, FsBlobStore, MetaStore, SqliteStore, run_read};
 use bytes::Bytes;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{Barrier, Notify};
 
 const OWNER: [u8; 32] = [0x27; 32];
 const ID: [u8; 32] = [0x63; 32];
@@ -172,4 +175,326 @@ async fn delayed_put_is_requeued_but_ambiguous_success_stays_live() {
         f.store.len(BlobKey(live.object)).await.unwrap(),
         Some(DATA.len() as u64)
     );
+}
+
+type Deleted<'a> = BoxFut<'a, Result<(), BlobError>>;
+
+/// Decides the outcome of each DELETE and counts the calls.
+struct Faulty<F> {
+    store: Arc<dyn BlobStore>,
+    calls: AtomicUsize,
+    fault: F,
+}
+
+impl<F: Fn([u8; 32]) -> Deleted<'static> + Send + Sync + 'static> BlobStore for Faulty<F> {
+    fn put(&self, key: BlobKey, data: Bytes) -> Deleted<'_> {
+        self.store.put(key, data)
+    }
+    fn get_range(
+        &self,
+        key: BlobKey,
+        offset: u64,
+        len: u64,
+    ) -> BoxFut<'_, Result<Bytes, BlobError>> {
+        self.store.get_range(key, offset, len)
+    }
+    fn len(&self, key: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+        self.store.len(key)
+    }
+    fn delete(&self, key: BlobKey) -> Deleted<'_> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let fault = (self.fault)(key.0);
+        Box::pin(async move {
+            fault.await?;
+            self.store.delete(key).await
+        })
+    }
+}
+
+fn faulty<F>(f: &Fixture, fault: F) -> Arc<Faulty<F>>
+where
+    F: Fn([u8; 32]) -> Deleted<'static>,
+{
+    Arc::new(Faulty {
+        store: f.store.clone(),
+        calls: AtomicUsize::new(0),
+        fault,
+    })
+}
+
+fn outcome(ok: bool) -> Deleted<'static> {
+    Box::pin(async move {
+        if ok {
+            Ok(())
+        } else {
+            Err(BlobError::Unavailable("deleting ciphertext"))
+        }
+    })
+}
+
+fn poisoned(object: [u8; 32]) -> bool {
+    object[0] == 0
+}
+
+impl Fixture {
+    /// Retired records in deadline order, the poisoned ones first.
+    async fn queue(&self, poison: u32, healthy: u32) {
+        run_write(self.meta.clone(), move |tx| {
+            for i in 0..poison + healthy {
+                let mut object = [1; 32];
+                object[0] = u8::from(i >= poison);
+                object[1..5].copy_from_slice(&i.to_be_bytes());
+                let row = ObjectReapRow {
+                    pending: false,
+                    attempts: 0,
+                };
+                object_reap::T.put(tx, &object_reap::key(1 + Ms::from(i), &object), &row)?;
+            }
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn queued(&self) -> Vec<(Ms, [u8; 32], ObjectReapRow)> {
+        run_read(self.meta.clone(), |tx| {
+            object_reap::T
+                .scan(tx, crate::KeyRange::all(), 10_000, crate::Dir::Asc)?
+                .into_iter()
+                .map(|(key, row)| {
+                    let key = object_reap::decode_key(&key)?;
+                    Ok::<_, StoreError>((key.after_ms, key.object, row))
+                })
+                .collect()
+        })
+        .await
+        .unwrap()
+    }
+}
+
+const NOW: Ms = DAY;
+
+#[tokio::test]
+async fn failing_objects_do_not_block_healthy_ones() {
+    for poison in [1, 127, 128, 129, 400] {
+        let f = Fixture::new().await;
+        f.queue(poison, 1000).await;
+        let store = faulty(&f, |object| outcome(!poisoned(object)));
+        // The failure stays visible to the scheduler.
+        assert!(reap(f.meta.clone(), store.clone(), NOW).await.is_err());
+        let left = f.queued().await;
+        assert_eq!(left.len(), poison as usize);
+        for (after, object, row) in left {
+            assert!(poisoned(object));
+            assert!(after >= NOW + RETRY_MIN);
+            assert_eq!((row.pending, row.attempts), (false, 1));
+        }
+        assert_eq!(store.calls.load(Ordering::SeqCst), poison as usize + 1000);
+        // Nothing is due until the backoff ends.
+        assert_eq!(reap(f.meta.clone(), store.clone(), NOW).await.unwrap(), 0);
+        assert_eq!(store.calls.load(Ordering::SeqCst), poison as usize + 1000);
+    }
+}
+
+#[tokio::test]
+async fn transient_failures_recover_after_the_backoff() {
+    let f = Fixture::new().await;
+    f.queue(0, 1000).await;
+    let store = faulty(&f, |object| outcome(object[4] % 10 != 0));
+    assert!(reap(f.meta.clone(), store, NOW).await.is_err());
+    let left = f.queued().await;
+    assert!(!left.is_empty());
+    let due = left.last().unwrap().0;
+    assert_eq!(f.gc(due).await, left.len() as u64);
+    assert!(f.queued().await.is_empty());
+}
+
+#[tokio::test]
+async fn outage_bounds_each_run_and_loses_nothing() {
+    const TOTAL: usize = 3000;
+    let limit = PAGE * FAILED_PAGES as usize;
+    let f = Fixture::new().await;
+    f.queue(0, TOTAL as u32).await;
+    let store = faulty(&f, |_| outcome(false));
+    for run in 1..=2 {
+        assert!(reap(f.meta.clone(), store.clone(), NOW).await.is_err());
+        assert_eq!(store.calls.load(Ordering::SeqCst), run * limit);
+        let left = f.queued().await;
+        assert_eq!(left.len(), TOTAL);
+        let tried = left.iter().filter(|(_, _, row)| row.attempts == 1);
+        assert_eq!(tried.count(), run * limit);
+    }
+    // Records that were not tried need no backoff after recovery.
+    assert_eq!(f.gc(NOW).await, (TOTAL - 2 * limit) as u64);
+    let due = f.queued().await.last().unwrap().0;
+    assert_eq!(f.gc(due).await, 2 * limit as u64);
+    assert!(f.queued().await.is_empty());
+}
+
+#[tokio::test]
+async fn hanging_deletes_time_out_and_end_the_run() {
+    let f = Fixture::new().await;
+    f.queue(0, 200).await;
+    let store = faulty(&f, |_| Box::pin(std::future::pending()));
+    let limits = Limits {
+        delete: Duration::from_millis(5),
+        failing: Duration::from_millis(20),
+    };
+    let run = reap_within(f.meta.clone(), store.clone(), NOW, limits);
+    assert!(run.await.is_err());
+    // Eight rounds of concurrent timeouts exceed the limit in one page.
+    assert_eq!(store.calls.load(Ordering::SeqCst), PAGE);
+    let left = f.queued().await;
+    assert_eq!(left.len(), 200);
+    let tried = left.iter().filter(|(_, _, row)| row.attempts == 1);
+    assert_eq!(tried.count(), PAGE);
+}
+
+#[tokio::test]
+async fn backoff_grows_to_a_limit() {
+    assert_eq!(backoff(1), RETRY_MIN);
+    assert_eq!(backoff(2), 2 * RETRY_MIN);
+    assert_eq!(backoff(u32::MAX), RETRY_MAX);
+    let f = Fixture::new().await;
+    f.queue(1, 0).await;
+    let store = faulty(&f, |_| outcome(false));
+    let mut now = NOW;
+    for attempt in 1..=12 {
+        assert!(reap(f.meta.clone(), store.clone(), now).await.is_err());
+        let (after, _, row) = f.queued().await[0];
+        assert_eq!(row.attempts, attempt);
+        assert!(after >= now + backoff(attempt));
+        now = after;
+    }
+    assert_eq!(f.gc(now).await, 1);
+}
+
+#[tokio::test]
+async fn late_failure_does_not_restore_a_completed_delete() {
+    let f = Fixture::new().await;
+    f.queue(1, 0).await;
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (s, r) = (started.clone(), resume.clone());
+    let store = faulty(&f, move |_| {
+        let (s, r) = (s.clone(), r.clone());
+        Box::pin(async move {
+            s.notify_one();
+            r.notified().await;
+            outcome(false).await
+        })
+    });
+    let slow = tokio::spawn(reap(f.meta.clone(), store, NOW));
+    started.notified().await;
+    assert_eq!(f.gc(NOW).await, 1);
+    resume.notify_one();
+    assert!(slow.await.unwrap().is_err());
+    assert!(f.queued().await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_failures_keep_one_record() {
+    let f = Fixture::new().await;
+    f.queue(1, 0).await;
+    let both = Arc::new(Barrier::new(2));
+    let store = faulty(&f, move |_| {
+        let both = both.clone();
+        Box::pin(async move {
+            both.wait().await;
+            outcome(false).await
+        })
+    });
+    let (a, b) = tokio::join!(
+        reap(f.meta.clone(), store.clone(), NOW),
+        reap(f.meta.clone(), store.clone(), NOW)
+    );
+    assert!(a.is_err() && b.is_err());
+    let left = f.queued().await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].2.attempts, 1);
+}
+
+/// The database needs to have no due deletions of its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+async fn postgres_reapers_share_a_failing_queue() {
+    let cfg = crate::DatabaseConfig {
+        url_file: Some(
+            std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                .unwrap()
+                .into(),
+        ),
+        ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+        ..Default::default()
+    };
+    let mut f = Fixture::new().await;
+    f.meta = tokio::task::spawn_blocking(move || crate::PostgresStore::open(&cfg).unwrap())
+        .await
+        .map(Arc::new)
+        .unwrap();
+    f.queue(300, 1000).await;
+    let store = faulty(&f, |object| outcome(!poisoned(object)));
+    let run = || tokio::spawn(reap(f.meta.clone(), store.clone(), NOW));
+    let (a, b, c) = tokio::join!(run(), run(), run());
+    let failed = [a, b, c].into_iter().filter(|run| match run.as_ref() {
+        Ok(result) => result.is_err(),
+        Err(panic) => panic!("{panic}"),
+    });
+    assert!(failed.count() > 0);
+    let left = f.queued().await;
+    assert_eq!(left.len(), 300);
+    assert!(
+        left.iter()
+            .all(|(_, object, row)| { poisoned(*object) && row.attempts == 1 })
+    );
+    let due = left.last().unwrap().0;
+    assert_eq!(f.gc(due).await, 300);
+    assert!(f.queued().await.is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_run_keeps_its_records() {
+    let f = Fixture::new().await;
+    f.queue(0, 200).await;
+    let started = Arc::new(Notify::new());
+    let s = started.clone();
+    let store = faulty(&f, move |_| {
+        s.notify_one();
+        Box::pin(std::future::pending())
+    });
+    let task = tokio::spawn(reap(f.meta.clone(), store, NOW));
+    started.notified().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(f.queued().await.len(), 200);
+    assert_eq!(f.gc(NOW).await, 200);
+}
+
+#[tokio::test]
+async fn deferred_upload_can_never_be_published() {
+    let f = Fixture::new().await;
+    let late = f.upload(1).await;
+    let store = faulty(&f, |_| outcome(false));
+    assert!(reap(f.meta.clone(), store, late.deadline).await.is_err());
+    // Even a writer with a slow clock finds its intent gone.
+    assert!(f.publish(late, 2).await.is_err());
+    assert!(f.current().await.is_none());
+    run_write(f.meta.clone(), move |tx| late.abandon(tx, &ID, DAY))
+        .await
+        .unwrap();
+    let due = f.queued().await[0].0;
+    assert_eq!(f.gc(due).await, 1);
+    assert_eq!(f.store.len(BlobKey(late.object)).await.unwrap(), None);
+    // The late writer queued a second DELETE in case its PUT arrives now.
+    assert_eq!(f.gc(DAY + RECOVERY_WINDOW).await, 1);
+    assert!(f.queued().await.is_empty());
+}
+
+#[test]
+fn records_without_attempts_remain_valid() {
+    // {"pending": true}, as written by earlier releases.
+    let old = b"\xa1\x67pending\xf5";
+    let row: ObjectReapRow = tables::decode_row(object_reap::TABLE, old).unwrap();
+    assert_eq!((row.pending, row.attempts), (true, 0));
+    assert_eq!(tables::encode_row(object_reap::TABLE, &row).unwrap(), old);
 }

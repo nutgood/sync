@@ -751,6 +751,14 @@ pub struct BlobRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectReapRow {
     pub pending: bool,
+    /// Failed DELETEs so far. The deadline in the key already includes the
+    /// resulting backoff.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// `owner_chunk` value (spec 10.6 `(chunk,"loc")` + `(chunk,"del")`, per owner). Counted

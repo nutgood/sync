@@ -7,6 +7,8 @@ use crate::store::tables::{self, ObjectReapRow, object_reap};
 use crate::{
     ApiError, ApiResult, AppState, BlobKey, DAY, Ms, Principal, StoreError, WriteTx, run_write,
 };
+use std::time::Duration;
+use tokio::time::Instant;
 mod upload;
 pub(crate) use upload::{Upload, authorize_upload, upload};
 
@@ -33,7 +35,10 @@ impl Intent {
         object_reap::T.put(
             tx,
             &object_reap::key(self.deadline, &self.object),
-            &ObjectReapRow { pending: true },
+            &ObjectReapRow {
+                pending: true,
+                attempts: 0,
+            },
         )
     }
 
@@ -88,7 +93,14 @@ pub fn retire(
     now: Ms,
 ) -> Result<(), StoreError> {
     let key = object_reap::key(now.saturating_add(RECOVERY_WINDOW), object);
-    object_reap::T.put(tx, &key, &ObjectReapRow { pending: false })
+    object_reap::T.put(
+        tx,
+        &key,
+        &ObjectReapRow {
+            pending: false,
+            attempts: 0,
+        },
+    )
 }
 
 /// Once committed, even a delayed concurrent staging transaction can no
@@ -104,24 +116,89 @@ pub fn fence(tx: &mut dyn WriteTx, key: &[u8]) -> Result<bool, StoreError> {
     Ok(true)
 }
 
+const PAGE: usize = 128;
+const GROUP: usize = 24;
+const DELETES: usize = 16;
+/// Longer runs of failures look like an outage, not a few bad objects.
+const FAILED_PAGES: u32 = 8;
+const RETRY_MIN: Ms = 60_000;
+const RETRY_MAX: Ms = DAY / 4;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Give up on a hanging DELETE before the client's whole retry budget.
+    delete: Duration,
+    /// End a run after this long without any success.
+    failing: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    delete: Duration::from_secs(30),
+    failing: Duration::from_secs(300),
+};
+
+/// Delay after the given number of failed attempts.
+fn backoff(attempts: u32) -> Ms {
+    let doublings = attempts.saturating_sub(1).min(16);
+    (RETRY_MIN << doublings).min(RETRY_MAX)
+}
+
+/// Move a failed DELETE to a later deadline in one transaction. A missing
+/// record was completed or moved by another reaper, so never recreate it.
+fn defer(tx: &mut dyn WriteTx, key: &[u8], now: Ms) -> Result<(), StoreError> {
+    let Some(row) = object_reap::T.get(tx, key)? else {
+        return Ok(());
+    };
+    let attempts = row.attempts.saturating_add(1);
+    let object = object_reap::decode_key(key)?.object;
+    object_reap::T.delete(tx, key)?;
+    object_reap::T.put(
+        tx,
+        &object_reap::key(now.saturating_add(backoff(attempts)), &object),
+        &ObjectReapRow {
+            // Only fenced records reach DELETE. Never reopen one.
+            pending: false,
+            attempts,
+        },
+    )
+}
+
 /// Fence one bounded page in PostgreSQL, delete outside the transaction,
-/// then acknowledge successes together. A crash between those steps only
-/// causes another idempotent DELETE of the same immutable generation.
+/// then acknowledge successes and defer failures. A crash between those steps
+/// only causes another idempotent DELETE of the same immutable generation.
+///
+/// Each run tries a due record at most once. Failures do not stop healthy
+/// work behind them, except when nothing succeeds for several pages. The run
+/// still reports an error if any DELETE failed.
 pub async fn reap(
     db: std::sync::Arc<dyn crate::MetaStore>,
     blobs: std::sync::Arc<dyn crate::BlobStore>,
     now: Ms,
 ) -> ApiResult<u64> {
+    reap_within(db, blobs, now, LIMITS).await
+}
+
+async fn reap_within(
+    db: std::sync::Arc<dyn crate::MetaStore>,
+    blobs: std::sync::Arc<dyn crate::BlobStore>,
+    now: Ms,
+    limits: Limits,
+) -> ApiResult<u64> {
     use crate::{Dir, KeyRange};
     use futures_util::{StreamExt, stream};
     use std::ops::Bound;
-    const PAGE: usize = 128;
-    const GROUP: usize = 24;
-    let mut total = 0;
+    let started = Instant::now();
+    let mut progress = started;
+    let mut failed_pages = 0;
+    let mut after: Option<Vec<u8>> = None;
+    let (mut total, mut deferred) = (0u64, 0u64);
+    let mut stopped = false;
     loop {
+        let start = after.take();
         let keys = crate::store::run_read(db.clone(), move |tx| {
             let end = object_reap::prefix1(now.saturating_add(1));
-            let range = KeyRange::new(Bound::Unbounded, Bound::Excluded(&end));
+            let start = start.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let range = KeyRange::new(start, Bound::Excluded(&end));
             object_reap::T.scan_keys(tx, range, PAGE, Dir::Asc)
         })
         .await?;
@@ -146,39 +223,68 @@ pub async fn reap(
                 .await?,
             );
         }
-        let mut results = stream::iter(batch)
+        let results: Vec<(Vec<u8>, bool)> = stream::iter(batch)
             .map(|(key, object)| {
                 let blobs = blobs.clone();
-                async move { blobs.delete(object).await.map(|()| key) }
+                async move {
+                    let result = tokio::time::timeout(limits.delete, blobs.delete(object)).await;
+                    (key, matches!(result, Ok(Ok(()))))
+                }
             })
-            .buffer_unordered(16);
-        let mut done = Vec::new();
-        let mut failure = None;
-        while let Some(result) = results.next().await {
-            match result {
-                Ok(key) => done.push(key),
-                Err(err) => failure = Some(err),
-            }
-        }
-        total += done.len() as u64;
-        for group in done.chunks(GROUP) {
+            .buffer_unordered(DELETES)
+            .collect()
+            .await;
+        // The run may have taken a while. Count the backoff from here.
+        let elapsed = Ms::try_from(started.elapsed().as_millis()).unwrap_or(Ms::MAX);
+        let settled = now.saturating_add(elapsed);
+        for group in results.chunks(GROUP) {
             let group = group.to_vec();
             run_write(db.clone(), move |tx| {
-                tx.prefetch_for_update(&mut group.iter().map(|k| (object_reap::TABLE, k.clone())))?;
-                for key in &group {
-                    object_reap::T.delete(tx, key)?;
+                tx.prefetch_for_update(
+                    &mut group.iter().map(|(k, _)| (object_reap::TABLE, k.clone())),
+                )?;
+                for (key, deleted) in &group {
+                    if *deleted {
+                        object_reap::T.delete(tx, key)?;
+                    } else {
+                        defer(tx, key, settled)?;
+                    }
                 }
                 Ok::<_, StoreError>(())
             })
             .await?;
         }
-        if let Some(e) = failure {
-            return Err(e.into());
+        let deleted = results.iter().filter(|(_, deleted)| *deleted).count();
+        let failed = results.len() - deleted;
+        total += deleted as u64;
+        deferred += failed as u64;
+        if deleted > 0 {
+            failed_pages = 0;
+            progress = Instant::now();
+        } else if failed > 0 {
+            failed_pages += 1;
         }
         if last {
-            return Ok(total);
+            break;
         }
+        if failed_pages >= FAILED_PAGES
+            || (failed_pages > 0 && progress.elapsed() >= limits.failing)
+        {
+            stopped = true;
+            break;
+        }
+        after = keys.last().cloned();
     }
+    if deferred == 0 {
+        return Ok(total);
+    }
+    tracing::warn!(
+        deleted = total,
+        deferred,
+        stopped,
+        "object deletions failed and will be retried"
+    );
+    Err(ApiError::unavailable())
 }
 
 #[cfg(test)]
