@@ -239,7 +239,7 @@ pub async fn authenticate_session_headers(
         Ok(p) => {
             state
                 .limits()
-                .check(
+                .request(
                     &format!("a:{}", hex::encode(p.ctx.account_id)),
                     state.rate.account_rate(),
                 )
@@ -250,7 +250,7 @@ pub async fn authenticate_session_headers(
             let ip = client_ip(state, &parts.headers, &parts.extensions);
             state
                 .limits()
-                .check(&format!("p:{ip}"), state.rate.ip_rate())
+                .request(&format!("p:{ip}"), state.rate.ip_rate())
                 .await?;
             Err(e)
         }
@@ -292,7 +292,7 @@ pub async fn authenticate_link(state: &AppState, bearer: &str, ip: IpAddr) -> Ap
         Some((space_id, link_id, token_hash)) => {
             state
                 .limits()
-                .check(
+                .request(
                     &format!("l:{}", hex::encode(token_hash)),
                     state.rate.ip_rate(),
                 )
@@ -307,7 +307,7 @@ pub async fn authenticate_link(state: &AppState, bearer: &str, ip: IpAddr) -> Ap
         None => {
             state
                 .limits()
-                .check(&format!("p:{ip}"), state.rate.ip_rate())
+                .request(&format!("p:{ip}"), state.rate.ip_rate())
                 .await?;
             Err(ApiError::unauthorized())
         }
@@ -474,7 +474,7 @@ impl axum::extract::FromRequestParts<AppState> for PublicIp {
         ) {
             state
                 .limits()
-                .check(&format!("p:{ip}"), state.rate.ip_rate())
+                .request(&format!("p:{ip}"), state.rate.ip_rate())
                 .await?;
         }
         Ok(PublicIp(ip))

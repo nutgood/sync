@@ -312,3 +312,39 @@ async fn live_cluster_late_commit_survives_cleanup_and_live_flood() {
     drop(client);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn live_cluster_one_budget_during_a_denial_burst() {
+    use crate::ratelimit::Rate;
+    let _db = DATABASE.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let a = node(root.path(), "a", true).await;
+    let b = node(root.path(), "b", true).await;
+    let key = hex::encode(crate::ids::random_bytes::<32>().unwrap());
+    let mut attempts = tokio::task::JoinSet::new();
+    for i in 0..1_000 {
+        let node = if i % 2 == 0 { a.clone() } else { b.clone() };
+        let id = key.clone();
+        attempts.spawn(async move { node.limits().request(&id, Rate::per(1., 3600., 10.)).await });
+    }
+    let mut passed = 0;
+    while let Some(result) = attempts.join_next().await {
+        match result.unwrap() {
+            Ok(_) => passed += 1,
+            Err(err) => assert_eq!(*err.code(), fsync_proto::ErrorCode::RateLimited),
+        }
+    }
+    assert_eq!(passed, 10);
+    // The same key with a different rate or a different cost cannot
+    // inherit a stale local denial. Subsecond waits stay subsecond.
+    let key = format!("{key}-small");
+    let rate = Rate::new(5., 4.);
+    let r = a.limits();
+    r.request_cost(&key, rate, 3.).await.unwrap();
+    assert!(r.request_cost(&key, rate, 4.).await.is_err());
+    r.request(&key, rate).await.unwrap();
+    assert!(r.request(&key, rate).await.is_err());
+    sleep(Duration::from_millis(260)).await;
+    r.request(&key, rate).await.unwrap();
+}

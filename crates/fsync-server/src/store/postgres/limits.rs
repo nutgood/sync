@@ -1,62 +1,109 @@
-//! Shared token buckets. One atomic statement for the common successful
-//! request. Only multi-bucket charges need an explicit transaction. These
-//! rows are logged so failover doesn't refill a day's worth of attempts.
-
+//! Shared token buckets. Only short-lived, per-request traffic allowances
+//! can reset on primary loss. All sign-in, invitation, enrollment, reset and
+//! recovery limits use logged rows with the normal durability policy.
 use super::{PostgresStore, Result, db_error};
-use crate::ratelimit::Rate;
-use postgres::GenericClient;
+use crate::ratelimit::{Budget, Rate};
+use postgres::{GenericClient, types::Type};
+use std::time::Duration;
 
-/// Charge the account, IP or per-call bucket. The key is a digest, never a
-/// username, address or credential. Clock and comparison are on the primary.
-/// Never write on denial. Keep the expiry index stable within each hour so
-/// repeated charges on hot accounts can use heap-only updates.
-const TAKE: &str = "
-    INSERT INTO fsync_rate AS b (k, tokens, at_ms, sweep_hour)
-    SELECT $1, $2::float8 - $3::float8, ms,
-           (ms + $5::bigint) / 3600000 + 1
-    FROM (SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint ms) t
-    ON CONFLICT (k) DO UPDATE SET
-      tokens = least($2, b.tokens + greatest(0, excluded.at_ms - b.at_ms) * $4::float8) - $3,
-      at_ms = greatest(b.at_ms, excluded.at_ms),
-      sweep_hour = greatest(b.sweep_hour, excluded.sweep_hour)
-    WHERE least($2, b.tokens + greatest(0, excluded.at_ms - b.at_ms) * $4) >= $3";
-
-fn take(conn: &mut impl GenericClient, key: &[u8; 32], rate: Rate, cost: f64) -> Result<u64> {
-    let per_ms = rate.per_sec / 1000.0;
-    // Even a fully depleted bucket must be full at deletion time.
-    let ttl = ((rate.burst / per_ms).ceil() as i64).max(3_600_000);
-    let charged = conn
-        .execute(TAKE, &[&&key[..], &rate.burst, &cost, &per_ms, &ttl])
-        .map_err(db_error)?;
-    if charged == 1 {
-        return Ok(0);
+// ON CONFLICT DO UPDATE ... WHERE false still takes the row lock and
+// generates WAL. A materialized denial skips the INSERT altogether. The
+// upsert rechecks tokens under lock for competing successful callers.
+// The common path, including denial, is a single typed round trip.
+macro_rules! take_sql {
+    ($table:literal) => {
+        concat!(
+            "WITH stamp AS MATERIALIZED (
+                 SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint ms
+             ), denied AS MATERIALIZED (
+                 SELECT greatest(1::bigint, ceil(($3 - b.tokens - greatest(0, ms - b.at_ms) * $4) / $4)::bigint) wait_ms
+                 FROM ", $table, " b CROSS JOIN stamp
+                 WHERE b.k=$1 AND b.tokens + greatest(0, ms - b.at_ms) * $4 < $3
+             ), charged AS (
+                 INSERT INTO ", $table, " AS b (k, tokens, at_ms, sweep_hour)
+                 SELECT $1, $2 - $3, ms, (ms + $5) / 3600000 + 1
+                 FROM stamp WHERE NOT EXISTS (SELECT FROM denied)
+                 ON CONFLICT (k) DO UPDATE SET
+                   tokens = least($2, b.tokens + greatest(0, excluded.at_ms - b.at_ms) * $4) - $3,
+                   at_ms = greatest(b.at_ms, excluded.at_ms),
+                   sweep_hour = greatest(b.sweep_hour, excluded.sweep_hour)
+                 WHERE least($2, b.tokens + greatest(0, excluded.at_ms - b.at_ms) * $4) >= $3
+                 RETURNING 0::bigint
+             ) SELECT coalesce((SELECT * FROM denied), (SELECT * FROM charged))"
+        )
     }
-    // The response is a hint. Another single-key transaction could have
-    // charged or expired the row between the denial and this query.
+}
+
+impl Budget {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Protected => "fsync_rate",
+            Self::Traffic => "fsync_traffic",
+        }
+    }
+}
+
+fn take(
+    conn: &mut impl GenericClient,
+    key: &[u8; 32],
+    rate: Rate,
+    cost: f64,
+    budget: Budget,
+) -> Result<Duration> {
+    let per_ms = rate.per_sec / 1000.0;
+    // Even a fully depleted bucket must have refilled by deletion time.
+    let ttl = ((rate.burst / per_ms).ceil() as i64).max(3_600_000);
+    let sql = match budget {
+        Budget::Protected => take_sql!("fsync_rate"),
+        Budget::Traffic => take_sql!("fsync_traffic"),
+    };
+    let row = conn
+        .query_typed_one(
+            sql,
+            &[
+                (&&key[..], Type::BYTEA),
+                (&rate.burst, Type::FLOAT8),
+                (&cost, Type::FLOAT8),
+                (&per_ms, Type::FLOAT8),
+                (&ttl, Type::INT8),
+            ],
+        )
+        .map_err(db_error)?;
+    if let Some(ms) = row.get::<_, Option<i64>>(0) {
+        return Ok(Duration::from_millis(ms.max(0) as u64));
+    }
+    // Another replica took the last token after our snapshot. Read again
+    // for an accurate Retry-After, without acquiring another row lock.
     let row = conn.query_opt(
-        "SELECT tokens + greatest(0, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint - at_ms) * $2::float8
-           FROM fsync_rate WHERE k = $1",
+        &format!("SELECT tokens + greatest(0, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint - at_ms) * $2::float8
+           FROM {} WHERE k = $1", budget.table()),
         &[&&key[..], &per_ms],
     ).map_err(db_error)?;
     let tokens: f64 = row.map_or(rate.burst, |r| r.get(0));
-    Ok((((cost - tokens) / rate.per_sec).ceil() as u64).max(1))
+    Ok(Duration::from_millis(
+        (((cost - tokens) / per_ms).ceil() as u64).max(1),
+    ))
 }
 
 impl PostgresStore {
-    /// Zero means success. On denial return the longest wait in seconds.
-    /// Always lock in key order, even if callers specified a different order.
-    pub(crate) fn charge(&self, buckets: &mut [([u8; 32], Rate)], cost: f64) -> Result<u64> {
+    /// Return zero on success or the longest time needed for a retry.
+    pub(crate) fn charge(
+        &self,
+        buckets: &mut [([u8; 32], Rate)],
+        cost: f64,
+        budget: Budget,
+    ) -> Result<Duration> {
         let mut conn = self.get()?;
         if let [(key, rate)] = buckets {
-            return take(&mut *conn, key, *rate, cost);
+            return take(&mut *conn, key, *rate, cost, budget);
         }
         buckets.sort_unstable_by_key(|(k, _)| *k);
         let mut tx = conn.transaction().map_err(db_error)?;
-        let mut wait = 0;
+        let mut wait = Duration::ZERO;
         for (key, rate) in buckets {
-            wait = wait.max(take(&mut tx, key, *rate, cost)?);
+            wait = wait.max(take(&mut tx, key, *rate, cost, budget)?);
         }
-        if wait == 0 {
+        if wait.is_zero() {
             tx.commit().map_err(db_error)?;
         } else {
             tx.rollback().map_err(db_error)?;
@@ -65,15 +112,18 @@ impl PostgresStore {
     }
 
     pub(crate) fn sweep_limits(&self) -> Result<u64> {
-        self.get()?
-            .execute(
-                "DELETE FROM fsync_rate WHERE k IN (
-              SELECT k FROM fsync_rate
-              WHERE sweep_hour <= floor(extract(epoch FROM statement_timestamp()) / 3600)::bigint
-              ORDER BY sweep_hour LIMIT 4096 FOR UPDATE SKIP LOCKED)",
+        let mut conn = self.get()?;
+        let mut total = 0;
+        for budget in [Budget::Protected, Budget::Traffic] {
+            total += conn.execute(&format!(
+                "DELETE FROM {0} WHERE k IN (
+                  SELECT k FROM {0}
+                  WHERE sweep_hour <= floor(extract(epoch FROM statement_timestamp()) / 3600)::bigint
+                  ORDER BY sweep_hour LIMIT 4096 FOR UPDATE SKIP LOCKED)", budget.table()),
                 &[],
-            )
-            .map_err(db_error)
+            ).map_err(db_error)?;
+        }
+        Ok(total)
     }
 }
 
@@ -101,7 +151,11 @@ mod tests {
         let mut k = [0; 32];
         getrandom::fill(&mut k).unwrap();
         let next = *blake3::hash(&k).as_bytes();
-        let attempt = |db: &PostgresStore, key, cost| db.charge(&mut [(key, r)], cost).unwrap();
+        let attempt = |db: &PostgresStore, key, cost| {
+            db.charge(&mut [(key, r)], cost, Budget::Protected)
+                .unwrap()
+                .as_secs()
+        };
 
         // Distinct pools, opposite ordering. At most ten concurrent attempts
         // can pass, and the transactions never take locks in opposite order.
@@ -115,7 +169,11 @@ mod tests {
                     pair.reverse();
                     b.clone()
                 };
-                jobs.push(s.spawn(move || db.charge(&mut pair, 1.).unwrap()));
+                jobs.push(s.spawn(move || {
+                    db.charge(&mut pair, 1., Budget::Protected)
+                        .unwrap()
+                        .as_secs()
+                }));
             }
             jobs.into_iter()
                 .map(|j| j.join().unwrap())
@@ -140,7 +198,12 @@ mod tests {
                 &[&&first[..]],
             )
             .unwrap();
-        assert!(b.charge(&mut [(first, r), (second, r)], 1.).unwrap() > 3500);
+        assert!(
+            b.charge(&mut [(first, r), (second, r)], 1., Budget::Protected)
+                .unwrap()
+                .as_secs()
+                > 3500
+        );
         assert_eq!(attempt(&b, first, 2.), 0);
         assert!(attempt(&a, first, 1.) > 3500);
         a.get()
@@ -153,5 +216,33 @@ mod tests {
         assert!(b.sweep_limits().unwrap() >= 1);
         assert_eq!(attempt(&a, first, 10.), 0);
         assert!(attempt(&a, second, 1.) > 3500);
+        // Exhaustion on this key leaves the short-lived traffic budget
+        // untouched. Two processes draw from exactly one traffic bucket.
+        assert!(
+            a.charge(&mut [(second, r)], 9., Budget::Traffic)
+                .unwrap()
+                .is_zero()
+        );
+        assert!(
+            b.charge(&mut [(second, r)], 1., Budget::Traffic)
+                .unwrap()
+                .is_zero()
+        );
+        for budget in [Budget::Protected, Budget::Traffic] {
+            let mut conn = a.get().unwrap();
+            let mut tx = conn.transaction().unwrap();
+            for _ in 0..8 {
+                let denied = take(&mut tx, &second, r, 1., budget).unwrap();
+                assert!((3500..=3600).contains(&denied.as_secs()));
+            }
+            // The old ON CONFLICT WHERE false path acquired a row lock
+            // and transaction ID on *every* denial, even without updates.
+            let clean: bool = tx
+                .query_one("SELECT pg_current_xact_id_if_assigned() IS NULL", &[])
+                .unwrap()
+                .get(0);
+            assert!(clean, "a known denial took a write lock");
+            tx.rollback().unwrap();
+        }
     }
 }

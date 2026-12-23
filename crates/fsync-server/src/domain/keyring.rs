@@ -2018,7 +2018,7 @@ async fn run_locked(
     if extra > 0 {
         state
             .limits()
-            .check_cost(
+            .request_cost(
                 &format!("a:{}", hex::encode(session.account_id)),
                 state.rate.account_rate(),
                 extra as f64,

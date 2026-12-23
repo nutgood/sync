@@ -604,7 +604,7 @@ impl Conn {
     async fn charge(&self) -> ApiResult<()> {
         self.st
             .limits()
-            .check(
+            .request(
                 &format!("a:{}", hex::encode(self.session.account_id)),
                 self.st.rate.account_rate(),
             )

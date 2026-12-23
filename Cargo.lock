@@ -1452,6 +1452,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "jsonwebtoken",
+ "lru",
  "object_store",
  "p256",
  "postgres",

@@ -6,8 +6,11 @@
 //! cluster time from the PostgreSQL primary. Exceeding a bucket is `rate_limited` with
 //! `retry_after = ceil(seconds until one token)`.
 
+use lru::LruCache;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fsync_proto::ErrorCode;
 
@@ -91,6 +94,34 @@ impl Bucket {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Budget {
+    Protected,
+    Traffic,
+}
+
+// Serialize only identical checks on this process. Cache *denials* until
+// the earliest possible refill, never a positive grant. Eviction is safe:
+// the next caller must still obtain a grant from the primary.
+type Gate = Arc<tokio::sync::Mutex<Option<Instant>>>;
+type Gates = LruCache<[u8; 32], Gate>;
+
+fn gate_key(buckets: &[([u8; 32], Rate)], cost: f64, budget: Budget) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[budget as u8]);
+    hash.update(&cost.to_le_bytes());
+    for (key, rate) in buckets {
+        hash.update(key);
+        hash.update(&rate.per_sec.to_le_bytes());
+        hash.update(&rate.burst.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+fn limited(wait: Duration) -> ApiError {
+    ApiError::new(ErrorCode::RateLimited).retry_after((wait.as_secs_f64().ceil() as u64).max(1))
+}
+
 /// The limiter. Disabled entirely when `rate_limit.enabled = false` (tests).
 pub struct RateLimiter {
     enabled: bool,
@@ -98,6 +129,7 @@ pub struct RateLimiter {
     ip: Rate,
     clock: Arc<dyn Clock>,
     buckets: Mutex<HashMap<String, Bucket>>,
+    gates: Mutex<Option<Gates>>,
 }
 
 impl RateLimiter {
@@ -111,7 +143,14 @@ impl RateLimiter {
             ip: Rate::new(f64::from(cfg.per_ip_rps), f64::from(cfg.per_ip_burst)),
             clock,
             buckets: Mutex::new(HashMap::new()),
+            gates: Mutex::new(None),
         }
+    }
+
+    fn gate(&self, id: [u8; 32]) -> Gate {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        let gates = gates.get_or_insert_with(|| Gates::new(NonZeroUsize::new(16_384).unwrap()));
+        gates.get_or_insert(id, Gate::default).clone()
     }
 
     /// All HTTP and authenticated realtime requests use the deployment's
@@ -237,15 +276,44 @@ impl Requests<'_> {
     }
 
     pub async fn check_many(&self, buckets: &[(&str, Rate)]) -> Result<(), ApiError> {
-        self.charge(buckets, 1.).await
+        self.charge(buckets, 1., Budget::Protected).await
     }
 
     pub async fn check_cost(&self, key: &str, rate: Rate, cost: f64) -> Result<(), ApiError> {
-        self.charge(&[(key, rate)], cost.min(rate.burst).max(0.))
-            .await
+        self.charge(
+            &[(key, rate)],
+            cost.min(rate.burst).max(0.),
+            Budget::Protected,
+        )
+        .await
     }
 
-    async fn charge(&self, buckets: &[(&str, Rate)], cost: f64) -> Result<(), ApiError> {
+    /// Only for the short per-account, link and IP HTTP/WS budgets.
+    /// Security-sensitive and per-operation limits stay on logged storage.
+    pub(crate) async fn request(&self, key: &str, rate: Rate) -> Result<(), ApiError> {
+        self.request_cost(key, rate, 1.).await
+    }
+
+    pub(crate) async fn request_cost(
+        &self,
+        key: &str,
+        rate: Rate,
+        cost: f64,
+    ) -> Result<(), ApiError> {
+        self.charge(
+            &[(key, rate)],
+            cost.min(rate.burst).max(0.),
+            Budget::Traffic,
+        )
+        .await
+    }
+
+    async fn charge(
+        &self,
+        buckets: &[(&str, Rate)],
+        cost: f64,
+        budget: Budget,
+    ) -> Result<(), ApiError> {
         if !self.local.enabled || cost <= 0. || buckets.is_empty() {
             return Ok(());
         }
@@ -256,11 +324,21 @@ impl Requests<'_> {
             .iter()
             .map(|(k, rate)| (*blake3::hash(k.as_bytes()).as_bytes(), *rate))
             .collect();
-        let wait = shared(store.clone(), move |pg| pg.charge(&mut keys, cost)).await?;
-        if wait == 0 {
+        let gate = self.local.gate(gate_key(&keys, cost, budget));
+        let mut denied = gate.lock().await;
+        let start = Instant::now();
+        if let Some(wait) = denied.and_then(|until| until.checked_duration_since(start)) {
+            return Err(limited(wait));
+        }
+        // Count from before the round trip. Network latency may force an
+        // extra primary check but can never extend a denial.
+        let wait = shared(store.clone(), move |pg| pg.charge(&mut keys, cost, budget)).await?;
+        if wait.is_zero() {
+            *denied = None;
             Ok(())
         } else {
-            Err(ApiError::new(ErrorCode::RateLimited).retry_after(wait))
+            *denied = start.checked_add(wait);
+            Err(limited(wait))
         }
     }
 
@@ -280,10 +358,10 @@ impl Requests<'_> {
     }
 }
 
-async fn shared(
+async fn shared<T: Send + 'static>(
     store: Arc<dyn MetaStore>,
-    f: impl FnOnce(&PostgresStore) -> Result<u64, StoreError> + Send + 'static,
-) -> Result<u64, ApiError> {
+    f: impl FnOnce(&PostgresStore) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, ApiError> {
     // No process-local fallback on a database error. Never translate a
     // coordination failure into an incorrect "too many requests" response.
     tokio::task::spawn_blocking(move || {
