@@ -398,6 +398,10 @@ pub trait MetaStore: Send + Sync + 'static {
     /// more than once (after rolling back) when the backend reports Conflict; returns
     /// Conflict to the caller only when its own retry budget is exhausted.
     fn write(&self, f: &mut WriteFn<'_>) -> Result<(), StoreError>;
+    /// Repeated conflicts may use a more conservative admission policy.
+    fn write_attempt(&self, _attempt: u32, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
+        self.write(f)
+    }
 }
 
 /// Checks the table kind for an operation (server.md S-3.2).
@@ -601,7 +605,7 @@ where
         let res = tokio::task::spawn_blocking(move || {
             let mut slot_err: Option<E> = None;
             let mut slot_ok: Option<T> = None;
-            let r = st.write(&mut |tx| {
+            let r = st.write_attempt(attempt, &mut |tx| {
                 slot_err = None;
                 slot_ok = None;
                 let mut spy = ConflictSpy {

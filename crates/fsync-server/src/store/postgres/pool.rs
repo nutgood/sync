@@ -126,13 +126,17 @@ impl Connection {
         })
     }
 
-    pub fn serializable(&mut self, read_only: bool) -> Result<Transaction<'_>> {
-        // A DEFERRABLE read could wait behind every outstanding writer.
-        // Acquire a regular serializable snapshot and retry conflicts.
+    pub fn store_transaction(&mut self, read_only: bool) -> Result<Transaction<'_>> {
+        // Read-only callbacks observe a single snapshot. Writers acquire
+        // transaction-scoped locks before each statement (see locks.rs).
         let start = self
             .client
             .build_transaction()
-            .isolation_level(IsolationLevel::Serializable)
+            .isolation_level(if read_only {
+                IsolationLevel::Serializable
+            } else {
+                IsolationLevel::ReadCommitted
+            })
             .read_only(read_only)
             .deferrable(false)
             .start();

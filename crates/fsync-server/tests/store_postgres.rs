@@ -212,3 +212,149 @@ async fn serializable_read_does_not_wait_for_an_open_writer() {
     assert!(matches!(job.await.unwrap(), Err(StoreError::Aborted)));
     assert_eq!(value.expect("blocked behind writer").unwrap(), None);
 }
+
+#[tokio::test]
+#[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+async fn concurrent_writers_cannot_skew_a_cross_key_invariant() {
+    let a = open().await;
+    let b = open().await;
+    let left = vec![0x2b; 32];
+    let right = vec![0xaf; 32];
+    let table = Table::AccountSpace;
+    let setup = [left.clone(), right.clone()];
+    run_write::<_, StoreError, _>(a.clone(), move |tx| {
+        for k in &setup {
+            tx.delete(table, k)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    // Each transaction tries to claim one key iff the other is absent.
+    // Both first attempts must observe the empty state. A plain MVCC
+    // snapshot would allow both transactions to commit.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let contender = |db: Arc<dyn MetaStore>, read: Vec<u8>, claim: Vec<u8>| {
+        let barrier = barrier.clone();
+        let mut first = true;
+        run_write::<_, StoreError, _>(db, move |tx| {
+            let absent = tx.get(table, &read)?.is_none();
+            if first {
+                assert!(absent);
+                first = false;
+                barrier.wait();
+            }
+            if absent {
+                tx.put(table, &claim, b"claimed")?;
+            }
+            Ok(absent)
+        })
+    };
+    let (x, y) = tokio::join!(
+        contender(a.clone(), left.clone(), right.clone()),
+        contender(b, right.clone(), left.clone())
+    );
+    assert_ne!(x.unwrap(), y.unwrap());
+    run_write::<_, StoreError, _>(a, move |tx| {
+        assert_ne!(
+            tx.get(table, &left)?.is_some(),
+            tx.get(table, &right)?.is_some()
+        );
+        tx.delete(table, &left)?;
+        tx.delete(table, &right)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+async fn empty_ranges_exclude_phantoms_across_pools_but_leave_other_prefixes_free() {
+    let a = open().await;
+    let b = open().await;
+    let table = Table::Medge;
+    let counter = Table::MedgeRev;
+    let prefix = [0xff; 32]; // its successor is unbounded
+    let point = [0xff; 40];
+    let other = [0x7a; 40];
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (done, release) = std::sync::mpsc::channel();
+    let job = tokio::task::spawn_blocking(move || {
+        let mut notify = Some(ready);
+        a.write(&mut |tx| {
+            let mut buf = vec![];
+            let range = KeyRange::prefix(&prefix, &mut buf);
+            assert!(tx.scan(table, range, 1, Dir::Desc)?.is_empty());
+            assert!(tx.scan_counters(counter, range, 1, Dir::Asc)?.is_empty());
+            notify.take().unwrap().send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(tx.scan(table, range, 1, Dir::Asc)?.is_empty());
+            assert_eq!(tx.counter(counter, &point)?, 0);
+            Ok(())
+        })
+    });
+    started.await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        for mode in 0..4 {
+            let denied = b.write(&mut |tx| {
+                tx.put(table, &other, b"must roll back")?;
+                let _ignored = match mode {
+                    0 => tx.put(table, &point, b"phantom"),
+                    1 => tx.add(counter, &point, 1),
+                    2 => tx.delete_range(table, KeyRange::all()),
+                    _ => tx.delete_range(counter, KeyRange::from(&[0xff; 8])),
+                };
+                Ok(())
+            });
+            assert!(matches!(denied, Err(StoreError::Conflict)));
+        }
+        b.write(&mut |tx| {
+            assert!(tx.get(table, &other)?.is_none());
+            tx.put(table, &other, b"independent")?;
+            tx.delete(table, &other)
+        })
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    done.send(()).unwrap();
+    job.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+async fn bulk_write_escalates_without_partial_visibility() {
+    let db = open().await;
+    let mut jobs = tokio::task::JoinSet::new();
+    for batch in 0..3u8 {
+        let db = db.clone();
+        jobs.spawn(async move {
+            run_write::<_, StoreError, _>(db, move |tx| {
+                for i in 0..160u8 {
+                    tx.put(Table::ManifestSpace, &[batch, i, 1, 2, 3, 4, 5, 6], &[i])?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+    while let Some(job) = jobs.join_next().await {
+        job.unwrap();
+    }
+    run_write::<_, StoreError, _>(db, |tx| {
+        for batch in 0..3u8 {
+            let prefix = [batch];
+            let mut buf = vec![];
+            let range = KeyRange::prefix(&prefix, &mut buf);
+            assert_eq!(
+                tx.scan(Table::ManifestSpace, range, 1000, Dir::Asc)?.len(),
+                160
+            );
+            tx.delete_range(Table::ManifestSpace, range)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

@@ -3,6 +3,8 @@
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
 mod limits;
+mod locks;
+use locks::{Access, Locks};
 mod pool;
 mod relay;
 
@@ -353,10 +355,21 @@ impl PostgresStore {
         }
     }
 
-    fn execute(&self, read: bool, f: impl FnOnce(&mut PgTx<'_>) -> Result<()>) -> Result<()> {
+    fn execute(
+        &self,
+        read: bool,
+        exclusive: bool,
+        f: impl FnOnce(&mut PgTx<'_>) -> Result<()>,
+    ) -> Result<()> {
         let mut conn = self.get()?;
-        let transaction = conn.serializable(read)?;
+        let mut transaction = conn.store_transaction(read)?;
+        let locks = if read {
+            None
+        } else {
+            Some(Locks::start(&mut transaction, exclusive)?)
+        };
         let mut tx = PgTx {
+            locks,
             transaction,
             error: None,
         };
@@ -429,7 +442,7 @@ impl MetaStore for PostgresStore {
 
     fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
         for attempt in 0..=3 {
-            let result = self.execute(true, |tx| f(tx));
+            let result = self.execute(true, false, |tx| f(tx));
             if !matches!(result, Err(StoreError::Conflict)) || attempt == 3 {
                 return result;
             }
@@ -439,11 +452,15 @@ impl MetaStore for PostgresStore {
         unreachable!()
     }
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
-        self.execute(false, |tx| f(tx))
+        self.write_attempt(0, f)
+    }
+    fn write_attempt(&self, attempt: u32, f: &mut WriteFn<'_>) -> Result<()> {
+        self.execute(false, attempt >= 4, |tx| f(tx))
     }
 }
 
 struct PgTx<'a> {
+    locks: Option<Locks>,
     transaction: Transaction<'a>,
     error: Option<StoreError>,
 }
@@ -476,8 +493,19 @@ fn bounds<'a>(t: Table, range: KeyRange<'a>) -> (String, Vec<&'a [u8]>) {
 }
 
 impl PgTx<'_> {
-    fn op<T>(&mut self, f: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
-        let r = f(&mut self.transaction);
+    fn op<T>(
+        &mut self,
+        access: Access<'_>,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        let r = match self.locks.as_mut() {
+            Some(locks) => locks.acquire(&mut self.transaction, access),
+            None => Ok(()),
+        }
+        .and_then(|()| f(&mut self.transaction));
         if let Err(e) = &r
             && (self.error.is_none() || e.is_retryable())
         {
@@ -494,7 +522,7 @@ impl PgTx<'_> {
         dir: Dir,
         kind: TableKind,
     ) -> Result<Vec<(Vec<u8>, T)>> {
-        self.op(|tx| {
+        self.op(Access::Range(t, range, false), |tx| {
             require_kind(t, kind)?;
             check_limit(limit)?;
             let (predicate, values) = bounds(t, range);
@@ -529,7 +557,7 @@ impl PgTx<'_> {
 
 impl ReadTx for PgTx<'_> {
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.op(|tx| {
+        self.op(Access::Key(t, key, false), |tx| {
             require_kind(t, TableKind::Map)?;
             tx.query_opt(
                 &format!("SELECT v FROM {} WHERE t=$1 AND k=$2", table(t)),
@@ -543,7 +571,7 @@ impl ReadTx for PgTx<'_> {
         self.range(t, r, limit, dir, TableKind::Map)
     }
     fn counter(&mut self, t: Table, key: &[u8]) -> Result<i64> {
-        self.op(|tx| {
+        self.op(Access::Key(t, key, false), |tx| {
             require_kind(t, TableKind::Counter)?;
             Ok(tx
                 .query_opt(
@@ -568,7 +596,7 @@ impl ReadTx for PgTx<'_> {
 
 impl WriteTx for PgTx<'_> {
     fn broadcast(&mut self, signal: super::Signal<'_>) -> Result<()> {
-        self.op(|tx| {
+        self.op(Access::Relay, |tx| {
             let payload = match signal {
                 super::Signal::Ordered(data) => data,
                 super::Signal::Live(seal) => {
@@ -595,7 +623,7 @@ impl WriteTx for PgTx<'_> {
     }
 
     fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
-        self.op(|tx| {
+        self.op(Access::Key(t, key, true), |tx| {
             require_kind(t, TableKind::Map)?;
             tx.execute(
                 &format!(
@@ -609,7 +637,7 @@ impl WriteTx for PgTx<'_> {
         })
     }
     fn delete(&mut self, t: Table, key: &[u8]) -> Result<()> {
-        self.op(|tx| {
+        self.op(Access::Key(t, key, true), |tx| {
             tx.execute(
                 &format!("DELETE FROM {} WHERE t=$1 AND k=$2", table(t)),
                 &[&i16::from(t.id()), &key],
@@ -618,7 +646,7 @@ impl WriteTx for PgTx<'_> {
         })
     }
     fn delete_range(&mut self, t: Table, r: KeyRange<'_>) -> Result<()> {
-        self.op(|tx| {
+        self.op(Access::Range(t, r, true), |tx| {
             let (predicate, values) = bounds(t, r);
             let id = i16::from(t.id());
             let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&id];
@@ -630,7 +658,7 @@ impl WriteTx for PgTx<'_> {
         })
     }
     fn add(&mut self, t: Table, key: &[u8], delta: i64) -> Result<()> {
-        self.op(|tx| {
+        self.op(Access::Key(t, key, true), |tx| {
             require_kind(t, TableKind::Counter)?;
             let id = i16::from(t.id());
             let n: i64 = tx
