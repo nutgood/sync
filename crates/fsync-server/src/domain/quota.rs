@@ -159,9 +159,12 @@ pub async fn reserve(
     let id = mint_id(IdPrefix::Reservation)?;
     let st = state.clone();
     let p = p.clone();
+    let receipt = crate::idempotency::receipt();
     run_write(state.meta.clone(), move |tx| {
         let now = st.now_ms();
-        reserve_tx(&st, tx, &p, space, bytes, &id, now)
+        let response = reserve_tx(&st, tx, &p, space, bytes, &id, now)?;
+        receipt.json(tx, &response)?;
+        Ok(response)
     })
     .await
 }

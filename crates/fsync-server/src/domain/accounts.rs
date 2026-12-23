@@ -6,9 +6,9 @@ use fsync_crypto::kem::KemPublicKey;
 use fsync_crypto::sig::SigPublicKey;
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{
-    AccountKind as ApiAccountKind, ChainAppendResponse, Enrollment, EnrollmentCreateRequest,
-    EnrollmentCreateResponse, EnrollmentStatus, KeyChoice, MasterBlob, Me, Page, ResetInfo,
-    ResetResponse,
+    AccountCreateResponse, AccountKind as ApiAccountKind, ChainAppendResponse, Enrollment,
+    EnrollmentCreateRequest, EnrollmentCreateResponse, EnrollmentStatus, KeyChoice, MasterBlob, Me,
+    Page, ResetInfo, ResetResponse,
 };
 use fsync_proto::chain::state::{AccountState, ChainError};
 use fsync_proto::chain::{ChainBody, ChainEntry, ChainKind, Signer};
@@ -142,6 +142,7 @@ pub async fn create_person(
         ));
     }
     let account = st_genesis.account_id().0;
+    let receipt = crate::idempotency::receipt();
     let st = state.clone();
     let first_device = match &e.body {
         ChainBody::Create(c) => c.device.device_id.0,
@@ -156,6 +157,12 @@ pub async fn create_person(
                     .get(tx, &tables::chain::key(&account, 0))?
                     .is_some_and(|b| b == entry);
             if same {
+                receipt.json(
+                    tx,
+                    &AccountCreateResponse {
+                        account_id: AccountId(account),
+                    },
+                )?;
                 return Ok(account); // idempotent
             }
             return Err(
@@ -211,6 +218,12 @@ pub async fn create_person(
                 &tables::Empty {},
             )?;
         }
+        receipt.json(
+            tx,
+            &AccountCreateResponse {
+                account_id: AccountId(account),
+            },
+        )?;
         Ok(account)
     })
     .await
@@ -230,6 +243,7 @@ pub async fn create_machine(
         ));
     }
     let account = st_genesis.account_id().0;
+    let receipt = crate::idempotency::receipt();
     let st = state.clone();
     let ctx = ctx.clone();
     run_write(state.meta.clone(), move |tx| {
@@ -253,6 +267,12 @@ pub async fn create_machine(
                     .get(tx, &tables::chain::key(&account, 0))?
                     .is_some_and(|b| b == entry);
             return if same {
+                receipt.json(
+                    tx,
+                    &AccountCreateResponse {
+                        account_id: AccountId(account),
+                    },
+                )?;
                 Ok(account)
             } else {
                 Err(ApiError::invalid("account already exists"))
@@ -279,6 +299,12 @@ pub async fn create_machine(
         tables::account::T.put(tx, &ak, &row)?;
         tables::chain::T.put(tx, &tables::chain::key(&account, 0), &entry)?;
         st.chains.store(tx, &st_genesis)?;
+        receipt.json(
+            tx,
+            &AccountCreateResponse {
+                account_id: AccountId(account),
+            },
+        )?;
         Ok(account)
     })
     .await
@@ -407,6 +433,7 @@ pub async fn chain_append(
         _ => return Err(ApiError::unauthorized()),
     };
     let st = state.clone();
+    let receipt = crate::idempotency::receipt();
     state
         .write_effects(move |tx| {
             let now = st.now_ms();
@@ -463,6 +490,7 @@ pub async fn chain_append(
                         n: entry.n,
                         hash: ids::chain_entry_hash(&stored),
                     };
+                    receipt.json(tx, &resp)?;
                     return Ok((resp, Vec::new()));
                 }
                 return Err(ApiError::new(ErrorCode::ChainConflict));
@@ -532,13 +560,12 @@ pub async fn chain_append(
             // grant-key, rotate-key, ...); its realtime connections re-authorize their
             // subscriptions (AUTHZ-2).
             effects.push(Effect::Reauth(KillSelector::Account(account)));
-            Ok((
-                ChainAppendResponse {
-                    n: applied.n,
-                    hash: EntryHash(applied.hash.0),
-                },
-                effects,
-            ))
+            let response = ChainAppendResponse {
+                n: applied.n,
+                hash: EntryHash(applied.hash.0),
+            };
+            receipt.json(tx, &response)?;
+            Ok((response, effects))
         })
         .await
 }
@@ -654,9 +681,9 @@ pub async fn enrollment_create(
     let enrollment_id = sids::mint_id(IdPrefix::Enrollment)?;
     let code = sids::enrollment_code()?;
     let st = state.clone();
-    let eid = enrollment_id.clone();
-    let code2 = code.clone();
-    let (account, expires_ms) = state
+    let eid = enrollment_id;
+    let receipt = crate::idempotency::receipt();
+    state
         .write_effects(move |tx| {
             let now = st.now_ms();
             let (account, _) = bound_active(tx, &id)?;
@@ -677,7 +704,7 @@ pub async fn enrollment_create(
                 namespace: req.namespace.clone(),
                 requested_key: key_choice_str(req.requested_key).to_string(),
                 device_label: req.device_label.clone(),
-                code: code2.clone(),
+                code: code.clone(),
                 status: "pending".into(),
                 created_ms: now,
                 expires_ms,
@@ -688,8 +715,15 @@ pub async fn enrollment_create(
                 &tables::enrollment_by_account::key(&account, &eid),
                 &tables::Empty {},
             )?;
+            let response = EnrollmentCreateResponse {
+                enrollment_id: eid.clone(),
+                code: code.clone(),
+                expires_at: wire_time(expires_ms),
+                account_id: Some(AccountId(account)),
+            };
+            receipt.json(tx, &response)?;
             Ok::<_, ApiError>((
-                (account, expires_ms),
+                response,
                 vec![Effect::notify(
                     account,
                     NotifyKind::EnrollmentRequested,
@@ -697,13 +731,7 @@ pub async fn enrollment_create(
                 )],
             ))
         })
-        .await?;
-    Ok(EnrollmentCreateResponse {
-        enrollment_id,
-        code,
-        expires_at: wire_time(expires_ms),
-        account_id: Some(AccountId(account)),
-    })
+        .await
 }
 
 /// `GET /v1/enrollments` (S-10.3.6): unexpired enrollments of the account, any status,
@@ -776,6 +804,7 @@ pub async fn enrollment_get(
 pub async fn enrollment_decline(state: &AppState, ctx: &SessionCtx, eid: String) -> ApiResult<()> {
     let st = state.clone();
     let ctx = ctx.clone();
+    let receipt = crate::idempotency::receipt();
     run_write(state.meta.clone(), move |tx| {
         let now = st.now_ms();
         require_primary_holder(&st.chains, tx, &ctx)?;
@@ -785,14 +814,15 @@ pub async fn enrollment_decline(state: &AppState, ctx: &SessionCtx, eid: String)
             .filter(|e| e.account_id == ctx.account_id && e.expires_ms > now)
             .ok_or_else(ApiError::not_found)?;
         match e.status.as_str() {
-            "declined" => Ok(()),
+            "declined" => {}
             "pending" => {
                 e.status = "declined".into();
                 tables::enrollment::T.put(tx, &k, &e)?;
-                Ok(())
             }
-            _ => Err(ApiError::not_found()),
+            _ => return Err(ApiError::not_found()),
         }
+        receipt.empty(tx, 204)?;
+        Ok(())
     })
     .await
 }
@@ -822,18 +852,18 @@ pub async fn recovery_blob(state: &AppState, id: &VerifiedIdentity) -> ApiResult
         let at = crate::ids::format_time(now);
         effects.push(Effect::Mail(messages::master_blob_fetched(&to, &at)));
     }
-    if state.cfg.cluster {
-        state
-            .write_effects(move |_| Ok::<_, ApiError>(((), effects.clone())))
-            .await?;
-    } else {
-        state.apply_effects(effects).await;
-    }
-    Ok(MasterBlob {
+    let response = MasterBlob {
         blob: B64(row.master_blob),
         updated_at: wire_time(row.master_blob_updated_ms),
         account_id: Some(AccountId(account)),
-    })
+    };
+    let receipt = crate::idempotency::receipt();
+    state
+        .write_effects(move |tx| {
+            receipt.json(tx, &response)?;
+            Ok((response.clone(), effects.clone()))
+        })
+        .await
 }
 
 /// `PUT /v1/me/master-blob` (primary-key holder).
@@ -876,7 +906,8 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
         )
         .await?;
     let id2 = id.clone();
-    let (requested, effective) = state
+    let receipt = crate::idempotency::receipt();
+    state
         .write_effects(move |tx| {
             let now = st.now_ms();
             let (a, mut row) = bound_active(tx, &id2)?;
@@ -884,7 +915,12 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
                 return Err(ApiError::not_found());
             }
             if let (Some(r), Some(e)) = (row.reset_requested_ms, row.reset_effective_ms) {
-                return Ok(((r, e), vec![]));
+                let response = ResetResponse {
+                    requested_at: wire_time(r),
+                    effective_at: wire_time(e),
+                };
+                receipt.json(tx, &response)?;
+                return Ok((response, vec![]));
             }
             row.reset_requested_ms = Some(now);
             row.reset_effective_ms = Some(now + RESET_DELAY_MS);
@@ -900,19 +936,21 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
                     &crate::ids::format_time(now + RESET_DELAY_MS),
                 )));
             }
-            Ok(((now, now + RESET_DELAY_MS), effects))
+            let response = ResetResponse {
+                requested_at: wire_time(now),
+                effective_at: wire_time(now + RESET_DELAY_MS),
+            };
+            receipt.json(tx, &response)?;
+            Ok((response, effects))
         })
-        .await?;
-    Ok(ResetResponse {
-        requested_at: wire_time(requested),
-        effective_at: wire_time(effective),
-    })
+        .await
 }
 
 /// `DELETE /v1/me/reset` (primary-key holder): 204 also when none is pending.
 pub async fn reset_cancel(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
     let st = state.clone();
     let ctx = ctx.clone();
+    let receipt = crate::idempotency::receipt();
     let email = run_write(
         state.meta.clone(),
         move |tx| -> ApiResult<Option<Option<String>>> {
@@ -921,6 +959,7 @@ pub async fn reset_cancel(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
             let mut row = tables::account::T
                 .get(tx, &k)?
                 .ok_or_else(ApiError::unauthorized)?;
+            receipt.empty(tx, 204)?;
             if row.reset_effective_ms.is_none() {
                 return Ok(None);
             }

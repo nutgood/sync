@@ -154,6 +154,7 @@ pub async fn send(
             (&format!("{key}:d"), invite_day_rate()),
         ])
         .await?;
+    let receipt = crate::idempotency::receipt();
     state
         .write_effects(move |tx| {
             let now = st.now_ms();
@@ -176,6 +177,7 @@ pub async fn send(
                     hex::encode(invite),
                 ));
             }
+            receipt.empty(tx, 202)?;
             Ok::<_, ApiError>(((), fx))
         })
         .await
@@ -207,6 +209,7 @@ pub async fn accept(
 ) -> ApiResult<()> {
     let st = state.clone();
     let s = session.clone();
+    let receipt = crate::idempotency::receipt();
     state
         .write_effects(move |tx| {
             let now = st.now_ms();
@@ -272,6 +275,7 @@ pub async fn accept(
                     ));
                 }
             }
+            receipt.empty(tx, 202)?;
             Ok::<_, ApiError>(((), fx))
         })
         .await

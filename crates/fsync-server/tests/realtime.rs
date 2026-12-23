@@ -923,32 +923,7 @@ async fn large_pre_hello_message_closes_1009() {
 #[tokio::test]
 #[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
 async fn live_cluster_realtime_across_replicas() {
-    use fsync_server::{Config, DatabaseConfig, blob::S3Config, testing::TestOptions};
-    let mut s3 = None;
-    S3Config::apply_env(&mut s3, |name| {
-        let suffix = name.strip_prefix("FSYNC_S3_")?;
-        std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
-    })
-    .unwrap();
-    let opts = TestOptions {
-        config: Some(Config {
-            cluster: true,
-            s3: Some(s3.expect("set FSYNC_TEST_S3_BUCKET and credentials")),
-            database: DatabaseConfig {
-                url_file: Some(
-                    std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
-                        .unwrap()
-                        .into(),
-                ),
-                ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let writer = H::start_with(opts.clone()).await;
-    let reader = H::start_with(opts).await;
+    let (writer, reader) = H::cluster_pair().await;
     let (a, s) = person(&writer, "owner@example.org").await;
     let (b, bs) = person(&writer, "editor@example.org").await;
     let mut sp = create(&writer, &a, &s, &[]).await;

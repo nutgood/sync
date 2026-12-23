@@ -8,8 +8,12 @@
 //! `l:<token hash>`, `p:<ip>`). The middleware authenticates the request itself before
 //! consulting the store (a stored response is never replayed to a caller that could not
 //! have made the request); a request that does not authenticate passes through to the
-//! handler, which rejects it. A per-(scope, key) async mutex serializes concurrent
-//! duplicates. Responses with status 429 or ≥ 500 are not stored.
+//! handler, which rejects it. A local mutex coalesces duplicate requests before
+//! they compete for a shared claim. Responses with status 429 or ≥ 500 are not stored.
+
+mod receipt;
+pub(crate) use receipt::receipt;
+use receipt::{REQUEST, Start};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -30,8 +34,8 @@ use crate::auth::{
 use crate::clock::{DAY, Ms};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::store::run_write;
 use crate::store::tables::{self, IdemRow};
-use crate::store::{run_read, run_write};
 
 pub const HEADER: &str = "idempotency-key";
 /// Largest response stored for replay.
@@ -200,26 +204,22 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
     };
     let rh = req_hash(parts.method.as_str(), &request_target(&parts), &body);
     let _guard = state.idem.lock(&scope, &key).await;
-    let now = state.now_ms();
-    let (s2, k2) = (scope.clone(), key.clone());
-    let existing = run_read(state.meta.clone(), move |tx| {
-        Ok::<_, ApiError>(tables::idem::T.get(tx, &tables::idem::key(&s2, &k2))?)
-    })
-    .await;
-    let existing = match existing {
-        Ok(e) => e,
+    let claim = match receipt::start(&state, scope, key, rh).await {
+        Ok(Start::Run(claim)) => claim,
+        Ok(Start::Replay(row)) => return stored_response(&row),
         Err(e) => return e.into_response(),
     };
-    if let Some(row) = existing.as_ref().filter(|r| r.at_ms + DAY > now) {
-        if row.req_hash == rh {
-            return stored_response(row);
-        }
-        return ApiError::invalid("Idempotency-Key reused with a different request")
-            .into_response();
-    }
-    let resp = next.run(Request::from_parts(parts, Body::from(body))).await;
+    let resp = REQUEST
+        .scope(
+            claim.clone(),
+            next.run(Request::from_parts(parts, Body::from(body))),
+        )
+        .await;
     let status = resp.status().as_u16();
     if status == 429 || status >= 500 {
+        if let Ok(Some(saved)) = claim.finish(&state, None).await {
+            return stored_response(&saved);
+        }
         return resp;
     }
     let (rparts, rbody) = resp.into_parts();
@@ -229,6 +229,7 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
     {
         Ok(c) => c.to_bytes(),
         Err(e) => {
+            let _ = claim.finish(&state, None).await;
             tracing::warn!("idempotent response not buffered: {e}");
             return ApiError::internal("response body").into_response();
         }
@@ -239,31 +240,12 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let row = IdemRow {
-        req_hash: rh,
-        status,
-        content_type,
-        body: bytes.to_vec(),
-        at_ms: now,
-    };
-    let old_at: Option<Ms> = existing.map(|r| r.at_ms);
-    if let Err(e) = run_write(state.meta.clone(), move |tx| {
-        if let Some(at) = old_at {
-            tables::idem_expiry::T.delete(tx, &tables::idem_expiry::key(at, &scope, &key))?;
-        }
-        tables::idem::T.put(tx, &tables::idem::key(&scope, &key), &row)?;
-        tables::idem_expiry::T.put(
-            tx,
-            &tables::idem_expiry::key(row.at_ms, &scope, &key),
-            &tables::Empty {},
-        )?;
-        Ok::<_, ApiError>(())
-    })
-    .await
-    {
-        tracing::warn!("storing idempotent response failed: {e}");
+    let reply = claim.reply(status, content_type, bytes.to_vec());
+    match claim.finish(&state, Some(reply)).await {
+        Ok(Some(saved)) => stored_response(&saved),
+        Ok(None) => Response::from_parts(rparts, Body::from(bytes)),
+        Err(_) => ApiError::unavailable().into_response(),
     }
-    Response::from_parts(rparts, Body::from(bytes))
 }
 
 /// Housekeeping (S-12.1): deletes `idem` rows older than 24 h. Returns how many.

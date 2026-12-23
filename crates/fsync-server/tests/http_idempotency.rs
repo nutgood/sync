@@ -2,6 +2,7 @@
 //! (S-12.1).
 
 mod common;
+mod support;
 
 use common::*;
 use fsync_server::store::tables;
@@ -241,4 +242,48 @@ async fn oversized_body_rejected_before_buffering() {
         .await;
     r.expect(400, "invalid_request");
     assert_eq!(idem_rows(&h).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn live_cluster_concurrent_reservations_replay_once() {
+    use support::{Sp, space_create};
+    let (a, b) = H::cluster_pair().await;
+    let user = a.create_person("reservations@example.org").await;
+    let s = a.session(&user).await;
+    let (mut space, genesis) = Sp::genesis(&user, &[]);
+    let epoch = space.epoch(&user, false);
+    a.scbor(&s, "/v1/spaces", space_create(&genesis, &epoch))
+        .await
+        .ok();
+    let path = format!("/v1/spaces/{}/reservations", space.hex());
+    let reserve = |h: &H, bytes: u64| {
+        h.signed_at(
+            &s,
+            Method::POST,
+            &path,
+            serde_json::to_vec(&json!({"bytes":bytes})).unwrap(),
+            Some("application/json"),
+            h.ts(),
+        )
+        .header("idempotency-key", "transfer-1")
+    };
+    // All 16 responses must be byte-identical, including the server-minted
+    // reservation identifier. Only one hold may count toward the quota.
+    let calls = (0..16).map(|i| {
+        let h = if i % 2 == 0 { &a } else { &b };
+        h.send(reserve(h, 65536))
+    });
+    let results = futures_util::future::join_all(calls).await;
+    for result in &results {
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, results[0].body);
+    }
+    a.srv.shutdown().await;
+    assert_eq!(b.send(reserve(&b, 65536)).await.body, results[0].body);
+    b.send(reserve(&b, 65537))
+        .await
+        .expect(400, "invalid_request");
+    let usage = b.sget(&s, "/v1/me/usage").await.ok();
+    assert_eq!(usage["account"]["reserved"], 65536);
 }

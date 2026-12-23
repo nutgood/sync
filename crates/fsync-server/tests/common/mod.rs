@@ -241,6 +241,35 @@ impl H {
         Self::start_with(TestOptions::default()).await
     }
 
+    /// Independent listeners, pools and clients against one disposable store.
+    pub async fn cluster_pair() -> (H, H) {
+        use fsync_server::{Config, DatabaseConfig, blob::S3Config};
+        let mut s3 = None;
+        S3Config::apply_env(&mut s3, |name| {
+            let suffix = name.strip_prefix("FSYNC_S3_")?;
+            std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
+        })
+        .unwrap();
+        let opts = TestOptions {
+            config: Some(Config {
+                cluster: true,
+                s3: Some(s3.expect("set FSYNC_TEST_S3_BUCKET and credentials")),
+                database: DatabaseConfig {
+                    url_file: Some(
+                        std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                            .unwrap()
+                            .into(),
+                    ),
+                    ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        (H::start_with(opts.clone()).await, H::start_with(opts).await)
+    }
+
     pub async fn start_with(opts: TestOptions) -> H {
         let srv = TestServer::start(opts).await;
         let http = reqwest::Client::builder()

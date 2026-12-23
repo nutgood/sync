@@ -2055,11 +2055,22 @@ async fn run_locked(
         let c = caller.clone();
         let r = req.clone();
         let v = verified.clone();
+        let receipt = crate::idempotency::receipt();
         let res = state
             .write_effects(move |tx| {
                 let now = st.now_ms();
                 c.ctx()?.require_current(&st, tx, now)?;
-                append_tx(&st, tx, &c, &r, mode, &locked, &v, now)
+                let (response, effects) = append_tx(&st, tx, &c, &r, mode, &locked, &v, now)?;
+                match mode {
+                    Mode::SpaceCreate => receipt.json(
+                        tx,
+                        &fsync_proto::api::SpaceCreateResponse {
+                            space_id: SpaceId(r.entries[0].space),
+                        },
+                    )?,
+                    Mode::Keyring => receipt.json(tx, &response)?,
+                }
+                Ok((response, effects))
             })
             .await;
         match res {

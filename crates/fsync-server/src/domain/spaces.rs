@@ -341,6 +341,7 @@ pub async fn log_get(
 pub async fn lease(state: &AppState, p: &Principal, space: [u8; 16]) -> ApiResult<Lease> {
     let _guard = state.hub.lock_spaces(&[space]).await;
     let id = mint_id(IdPrefix::Lease)?;
+    let receipt = crate::idempotency::receipt();
     let st = state.clone();
     let p = p.clone();
     run_write(state.meta.clone(), move |tx| {
@@ -365,10 +366,12 @@ pub async fn lease(state: &AppState, p: &Principal, space: [u8; 16]) -> ApiResul
             expires_ms: now + LEASE_MS,
         };
         tables::lease::T.put(tx, &tables::lease::key(&space), &row)?;
-        Ok(Lease {
+        let response = Lease {
             lease_id: row.lease_id,
             expires_at: wire_time(row.expires_ms),
-        })
+        };
+        receipt.json(tx, &response)?;
+        Ok(response)
     })
     .await
 }
@@ -467,6 +470,7 @@ pub async fn delete_space(state: &AppState, p: &Principal, space: [u8; 16]) -> A
         let st = state.clone();
         let p2 = p.clone();
         let locked = tree.clone();
+        let receipt = crate::idempotency::receipt();
         let deleted = state
             .write_effects(move |tx| {
                 let now = st.now_ms();
@@ -483,6 +487,7 @@ pub async fn delete_space(state: &AppState, p: &Principal, space: [u8; 16]) -> A
                     .into_iter()
                     .map(|s| Effect::Space(s, SpaceEvent::Deleted))
                     .collect();
+                receipt.empty(tx, 202)?;
                 Ok((true, effects))
             })
             .await?;
