@@ -44,6 +44,16 @@ Omitting the variable on later starts detects the layout. An explicit mismatch o
 
 Plan for the **largest individual relation**, including its growth during maintenance. With standard 8 KiB blocks the [PostgreSQL limits](https://www.postgresql.org/docs/19/limits.html) include 32 TB per relation and fewer than 2³² separately stored large values per table in practice. Check each partition's heap, primary index and [TOAST](https://www.postgresql.org/docs/19/storage-toast.html) storage independently. Keys can concentrate under one owner, namespace, space or timestamp. Count and monitor actual data per partition. More partitions add planning and locking work. Test peak traffic and restore times and provision [lock capacity](https://www.postgresql.org/docs/19/runtime-config-locks.html) on primary and standbys before adopting a high count.
 
+Sync checks `max_locks_per_transaction` before initializing a partitioned store and on each new pool connection. For **N > 1** the minimum is **4 × N + 32**. A wide query can open the heap and primary index of every partition in both tables. The extra 32 covers parent relations and common auxiliary locks. Ordinary tables have no extra minimum.
+
+| Partitions per table | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Minimum setting | 40 | 48 | 64 | 96 | 160 | 288 | 544 | 1,056 |
+
+Run `SHOW max_locks_per_transaction` on every member. PostgreSQL 19 defaults to 128. This parameter sizes a shared pool. Other databases, extra indexes, migrations and concurrent maintenance may require more capacity. Increasing it requires restarting PostgreSQL and increases shared memory use. Raise standby settings first and keep them at least as high as the primary. [Exercise simultaneous wide reads](scale.md#test-partition-lock-capacity) before directing traffic to the database.
+
+To check the size of each leaf and its indexes, run the following query.
+
 ```sql
 WITH roots AS (
   SELECT oid FROM pg_class

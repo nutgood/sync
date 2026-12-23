@@ -104,10 +104,39 @@ pub(super) fn check_auxiliary(tx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Two parents, each with one heap and its primary index per range.
+/// A wide scan or a generic prepared plan can open every leaf. Reserve
+/// another 32 objects for parent relations and common auxiliary locks.
+/// This is a deployment floor for a dedicated cluster, not a PostgreSQL
+/// per-transaction limit. Ordinary tables keep their existing behavior.
+pub(super) fn lock_capacity(partitions: u16, capacity: i32) -> Result<()> {
+    let need = 4 * i32::from(partitions) + 32;
+    if partitions > 1 && capacity < need {
+        return Err(failure(format!(
+            "{partitions} partitions require max_locks_per_transaction >= {need} (found {capacity}), configure the primary and all standbys before starting Sync"
+        )));
+    }
+    Ok(())
+}
+
+fn check_capacity(tx: &mut Transaction<'_>, partitions: u16) -> Result<()> {
+    if partitions > 1 {
+        let capacity: i32 = tx
+            .query_one(
+                "SELECT current_setting('max_locks_per_transaction')::int",
+                &[],
+            )?
+            .try_get(0)
+            .map_err(db_error)?;
+        lock_capacity(partitions, capacity)?;
+    }
+    Ok(())
+}
+
 /// Under the same migration lock and transaction as the schema version.
 /// Refuse mismatched settings and partial restores, even if the new replica
 /// has no explicit partition setting. Never silently change the layout.
-pub(super) fn ensure(tx: &mut Transaction<'_>, requested: Option<u16>) -> Result<()> {
+pub(super) fn ensure(tx: &mut Transaction<'_>, requested: Option<u16>) -> Result<u16> {
     let present = tx.query_one(
         "SELECT to_regclass('fsync_schema') IS NOT NULL,
               to_regclass('fsync_kv') IS NOT NULL,
@@ -119,7 +148,10 @@ pub(super) fn ensure(tx: &mut Transaction<'_>, requested: Option<u16>) -> Result
     let counters: bool = present.try_get(2).map_err(db_error)?;
     if !kv && !counters && !versioned {
         tx.batch_execute("SET LOCAL standard_conforming_strings=on")?;
-        return create(tx, requested.unwrap_or(1));
+        let n = requested.unwrap_or(1);
+        check_capacity(tx, n)?;
+        create(tx, n)?;
+        return Ok(n);
     }
     if !versioned || !kv || !counters {
         return Err(failure(
@@ -183,13 +215,25 @@ pub(super) fn ensure(tx: &mut Transaction<'_>, requested: Option<u16>) -> Result
         }
         expected = Some(n);
     }
-    Ok(())
+    let n = expected.expect("both metadata tables were inspected");
+    check_capacity(tx, n)?;
+    Ok(n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{DatabaseConfig, PostgresStore};
     use super::*;
+
+    #[test]
+    fn allow_for_both_heaps_and_indexes_in_a_wide_transaction() {
+        assert!(lock_capacity(1, 10).is_ok());
+        for n in [2, 4, 8, 16, 32, 64, 128, 256] {
+            let floor = i32::from(n) * 4 + 32;
+            assert!(lock_capacity(n, floor).is_ok());
+            assert!(lock_capacity(n, floor - 1).is_err());
+        }
+    }
 
     #[test]
     fn binary_key_boundaries() {

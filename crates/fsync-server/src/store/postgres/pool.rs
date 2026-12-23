@@ -24,6 +24,7 @@ const PROBE: Duration = Duration::from_secs(3);
 const IO: Duration = Duration::from_secs(65);
 
 pub(super) struct Manager {
+    pub partitions: u16,
     pub config: PgConfig,
     pub tls: MakeRustlsConnect,
     pub epoch: watch::Sender<u64>,
@@ -110,13 +111,15 @@ impl r2d2::ManageConnection for Manager {
         let row = conn.driver.wait(
             PROBE,
             conn.client.query_typed_one(
-                "SELECT version, EXISTS(SELECT FROM fsync_guard) FROM fsync_schema WHERE singleton",
+                "SELECT version, EXISTS(SELECT FROM fsync_guard),
+                     current_setting('max_locks_per_transaction')::int FROM fsync_schema WHERE singleton",
                 &[],
             ),
         )?;
         if row.try_get::<_, i32>(0).map_err(db_error)? != super::VERSION {
             return Err(failure("unsupported PostgreSQL schema version"));
         }
+        super::layout::lock_capacity(self.partitions, row.try_get(2).map_err(db_error)?)?;
         if !row.try_get::<_, bool>(1).map_err(db_error)? {
             super::locks::ensure_guards(&mut conn)?;
         }

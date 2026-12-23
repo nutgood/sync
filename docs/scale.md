@@ -77,6 +77,18 @@ The API test uses opaque random bytes. Repeated downloads read the most recent u
 
 The JSONL fields `pool_per_replica` and `requested_partitions` record the requested SQL settings. A null partition count means automatic detection. The client retains up to 1 GiB of test data, plus request buffers and the server's working set. A sustained upload run can create many times that amount in the bucket. The test deliberately leaves remote storage in place for inspection.
 
+### Test partition lock capacity
+
+Use a disposable, dedicated PostgreSQL instance. Set the [lock budget](postgresql.md#size-the-metadata-tables) before starting the database and leave enough free sessions for all readers plus monitoring and administration. Point `FSYNC_TEST_DATABASE_URL_FILE` at a fresh database. This test probes 64 keys in each metadata table, runs ordered scans and holds each transaction until every reader has finished its queries or the 20-second deadline expires.
+
+```sh
+FSYNC_TEST_DATABASE_PARTITIONS=256 FSYNC_BENCH_READERS=96 \
+  cargo test --locked --release -p fsync-server --test partition_locks \
+  -- --ignored --nocapture --test-threads=1
+```
+
+Match the test count to the intended maximum number of concurrent database sessions across all API processes. One run accepts 1–128 readers. Repeat with realistic maintenance traffic and check the PostgreSQL logs for lock table exhaustion.
+
 ### Contention and maintenance
 
 Run each command with a **new** database URI file and, when it uses objects, a fresh prefix. For example, to check whole-tree sharing while unrelated clients keep reading, use the cluster test environment from above.

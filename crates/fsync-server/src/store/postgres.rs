@@ -348,7 +348,8 @@ impl PostgresStore {
         let (config, tls) = options.connection()?;
         let target = (config.clone(), tls.clone());
         let epoch = tokio::sync::watch::channel(0).0;
-        let manager = Manager {
+        let mut manager = Manager {
+            partitions: 1,
             config,
             tls,
             epoch: epoch.clone(),
@@ -361,7 +362,7 @@ impl PostgresStore {
             tx.batch_execute(
                 "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
             )?;
-            layout::ensure(&mut tx, options.partitions)?;
+            manager.partitions = layout::ensure(&mut tx, options.partitions)?;
             check_schema(&mut tx)?;
             layout::check_auxiliary(&mut tx)?;
             tx.commit()?;
