@@ -71,6 +71,9 @@ device labels. The names identify browser profiles or viewport sizes.
 chunk request during a download and supplies a browser-private destination
 in place of the native save dialog. It also simulates session expiry and a
 worker error. The assertions check how the unmodified app handles each case.
+Two tabs in one profile use the shared worker. Selective network failures
+and worker crashes use the dedicated-worker fallback so Playwright can
+control the affected browser without disconnecting the other participants.
 
 - Set `DEMO_REHEARSE=1` on the Playwright command to exercise the flows
   without saving frames. This skips camera movement and shortens pauses.
@@ -169,7 +172,9 @@ replaces a database primary inside a new test namespace.
 Run in the same shell with the Python environment active. Keep Docker
 and the local browser on the same machine. The
 [test stack](../tests/host-stack.ts) uses loopback HTTP, a random test password
-and a temporary provider configuration. It removes its own containers,
+and a temporary provider configuration. Drive uses automatic device unlock.
+The recording also switches the administrator to a subject-restricted Dex policy.
+It removes its own containers,
 volumes and service credentials on exit.
 
 ```sh
@@ -249,3 +254,41 @@ private, and leave the narration environment active.
 
 The output is in `$DRIVE_FILM/apps/edit`. To try the same flow with your own
 provider, follow [the CLI sign-in guide](../../docs/oidc.md#pair-a-rust-client-with-drive).
+
+## Record Office editing and recovery
+
+The [Office recording](office.short.ts) creates OpenDocument files, uploads
+generated Word, Excel and PowerPoint examples, tests search and edits across
+paired devices and exports a PDF. It stops a disposable server during an
+edit and checks a saved file after reconnecting. The last chapter uses the
+[verified Office mirror](../../docs/impl/office.md#local-mirror) and a
+Chromium build with WebGL in a worker. Keep the mirror outside the checkout.
+Use the same Python environment and standalone application as above.
+
+```sh
+(
+  set -eu
+  cd "$root"
+  export DRIVE_OFFICE_DEMO=1
+  main="$DRIVE_FILM"
+  export DRIVE_FILM="$main/office"
+  export DRIVE_TEST_OFFICE_DIR="$main/office-mirror"
+  mkdir -p "$DRIVE_FILM"
+  for file in fonts kokoro-v1.0.onnx voices-v1.0.bin voice; do
+    ln -sfn "$main/$file" "$DRIVE_FILM/$file"
+  done
+  ./drive.sh office "$DRIVE_TEST_OFFICE_DIR"
+  python -m pip install python-docx==1.2.0 openpyxl==3.1.5 python-pptx==1.0.2
+  python drive/demo/office-samples.py
+  cd drive
+  ./node_modules/.bin/playwright test --config playwright.demo.ts --output="$DRIVE_FILM/results"
+  node demo/stage.mjs
+  cd "$DRIVE_FILM"
+  python "$root/drive/demo/narrate.py"
+  python "$root/drive/demo/finish.py" --jobs 3 --name office-demo
+  python "$root/drive/demo/verify.py" --name office-demo
+)
+```
+
+The video and subtitles are in `$DRIVE_FILM/office/edit`. The samples
+and downloaded editor components stay in private build directories.

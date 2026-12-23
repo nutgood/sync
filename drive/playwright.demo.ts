@@ -16,7 +16,9 @@ export default defineConfig({
         ? "**/host.short.ts"
         : process.env.DRIVE_MUSIC_DEMO === "1"
           ? "**/music.short.ts"
-          : "**/*.demo.ts",
+          : process.env.DRIVE_OFFICE_DEMO === "1"
+            ? "**/office.short.ts"
+            : "**/*.demo.ts",
   workers: 1,
   reporter: "list",
   preserveOutput: "never",
