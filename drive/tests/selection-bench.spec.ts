@@ -6,6 +6,7 @@ import { basename, join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { unzipSync } from "fflate";
 import { button, field, pair } from "./actions";
+import { benchmarkSave } from "./benchmark/save";
 import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
 import { expect, Instance, register, test } from "./fixtures";
 
@@ -60,9 +61,7 @@ for (const network of enabled ? networks : []) {
       await expect(button(peer,"Download selected")).toBeVisible();
       const down=link.down.bytes;
       const save=performance.now();
-      const [download]=await Promise.all([
-        peer.waitForEvent("download",{timeout}),button(peer,"Download selected").click(),
-      ]);
+      const download=await benchmarkSave(peer,()=>button(peer,"Download selected").click(),timeout);
       const path=await download.path();
       const downloadMs=Math.round(performance.now()-save);
       const received=link.down.bytes-down;
