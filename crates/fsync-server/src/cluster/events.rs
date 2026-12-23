@@ -150,10 +150,18 @@ async fn poll(
     let snapshot = header.try_get(1).map_err(disconnected)?;
     let at_ms = header.try_get(3).map_err(disconnected)?;
     check_lag(previous.at_ms, at_ms)?;
+    let mut count = 0u64;
     while let Some(row) = rows.try_next().await.map_err(disconnected)? {
         let payload: &[u8] = row.try_get(2).map_err(disconnected)?;
         state.apply_effects(decode(payload)?).await;
+        count += 1;
     }
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = &state.coordination;
+    c.relay_polls.fetch_add(1, Relaxed);
+    c.relay_records.fetch_add(count, Relaxed);
+    c.relay_gap_ms
+        .store(previous.at_ms.abs_diff(at_ms), Relaxed);
     Ok(Cursor { snapshot, at_ms })
 }
 

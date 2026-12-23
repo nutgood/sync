@@ -39,6 +39,7 @@ use std::sync::Arc;
 pub use auth::{IdTokenVerifier, JwksVerifier, Principal, SessionCtx, VerifiedIdentity};
 pub use blob::{BlobError, BlobKey, BlobStore, ChunkLocks, FsBlobStore};
 pub use clock::{Clock, DAY, ManualClock, Ms, OffsetClock, SystemClock};
+pub use cluster::{Replica, ReplicaSample};
 pub use config::{Config, ConfigError};
 pub use error::{ApiError, ApiResult};
 pub use mail::{DirMailer, Email, LogMailer, Mailer, MemoryMailer};

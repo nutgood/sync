@@ -56,6 +56,8 @@ pub struct Config {
     /// Share login, operator, rate limit and realtime state across API replicas.
     /// Requires PostgreSQL, immutable shared objects and a configured issuer.
     pub cluster: bool,
+    /// Optional process label for authenticated operator diagnostics.
+    pub replica_name: Option<String>,
     pub session: SessionConfig,
     pub oidc: OidcConfig,
     pub metering: MeteringConfig,
@@ -81,6 +83,7 @@ impl Default for Config {
             database: Default::default(),
             s3: None,
             cluster: false,
+            replica_name: None,
             session: SessionConfig::default(),
             oidc: OidcConfig::default(),
             metering: MeteringConfig::default(),
@@ -541,6 +544,9 @@ impl Config {
                 msg: "expected true or false".into(),
             })?;
         }
+        if let Some(v) = env("FSYNC_REPLICA_NAME") {
+            self.replica_name = Some(v);
+        }
         if let Some(v) = env(ENV_LOG) {
             self.log_filter = v;
         }
@@ -553,6 +559,17 @@ impl Config {
         self.database
             .validate()
             .map_err(|e| invalid(e.to_string()))?;
+        if let Some(name) = &self.replica_name
+            && (name.is_empty()
+                || name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        {
+            return Err(invalid(
+                "FSYNC_REPLICA_NAME must be 1 to 128 letters, digits, dots, underscores or hyphens",
+            ));
+        }
         if self.cluster {
             if !self.database.enabled() || self.s3.is_none() || self.require_nfs {
                 return Err(invalid("FSYNC_CLUSTER requires PostgreSQL and S3 storage"));

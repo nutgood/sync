@@ -9,6 +9,8 @@
 
 mod events;
 mod live;
+mod status;
+pub use status::{Replica, ReplicaSample};
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +42,10 @@ pub(crate) struct Coordination {
     probe: Arc<tokio::sync::Semaphore>,
     pub(crate) wake: tokio::sync::Notify,
     pub(crate) live_dropped: std::sync::atomic::AtomicU64,
+    started: std::time::Instant,
+    relay_polls: std::sync::atomic::AtomicU64,
+    relay_records: std::sync::atomic::AtomicU64,
+    relay_gap_ms: std::sync::atomic::AtomicU64,
     leader: AtomicBool,
     restart: watch::Sender<u64>,
     pid: std::sync::atomic::AtomicI32,
@@ -55,6 +61,10 @@ impl Coordination {
             probe: Arc::new(tokio::sync::Semaphore::new(1)),
             wake: tokio::sync::Notify::new(),
             live_dropped: std::sync::atomic::AtomicU64::new(0),
+            started: std::time::Instant::now(),
+            relay_polls: Default::default(),
+            relay_records: Default::default(),
+            relay_gap_ms: Default::default(),
             leader: AtomicBool::new(false),
             restart: watch::channel(0).0,
             pid: std::sync::atomic::AtomicI32::new(0),
@@ -139,7 +149,11 @@ pub(crate) async fn start(state: &AppState) -> io::Result<Tasks> {
     }
     let (started, started_rx) = oneshot::channel();
     let state = state.clone();
-    let tasks = Tasks(vec![tokio::spawn(supervise(state, started))]);
+    let mut tasks = Tasks::default();
+    if state.cfg.cluster {
+        tasks.0.push(tokio::spawn(status::publish(state.clone())));
+    }
+    tasks.0.push(tokio::spawn(supervise(state, started)));
     started_rx
         .await
         .map_err(|_| io::Error::other("coordination task stopped"))??;

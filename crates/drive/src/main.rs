@@ -54,6 +54,9 @@ struct Cli {
     /// Coordinate multiple API processes with PostgreSQL and S3.
     #[arg(long, env = "FSYNC_CLUSTER")]
     cluster: bool,
+    /// Short process label on the private admin instance page.
+    #[arg(long, env = "FSYNC_REPLICA_NAME")]
+    replica_name: Option<String>,
     /// Bind address. Port 0 selects a free port for tests.
     #[arg(long, global = true, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
@@ -286,6 +289,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     cfg.database = database;
     cfg.s3 = s3;
     cfg.cluster = cli.cluster;
+    cfg.replica_name = cli.replica_name.clone();
     cfg.validate()?;
     let sites = Sites::load(&cli, &cfg.public_url)?;
     let origin = sites.drive.clone();

@@ -266,6 +266,9 @@ const SCHEMA: &str = "
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
+    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_replica_stats (
+      pid integer PRIMARY KEY, reported timestamptz NOT NULL, sample text NOT NULL
+    );
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_relay (
       id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
       xid xid8 NOT NULL DEFAULT pg_current_xact_id(),

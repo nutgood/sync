@@ -25,6 +25,7 @@ async fn node(root: &Path, name: &str, cluster: bool) -> AppState {
         },
         s3: Some(s3.expect("set FSYNC_TEST_S3_BUCKET and credentials")),
         cluster,
+        replica_name: Some(name.to_owned()),
         ..Default::default()
     };
     cfg.oidc.dev_issuer = false;
@@ -58,6 +59,32 @@ async fn live_cluster_leadership_and_reconnect() {
         "must not mix deployment modes"
     );
 
+    let peers = |node: &AppState| {
+        let st = node.clone();
+        async move {
+            tokio::task::spawn_blocking(move || st.replicas().unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    timeout(TIMEOUT, async {
+        loop {
+            let current = peers(&b).await;
+            assert_eq!(current.len(), 2);
+            assert_eq!(current.iter().filter(|r| r.leader).count(), 1);
+            if let Some(peer) = current.iter().find(|r| !r.local)
+                && let Some(s) = &peer.sample
+            {
+                assert!(peer.leader);
+                assert_eq!(s.name.as_deref(), Some("a"));
+                assert!(s.database.is_some());
+                break;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
     // Terminate only the test server's dedicated coordination session.
     // A healthy transaction pool must not hide loss of this connection.
     let (config, tls) = a.meta.postgres().unwrap().target();
@@ -79,6 +106,12 @@ async fn live_cluster_leadership_and_reconnect() {
     assert!(b.serving());
     wait_for(|| a.serving() && a.worker_leader() != b.worker_leader()).await;
     assert_ne!(a.coordination.pid.load(Ordering::Acquire), pid);
+    let current = peers(&a).await;
+    assert_eq!(current.len(), 2);
+    assert!(!current.iter().any(|r| r.id == pid));
+    assert_eq!(current.iter().filter(|r| r.leader).count(), 1);
+    let local = current.iter().find(|r| r.local).unwrap();
+    assert!(local.sample.as_ref().unwrap().reconnects >= 1);
 
     drop((_a, _b));
     let _single = timeout(TIMEOUT, async {
