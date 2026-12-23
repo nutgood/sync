@@ -1,8 +1,8 @@
 import { collect, frame, installed, source, type Source } from "./assets";
 import type { Extension } from "./formats";
 
-export type Notice="modified"|"save"|"closed";
-type Command="open"|"close"|"save"|"pdf"|"render";
+export type Notice="input"|"accepted"|"modified"|"save"|"closed";
+type Command="commit"|"open"|"close"|"save"|"pdf"|"render";
 const failed="The Office engine stopped. Your most recent saved copy is still in Drive.";
 const unsupported="The full editor needs WebGL in a worker and support for shared memory. Use the lightweight editor on this browser.";
 const canceled=()=>new DOMException("Cancelled","AbortError");
@@ -42,7 +42,7 @@ export class Runtime {
       this.dispose(Error(failed));
       return;
     }
-    if(t==="save"||t==="modified"||t==="closed"){
+    if(t==="input"||t==="accepted"||t==="save"||t==="modified"||t==="closed"){
       if(this.busy) {
         if(t==="closed") this.busy=false;
         this.onNotice?.(t);
@@ -146,13 +146,14 @@ export class Runtime {
   }
 
   async close(){
-    this.onNotice=undefined;
     if(this.busy) await this.run("close");
+    this.onNotice=undefined;
   }
   async render(blob:Blob,ext:Extension){
     await this.prepare();
     return (await this.run("render",blob,ext))!;
   }
+  async commit(){await this.run("commit");}
   async exportPdf(){return (await this.run("pdf"))!;}
   async snapshot(){return (await this.run("save"))!;}
   dispose(error?:Error){

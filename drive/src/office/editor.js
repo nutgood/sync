@@ -32,6 +32,7 @@ Module.uno_main.then(port=>{
   };
   port.onmessage=({data})=>{
     if(data.type){
+      if(data.type==="closed") clean();
       drive.postMessage({type:data.type});
       return;
     }
@@ -58,11 +59,22 @@ Module.uno_main.then(port=>{
     }
   };
   canvas.addEventListener("wheel",event=>event.preventDefault(),{passive:false});
+  // The Calc input line doesn't notify XModifyListener until the user
+  // accepts a value. Don't report an earlier saved cell as the current one.
+  function editingCell(){
+    if(/\.(ods|xlsx)$/.test(path)) drive.postMessage({type:"input"});
+  }
+  window.addEventListener("paste",editingCell,true);
+  window.addEventListener("compositionstart",editingCell,true);
   window.addEventListener("keydown",event=>{
     if((event.ctrlKey||event.metaKey) && event.code==="KeyS") {
       event.preventDefault();
       event.stopImmediatePropagation();
       drive.postMessage({type:"save"});
+    } else if(/\.(ods|xlsx)$/.test(path)){
+      if(["Escape","Enter","Tab"].includes(event.key)) drive.postMessage({type:"accepted"});
+      else if((event.key.length===1 && !event.ctrlKey && !event.metaKey) ||
+              ["Backspace","Delete","F2","Process"].includes(event.key)) editingCell();
     }
   },true);
 });

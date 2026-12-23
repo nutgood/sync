@@ -41,7 +41,14 @@
     if(!runtime || runtime.disposed) runtime=new Runtime(host);
     return runtime;
   }
-  function reset(){runtime?.dispose();runtime=undefined;}
+  function reset(){
+    runtime?.dispose();
+    runtime=undefined;
+    if(view){
+      view.runtime=engine();
+      void view.runtime.inspect().catch(e=>{if(view) view.warning=message(e);});
+    }
+  }
   function dismiss(){
     view?.dispose();
     view=undefined;
@@ -54,9 +61,10 @@
   function copied(file:Item){
     change();
     notify("Copy saved to My drive");
+    const current=view;
     void tick().then(async()=>{
-      if(view?.editor) {
-        await view.editor.finish(true);
+      if(current?.editor && view===current && !closing) {
+        if(!await current.editor.finish(true) || view!==current) return;
         dismiss();
         queue([{space:file.space,node:file.id}]);
       }
@@ -67,7 +75,7 @@
     const v=view=new View(session,file,engine(),{edit:canEdit(file),change,copied});
     desk.showModal();
     void v.start().then(async()=>{
-      if(edit && view===v && !v.failure) await v.edit(!!(v.runtime.cached || v.runtime.ready));
+      if(edit && view===v && !v.failure) await v.edit(!!v.runtime.available && (v.runtime.cached || v.runtime.ready));
     });
   }
   export function configure(){engine();settings=true;}
@@ -156,8 +164,12 @@
       {:else if v.draft}
         {const draft=$derived(v.draft)}
         <div class="band recovery">
+          {#if v.warning}<span role="alert">{v.warning}</span>{/if}
           <span>Encrypted draft from {date(draft.meta.time,true)}{draft.meta.version!==v.file.version?" · Original changed":""}</span>
-          {#if canEdit(v.file)}<Button class="primary" disabled={!!v.working} onclick={()=>v.edit(!!(runtime?.ready||runtime?.cached),true)}>Recover draft</Button>{/if}
+          {#if canEdit(v.file)}<Button class="primary" disabled={!!v.working} onclick={()=>v.edit(!!runtime?.available && (runtime.ready||runtime.cached),true)}>Recover draft</Button>{/if}
+          {#if v.warning && canEdit(v.file) && runtime?.available && runtime.cached}
+            <Button disabled={!!v.working} onclick={()=>v.edit(false,true)}>Quick edit draft</Button>
+          {/if}
           <IconButton label="Download draft" onclick={()=>saveBlob(draft.blob,draft.meta.name)}><Download size={17}/></IconButton>
           <Button disabled={!!v.working} onclick={()=>discard=true}>Discard</Button>
         </div>

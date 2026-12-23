@@ -122,6 +122,8 @@ test("encrypted previews can be searched on a second device and follow replaceme
 test("a save based on an old version keeps both writers' files",async({page,browser,drive})=>{
   await register(page,drive.setup);
   await upload(page,"odt");
+  const previous=blank("odt");
+  await add(page,"Fieldwork (conflict copy).odt",Buffer.from(await previous.arrayBuffer()),previous.type);
   await sync(page);
   const remote=await browser.newContext();
   const second=await remote.newPage();
@@ -151,8 +153,9 @@ test("a save based on an old version keeps both writers' files",async({page,brow
   await expect(second.getByText(/The original changed/)).toBeVisible();
   await screenshot(second,"office-conflict");
   await button(second,"Save a copy to My drive").click();
-  await expect(open(second,"Fieldwork (conflict copy).odt")).toBeVisible();
-  for(const [name,title] of [["Fieldwork.odt","First writer"],["Fieldwork (conflict copy).odt","Second writer"]]){
+  await expect(open(second,"Fieldwork (conflict copy 2).odt")).toBeVisible();
+  for(const [name,title] of [["Fieldwork.odt","First writer"],["Fieldwork (conflict copy).odt","Untitled document"],
+      ["Fieldwork (conflict copy 2).odt","Second writer"]]){
     await open(second,name).click();
     await expect(second.getByText(title,{exact:true})).toBeVisible();
     await button(second,"Close file").click();
@@ -301,6 +304,26 @@ test("optional full editor renders, exports, saves offline and reuses verified b
     await button(page,"Edit").click();
     await expect(page.getByText("Full editor",{exact:true})).toBeVisible({timeout:40_000});
     await button(page,"Close file").click();
+    // Text in Calc's input line is not yet a cell value. None of these
+    // actions should require Enter, or silently revert the current cell.
+    await upload(page,"ods");
+    for(const [method,value] of [["button","Inlet"],["shortcut","Cove"],["close","Harbor"]]){
+      await open(page,"Fieldwork.ods").click();
+      await button(page,"Edit").click();
+      await expect(page.getByText("Full editor",{exact:true})).toBeVisible();
+      await page.keyboard.type(value);
+      await expect(page.getByText(/Editing cell/)).toBeVisible();
+      if(method!=="close"){
+        if(method==="button") await button(page,"Save").click();
+        else await page.keyboard.press("Control+s");
+        await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+      }
+      await button(page,"Close file").click();
+      await open(page,"Fieldwork.ods").click();
+      const sheet=await bytes(page,()=>button(page,"Download original").click());
+      expect(content(sheet.data)).toContain(value);
+      await button(page,"Close file").click();
+    }
     expect(files.length).toBe(4);
     expect(thirdParty).toEqual([]);
   } finally {await host.cleanup();}

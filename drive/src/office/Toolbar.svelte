@@ -29,6 +29,7 @@
     if(!editor) return view.pdf?"Full layout":view.basic?.readonly?"Read only":"Text preview";
     if(editor.stopped) return "Closed";
     if(editor.saving) return "Saving…";
+    if(editor.enteringCell) return "Editing cell · Enter to finish";
     if(editor.dirty) return "Encrypting draft…";
     if(editor.draft) return "Draft saved on this device";
     if(editor.savedAt && (!status?.online || status.blocked || status.pending)) return "Saved locally";

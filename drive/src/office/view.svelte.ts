@@ -180,8 +180,10 @@ export class View {
     this.working="Opening editor…";
     this.warning="";
     let release:(()=>void)|undefined;
+    let recovery:Basic|undefined;
     try {
       release=await reserve(this.session,this.file);
+      await this.start();
       this.signal.throwIfAborted();
       const latest=await this.session.bridge.call("latestDraft",target(this.file));
       this.draft=latest;
@@ -189,13 +191,10 @@ export class View {
       if(!latest && recover) throw Error("This draft has already been saved or discarded.");
       this.generation++;
       const bytes=latest?.blob??await this.bytes();
-      let basic:Basic;
-      if(latest){
-        basic=await office.preview(this.file,bytes);
-        this.basic?.dispose();
-        this.basic=basic;
-        this.sourceView=undefined;
-      } else basic=await this.parse();
+      // Keep the original model until the new editor is actually usable.
+      // Discard after a failed recovery must never expose the draft as source.
+      if(latest) recovery=await office.preview(this.file,bytes);
+      const basic=recovery??await this.parse();
       if(basic.readonly) throw Error("This file is read-only.");
       this.signal.throwIfAborted();
       if(full) await this.runtime.prepare(true);
@@ -213,10 +212,17 @@ export class View {
         },
         copy:this.options.copied,
       },latest);
+      if(recovery){
+        this.basic?.dispose();
+        this.basic=recovery;
+        this.sourceView=undefined;
+        recovery=undefined;
+      }
       this.editor=editor;
       this.draft=null;
       release=undefined;
       if(full) this.runtime.onNotice=notice=>{
+        if(notice==="input"||notice==="accepted") editor.cellInput(notice==="input");
         if(notice==="modified") editor.changed();
         if(notice==="save") void editor.save();
         if(notice==="closed"){
@@ -227,7 +233,7 @@ export class View {
     } catch(err){
       this.full=false;
       this.warning=message(err);
-    } finally {release?.();this.working="";}
+    } finally {recovery?.dispose();release?.();this.working="";}
   }
   async discard(){
     if(!this.draft) return;

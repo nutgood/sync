@@ -7,6 +7,7 @@ import type { Runtime } from "./runtime.svelte";
 
 export interface Preview {dispose():void}
 export type Editor={
+  commit?:()=>Promise<void>;
   snapshot():Promise<Blob>;
   close():Promise<void>;
   exportPdf?:()=>Promise<Blob>;
@@ -31,7 +32,10 @@ export const office:FileHandler<Basic>={
     if(view.readonly) throw Error("This file is read-only.");
     if(full){
       await runtime.open(source,extension(file)!,page);
-      return {snapshot:()=>runtime.snapshot(),close:()=>runtime.close(),exportPdf:()=>runtime.exportPdf()};
+      return {
+        commit:view.ext==="ods"||view.ext==="xlsx"?()=>runtime.commit():undefined,
+        snapshot:()=>runtime.snapshot(), close:()=>runtime.close(), exportPdf:()=>runtime.exportPdf(),
+      };
     }
     if(!view.editable) throw Error("Use the full editor to change this file.");
     return {snapshot:()=>view.snapshot(),async close(){}};

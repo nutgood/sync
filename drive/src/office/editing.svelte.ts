@@ -1,7 +1,7 @@
 import { message } from "../bridge";
 import { saveBlob } from "../common";
 import { syncOrigin } from "../endpoint";
-import { target } from "../model";
+import { safeName, target } from "../model";
 import type { Session } from "../session";
 import { ROOT, type Draft, type Item } from "../types";
 import { extension, formats } from "./formats";
@@ -18,6 +18,19 @@ export async function reserve(session:Session,file:Item) {
       return new Promise<void>(done=>accept(done));
     }).catch(fail);
   });
+}
+
+function copyName(file:Item,conflict:boolean,taken:Set<string>){
+  const ext=extension(file)!;
+  const stem=Array.from(file.name.replace(/\.[^.]+$/,""));
+  const label=conflict?"conflict copy":"copy";
+  const encoder=new TextEncoder();
+  for(let n=1;;n++){
+    const suffix=" ("+label+(n===1?"":" "+n)+")."+ext;
+    while(stem.length && encoder.encode(stem.join("")+suffix).length>255) stem.pop();
+    const name=safeName(stem.join("")+suffix);
+    if(!taken.has(name)) return name;
+  }
 }
 
 export type Recovery={meta:Draft;blob:Blob};
@@ -39,7 +52,9 @@ export class Editing {
   savedAt=$state(0);
   private edits=$state(0);
   private local=$state(0);
-  dirty=$derived(this.edits!==this.local);
+  private inputSequence=0;
+  enteringCell=$state(false);
+  dirty=$derived(this.edits!==this.local || this.enteringCell);
   private queue=Promise.resolve();
   private timer?:ReturnType<typeof setTimeout>;
   private publish?:ReturnType<typeof setTimeout>;
@@ -61,12 +76,28 @@ export class Editing {
     this.conflict=true;
     this.error="The original changed while you were editing. Your encrypted draft is safe here. Save it as a separate file in My drive.";
   }
+  cellInput(pending:boolean){
+    this.inputSequence++;
+    this.enteringCell=pending;
+    clearTimeout(this.publish);
+    if(!pending && this.edits!==this.local) this.schedule();
+    if(!pending && !this.conflict && (this.dirty || this.draft)) this.autosave();
+  }
+  private async commit(){
+    if(!this.editor.commit) return;
+    const sequence=this.inputSequence;
+    await this.editor.commit();
+    if(this.inputSequence===sequence) this.enteringCell=false;
+  }
   changed(){
     if(this.closed || this.stopped) return;
     this.edits++;
     this.schedule();
     clearTimeout(this.publish);
-    if(!this.conflict) this.publish=setTimeout(()=>void this.save(),3500);
+    if(!this.conflict) this.autosave();
+  }
+  private autosave(){
+    this.publish=setTimeout(()=>{if(!this.enteringCell) void this.save(false);},3500);
   }
   private schedule(){
     if(this.timer || this.capturing) return;
@@ -85,7 +116,7 @@ export class Editing {
     return job;
   }
   private async capture(){
-    if(!this.dirty) return;
+    if(this.local===this.edits || this.enteringCell) return;
     const n=this.edits;
     this.capturing=true;
     try {
@@ -105,13 +136,17 @@ export class Editing {
   flush(){
     clearTimeout(this.timer);
     this.timer=undefined;
-    return this.run(()=>this.capture());
+    return this.run(async()=>{
+      await this.commit();
+      await this.capture();
+    });
   }
-  save(){
+  save(explicit=true){
     clearTimeout(this.publish);
     return this.run(async()=>{
       this.saving=true;
       try {
+        if(explicit) await this.commit();
         await this.capture();
         if(!this.draft || this.closed) return;
         if(this.conflict) throw Error(this.error);
@@ -142,13 +177,25 @@ export class Editing {
     return this.run(async()=>{
       this.saving=true;
       try {
+        await this.commit();
         await this.capture();
         const blob=this.draft?.blob??await this.editor.snapshot();
         const {home:space,bridge}=this.session;
-        const ext=extension(this.file)!;
-        const prefix=this.file.name.replace(/\.[^.]+$/,"").slice(0,110);
-        const name=prefix+(this.conflict?" (conflict copy)":" (copy)")+"."+ext;
-        const node=await bridge.call("upload",{space,parent:ROOT,name,media:this.media,modified:Date.now()},blob);
+        const list=async()=>new Set((await bridge.call("list",{space,parent:ROOT})).map(item=>item.name));
+        let taken=await list();
+        let node:string;
+        for(let attempt=0;;attempt++){
+          const name=copyName(this.file,this.conflict,taken);
+          try {
+            node=await bridge.call("upload",{space,parent:ROOT,name,media:this.media,modified:Date.now()},blob);
+            break;
+          } catch(error) {
+            // A concurrent creator may have taken the name since list().
+            if(attempt>=3) throw error;
+            taken=await list().catch(()=>taken);
+            if(!taken.has(name)) throw error;
+          }
+        }
         const file={...await bridge.call("entry",{space,node}),space};
         if(this.draft){
           await bridge.call("discardDraft",{...target(this.file),revision:this.draft.meta.revision});
@@ -160,11 +207,15 @@ export class Editing {
   }
   download(){
     return this.run(async()=>{
+      await this.commit();
       const blob=this.dirty || !this.draft ? await this.editor.snapshot() : this.draft.blob;
       saveBlob(blob,this.file.name);
     });
   }
-  async pdf(){return this.editor.exportPdf?.();}
+  async pdf(){
+    if(!await this.flush()) throw Error(this.error);
+    return this.editor.exportPdf?.();
+  }
   async finish(keepDraft=false){
     const ok=keepDraft ? await this.flush() : await this.save();
     if(!ok || this.dirty) return false;

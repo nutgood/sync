@@ -87,6 +87,14 @@ Module.zetajs.then(z=>{
           finally {close();}
           break;
         case "pdf": pdf(); break;
+        case "commit":
+          // While a Calc cell is being edited, its value lives in the
+          // input line. XStorable.store() only sees committed cell values.
+          if(kind==="calc"){
+            css.frame.DispatchHelper.create(z.getUnoComponentContext()).executeDispatch(
+              doc.getCurrentController().getFrame(),".uno:AcceptFormula","",0,[]);
+          }
+          break;
         case "save":
           writing=true;
           try {doc.store();}
