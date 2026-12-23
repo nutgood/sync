@@ -4,10 +4,13 @@ import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, open, signOut, sync } from "./actions";
 import { inspectWorker, expect, Instance, password, register, test } from "./fixtures";
 
-test("a refresh resumes a pending upload without issuing new login credentials", async ({ page, context, drive, browser }) => {
-  // For upgrade coverage, stage a real offline file with the older UI and
-  // then reload this version on the same origin, with the same IndexedDB.
-  const previous=process.env.DRIVE_TEST_PREVIOUS_WEB;
+const fallback=process.env.DRIVE_TEST_ROLLBACK_WEB;
+for (const rollback of fallback ? [false,true] : [false]) test(
+  rollback ? "a rollback can finish this build's encrypted offline upload" :
+  "a refresh resumes a pending upload without issuing new login credentials", async ({ page, context, drive, browser }) => {
+  // Stage a real offline file and replace the UI at the same origin,
+  // preserving the browser device, its IndexedDB and the open session.
+  const previous=rollback ? undefined : process.env.DRIVE_TEST_PREVIOUS_WEB;
   if(previous){
     await drive.stop();
     await drive.start(false,previous);
@@ -49,9 +52,9 @@ test("a refresh resumes a pending upload without issuing new login credentials",
     } finally {db.close();}
   },marker);
   expect([...new Set(storage)]).toEqual([previous?1:2]);
-  if(previous){
+  if(previous || rollback){
     await drive.stop();
-    await drive.start(false);
+    await drive.start(false,rollback ? fallback : undefined);
   }
   await page.reload();
   await expect(open(page,"Pending.bin")).toBeVisible();
