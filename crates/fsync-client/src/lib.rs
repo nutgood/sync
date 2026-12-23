@@ -1350,8 +1350,8 @@ impl Space {
         Ok((space, format!("/{}", rest.join("/"))))
     }
 
-    /// Write a file and return after the local commit. A running client
-    /// can upload durable encrypted chunks while still reading the source.
+    /// Write a file and return after the local commit. An online client can
+    /// upload durable encrypted chunks while reading, even without [`Sync::run`].
     /// Publication always follows commit. See [`UploadPolicy`].
     /// Paths below a mount are written in the child space.
     pub async fn put(&self, path: &str, data: PutSource, opts: PutOptions) -> Result<Node, Error> {

@@ -137,7 +137,8 @@ pub(super) async fn chunk_stream(
     tails: Option<&mut PendingTails>,
 ) -> Result<Chunked, Error> {
     reap(inner).await?;
-    let result = async {
+    let temporary = stream.as_ref().and_then(|s| s.temporary.clone());
+    let prepare = async {
         let mut sink = ChunkSink::new(inner, cell, dk, stream)?;
         let data = match &inner.host.workers {
             Some(workers) => workers.prepare(data),
@@ -190,8 +191,14 @@ pub(super) async fn chunk_stream(
             }
         }
         sink.finish(media_type, tails).await
-    }
-    .await;
+    };
+    // Short-lived callers get upload overlap even without Sync::run. A
+    // local commit never waits for the network. The outbox rechecks any
+    // interrupted request with have() just like after a restart.
+    let result = match temporary {
+        Some(queue) => queue.drive(inner, prepare).await,
+        None => prepare.await,
+    };
     if result.is_err() {
         let _ = reap(inner).await;
     }

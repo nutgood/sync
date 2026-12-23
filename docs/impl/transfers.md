@@ -201,26 +201,23 @@ describes retention and access after sharing.
 ## Rust
 
 Supply the native host with the application's ID token provider or use
-`open_native` with a configured device. Drive `sync.run()` on a local
-executor for a persistent application. A short-lived command can use
-`sync.with_transfers` around the save and flush. The
+`open_native` with a configured device. A short-lived command can save
+and flush directly. Run `sync.run()` on a local executor for a persistent
+application that follows remote changes. The
 [two-device Rust example](../../crates/fsync-e2e/examples/transfers.rs)
 includes setup, multi-file writes and byte verification.
 
 ```rust
 use std::path::Path;
-use fsync_client::{Space, Sync};
+use fsync_client::Space;
 use fsync_client_native::{file_source, save_file, FileMode};
 
 async fn copy(
-    sync: &Sync, space: &Space, input: &Path, output: &Path,
+    space: &Space, input: &Path, output: &Path,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     let source = file_source(input).await?;
-    let node = sync.with_transfers(async {
-        let node = space.put("/video.mp4", source, Default::default()).await?;
-        space.flush().await?;
-        Ok::<_, fsync_client::Error>(node)
-    }).await?;
+    let node = space.put("/video.mp4", source, Default::default()).await?;
+    space.flush().await?;
     Ok(save_file(node.read(None), output, FileMode::CreateNew).await?)
 }
 ```
@@ -254,12 +251,19 @@ writer for `read_to`. Flush your own writer afterwards.
 
 ## What Sync does automatically
 
-A running, connected client can send **durably staged encrypted chunks**
+A connected client can send **durably staged encrypted chunks**
 while reading a large input. This can consume bandwidth and leave
 unreferenced ciphertext on the server if a save is cancelled. The
 manifest, edges and signed changes wait for the local commit.
 `Host::with_upload_policy(UploadPolicy::AfterCommit)` delays all upload
 traffic until then. Explicit transactions use this behavior already.
+
+Without a running sync loop, one large write at a time can overlap
+preparation and upload. When the write returns, the temporary worker
+stops and the next flush checks what arrived. For a sequence of writes,
+`sync.with_transfers` can keep one worker alive through the final flush.
+Dropping the command stops its outstanding requests. Committed files
+stay in the outbox until confirmed.
 
 Workers scan and seal batches within a memory budget. Uploads probe the
 link, group short writes, and persist the contiguous acknowledged prefix.

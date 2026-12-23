@@ -34,26 +34,23 @@ async fn device(env: &TestEnv, root: &Path, name: &str) -> Result<Sync> {
 }
 
 async fn upload(sync: &Sync, space: &Space, inputs: &[PathBuf]) -> Result<()> {
-    sync.with_transfers(async {
-        if let [path] = inputs {
-            space
-                .put("/0", file_source(path).await?, PutOptions::default())
-                .await?;
-        } else {
-            let mut files = Vec::new();
-            for (index, path) in inputs.iter().enumerate() {
-                files.push((
-                    format!("/{index}"),
-                    file_source(path).await?,
-                    PutOptions::default(),
-                ));
-            }
-            space.put_many(files).await?;
+    if let [path] = inputs {
+        space
+            .put("/0", file_source(path).await?, PutOptions::default())
+            .await?;
+    } else {
+        let mut files = Vec::new();
+        for (index, path) in inputs.iter().enumerate() {
+            files.push((
+                format!("/{index}"),
+                file_source(path).await?,
+                PutOptions::default(),
+            ));
         }
-        sync.flush().await?;
-        Ok(())
-    })
-    .await
+        space.put_many(files).await?;
+    }
+    sync.flush().await?;
+    Ok(())
 }
 
 async fn download(node: &fsync_client::Node, output: &Path) -> Result<u64> {

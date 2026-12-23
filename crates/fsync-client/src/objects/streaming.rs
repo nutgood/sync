@@ -3,7 +3,7 @@
 //! Only sealed containers enter this queue. The final manifest, edges
 //! and signed write always go through the normal outbox after local commit.
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use fsync_chunk::SealedChunk;
 use fsync_proto::ids::SpaceId;
@@ -116,6 +116,9 @@ struct Receipt {
 #[derive(Default)]
 pub(crate) struct Queue {
     sender: RefCell<Option<mpsc::Sender<Group>>>,
+    // Without a background loop one write may drive its own queue. Never
+    // route other jobs through a future their caller may stop polling.
+    temporary: RefCell<Weak<Queue>>,
     limit: Cell<usize>,
     // Includes queued and in-flight work. One receipt per group, not
     // per chunk. Completed receipts are reclaimed on the next offer.
@@ -200,6 +203,7 @@ impl Queue {
 
 /// A bounded group builder. Leave the final tail and root to the outbox.
 pub(super) struct Stream {
+    pub(super) temporary: Option<Rc<Queue>>,
     file: Rc<File>,
     skip: u64,
     chunks: Vec<SealedChunk>,
@@ -208,7 +212,10 @@ pub(super) struct Stream {
 
 /// Hints can accelerate a probe, never truncate input or change the format.
 /// With no hint we wait for evidence of a large source on disk.
-pub(super) struct Start(u64);
+pub(super) struct Start {
+    skip: u64,
+    temporary: Option<Rc<Queue>>,
+}
 
 impl Start {
     pub(super) fn plan(
@@ -220,21 +227,33 @@ impl Start {
         if inner.host.upload_policy == crate::UploadPolicy::AfterCommit
             || !available(inner, cell)
             || inner.status.borrow().pending_batches != 0
-            || !inner.streaming.running()
         {
             return None;
         }
-        match source.size_hint() {
-            _ if explicit => Some(Self(0)),
-            Some(bytes) if bytes < EARLY_BYTES => None,
-            Some(_) => Some(Self(0)),
-            None => Some(Self(EARLY_BYTES)),
-        }
+        let skip = match source.size_hint() {
+            _ if explicit => 0,
+            Some(bytes) if bytes < EARLY_BYTES => return None,
+            Some(_) => 0,
+            None => EARLY_BYTES,
+        };
+        let temporary = if inner.streaming.running() {
+            None
+        } else {
+            let mut slot = inner.streaming.temporary.borrow_mut();
+            if slot.strong_count() > 0 {
+                return None;
+            }
+            let queue = Rc::new(Queue::default());
+            *slot = Rc::downgrade(&queue);
+            Some(queue)
+        };
+        Some(Self { skip, temporary })
     }
 
     pub(super) fn begin(self, cell: &SpaceCell, epoch: u32, locality: [u8; 32]) -> Stream {
         Stream {
-            skip: self.0,
+            temporary: self.temporary,
+            skip: self.skip,
             file: Rc::new(File::new(cell.id, epoch, locality)),
             chunks: Vec::new(),
             bytes: 0,
@@ -276,8 +295,9 @@ impl Stream {
 
     fn submit(&mut self, inner: &Inner) {
         self.bytes = 0;
-        inner
-            .streaming
+        self.temporary
+            .as_deref()
+            .unwrap_or(&inner.streaming)
             .offer(&self.file, std::mem::take(&mut self.chunks));
     }
 }
@@ -312,15 +332,22 @@ async fn send(inner: &Inner, group: &Group) -> Result<(), crate::Error> {
 }
 
 impl crate::Sync {
-    /// Run a short-lived command with early uploads, without starting the
-    /// realtime loop. Include [`Self::flush`] in the command to wait for sync.
-    /// Applications already driving [`Self::run`] can simply call the write APIs.
+    /// Keep in-flight uploads alive across a series of writes and a flush,
+    /// without starting the realtime loop. A single write can overlap
+    /// preparation and upload on its own. Applications driving [`Self::run`]
+    /// already have a shared worker.
     /// Dropping this future stops its worker. Durable writes stay in the outbox.
     pub async fn with_transfers<T>(&self, command: impl Future<Output = T>) -> T {
         if self.inner.streaming.running() {
             return command.await;
         }
-        let background = run(&self.inner);
+        self.inner.streaming.drive(&self.inner, command).await
+    }
+}
+
+impl Queue {
+    pub(super) async fn drive<T>(&self, inner: &Inner, command: impl Future<Output = T>) -> T {
+        let background = run_queue(inner, self);
         futures::pin_mut!(background, command);
         // Poll the worker first so the sender exists before a synchronous
         // source starts producing data. Never await the network on return.
@@ -334,10 +361,14 @@ impl crate::Sync {
 /// The worker lives inside Sync::run or a short-lived command. No detached
 /// tasks retain the account, keys or a network session across sign-out.
 pub(crate) async fn run(inner: &Inner) {
+    run_queue(inner, &inner.streaming).await;
+}
+
+async fn run_queue(inner: &Inner, queue: &Queue) {
     let limit = inner.host.stream_window;
     let (tx, rx) = mpsc::channel(limit - 1);
-    inner.streaming.limit.set(limit);
-    *inner.streaming.sender.borrow_mut() = Some(tx);
+    queue.limit.set(limit);
+    *queue.sender.borrow_mut() = Some(tx);
     rx.for_each_concurrent(limit, |group| async move {
         // Dropping the send future also drops the host request. A cancelled
         // input must not occupy the link or hold back the next upload.
@@ -447,6 +478,50 @@ mod tests {
         assert!(queue.receipts.borrow().is_empty());
         queue.offer(&file, Vec::new());
         assert!(rx.next().now_or_never().flatten().is_some());
+    }
+
+    #[test]
+    fn a_plain_put_drives_uploads_until_it_returns_or_is_dropped() {
+        let (srv, sync, space) = setup("one-shot@example.org");
+        sync.inner.set_online(true);
+        for complete in [false, true] {
+            let (end, rx) = oneshot::channel();
+            let source = PutSource::reader(Paused {
+                bytes: data(if complete { 38 } else { 39 }, 27 << 20),
+                offset: 0,
+                end: rx,
+            });
+            let before = srv.state.borrow().chunks.len();
+            let mut put = Box::pin(space.put("/movie", source, Default::default()));
+            assert!(put.as_mut().now_or_never().is_none());
+            let queue = sync.inner.streaming.temporary.borrow().upgrade().unwrap();
+            let tag = queue.receipts.borrow()[0].file.locality;
+            {
+                let done = Box::pin(queue.settle(space.id(), tag));
+                assert!(matches!(
+                    block_on(futures::future::select(put.as_mut(), done)),
+                    futures::future::Either::Right(_)
+                ));
+            }
+            assert!(srv.state.borrow().chunks.len() > before);
+            assert!(block_on(space.node("/movie")).unwrap().is_none());
+            // A paused source cannot own the background queue. Another
+            // operation must be able to write and flush independently.
+            assert!(!sync.inner.streaming.running());
+            block_on(space.put("/other", vec![1].into(), Default::default())).unwrap();
+            block_on(sync.flush()).unwrap();
+            drop(queue);
+            if complete {
+                end.send(Ok(0)).unwrap();
+                block_on(put).unwrap();
+                block_on(space.flush()).unwrap();
+                assert!(block_on(space.pending()).unwrap().is_empty());
+            } else {
+                drop(put);
+                assert!(block_on(space.node("/movie")).unwrap().is_none());
+            }
+            assert!(sync.inner.streaming.temporary.borrow().upgrade().is_none());
+        }
     }
 
     #[test]
