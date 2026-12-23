@@ -1,6 +1,5 @@
 import { onMount } from "svelte";
 import { Search, normalize } from "./office/search.svelte";
-import { online } from "svelte/reactivity/window";
 import { message, OfflineError } from "./bridge";
 import { browse, type Location, type View, titles } from "./model";
 import type { Session } from "./session";
@@ -15,9 +14,11 @@ export class DriveState {
   spaces = $state.raw(new Map<string,Space>());
   entries = $state.raw<Item[]>();
   private workerStatus = $state.raw<SyncStatus | null>(null);
-  // A cached success from the worker can outlive a browser disconnect.
-  // The browser can report a disconnect, but only the worker knows if sync works.
-  status = $derived(this.workerStatus && online.current===false
+  // An offline event invalidates a cached success immediately. A later
+  // response from Sync is authoritative even on an isolated LAN, where
+  // navigator.onLine can stay false for the entire session.
+  private disconnectedAt = $state<number>();
+  status = $derived(this.workerStatus && this.disconnectedAt !== undefined
     ? {...this.workerStatus, online:false, realtime:false} : this.workerStatus);
   usage = $state.raw<Usage>();
   offline = $state.raw<Offline>();
@@ -157,17 +158,26 @@ export class DriveState {
         // Stop polling after a denial. A retry must be deliberate.
         if (!this.linkError && document.visibilityState === "visible") void this.sync();
       };
+      const disconnect = () => { this.disconnectedAt = Date.now(); };
+      const reconnect = () => { this.disconnectedAt = undefined; visible(); };
+      const unsubscribe = bridge.transfers.subscribe(traffic => {
+        if (this.disconnectedAt !== undefined && traffic.lastContact > this.disconnectedAt)
+          this.disconnectedAt = undefined;
+      });
       // Read-only link sessions don't receive account WebSocket events.
       const poll = viewer ? setInterval(visible,5_000) : undefined;
       addEventListener("popstate",back);
-      addEventListener("online",visible);
+      addEventListener("offline",disconnect);
+      addEventListener("online",reconnect);
       document.addEventListener("visibilitychange",visible);
       return () => {
         off();
         clearTimeout(timer);
         clearInterval(poll);
         removeEventListener("popstate",back);
-        removeEventListener("online",visible);
+        unsubscribe();
+        removeEventListener("offline",disconnect);
+        removeEventListener("online",reconnect);
         document.removeEventListener("visibilitychange",visible);
       };
     });

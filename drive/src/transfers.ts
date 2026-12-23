@@ -71,9 +71,9 @@ export class TransferMeter {
   };
 
   contacted() {
-    const now = Date.now();
-    if (now - this.data.lastContact < 1000) return;
-    this.data.lastContact = now;
+    // publish() already coalesces updates. Keep the true last response
+    // even when the browser just reported a network change.
+    this.data.lastContact = Date.now();
     this.publish();
   }
 
