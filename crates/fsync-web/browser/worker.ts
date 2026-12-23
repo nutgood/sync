@@ -1,69 +1,87 @@
-// One engine and IndexedDB writer per dedicated worker. The application
-// supplies identity tokens on demand. Keys stay on this side of the API.
+// One engine and one IndexedDB writer per replica. A dedicated worker can
+// run the identical protocol on platforms without shared workers.
 import { BrowserClient, initSync } from "./wasm/sync";
-import { Helpers, compileModule } from "./helpers";
+import { compileModule } from "./helpers";
 import { installHost, type Download } from "./host";
-import { storage } from "./store";
+import { listen, shared, type Peer } from "./peers";
+import { storage, supportsKeyStorage } from "./store";
 import { Verifiers } from "./verify";
-import type { Call, DeviceConfig, FromWorker, Result, ToWorker } from "./wire";
+import { replicaName, type Call, type DeviceConfig, type FromWorker, type Result } from "./wire";
 
-const scope = self as unknown as DedicatedWorkerGlobalScope;
-const send = (message: FromWorker, transfer: Transferable[] = []) => scope.postMessage(message, transfer);
 const compile = () => compileModule(new URL("./wasm/sync_bg.wasm", import.meta.url));
-const helpers = () => new Helpers(compile, () =>
-  new Worker(new URL("./transfer.worker.ts", import.meta.url), {type: "module", name: "Sync transfer"}));
-const scanners = helpers();
+const peers = new Set<Peer>();
+const active = new Set<number>();
+let next = 0;
 let engine: BrowserClient;
 let host: ReturnType<typeof installHost>;
+let identity: string;
+let initialized: Promise<void> | undefined;
+let beginning: Promise<Result<unknown>> | undefined;
+let ready: Result<unknown> | undefined;
 let running: Promise<void> | undefined;
 let closing = false;
 let writes = Promise.resolve();
-const active = new Map<number, AbortController>();
+let upload: {peer: Peer; id: number; report(file: Blob, position: number): void} | undefined;
 
 function failure(error: unknown) {
   return error instanceof Error ? {name: error.name, message: error.message} :
     {name: "SyncError", message: "Sync request failed"};
 }
-
-function token(fresh: boolean) {
-  const {port1, port2} = new MessageChannel();
-  return new Promise<string | null>((resolve, reject) => {
-    port1.onmessage = ({data}) => {
-      port1.close();
-      if (data === null || typeof data === "string") resolve(data);
-      else reject(new Error("Could not obtain a sign-in token."));
-    };
-    send({auth: port2, fresh}, [port2]);
-  });
+function broadcast(message: FromWorker) {
+  for (const peer of peers) if (peer.joined) peer.send(message);
+}
+async function token(fresh: boolean) {
+  let failed = false;
+  for (const peer of [...peers]) {
+    if (!peer.joined) continue;
+    try {
+      const value = await peer.token(fresh);
+      if (value !== null) return value;
+    } catch { failed = true; }
+  }
+  if (failed) throw new Error("Could not obtain a sign-in token.");
+  return null;
 }
 
-let report: ((file: Blob, position: number) => void) | undefined;
-
-async function initialize(config: DeviceConfig) {
+async function initialize(peer: Peer, config: DeviceConfig) {
   const {origin, namespace, clientId, label, account, password} = config;
   initSync({module: await compile()});
   const {Replica} = storage("sync", origin);
-  // Never share a device across application IDs, accounts or API origins.
+  const instance = JSON.stringify([origin, namespace, clientId]);
+  const user = "oidc:" + account;
+  const delegated = shared && !await supportsKeyStorage();
   const replica = await Replica.open(
-    {mode: password ? "password" : "automatic", password},
-    JSON.stringify([origin, namespace, clientId]), "oidc:" + account, async () => {},
+    delegated ? () => peer.unlock(origin, instance, user) :
+      {mode: password ? "password" : "automatic", password},
+    instance, user, async () => {},
   );
   host = installHost({
     origin, store: () => replica,
     token, sessionIdToken: () => token(false),
     closing: () => closing, initializing: () => !running,
-    scanner: () => scanners.open(), stopScanners: () => scanners.close(),
-    activity: activity => send({activity}),
-    progress: (file, position) => report?.(file, position),
+    scanner() {
+      if (!upload || upload.peer.closed) throw new Error("No upload worker available.");
+      const {port1, port2} = new MessageChannel();
+      upload.peer.helper(upload.id, port2);
+      return port1;
+    },
+    stopScanners: () => upload?.peer.helper(upload.id, null),
+    activity: activity => broadcast({activity}),
+    progress: (file, position) => upload?.report(file, position),
   });
   engine = await BrowserClient.open(origin, namespace, clientId, label);
-  send({id: 0, result: {value: null}});
 }
 
-function start() {
-  if (running) return;
-  running = engine.run((raw: string) => send({event: JSON.parse(raw)}))
-    .catch(error => { if (!closing) send({fatal: failure(error)}); });
+function start(result: Result<unknown>) {
+  if (running || closing) return;
+  ready = result;
+  running = engine.run((raw: string) => broadcast({event: JSON.parse(raw)}))
+    .catch(error => {
+      if (!closing) {
+        broadcast({fatal: failure(error)});
+        self.close();
+      }
+    });
 }
 
 // An acknowledgement represents a completed destination write. Only one
@@ -89,10 +107,12 @@ function destination(port: MessagePort, signal: AbortSignal) {
   };
 }
 
-async function execute({id, action, files, sink}: Call, signal: AbortSignal): Promise<Result<unknown>> {
+async function execute(
+  peer: Peer, key: number, {id, action, files, sink}: Call, signal: AbortSignal,
+): Promise<Result<unknown>> {
   signal.throwIfAborted();
   const run = async (payload?: unknown) => JSON.parse(
-    await engine.execute(id, JSON.stringify(action), payload),
+    await engine.execute(key, JSON.stringify(action), payload),
   ) as Result<unknown>;
 
   if (files) {
@@ -100,65 +120,121 @@ async function execute({id, action, files, sink}: Call, signal: AbortSignal): Pr
     let previous = 0;
     const handles = Array.isArray(files) ? files : [files];
     let current = 0;
-    const skipEmpty = () => { while (handles[current]?.size === 0) current++; };
-    skipEmpty();
-    report = (file, position) => {
+    upload = {peer, id, report(file, position) {
+      while (handles[current]?.size === 0) current++;
       if (file !== handles[current]) return;
       prepared += position - previous;
       previous = position;
-      if (position === file.size) { current++; skipEmpty(); previous = 0; }
-      send({id, prepared});
-    };
+      if (position === file.size) { current++; previous = 0; }
+      peer.send({id, prepared});
+    }};
     try {
       return await host.stage(files, () => {
         signal.throwIfAborted();
         return run(files);
       });
-    } finally { report = undefined; }
+    } finally { upload = undefined; }
   }
   if (sink) {
-    const group = helpers();
     const pool = new Verifiers({
-      get closed() { return signal.aborted; },
-      send: ({verify}) => verify ? group.connect(verify) : group.close(),
+      get closed() { return signal.aborted || peer.closed; },
+      send: ({verify}) => peer.helper(id, verify),
     }, signal);
     const target: Download = {chunks: [], signal, verifiers: pool, writer: destination(sink, signal)};
     try { return await run(target); }
-    finally { pool.close(); group.close(); sink.close(); }
+    finally { pool.close(); sink.close(); }
   }
-  const result = action.op === "flush" ? await host.meter.check(() => run()) : await run();
-  if ((result.value as {phase?: string} | null)?.phase === "ready") start();
+  let result;
+  if (action.op === "begin") {
+    if (ready) return ready;
+    beginning ??= run().finally(() => { beginning = undefined; });
+    result = await beginning;
+  } else {
+    if (action.op === "space" && !ready) throw new Error("Call begin() and finish device setup first.");
+    result = action.op === "flush" ? await host.meter.check(() => run()) : await run();
+  }
+  if ((result.value as {phase?: string} | null)?.phase === "ready") start(result);
   return result;
 }
 
-scope.onmessage = ({data}: MessageEvent<ToWorker>) => {
-  if ("init" in data) {
-    void initialize(data.init).catch(error => send({fatal: failure(error)}));
-  } else if ("close" in data) {
+function schedule(peer: Peer, data: Call) {
+  // Different documents can issue the same request number simultaneously.
+  do { next = (next + 1) >>> 0; } while (!next || active.has(next));
+  const key = next;
+  const id = data.id;
+  const controller = new AbortController();
+  let started = false;
+  active.add(key);
+  function finish() {
+    active.delete(key);
+    peer.jobs.delete(id);
+  }
+  peer.jobs.set(id, () => {
+    if (started) engine.cancel(key);
+    controller.abort();
+    if (!started) {
+      data.files = undefined;
+      peer.send({id, error: {name: "AbortError", message: "Upload cancelled"}});
+      finish();
+    }
+  });
+  const task = async () => {
+    if (controller.signal.aborted) return;
+    started = true;
+    try {
+      const result = await execute(peer, key, data, controller.signal);
+      peer.send({id, result});
+      if (result.write) broadcast({event: {type: "changed", space: result.write.space}});
+    } catch (error) {
+      peer.send({id, error: failure(error)});
+    } finally { finish(); }
+  };
+  // Only uploads share the scanner pool. Reads, status, cancellation
+  // and outbox delivery remain independent of this queue.
+  if (data.files) writes = writes.then(task, task);
+  else void task();
+}
+
+async function disconnect(peer: Peer) {
+  if (!peers.delete(peer)) return;
+  for (const cancel of peer.jobs.values()) cancel();
+  if (upload?.peer === peer) host.releaseSlots();
+  if (!peers.size) {
     closing = true;
     engine?.shutdown();
-    scanners.close();
-    void Promise.resolve(running).finally(() => {
-      send({id: 0, result: {value: null}});
-      scope.close();
-    });
-  } else if ("cancel" in data) {
-    const current = active.get(data.cancel);
-    if (current) {
-      engine.cancel(data.cancel);
-      current.abort();
+    await running;
+    peer.close();
+    self.close();
+  } else peer.close();
+}
+
+listen(peer => {
+  peers.add(peer);
+  peer.receive(data => {
+    if ("close" in data) return void disconnect(peer);
+    if ("init" in data) {
+      try {
+        if (closing || peer.joined || (shared && data.init.password))
+          throw new Error("Could not join this Sync worker.");
+        const name = replicaName(data.init);
+        if (initialized && name !== identity) throw new Error("Different Sync replica.");
+        peer.watch(data.lease);
+        identity = name;
+        initialized ??= initialize(peer, data.init);
+        void initialized.then(() => {
+          peer.joined = true;
+          peer.send({id: 0, result: {value: null}});
+        }, error => {
+          peer.send({fatal: failure(error)});
+          void disconnect(peer);
+        });
+      } catch (error) {
+        peer.send({fatal: failure(error)});
+        void disconnect(peer);
+      }
+    } else if (peer.joined) {
+      if ("cancel" in data) peer.jobs.get(data.cancel)?.();
+      else schedule(peer, data);
     }
-  } else {
-    const controller = new AbortController();
-    active.set(data.id, controller);
-    const task = async () => {
-      try { send({id: data.id, result: await execute(data, controller.signal)}); }
-      catch (error) { send({id: data.id, error: failure(error)}); }
-      finally { active.delete(data.id); }
-    };
-    // Ordered local writes share a bounded scanner pool. Network delivery,
-    // reads, status and cancellation remain independent of this queue.
-    if (data.files) writes = writes.then(task, task);
-    else void task();
-  }
-};
+  }, () => void disconnect(peer));
+});

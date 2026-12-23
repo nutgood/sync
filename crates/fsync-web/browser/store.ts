@@ -25,6 +25,15 @@ function binary(s: string): Bytes {
   return Uint8Array.from(s.match(/../g)!, pair => Number.parseInt(pair, 16));
 }
 
+// Some shared workers implement Web Crypto but cannot persist a
+// non-extractable CryptoKey in IndexedDB. Probe the structured clone path.
+export async function supportsKeyStorage() {
+  try {
+    const key = await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+    return !structuredClone(key).extractable;
+  } catch { return false; }
+}
+
 export function passwordKey(password: string) {
   return crypto.subtle.importKey("raw", text.encode(password), "PBKDF2", false, ["deriveBits", "deriveKey"]);
 }

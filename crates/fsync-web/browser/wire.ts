@@ -10,6 +10,9 @@ export type DeviceConfig = {
   password?: CryptoKey;
 };
 
+export const replicaName = (config: DeviceConfig) =>
+  JSON.stringify([config.origin, config.namespace, config.clientId, config.account]);
+
 export type Status = {
   online: boolean; realtime: boolean; pending: number; bytes: number; blocked: number; faults: number;
 };
@@ -29,13 +32,15 @@ export type Action = { op: string } & Record<string, unknown>;
 export type Call = {
   id: number; action: Action; files?: Blob[] | Blob; sink?: MessagePort;
 };
-export type ToWorker = { init: DeviceConfig } | Call | { cancel: number } | { close: true };
+export type ToWorker = { init: DeviceConfig; lease?: string } | Call | { cancel: number } | { close: true };
 export type Failure = { name: string; message: string };
 export type FromWorker =
   | { id: number; result: Result<unknown> }
   | { id: number; error: Failure }
   | { id: number; prepared: number }
   | { fatal: Failure }
+  | { unlock: MessagePort }
   | { auth: MessagePort; fresh: boolean }
+  | { helper: number; port: MessagePort | null }
   | { event: Change }
   | { activity: Transfers };

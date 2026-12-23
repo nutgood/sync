@@ -1,3 +1,4 @@
+import { supportsKeyStorage } from "../../crates/fsync-web/browser/store";
 import { prepare, claim, type Handoff } from "./reload";
 import { passwordKey, Replica, type Protection } from "./store";
 
@@ -26,11 +27,4 @@ export async function runKeyJob(request:Request) {
   }
 }
 
-// Some shared workers support Web Crypto but cannot clone a CryptoKey
-// to IndexedDB. Exercise the capability, independent of the browser name.
-export const localKeyStorage = (async()=>{
-  try {
-    const key = await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
-    return !structuredClone(key).extractable;
-  } catch { return false; }
-})();
+export const localKeyStorage = supportsKeyStorage();

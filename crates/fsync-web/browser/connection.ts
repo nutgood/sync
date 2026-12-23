@@ -1,3 +1,5 @@
+import { launch } from "./tabs";
+import { compileModule, Helpers } from "./helpers";
 import { apiOrigin } from "./origin";
 import { passwordKey } from "./store";
 import type { Transfers } from "./meter";
@@ -44,7 +46,27 @@ export async function connect(options: Options) {
       typeof getToken !== "function") throw new TypeError("Missing Sync identity or token provider.");
   if (options.password === "") throw new TypeError("A browser password cannot be empty.");
   const password = options.password === undefined ? undefined : await passwordKey(options.password);
-  const worker = new Worker(new URL("./worker.ts", import.meta.url), {type: "module", name: "Sync"});
+  const config = {origin, namespace, clientId, account, label, password};
+  const {host, port: worker, lease, dispose} = await launch(config);
+  // Shared workers cannot always spawn other workers. Lend each operation
+  // its own ports. No file bodies pass through the UI during preparation.
+  const helpers = new Map<number, Helpers>();
+  function assist(id: number, port: MessagePort | null) {
+    let pool = helpers.get(id);
+    if (!port) {
+      pool?.close();
+      helpers.delete(id);
+      return;
+    }
+    if (!pool) {
+      pool = new Helpers(
+        () => compileModule(new URL("./wasm/sync_bg.wasm", import.meta.url)),
+        () => new Worker(new URL("./transfer.worker.ts", import.meta.url), {type: "module", name: "Sync transfer"}),
+      );
+      helpers.set(id, pool);
+    }
+    pool.connect(port);
+  }
   const pending = new Map<number, Waiter>();
   let next = 0;
   let stopped: Error | undefined;
@@ -53,7 +75,9 @@ export async function connect(options: Options) {
   function stop(error: Error) {
     if (stopped) return;
     stopped = error;
-    worker.terminate();
+    dispose();
+    for (const pool of helpers.values()) pool.close();
+    helpers.clear();
     for (const p of pending.values()) p.reject(error);
     pending.clear();
   }
@@ -61,10 +85,16 @@ export async function connect(options: Options) {
     stop(error);
     if (!closing) notify(onError, error);
   }
-  worker.onerror = () => fail(new Error("Sync worker stopped unexpectedly."));
+  host.onerror = () => fail(new Error("Sync worker stopped unexpectedly."));
   worker.onmessageerror = () => fail(new Error("Could not receive a Sync response."));
   worker.onmessage = async ({data}: MessageEvent<FromWorker>) => {
-    if ("auth" in data) {
+    if ("helper" in data) assist(data.helper, data.port);
+    else if ("unlock" in data) {
+      try {
+        const vault = new Worker(new URL("./unlock.worker.ts", import.meta.url), {type: "module", name: "Sync keys"});
+        vault.postMessage(data.unlock, [data.unlock]);
+      } catch { data.unlock.postMessage(false); data.unlock.close(); }
+    } else if ("auth" in data) {
       try { data.auth.postMessage(await getToken(data.fresh)); }
       catch { data.auth.postMessage(false); }
       finally { data.auth.close(); }
@@ -96,7 +126,7 @@ export async function connect(options: Options) {
     }).finally(() => signal?.removeEventListener("abort", abort));
   }
   try {
-    await request(0, {init: {origin, namespace, clientId, account, label, password}});
+    await request(0, {init: config, lease});
   } catch (error) {
     stop(error as Error);
     throw error;

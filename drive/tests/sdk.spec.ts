@@ -125,3 +125,76 @@ test("aborting work and a failing writer leave the browser client usable", async
     expect(reads).toEqual({same: true, aborted: "AbortError", text: "still works", locked: false});
   } finally { await cleanup(); }
 });
+
+test("tabs share a replica while request numbers, cancellation and destinations stay private", async ({devices}) => {
+  const {page, peer} = devices;
+  const {app, cleanup} = await openDevices(page, peer);
+  try {
+    test.skip(!await page.evaluate(() => typeof SharedWorker === "function"), "Worker sharing unavailable");
+    const tab = await page.context().newPage();
+    await tab.goto(app);
+    const first = await page.evaluate(async () => {
+      const current = await window.example.sync.begin();
+      return current.phase === "ready" ? current.device : null;
+    });
+    const attached = await tab.evaluate(async () => {
+      const current = await window.example.open("sample", null, "Other tab");
+      await window.example.select();
+      return current.phase === "ready" ? current.device : null;
+    });
+    expect(!!first && attached === first).toBe(true);
+    await Promise.all([page, tab].map((p, i) => p.evaluate(async name => {
+      const {space} = window.example;
+      await space.put("/" + name, new Blob([name]));
+    }, "file-" + i)));
+    await visible(peer, ["file-0", "file-1"], 20_000);
+    expect(await tab.evaluate(async () => (await window.example.space.read("/file-0")).text())).toBe("file-0");
+
+    // Close the original tab while a destination on it is stalled. Its
+    // lease must release outstanding work without stopping the other tab.
+    await page.evaluate(() => new Promise<void>(resolve => {
+      void window.example.space.readTo("/file-1", new WritableStream({
+        write() { resolve(); return new Promise<void>(() => {}); },
+      })).catch(() => {});
+    }));
+    await page.close();
+    await tab.evaluate(async () => {
+      const {space, sync} = window.example;
+      await space.put("/after", new Blob(["after"]));
+      await sync.flush();
+    });
+    await visible(peer, ["after"], 20_000);
+    await tab.evaluate(() => window.example.sync.close());
+    await tab.close();
+  } finally { await cleanup(); }
+});
+
+test("a dedicated worker handles batches and reads when tab sharing is unavailable", async ({devices}) => {
+  const {page, peer} = devices;
+  for (const tab of [page, peer]) await tab.addInitScript(() => {
+    Object.defineProperty(window, "SharedWorker", {value: undefined});
+  });
+  const {cleanup} = await openDevices(page, peer);
+  try {
+    const sent = await page.evaluate(async () => {
+      const {space, sync} = window.example;
+      const file = new Blob(["again"]);
+      const paths = ["/a", "/b"];
+      const result = await space.putMany(paths.map(path => ({path, file})));
+      await sync.flush();
+      return result.write.bytes;
+    });
+    expect(sent).toBe(10);
+    await visible(peer, ["a", "b"], 15_000);
+    const received = await peer.evaluate(async () => {
+      const {space} = window.example;
+      const pieces: string[] = [];
+      const counts: number[] = [];
+      const outputs = ["/a", "/b"].map(path => ({path, open: () =>
+        new WritableStream<Uint8Array<ArrayBuffer>>({write(data) { pieces.push(new TextDecoder().decode(data)); }})}));
+      const total = await space.readManyTo(outputs, {onProgress: n => counts.push(n)});
+      return {total, pieces, counts};
+    });
+    expect(received).toEqual({total: 10, pieces: ["again", "again"], counts: [5, 10]});
+  } finally { await cleanup(); }
+});

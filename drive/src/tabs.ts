@@ -1,3 +1,4 @@
+import { holdTab } from "../../crates/fsync-web/browser/lease";
 import { syncOrigin } from "./endpoint";
 
 // Only an opaque, per-session id is discoverable. Neither user names nor
@@ -24,13 +25,7 @@ export async function openSessions():Promise<string[]> {
 // that lock to notice a crashed tab even if pagehide never ran.
 export function advertise(id:string, signal:AbortSignal):Promise<string> {
   const key = prefix + id + "/" + crypto.randomUUID();
-  return new Promise((resolve,reject) => {
-    navigator.locks.request(key,{signal},() => {
-      if (signal.aborted) throw signal.reason;
-      resolve(key);
-      return new Promise<void>(release => signal.addEventListener("abort",() => release(),{once:true}));
-    }).catch(reject);
-  });
+  return holdTab(key, signal);
 }
 
 export function isLease(key:string, session:string) {
