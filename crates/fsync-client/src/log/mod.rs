@@ -355,7 +355,10 @@ async fn commit_group(
                     .get_rec::<crate::store::UploadJob>(table::PENDING_OBJ, &key)
                     .await?
                 {
-                    moved_blobs.extend(j.chunks.iter().map(|c| c.0));
+                    // Keep the manifest even for files larger than the entire cache.
+                    let fits = j.chunks.iter().map(|c| c.1).sum::<u64>()
+                        <= inner.config.policy.cache_limit_bytes;
+                    moved_blobs.extend(j.chunks.iter().map(|c| (c.0, fits || c.0.0 == m.0)));
                 }
                 b.delete(table::PENDING_OBJ, key);
             }

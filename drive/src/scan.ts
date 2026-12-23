@@ -54,8 +54,10 @@ export class Scans {
       this.close();
       try {
         const memory=(navigator as Navigator & {deviceMemory?:number}).deviceMemory;
-        const count=Math.min(Math.max(1,(navigator.hardwareConcurrency||2)-1),
-          memory && memory<=2?2:8, Math.ceil(file.size/size));
+        const cores=navigator.hardwareConcurrency||2;
+        const cap=memory && memory<=2 ? 2 :
+          (memory && memory<=4 ? 4 : (cores>=20 && file.size>=size*64 ? 12 : 8));
+        const count=Math.min(Math.max(1,cores-1),cap,Math.ceil(file.size/size));
         if (count>1 && file.size>=size*2 && module) {
           this.source=file;
           for (let i=0;i<count;i++) {

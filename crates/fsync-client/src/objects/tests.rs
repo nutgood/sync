@@ -1278,7 +1278,8 @@ fn acknowledged_upload_survives_cache_quota() {
         .into_iter()
         .collect();
     assert!(!shared.is_empty());
-    block_on(super::upload::pending_to_cache(&a.inner, &shared)).unwrap();
+    let copies = shared.iter().map(|c| (*c, true)).collect::<Vec<_>>();
+    block_on(super::upload::pending_to_cache(&a.inner, &copies)).unwrap();
     assert_eq!(
         block_on(store.blob_list(BlobKind::Pending)).unwrap(),
         pending

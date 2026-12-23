@@ -6,14 +6,15 @@ use std::collections::HashSet;
 
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{ChunkUpload, EdgesRequest, EdgesState, HaveRequest};
-use fsync_proto::codec::{Bytes, Encode};
+use fsync_proto::codec::Encoder;
 use fsync_proto::ids::{ChunkId, EdgesHash, Hash32, ManifestId, SpaceId};
+use futures::stream::{FuturesOrdered, StreamExt};
 
 use crate::config::{HAVE_SLICE_MAX, UPLOAD_REQUEST_MAX};
 use crate::error::Error;
 use crate::host::{BlobKind, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
-use crate::store::{Intent, UploadJob, pending_obj_key, put_rec, table};
+use crate::store::{Intent, JobChunk, UploadJob, pending_obj_key, put_rec, table};
 
 /// `missing_chunk` on edges: redo have/upload at most this often (C-17.4).
 const MISSING_CHUNK_RETRIES: u32 = 3;
@@ -100,20 +101,18 @@ pub(crate) async fn put_group(
             }
             Err(e) => return Err(e),
         };
-        let mut body = Vec::with_capacity(bytes as usize + rest.len() * 80);
+        let mut body = Encoder::with_capacity(bytes as usize + rest.len() * 80);
         for (id, loc, ct) in &rest {
-            body.extend(
-                ChunkUpload {
-                    chunk_id: *id,
-                    locality: Hash32(*loc),
-                    ciphertext: Bytes(ct.to_vec()),
-                }
-                .to_cbor(),
-            );
+            ChunkUpload::encode_borrowed(&mut body, *id, Hash32(*loc), ct);
         }
         let resp = match inner
             .api
-            .chunks_put(&t.space, &res.reservation_id, body, t.base.clone())
+            .chunks_put(
+                &t.space,
+                &res.reservation_id,
+                body.into_vec(),
+                t.base.clone(),
+            )
             .await
         {
             Ok(r) => r,
@@ -237,6 +236,111 @@ async fn save_job(inner: &Inner, s: &SpaceId, job: &UploadJob) -> Result<(), Err
     Ok(())
 }
 
+// Bound the combined ciphertext held by outstanding requests to the old
+// single-request limit. Each group has its own reservation and retry state.
+const UPLOAD_WINDOW: usize = 4;
+const GROUP_BYTES: u64 = UPLOAD_REQUEST_MAX / UPLOAD_WINDOW as u64;
+
+/// Pair each group with the prefix that becomes durable once this group and
+/// all earlier groups are acknowledged. Do not reserve duplicate chunks twice,
+/// even when a duplicate is in a different group.
+struct Groups {
+    next: usize,
+    held: HashSet<ChunkId>,
+}
+
+impl Groups {
+    fn take(&mut self, chunks: &[JobChunk], limit: u64) -> Option<(usize, u64, Vec<ChunkId>)> {
+        if self.next >= chunks.len() {
+            return None;
+        }
+        let mut group = Vec::new();
+        let mut bytes = 0;
+        while let Some(&JobChunk(id, size)) = chunks.get(self.next) {
+            if !self.held.contains(&id) {
+                if !group.is_empty() && bytes + size > limit {
+                    break;
+                }
+                self.held.insert(id);
+                group.push(id);
+                bytes += size;
+            }
+            self.next += 1;
+        }
+        Some((self.next, bytes, group))
+    }
+}
+
+// Aim for acknowledgements every few seconds even with a slow uplink.
+// Use this request's effective share of the link, including contention with
+// the other requests. Preserve the minimum of one indivisible container.
+fn next_limit(bytes: u64, ms: u64) -> u64 {
+    (bytes.saturating_mul(4_000) / ms.max(1)).clamp(1 << 20, GROUP_BYTES)
+}
+
+async fn put_local_group(
+    inner: &Inner,
+    t: &Target,
+    locality: [u8; 32],
+    group: Vec<ChunkId>,
+) -> Result<(), Error> {
+    let mut owned = Vec::with_capacity(group.len());
+    for id in group {
+        owned.push((id, local_chunk(inner, &id).await?));
+    }
+    let items: Vec<_> = owned
+        .iter()
+        .map(|(id, b)| (*id, locality, b.as_slice()))
+        .collect();
+    put_group(inner, t, &items).await
+}
+
+async fn send_groups(
+    inner: &Inner,
+    owner: &SpaceId,
+    t: &Target,
+    job: &mut UploadJob,
+    mut groups: Groups,
+) -> Result<(), Error> {
+    let mut pending = FuturesOrdered::new();
+    let mut limit = if job.chunks[groups.next..].iter().map(|c| c.1).sum::<u64>() > GROUP_BYTES {
+        2 << 20
+    } else {
+        GROUP_BYTES
+    };
+    let mut failure = None;
+    let locality = job.locality;
+    loop {
+        while failure.is_none() && pending.len() < UPLOAD_WINDOW {
+            let Some((end, bytes, group)) = groups.take(&job.chunks, limit) else {
+                break;
+            };
+            pending.push_back(async move {
+                let started = inner.now_ms();
+                let result = put_local_group(inner, t, locality, group).await;
+                let elapsed = inner.now_ms().saturating_sub(started);
+                (end, result, next_limit(bytes, elapsed))
+            });
+        }
+        let Some((end, result, estimate)) = pending.next().await else {
+            break;
+        };
+        // On error, finish the in-flight requests so their reservations can
+        // close. A retry probes have() for anything beyond the durable prefix.
+        if failure.is_some() {
+            continue;
+        }
+        if let Err(err) = result {
+            failure = Some(err);
+        } else {
+            limit = estimate;
+            job.uploaded = end as u64;
+            failure = save_job(inner, owner, job).await.err();
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 /// C-10.2 for one job, resuming at `uploaded`; `uploaded` is persisted after each group and
 /// `edges_done` at the end. `missing_chunk` from the edges call resets `uploaded` and redoes
 /// have/upload (at most 3 times, C-17.4).
@@ -255,41 +359,8 @@ pub(crate) async fn upload_job(
         let start = (job.uploaded as usize).min(n);
         let ids: Vec<ChunkId> = job.chunks[start..].iter().map(|c| c.0).collect();
         let held = have(inner, t, &ids).await?;
-        let mut i = start;
-        while i < n {
-            // A group of not-held chunks, in order, at most UPLOAD_REQUEST_MAX bytes (at
-            // least one chunk).
-            let mut group = Vec::new();
-            let mut bytes = 0u64;
-            let mut j = i;
-            while j < n {
-                let c = job.chunks[j];
-                if held.contains(&c.0) {
-                    j += 1;
-                    continue;
-                }
-                if !group.is_empty() && bytes + c.1 > UPLOAD_REQUEST_MAX {
-                    break;
-                }
-                group.push(c.0);
-                bytes += c.1;
-                j += 1;
-            }
-            if !group.is_empty() {
-                let mut owned = Vec::with_capacity(group.len());
-                for id in group {
-                    owned.push((id, local_chunk(inner, &id).await?));
-                }
-                let items: Vec<(ChunkId, [u8; 32], &[u8])> = owned
-                    .iter()
-                    .map(|(id, b)| (*id, job.locality, b.as_slice()))
-                    .collect();
-                put_group(inner, t, &items).await?;
-            }
-            i = j;
-            job.uploaded = i as u64;
-            save_job(inner, owner, job).await?;
-        }
+        let plan = Groups { next: start, held };
+        send_groups(inner, owner, t, job, plan).await?;
         match register_edges(inner, t, &job.manifest_id, &job.edges, &job.edges_hash).await {
             Ok(()) => break,
             Err(Error::Server {
@@ -349,19 +420,79 @@ pub(crate) async fn pending_referenced_set(inner: &Inner) -> Result<HashSet<Chun
 
 /// C-10.2 step 4: cache acknowledged chunks if space permits. Release the pending
 /// copy only when no outstanding upload job still needs it.
-pub(crate) async fn pending_to_cache(inner: &Inner, chunks: &[ChunkId]) -> Result<(), Error> {
+pub(crate) async fn pending_to_cache(
+    inner: &Inner,
+    chunks: &[(ChunkId, bool)],
+) -> Result<(), Error> {
     if chunks.is_empty() {
         return Ok(());
     }
     let referenced = pending_referenced_set(inner).await?;
-    for c in chunks {
-        let Some(b) = inner.db.blob_get(BlobKind::Pending, &c.0).await? else {
-            continue;
-        };
-        crate::objects::cache::put_optional(inner, &c.0, &b).await?;
-        if !referenced.contains(c) {
-            inner.db.blob_delete(BlobKind::Pending, &c.0).await?;
+    let mut release = Vec::new();
+    for &(c, cache) in chunks {
+        if cache && let Some(b) = inner.db.blob_get(BlobKind::Pending, &c.0).await? {
+            crate::objects::cache::put_optional(inner, &c.0, &b).await?;
+        }
+        if !referenced.contains(&c) {
+            release.push(c.0);
         }
     }
+    inner
+        .db
+        .blob_delete_many(BlobKind::Pending, &release)
+        .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn groups(
+        chunks: &[JobChunk],
+        next: usize,
+        held: HashSet<ChunkId>,
+    ) -> Vec<(usize, Vec<ChunkId>)> {
+        let mut plan = Groups { next, held };
+        std::iter::from_fn(|| plan.take(chunks, GROUP_BYTES))
+            .map(|(end, _, ids)| (end, ids))
+            .collect()
+    }
+
+    #[test]
+    fn target_adapts_to_slow_links_and_always_makes_progress() {
+        assert_eq!(next_limit(2 << 20, 100), GROUP_BYTES);
+        assert_eq!(next_limit(2 << 20, 4_000), 2 << 20);
+        assert_eq!(next_limit(2 << 20, 40_000), 1 << 20);
+        let id = ChunkId([5; 32]);
+        let mut plan = Groups {
+            next: 0,
+            held: HashSet::new(),
+        };
+        let chunk = JobChunk(id, 4 << 20);
+        assert_eq!(
+            plan.take(&[chunk, chunk], 1 << 20),
+            Some((2, 4 << 20, vec![id]))
+        );
+    }
+
+    #[test]
+    fn plan_tracks_contiguous_prefix_including_held_and_repeated_chunks() {
+        let id = |i| ChunkId([i; 32]);
+        let chunks = [1, 2, 3, 4, 5, 2, 6, 1, 3].map(|i| JobChunk(id(i), GROUP_BYTES / 2));
+        let held = HashSet::from([id(1), id(5)]);
+        assert_eq!(
+            groups(&chunks, 0, held.clone()),
+            vec![(3, vec![id(2), id(3)]), (9, vec![id(4), id(6)])]
+        );
+        assert_eq!(
+            groups(&chunks, 3, held),
+            vec![(6, vec![id(4), id(2)]), (9, vec![id(6), id(3)])]
+        );
+        assert_eq!(
+            groups(&chunks, 7, HashSet::from([id(1), id(3)])),
+            vec![(9, vec![])]
+        );
+        assert!(groups(&chunks, 9, HashSet::new()).is_empty());
+    }
 }

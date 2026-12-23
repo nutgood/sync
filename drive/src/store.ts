@@ -282,6 +282,12 @@ export class Replica {
     return write(this.db, "blobs", s => s.delete(kind + ":" + id));
   }
 
+  deleteBlobs(kind: number, ids: string[]) {
+    return write(this.db, "blobs", s => {
+      for (const id of ids) s.delete(kind + ":" + id);
+    });
+  }
+
   async listBlobs(kind: number) {
     const prefix = kind + ":";
     const keys = await result(this.db.transaction("blobs").objectStore("blobs")

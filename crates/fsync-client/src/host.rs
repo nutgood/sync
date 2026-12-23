@@ -259,6 +259,14 @@ pub trait LocalStore {
     async fn blob_get(&self, kind: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError>;
     /// Deletes a blob (absent is not an error).
     async fn blob_delete(&self, kind: BlobKind, id: &[u8; 32]) -> Result<(), StoreError>;
+    /// Delete blobs no longer referenced by a durable write. A host can
+    /// amortize expensive transaction commits across this bounded set.
+    async fn blob_delete_many(&self, kind: BlobKind, ids: &[[u8; 32]]) -> Result<(), StoreError> {
+        for id in ids {
+            self.blob_delete(kind, id).await?;
+        }
+        Ok(())
+    }
     /// Every blob ID of a kind.
     async fn blob_list(&self, kind: BlobKind) -> Result<Vec<[u8; 32]>, StoreError>;
 }
@@ -385,6 +393,11 @@ pub(crate) trait DynStore {
         kind: BlobKind,
         id: &'a [u8; 32],
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+    fn blob_delete_many<'a>(
+        &'a self,
+        kind: BlobKind,
+        ids: &'a [[u8; 32]],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
     fn blob_list(&self, kind: BlobKind) -> LocalBoxFuture<'_, Result<Vec<[u8; 32]>, StoreError>>;
 }
 
@@ -429,6 +442,13 @@ impl<S: LocalStore> DynStore for S {
         id: &'a [u8; 32],
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(LocalStore::blob_delete(self, kind, id))
+    }
+    fn blob_delete_many<'a>(
+        &'a self,
+        kind: BlobKind,
+        ids: &'a [[u8; 32]],
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(LocalStore::blob_delete_many(self, kind, ids))
     }
     fn blob_list(&self, kind: BlobKind) -> LocalBoxFuture<'_, Result<Vec<[u8; 32]>, StoreError>> {
         Box::pin(LocalStore::blob_list(self, kind))

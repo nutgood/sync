@@ -133,3 +133,45 @@ test("an unavailable scanner worker falls back to the serial uploader",async({dr
     expect(saved.data.equals(data)).toBe(true);
   } finally { await peer.close(); }
 });
+
+test("an interrupted upload repairs a gap without losing later acknowledged chunks",async({drive,page,browser,context,browserName},info)=>{
+  test.skip(browserName !== "chromium","Interception of nested worker requests varies by engine.");
+  test.setTimeout(120_000);
+  await register(page,drive.setup,"marsh");
+  const peer=await browser.newPage();
+  const name="Sound archive.bin";
+  const file=info.outputPath(name);
+  const contents=randomBytes(24*1024*1024+11);
+  await writeFile(file,contents);
+  try {
+    await pair(page,peer,drive.origin,"marsh");
+    let requested=0, laterAccepted=false;
+    let release!:()=>void;
+    const accepted=new Promise<void>(resolve=>{release=resolve;});
+    await context.route("**/chunks?reservation=*",async route=>{
+      const position=++requested;
+      if(position===1){
+        // Force a real gap in the staged prefix. No later group may
+        // make the file visible until the first one has been repaired.
+        await accepted;
+        return route.abort("connectionreset");
+      }
+      if(position===2){
+        const response=await route.fetch();
+        laterAccepted=response.ok();
+        await route.fulfill({response});
+        release();
+        return;
+      }
+      return route.continue();
+    });
+    await field(page,"Select files to upload").setInputFiles(file);
+    await expect(open(page,name)).toBeVisible({timeout:30_000});
+    await expect.poll(()=>laterAccepted,{timeout:15_000}).toBe(true);
+    await expect(open(peer,name)).toBeVisible({timeout:50_000});
+    await context.unroute("**/chunks?reservation=*");
+    const saved=await bytes(peer,()=>action(peer,name,"Download"),60_000);
+    expect(saved.data.equals(contents)).toBe(true);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally { await peer.close(); }
+});

@@ -2,6 +2,7 @@
 //! check, range planning, chunk fetches (whole chunks or segment ranges) with verification,
 //! and the cache (C-10.6).
 
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesOrdered};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -240,48 +241,89 @@ pub(crate) async fn pin_object(
     Ok(())
 }
 
-/// Plans and fetches the pieces of `[start, end)` (C-10.4 steps 4–6).
-pub(crate) struct Reader {
+/// An ordered, bounded window of local lookups and HTTP requests. Only
+/// immutable data is prefetched. Authentication, output, pinning and all cache
+/// writes are performed in order, so cancellation never drops a cache update.
+const READ_WINDOW: usize = 4;
+
+struct Prepared {
+    group: Vec<ReadSpan>,
+    have: HashMap<ChunkId, Vec<u8>>,
+    plan: HashMap<ChunkId, Option<(u32, u32)>>,
+    fetched: HashMap<ChunkId, Vec<u8>>,
+}
+
+struct Source {
     s: SpaceId,
     base: Option<String>,
     opened: Opened,
+}
+
+pub(crate) struct Reader {
+    source: Rc<Source>,
     spans: VecDeque<ReadSpan>,
+    pending: FuturesOrdered<LocalBoxFuture<'static, Result<Prepared, Error>>>,
+    stream_bytes: u64,
 }
 
 impl Reader {
     pub(crate) fn new(s: SpaceId, base: Option<String>, opened: Opened, range: (u64, u64)) -> Self {
         let spans = plan_range(&opened.refs, range.0..range.1).into();
         Reader {
-            s,
-            base,
-            opened,
+            source: Rc::new(Source { s, base, opened }),
             spans,
+            pending: FuturesOrdered::new(),
+            stream_bytes: range.1.saturating_sub(range.0),
         }
     }
 
     /// Inline content (no data chunks).
     pub(crate) fn inline(&self) -> Option<&[u8]> {
-        match &self.opened.manifest.content {
+        match &self.source.opened.manifest.content {
             Content::Inline(b) => Some(b),
             _ => None,
         }
     }
 
     pub(crate) fn done(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.is_empty() && self.pending.is_empty()
     }
 
-    /// Whole chunks when the read needs more than half of the chunk, else its
-    /// `first..=last` segments (C-10.4 step 4 as amended by Implementation note e2e-1: a
-    /// small range inside a large chunk fetches segments only, C-20.3 E-10).
-    fn whole(&self, sp: &ReadSpan) -> bool {
-        let len = u64::from(self.opened.refs[sp.chunk].len);
-        u64::from(sp.take) * 2 > len
+    fn take_group(&mut self, limit: u64) -> Vec<ReadSpan> {
+        let mut group = Vec::new();
+        let mut bytes = 0u64;
+        while let Some(sp) = self.spans.front() {
+            let r = &self.source.opened.refs[sp.chunk];
+            let cost = fsync_chunk::container::container_len(u64::from(r.len));
+            if !group.is_empty() && bytes + cost > limit {
+                break;
+            }
+            bytes += cost;
+            group.push(*sp);
+            self.spans.pop_front();
+        }
+        group
     }
 
-    /// The next group of spans (at most `READ_GROUP_MAX` fetched), opened and verified, in
-    /// order. A container is dropped as soon as the last span of the group that uses it is
-    /// opened, so the group's ciphertext is not held until its end.
+    /// Streams may own futures between calls. A dedicated pin or copy instead
+    /// borrows the host, and consumes one group at a time.
+    async fn next_stream_group(&mut self, inner: &Rc<Inner>) -> Result<Vec<Vec<u8>>, Error> {
+        let limit = READ_GROUP_MAX.min(crate::config::UPLOAD_REQUEST_MAX / READ_WINDOW as u64);
+        while !self.spans.is_empty() && self.pending.len() < READ_WINDOW {
+            let group = self.take_group(limit);
+            let source = self.source.clone();
+            let host = inner.clone();
+            self.pending
+                .push_back(async move { source.prepare(&host, group, false).await }.boxed_local());
+        }
+        let prepared = self.pending.next().await.ok_or(Error::NotFound)??;
+        // A sequential transfer larger than the entire opportunistic cache
+        // would evict every small file and its own first chunks. Explicit pins
+        // and bounded previews retain their normal caching policy.
+        let cache = self.stream_bytes <= inner.config.policy.cache_limit_bytes;
+        self.source.open(inner, prepared, None, cache).await
+    }
+
     pub(crate) async fn next_group(&mut self, inner: &Inner) -> Result<Vec<Vec<u8>>, Error> {
         self.next_group_with(inner, None).await
     }
@@ -291,18 +333,26 @@ impl Reader {
         inner: &Inner,
         pin: Option<&crate::pins::Sink<'_>>,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let mut group = Vec::new();
-        let mut bytes = 0u64;
-        while let Some(sp) = self.spans.front() {
-            let r = &self.opened.refs[sp.chunk];
-            let cost = fsync_chunk::container::container_len(u64::from(r.len));
-            if !group.is_empty() && bytes + cost > READ_GROUP_MAX {
-                break;
-            }
-            bytes += cost;
-            group.push(*sp);
-            self.spans.pop_front();
-        }
+        let group = self.take_group(READ_GROUP_MAX);
+        let prepared = self.source.prepare(inner, group, pin.is_some()).await?;
+        self.source.open(inner, prepared, pin, true).await
+    }
+}
+
+impl Source {
+    /// Whole chunks when the read needs more than half of the chunk, else its
+    /// first through last segments (C-10.4, C-20.3 E-10).
+    fn whole(&self, sp: &ReadSpan) -> bool {
+        let len = u64::from(self.opened.refs[sp.chunk].len);
+        u64::from(sp.take) * 2 > len
+    }
+
+    async fn prepare(
+        &self,
+        inner: &Inner,
+        group: Vec<ReadSpan>,
+        pin: bool,
+    ) -> Result<Prepared, Error> {
         // Local whole chunks first; the rest in one request, one entry per distinct chunk
         // (repeated content can reference the same chunk from several spans). A chunk is
         // fetched as segments only when every span of it wants the same segment range.
@@ -320,7 +370,7 @@ impl Reader {
                 }
                 order.push(sp.id);
             }
-            let want = if pin.is_some() || self.whole(sp) {
+            let want = if pin || self.whole(sp) {
                 None
             } else {
                 Some((sp.first_segment, sp.last_segment))
@@ -346,7 +396,7 @@ impl Reader {
                 }
             })
             .collect();
-        let mut fetched = if req.is_empty() {
+        let fetched = if req.is_empty() {
             HashMap::new()
         } else {
             fetch(
@@ -358,6 +408,27 @@ impl Reader {
             )
             .await?
         };
+        Ok(Prepared {
+            group,
+            have,
+            plan,
+            fetched,
+        })
+    }
+
+    async fn open(
+        &self,
+        inner: &Inner,
+        prepared: Prepared,
+        pin: Option<&crate::pins::Sink<'_>>,
+        cache: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let Prepared {
+            group,
+            mut have,
+            plan,
+            mut fetched,
+        } = prepared;
         // Segment ranges opened once per chunk.
         let mut segs: HashMap<ChunkId, Vec<u8>> = HashMap::new();
         let mut uses: HashMap<ChunkId, usize> = HashMap::new();
@@ -403,7 +474,9 @@ impl Reader {
                 if let Some(sink) = pin {
                     sink.keep(inner, sp.id, &b).await?;
                 } else {
-                    crate::objects::cache::put_verified_read(inner, &sp.id.0, &b).await?;
+                    if cache {
+                        crate::objects::cache::put_verified_read(inner, &sp.id.0, &b).await?;
+                    }
                     out.push(slice(&plain, x, y)?);
                 }
                 have.insert(sp.id, b);
@@ -514,11 +587,12 @@ impl StreamState {
                 self.done = true;
                 return None;
             }
-            match r.next_group(&inner).await {
+            match r.next_stream_group(&inner).await {
                 Ok(pieces) => self
                     .ready
                     .extend(pieces.into_iter().filter(|p| !p.is_empty())),
                 Err(e) => {
+                    self.reader = None;
                     self.done = true;
                     return Some(Err(e));
                 }

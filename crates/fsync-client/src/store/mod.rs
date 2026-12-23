@@ -1169,6 +1169,17 @@ impl Db {
         self.store.blob_delete(k, id).await
     }
 
+    pub(crate) async fn blob_delete_many(
+        &self,
+        k: BlobKind,
+        ids: &[[u8; 32]],
+    ) -> Result<(), StoreError> {
+        for group in ids.chunks(256) {
+            self.store.blob_delete_many(k, group).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn blob_list(&self, k: BlobKind) -> Result<Vec<[u8; 32]>, StoreError> {
         self.store.blob_list(k).await
     }

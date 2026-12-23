@@ -178,8 +178,11 @@ async function http(method: string, url: string, headers: [string, string][], bo
   try {
     const target = validate(url);
     activity = meter.request(target, method, body.length);
+    // Blob-backed PUTs let the browser stream from its own backing store.
+    // Reuse the same body if a safe setup request needs a replay.
+    const payload = method === "PUT" && body.length >= 256*1024 ? new Blob([body]) : body;
     const sendRequest = () => fetch(target, {
-      method, headers, body: body.length ? body : undefined,
+      method, headers, body: body.length ? payload : undefined,
       ...directRequest, signal: controller.signal, cache: "no-store",
     });
     // A network switch can interrupt setup between consuming the invite
@@ -195,6 +198,13 @@ async function http(method: string, url: string, headers: [string, string][], bo
       return sendRequest();
     });
     // Reject unbounded responses before copying them into 32-bit WASM memory.
+    const limit = 64 * 1024 * 1024;
+    const hint = Number(res.headers.get("content-length"));
+    // A read response normally has a known length. Avoid holding a second
+    // copy of a whole group. Encoded bodies and proxies can report a different
+    // length, so the cap is always enforced on the actual bytes read.
+    let direct = Number.isSafeInteger(hint) && hint > 0 && hint <= 10*1024*1024 ?
+      new Uint8Array(hint) : undefined;
     const chunks: Bytes[] = [];
     let size = 0;
     const reader = res.body?.getReader();
@@ -203,15 +213,23 @@ async function http(method: string, url: string, headers: [string, string][], bo
         const chunk = await reader.read();
         if (chunk.done) break;
         size += chunk.value.byteLength;
-        if (size > 64 * 1024 * 1024) {
+        if (size > limit) {
           await reader.cancel();
           throw new Error("Response exceeded the browser limit.");
         }
         if (res.ok) activity?.received(chunk.value.byteLength);
-        chunks.push(chunk.value);
+        const offset = size - chunk.value.byteLength;
+        if (direct && size <= direct.length) direct.set(chunk.value,offset);
+        else {
+          if (direct) {
+            chunks.push(direct.subarray(0,offset));
+            direct = undefined;
+          }
+          chunks.push(chunk.value);
+        }
       }
     }
-    const bytes = new Uint8Array(size);
+    const bytes = direct ? direct.subarray(0,size) : new Uint8Array(size);
     let at = 0;
     for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
     if (res.ok) meter.contacted();
@@ -324,6 +342,7 @@ const host = {
   commit: (ops: Parameters<Replica["commit"]>[0]) => store().ordered(() => store().commit(ops)),
   blobPut: (kind: number, id: string, data: Bytes) => store().putBlob(kind, id, data),
   blobGet: (kind: number, id: string) => store().getBlob(kind, id),
+  blobDeleteMany: (kind: number, ids: string[]) => store().deleteBlobs(kind,ids),
   blobDelete: (kind: number, id: string) => store().deleteBlob(kind, id),
   blobList: (kind: number) => store().listBlobs(kind),
   async scanBlock(...args: Parameters<Scans["read"]>) {

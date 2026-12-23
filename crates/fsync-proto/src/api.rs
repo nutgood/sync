@@ -200,12 +200,19 @@ pub struct ChunkUpload {
     pub ciphertext: Bytes,
 }
 
+impl ChunkUpload {
+    /// Append a borrowed container directly to a sequence without cloning it.
+    pub fn encode_borrowed(e: &mut Encoder, id: ChunkId, locality: Hash32, ciphertext: &[u8]) {
+        e.array(3);
+        id.encode(e);
+        locality.encode(e);
+        e.bytes(ciphertext);
+    }
+}
+
 impl Encode for ChunkUpload {
     fn encode(&self, e: &mut Encoder) {
-        e.array(3);
-        self.chunk_id.encode(e);
-        self.locality.encode(e);
-        self.ciphertext.encode(e);
+        Self::encode_borrowed(e, self.chunk_id, self.locality, &self.ciphertext.0);
     }
 }
 

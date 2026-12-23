@@ -100,6 +100,13 @@ impl Encoder {
         Encoder { buf: Vec::new() }
     }
 
+    /// Preallocate space for a known-size message or sequence.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Encoder {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
     fn head(&mut self, major: u8, v: u64) {
         let m = major << 5;
         if v < 24 {

@@ -577,6 +577,11 @@ pub(crate) async fn chunk_source(
         PutSource::Bytes(b) => sink.write(&b).await?,
         #[cfg(target_arch = "wasm32")]
         PutSource::Scanned(mut source) => {
+            use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+            // Keep the scanner and writer busy during WebCrypto and IndexedDB
+            // writes. No manifest or local intent can be committed until all
+            // Pending writes are durable. Each slot owns at most one container.
+            let mut writes = FuturesUnordered::new();
             let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
             loop {
                 let block = source.next_block(first.take().as_deref()).await?;
@@ -588,10 +593,30 @@ pub(crate) async fn chunk_source(
                         .w
                         .write_scanned(&block.bytes, &cuts)
                         .map_err(chunk_err)?;
-                    put_sealed(inner, &mut sink.lens, sealed).await?;
+                    for chunk in sealed {
+                        sink.lens.insert(chunk.id, chunk.container.len() as u64);
+                        writes.push(async move {
+                            inner
+                                .db
+                                .blob_put(BlobKind::Pending, &chunk.id.0, &chunk.container)
+                                .await
+                        });
+                        // Poll immediately to start the async host operation.
+                        while let Some(Some(r)) = writes.next().now_or_never() {
+                            r?;
+                        }
+                        if writes.len() >= 4
+                            && let Some(r) = writes.next().await
+                        {
+                            r?;
+                        }
+                    }
                 } else {
                     sink.write(&block.bytes).await?;
                 }
+            }
+            while let Some(r) = writes.next().await {
+                r?;
             }
         }
         PutSource::Reader(mut r) => {

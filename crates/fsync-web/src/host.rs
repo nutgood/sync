@@ -140,6 +140,9 @@ impl Transport for Browser {
             req.timeout_ms as f64,
             &controller
         ];
+        // Uint8Array owns its copy. Free the transport copy before waiting
+        // for a slow response, while the session keeps its own retry body.
+        drop(req.body);
         let mut in_flight = InFlight(Some(controller));
         let reply = call("http", args).await;
         in_flight.0 = None;
@@ -249,6 +252,16 @@ impl LocalStore for Browser {
     }
     async fn blob_delete(&self, k: BlobKind, id: &[u8; 32]) -> Result<(), StoreError> {
         call("blobDelete", args![k as u8, hex::encode(id)])
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+    async fn blob_delete_many(&self, k: BlobKind, ids: &[[u8; 32]]) -> Result<(), StoreError> {
+        let keys = Array::new();
+        for id in ids {
+            keys.push(&hex::encode(id).into());
+        }
+        call("blobDeleteMany", args![k as u8, keys])
             .await
             .map_err(storage)?;
         Ok(())
