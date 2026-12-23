@@ -872,3 +872,98 @@ async fn account_reset_schedules_every_page_then_purges_only_the_reset_owners_sp
     })
     .await;
 }
+
+#[tokio::test]
+async fn unreadable_deadlines_leave_one_retry_without_stalling_other_work() {
+    use fsync_server::{Worker, store::Table};
+    let h = H::start().await;
+    let (a, s, space) = setup(&h).await;
+    let (m, _) = manifest(&h, &s, space, 1).await;
+    reserve(&h, &s, &space, 1_000).await;
+    h.post_json(
+        "/v1/me/reset",
+        &json!({"id_token":h.srv.issue_id_token("owner@example.com")}),
+    )
+    .await
+    .ok();
+    // A malformed entry sorts first on each queue. The unrelated lease
+    // behind the broken session must still expire during housekeeping.
+    let bad = [
+        (Table::Due, Table::Account.id()),
+        (Table::Due, Table::Space.id()),
+        (Table::Due, Table::Session.id()),
+        (Table::ReservationExpiry, 0),
+        (Table::MstatePending, 0),
+    ];
+    let now = h.now_ms();
+    w(&h, move |tx| {
+        for (table, key) in bad {
+            tx.put(table, &[key], &[])?;
+        }
+        tables::lease::T.put(
+            tx,
+            &space,
+            &tables::LeaseRow {
+                lease_id: "held".into(),
+                account_id: a.id,
+                device_id: [8; 16],
+                expires_ms: now,
+            },
+        )?;
+        Ok(())
+    })
+    .await;
+    h.advance_secs(7 * DAY_S + 1);
+    for worker in [
+        Worker::Reservations,
+        Worker::PendingManifests,
+        Worker::Housekeeping,
+        Worker::Resets,
+    ] {
+        assert!(h.srv.workers.run(worker).await.is_err(), "{worker:?}");
+    }
+    assert_eq!(
+        counter(
+            &h,
+            tables::acct_reserved::T,
+            tables::acct_reserved::key(&a.id)
+        )
+        .await,
+        0
+    );
+    r(&h, move |tx| {
+        assert_eq!(
+            tables::account::T.get(tx, &a.id)?.unwrap().status,
+            tables::AccountStatus::Reset
+        );
+        assert!(!tables::lease::T.exists(tx, &space)?);
+        assert_eq!(
+            tx.scan(
+                Table::MstatePending,
+                fsync_server::KeyRange::all(),
+                2,
+                fsync_server::Dir::Asc
+            )?
+            .len(),
+            1
+        );
+        Ok(())
+    })
+    .await;
+    h.srv.workers.run(Worker::ManifestDrops).await.unwrap();
+    assert!(!mstate_exists(&h, a.id, m).await);
+    h.advance_secs(30 * DAY_S + 1);
+    assert!(h.srv.workers.run(Worker::Resets).await.is_err());
+    h.advance_secs(30 * DAY_S + 1);
+    assert!(h.srv.workers.run(Worker::Purge).await.is_err());
+    w(&h, move |tx| {
+        assert!(!tables::space::T.exists(tx, &space)?);
+        for (table, key) in bad {
+            assert!(tx.get(table, &[key])?.is_some());
+            tx.delete(table, &[key])?;
+        }
+        Ok(())
+    })
+    .await;
+    h.srv.workers.run_all_once().await.unwrap();
+}

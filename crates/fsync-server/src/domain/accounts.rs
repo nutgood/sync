@@ -1082,49 +1082,45 @@ pub async fn run_resets(state: &AppState) -> ApiResult<u64> {
     use crate::store::{Table, deadlines};
     let accounts = tables::account::T;
     deadlines::backfill(&state.meta, accounts).await?;
-    let mut done = 0;
     let now = state.now_ms();
-    loop {
-        let entries = deadlines::page(&state.meta, Table::Account, now).await?;
-        if entries.is_empty() {
-            return Ok(done);
+    deadlines::visit(&state.meta, accounts, now, |entry| async move {
+        let mut done = 0;
+        let account = tables::account::decode_key(&entry.row)?.account_id;
+        let st = state.clone();
+        let index = entry.index.clone();
+        let (reset, delete_spaces) = state
+            .write_effects(move |tx| {
+                let row = accounts
+                    .get(tx, &entry.row)?
+                    .filter(|row| accounts.due(row) == Some(entry.deadline));
+                if row
+                    .as_ref()
+                    .is_some_and(|row| row.status == AccountStatus::Reset)
+                {
+                    // The multi-transaction deletion must finish before
+                    // removing this entry. A stopped worker resumes here.
+                    return Ok::<_, ApiError>(((false, true), vec![]));
+                }
+                tx.delete(Table::Due, &index)?;
+                if row.is_none() {
+                    return Ok(((false, false), vec![]));
+                }
+                // Changing status schedules the second deadline atomically.
+                let effects = apply_reset(&st.chains, tx, &account, now)?;
+                Ok(((effects.is_some(), false), effects.unwrap_or_default()))
+            })
+            .await?;
+        done += u64::from(reset);
+        if delete_spaces {
+            done += delete_owned_spaces(state, account).await?;
+            run_write(state.meta.clone(), move |tx| {
+                tx.delete(Table::Due, &entry.index)
+            })
+            .await?;
         }
-        for entry in entries {
-            let account = tables::account::decode_key(&entry.row)?.account_id;
-            let st = state.clone();
-            let index = entry.index.clone();
-            let (reset, delete_spaces) = state
-                .write_effects(move |tx| {
-                    let row = accounts
-                        .get(tx, &entry.row)?
-                        .filter(|row| accounts.due(row) == Some(entry.deadline));
-                    if row
-                        .as_ref()
-                        .is_some_and(|row| row.status == AccountStatus::Reset)
-                    {
-                        // The multi-transaction deletion must finish before
-                        // removing this entry. A stopped worker resumes here.
-                        return Ok::<_, ApiError>(((false, true), vec![]));
-                    }
-                    tx.delete(Table::Due, &index)?;
-                    if row.is_none() {
-                        return Ok(((false, false), vec![]));
-                    }
-                    // Changing status schedules the second deadline atomically.
-                    let effects = apply_reset(&st.chains, tx, &account, now)?;
-                    Ok(((effects.is_some(), false), effects.unwrap_or_default()))
-                })
-                .await?;
-            done += u64::from(reset);
-            if delete_spaces {
-                done += delete_owned_spaces(state, account).await?;
-                run_write(state.meta.clone(), move |tx| {
-                    tx.delete(Table::Due, &entry.index)
-                })
-                .await?;
-            }
-        }
-    }
+        Ok(done)
+    })
+    .await
 }
 
 /// Marks every active space owned by a reset account deleted (with its descendants),

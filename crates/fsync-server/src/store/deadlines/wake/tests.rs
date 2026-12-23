@@ -21,7 +21,7 @@ async fn write(
 
 /// Every record of the index in order.
 async fn index(db: &Arc<dyn MetaStore>) -> Vec<(Ms, u8)> {
-    page_after(db, Q.table(), Ms::MAX - 1, None)
+    super::super::page(db, Q.table(), Ms::MAX - 1)
         .await
         .unwrap()
         .into_iter()
@@ -133,7 +133,9 @@ async fn failures_are_deferred_with_backoff_and_do_not_stop_the_rest() {
     assert_eq!(run(10).await.unwrap(), 5);
     assert_eq!(seen.lock().unwrap().len(), total as usize);
     let left = |db: Arc<dyn MetaStore>| async move {
-        let page = page_after(&db, Q.table(), Ms::MAX - 1, None).await.unwrap();
+        let page = super::super::page(&db, Q.table(), Ms::MAX - 1)
+            .await
+            .unwrap();
         page.iter()
             .map(|d| (d.deadline, d.row[15]))
             .collect::<Vec<_>>()
@@ -295,4 +297,38 @@ async fn reconciling_writes_only_missing_or_late_slots() {
     .unwrap();
     let expect = [(90, 1), (100, 2), (100, 5), (100, 7), (200, 3), (200, 4)];
     assert_eq!(index(&db).await, expect);
+}
+
+#[tokio::test]
+async fn unreadable_due_key_does_not_hide_work() {
+    let (_dir, db) = open();
+    let bad = [Q.table().id()];
+    write(&db, move |tx| {
+        tx.put(Table::Due, &bad, &[])?;
+        touch(tx, Q, &[9; 16], 10)
+    })
+    .await;
+    let failures = drain(
+        &db,
+        Q,
+        10,
+        || 10,
+        |task| {
+            let db = db.clone();
+            async move {
+                run_write(db, move |tx| settle(tx, Q, &task.row, None)).await?;
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(failures, 1);
+    assert_eq!(at(&db, 9).await, None);
+    assert!(
+        run_read(db, move |tx| tx.get(Table::Due, &bad))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

@@ -15,7 +15,7 @@
 //! rewrite the index. A worker settles the slot in a transaction which
 //! proves that nothing changed since its evaluation. Failures move the slot
 //! back, which keeps one bad space from holding up those behind it.
-use super::{key, page_after};
+use super::{Due, Pass, key};
 use crate::store::{
     Dir, KeyRange, KeyReader, MetaStore, ReadTx, StoreError, Table, WriteTx, run_read, run_write,
 };
@@ -38,8 +38,7 @@ const RETRY_MAX: Ms = DAY / 4;
 /// Rows per sweep page, and the bytes decoded at once.
 const SWEEP: usize = 2_048;
 const SWEEP_BYTES: usize = 16 << 20;
-/// Slots created per transaction. Each touches up to three keys. Stay well
-/// below the point where PostgreSQL locks a whole logical table.
+/// Slots created per transaction. Each touches up to three keys.
 const GROUP: usize = 8;
 /// Candidate spaces checked per snapshot.
 const PROBE: usize = 64;
@@ -247,7 +246,8 @@ impl Task {
 /// Always moves forward in the index. A space that is due again right away
 /// waits for the next run once the clock has passed `cutoff`, so constant
 /// writes cannot keep a run from ending. Returns how many evaluations
-/// failed. Those have been deferred. An error means the run stopped early.
+/// failed, including unreadable keys retained for repair. An error means
+/// the run stopped early.
 pub async fn drain<F>(
     db: &Arc<dyn MetaStore>,
     queue: Queue,
@@ -258,14 +258,26 @@ pub async fn drain<F>(
 where
     F: Future<Output = Result<(), ApiError>>,
 {
-    let mut after: Option<Vec<u8>> = None;
+    let mut pass = Pass::due(queue.table(), cutoff);
     let (mut failed, mut streak) = (0u64, 0u32);
-    loop {
-        let page = page_after(db, queue.table(), cutoff, after.take()).await?;
-        let Some(last) = page.last() else {
-            return Ok(failed);
-        };
-        after = Some(last.index.clone());
+    while !pass.finished {
+        let mut page = Vec::new();
+        for k in pass.next(db).await? {
+            match Due::decode(k) {
+                Ok(entry) => page.push(entry),
+                Err(error) => {
+                    // Keep unreadable keys for repair, never drop the rest
+                    // of the page or prevent later spaces being evaluated.
+                    failed += 1;
+                    if failed <= LOGGED {
+                        tracing::warn!(?queue, %error, "unreadable maintenance key");
+                    }
+                }
+            }
+        }
+        if page.is_empty() {
+            continue;
+        }
         // Confirm the whole page in one snapshot. Entries left by a race or
         // a damaged slot are removed together and cost no evaluation.
         let (tasks, stale) = run_read(db.clone(), move |tx| {
@@ -333,6 +345,7 @@ where
             }
         }
     }
+    Ok(failed)
 }
 
 /// Compare candidate spaces with their slots and make those due whose slot is

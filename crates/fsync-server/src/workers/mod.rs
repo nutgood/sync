@@ -199,26 +199,52 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
     let mut total = 0u64;
     let now = state.now_ms();
     let db = &state.meta;
-    total += expire(db, tables::session::T, now, |tx, k, s| {
-        let th = tables::session::decode_key(k)?.token_hash;
-        tables::session_by_device::T.delete(
-            tx,
-            &tables::session_by_device::key(&s.account_id, &s.device_id, &th),
-        )
-    })
-    .await?;
-    total += expire(db, tables::pending_session::T, now, |_, _, _| Ok(())).await?;
-    total += expire(db, tables::enrollment::T, now, |tx, k, e| {
-        let id = tables::enrollment::decode_key(k)?.enrollment_id;
-        tables::enrollment_by_account::T
-            .delete(tx, &tables::enrollment_by_account::key(&e.account_id, &id))
-    })
-    .await?;
-    total += expire(db, tables::lease::T, now, |_, _, _| Ok(())).await?;
-    total += crate::idempotency::sweep(db, now).await?;
-    total += state.limits().sweep().await?;
+    // One damaged queue must not prevent other deadlines from firing.
+    let mut failure = None;
+    let mut record = |result: Result<u64, ApiError>| match result {
+        Ok(n) => total += n,
+        Err(e) => {
+            failure.get_or_insert(e);
+        }
+    };
+    record(
+        expire(db, tables::session::T, now, |tx, k, s| {
+            let th = tables::session::decode_key(k)?.token_hash;
+            tables::session_by_device::T.delete(
+                tx,
+                &tables::session_by_device::key(&s.account_id, &s.device_id, &th),
+            )
+        })
+        .await
+        .map_err(ApiError::from),
+    );
+    record(
+        expire(db, tables::pending_session::T, now, |_, _, _| Ok(()))
+            .await
+            .map_err(ApiError::from),
+    );
+    record(
+        expire(db, tables::enrollment::T, now, |tx, k, e| {
+            let id = tables::enrollment::decode_key(k)?.enrollment_id;
+            tables::enrollment_by_account::T
+                .delete(tx, &tables::enrollment_by_account::key(&e.account_id, &id))
+        })
+        .await
+        .map_err(ApiError::from),
+    );
+    record(
+        expire(db, tables::lease::T, now, |_, _, _| Ok(()))
+            .await
+            .map_err(ApiError::from),
+    );
+    record(
+        crate::idempotency::sweep(db, now)
+            .await
+            .map_err(ApiError::from),
+    );
+    record(state.limits().sweep().await);
     state.hub.sweep();
-    Ok(total)
+    failure.map_or(Ok(total), Err)
 }
 
 /// `true` when `at + ttl <= now` (shared expiry rule).

@@ -437,27 +437,19 @@ pub async fn run(state: &AppState) -> Result<u64, ApiError> {
     deadlines::backfill(&state.meta, tables::space::T).await?;
     build_indexes(&state.meta).await?;
     let now = state.now_ms();
-    let mut purged = 0;
-    loop {
-        let entries = deadlines::page(&state.meta, Table::Space, now).await?;
-        if entries.is_empty() {
-            break;
+    deadlines::visit(&state.meta, tables::space::T, now, |entry| async move {
+        let s = tables::space::decode_key(&entry.row)?.space_id;
+        let changed = purge_matching(state, s, Some(entry.deadline)).await? > 0;
+        if changed {
+            state.kicks.kick(crate::workers::Worker::ManifestDrops);
         }
-        for entry in entries {
-            let s = tables::space::decode_key(&entry.row)?.space_id;
-            if purge_matching(state, s, Some(entry.deadline)).await? > 0 {
-                purged += 1;
-            }
-            run_write(state.meta.clone(), move |tx| {
-                tx.delete(Table::Due, &entry.index)
-            })
-            .await?;
-        }
-    }
-    if purged > 0 {
-        state.kicks.kick(crate::workers::Worker::ManifestDrops);
-    }
-    Ok(purged)
+        run_write(state.meta.clone(), move |tx| {
+            tx.delete(Table::Due, &entry.index)
+        })
+        .await?;
+        Ok(u64::from(changed))
+    })
+    .await
 }
 
 #[cfg(test)]

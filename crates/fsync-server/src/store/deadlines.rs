@@ -7,6 +7,7 @@ use super::{
 };
 use crate::Ms;
 use serde::{Serialize, de::DeserializeOwned};
+use std::ops::Bound;
 use std::sync::Arc;
 
 pub(crate) mod wake;
@@ -28,10 +29,188 @@ pub fn schedule(
     tx.put(Table::Due, &key(table, row, at), &[])
 }
 
+#[derive(Clone)]
 pub struct Due {
     pub index: Vec<u8>,
     pub row: Vec<u8>,
     pub deadline: Ms,
+}
+
+impl Due {
+    fn decode(index: Vec<u8>) -> Result<Self, StoreError> {
+        let mut reader = KeyReader::new(Table::Due, index.get(1..).unwrap_or_default());
+        let deadline = reader.ms()?;
+        let row = reader.rest().to_vec();
+        Ok(Self {
+            index,
+            row,
+            deadline,
+        })
+    }
+
+    /// Check the current deadline in the acting transaction. A zero hint
+    /// can also represent an unreadable primary row found during backfill.
+    /// After repair, schedule its real deadline before deleting that hint.
+    fn matches<V: Serialize + DeserializeOwned>(
+        &self,
+        tx: &mut dyn WriteTx,
+        t: MapTable<V>,
+    ) -> Result<Option<V>, StoreError> {
+        let current = t.get(tx, &self.row)?;
+        let due = current.as_ref().and_then(|r| t.due(r));
+        if due == Some(self.deadline) {
+            return Ok(current);
+        }
+        if self.deadline == 0
+            && let Some(at) = due
+        {
+            schedule(tx, t.table, &self.row, at)?;
+        }
+        Ok(None)
+    }
+}
+
+/// A fixed upper bound and an exclusive lower bound. Always advance past
+/// deferred work. Never delete an unreadable key to make progress.
+struct Pass {
+    table: Table,
+    start: Bound<Vec<u8>>,
+    end: Vec<u8>,
+    finished: bool,
+}
+
+impl Pass {
+    fn due(table: Table, now: Ms) -> Self {
+        Self {
+            table: Table::Due,
+            start: Bound::Included(vec![table.id()]),
+            end: key(table, &[], now.saturating_add(1)),
+            finished: false,
+        }
+    }
+    async fn next(&mut self, db: &Arc<dyn MetaStore>) -> Result<Vec<Vec<u8>>, StoreError> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        let start = std::mem::replace(&mut self.start, Bound::Unbounded);
+        let end = self.end.clone();
+        let table = self.table;
+        let keys = run_read(db.clone(), move |tx| {
+            let lower = start.as_ref().map(Vec::as_slice);
+            let range = KeyRange::new(lower, Bound::Excluded(&end));
+            Ok::<_, StoreError>(
+                tx.scan(table, range, PAGE, Dir::Asc)?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await?;
+        self.finished = keys.len() < PAGE;
+        if let Some(last) = keys.last() {
+            self.start = Bound::Excluded(last.clone());
+        }
+        Ok(keys)
+    }
+
+    async fn batches(
+        mut self,
+        db: &Arc<dyn MetaStore>,
+        size: usize,
+        act: impl Fn(&mut dyn WriteTx, &[Vec<u8>]) -> Result<u64, StoreError> + Send + Copy + 'static,
+    ) -> Result<u64, StoreError> {
+        let mut count = 0;
+        let mut failed = None;
+        let mut consecutive = 0;
+        while !self.finished {
+            let page = self.next(db).await?;
+            for batch in page.chunks(size) {
+                let mut pending = vec![batch];
+                while let Some(keys) = pending.pop() {
+                    let group = keys.to_vec();
+                    match run_write(db.clone(), move |tx| act(tx, &group)).await {
+                        Ok(n) => {
+                            count += n;
+                            consecutive = 0;
+                        }
+                        Err(StoreError::Corrupt { .. } | StoreError::Conflict)
+                            if keys.len() > 1 =>
+                        {
+                            // Isolate one bad item. Do not retry the offending
+                            // row once per level of a binary split on conflict.
+                            pending.extend(keys.rchunks(1));
+                        }
+                        Err(error @ (StoreError::Corrupt { .. } | StoreError::Conflict)) => {
+                            if matches!(error, StoreError::Conflict) {
+                                consecutive += 1;
+                                if consecutive >= 8 {
+                                    return Err(error);
+                                }
+                            }
+                            failed.get_or_insert(error);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(count), Err)
+    }
+}
+
+/// Multi-transaction work (account reset and space purge) must do its own
+/// final deadline check. Failures retain their index entry for the next
+/// pass, without preventing progress on the following pages.
+pub(crate) async fn visit<V, F>(
+    db: &Arc<dyn MetaStore>,
+    t: MapTable<V>,
+    now: Ms,
+    act: impl Fn(Due) -> F,
+) -> Result<u64, crate::ApiError>
+where
+    V: Serialize + DeserializeOwned + 'static,
+    F: Future<Output = Result<u64, crate::ApiError>>,
+{
+    let mut pass = Pass::due(t.table, now);
+    let mut count = 0;
+    let mut failed = None;
+    let mut streak = 0;
+    while !pass.finished {
+        for key in pass.next(db).await? {
+            let work = async {
+                let e = Due::decode(key)?;
+                if e.deadline == 0 {
+                    let probe = e.clone();
+                    let valid = run_write(db.clone(), move |tx| {
+                        if probe.matches(tx, t)?.is_some() {
+                            return Ok::<_, StoreError>(true);
+                        }
+                        tx.delete(Table::Due, &probe.index)?;
+                        Ok(false)
+                    })
+                    .await?;
+                    if !valid {
+                        return Ok(0);
+                    }
+                }
+                act(e).await
+            };
+            match work.await {
+                Ok(n) => {
+                    count += n;
+                    streak = 0;
+                }
+                Err(error) => {
+                    streak += 1;
+                    if streak >= 32 {
+                        return Err(error);
+                    }
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+    }
+    failed.map_or(Ok(count), Err)
 }
 
 /// Store the last covered source key. A concurrent backfill may already
@@ -69,7 +248,7 @@ where
                 Some([]) => return Ok::<_, StoreError>(None),
                 Some(k) => KeyRange::after(k),
             };
-            let page = t.scan(tx, range, PAGE, Dir::Asc)?;
+            let page = tx.scan(t.table, range, PAGE, Dir::Asc)?;
             let next = if page.len() == PAGE {
                 page.last().unwrap().0.clone()
             } else {
@@ -77,7 +256,16 @@ where
             };
             let entries = page
                 .into_iter()
-                .filter_map(|(k, v)| t.due(&v).map(|at| key(t.table, &k, at)))
+                .filter_map(|(k, v)| {
+                    // Schedule undecodable old rows immediately. The expiry
+                    // transaction keeps reporting and retaining those hints
+                    // until the operator repairs the row.
+                    let at = match super::tables::decode_row(t.table, &v) {
+                        Ok(row) => t.due(&row),
+                        Err(_) => Some(0),
+                    };
+                    at.map(|at| key(t.table, &k, at))
+                })
                 .collect::<Vec<_>>();
             Ok(Some((entries, next)))
         })
@@ -104,40 +292,14 @@ where
     }
 }
 
-/// Markers start with zero. Every table id is nonzero.
-pub async fn page(db: &Arc<dyn MetaStore>, table: Table, now: Ms) -> Result<Vec<Due>, StoreError> {
-    page_after(db, table, now, None).await
-}
-
-/// The page following index entry `after`, for passes which leave failed or
-/// renewed entries behind instead of draining from the front.
-async fn page_after(
-    db: &Arc<dyn MetaStore>,
-    table: Table,
-    now: Ms,
-    after: Option<Vec<u8>>,
-) -> Result<Vec<Due>, StoreError> {
-    run_read(db.clone(), move |tx| {
-        let start = [table.id()];
-        let end = key(table, &[], now.saturating_add(1));
-        let mut range = KeyRange::between(&start, &end);
-        if let Some(k) = &after {
-            range = range.with_start(std::ops::Bound::Excluded(k));
-        }
-        let mut out = Vec::new();
-        for (index, _) in tx.scan(Table::Due, range, PAGE, Dir::Asc)? {
-            let mut reader = KeyReader::new(Table::Due, &index[1..]);
-            let deadline = reader.ms()?;
-            let row = reader.rest().to_vec();
-            out.push(Due {
-                index,
-                row,
-                deadline,
-            });
-        }
-        Ok(out)
-    })
-    .await
+#[cfg(test)]
+async fn page(db: &Arc<dyn MetaStore>, table: Table, now: Ms) -> Result<Vec<Due>, StoreError> {
+    Pass::due(table, now)
+        .next(db)
+        .await?
+        .into_iter()
+        .map(Due::decode)
+        .collect()
 }
 
 /// Reclaim expiring records. Selecting candidates is read-only. Each write
@@ -153,38 +315,30 @@ where
     F: Fn(&mut dyn WriteTx, &[u8], &V) -> Result<(), StoreError> + Send + Copy + 'static,
 {
     backfill(db, t).await?;
-    let mut count = 0;
-    loop {
-        let entries = page(db, t.table, now).await?;
-        let full = entries.len() == PAGE;
-        let mut rest = entries.into_iter();
-        while rest.len() > 0 {
-            let part = rest.by_ref().take(WRITE).collect::<Vec<_>>();
-            count += run_write(db.clone(), move |tx| {
-                tx.prefetch_for_update(
-                    &mut part
-                        .iter()
-                        .flat_map(|e| [(Table::Due, e.index.clone()), (t.table, e.row.clone())]),
-                )?;
-                let mut count = 0;
-                for e in &part {
-                    if let Some(row) = t.get(tx, &e.row)?
-                        && t.due(&row) == Some(e.deadline)
-                    {
-                        remove(tx, &e.row, &row)?;
-                        t.delete(tx, &e.row)?;
-                        count += 1;
-                    }
-                    tx.delete(Table::Due, &e.index)?;
+    Pass::due(t.table, now)
+        .batches(db, WRITE, move |tx, keys| {
+            let entries = keys
+                .iter()
+                .cloned()
+                .map(Due::decode)
+                .collect::<Result<Vec<_>, _>>()?;
+            tx.prefetch_for_update(
+                &mut entries
+                    .iter()
+                    .flat_map(|e| [(Table::Due, e.index.clone()), (t.table, e.row.clone())]),
+            )?;
+            let mut count = 0;
+            for e in entries {
+                if let Some(row) = e.matches(tx, t)? {
+                    remove(tx, &e.row, &row)?;
+                    t.delete(tx, &e.row)?;
+                    count += 1;
                 }
-                Ok::<_, StoreError>(count)
-            })
-            .await?;
-        }
-        if !full {
-            return Ok(count);
-        }
-    }
+                tx.delete(Table::Due, &e.index)?;
+            }
+            Ok(count)
+        })
+        .await
 }
 
 type IndexRows<K, const N: usize> = fn(&K) -> [(Table, Vec<u8>); N];
@@ -202,41 +356,32 @@ pub(crate) async fn drain_index<K: Send + 'static, const N: usize>(
     rows: IndexRows<K, N>,
     act: impl Fn(&mut dyn WriteTx, &K) -> Result<bool, StoreError> + Send + Copy + 'static,
 ) -> Result<u64, StoreError> {
-    use std::ops::Bound;
-    let mut count = 0;
-    loop {
-        let until = end.clone();
-        let keys = run_read(db.clone(), move |tx| {
-            let range = KeyRange::new(Bound::Unbounded, Bound::Excluded(&until));
-            index.scan_keys(tx, range, PAGE, Dir::Asc)
-        })
-        .await?;
-        let full = keys.len() == PAGE;
-        for batch in keys.chunks(group) {
-            let items = batch
-                .iter()
-                .map(|k| Ok((k.clone(), decode(k)?)))
-                .collect::<Result<Vec<_>, StoreError>>()?;
-            count +=
-                run_write(db.clone(), move |tx| {
-                    tx.prefetch_for_update(&mut items.iter().flat_map(|(k, d)| {
-                        std::iter::once((index.table, k.clone())).chain(rows(d))
-                    }))?;
-                    let mut n = 0;
-                    for (k, d) in &items {
-                        if index.exists(tx, k)? {
-                            n += u64::from(act(tx, d)?);
-                            index.delete(tx, k)?;
-                        }
-                    }
-                    Ok::<_, StoreError>(n)
-                })
-                .await?;
-        }
-        if !full {
-            return Ok(count);
-        }
+    Pass {
+        table: index.table,
+        start: Bound::Unbounded,
+        end,
+        finished: false,
     }
+    .batches(db, group, move |tx, keys| {
+        let items = keys
+            .iter()
+            .map(|k| Ok((k, decode(k)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        tx.prefetch_for_update(
+            &mut items
+                .iter()
+                .flat_map(|(k, d)| std::iter::once((index.table, (*k).clone())).chain(rows(d))),
+        )?;
+        let mut n = 0;
+        for (k, d) in items {
+            if index.exists(tx, k)? {
+                n += u64::from(act(tx, &d)?);
+                index.delete(tx, k)?;
+            }
+        }
+        Ok(n)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -318,6 +463,80 @@ mod tests {
         assert_eq!(sweep(&db, DAY + 1000).await.unwrap(), PAGE as u64);
         assert_eq!(sweep(&db, DAY + 1001).await.unwrap(), 0);
         assert_eq!(sweep(&db, DAY + 2000).await.unwrap(), 1);
+        faults(db).await;
+    }
+
+    /// Cover a bad legacy value, a broken hint and a valid page after both.
+    async fn faults(db: Arc<dyn MetaStore>) {
+        use crate::store::tables::{Empty, idem_expiry};
+        let table = tables::lease::T;
+        let bad = [Table::Lease.id()];
+        let row = LeaseRow {
+            lease_id: "held".into(),
+            account_id: [1; 32],
+            device_id: [3; 16],
+            expires_ms: 30,
+        };
+        let data = tables::encode_row(table.table, &row).unwrap();
+        run_write(db.clone(), move |tx| {
+            tx.delete(Table::Due, &[0, Table::Lease.id()])?;
+            tx.put(Table::Due, &bad, &[])?;
+            tx.put(Table::Lease, b"broken", &[0xff])?;
+            for i in 0..=PAGE as u32 {
+                tx.put(Table::Lease, &i.to_be_bytes(), &data)?;
+                idem_expiry::T.put(
+                    tx,
+                    &idem_expiry::key(10, &format!("acct-{i}"), "op"),
+                    &Empty {},
+                )?;
+            }
+            // Sort before all valid entries. This is too short to decode.
+            tx.put(idem_expiry::TABLE, &[0], &[])
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            expire(&db, table, 30, |_, _, _| Ok(())).await,
+            Err(StoreError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            crate::idempotency::sweep(&db, crate::DAY + 10).await,
+            Err(StoreError::Corrupt { .. })
+        ));
+        run_write(db.clone(), move |tx| {
+            assert_eq!(
+                tx.scan(Table::Lease, KeyRange::all(), 2, Dir::Asc)?,
+                [(b"broken".to_vec(), vec![0xff])]
+            );
+            assert_eq!(
+                tx.scan(idem_expiry::TABLE, KeyRange::all(), 2, Dir::Asc)?,
+                [(vec![0], vec![])]
+            );
+            assert_eq!(tx.get(Table::Due, &[0, Table::Lease.id()])?, Some(vec![]));
+            assert!(
+                tx.get(Table::Due, &key(Table::Lease, b"broken", 0))?
+                    .is_some()
+            );
+            assert!(tx.get(Table::Due, &bad)?.is_some());
+            tx.delete(Table::Due, &bad)?;
+            tx.delete(idem_expiry::TABLE, &[0])?;
+            // Repair without rewriting the index. The next pass must
+            // recover the real deadline and leave the renewed lease intact.
+            let mut renewed = row.clone();
+            renewed.expires_ms = 80;
+            tx.put(
+                Table::Lease,
+                b"broken",
+                &tables::encode_row(Table::Lease, &renewed)?,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(expire(&db, table, 79, |_, _, _| Ok(())).await.unwrap(), 0);
+        let due = page(&db, Table::Lease, 80).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].deadline, 80);
+        assert_eq!(expire(&db, table, 80, |_, _, _| Ok(())).await.unwrap(), 1);
     }
 
     #[tokio::test]
