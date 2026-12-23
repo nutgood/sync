@@ -12,7 +12,10 @@ command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || fai
 
 dump_pair() {
     objects test -s postgres-volume || fail "Missing PostgreSQL volume marker."
-    db pg_dump --format=custom --no-acl --no-owner -d sync > "$1/metadata.dump"
+    # Recreate the unlogged tables empty. Old tickets, replica events and
+    # physical lock rows do not belong to the recovered installation.
+    db pg_dump --format=custom --no-acl --no-owner --no-unlogged-table-data \
+        -d sync > "$1/metadata.dump"
     objects tar -cf - . > "$1/objects.tar"
 }
 

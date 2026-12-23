@@ -93,7 +93,9 @@ A random `postgres-volume` marker ties the data directory to the database. A mis
 
 ## Back up and recover
 
-Stop writes by stopping the application. Back up the entire volume and the database from that same pause. Use a consistent database backup such as `pg_dump -Fc` with a matching PostgreSQL client or a coordinated operator backup. Store the backup, credentials and deployment configuration securely. Restore the database and volume together in isolation, preserving permissions and public URL. Verify a recovery and a download before resuming service. A database-only restore loses the encrypted file data. A server backup cannot replace a user's recovery key.
+Stop writes by stopping the application. Back up the entire volume and the database from that same pause. Use a consistent database backup such as [`pg_dump -Fc --no-unlogged-table-data`](https://www.postgresql.org/docs/19/app-pgdump.html) with a matching PostgreSQL client or a coordinated operator backup. Store the backup, credentials and deployment configuration securely. Restore the database and volume together in isolation, preserving permissions and public URL. Verify a recovery and a download before resuming service. A database-only restore loses the encrypted file data. A server backup cannot replace a user's recovery key.
+
+The Compose and Helm helpers omit the contents of unlogged tables in the dedicated Sync database. The schema and durable records, including account sessions and revocations, remain in the dump. Startup rebuilds the row lock table. Pending sign-ins and administrator tickets expire, and clients recover missing notifications from the durable log. For an older backup or a storage snapshot that includes transient data, restart sign-ins and check session policy before restoring access.
 
 ## Integration tests
 
