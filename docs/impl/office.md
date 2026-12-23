@@ -1,0 +1,95 @@
+# Office files in Drive
+
+Open a DOCX, XLSX, PPTX, ODT, ODS or ODP file. To start from scratch, choose **New Office file**. On narrow screens, open the arrow beside **Upload** to find it. Choose a document, spreadsheet or presentation and give it a name. New files use [OpenDocument packages](https://docs.oasis-open.org/office/OpenDocument/v1.3/os/part2-packages/OpenDocument-v1.3-os-part2-packages.html). **New document** still creates a [collaborative document](documents.md) with a separate data model.
+
+![Editing a two-page DOCX locally in Drive](drive/office-writer.png)
+
+| Task | How to do it |
+| --- | --- |
+| Read | Open a file. Use the controls at the bottom to change page, sheet or slide, zoom or fit a whole page. |
+| Make a quick change | Select **Edit**. With the full suite installed, choose **File options → Quick edit** for the lightweight editor when available. |
+| Format text, calculate formulas or edit slides | Choose **Get Office** or open the account menu and choose **Office settings**. Install the optional suite, then choose **Edit**. |
+| Present | Open a deck and choose **Present**. Use the arrow keys, Space or the on-screen controls. Escape ends the presentation. Slides are static. |
+| Download | Download the original, download your changes while editing, or use **File options → Export PDF** in the full layout or editor. A PDF opens as a read-only preview. |
+| Find text | Type at least two characters in Drive search. It looks in file names and in the text of available document previews. Choose **Search more** for the next set. |
+| Go back | Use **Version history** on the file or preview. Download an earlier version, or restore it as another change. Availability depends on history and retention. |
+
+<p>
+  <img src="drive/office-mobile-create.png" width="30%" alt="Choose an OpenDocument file type">
+  <img src="drive/office-mobile-docx.png" width="30%" alt="Read a Word document with a table">
+  <img src="drive/office-mobile-edit-xlsx.png" width="30%" alt="Quick edit of a spreadsheet showing the total formula">
+</p>
+
+## Offline edits and recovery
+
+Open a file and let the editor finish starting before disconnecting. **Make available offline** keeps verified file bytes locally. The full editor download is a separate browser cache. Keep the tab open while offline. Starting a new browser session, installing software and reloading Drive can require the host.
+
+After typing, Drive takes a local snapshot, seals the draft with the account's local storage key and commits it to IndexedDB. Quick edit stores an encrypted base file and replaces only the changed XML parts as you type. The full editor takes complete snapshots at an interval based on size and processing time. For an active spreadsheet cell, press Enter to finish typing. The Save button, Ctrl+S or Command+S, and Close also accept cell input. **Draft saved on this device** means the local transaction succeeded. After a pause, **Save**, or a normal close, Drive queues a new file version. **Saved locally** can still mean uploads are pending. Check **Sync details** before clearing site data or removing this browser. Browser storage can be evicted. An abrupt shutdown before the first snapshot completes can lose the last keystrokes.
+
+- To resume an interrupted edit, reopen the file and choose **Recover draft**. The original remains available until you save. **Office settings** also lists recent local drafts with download and discard actions.
+- If another tab signs out, the locked tab can offer a download of its Quick edit changes or the most recent full editor draft. Changes still being captured can be lost. A removed browser can export local drafts after sign-in, before clearing its data.
+- Another tab in the same browser can read a document while it is being edited. Only one tab at a time gets its edit lock. Separate devices can edit independently.
+- If the head has changed, **Save a copy to My drive** preserves the newer original and saves the draft in the root of your personal drive. If both devices queued edits offline before either saw the other change, check the conflicting heads in **Version history**.
+- Office editing is single-user. Quick edit and the full editor save a complete file. Drive does not merge paragraphs, cells or slides inside these formats.
+
+## Preview behavior
+
+The uploading browser builds previews after it has queued the original. Closing that tab early can leave only the original. An installed full editor can generate a PDF for subsequent views. Otherwise the browser can generate a text preview, thumbnail and local search text. A different client can open a file without a preview by reading the original. Link recipients read the current original with their link permissions.
+
+Drive stores derivatives as encrypted application objects outside the visible file tree. The client checks the current version and the signed author before it uses a remote preview. A missing author after a checkpoint, a history-free share, an unavailable object or stale preview can require reading the original. A preview is derived content supplied by the author. Use the original for decisions that depend on exact content. The host sees timing, encrypted sizes and transfer activity. Preview bytes consume space and follow stream history and checkpoint retention. Deleting the visible file does not immediately erase old encrypted objects.
+
+Search runs in the unlocked browser. It reads small preview objects in groups of 64. A term stays on the device. Only the first 32,000 characters of extracted text are indexed per preview, with an 80-page extraction limit for PDFs. Some images, drawings, fields and complex layouts contain no searchable text. The search covers available previews. It never sends all originals to an indexing service.
+
+## Host settings
+
+Set `DRIVE_OFFICE` on the service that serves the Drive UI. In a split deployment that is `drive-web`. Keep HTTPS, the original Host header, response security headers and gzip encoding intact at the reverse proxy. The editor uses a cross-origin isolated sandbox, shared memory and WebGL in a worker. Browser or device policy can disable the full editor. Quick edit and ordinary Drive operations still work.
+
+| Setting | Behavior |
+| --- | --- |
+| `ask` (default) | Only an explicit installation contacts `cdn.zetaoffice.net`. A separate installer frame requests four public files. The vendor can observe the browser's IP address and normal connection metadata. |
+| `off` | Disable the full editor and the installer on this host. Quick edit and PDF viewing remain available. |
+| Absolute directory | Serve a local mirror. The external installer is disabled. Each browser still chooses when to install. |
+
+Allow about 251 MiB of browser cache for the optional engine and additional memory while it runs. The cache contains only public engine files. Every load verifies exact lengths and SHA-256 digests against the [release manifest](../../drive/src/office/engine.json). Installation can serve just the current tab if persistent caching fails. **Remove download** in Office settings removes cached components for this Drive origin across accounts. Already running tabs can continue using their in-memory copy.
+
+The installer and renderer run in separate opaque frames. The renderer receives a document through a dedicated message channel, with no access to Drive's account storage. Its network policy permits local blob URLs. Macros and document updates are disabled on open. See the [Office host](../../crates/drive-web/src/office/mod.rs), [document loader](../../drive/src/office/document.js) and [browser isolation requirements](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Embedder-Policy). A browser still trusts the code served by its Drive origin.
+
+### Local mirror
+
+From a source checkout with Node.js 24, choose a new directory outside the repository and private data volumes. The installation command verifies every file before publishing the directory. It fails if the vendor rotates the files at its latest URL to a different build. For reliable installations, keep a separate backup of the matching mirror. The [vendor examples](https://github.com/allotropia/zetajs) use a moving download URL. An old release can stop matching a new build. The optional second argument accepts a saved mirror or a directory of the uncompressed components. For example, `./drive.sh office "$HOME/sync-office-restored" "$HOME/sync-office-v1"` rebuilds the mirror without contacting the vendor.
+
+```sh
+./drive.sh office "$HOME/sync-office-v1"
+export DRIVE_OFFICE="$HOME/sync-office-v1"
+./drive.sh
+```
+
+With Docker Compose set `DRIVE_OFFICE_DIR` to the absolute host directory. Append the profile for your deployment to your normal Compose files. The first example uses the combined host and the second uses the split deployment. Use one configuration consistently for the lifetime of the project.
+
+```sh
+export DRIVE_OFFICE_DIR="$HOME/sync-office-v1"
+docker compose -f compose.yaml -f deploy/compose/office.yaml up -d
+docker compose -f compose.yaml -f deploy/compose/split.yaml -f deploy/compose/office-split.yaml up -d
+```
+
+With [Helm](../../charts/sync/README.md), populate a separate PVC with the four gzip files at its root. All Drive replicas must be able to read it. The chart mounts the claim read-only. Apply these values with the rest of your release settings.
+
+```yaml
+web:
+  office:
+    mode: local
+    existingClaim: drive-office-v1
+```
+
+To disable the full suite set `web.office.mode` to `"off"` and leave `existingClaim` empty. To verify the deployed mode, GET `/office/v1/mode` on Drive. The body is `ask`, `off` or `local`.
+
+### Components and sources
+
+The standard images omit the optional Office binaries. The browser code uses [ZetaJS](https://github.com/allotropia/zetajs#readme) and [PDF.js](https://mozilla.github.io/pdf.js/). See **Office settings → Components and licenses**. The ZetaJS project lists the sources for its optional distribution, including [LibreOffice](https://git.libreoffice.org/core/+/refs/heads/distro/allotropia/zeta-24-2), [Emscripten](https://github.com/allotropia/emscripten/commits/fixed-3.1.65), [Qt](https://github.com/allotropia/qt5/tree/5.15.2%2Bwasm) and [Qt Base](https://github.com/allotropia/qtbase/tree/5.15.2%2Bwasm). Before redistributing those binaries, check the terms of the exact build, retain its notices and arrange any required access to corresponding source. Consult the [Mozilla distribution FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/) and [Qt licensing guidance](https://www.qt.io/development/open-source-lgpl-obligations).
+
+## Limits and verification
+
+- The editor and PDF viewer accept files up to 64 MiB. The package reader checks paths, duplicate names, declared lengths and checksums, and limits unpacked data to 192 MiB and 6,000 entries. It rejects DTDs, XML entity declarations and unsupported packages. Use the original download for password-encrypted files. Files identified as signed, macro-enabled or protected have at most a text preview.
+- Quick edit changes existing text and cell values. It preserves unrelated package parts. The lightweight view approximates pages and omits graphics. Formula cells are read-only and can show cached values before editing. A changed input clears cached results across sheets. Open the full suite to recalculate. Some complex documents require the full editor or a desktop app.
+- Shared PDF derivatives have a 32 MiB limit. The thumbnail and search text together have a 192 KiB limit. Use the original to verify any converted or exported layout.
+- See the [file handler interface](../../drive/src/office/handlers.ts), [preview checks](../../crates/fsync-web/src/drive/previews.rs), [browser tests](../../drive/tests/office.spec.ts) and [isolation tests](../../drive/tests/office-host.spec.ts). Set `DRIVE_TEST_OFFICE_DIR` to a verified mirror to run the optional Chromium installation and offline test. The standard tests use local files and require no vendor download.
