@@ -233,6 +233,38 @@ async fn upload_and_usage_spec_11_2_step_5() {
     assert_eq!(&got[..], &c1[..]);
 }
 
+/// Successful writes past a failed write must not be published or leak files.
+/// A duplicate can straddle the failure and must leave the staged copy intact.
+#[tokio::test]
+async fn batched_upload_retains_only_the_successful_prefix() {
+    let h = H::start().await;
+    let (_, s, space) = owner_setup(&h).await;
+    let (first, a) = chunk(1, 100);
+    let (bad, b) = chunk(2, 200);
+    let (last, c) = chunk(3, 300);
+    // A preexisting file with a mismatched length causes a storage error.
+    let blobs = &h.srv.server().state().blobs;
+    let key = fsync_server::BlobKey;
+    blobs
+        .put(key(b), bytes::Bytes::from_static(b"old"))
+        .await
+        .unwrap();
+    let reply = upload(&h, &s, &space, &[&first, &bad, &first, &last]).await;
+    assert_eq!(reply["staged"], json!([hex::encode(a)]));
+    assert_eq!(reply["failed"]["chunk_id"], hex::encode(b));
+    assert_eq!(used(&h, &s).await, 100);
+    assert_eq!(me_usage(&h, &s).await["account"]["reserved"], 0);
+    assert_eq!(blobs.len(key(a)).await.unwrap(), Some(100));
+    assert_eq!(blobs.len(key(b)).await.unwrap(), Some(3));
+    assert_eq!(blobs.len(key(c)).await.unwrap(), None);
+
+    blobs.delete(key(b)).await.unwrap();
+    let retry = upload(&h, &s, &space, &[&first, &bad, &first, &last]).await;
+    assert!(retry.get("failed").is_none());
+    assert_eq!(used(&h, &s).await, 600);
+    assert_eq!(h.srv.blob_count().await, 3);
+}
+
 /// spec 5.2 / 10.1: the server recomputes every chunk id; a mismatch is `bad_chunk_id`
 /// (as the status when nothing was staged, as `failed` after a staged prefix).
 #[tokio::test]
@@ -511,7 +543,9 @@ async fn read_authorization_and_ranges_spec_10_3() {
         {"chunk_id": hex::encode(i1), "first_segment": 3},
         {"chunk_id": hex::encode(i1), "last_segment": 0},
     ]});
-    let got = decode_reads(&read_raw(&h, &s, &space, &req).await.ok_bytes());
+    let r = read_raw(&h, &s, &space, &req).await;
+    assert_eq!(r.header("content-length"), Some(r.body.len().to_string()));
+    let got = decode_reads(&r.ok_bytes());
     let rg = |f, l| {
         let r = segment_byte_range(200_770, f, l).unwrap();
         c1[r.start as usize..r.end as usize].to_vec()

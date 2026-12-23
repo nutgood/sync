@@ -1,6 +1,7 @@
 //! HTTP handlers of the API page `Storage` (server.md S-10.6): reservations,
 //! `chunks/have`, `PUT .../chunks` (streaming), edges, `chunks/read` (streaming).
 
+mod files;
 mod upload;
 
 pub use upload::{MAX_CHUNK_BYTES, MAX_ITEMS, Step, UploadParser, body_cap};
@@ -117,8 +118,8 @@ async fn edges(
 /// the handler future is dropped).
 struct Spool {
     path: PathBuf,
-    file: tokio::fs::File,
-    len: u64,
+    file: tokio::io::BufWriter<tokio::fs::File>,
+    position: Option<u64>,
 }
 
 impl Spool {
@@ -132,7 +133,11 @@ impl Spool {
             .open(&path)
             .await
             .map_err(|e| ApiError::internal(format!("creating upload spool: {e}")))?;
-        Ok(Spool { path, file, len: 0 })
+        Ok(Spool {
+            path,
+            file: tokio::io::BufWriter::with_capacity(128 * 1024, file),
+            position: None,
+        })
     }
 
     async fn append(&mut self, b: &[u8]) -> ApiResult<()> {
@@ -140,18 +145,21 @@ impl Spool {
             .write_all(b)
             .await
             .map_err(|e| ApiError::internal(format!("writing upload spool: {e}")))?;
-        self.len += b.len() as u64;
+        self.position = None;
         Ok(())
     }
 
     async fn read(&mut self, offset: u64, len: u64) -> ApiResult<Bytes> {
         let io = |e: std::io::Error| ApiError::internal(format!("reading upload spool: {e}"));
-        self.file.flush().await.map_err(io)?;
-        self.file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
+        // All appends precede the request MAC check. Verified ranges are
+        // contiguous, even across duplicate chunks and staging batches.
+        if self.position != Some(offset) {
+            self.file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
+        }
         let n = usize::try_from(len).map_err(|_| ApiError::internal("spool range"))?;
         let mut buf = vec![0u8; n];
         self.file.read_exact(&mut buf).await.map_err(io)?;
-        self.file.seek(SeekFrom::End(0)).await.map_err(io)?;
+        self.position = Some(offset + len);
         Ok(Bytes::from(buf))
     }
 }
@@ -164,6 +172,7 @@ impl Drop for Spool {
 
 /// A verified item: its id, size and where its bytes are in the spool (`None` for a
 /// repeat of an earlier item of the same request).
+#[derive(Clone, Copy)]
 struct Verified {
     chunk_id: [u8; 32],
     len: u64,
@@ -309,12 +318,8 @@ async fn upload(
     }
 }
 
-/// Step 5 of S-10.6.3: `BlobStore::put` then the staging transaction S-9.4.3 for each
-/// verified chunk, under its stripe lock, stopping at the first failure; then the unused
-/// rest of the reservation is released (API Storage "released when the upload
-/// completes"; note server-storage-2). A blob written for a chunk whose staging failed
-/// and that no owner holds is deleted again before the lock is released, so no file
-/// outlives its metadata. Returns the staged ids and the stopping failure.
+/// Preserve the staged prefix and the first failure in request order. The
+/// remaining reservation is released even when writing a later chunk fails.
 async fn store_and_stage(
     st: AppState,
     mut spool: Spool,
@@ -322,10 +327,15 @@ async fn store_and_stage(
     sctx: StageCtx,
     principal: Principal,
 ) -> ApiResult<(Vec<ChunkId>, Option<([u8; 32], ApiError)>)> {
-    let mut failure = None;
     let mut staged: Vec<ChunkId> = Vec::new();
-    for v in &verified {
-        if st.blobs.shared() {
+    // Finish (or shrink) the reservation on every staging path, including
+    // read errors in the spool and metadata errors during cleanup.
+    let failure = async {
+        if !st.blobs.shared() {
+            return files::store(&st, &mut spool, &verified, &sctx, &principal, &mut staged).await;
+        }
+
+        for v in &verified {
             let bytes = match v.at {
                 Some(at) => Some(spool.read(at, v.len).await?),
                 None => None,
@@ -334,60 +344,19 @@ async fn store_and_stage(
                 .await
             {
                 Ok(()) => staged.push(ChunkId(v.chunk_id)),
-                Err(error) => {
-                    failure = Some((v.chunk_id, error));
-                    break;
-                }
-            }
-            continue;
-        }
-        let _g = st.chunk_locks.lock(&v.chunk_id).await;
-        let mut wrote = false;
-        if let Some(at) = v.at {
-            let bytes = spool.read(at, v.len).await?;
-            if let Err(e) = st.blobs.put(BlobKey(v.chunk_id), bytes).await {
-                failure = Some((v.chunk_id, ApiError::from(e)));
-                break;
-            }
-            wrote = true;
-        }
-        let (c, len, sc) = (v.chunk_id, v.len, sctx.clone());
-        let st2 = st.clone();
-        let p2 = principal.clone();
-        let r = run_write(st.meta.clone(), move |tx| {
-            let now = st2.now_ms();
-            // The writer must still reach the space as a writer when each chunk is staged
-            // (spec 11.2, 14.2; TOCTOU-1): a removal or key change during a long upload
-            // stops it.
-            authorize_space(&st2.chains, tx, &p2, sc.space_id, Need::Write, now)?;
-            stage_chunk(tx, &sc, &c, len, now)
-        })
-        .await;
-        match r {
-            Ok(_) => staged.push(ChunkId(v.chunk_id)),
-            Err(e) => {
-                if wrote {
-                    let c = v.chunk_id;
-                    let held = run_read(st.meta.clone(), move |tx| {
-                        Ok::<_, ApiError>(tables::blob::T.exists(tx, &tables::blob::key(&c))?)
-                    })
-                    .await?;
-                    if !held {
-                        st.blobs.delete(BlobKey(c)).await?;
-                    }
-                }
-                failure = Some((v.chunk_id, e));
-                break;
+                Err(error) => return Ok(Some((v.chunk_id, error))),
             }
         }
+        Ok(None)
     }
+    .await;
     drop(spool);
     let (rid, space, writer) = (sctx.reservation_id, sctx.space_id, sctx.writer);
     run_write(st.meta.clone(), move |tx| {
         Ok::<_, ApiError>(finish_upload_reservation(tx, &rid, &space, &writer)?)
     })
     .await?;
-    Ok((staged, failure))
+    Ok((staged, failure?))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -424,6 +393,7 @@ async fn read(
     .await?;
     // Segment ranges (SI-26): only when bounds are given; the whole chunk otherwise.
     let mut ranges = Vec::with_capacity(plan.chunks.len());
+    let mut content_len = 0u64;
     for (chunk, rc) in plan.chunks.iter().zip(&req.chunks) {
         let (c, size) = (&chunk.id, &chunk.size);
         let r = if rc.first_segment.is_none() && rc.last_segment.is_none() {
@@ -436,29 +406,36 @@ async fn read(
                 ))
             })?
         };
-        ranges.push((*c, chunk.object, r));
+        let len = r.end - r.start;
+        let header = Bytes::from(chunk_read_prefix(&ChunkId(*c), len));
+        content_len += header.len() as u64 + len;
+        ranges.push((header, chunk.object, r.start, len));
     }
     let blobs = st.blobs.clone();
-    let stream = futures_util::stream::unfold(0usize, move |i| {
-        let blobs = blobs.clone();
-        let item = ranges.get(i / 2).cloned();
-        async move {
-            let (c, object, r) = item?;
-            let len = r.end - r.start;
-            let out: Result<Bytes, std::io::Error> = if i % 2 == 0 {
-                Ok(Bytes::from(chunk_read_prefix(&ChunkId(c), len)))
-            } else {
-                blobs
-                    .get_range(object, r.start, len)
+    // Overlap a few immutable range reads, preserving the wire order.
+    // Slow clients can occupy a read-ahead permit but cannot stall peers.
+    let extra = st.read_ahead.clone().try_acquire_owned().ok();
+    let depth = if extra.is_some() { 4 } else { 1 };
+    let stream = futures_util::stream::iter(ranges)
+        .map(move |(prefix, object, start, len)| {
+            let _permit = &extra;
+            let blobs = blobs.clone();
+            async move {
+                let content = blobs
+                    .get_range(object, start, len)
                     .await
-                    .map_err(std::io::Error::other)
-            };
-            Some((out, i + 1))
-        }
-    });
+                    .map_err(std::io::Error::other);
+                futures_util::stream::iter([Ok::<Bytes, std::io::Error>(prefix), content])
+            }
+        })
+        .buffered(depth)
+        .flatten();
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, CBOR_SEQ)],
+        [
+            (header::CONTENT_TYPE, CBOR_SEQ),
+            (header::CONTENT_LENGTH, &content_len.to_string()),
+        ],
         Body::from_stream(stream),
     )
         .into_response())

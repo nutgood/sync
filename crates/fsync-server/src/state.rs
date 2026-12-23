@@ -41,6 +41,9 @@ pub struct AppInner {
     pub rate: RateLimiter,
     pub idem: IdemLocks,
     pub chunk_locks: ChunkLocks,
+    /// Bounded scratch for file staging and optional parallel read-ahead.
+    pub(crate) file_batches: tokio::sync::Semaphore,
+    pub(crate) read_ahead: Arc<tokio::sync::Semaphore>,
     pub chains: ChainCache,
     pub keyrings: KeyringCache,
     pub metering: Arc<MeteringKeys>,

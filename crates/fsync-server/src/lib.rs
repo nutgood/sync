@@ -176,6 +176,8 @@ impl Server {
             hub: hub::Hub::new(),
             idem: idempotency::IdemLocks::new(),
             chunk_locks: ChunkLocks::new(),
+            file_batches: tokio::sync::Semaphore::new(8),
+            read_ahead: Arc::new(tokio::sync::Semaphore::new(8)),
             chains: domain::state::ChainCache::default(),
             keyrings: domain::state::KeyringCache::default(),
             kicks: workers::Kicks::default(),
