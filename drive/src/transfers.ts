@@ -1,12 +1,16 @@
 import type { Pending, SyncStatus } from "./types";
 
+// Compare events from a shared worker and its tabs on the same monotonic
+// timeline, including when the operating system adjusts the wall clock.
+export const transferTime = () => performance.timeOrigin + performance.now();
+
 // Only aggregate counters cross the worker boundary. Keep neither request
 // paths nor response contents, and never persist activity between sessions.
 export function emptyTransfers() {
   return {
     preparing: false, uploading: 0, downloading: 0, publishing: 0, checking: 0,
     up: 0, down: 0, upRate: 0, downRate: 0,
-    lastContact: 0, lastCheck: 0, lastUpload: 0, lastDownload: 0, lastCommit: 0,
+    lastContact: 0, lastConfirmedStart: 0, lastCheck: 0, lastUpload: 0, lastDownload: 0, lastCommit: 0,
     delay: "", retryAt: 0,
   };
 }
@@ -70,10 +74,11 @@ export class TransferMeter {
       this.timer = setTimeout(this.publish, 500);
   };
 
-  contacted() {
-    // publish() already coalesces updates. Keep the true last response
-    // even when the browser just reported a network change.
+  contacted(started: number) {
+    // A buffered response can finish after a disconnect. Keep the wall
+    // clock for display and the latest successful start for connectivity.
     this.data.lastContact = Date.now();
+    this.data.lastConfirmedStart = Math.max(this.data.lastConfirmedStart, started);
     this.publish();
   }
 
