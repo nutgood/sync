@@ -1,6 +1,14 @@
 // Deliberately small document parts for the lightweight editor. No fixture
 // contains a vendor binary or a real user's files.
-import { strToU8, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync, type Zippable } from "fflate";
+import { blank, type NewFormat } from "../src/office/new";
+
+export async function odf(format:NewFormat,rewrite:(xml:string)=>string){
+  const files=unzipSync(new Uint8Array(await blank(format).arrayBuffer()));
+  const parts:Zippable={...files,mimetype:[files.mimetype,{level:0}]};
+  parts["content.xml"]=strToU8(rewrite(new TextDecoder().decode(files["content.xml"])));
+  return Buffer.from(zipSync(parts));
+}
 
 const main="http://schemas.openxmlformats.org/";
 const word=main+"wordprocessingml/2006/main";
@@ -34,8 +42,9 @@ export function docx(extra:Record<string,string>={}) {
 
 export function xlsx(){
   return packageBytes("xl/workbook.xml",{
-    "xl/workbook.xml":'<workbook xmlns="'+xls+'" xmlns:r="'+rels+'"><sheets><sheet name="Survey" sheetId="1" r:id="grid"/></sheets></workbook>',
-    "xl/_rels/workbook.xml.rels":links(rel("grid","worksheet","worksheets/sheet2.xml")+rel("strings","sharedStrings","sharedStrings.xml")),
+    "xl/workbook.xml":'<workbook xmlns="'+xls+'" xmlns:r="'+rels+'"><sheets><sheet name="Survey" sheetId="1" r:id="grid"/><sheet name="Notes" sheetId="2" state="hidden" r:id="other"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels":links(rel("grid","worksheet","worksheets/sheet2.xml")+rel("other","worksheet","worksheets/sheet3.xml")+rel("strings","sharedStrings","sharedStrings.xml")),
+    "xl/worksheets/sheet3.xml":'<worksheet xmlns="'+xls+'"><sheetData><row r="1"><c r="A1"><f>Survey!B3</f><v>16</v></c></row></sheetData></worksheet>',
     "xl/sharedStrings.xml":'<sst xmlns="'+xls+'"><si><t>North inlet</t></si></sst>',
     "xl/worksheets/sheet2.xml":'<worksheet xmlns="'+xls+'"><sheetData>'+
       '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12</v></c></row>'+
@@ -46,7 +55,7 @@ export function xlsx(){
 }
 
 export function pptx(){
-  const slide=(s:string)=>'<p:sld xmlns:p="'+slides+'" xmlns:a="'+drawing+'"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>'+s+'</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>';
+  const slide=(s:string)=>'<p:sld xmlns:p="'+slides+'" xmlns:a="'+drawing+'"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>'+s+'</a:t></a:r></a:p><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>';
   return packageBytes("ppt/presentation.xml",{
     "ppt/presentation.xml":'<p:presentation xmlns:p="'+slides+'" xmlns:r="'+rels+'"><p:sldIdLst><p:sldId id="257" r:id="last"/><p:sldId id="256" r:id="first"/></p:sldIdLst></p:presentation>',
     "ppt/_rels/presentation.xml.rels":links(rel("first","slide","slides/slide1.xml")+rel("last","slide","slides/slide2.xml")),

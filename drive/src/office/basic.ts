@@ -1,7 +1,7 @@
 import { Archive, type PackageParts } from "./archive";
 import { formats, type Extension } from "./formats";
 import { all, attr, create, documentPages, drawNS, first, parse, slide, tableNS, type Line, type Page } from "./xml";
-import { grid, inlineText, table } from "./sheets";
+import { grid, inlineText, invalidate, table } from "./sheets";
 
 function ordered(meta:Document,relations:Document|undefined,presentation:boolean){
   const nodes=all(meta,presentation?"sldId":"sheet");
@@ -11,11 +11,11 @@ function ordered(meta:Document,relations:Document|undefined,presentation:boolean
     if(target && attr(item,"TargetMode")!=="External") map.set(attr(item,"Id")??"",target);
   }
   return nodes.flatMap((n,index)=>{
-    if(attr(n,"state")?.toLowerCase().includes("hidden")) return [];
+    const hidden=attr(n,"state")?.toLowerCase().includes("hidden");
     const id=Array.from(n.attributes).find(a=>a.localName==="id" && !!a.namespaceURI);
     const path=map.get(id?.value??"") ?? (presentation?"slides/slide":"worksheets/sheet")+(index+1)+".xml";
     const title=attr(n,"name")||"Sheet "+(index+1);
-    return [{path:(presentation?"ppt/":"xl/")+path,title}];
+    return [{path:(presentation?"ppt/":"xl/")+path,title,hidden}];
   });
 }
 
@@ -54,6 +54,27 @@ export class Basic {
       this.docs.set(path,d);
       return d;
     };
+    let invalidated=false;
+    const dirty=()=>{
+      if(invalidated || this.kind!=="spreadsheet") return;
+      invalidated=true;
+      for(const [path,part] of this.docs){
+        if(path==="xl/workbook.xml"){
+          let calc=first(part,"calcPr");
+          if(!calc){
+            calc=create(part.documentElement,"calcPr");
+            const after=["oleSize","customWorkbookViews","pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"];
+            const next=Array.from(part.documentElement.children).find(item=>after.includes(item.localName));
+            if(next) next.before(calc);
+          }
+          calc.setAttribute("fullCalcOnLoad","1");
+          this.changes.add(path);
+        } else if(invalidate(part,this.ext==="ods")) this.changes.add(path);
+      }
+      for(const page of this.pages) for(const row of page.rows??[]) for(const cell of row.cells){
+        if(cell.formula) cell.text="";
+      }
+    };
     const accept=(path:string,pages:Page[])=>{
       for(const page of pages){
         const watch=(line:Line)=>{
@@ -63,6 +84,7 @@ export class Basic {
             if(value===line.text) return;
             const clean=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,"");
             write(clean);
+            dirty();
             this.changes.add(path);
             line.text=clean;
           };
@@ -90,16 +112,17 @@ export class Basic {
     const refs=doc(presentation?"ppt/_rels/presentation.xml.rels":"xl/_rels/workbook.xml.rels");
     const shared=parts["xl/sharedStrings.xml"] && doc("xl/sharedStrings.xml");
     const strings=shared ? all(shared,"si").map(inlineText) : [];
-    const dirty=()=>{
-      const calc=first(meta,"calcPr")??create(meta.documentElement,"calcPr");
-      calc.setAttribute("fullCalcOnLoad","1");
-      this.changes.add(main);
-    };
-    for(const {path,title} of ordered(meta,refs,presentation)){
+    let incomplete=false;
+    for(const {path,title,hidden} of ordered(meta,refs,presentation)){
       const part=doc(path);
-      if(!part) continue;
+      if(!part){incomplete=true;continue;}
+      if(hidden) continue;
       if(presentation && attr(part.documentElement,"show")==="0") continue;
-      accept(path,[presentation?slide(part.documentElement,this.pages.length+1,false):grid(part,title,strings,dirty)]);
+      accept(path,[presentation?slide(part.documentElement,this.pages.length+1,false):grid(part,title,strings)]);
+    }
+    // Don't edit inputs if we couldn't inspect every dependent sheet.
+    if(!presentation && incomplete){
+      for(const page of this.pages) for(const row of page.rows??[]) for(const cell of row.cells) cell.write=undefined;
     }
   }
   get text(){return this.pages.map(pageText).join("\n").slice(0,32_000);}

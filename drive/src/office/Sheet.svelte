@@ -42,7 +42,7 @@
                 <input value={c.text} aria-label={label} data-cell={r+"-"+i} maxlength="32767"
                   oninput={e=>change?.(c,e.currentTarget.value)} onkeydown={e=>move(e,r,i)}
                   onfocus={()=>selection=label}/>
-              {:else}<span>{c?.text || c?.formula || ""}</span>{/if}
+              {:else}<span>{change && c?.formula ? c.formula : c?.text || c?.formula || ""}</span>{/if}
             </td>
           {/each}
         </tr>

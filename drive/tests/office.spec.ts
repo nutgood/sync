@@ -1,5 +1,5 @@
 import { unzipSync } from "fflate";
-import { docx, pptx, xlsx } from "./office-fixtures";
+import { docx, odf, pptx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, sync } from "./actions";
 import { blank, type NewFormat } from "../src/office/new";
@@ -235,10 +235,17 @@ test("quick editing keeps other package parts, slide order, shared strings and f
   await button(page,"Previous page").click();
   await button(page,"Edit").click();
   await field(page,"Paragraph 1").fill("Survey & field notes");
+  await field(page,"Paragraph 2").fill("North pier\nShallows  B\tC");
   const word=await downloadParts(page,"Survey.docx");
   expect(word["customXml/item1.xml"]).toContain("Preserve this content");
   expect(word["word/document.xml"]).toContain("<w:b");
   expect(word["word/document.xml"]).toContain("&amp;");
+  expect(word["word/document.xml"]).toContain("<w:br/>");
+  expect(word["word/document.xml"]).toContain("<w:tab/>");
+  await open(page,"Survey.docx").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"Paragraph 2")).toHaveValue("North pier\nShallows  B\tC");
+  await button(page,"Close file").click();
 
   await add(page,"Results.xlsx",xlsx(),"application/octet-stream");
   await open(page,"Results.xlsx").click();
@@ -249,10 +256,15 @@ test("quick editing keeps other package parts, slide order, shared strings and f
   await expect(field(page,"A2")).toHaveValue("North inlet");
   await expect(field(page,"B3")).toHaveCount(0);
   await screenshot(page,"office-quick-sheet");
+  await field(page,"B1").clear();
   const spreadsheet=await downloadParts(page,"Results.xlsx");
   const grid=spreadsheet["xl/worksheets/sheet2.xml"];
   expect(grid).toContain("<f>SUM(B1:B2)</f>");
   expect(grid).toContain("<v>32</v>");
+  expect(grid).toContain('<c r="B1"/>');
+  expect(grid).not.toContain("<v>16</v>");
+  expect(spreadsheet["xl/worksheets/sheet3.xml"]).not.toContain("<v>16</v>");
+  expect(spreadsheet["xl/workbook.xml"]).toContain('fullCalcOnLoad="1"');
   expect(grid).toContain('t="inlineStr"');
   expect(grid).toContain(">=B1</");
   expect(spreadsheet["xl/sharedStrings.xml"]).toContain("North inlet");
@@ -264,12 +276,54 @@ test("quick editing keeps other package parts, slide order, shared strings and f
   await button(page,"Edit").click();
   await expect(field(page,"Text 1")).toHaveValue("Last slide");
   await field(page,"Text 1").fill("Thank you");
+  await field(page,"Text 2").fill("Second line\nAnother");
   const deck=await downloadParts(page,"Deck.pptx");
   expect(deck["ppt/slides/slide1.xml"]).toContain("Thank you");
   expect(deck["ppt/slides/slide2.xml"]).toContain("Welcome");
+  expect(deck["ppt/slides/slide1.xml"]).toContain('<a:t>Second line</a:t></a:r><a:br/><a:r><a:t>Another</a:t></a:r><a:endParaRPr');
   await sync(page);
   await expect(page.locator("img.office-cover")).toHaveCount(3);
   await screenshot(page,"office-grid");
+});
+
+test("OpenDocument line breaks, hidden metadata and dependent cell values survive quick edits",async({page,drive})=>{
+  await register(page,drive.setup);
+  const comment='<office:annotation><text:p>Comment text</text:p></office:annotation>';
+  const note='<text:note text:id="n1"><text:note-body><text:p>Footnote</text:p></text:note-body></text:note>';
+  const removed='<text:tracked-changes><text:changed-region><text:deletion><text:p>Deleted words</text:p></text:deletion></text:changed-region></text:tracked-changes>';
+  await add(page,"Survey.odt",await odf("odt",s=>s.replace("<office:text>","<office:text>"+removed)
+    .replace("Untitled document","Field"+comment+" notes"+note)),"application/octet-stream");
+  await open(page,"Survey.odt").click();
+  await button(page,"Edit").click();
+  await expect(page.getByText("Field notes",{exact:true})).toBeVisible();
+  await expect(page.getByText(/Comment text|Footnote|Deleted words/)).toHaveCount(0);
+  await expect(field(page,"Paragraph 1")).toHaveCount(0);
+  const body="  Inlet\nBirds  and fish\t9 ";
+  await field(page,"Paragraph 2").fill(body);
+  const result=(await downloadParts(page,"Survey.odt"))["content.xml"];
+  for(const keep of [comment,note,removed,"<text:line-break/>","<text:tab/>",'<text:s text:c="2"/>']) expect(result).toContain(keep);
+  await open(page,"Survey.odt").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"Paragraph 2")).toHaveValue(body);
+  await field(page,"Paragraph 2").fill(body.replace("Birds","Otters"));
+  await expect((await downloadParts(page,"Survey.odt"))["content.xml"]).toContain("Otters");
+
+  await add(page,"Counts.ods",await odf("ods",s=>s.replace("<table:table-row>","<table:table-row>"+
+    '<table:table-cell office:value-type="float" office:value="14"><text:p>14</text:p></table:table-cell>'+
+    '<table:table-cell table:formula="of:=[.A1]*2" office:value-type="float" office:value="28"><text:p>28</text:p></table:table-cell>'+
+    '<table:table-cell/>')),"application/octet-stream");
+  await open(page,"Counts.ods").click();
+  await button(page,"Edit").click();
+  await field(page,"A1").fill("15");
+  await field(page,"C1").fill("Count");
+  await field(page,"C1").fill("Samples");
+  const cells=(await downloadParts(page,"Counts.ods"))["content.xml"];
+  expect(cells).toContain('table:formula="of:=[.A1]*2"');
+  expect(cells).toContain('office:value="15"');
+  expect(cells).not.toContain('office:value="28"');
+  expect(cells).not.toContain(">28<");
+  expect(cells).not.toContain(">Count<");
+  expect(cells).toContain(">Samples<");
 });
 
 test("protected documents remain read-only and invalid packages keep a download path",async({drive,page})=>{
