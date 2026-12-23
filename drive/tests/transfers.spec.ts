@@ -179,3 +179,19 @@ test("a proxy blocking WebSockets still allows automatic uploads and downloads a
     await server.cleanup();
   }
 });
+
+test("a successful Sync request wins over a stale offline hint on a local network",async({drive,page})=>{
+  await page.addInitScript(()=>{
+    Object.defineProperty(navigator,"onLine",{configurable:true,get:()=>false});
+  });
+  await register(page,drive.setup,"orchard");
+  await sync(page);
+  const status=page.locator("#sync-status");
+  await expect(status).toHaveText("Synced");
+  await page.evaluate(()=>window.dispatchEvent(new Event("offline")));
+  await expect(status).toHaveText("Offline");
+  await newFolder(page,"Local network");
+  await sync(page);
+  await expect(status).toHaveText("Synced");
+  expect(await page.evaluate(()=>navigator.onLine)).toBe(false);
+});
