@@ -1,9 +1,12 @@
 import type { WorkerMessage } from "../src/types";
 import { expect, inspectWorker, register, test } from "./fixtures";
-import { sync } from "./actions";
+import { button, sync } from "./actions";
 
 test("an idle folder refreshes immediately and a burst during a slow listing causes one catch-up",async({drive,page})=>{
   await inspectWorker(page);
+  // Install before navigation. Replacing performance.now() after the
+  // first listing would move the engine's refresh deadline into the future.
+  await page.clock.install();
   await page.addInitScript(()=>{
     const Base=window.Worker;
     window.Worker=class extends Base {
@@ -32,9 +35,10 @@ test("an idle folder refreshes immediately and a burst during a slow listing cau
   });
   await register(page,drive.setup);
   await sync(page);
-  const now=Date.now();
-  await page.clock.install({time:now});
-  await page.clock.pauseAt(now+1000);
+  // Wait for an actual listing to complete, not just the network sync.
+  await button(page,"Starred").click();
+  await expect(page.getByText("No starred items",{exact:true})).toBeVisible();
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+2000));
   const listings=()=>page.locator("html").getAttribute("data-listings");
   await page.evaluate(()=>{
     document.documentElement.dataset.listings="0";

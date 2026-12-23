@@ -172,3 +172,40 @@ test("a dedicated worker and a newer shared worker cannot race the same replica"
   await credentials(other,"robin",false);
   await expect(open(other,"Protected")).toBeVisible();
 });
+
+test("concurrent downloads report progress only in the requesting tab",async({drive,page,context})=>{
+  await context.addInitScript(()=>{
+    const Base=window.SharedWorker;
+    window.SharedWorker=class extends Base {
+      constructor(...args:ConstructorParameters<typeof SharedWorker>){
+        super(...args);
+        this.port.addEventListener("message",({data})=>{
+          const change=data.event;
+          if(change?.type==="downloadProgress" && change.done===change.total){
+            const log=document.documentElement.dataset;
+            log.completed=(log.completed??"")+change.total+",";
+          }
+        });
+      }
+    };
+  });
+  await register(page,drive.setup);
+  const left=randomBytes(810_000);
+  const right=randomBytes(970_000);
+  await add(page,"North.bin",left,"application/octet-stream");
+  await add(page,"South.bin",right,"application/octet-stream");
+  await sync(page);
+  const [a,b]=await Promise.all([join(context,drive.origin),join(context,drive.origin)]);
+  const [north,south]=await Promise.all([
+    bytes(a,()=>action(a,"North.bin","Download")),
+    bytes(b,()=>action(b,"South.bin","Download")),
+  ]);
+  expect(north.data.equals(left)).toBe(true);
+  expect(south.data.equals(right)).toBe(true);
+  const completed=(tab:Page)=>tab.locator("html").getAttribute("data-completed");
+  expect(await completed(a)).toBe(left.length+",");
+  expect(await completed(b)).toBe(right.length+",");
+  expect(await completed(page)).toBeNull();
+  const fresh=await join(context,drive.origin);
+  expect(await completed(fresh)).toBeNull();
+});

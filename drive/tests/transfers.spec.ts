@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
@@ -52,7 +53,7 @@ test("a second selection queues in its own destination while encryption is busy"
     const state={resume,held:false};
     const host=Reflect.get(globalThis,"driveHost");
     Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
-      if(op==="scanBlock") { state.held=true; await pause; }
+      if(op==="scanBlock" && Number(args[1])>=4*1024*1024) { state.held=true; await pause; }
       return host(op,args);
     });
     return state;
@@ -61,11 +62,20 @@ test("a second selection queues in its own destination while encryption is busy"
     name, mimeType:"application/octet-stream", buffer:randomBytes(size),
   });
   try {
-    await choose("Field study.bin",4*1024*1024);
+    await choose("Field study.bin",7*1024*1024);
     await expect.poll(()=>gate.evaluate(s=>s.held)).toBe(true);
     await expect(page.locator("#sync-status")).toHaveText("Preparing file");
     await expect(page.locator(".transfer")).toContainText("Encrypting on device");
+    const pending=page.getByRole("group",{name:"Preparing Field study.bin"});
+    await expect(pending).toBeVisible();
+    await expect(pending.getByRole("progressbar")).not.toHaveAttribute("value","0");
+    await expect(open(page,"Field study.bin")).toHaveCount(0);
+    await expect(button(page,"More actions for Field study.bin")).toHaveCount(0);
+    await screenshot(page,"transfer-preparing");
+    await button(page,"List view").click();
+    await expect(pending).toBeVisible();
     await open(page,"Working copies").click();
+    await expect(pending).toHaveCount(0);
     await expect(page.getByRole("heading",{name:"Working copies"})).toBeVisible();
     await expect(button(page,"Upload")).toBeEnabled();
     await choose("Second.bin",62_000);
@@ -79,28 +89,36 @@ test("a second selection queues in its own destination while encryption is busy"
   await expect(open(page,"Second.bin")).toHaveCount(0);
 });
 
-test("remaining bytes decrease on acknowledgement and the progress panel stays usable",async({drive,page,context,browserName})=>{
+test("remaining bytes decrease on acknowledgement and the progress panel stays usable",async({drive,page,context,browserName},info)=>{
   test.skip(browserName !== "chromium","Requires interception of worker requests.");
   await inspectWorker(page);
   await register(page,drive.setup,"inlet");
   await sync(page);
+  const width=await page.workers()[0].evaluate(()=>{
+    const memory=(navigator as Navigator & {deviceMemory?:number}).deviceMemory;
+    if(navigator.hardwareConcurrency<=2 || (memory && memory<=2)) return 2;
+    return memory && memory>=8 && navigator.hardwareConcurrency>=8 ? 6 : 4;
+  });
   let release!:()=>void,first!:()=>void,count=0;
   const rest=new Promise<void>(done=>release=done);
   const initial=new Promise<void>(done=>first=done);
   await context.route("**/chunks?reservation=*",async route=>{
-    await (++count<=4 ? initial : rest);
+    await (++count<=width ? initial : rest);
     await route.continue();
   });
   try {
-    // Fill the entire 32 MiB staging window and leave another group pending.
-    await add(page,"Field survey.bin",randomBytes(42*1024*1024),"application/octet-stream");
+    // Fill even the largest staging window and leave another group pending.
+    const file=info.outputPath("Field survey.bin");
+    await writeFile(file,randomBytes(64*1024*1024));
+    await field(page,"Select files to upload").setInputFiles(file);
+    await expect(open(page,"Field survey.bin")).toBeVisible();
     const buttonProgress=button(page,"Show upload progress");
     await expect(buttonProgress).toContainText("remaining");
     const remaining=buttonProgress.locator(".info > span").first();
     const before=await remaining.innerText();
-    await expect.poll(()=>count).toBe(4);
+    await expect.poll(()=>count).toBe(width);
     first();
-    await expect.poll(()=>count).toBeGreaterThan(4);
+    await expect.poll(()=>count).toBeGreaterThan(width);
     await expect(remaining).not.toHaveText(before);
     await expect(buttonProgress).toContainText("/s");
     await screenshot(page,"transfer-progress");
