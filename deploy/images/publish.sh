@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # Run only in the trusted publishing job, after both native builds succeed.
 set -euo pipefail
+# Each registry operation is idempotent for a given revision. Registries can
+# briefly report missing blobs on a concurrent upload or index read.
+registry() {
+    local attempt
+    for attempt in 1 2 3 4; do
+        if "$@"; then return 0; fi
+        echo "Registry operation failed, retrying in $((attempt * 5)) seconds" >&2
+        sleep "$((attempt * 5))"
+    done
+    "$@"
+}
+
 owner=${GITHUB_REPOSITORY_OWNER,,}
 echo "owner=$owner" >> "$GITHUB_OUTPUT"
 source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
@@ -23,21 +35,21 @@ for image in sync drive sync-host; do
         sha=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_tag")
         [[ "$platform" == "linux/$arch" && "$sha" == "$GITHUB_SHA" ]]
         docker tag "$local_tag" "$ref:$revision-$arch"
-        docker push "$ref:$revision-$arch"
+        registry docker push "$ref:$revision-$arch"
     done
 
-    docker buildx imagetools create --tag "$ref:$revision" \
+    registry docker buildx imagetools create --tag "$ref:$revision" \
         --annotation "index:org.opencontainers.image.source=$source" \
         --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
         "$ref:$revision-amd64" "$ref:$revision-arm64"
-    digest=$(docker buildx imagetools inspect "$ref:$revision" | awk '/^Digest:/ { print $2 }')
+    digest=$(registry docker buildx imagetools inspect "$ref:$revision" | awk '/^Digest:/ { print $2 }')
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-    docker buildx imagetools inspect --raw "$ref@$digest" |
+    registry docker buildx imagetools inspect --raw "$ref@$digest" |
         jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
     echo "$ref@$digest" >> images.txt
     echo "$image=$digest" >> "$GITHUB_OUTPUT"
     echo "- $ref@$digest" >> "$GITHUB_STEP_SUMMARY"
-    docker pull --platform linux/amd64 "$ref@$digest"
+    registry docker pull --platform linux/amd64 "$ref@$digest"
 done
 
 # Promote only after all three published indexes can be pulled and run.
@@ -47,5 +59,5 @@ SYNC_API_IMAGE=${refs[0]} DRIVE_WEB_IMAGE=${refs[1]} SYNC_HOST_IMAGE=${refs[2]} 
 for pin in "${refs[@]}"; do
     tags=()
     for alias in "${aliases[@]}"; do tags+=(--tag "${pin%@*}:$alias"); done
-    docker buildx imagetools create "${tags[@]}" "$pin"
+    registry docker buildx imagetools create "${tags[@]}" "$pin"
 done
