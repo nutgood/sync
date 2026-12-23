@@ -295,14 +295,20 @@ async fn empty_ranges_exclude_phantoms_across_pools_but_leave_other_prefixes_fre
     });
     started.await.unwrap();
     tokio::task::spawn_blocking(move || {
-        for mode in 0..4 {
+        for mode in 0..6 {
             let denied = b.write(&mut |tx| {
                 tx.put(table, &other, b"must roll back")?;
                 let _ignored = match mode {
                     0 => tx.put(table, &point, b"phantom"),
                     1 => tx.add(counter, &point, 1),
                     2 => tx.delete_range(table, KeyRange::all()),
-                    _ => tx.delete_range(counter, KeyRange::from(&[0xff; 8])),
+                    3 => tx.delete_range(counter, KeyRange::from(&[0xff; 8])),
+                    4 => tx.prefetch_for_update(
+                        &mut [(table, point.to_vec()), (counter, other.to_vec())].into_iter(),
+                    ),
+                    _ => tx.prefetch_for_update(
+                        &mut [(counter, point.to_vec()), (table, other.to_vec())].into_iter(),
+                    ),
                 };
                 Ok(())
             });

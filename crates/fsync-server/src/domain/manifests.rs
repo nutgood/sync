@@ -305,7 +305,50 @@ pub fn stage_chunk(
     size: u64,
     now: Ms,
 ) -> Result<bool, ApiError> {
+    prefetch_stage(tx, ctx, std::iter::once(chunk), now)?;
     stage_stored(tx, ctx, chunk, size, now, None)
+}
+
+/// Prepare the ownership and quota rows of a bounded upload group together.
+/// Keep the existing per-chunk checks and accounting, including repeats.
+pub(crate) fn prefetch_stage<'a>(
+    tx: &mut (impl WriteTx + ?Sized),
+    ctx: &StageCtx,
+    chunks: impl Iterator<Item = &'a [u8; 32]>,
+    now: Ms,
+) -> Result<(), StoreError> {
+    let rk = tables::reservation::key(&ctx.reservation_id);
+    let Some(r) = tables::reservation::T.get(tx, &rk)? else {
+        return Ok(());
+    };
+    let o = &r.owner;
+    let s = &ctx.space_id;
+    let w = &ctx.writer;
+    let counters = std::iter::once_with(|| {
+        [
+            (Table::Reservation, rk),
+            (Table::AcctReserved, tables::acct_reserved::key(o)),
+            (Table::NsReserved, tables::ns_reserved::key(o, &r.namespace)),
+            (Table::WriterReserved, tables::writer_reserved::key(s, w)),
+            (Table::NsUsed, tables::ns_used::key(o, &r.namespace)),
+            (Table::WriterUsed, tables::writer_used::key(s, w)),
+        ]
+    })
+    .flatten();
+    let rows = chunks.flat_map(|c| {
+        [
+            (Table::Blob, tables::blob::key(c)),
+            (Table::OwnerChunk, tables::owner_chunk::key(o, c)),
+            (Table::ChunkOwner, tables::chunk_owner::key(c, o)),
+            (Table::SpaceChunk, tables::space_chunk::key(s, c)),
+            (Table::ChunkSpace, tables::chunk_space::key(c, s)),
+            (
+                Table::OwnerChunkStaged,
+                tables::owner_chunk_staged::key(now, o, c),
+            ),
+        ]
+    });
+    tx.prefetch_for_update(&mut counters.chain(rows))
 }
 
 /// An object key is provided only when publishing a new remote allocation.

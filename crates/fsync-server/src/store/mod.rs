@@ -337,6 +337,14 @@ pub enum Signal<'a> {
 
 /// Write operations of one transaction.
 pub trait WriteTx: ReadTx {
+    /// Hint that these point reads will be followed by writes. The same
+    /// data must be returned if the backend chooses to ignore the hint.
+    fn prefetch_for_update(
+        &mut self,
+        _keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Queue one ordered, transaction-scoped notification on a shared deployment.
     /// Only called by the clustered runtime. A rollback also discards the event.
     fn broadcast(&mut self, _signal: Signal<'_>) -> Result<(), StoreError> {
@@ -583,6 +591,13 @@ impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
 }
 
 impl<X: WriteTx + ?Sized> WriteTx for ConflictSpy<'_, X> {
+    fn prefetch_for_update(
+        &mut self,
+        keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        let result = self.inner.prefetch_for_update(keys);
+        self.see(result)
+    }
     fn broadcast(&mut self, signal: Signal<'_>) -> Result<(), StoreError> {
         let r = self.inner.broadcast(signal);
         self.see(r)

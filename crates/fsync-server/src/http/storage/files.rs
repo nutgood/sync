@@ -19,8 +19,14 @@ async fn publish(
         // Check authorization again after the file I/O, in the same snapshot
         // as the reservation and every charge (TOCTOU-1).
         objects::authorize_upload(&state, tx, &caller, &ctx, now)?;
+        crate::domain::manifests::prefetch_stage(
+            tx,
+            &ctx,
+            items.iter().map(|item| &item.chunk_id),
+            now,
+        )?;
         for item in &items {
-            stage_chunk(tx, &ctx, &item.chunk_id, item.len, now)?;
+            crate::domain::manifests::stage_stored(tx, &ctx, &item.chunk_id, item.len, now, None)?;
         }
         Ok(())
     })

@@ -606,27 +606,29 @@ impl PgTx<'_> {
                 .collect()
         })
     }
+    fn fetch(&mut self, keys: &mut dyn Iterator<Item = batch::Key>, write: bool) -> Result<()> {
+        self.protected(|this| {
+            let mut page = Vec::new();
+            loop {
+                page.extend((&mut *keys).take(batch::PAGE));
+                if page.is_empty() {
+                    break;
+                }
+                if let Some(locks) = &mut this.locks {
+                    locks.acquire_page(&mut this.transaction, &page, write)?;
+                }
+                this.pending.limit(&mut this.transaction)?;
+                this.pending.prefetch(&mut this.transaction, &page)?;
+                page.clear();
+            }
+            Ok(())
+        })
+    }
 }
 
 impl ReadTx for PgTx<'_> {
     fn prefetch(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
-        self.protected(|this| {
-            let mut page = Vec::new();
-            for (t, key) in keys {
-                this.acquire(Access::Key(t, &key, false))?;
-                page.push((t, key));
-                if page.len() == batch::PAGE {
-                    this.pending.limit(&mut this.transaction)?;
-                    this.pending.prefetch(&mut this.transaction, &page)?;
-                    page.clear();
-                }
-            }
-            if !page.is_empty() {
-                this.pending.limit(&mut this.transaction)?;
-                this.pending.prefetch(&mut this.transaction, &page)?;
-            }
-            Ok(())
-        })
+        self.fetch(keys, false)
     }
 
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -656,6 +658,9 @@ impl ReadTx for PgTx<'_> {
 }
 
 impl WriteTx for PgTx<'_> {
+    fn prefetch_for_update(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
+        self.fetch(keys, true)
+    }
     fn broadcast(&mut self, signal: super::Signal<'_>) -> Result<()> {
         self.op(Access::Relay, |tx, _| {
             let payload = match signal {

@@ -63,6 +63,12 @@ async fn prepare(
     run_write(st.meta.clone(), move |tx| {
         authorize_upload(&state, tx, &caller, &sc, state.now_ms())?;
         let mut plan = candidates.clone();
+        tx.prefetch(
+            &mut plan
+                .iter()
+                .map(|item| (crate::Table::Blob, tables::blob::key(&item.id))),
+        )?;
+        prefetch_intents(tx, &plan)?;
         for item in &mut plan {
             if let Some(intent) = item.intent {
                 if existing(tx, &item.id)? {
@@ -75,6 +81,17 @@ async fn prepare(
         Ok(plan)
     })
     .await
+}
+
+fn prefetch_intents(tx: &mut dyn WriteTx, plan: &[Plan]) -> Result<(), StoreError> {
+    tx.prefetch_for_update(&mut plan.iter().filter_map(|item| {
+        item.intent.map(|intent| {
+            (
+                crate::Table::ObjectReap,
+                object_reap::key(intent.deadline, &intent.object),
+            )
+        })
+    }))
 }
 
 impl Plan {
@@ -121,6 +138,8 @@ async fn publish(
         let now = state.now_ms();
         authorize_upload(&state, tx, &caller, &sc, now)
             .map_err(|error| Failure { index: 0, error })?;
+        prefetch_intents(tx, &plan)?;
+        crate::domain::manifests::prefetch_stage(tx, &sc, plan.iter().map(|item| &item.id), now)?;
         for (index, item) in plan.iter().enumerate() {
             item.stage(tx, &sc, now)
                 .map_err(|error| Failure { index, error })?;

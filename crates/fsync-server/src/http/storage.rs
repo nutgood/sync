@@ -27,9 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::auth::{Authed, Principal, authenticate_session_headers, client_ip};
 use crate::blob::BlobKey;
-use crate::domain::manifests::{
-    ReadTarget, StageCtx, authorize_read, have_tx, register_edges, stage_chunk,
-};
+use crate::domain::manifests::{ReadTarget, StageCtx, authorize_read, have_tx, register_edges};
 use crate::domain::objects;
 use crate::domain::quota::{finish_upload_reservation, reserve, upload_reservation};
 use crate::domain::state::{Need, authorize_space};

@@ -178,15 +178,16 @@ impl Locks {
         Err(StoreError::Conflict)
     }
 
-    pub fn acquire(&mut self, tx: &mut Transaction<'_>, access: Access<'_>) -> Result<()> {
+    /// A request for an entire table uses root as both ids.
+    fn request(&self, access: Access<'_>) -> Option<(i64, i64, bool)> {
         let (table, slot, write) = match access {
             Access::Key(t, k, w) => (t, Some(key_lock(t, k)), w),
             Access::Range(t, r, w) => (t, range_lock(t, r), w),
-            Access::Relay => return Ok(()),
+            Access::Relay => return None,
         };
         let root = scope(table);
         if self.enough(root, true) {
-            return Ok(());
+            return None;
         }
         let slot = slot.filter(|&key| {
             self.held.contains_key(&key)
@@ -196,6 +197,16 @@ impl Locks {
                             < PER_TABLE))
         });
         let Some(slot) = slot else {
+            return Some((root, root, true));
+        };
+        (!self.enough(slot, write)).then_some((root, slot, write))
+    }
+
+    pub fn acquire(&mut self, tx: &mut Transaction<'_>, access: Access<'_>) -> Result<()> {
+        let Some((root, slot, write)) = self.request(access) else {
+            return Ok(());
+        };
+        if root == slot {
             if !tx
                 .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&root])?
                 .get::<_, bool>(0)
@@ -205,9 +216,6 @@ impl Locks {
             self.held.insert(root, true);
             return Ok(());
         };
-        if self.enough(slot, write) {
-            return Ok(());
-        }
         let sql = if write {
             "SELECT pg_try_advisory_xact_lock_shared($1),pg_try_advisory_xact_lock($2)"
         } else {
@@ -221,6 +229,46 @@ impl Locks {
             return self.conflict(slot, write);
         }
         self.held.insert(slot, write);
+        Ok(())
+    }
+
+    /// Compute the same requests as point accesses, then acquire all
+    /// missing locks in one round trip. Never execute a data statement
+    /// before every result is successful. Any failure poisons the callback.
+    pub fn acquire_page(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        page: &[super::batch::Key],
+        write: bool,
+    ) -> Result<()> {
+        let mut requests = BTreeMap::new();
+        for (table, key) in page {
+            if let Some((root, slot, exclusive)) = self.request(Access::Key(*table, key, write)) {
+                requests.entry(root).or_insert(false);
+                *requests.entry(slot).or_default() |= exclusive;
+                self.held.insert(slot, exclusive);
+            }
+        }
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let (keys, modes): (Vec<i64>, Vec<bool>) = requests.into_iter().unzip();
+        let rows = tx.query(
+            "SELECT k, exclusive_lock, CASE WHEN exclusive_lock
+                THEN pg_try_advisory_xact_lock(k) ELSE pg_try_advisory_xact_lock_shared(k) END
+             FROM unnest($1::bigint[], $2::boolean[]) AS locks(k, exclusive_lock)",
+            &[&keys, &modes],
+        )?;
+        if rows.len() != keys.len() {
+            return Err(StoreError::Backend(
+                "incomplete PostgreSQL lock response".into(),
+            ));
+        }
+        for row in rows {
+            if !row.get::<_, bool>(2) {
+                return self.conflict(row.get(0), row.get(1));
+            }
+        }
         Ok(())
     }
 }
