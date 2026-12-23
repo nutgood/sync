@@ -980,3 +980,53 @@ async fn machine_registration_and_owner_devices_are_separate() {
     .expect(400, "invalid_request");
     h.sget(&ms, "/v1/me").await.ok();
 }
+
+/// The lightweight reader for reports must follow the complete snapshot
+/// format, but never needs the public keys in it.
+#[tokio::test]
+async fn machine_registrations_match_the_verified_chain() {
+    use fsync_server::domain::state::machine_registrations;
+    let h = H::start().await;
+    let mut owner = h.create_person("owner@x.org").await;
+    let other = h.create_person("other@x.org").await;
+    let s = h.session(&owner).await;
+    let active = h.create_machine(&mut owner, &s).await.id;
+    let revoked = h.create_machine(&mut owner, &s).await.id;
+    let second = Dev::new();
+    for body in [revoke_machine_body(revoked), enroll_body(&second)] {
+        let entry = owner.entry(body, Signer::Device(DeviceId(owner.dev.id)), &owner.dev.sig);
+        h.append(&s, &mut owner, entry).await.ok();
+    }
+    let state = h.srv.server().state().clone();
+    let (id, empty) = (owner.id, other.id);
+    run_read::<_, fsync_server::StoreError, _>(state.meta.clone(), move |tx| {
+        let raw = tx
+            .get(tables::chain_state::TABLE, &tables::chain_state::key(&id))?
+            .unwrap();
+        let chain = state.chains.load(tx, &id)?.unwrap();
+        let expected: Vec<_> = chain
+            .machines()
+            .map(|(m, info)| (m.0, info.label.clone(), info.revoked_n.is_some()))
+            .collect();
+        let found: Vec<_> = machine_registrations(&id, &raw)?
+            .into_iter()
+            .map(|m| (m.account, m.label, m.revoked))
+            .collect();
+        assert_eq!(found, expected);
+        assert!(found.contains(&(active, "bot".into(), false)));
+        assert!(found.contains(&(revoked, "bot".into(), true)));
+        // A row of another account, or a damaged one, is never accepted.
+        assert!(machine_registrations(&empty, &raw).is_err());
+        assert!(machine_registrations(&id, &raw[..raw.len() - 1]).is_err());
+        let raw = tx
+            .get(
+                tables::chain_state::TABLE,
+                &tables::chain_state::key(&empty),
+            )?
+            .unwrap();
+        assert!(machine_registrations(&empty, &raw)?.is_empty());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fsync_proto::chain::state::AccountState;
+use fsync_proto::codec::Decoder;
 use fsync_proto::json::Time;
 use fsync_proto::keyring::state::KeyringState;
 
@@ -127,6 +128,59 @@ impl ChainCache {
         lock(&self.0).put((account, row.len, row.head), Arc::new(st.clone()));
         Ok(())
     }
+}
+
+/// A service account as recorded in its owner's signed chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineRegistration {
+    pub account: [u8; 32],
+    pub label: String,
+    pub revoked: bool,
+}
+
+/// The registrations in a raw `chain_state` value. Reports cover far more
+/// accounts than the cache holds, so skip its entries and do not parse public
+/// keys (a P-384 decompression each). Never use this to authorize a request.
+pub fn machine_registrations(
+    account: &[u8; 32],
+    value: &[u8],
+) -> Result<Vec<MachineRegistration>, StoreError> {
+    let row: tables::ChainStateRow = tables::decode_row(Table::ChainState, value)?;
+    let parse = || -> fsync_proto::codec::Result<_> {
+        // The layout of AccountState::to_snapshot, with machines at the end.
+        let mut d = Decoder::new(&row.state);
+        d.array_of(10)?;
+        let header = (d.u64()?, d.u32()?, d.fixed()?, d.fixed()?);
+        // Primary, machine owner, master, entries, devices and keys.
+        for _ in 0..6 {
+            d.skip()?;
+        }
+        let mut out = Vec::new();
+        for _ in 0..d.array()? {
+            d.array_of(4)?;
+            let account = d.fixed()?;
+            let label = d.text()?.to_owned();
+            d.skip()?;
+            let revoked = !d.peek_null()?;
+            d.skip()?;
+            out.push(MachineRegistration {
+                account,
+                label,
+                revoked,
+            });
+        }
+        d.finish()?;
+        Ok((header, out))
+    };
+    let (header, machines) =
+        parse().map_err(|e| StoreError::corrupt(Table::ChainState, e.to_string()))?;
+    if header != (1, row.len, row.head, *account) {
+        return Err(StoreError::corrupt(
+            Table::ChainState,
+            "snapshot does not match its row",
+        ));
+    }
+    Ok(machines)
 }
 
 /// `(space, len, hash) → KeyringState` (S-8).

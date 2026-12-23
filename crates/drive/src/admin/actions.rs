@@ -205,7 +205,7 @@ pub(super) async fn update(
             ))
         })
         .await?;
-    admin.directory.invalidate().await;
+    admin.directory.invalidate();
     Ok(Json(json!({"ok":true})))
 }
 

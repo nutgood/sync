@@ -39,7 +39,8 @@ pub struct SessionLookup {
 // The proof step rechecks it to close races with an administrator action.
 const REAUTH: tables::MapTable<Ms> = tables::MapTable::new(crate::store::Table::Host);
 
-fn hold_key(account: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
+/// Where [`device_blocked`] looks for a hold. For prefetching several devices.
+pub fn hold_key(account: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
     [b"hold/".as_slice(), account, device].concat()
 }
 

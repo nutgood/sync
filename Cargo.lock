@@ -987,6 +987,7 @@ dependencies = [
  "fs4",
  "fsync-crypto",
  "fsync-oidc",
+ "fsync-proto",
  "fsync-server",
  "hex",
  "reqwest",
