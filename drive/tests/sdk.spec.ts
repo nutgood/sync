@@ -306,3 +306,47 @@ test("directory subscriptions deliver offline writes and discards and stop on ab
     expect(seen).toEqual([[], ["new"], []]);
   } finally { await cleanup(); }
 });
+
+test("the newest download and pending file survive evictions and an offline restart", async ({devices}) => {
+  const {page, peer} = devices;
+  const {link, cleanup} = await openDevices(page, peer);
+  try {
+    // Both files fit individually. Together they exceed the 128 MiB cache.
+    let expected: number[] = [];
+    for (const name of ["older", "current"]) {
+      expected = await page.evaluate(async name => {
+        const data = new Uint8Array(70 * 1024 * 1024);
+        for (let i = 0; i < data.length; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
+        const {space} = window.example;
+        await space.put("/" + name, new Blob([data]));
+        return [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))];
+      }, name);
+      await visible(peer, [name], 45_000);
+      const digest = await peer.evaluate(async name => {
+        const value = await window.example.space.read("/" + name);
+        return [...new Uint8Array(await crypto.subtle.digest("SHA-256", await value.arrayBuffer()))];
+      }, name);
+      expect(digest).toEqual(expected);
+    }
+    link.online(false);
+    await peer.evaluate(async () => {
+      const {space, sync} = window.example;
+      await space.put("/draft", new Blob(["stored offline"]));
+      await sync.close();
+    });
+    await peer.reload();
+    const check = await peer.evaluate(async () => {
+      const app = window.example;
+      if ((await app.open("sample", null, "Second")).phase !== "ready") throw new Error("Offline open failed");
+      await app.select();
+      const value = await app.space.read("/current");
+      return {
+        digest: [...new Uint8Array(await crypto.subtle.digest("SHA-256", await value.arrayBuffer()))],
+        draft: await (await app.space.read("/draft")).text(),
+        pending: (await app.space.pending()).length,
+        evicted: await app.space.read("/older").then(() => false, error => error.name === "OfflineError"),
+      };
+    });
+    expect(check).toEqual({digest: expected, draft: "stored offline", pending: 1, evicted: true});
+  } finally { await cleanup(); }
+});

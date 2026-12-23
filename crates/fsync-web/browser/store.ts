@@ -9,7 +9,8 @@ type Mutation = [string | IDBKeyRange, Bytes?];
 // distinct record shape so existing AES-wrapped blobs, including unsent
 // offline edits, remain readable without a bulk database migration.
 type Container = { version: 2; ciphertext: Bytes };
-const isContainer=(kind:number)=>kind===1 || kind===2 || kind===4; // Cache, Pending, Pinned
+const cacheKind = 1;
+const isContainer = (kind: number) => kind === cacheKind || kind === 2 || kind === 4; // Cache, Pending, Pinned
 
 const text = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -331,7 +332,7 @@ export function storage(domain: string, syncOrigin: string,
       return this.commitRows(ops);
     }
 
-    private async commitRows(ops: Edit[], containers?: {kind: number; group: [string, Bytes][]}) {
+    private async commitRows(ops: Edit[], containers?: {kind: number; group: [string, Bytes][]; evict?: string[]}) {
       if (!ops.length && !containers?.group.length) return;
       const hasPrivate = ops.some(([, k]) => privateKey(k));
       const updated = hasPrivate ? new Map(this.index) : this.index;
@@ -367,6 +368,7 @@ export function storage(domain: string, syncOrigin: string,
       await writeTransaction(this.db, tables, tx => {
         if (containers) {
           const blobs = tx.objectStore("blobs");
+          for (const id of containers.evict ?? []) blobs.delete(containers.kind + ":" + id);
           for (const [id, ciphertext] of containers.group) {
             blobs.put({version:2, ciphertext} satisfies Container, containers.kind + ":" + id);
           }
@@ -392,8 +394,9 @@ export function storage(domain: string, syncOrigin: string,
 
     // A verified container and its size row can share one strict commit.
     // Other blob types still require local encryption before writing.
-    async commitBlobs(kind: number, group: [string, Bytes][], ops: Edit[]) {
-      if (isContainer(kind)) return this.commitRows(ops, {kind, group});
+    async commitBlobs(kind: number, group: [string, Bytes][], ops: Edit[], evict?: string[]) {
+      if (evict?.length && kind !== cacheKind) throw new Error("Only cache entries can be evicted.");
+      if (isContainer(kind)) return this.commitRows(ops, {kind, group, evict});
       for (const [id, bytes] of group) await this.putBlob(kind, id, bytes);
       return this.commit(ops);
     }

@@ -38,6 +38,44 @@ impl Lru {
         self.index.get(id).is_some_and(|(_, s)| *s == size)
     }
 
+    /// Plan one bounded replacement without publishing an eviction before
+    /// the store commits. Repeated and refreshed IDs count only once.
+    fn replacements(&self, group: &[BlobWrite<'_>], limit: u64) -> Vec<[u8; 32]> {
+        let bytes: u64 = group.iter().map(|b| b.bytes.len() as u64).sum();
+        if self.total.saturating_add(bytes) <= limit {
+            return Vec::new();
+        }
+        let mut total = self.total;
+        let mut keep = HashSet::with_capacity(group.len());
+        for blob in group {
+            if keep.insert(*blob.id) {
+                if let Some((_, previous)) = self.index.get(blob.id) {
+                    total -= previous;
+                }
+                total = total.saturating_add(blob.bytes.len() as u64);
+            }
+        }
+        let mut victims = Vec::new();
+        for id in self.order.values() {
+            if total <= limit {
+                break;
+            }
+            if !keep.contains(id) {
+                total -= self.index[id].1;
+                victims.push(*id);
+                if victims.len() == 256 {
+                    break;
+                }
+            }
+        }
+        // Very large eviction sets and groups bigger than the entire
+        // budget still use the normal chunked eviction path.
+        if total > limit {
+            victims.clear();
+        }
+        victims
+    }
+
     /// Forgets `id`.
     pub(crate) fn remove(&mut self, id: &[u8; 32]) {
         if let Some((t, size)) = self.index.remove(id) {
@@ -123,6 +161,7 @@ pub(crate) async fn put(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> Result<()
 pub(crate) struct Writes {
     active: Mutex<()>,
     waiting: RefCell<Vec<Weak<Small>>>,
+    updates: Mutex<()>,
 }
 
 struct Small {
@@ -189,6 +228,8 @@ async fn put_group(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> 
 }
 
 async fn commit(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
+    let _update = inner.cache_writes.updates.lock().await;
+    let limit = inner.config.policy.cache_limit_bytes;
     // Never expose size rows ahead of durable data. A host that supports
     // both in one transaction can save a disk flush per group.
     let mut batch = WriteBatch::default();
@@ -198,7 +239,22 @@ async fn commit(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
             batch.put(table::META, cache_size_key(blob.id), encode_uint(size));
         }
     }
-    if let Err(err) = inner.db.commit_blobs(BlobKind::Cache, group, batch).await {
+    let victims = inner.cache_lru.borrow().replacements(group, limit);
+    let replaced = if victims.is_empty() {
+        false
+    } else {
+        let mut combined = batch.clone();
+        for id in &victims {
+            combined.delete(table::META, cache_size_key(id));
+        }
+        inner.db.replace_cache(&victims, group, combined).await?
+    };
+    if replaced {
+        let mut lru = inner.cache_lru.borrow_mut();
+        for id in &victims {
+            lru.remove(id);
+        }
+    } else if let Err(err) = inner.db.commit_blobs(BlobKind::Cache, group, batch).await {
         if err == StoreError::QuotaExceeded {
             // A host may have written a prefix. Only remove untracked
             // blobs, leaving previously cached copies available.
@@ -217,7 +273,7 @@ async fn commit(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
             .borrow_mut()
             .touch(*blob.id, blob.bytes.len() as u64);
     }
-    evict(inner).await
+    evict_locked(inner, limit).await
 }
 
 /// A `Cache` blob, marked as used.
@@ -236,7 +292,11 @@ pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>,
         return Ok(None);
     }
     let v = inner.db.blob_get(BlobKind::Cache, id).await?;
-    if let Some(b) = &v {
+    // A replacement can finish while the store is completing this read.
+    // Never reinsert a key whose durable copy has just been evicted.
+    if let Some(b) = &v
+        && inner.cache_lru.borrow().index.contains_key(id)
+    {
         inner.cache_lru.borrow_mut().touch(*id, b.len() as u64);
     }
     Ok(v)
@@ -248,6 +308,11 @@ pub(crate) async fn evict(inner: &Inner) -> Result<(), Error> {
 }
 
 async fn evict_to(inner: &Inner, limit: u64) -> Result<(), Error> {
+    let _update = inner.cache_writes.updates.lock().await;
+    evict_locked(inner, limit).await
+}
+
+async fn evict_locked(inner: &Inner, limit: u64) -> Result<(), Error> {
     let victims = inner.cache_lru.borrow_mut().over(limit);
     if victims.is_empty() {
         return Ok(());
@@ -311,6 +376,51 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_excludes_refreshes_and_is_side_effect_free() {
+        let mut lru = Lru::default();
+        for i in 1..=4 {
+            lru.touch([i; 32], 10);
+        }
+        let refresh = BlobWrite {
+            id: &[1; 32],
+            bytes: &[0; 10],
+        };
+        let new = BlobWrite {
+            id: &[5; 32],
+            bytes: &[0; 18],
+        };
+        assert_eq!(
+            lru.replacements(&[new, refresh, new], 40),
+            [[2; 32], [3; 32]]
+        );
+        assert!(lru.replacements(&[refresh, refresh], 40).is_empty());
+        assert!(lru.replacements(&[new], 10).is_empty());
+        assert_eq!(lru.total(), 40);
+        assert_eq!(lru.over(20), [[1; 32], [2; 32]]);
+    }
+
+    #[test]
+    fn an_oversized_eviction_set_uses_the_chunked_fallback() {
+        let mut lru = Lru::default();
+        for i in 0u8..=255 {
+            lru.touch([i; 32], 1);
+        }
+        let new = BlobWrite {
+            id: &[11; 32],
+            bytes: &[0; 257],
+        };
+        lru.touch([11; 32], 257);
+        assert_eq!(lru.replacements(&[new], 257).len(), 255);
+        let mut more = [0; 32];
+        more[1] = 1;
+        lru.touch(more, 1);
+        assert_eq!(lru.replacements(&[new], 257).len(), 256);
+        more[1] = 2;
+        lru.touch(more, 1);
+        assert!(lru.replacements(&[new], 257).is_empty());
+    }
 
     /// client.md C-10.6: least recently used first, touching refreshes, totals tracked.
     #[test]

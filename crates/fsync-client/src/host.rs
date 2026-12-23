@@ -281,6 +281,19 @@ pub trait LocalStore {
         }
         Ok(())
     }
+    /// Optional fast path for replacing evictable cache entries. Atomically
+    /// remove `evict` from [`BlobKind::Cache`], store `blobs` in that area,
+    /// and commit the size rows in `batch`. Return `Ok(true)` on success,
+    /// or leave storage unchanged and return `Ok(false)` to use the normal
+    /// write and eviction path. Pending writes and pins never use this hook.
+    async fn replace_cache(
+        &self,
+        _evict: &[[u8; 32]],
+        _blobs: &[BlobWrite<'_>],
+        _batch: WriteBatch,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// One blob.
     async fn blob_get(&self, kind: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError>;
     /// Deletes a blob (absent is not an error).
@@ -436,6 +449,12 @@ pub(crate) trait DynStore {
         blobs: &'a [BlobWrite<'a>],
         batch: WriteBatch,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+    fn replace_cache<'a>(
+        &'a self,
+        evict: &'a [[u8; 32]],
+        blobs: &'a [BlobWrite<'a>],
+        batch: WriteBatch,
+    ) -> LocalBoxFuture<'a, Result<bool, StoreError>>;
     fn blob_get<'a>(
         &'a self,
         kind: BlobKind,
@@ -489,6 +508,14 @@ impl<S: LocalStore> DynStore for S {
         batch: WriteBatch,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(LocalStore::commit_blobs(self, kind, blobs, batch))
+    }
+    fn replace_cache<'a>(
+        &'a self,
+        evict: &'a [[u8; 32]],
+        blobs: &'a [BlobWrite<'a>],
+        batch: WriteBatch,
+    ) -> LocalBoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(LocalStore::replace_cache(self, evict, blobs, batch))
     }
     fn blob_get<'a>(
         &'a self,

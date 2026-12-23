@@ -1170,6 +1170,15 @@ impl Db {
         }
     }
 
+    pub(crate) async fn replace_cache(
+        &self,
+        evict: &[[u8; 32]],
+        blobs: &[BlobWrite<'_>],
+        batch: WriteBatch,
+    ) -> Result<bool, StoreError> {
+        self.store.replace_cache(evict, blobs, batch).await
+    }
+
     pub(crate) async fn blob_get(
         &self,
         k: BlobKind,

@@ -236,6 +236,21 @@ fn edits(batch: WriteBatch) -> Array {
     ops
 }
 
+fn containers(blobs: &[BlobWrite<'_>]) -> Array {
+    let group = Array::new();
+    for blob in blobs {
+        let item = args![hex::encode(blob.id), bytes(blob.bytes)];
+        group.push(&item);
+    }
+    group
+}
+
+fn blob_keys(ids: &[[u8; 32]]) -> Array {
+    ids.iter()
+        .map(|id| JsValue::from(hex::encode(id)))
+        .collect()
+}
+
 impl LocalStore for Browser {
     async fn get(&self, t: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         opt_bytes(call("get", args![row_key(t, key)]).await.map_err(storage)?)
@@ -282,15 +297,33 @@ impl LocalStore for Browser {
         blobs: &[BlobWrite<'_>],
         batch: WriteBatch,
     ) -> Result<(), StoreError> {
-        let group = Array::new();
-        for blob in blobs {
-            let item = args![hex::encode(blob.id), bytes(blob.bytes)];
-            group.push(&item);
-        }
-        call("commitBlobs", args![k as u8, group, edits(batch)])
-            .await
-            .map_err(storage)?;
+        call(
+            "commitBlobs",
+            args![k as u8, containers(blobs), edits(batch)],
+        )
+        .await
+        .map_err(storage)?;
         Ok(())
+    }
+
+    async fn replace_cache(
+        &self,
+        evict: &[[u8; 32]],
+        blobs: &[BlobWrite<'_>],
+        batch: WriteBatch,
+    ) -> Result<bool, StoreError> {
+        call(
+            "commitBlobs",
+            args![
+                BlobKind::Cache as u8,
+                containers(blobs),
+                edits(batch),
+                blob_keys(evict)
+            ],
+        )
+        .await
+        .map_err(storage)?;
+        Ok(true)
     }
 
     async fn blob_get(&self, k: BlobKind, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -307,11 +340,7 @@ impl LocalStore for Browser {
         Ok(())
     }
     async fn blob_delete_many(&self, k: BlobKind, ids: &[[u8; 32]]) -> Result<(), StoreError> {
-        let keys = Array::new();
-        for id in ids {
-            keys.push(&hex::encode(id).into());
-        }
-        call("blobDeleteMany", args![k as u8, keys])
+        call("blobDeleteMany", args![k as u8, blob_keys(ids)])
             .await
             .map_err(storage)?;
         Ok(())

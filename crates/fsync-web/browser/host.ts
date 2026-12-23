@@ -41,9 +41,9 @@ export function installHost(settings: Settings) {
     scan: (start: string, end: string | undefined, limit: number) => store().ordered(() => store().scan(start, end, limit)),
     commit: (ops: Parameters<Replica["commit"]>[0]) => store().ordered(() => store().commit(ops)),
     blobPut: (kind: number, id: string, data: Bytes) => store().putBlob(kind, id, data),
-    commitBlobs(kind: number, group: [string, Bytes][], ops: Parameters<Replica["commit"]>[0]) {
+    commitBlobs(kind: number, group: [string, Bytes][], ops: Parameters<Replica["commit"]>[0], evict?: string[]) {
       const replica = store();
-      const write = () => replica.commitBlobs(kind, group, ops);
+      const write = () => replica.commitBlobs(kind, group, ops, evict);
       return ops.length ? replica.ordered(write) : write();
     },
     blobGet: (kind: number, id: string) => store().getBlob(kind, id),
