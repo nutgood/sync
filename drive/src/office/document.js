@@ -90,12 +90,14 @@ Module.zetajs.then(z=>{
           break;
         case "pdf": pdf(); break;
         case "commit":
-          // While a Calc cell is being edited, its value lives in the
-          // input line. XStorable.store() only sees committed cell values.
+          // Input reaches Qt before its modification notices reach Drive.
+          // Drain those events before Drive decides it has nothing to save.
+          css.awt.Toolkit.create(z.getUnoComponentContext()).processEventsToIdle();
           if(kind==="calc"){
-            css.awt.Toolkit.create(z.getUnoComponentContext()).processEventsToIdle();
+            // XStorable.store() only sees committed cell values.
             css.frame.DispatchHelper.create(z.getUnoComponentContext()).executeDispatch(
               doc.getCurrentController().getFrame(),".uno:AcceptFormula","",0,[]);
+            css.awt.Toolkit.create(z.getUnoComponentContext()).processEventsToIdle();
           }
           break;
         case "save":

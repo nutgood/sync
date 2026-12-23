@@ -53,6 +53,7 @@
     <div class="meta">
       {#if busy || view.preparing}<Spinner size={12}/>{:else if statusText==="Saved"}<Check size={13}/>{:else}<LockKeyhole size={12}/>{/if}
       <span aria-live="polite">{statusText}</span>
+      {#if view.full}<strong>{view.app}</strong>{/if}
       <span class="privacy-note">End-to-end encrypted</span>
     </div>
   </div>
@@ -88,6 +89,12 @@
               <button type="button" disabled={busy} onclick={()=>action(settings)}><MonitorDown size={16}/>Office settings</button>
             {/if}
           {:else if !editor.stopped}
+            {#if !view.full && runtime.mode!=="off"}
+              {#if active}
+                <button type="button" disabled={busy || view.switching} onclick={()=>action(()=>view.useFullEditor())}><FilePenLine size={16}/>Open in {view.app}</button>
+              {/if}
+              <button type="button" disabled={busy} onclick={()=>action(settings)}><MonitorDown size={16}/>Office settings</button>
+            {/if}
             <button type="button" disabled={busy} onclick={()=>action(()=>editor.copy())}><ArrowDownToLine size={16}/>Save a copy to My drive</button>
           {/if}
         </div>

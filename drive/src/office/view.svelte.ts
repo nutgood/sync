@@ -46,7 +46,10 @@ export class View {
   count=$derived(this.basicVisible?this.basic?.pages.length??1:this.pdf?.count??this.cover?.pages??1);
   current=$derived(this.basicVisible?this.basic?.pages[this.page-1]:undefined);
 
-  constructor(private session:Session,file:Item,public runtime:Runtime,private options:OpenOptions) {
+  runtime=$state.raw<Runtime>()!;
+  app=$derived(this.kind==="spreadsheet"?"Calc":this.kind==="presentation"?"Impress":"Writer");
+  constructor(private session:Session,file:Item,runtime:Runtime,private options:OpenOptions) {
+    this.runtime=runtime;
     this.file=file;
     this.handler=handlerFor(file);
     this.signal=this.life.signal;
@@ -222,19 +225,53 @@ export class View {
       this.editor=editor;
       this.draft=null;
       release=undefined;
-      if(full) this.runtime.onNotice=notice=>{
-        if(notice==="input"||notice==="accepted") editor.cellInput(notice==="input");
-        if(notice==="modified") editor.changed();
-        if(notice==="save") void editor.save();
-        if(notice==="closed"){
-          editor.stopped=true;
-          editor.error="The full editor closed. Reopen the document to recover your latest encrypted draft.";
-        }
-      };
+      if(full) this.listen(editor);
     } catch(err){
       this.full=false;
       this.warning=message(err);
     } finally {recovery?.dispose();release?.();this.working="";}
+  }
+  private listen(editor:Editing){
+    this.runtime.onNotice=notice=>{
+      if(notice==="input"||notice==="accepted") editor.cellInput(notice==="input");
+      if(notice==="modified") editor.changed();
+      if(notice==="save") void editor.save();
+      if(notice==="closed"){
+        editor.stopped=true;
+        editor.error="The full editor closed. Reopen the document to recover your latest encrypted draft.";
+      }
+    };
+  }
+  switching=$state(false);
+  async useFullEditor(){
+    const editor=this.editor;
+    const basic=this.basic;
+    if(!editor || !basic || this.full || this.working || this.switching || editor.stopped) return;
+    this.switching=true;
+    this.warning="";
+    let started=false;
+    try {
+      // Leave text fields usable throughout the download and startup.
+      await this.runtime.prepare(true);
+      if(this.signal.aborted || this.full || this.working || this.editor!==editor) return;
+      started=true;
+      this.working="Opening "+this.app+"…";
+      this.full=true;
+      await tick();
+      const opened=await editor.useFullEditor(bytes=>office.open!(this.file,bytes,basic,
+        {runtime:this.runtime,page:this.page,full:true}));
+      if(this.signal.aborted) return;
+      if(!opened){this.full=false;return;}
+      this.listen(editor);
+      basic.dispose();
+      this.basic=undefined;
+    } catch(err){
+      this.full=false;
+      this.warning=message(err);
+    } finally {
+      this.switching=false;
+      if(started) this.working="";
+    }
   }
   async discard(){
     if(!this.draft) return;

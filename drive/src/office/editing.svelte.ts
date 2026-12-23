@@ -164,6 +164,27 @@ export class Editing {
   private savedBytes(draft:Checkpoint){
     return "blob" in draft?draft.blob:this.editor.snapshot(draft.parts);
   }
+  // Keep the same edit lock, base version, draft revision and autosave
+  // queue across the handoff. Until open succeeds the Quick edit model
+  // remains the source of truth, even if the engine rejects the file.
+  useFullEditor(open:(bytes:Blob)=>Promise<Editor>){
+    return this.run(async()=>{
+      if(!this.editor.checkpoint || this.stopped) return;
+      await this.capture();
+      if(this.closed) return;
+      const draft=this.draft;
+      const bytes=await (draft ? this.savedBytes(draft) : this.editor.snapshot());
+      if(this.closed) return;
+      const full=await open(bytes);
+      if(this.closed){await full.close();return;}
+      // A partial draft references Quick edit's archive. Retain its
+      // complete bytes for download, sign-out and the next publish.
+      if(draft) this.draft={meta:draft.meta,blob:bytes};
+      this.editor=full;
+      this.delay=this.interval(bytes.size,0);
+      if(!this.conflict) this.error="";
+    });
+  }
   flush(){
     clearTimeout(this.timer);
     this.timer=undefined;
