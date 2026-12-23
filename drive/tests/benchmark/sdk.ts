@@ -71,17 +71,18 @@ export async function openDevices(page: Page, peer: Page) {
 }
 
 export async function visible(page: Page, names: string[], timeout: number) {
-  // Playwright's predicate accepts any truthy value, including an unresolved
-  // Promise. Keep the asynchronous list() check inside the page until true.
-  await page.evaluate(async ({names, timeout}) => {
-    const {example} = window;
-    const end = performance.now() + timeout;
-    for (;;) {
-      if (example.error) throw example.error;
-      const files = new Set((await example.space.list()).filter(f => !f.deleted).map(f => f.name));
-      if (names.every(name => files.has(name))) return;
-      if (performance.now() >= end) throw new Error("Timed out waiting for files");
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-  }, {names, timeout});
+  await page.evaluate(({names, timeout}) => new Promise<void>((resolve, reject) => {
+    const stop = window.example.space.watch("/", entries => {
+      const files = new Set(entries.filter(f => !f.deleted).map(f => f.name));
+      if (names.every(name => files.has(name))) {
+        stop();
+        clearTimeout(timer);
+        resolve();
+      }
+    }, {onError(error) { clearTimeout(timer); reject(error); }});
+    const timer = setTimeout(() => {
+      stop();
+      reject(window.example.error ?? new Error("Timed out waiting for files"));
+    }, timeout);
+  }), {names, timeout});
 }

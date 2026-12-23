@@ -191,6 +191,7 @@ function schedule(peer: Peer, data: Call) {
       const result = await execute(peer, data, controller.signal);
       peer.send({id, result});
       if (result.write) broadcast({event: {type: "changed", space: result.write.space}});
+      if (data.action.op === "discard") broadcast({event: {type: "changed", space: data.action.space as string}});
     } catch (error) {
       peer.send({id, error: failure(error)});
     } finally { finish(); }

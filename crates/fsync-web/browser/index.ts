@@ -1,11 +1,13 @@
 /** Sync's browser client. Pass File/Blob handles directly, including for batches. */
 import { connect, type Options, type TransferOptions, type Invoke } from "./connection";
+import { Watches, type WatchOptions } from "./watch";
 import { sqlite } from "./sqlite";
 import { smallFileLimit, smallReadWindow } from "./selection";
 import type { Action, Result, Receipt, Status, WriteId } from "./wire";
 
 export type { Database, SqlParameter, SqlQuery, SqlValue } from "./sqlite";
 export type { Schema, Descriptor, Snapshot, Rule, Merge } from "./sqlite-types";
+export type { WatchOptions } from "./watch";
 export type { Options, TransferOptions } from "./connection";
 export type { Change, Receipt, Status, WriteId } from "./wire";
 export type { Transfers } from "./meter";
@@ -113,7 +115,7 @@ async function collect(read: (destination: Destination) => Promise<number>) {
   return new Blob(chunks);
 }
 
-function openSpace(invoke: Invoke, space: string) {
+function openSpace(invoke: Invoke, space: string, watches: Watches) {
   const call = async <T>(op: string, args = {}) => (await invoke<T>({space, op, ...args})).value;
   const put = async (items: readonly Input[], options: TransferOptions, expected?: string) => {
     if (!items.length) throw new TypeError("Select at least one file.");
@@ -124,6 +126,7 @@ function openSpace(invoke: Invoke, space: string) {
     const result = await invoke<string[]>({op: "write", space, files, expected}, options, items.map(i => i.file));
     return {ids: result.value, write: receipt(result)};
   };
+  const list = (path = "/") => call<Entry[]>("list", {path});
   const stat = (path: string) => call<Metadata | null>("stat", {path});
   const readTo = (path: string, destination: Destination, options: FileReadOptions = {}) =>
     stream(invoke, {op: "read", space, path, version: options.version}, destination, options);
@@ -132,7 +135,10 @@ function openSpace(invoke: Invoke, space: string) {
   return {
     id: space,
     sqlite: sqlite(invoke, space),
-    list: (path = "/") => call<Entry[]>("list", {path}),
+    list,
+    /** Deliver the current directory and re-read it after changes. Returns an unsubscribe function. */
+    watch: (path: string, receive: (entries: Entry[]) => void, options?: WatchOptions) =>
+      watches.watch(() => list(path), receive, options),
     stat,
     pending: () => call<Pending[]>("pending"),
     /** Resolves at the durable local commit. Sync continues delivery in the background. */
@@ -206,7 +212,17 @@ export type Space = ReturnType<typeof openSpace>;
 export type Sync = Awaited<ReturnType<typeof openSync>>;
 
 export async function openSync(options: Options) {
-  const {invoke, close} = await connect(options);
+  const watches = new Watches(options.onError);
+  const {invoke, close} = await connect({...options,
+    onEvent(event) {
+      watches.change(event);
+      options.onEvent?.(event);
+    },
+    onError(error) {
+      watches.close(error);
+      options.onError?.(error);
+    },
+  });
   const call = async <T>(op: string, args = {}) => (await invoke<T>({op, ...args})).value;
   const phase = async (op: string, args = {}) => {
     const value = await call<Phase>(op, args);
@@ -232,7 +248,10 @@ export async function openSync(options: Options) {
     flush: () => call<Status>("flush"),
     retry: () => call<null>("retry"),
     discard: ({space, intent}: WriteId) => call<null>("discard", {space, intent}),
-    space: async (name: string) => openSpace(invoke, await call<string>("space", {name})),
-    close,
+    space: async (name: string) => openSpace(invoke, await call<string>("space", {name}), watches),
+    close() {
+      watches.close();
+      return close();
+    },
   };
 }

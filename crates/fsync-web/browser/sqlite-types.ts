@@ -39,7 +39,7 @@ export type MigrationPreview = {token:string;conflicts:number;rejected:number; r
 export type Active = {descriptor:Descriptor;db:Opened};
 
 export type Requests = {
-  catalogue: [Record<string, never>, Descriptor[]];
+  catalogue: [object, Descriptor[]];
   inspect: [{schema?: Schema}, Loaded];
   open: [Descriptor & {create:boolean; seed?:string; import?:boolean}, Opened];
   close: [{handle:number}, void];

@@ -272,3 +272,36 @@ test("an application database syncs complete BLOBs and reconciles offline SQL ch
     expect(check).toEqual({last: 350, plays: 5, blocked: true, full: true, table: true});
   } finally { await cleanup(); }
 });
+
+test("directory subscriptions deliver offline writes and discards and stop on abort", async ({devices}) => {
+  const {page, peer} = devices;
+  const {link, cleanup} = await openDevices(page, peer);
+  try {
+    link.online(false);
+    const seen = await page.evaluate(async () => {
+      const {space, sync} = window.example;
+      const controller = new AbortController();
+      const updates: string[][] = [];
+      let next: () => void;
+      const ready = () => new Promise<void>(resolve => { next = resolve; });
+      let update = ready();
+      const stop = space.watch("/", entries => {
+        updates.push(entries.filter(e => !e.deleted).map(e => e.name));
+        next();
+      }, {signal: controller.signal});
+      await update;
+      update = ready();
+      const {write} = await space.put("/new", new Blob(["x"]));
+      await update;
+      update = ready();
+      await sync.discard(write);
+      await update;
+      controller.abort();
+      const another = await space.put("/later", new Blob(["y"]));
+      await sync.discard(another.write);
+      stop();
+      return updates;
+    });
+    expect(seen).toEqual([[], ["new"], []]);
+  } finally { await cleanup(); }
+});
