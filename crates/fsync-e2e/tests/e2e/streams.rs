@@ -155,16 +155,22 @@ fn app_data_and_encrypted_blobs_survive_an_expired_log() {
         let blobs = s.blobs();
         let name = "private-inventory-2026";
         let sample = b"this must stay entirely private";
-        let mut bytes = data("random bytes", 1_764_213);
+        let mut bytes = data("random bytes", 5_764_213);
         bytes[..sample.len()].copy_from_slice(sample);
-        let r = blobs
-            .put(
+        let transfer = d.sync.transfer();
+        let r = transfer
+            .run(blobs.put(
                 name,
                 PutSource::Bytes(bytes.clone()),
                 "application/octet-stream",
-            )
+            ))
             .await
             .unwrap();
+        assert_eq!(transfer.progress().prepared_bytes, bytes.len() as u64);
+        assert_eq!(
+            transfer.progress().phase,
+            fsync_client::TransferPhase::Pending
+        );
         let small = blobs
             .put("small", PutSource::Bytes(sample.to_vec()), "text/plain")
             .await
@@ -196,6 +202,10 @@ fn app_data_and_encrypted_blobs_survive_an_expired_log() {
         s.log().append("my test", 1, &saved).await.unwrap();
         d.net.set_offline(false);
         d.flush().await;
+        assert!(matches!(
+            transfer.progress().phase,
+            fsync_client::TransferPhase::Synced(_)
+        ));
         assert!(s.pending().await.unwrap().is_empty());
         assert_eq!(blobs.list().await.unwrap().len(), 2);
         for req in chunks.borrow().iter().chain(batches.borrow().iter()) {
@@ -230,6 +240,13 @@ fn app_data_and_encrypted_blobs_survive_an_expired_log() {
         assert_eq!(events[0].data, saved);
         let blobs = remote.blobs();
         assert_eq!(blobs.list().await.unwrap(), [r.clone(), small.clone()]);
+        let stream = blobs.get(&r, None).await.unwrap();
+        let mut sink = fsync_client_native::Writer(Vec::new());
+        let transfer = e.sync.transfer();
+        let received = transfer.run(stream.read_to(&mut sink)).await.unwrap();
+        assert_eq!(received, bytes.len() as u64);
+        assert_eq!(transfer.progress().delivered_bytes, received);
+        assert!(sink.0 == bytes);
         assert_eq!(
             blobs
                 .get_by_id(r.id(), Some((8192, 112345)))

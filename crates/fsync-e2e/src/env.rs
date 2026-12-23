@@ -11,7 +11,7 @@ use fsync_client::{
     AccountId, AccountStatus, AutoComplete, Clock, Error, Event, EventStream, Follow, Host,
     HostError, IdTokenSource, Sync, SyncConfig, SyncPolicy,
 };
-use fsync_client_native::FileStore;
+use fsync_client_native::{FileStore, with_native_transfers};
 use fsync_server::testing::{TestOptions, TestServer};
 
 use crate::calls::{Call, MethodKey};
@@ -212,7 +212,9 @@ impl TestEnv {
             server: self.server.clone(),
             email: p.email.clone(),
         });
-        let sync = match Sync::open(self.config(label, &opts), host).await {
+        // Keep the instrumented transport and clock, with the same bounded
+        // transfer workers and prefetch defaults as a normal native device.
+        let sync = match Sync::open(self.config(label, &opts), with_native_transfers(host)).await {
             Ok(s) => s,
             Err(e) => panic!("Sync::open({label}): {e:?}"),
         };

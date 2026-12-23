@@ -212,6 +212,77 @@ fn sql_crdts_merge_on_reconnect_restart_and_bootstrap_without_server_plaintext()
 }
 
 #[test]
+fn large_local_sql_transaction_reopens_offline_and_reaches_a_cold_device_as_one_change() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let sender = env
+            .account(
+                &env.person("library@example.org"),
+                "Source",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = sender.sync.space("Library").await.unwrap();
+        let id = space.id();
+        sender.flush().await;
+        let schema = Schema::new("CREATE TABLE media (id INTEGER PRIMARY KEY, art BLOB)");
+        let mut db = Database::open(&space, "catalogue", schema.clone())
+            .await
+            .unwrap();
+        let before = db.status().through;
+        sender.net.set_offline(true);
+        let bytes = data("cover art", 5_000_000);
+        db.transaction(|tx| {
+            for (i, cover) in bytes.chunks(2_500_000).enumerate() {
+                tx.execute("INSERT INTO media VALUES(?,?)", params![i as i64, cover])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.status().pending, 1);
+        let pending = space.pending().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].pending_bytes >= bytes.len() as u64);
+        let check = |db: &Database| {
+            let rows = db
+                .query("SELECT art FROM media ORDER BY id", [])
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 2);
+            for (row, expected) in rows.iter().zip(bytes.chunks(2_500_000)) {
+                assert!(matches!(row.as_slice(), [Value::Blob(b)] if b == expected));
+            }
+        };
+        drop((db, space));
+        let sender = sender.restart(&env).await;
+        let space = sender.sync.space_by_id(id).await.unwrap();
+        let db = Database::open(&space, "catalogue", schema.clone())
+            .await
+            .unwrap();
+        check(&db);
+        sender.net.set_offline(false);
+        sender.flush().await;
+        assert_eq!(space.log().read(before, 4).await.unwrap().entries.len(), 1);
+        let receiver = env
+            .second_device(
+                &sender,
+                "Destination",
+                DeviceOpts::http_only(),
+                KeyChoice::Primary,
+            )
+            .await;
+        receiver.flush().await;
+        let remote = receiver.sync.space_by_id(id).await.unwrap();
+        let db = Database::open(&remote, "catalogue", schema).await.unwrap();
+        assert_eq!(db.status().pending, 0);
+        assert_eq!(db.status().transactions, 1);
+        assert!(remote.blobs().list().await.unwrap().is_empty());
+        check(&db);
+    });
+}
+
+#[test]
 fn sql_application_writes_obey_space_roles_and_failed_transactions_roll_back() {
     run_local(async {
         let env = TestEnv::default_env().await;
