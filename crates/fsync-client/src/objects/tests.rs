@@ -135,6 +135,52 @@ fn cancel_fetch_after_manifest() {
     assert_eq!(calls.get(), 3);
 }
 
+/// A stream can lose its whole prefetch window during a network change.
+/// Keep the open version and the exact range, including its partial ends.
+#[test]
+fn resume_interrupted_range_after_progress() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let email = "resume-read@example.org";
+    let (srv, a, s) = setup(email);
+    let bytes = data(7, 13 << 20);
+    put(&s, "/map", bytes.clone());
+    block_on(a.flush()).unwrap();
+    for stays_down in [false, true] {
+        let b = crate::testing::flows::second_device(&srv, &a, email);
+        let other = block_on(b.space("files")).unwrap();
+        let node = block_on(other.node("/map")).unwrap().unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let count = calls.clone();
+        srv.set_break_after(move |req| {
+            if !req.url.ends_with("/chunks/read") {
+                return false;
+            }
+            let n = count.get() + 1;
+            count.set(n);
+            // Let the signed manifest and the initial data group through.
+            n == 3 || (stays_down && n > 3)
+        });
+        let (start, end) = (117_000, bytes.len() - 153_000);
+        let mut stream = node.read(Some((start as u64, end as u64)));
+        let mut got = block_on(stream.next()).unwrap().unwrap();
+        let rest = block_on(stream.read_to_end());
+        if stays_down {
+            assert!(matches!(rest, Err(Error::Offline)));
+            assert!(block_on(stream.next()).is_none());
+            // At most one old window, then one conservative new probe.
+            assert!((4..=3 + b.inner.host.stream_window).contains(&calls.get()));
+        } else {
+            got.extend(rest.unwrap());
+            assert!(calls.get() >= 4);
+            assert_eq!(got.len(), end - start);
+            assert!(got == bytes[start..end]);
+        }
+        srv.set_break_after(|_| false);
+    }
+}
+
 /// A cold preview can fault in a directory page before it opens the file.
 /// Cancelling it must not affect a concurrent read on the same host.
 #[test]

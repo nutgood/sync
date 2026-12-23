@@ -291,6 +291,10 @@ impl RecentRead {
 struct ReadPace(u64);
 
 impl ReadPace {
+    // The smallest positive estimate forces one group at the minimum size
+    // and is replaced by the next measured rate, even on a very slow link.
+    const REPROBE: Self = Self(1);
+
     fn sample(self, bytes: u64, ms: u64) -> Self {
         if bytes == 0 {
             return self;
@@ -334,6 +338,9 @@ pub(crate) struct Reader {
     pending: FuturesOrdered<LocalBoxFuture<'static, Result<Incoming, Error>>>,
     prepared: VecDeque<Result<Incoming, Error>>,
     stream_bytes: u64,
+    // Only the ordered consumer advances this range. Speculative reads can
+    // finish or fail in any order. None means the stream used its one resume.
+    resume: Option<std::ops::Range<u64>>,
     #[cfg(target_arch = "wasm32")]
     verifier: Option<Rc<dyn crate::ChunkVerifier>>,
 }
@@ -372,6 +379,7 @@ impl Reader {
             pending: FuturesOrdered::new(),
             prepared: VecDeque::new(),
             stream_bytes: range.1.saturating_sub(range.0),
+            resume: Some(range.0..range.1),
             #[cfg(target_arch = "wasm32")]
             verifier: None,
         }
@@ -410,6 +418,11 @@ impl Reader {
     fn refill(&mut self, inner: &Rc<Inner>) {
         let pace = self.source.pace.get();
         let capacity = inner.host.stream_window;
+        // Leave browser connections for sync and previews. A larger
+        // window can leave minutes of data in flight after a sudden
+        // bandwidth drop, even after cancelling the old requests.
+        #[cfg(target_arch = "wasm32")]
+        let capacity = capacity.min(3);
         let max = READ_GROUP_MAX.min(super::upload::GROUP_BYTES);
         let (width, limit) =
             if pace.0 == 0 && inner.recent_read.fresh(self.source.s, inner.now_ms()) {
@@ -458,21 +471,66 @@ impl Reader {
         }
     }
 
+    async fn resume_after_disconnect(&mut self, inner: &Inner) -> Result<(), Error> {
+        let Some(range) = self.resume.take() else {
+            return Err(Error::Offline);
+        };
+        if range.end - range.start == self.stream_bytes {
+            return Err(Error::Offline);
+        }
+        // A network change can strand a whole window sized for
+        // the old link. Abort it, keep the exact same opened
+        // manifest, and re-probe from the first undelivered byte.
+        self.pending = FuturesOrdered::new();
+        self.prepared.clear();
+        self.spans = plan_range(&self.source.opened.refs, range).into();
+        // The link may still be draining discarded requests.
+        // Use the minimum window until a fresh sample arrives.
+        self.source.pace.set(ReadPace::REPROBE);
+        inner.recent_read.reset();
+        let backoff = inner.host.clock.sleep_ms(750);
+        if let Some(cancel) = inner.host.read_cancel() {
+            use futures::future::{Either, select};
+            futures::pin_mut!(backoff);
+            if let Either::Left(_) = select(cancel, backoff).await {
+                return Err(crate::host::HostError::Cancelled.into());
+            }
+        } else {
+            backoff.await;
+        }
+        Ok(())
+    }
+
     async fn next_stream_group(&mut self, inner: &Rc<Inner>) -> Result<Vec<Vec<u8>>, Error> {
-        self.refill(inner);
-        let prepared = match self.prepared.pop_front() {
-            Some(result) => result?,
-            None => self.pending.next().await.ok_or(Error::NotFound)??,
+        let prepared = loop {
+            self.refill(inner);
+            let next = match self.prepared.pop_front() {
+                Some(result) => result,
+                None => self.pending.next().await.ok_or(Error::NotFound)?,
+            };
+            match next {
+                Ok(group) => break group,
+                Err(Error::Offline) if self.source.pace.get().0 > 0 => {
+                    self.resume_after_disconnect(inner).await?;
+                }
+                Err(error) => return Err(error),
+            }
         };
         // A sequential transfer larger than the entire opportunistic cache
         // would evict every small file and its own first chunks. Explicit pins
         // and bounded previews retain their normal caching policy.
         let cache = self.stream_bytes <= inner.config.policy.cache_limit_bytes;
-        match prepared {
-            Incoming::Containers(prepared) => self.source.open(inner, prepared, None, cache).await,
+        let pieces = match prepared {
+            Incoming::Containers(prepared) => {
+                self.source.open(inner, prepared, None, cache).await?
+            }
             #[cfg(target_arch = "wasm32")]
-            Incoming::Verified(plain) => Ok(plain),
+            Incoming::Verified(plain) => plain,
+        };
+        if let Some(range) = &mut self.resume {
+            range.start += pieces.iter().map(|piece| piece.len() as u64).sum::<u64>();
         }
+        Ok(pieces)
     }
 
     pub(crate) async fn next_group(&mut self, inner: &Inner) -> Result<Vec<Vec<u8>>, Error> {
@@ -854,6 +912,11 @@ mod tests {
     fn cold_download_expands_on_success_and_slows_after_a_long_read() {
         let cold = ReadPace::default();
         assert_eq!(cold.window(8, 8 << 20), (1, 4 << 20));
+        assert_eq!(ReadPace::REPROBE.window(8, 8 << 20), (1, 1 << 20));
+        assert_eq!(
+            ReadPace::REPROBE.sample(768 << 10, 30).window(8, 8 << 20),
+            (8, 8 << 20)
+        );
         assert_eq!(
             cold.sample(0, 1).window(8, 8 << 20),
             cold.window(8, 8 << 20)
