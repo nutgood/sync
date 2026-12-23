@@ -196,6 +196,45 @@ function validate(url: string, socket = false) {
   return parsed;
 }
 
+async function responseBytes(res: Response, activity: ReturnType<TransferMeter["request"]>) {
+  // Reject unbounded responses before copying them into 32-bit WASM memory.
+  const limit = 64 * 1024 * 1024;
+  const hint = Number(res.headers.get("content-length"));
+  // A read response normally has a known length. Avoid holding a second
+  // copy of a whole group. Encoded bodies and proxies can report a different
+  // length, so the cap is always enforced on the actual bytes read.
+  let direct = Number.isSafeInteger(hint) && hint > 0 && hint <= 10*1024*1024 ?
+    new Uint8Array(hint) : undefined;
+  const chunks: Bytes[] = [];
+  let size = 0;
+  const reader = res.body?.getReader();
+  if (reader) {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error("Response exceeded the browser limit.");
+      }
+      if (res.ok) activity?.received(chunk.value.byteLength);
+      const offset = size - chunk.value.byteLength;
+      if (direct && size <= direct.length) direct.set(chunk.value,offset);
+      else {
+        if (direct) {
+          chunks.push(direct.subarray(0,offset));
+          direct = undefined;
+        }
+        chunks.push(chunk.value);
+      }
+    }
+  }
+  const bytes = direct ? direct.subarray(0,size) : new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+  return bytes;
+}
+
 async function http(method: string, url: string, headers: [string, string][], body: Bytes,
   timeout: number, controller: AbortController) {
   const timer = setTimeout(() => controller.abort(), timeout);
@@ -211,56 +250,35 @@ async function http(method: string, url: string, headers: [string, string][], bo
       method, headers, body: body.length ? payload : undefined,
       ...directRequest, signal: controller.signal, cache: "no-store",
     });
-    // A network switch can interrupt setup between consuming the invite
-    // and opening the home folder. Only replay a safe or keyed request,
-    // once, with the same bytes and deadline. Running sync has its own retry.
-    const res = await sendRequest().catch(async err => {
-      const canReplay = method === "GET" || (method === "POST" &&
-        headers.some(([name]) => name === "idempotency-key"));
-      if (!identity || running || closing || !canReplay || controller.signal.aborted) throw err;
-      await sleep(350);
-      if (closing) throw err;
-      controller.signal.throwIfAborted();
-      return sendRequest();
-    });
-    // Reject unbounded responses before copying them into 32-bit WASM memory.
-    const limit = 64 * 1024 * 1024;
-    const hint = Number(res.headers.get("content-length"));
-    // A read response normally has a known length. Avoid holding a second
-    // copy of a whole group. Encoded bodies and proxies can report a different
-    // length, so the cap is always enforced on the actual bytes read.
-    let direct = Number.isSafeInteger(hint) && hint > 0 && hint <= 10*1024*1024 ?
-      new Uint8Array(hint) : undefined;
-    const chunks: Bytes[] = [];
-    let size = 0;
-    const reader = res.body?.getReader();
-    if (reader) {
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-        if (size > limit) {
-          await reader.cancel();
-          throw new Error("Response exceeded the browser limit.");
+    const reading = method === "POST" && target.pathname.endsWith("/chunks/read");
+    for (let attempt = 0; ; attempt++) {
+      let res: Response | undefined;
+      try {
+        res = await sendRequest();
+        const bytes = await responseBytes(res, activity);
+        if (res.ok) meter.contacted();
+        completed = res;
+        return [res.status, Array.from(res.headers), bytes];
+      } catch (err) {
+        if (attempt || closing || controller.signal.aborted) throw err;
+        // A broken response stream can arrive after the headers. Only repeat
+        // this immutable chunk group, from byte zero, inside its original
+        // deadline. No bytes from a partial response reach the Rust reader.
+        if (reading) {
+          if ((res && !res.ok) || !(err instanceof TypeError ||
+              (err instanceof DOMException && err.name === "NetworkError"))) throw err;
+        } else {
+          // A network switch can interrupt setup after consuming the invite.
+          // Only replay a safe or keyed request before receiving headers.
+          const safe = method === "GET" || (method === "POST" &&
+            headers.some(([name]) => name === "idempotency-key"));
+          if (res || !identity || running || !safe) throw err;
         }
-        if (res.ok) activity?.received(chunk.value.byteLength);
-        const offset = size - chunk.value.byteLength;
-        if (direct && size <= direct.length) direct.set(chunk.value,offset);
-        else {
-          if (direct) {
-            chunks.push(direct.subarray(0,offset));
-            direct = undefined;
-          }
-          chunks.push(chunk.value);
-        }
+        await sleep(reading ? 150 : 350);
+        if (closing) throw err;
+        controller.signal.throwIfAborted();
       }
     }
-    const bytes = direct ? direct.subarray(0,size) : new Uint8Array(size);
-    let at = 0;
-    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-    if (res.ok) meter.contacted();
-    completed = res;
-    return [res.status, Array.from(res.headers), bytes];
   } catch (err) {
     if (controller.signal.aborted) throw "timeout";
     throw err;
