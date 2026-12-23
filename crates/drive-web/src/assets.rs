@@ -90,6 +90,13 @@ pub fn assets(
     } else {
         ""
     };
+    // A stale chunk URL after a rollout, or a direct request for an
+    // encoding sidecar, is a web miss. Falling through to Sync would
+    // consume the caller's anonymous protocol request budget.
+    app = app.route(
+        &format!("{prefix}/assets/{{*missing}}"),
+        get(|| async { StatusCode::NOT_FOUND }),
+    );
     for (file, data) in &files {
         let path = Path::new(file);
         let Some(mime) = public::mime(path) else {

@@ -440,6 +440,16 @@ mod http_tests {
             assert_eq!(res.headers()["cache-control"], "no-store");
             assert_eq!(res.text().await.unwrap(), "drive");
         }
+        // Repeated stale asset requests shouldn't exhaust the per-IP
+        // burst on the protocol router of a combined installation.
+        for i in 0..70 {
+            let missing = client
+                .get(format!("{base}/assets/previous-{i}.js"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), 404);
+        }
         let js = client
             .get(format!("{base}/assets/check-1234abcd.js"))
             .send()
