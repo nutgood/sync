@@ -13,13 +13,16 @@ is decided.
 
 ## S-0 Scope
 
-The crate is one process: axum HTTP API (every call of the API reference), the realtime
-WebSocket channel, a `MetaStore` (SQLite) and a `BlobStore` (local files), background
-workers, a bundled dev OIDC issuer, a pluggable mailer and a pluggable namespace-manifest
-fetcher. Profile `single-node`; one region named `default`; no packs
-(`min_pack_bytes = 0`, each chunk is one blob); no compaction; no published views
-(view ops are stored and relayed like any op; their manifest references are honoured,
-S-9.4.6).
+The server runs the axum HTTP API, the realtime WebSocket channel and background
+workers. It includes a development OIDC issuer, pluggable mailer and namespace
+manifest fetcher. The original single-node profile uses SQLite and local files.
+[PostgreSQL](../../postgresql.md) also supports local files, NFS and
+[S3](../../object-storage.md). Multiple processes require [cluster mode](../../replicas.md)
+with PostgreSQL and S3. The development issuer is local to a single process.
+
+Each chunk is one blob in the default region (`min_pack_bytes = 0`). There is no
+pack compaction. View ops are stored and relayed like any op. Their manifest
+references are honored (S-9.4.6).
 
 Out of scope here (other files own them): CBOR schemas and signing inputs of protocol
 structures (`encoding.md`), primitives and context-string constants (`crypto.md`), the
@@ -403,7 +406,7 @@ Spaces, keyrings, logs
 | 28 | `objection` | Map | S, checkpoint_n:u32, seq:u64, A | `{}` |
 | 29 | `version` | Map | S, node_tag:id32, seq:u64, op:u16 | `VersionRow` (10.6 `(space,"node",node_tag,seq)`) |
 | 30 | `version_id` | Map | S, node_tag:id32, version_id:id32 | `{seq: u64, op: u16}` |
-| 31 | `retention_cursor` | Map | S | `{after: bytes, pass_started_ms: Ms}` |
+| 31 | `retention_cursor` | Map | S | `{after: bytes, pass_started_ms: Ms, seq: Option<u64>, policy: bytes, next_ms: Option<Ms>}` |
 | 32 | `overquota_day` | Counter | S, day:u32 | bytes accepted under 11.4 allowance that UTC day |
 | 33 | `invite` | Map | invite_id:id16 | `InviteRow` |
 | 34 | `invite_by_space` | Map | S, invite_id:id16 | `{}` |
@@ -447,6 +450,12 @@ Namespaces and misc
 | 61 | `ns_spaces` | Counter | ns:str | active spaces in the namespace |
 | 62 | `idem` | Map | scope:str, key:str | `IdemRow` |
 | 63 | `idem_expiry` | Map | at_ms:ms, scope:str, key:str | `{}` |
+| 66 | `host` | Map | application key | Host identity, grants and application records |
+| 67 | `object_reap` | Map | after_ms:ms, physical generation:id32 | `{pending: bool, attempts: u32}` for shared storage |
+| 68 | `transient` | Map | coordination key | Disposable records, e.g. sign-in challenges and operator sessions |
+| 69 | `due` | Map | queue, deadline and row or scheduling key | Deadline hints, queue slots and sweep cursors (S-12.1) |
+| 70 | `reservation_by_space` | Map | S, reservation_id:str | `{}` |
+| 71 | `link_token_by_space` | Map | S, token_hash:id32 | `{}` |
 
 ### S-4.5 Row structs
 
@@ -809,10 +818,13 @@ panics → `internal` (detail omitted; logged). Exhausted `Conflict` → `unavai
 - `req_hash = BLAKE3(method || 0x00 || path_and_query || 0x00 || body)`.
 - Before running: if `idem[scope,key]` exists and `at_ms + DAY > now`: same `req_hash` →
   replay stored status, content type and body verbatim; different → `invalid_request`
-  ("Idempotency-Key reused"). A per-(scope,key) in-process async mutex serializes
-  concurrent duplicates.
-- After running: store the response unless its status is 429 or ≥ 500, plus
-  `idem_expiry`. Swept by S-12.1.
+  ("Idempotency-Key reused"). A transaction claims an unused key by writing
+  status zero and a random 16-byte claim ID in the body. Duplicate requests wait
+  up to five seconds for a reply. A claim can be replaced after 30 seconds.
+- The transaction changing the resource verifies claim ownership and replaces
+  the claim with its reply. The middleware finishes an outstanding claim for
+  other responses. Never return the pending body. Release claims for 429 or
+  server errors. S-12.1 sweeps expired claims and replies via `idem_expiry`.
 - Idempotency by content: batches (S-9.2 step 3), keyring appends (S-9.3 step 2), chain
   entries (S-10.3.4), chunks (S-10.6.3), edges (S-9.4.2).
 
@@ -1551,10 +1563,19 @@ creates heads).
 
 #### S-9.6.4 Pass
 
-Worker (S-12.1) per active space: scan `version[S, ..]` from `retention_cursor.after` in
-pages of 1,000 records (grouped by node; a node is never split across transactions:
-extend the page to the node's end), evaluate, remove, advance the cursor; one transaction
-per page. When the scan wraps, reset the cursor.
+For a due space (S-12.1), scan `version[S, ..]` from `retention_cursor.after` in
+pages of 1,000 records. Extend a page to the node's end so each node is evaluated
+as a whole. A superseded version or tombstone can make a node prunable. Visit
+changed spaces and schedule the earliest future removal found on the pass.
+Read-only pages save progress every 64 pages. Pages with removals commit their
+progress with the changes. The cursor records the starting log sequence, policy
+digest and next deadline. Recheck the inputs before settling a pass. If they
+changed, revisit earlier nodes. Reset the cursor when the pass completes.
+
+New work touches the space's scheduling slot in the same transaction. Changes to
+the owner plan schedule the owner's spaces for evaluation. Compare configuration
+and namespace policy digests during maintenance so an updated policy also reaches
+spaces with no new commits.
 
 ### S-9.7 Checkpoints and truncation (spec 6.7)
 
@@ -1566,7 +1587,9 @@ device of a current member presents a position: `SUBSCRIBE` (per space), `GET ..
 
 #### S-9.7.2 Truncation point
 
-For space S at `now`:
+New checkpoints schedule evaluation. Revisit the space when the objection window
+ends or relevant devices age out. A position advance or membership removal can
+bring a pending evaluation forward. Apply the following rules to S at `now`.
 - `ckpt_floor` = max `seq` over `checkpoint[S, *]` rows with `signed_ms + 7*DAY <= now`, not
   released, and no `objection[S, n, *]` rows. None → no truncation.
 - `dev_floor` = min `seq` over `position[S, D]` with `at_ms >= now - 90*DAY` whose
@@ -1574,7 +1597,8 @@ For space S at `now`:
 - `t = min(ckpt_floor, dev_floor)`. If `t >= oldest_seq`: delete `log[S, oldest_seq..=t]`
   (never `log_head`, which stays for the S-9.2 step 10 `seen_head` check until purge)
   (and their `devbatch` rows, found from the decoded batch's device/device_seq), in
-  transactions of ≤ 1,000 batches; uncharge their bytes (`ns_used[O, ns]`,
+  transactions of up to 1,000 batches or 16 MiB of values (always include the first),
+  then uncharge their bytes (`ns_used[O, ns]`,
   `writer_used[S, LogRow.account_id]`); set `oldest_seq = t + 1`. Truncation is disabled
   when `truncation.enabled = false`.
 
@@ -2250,23 +2274,34 @@ pub enum Worker { Reservations, Resets, Purge, Retention, Truncation, PendingMan
                   ManifestDrops, StagedChunks, Gc, BlobDeletes, NamespaceRefresh, Housekeeping }
 ```
 
-Periodic loop (only if `workers.enabled`): each worker on its own interval (below) via
-`tokio::time::interval`, decisions using `Clock`. `run_all_once` order = enum order;
-`ManifestDrops` and `BlobDeletes` run until their queues are empty. Each unit of work is
-one transaction; workers are idempotent and crash-safe (re-running continues).
+With `workers.enabled`, each worker has its own interval and uses the configured
+clock. Shared object installations elect one maintenance process. `run_all_once`
+follows enum order, attempts later workers after failures and reports the failure.
+Each worker checks current state during a transaction before applying a due item.
+Skip unreadable records for this pass and report them. Retain the records for repair.
+
+Time-ordered hints use `due[queue, at, row]`. Backfill existing expiry records in
+pages of 512. A stale hint cannot expire a renewed session or lease. Recurring
+retention and truncation work has at most one current slot per space and queue
+at `due[0, queue, row]`. The scheduling transaction also updates the matching
+hint. `due[0, queue]` holds resumable discovery progress. Initial discovery and
+weekly audits use pages of up to 2,048 rows or 16 MiB (allow one oversized
+row). Process scheduled spaces in groups of up to four concurrently. Back off a
+failed evaluation from one minute up to six hours. Stop the pass after 32
+consecutive failures.
 
 | Worker | Interval | Work (all times via Clock) |
 | --- | --- | --- |
 | Reservations | 60 s | `reservation_expiry` rows `<= now`: release `bytes - consumed`, delete (spec 11.2, 24 h) |
 | Resets | 60 s | S-9.10.2 effective and +30 d steps |
 | Purge | 1 h | S-9.13 for spaces with `deleted_ms + 30 d <= now` |
-| Retention | 1 h | S-9.6.4 for every active space |
-| Truncation | 1 h | S-9.7.2 and S-9.7.3 for every active space |
+| Retention | 1 h | S-9.6.4 for due spaces and policy changes |
+| Truncation | 1 h | S-9.7.2 and S-9.7.3 for due spaces |
 | PendingManifests | 1 h | `mstate_pending` rows with `created_ms + 7 d <= now`, `live == false`, `chunk_ref[O,M] == 0` → `manifest_drop` (spec 10.4 "pending manifest not made live within 7 days is removed and its edges rolled back") |
 | ManifestDrops | kicked + 10 s | S-9.4.5 |
 | StagedChunks | 1 h | `owner_chunk_staged` rows with `staged_ms + 7 d <= now`: if `chunk_ref == 0`, unmarked, no `mstate[O,C]`: delete the owner row (uncharge), see "owner row deletion" (spec 10.1 "deleted after 7 days") |
 | Gc | 1 h | `owner_chunk_del` rows with `del_ms + 30 d <= now`: if still `chunk_ref == 0` and marked: owner row deletion (spec 10.4 "MUST NOT be physically deleted until 30 days later") |
-| BlobDeletes | kicked + 60 s | for each `blob_delete[C]`: under the stripe lock, re-check `blob[C]` absent, `BlobStore::delete`, delete queue row |
+| BlobDeletes | kicked + 60 s | Files use `blob_delete[C]` under a stripe lock and recheck `blob[C]` is absent. Shared storage fences `object_reap` generations, confirms each deletion and reschedules failures. |
 | NamespaceRefresh | 1 h | S-9.12.2 |
 | Housekeeping | 5 min | expired `session`, `pending_session` (> 60 s), `enrollment` (expired + 1 d), `idem` (> 24 h), `lease` rows; rate-limit buckets idle > 1 h |
 
