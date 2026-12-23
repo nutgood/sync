@@ -56,7 +56,7 @@ Test access in a fresh tab before retiring the operator key. Keep a separate rec
 | Audit log | Review successful operator sign-ins, explicit sign-outs and changes, with timestamps, a session label and the affected account where applicable. Search the loaded events and load earlier entries as needed. |
 | Instance | Check readiness, live connections, database and volume usage, sign-in policy, session lifetime and proxy settings. |
 
-Use **Refresh data** for a new snapshot. Ordinary directory queries reuse a snapshot for up to ten seconds. Administrative writes invalidate it. Shared data counts toward its owner's quota. Unmetered data is included in stored bytes. Lowering a limit may prevent new writes and keeps existing data intact.
+Use **Refresh data** for new totals and search results. Individual accounts and visible account rows are read from storage. List order, filter membership and overview totals can be up to ten seconds old on another API replica. Administrative writes invalidate the local cache. During large scans, the console shares an in-progress refresh. First-time searches and full totals can take longer than opening a single account. Shared data counts toward its owner's quota. Unmetered data is included in stored bytes. Lowering a limit may prevent new writes and keeps existing data intact.
 
 **End session** closes one connection's session. A device with a valid sign-in window can reconnect. **End sessions** also clears that window for the account and requires fresh sign-in. Services use independent keys and can reconnect automatically. **Block device** prevents a specific device from reconnecting. **Suspend** stops access for an account and its services. Restoring an account leaves device blocks and signed revocations in place.
 
