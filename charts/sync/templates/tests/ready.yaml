@@ -1,39 +1,47 @@
 {{- if not .Values.maintenance }}
+{{- $api := printf "%s:%d" (include "sync.fullname" .) (int .Values.service.port) }}
+{{- $targets := dict "ready" $api }}
+{{- if .Values.web.enabled }}
+{{- $_ := set $targets "web" (printf "%s-web:8081" (include "sync.fullname" .)) }}
+{{- end }}
+{{- range $name, $connect := $targets }}
+---
 apiVersion: v1
 kind: Pod
 metadata:
-  name: {{ include "sync.fullname" . }}-test
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "sync.fullname" $ }}-test{{ if eq $name "web" }}-web{{ end }}
+  namespace: {{ $.Release.Namespace }}
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation
   labels:
-    {{- include "sync.labels" . | nindent 4 }}
+    {{- include "sync.labels" $ | nindent 4 }}
     app.kubernetes.io/component: test
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
 spec:
   automountServiceAccountToken: false
   restartPolicy: Never
   activeDeadlineSeconds: 60
   securityContext:
-    {{- include "sync.podSecurity" . | nindent 4 }}
-  {{- with .Values.imagePullSecrets }}
+    {{- include "sync.podSecurity" $ | nindent 4 }}
+  {{- with $.Values.imagePullSecrets }}
   imagePullSecrets: {{ toYaml . | nindent 4 }}
   {{- end }}
   containers:
-    - name: ready
-      image: {{ include "sync.image" . | quote }}
-      imagePullPolicy: {{ .Values.image.pullPolicy }}
+    - name: {{ $name }}
+      image: {{ include "sync.image" $ | quote }}
+      imagePullPolicy: {{ $.Values.image.pullPolicy }}
       securityContext:
-        {{- include "sync.security" . | nindent 8 }}
+        {{- include "sync.security" $ | nindent 8 }}
       args:
         - healthcheck
         - --connect
-        - {{ printf "%s:%d" (include "sync.fullname" .) (int .Values.service.port) | quote }}
+        - {{ $connect | quote }}
       resources:
         requests:
           cpu: 10m
           memory: 16Mi
         limits:
           memory: 64Mi
+{{- end }}
 {{- end }}

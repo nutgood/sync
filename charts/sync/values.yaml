@@ -9,8 +9,28 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# Keep this exact origin stable. The loopback default is for port-forward.
+# In split mode, this is the Sync API and image must be the sync-api build.
+# Keep the browser origin stable across upgrades. Loopback is for port-forward.
 publicUrl: http://127.0.0.1:8080
+web:
+  # Enable a separate, stateless Drive service with its own hostname.
+  enabled: false
+  publicUrl: http://127.0.0.1:8081
+  image:
+    repository: drive-web
+    tag: local
+    digest: ""
+    pullPolicy: IfNotPresent
+  replicas: 2
+  tlsSecret: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+# Additional trusted apps, each with a unique origin and clientId.
+browserApps: []
 trustProxy: false
 # Pause all requests and mount only the data PVC for offline backups or restore.
 maintenance: false
@@ -107,7 +127,8 @@ service:
   port: 8080
   annotations: {}
 
-# Both optional routing methods derive the host from publicUrl.
+# Public routes derive their hosts from publicUrl and web.publicUrl.
+# Provide a separate private proxy for admin.publicUrl.
 ingress:
   enabled: false
   className: ""
@@ -119,7 +140,7 @@ httpRoute:
   annotations: {}
   timeouts: {}
 
-# Applies only to the Drive pod. Supply ingress sources for your gateway.
+# Supply ingress sources for the API and web pods. The web pods need no egress.
 networkPolicy:
   enabled: false
   ingressFrom: []

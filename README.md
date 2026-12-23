@@ -26,7 +26,7 @@ Return to [http://127.0.0.1:8080](http://127.0.0.1:8080) to sign in. Ctrl-C stop
 
 ### Start with Docker and PostgreSQL 19
 
-From the repository root, build the server and retrieve the private administrator key.
+Use the [Linux amd64 and arm64 container images](deploy/images/README.md), or build locally from the repository root and retrieve the private administrator key.
 
 ```sh
 docker compose up --build -d --wait
@@ -35,7 +35,7 @@ docker compose exec -T drive cat /run/sync/admin/token
 
 Open [Sync admin](http://127.0.0.1:8080/admin/), sign in with the key and create an invitation for the first account. The [Compose guide](deploy/compose/README.md) covers TLS, secrets, updates and paired database and file backups. Stop with `docker compose down` and keep the volumes.
 
-For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions CloudNativePG with PostgreSQL 19 or connects to an existing database. The [Gateway](deploy/helm/gateway.yaml) and [Ingress](deploy/helm/ingress.yaml) examples configure HTTPS routing. Use [offline maintenance](charts/sync/README.md#back-up-both-stores) for a matched metadata and file backup.
+For Kubernetes, [install the Helm chart](charts/sync/README.md). It provisions CloudNativePG with PostgreSQL 19 or connects to an existing database. The [homelab example](deploy/helm/homelab.yaml) separates Drive and Sync, keeps admin on a private hostname and uses Pocket ID and NFS. The [Gateway](deploy/helm/gateway.yaml) and [Ingress](deploy/helm/ingress.yaml) examples configure HTTPS routing. Use [offline maintenance](charts/sync/README.md#back-up-both-stores) for a matched metadata and file backup.
 
 The native launcher uses SQLite by default. Existing installations can [migrate to PostgreSQL 19](docs/postgresql.md).
 

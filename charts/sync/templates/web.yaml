@@ -1,0 +1,146 @@
+{{- if and .Values.web.enabled (not .Values.maintenance) }}
+{{- $v := .Values -}}
+{{- $web := $v.web -}}
+{{- $name := printf "%s-web" (include "sync.fullname" .) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+    {{- include "sync.webSelector" . | nindent 4 }}
+spec:
+  replicas: {{ $web.replicas }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "sync.webSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sync.webSelector" . | nindent 8 }}
+        {{- with $v.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $v.podAnnotations }}
+      annotations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- include "sync.podSecurity" . | nindent 8 }}
+      {{- with $v.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: drive-web
+          image: {{ include "sync.containerImage" $web.image | quote }}
+          imagePullPolicy: {{ $web.image.pullPolicy }}
+          securityContext:
+            {{- include "sync.security" . | nindent 12 }}
+          env:
+            - name: DRIVE_PUBLIC_URL
+              value: {{ $web.publicUrl | quote }}
+            - name: FSYNC_PUBLIC_URL
+              value: {{ $v.publicUrl | quote }}
+          ports:
+            - name: http
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources: {{ toYaml $web.resources | nindent 12 }}
+      topologySpreadConstraints:
+        - topologyKey: kubernetes.io/hostname
+          maxSkew: 1
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "sync.webSelector" . | nindent 14 }}
+      {{- with $v.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+    {{- include "sync.webSelector" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "sync.webSelector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http
+{{- if gt (int $web.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "sync.webSelector" . | nindent 6 }}
+{{- end }}
+{{- if $v.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sync.webSelector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: http
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: test
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- toYaml $v.networkPolicy.ingressFrom | nindent 8 }}
+  egress: []
+{{- end }}
+{{- end }}

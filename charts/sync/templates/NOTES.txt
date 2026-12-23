@@ -2,12 +2,26 @@
 Drive is offline. Only the maintenance container can access the data volume.
 Check the database and file backup together before setting maintenance=false.
 {{ else -}}
+{{- if .Values.web.enabled }}
+Sync API is at {{ .Values.publicUrl }}/
+Drive is at {{ .Values.web.publicUrl }}/
+{{- if hasPrefix "http://" .Values.web.publicUrl }}
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "sync.fullname" . }}-web {{ default "80" (trimPrefix ":" (regexFind ":[0-9]+$" .Values.web.publicUrl)) }}:8081
+{{- end }}
+{{- else }}
 Drive and Sync share {{ .Values.publicUrl }}/
+{{- end }}
+{{- if .Values.oidc.enabled }}
+Register {{ ternary .Values.web.publicUrl .Values.publicUrl .Values.web.enabled }}/drive/oidc/callback with your identity provider.
+{{- end }}
 {{ if hasPrefix "http://" .Values.publicUrl }}
 For local access, run
   kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "sync.fullname" . }} {{ default "80" (trimPrefix ":" (regexFind ":[0-9]+$" .Values.publicUrl)) }}:{{ .Values.service.port }}
 {{ end }}
 {{ if .Values.admin.enabled }}
+{{- if .Values.admin.publicUrl }}
+Point a private proxy at service/{{ include "sync.fullname" . }}:{{ .Values.service.port }} and preserve the admin Host header.
+{{- end }}
 Open {{ default .Values.publicUrl .Values.admin.publicUrl }}/admin/ to create invitations.
 {{ if .Values.admin.oidc.enabled -}}
 Use an authorized provider account and register {{ default .Values.publicUrl .Values.admin.publicUrl }}/admin/oidc/callback.

@@ -113,4 +113,52 @@ invalid -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oi
 invalid -f deploy/helm/gateway.yaml --set 'oidc.syncClientIds[0]=drive'
 invalid -f deploy/helm/gateway.yaml --set oidc.clientSecret=inline
 invalid -f deploy/helm/external.yaml --set database.external.password=inline
+lab=deploy/helm/homelab.yaml
+render -f "$lab"
+accept 'image: "ghcr.io/nutgood/sync:main"'
+accept 'image: "ghcr.io/nutgood/drive:main"'
+accept 'name: FSYNC_API_ONLY'
+accept 'name: FSYNC_REQUIRE_NFS'
+accept 'name: FSYNC_ADMIN_DISABLE_KEY'
+accept 'name: FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE'
+accept 'name: FSYNC_OIDC_CLIENT_SECRET_FILE'
+accept 'value: "https://sync-admin.example.ts.net"'
+accept 'name: team-sync-web'
+accept 'kind: PodDisruptionBudget'
+accept 'port: 8081'
+accept 'team-sync-web:8081'
+reject 'name: admin-key'
+reject 'kind: PersistentVolumeClaim'
+reject 'name: FSYNC_ADMIN_TOKEN_FILE'
+test "$(grep -c '^kind: HTTPRoute$' "$out")" -eq 2
+test "$(grep -c 'sync-admin.example.ts.net' "$out")" -eq 1
+# A fresh web replica has no Secret, database connection or volume.
+if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" |
+    grep -Eq 'secretName|volumeMounts|FSYNC_(OIDC|DATABASE|ADMIN)|serviceAccountName'; then
+    echo 'Unexpected credential or storage access for web' >&2
+    exit 1
+fi
+render -f "$lab" --set httpRoute.enabled=false --set ingress.enabled=true \
+    --set web.tlsSecret=drive-cert --set ingress.tlsSecret=api-cert --set web.replicas=1 \
+    --set 'browserApps[0].origin=https://music.example.org' --set 'browserApps[0].clientId=music'
+accept 'name: FSYNC_BROWSER_APPS'
+accept 'host: "drive.example.org"'
+accept 'secretName: "drive-cert"'
+accept 'secretName: "api-cert"'
+reject 'kind: PodDisruptionBudget'
+reject 'host: "sync-admin.example.ts.net"'
+render -f "$lab" --set maintenance=true
+reject 'name: drive-web'
+reject 'kind: PodDisruptionBudget'
+reject 'name: FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE'
+render -f "$lab" --set web.image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+accept 'ghcr.io/nutgood/drive@sha256:aaaa'
+invalid --set web.enabled=true
+invalid -f "$lab" --set web.publicUrl=https://sync.example.org
+invalid -f "$lab" --set web.publicUrl=https://sync.example.org:9090
+invalid -f "$lab" --set web.publicUrl=http://localhost:8081
+invalid -f "$lab" --set web.replicas=0
+invalid -f "$lab" --set admin.publicUrl=https://drive.example.org
+invalid -f "$lab" --set 'browserApps[0].origin=https://music.example.org' --set 'browserApps[0].clientId=drive-web'
+invalid -f "$lab" --set 'browserApps[0].origin=https://sync-admin.example.ts.net' --set 'browserApps[0].clientId=other'
 echo "Sync chart render checks passed."

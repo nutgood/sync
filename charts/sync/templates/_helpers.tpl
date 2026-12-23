@@ -29,15 +29,21 @@ app.kubernetes.io/part-of: sync
 {{- end -}}
 
 {{- define "sync.image" -}}
-{{- if .Values.image.digest -}}
-{{ printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- include "sync.containerImage" .Values.image -}}
+{{- end -}}
+
+{{- define "sync.containerImage" -}}
+{{- if .digest -}}
+{{ printf "%s@%s" .repository .digest }}
 {{- else -}}
-{{ printf "%s:%s" .Values.image.repository .Values.image.tag }}
+{{ printf "%s:%s" .repository .tag }}
 {{- end -}}
 {{- end -}}
 
-{{- define "sync.hostname" -}}
-{{- (urlParse .Values.publicUrl).hostname -}}
+{{- define "sync.webSelector" -}}
+app.kubernetes.io/name: {{ include "sync.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: web
 {{- end -}}
 
 {{- define "sync.security" -}}
@@ -73,9 +79,37 @@ seccompProfile:
 {{- if not (regexMatch "^[a-z]" (include "sync.fullname" .)) -}}
 {{ fail "Use a release name or fullnameOverride beginning with a letter" }}
 {{- end -}}
-{{- $port := trimPrefix ":" (regexFind ":[0-9]+$" $v.publicUrl) -}}
-{{- if gt (int $port) 65535 -}}
+{{- $origins := list (lower $v.publicUrl) -}}
+{{- $clients := list "drive-web" -}}
+{{- if $v.admin.publicUrl -}}
+{{- if has (lower $v.admin.publicUrl) $origins -}}
+{{ fail "Leave admin.publicUrl empty to use the API origin" }}
+{{- end -}}
+{{- $origins = append $origins (lower $v.admin.publicUrl) -}}
+{{- end -}}
+{{- if $v.web.enabled -}}
+{{- if has (lower $v.web.publicUrl) $origins -}}
+{{ fail "Use a separate web.publicUrl for Drive" }}
+{{- end -}}
+{{- if eq $v.image.repository "sync-host" -}}
+{{ fail "Select the sync-api image using image.repository for a split deployment" }}
+{{- end -}}
+{{- $origins = append $origins (lower $v.web.publicUrl) -}}
+{{- end -}}
+{{- range $app := $v.browserApps -}}
+{{- if or (has (lower $app.origin) $origins) (has $app.clientId $clients) -}}
+{{ fail "Every browser application needs a distinct origin and clientId" }}
+{{- end -}}
+{{- $origins = append $origins (lower $app.origin) -}}
+{{- $clients = append $clients $app.clientId -}}
+{{- end -}}
+{{- range $origin := $origins -}}
+{{- if gt (int (trimPrefix ":" (regexFind ":[0-9]+$" $origin))) 65535 -}}
 {{ fail "Invalid publicUrl port" }}
+{{- end -}}
+{{- if and (hasPrefix "https://" $v.publicUrl) (not (hasPrefix "https://" $origin)) -}}
+{{ fail "An HTTPS API requires HTTPS browser origins" }}
+{{- end -}}
 {{- end -}}
 {{- range $label, $value := $v.podLabels -}}
 {{- if has $label (list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" "sync-serving") -}}
@@ -129,6 +163,9 @@ seccompProfile:
 {{- if or $v.ingress.enabled $v.httpRoute.enabled -}}
 {{- if not (hasPrefix "https://" $v.publicUrl) -}}
 {{ fail "Use an HTTPS publicUrl when enabling routing" }}
+{{- end -}}
+{{- if and $v.web.enabled (eq (lower (urlParse $v.publicUrl).hostname) (lower (urlParse $v.web.publicUrl).hostname)) -}}
+{{ fail "Use separate hostnames for the API and web routes" }}
 {{- end -}}
 {{- if and $v.ingress.enabled $v.httpRoute.enabled -}}
 {{ fail "Choose either ingress or httpRoute" }}

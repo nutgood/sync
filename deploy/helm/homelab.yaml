@@ -1,0 +1,70 @@
+# Replace these example hostnames, client IDs, Secret names and image tags.
+# Pre-create sync-objects on NFS and both OIDC Secrets (key client-secret).
+# Supply image.digest and web.image.digest from the same release before install.
+image:
+  repository: ghcr.io/nutgood/sync
+  tag: main
+publicUrl: https://sync.example.org
+web:
+  enabled: true
+  publicUrl: https://drive.example.org
+  replicas: 2
+  image:
+    repository: ghcr.io/nutgood/drive
+    tag: main
+
+# Only the two public services share this listener. The tailnet must route
+# the admin host to the API Service on port 8080 and preserve the Host header.
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: edge
+      namespace: gateways
+      sectionName: https
+
+oidc:
+  enabled: true
+  issuer: https://id.example.org
+  name: Pocket ID
+  clientId: drive-web-oidc
+  existingSecret: drive-oidc
+  localLogin: false
+  registration: invite
+
+admin:
+  publicUrl: https://sync-admin.example.ts.net
+  keyLogin: false
+  oidc:
+    enabled: true
+    issuer: https://id.example.org
+    name: Pocket ID
+    clientId: sync-operators
+    existingSecret: sync-admin-oidc
+    groups: [sync-operators]
+
+# Give PostgreSQL its own block volumes. Only the encrypted object store,
+# upload directory and host state use the NFS claim.
+database:
+  mode: cnpg
+  poolSize: 24
+  cnpg:
+    instances: 3
+    synchronous: required
+    storage:
+      size: 100Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        memory: 4Gi
+persistence:
+  existingClaim: sync-objects
+  requireNfs: true
+quota: 100GiB
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 2Gi

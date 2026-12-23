@@ -104,7 +104,21 @@ spec:
             - {{ $v.quota | quote }}
           env:
             - name: DRIVE_PUBLIC_URL
+              value: {{ ternary $v.web.publicUrl $v.publicUrl $v.web.enabled | quote }}
+            {{- if $v.web.enabled }}
+            - name: FSYNC_API_ONLY
+              value: "true"
+            - name: FSYNC_PUBLIC_URL
               value: {{ $v.publicUrl | quote }}
+            {{- end }}
+            {{- with $v.browserApps }}
+            - name: FSYNC_BROWSER_APPS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- if and $admin.enabled (not $keyLogin) }}
+            - name: FSYNC_ADMIN_DISABLE_KEY
+              value: "true"
+            {{- end }}
             {{- if $v.persistence.requireNfs }}
             - name: FSYNC_REQUIRE_NFS
               value: "true"

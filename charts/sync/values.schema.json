@@ -39,7 +39,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "publicUrl", "trustProxy", "maintenance", "quota", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
+  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
   "properties": {
     "global": { "type": "object" },
     "image": {
@@ -62,6 +62,31 @@
         "pullPolicy": {
           "type": "string",
           "enum": ["Always", "IfNotPresent", "Never"]
+        }
+      }
+    },
+    "web": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "publicUrl", "image", "replicas", "resources"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "publicUrl": { "$ref": "#/properties/publicUrl" },
+        "image": { "$ref": "#/properties/image" },
+        "tlsSecret": { "$ref": "#/definitions/name" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "resources": { "type": "object" }
+      }
+    },
+    "browserApps": {
+      "type": "array", "maxItems": 64, "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["origin", "clientId"],
+        "properties": {
+          "origin": { "$ref": "#/properties/publicUrl" },
+          "clientId": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,128}$" }
         }
       }
     },

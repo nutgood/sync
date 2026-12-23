@@ -1,6 +1,6 @@
 # Sync on Kubernetes
 
-One Drive pod serves the Svelte client, Sync API and [Sync admin](../../docs/admin.md). By default the chart provisions a three-instance PostgreSQL 19 cluster through CloudNativePG. Drive stores encrypted objects on a separate PVC. A database failover can interrupt requests. Drive reconnects through the writable service. Plan for downtime when the application moves, restarts or upgrades.
+The default deployment serves Drive, the Sync API and [Sync admin](../../docs/admin.md) in one pod. The [split deployment](#separate-drive-and-sync) gives Drive its own origin and stateless replicas. By default the chart provisions a three-instance PostgreSQL 19 cluster through CloudNativePG. Drive stores encrypted objects on a separate PVC. A database failover can interrupt requests. Drive reconnects through the writable service. Plan for downtime when the application moves, restarts or upgrades.
 
 | Component | Default | Alternatives |
 | --- | --- | --- |
@@ -8,7 +8,7 @@ One Drive pod serves the Svelte client, Sync API and [Sync admin](../../docs/adm
 | Files | 100 GiB ReadWriteOnce PVC | Set `persistence.existingClaim` to a dedicated writable PVC |
 | Access | ClusterIP and local port forwarding | Gateway API or Ingress with HTTPS |
 | Sign-in | Local accounts by invitation | [OpenID Connect](../../docs/oidc.md), optionally alongside local sign-in |
-| Administration | Private key generated once on the volume | Mount an existing Secret or set `admin.enabled=false` |
+| Administration | Private key generated once on the volume | [Operator OIDC](#administrator-sign-in), an existing Secret or `admin.enabled=false` |
 
 ## First installation
 
@@ -42,7 +42,7 @@ for node in $(kind get nodes --name my-cluster); do
 done
 ```
 
-For a remote cluster, publish your build to your own registry. Set `image.repository` and `image.tag` or `image.digest` in a private values file and supply `-f your-values.yaml` on install and every upgrade. A digest takes precedence over the tag. Use `imagePullSecrets` for private registries. The default `sync-host:local` refers to your build.
+For a remote cluster, use the [published images](../../deploy/images/README.md) or your own registry. Set `image.repository` and `image.tag` or `image.digest` in a private values file and supply `-f your-values.yaml` on install and every upgrade. A digest takes precedence over the tag. Use `imagePullSecrets` for private registries. The default `sync-host:local` refers to your build.
 
 For the port-forwarded instance, read the operator key privately in another terminal.
 
@@ -51,6 +51,27 @@ kubectl -n files exec deploy/team-sync -c drive -- cat /data/operator/token
 ```
 
 Use it at [Sync admin](http://127.0.0.1:8080/admin/). Create an invitation, open it in a separate profile and [save the recovery key](../../drive/INSTALL.md#first-account). Without the admin console, run `kubectl -n files exec deploy/team-sync -c drive -- drive --data /data/sync invite`. Keep invitations and keys out of logs. Choose the final public origin **before** registering real users.
+
+## Separate Drive and Sync
+
+Start from [homelab.yaml](../../deploy/helm/homelab.yaml). The example runs one Sync API on port 8080 with encrypted objects on [NFS](../../docs/nfs.md), three CloudNativePG instances with independent block volumes, and two stateless Drive pods on port 8081. The default combined deployment remains available with `web.enabled=false`.
+
+1. Choose matching [API and Drive image digests](../../deploy/images/README.md) for `image` and `web.image`. Grant the cluster read access to both. Pre-create the NFS claim and verify the mount permissions. Pick a block storage class for the database.
+2. Set the API `publicUrl`, Drive `web.publicUrl` and optional private `admin.publicUrl`. Keep these origins stable. Configure the public Gateway listener or switch to Ingress with `ingress.tlsSecret` and `web.tlsSecret`. These routes never add the private hostname.
+3. For [Pocket ID](../../docs/oidc.md), create two clients and two Kubernetes Secrets, each containing the key `client-secret`. Register `/drive/oidc/callback` on the **Drive** origin and `/admin/oidc/callback` on the **admin** origin. Restrict the operator client in Pocket ID and set the exact signed group or subject allowlist in the chart. The sample uses OIDC only and requires invitations for new Drive accounts. Verify operator access before disabling an existing key or local login.
+4. Route the private hostname through a separate, tailnet-only proxy to the **API** Service, preserving the original Host. Restrict the API Service to trusted proxies. Reject forged Host and forwarding headers at the public edge. The application also rejects operator paths on the public API when the private hostname is configured.
+5. Copy the example into private values, then run the following from the repository root.
+
+```sh
+helm upgrade --install team charts/sync --namespace files --create-namespace \
+  -f private.yaml --wait --timeout 10m
+kubectl -n files wait --for=condition=Ready cluster.postgresql.cnpg.io/team-sync-db --timeout=10m
+helm test team -n files --logs
+```
+
+The web pods have no storage mount, service account token, database access or OIDC credentials. Set `networkPolicy.enabled=true` and configure `networkPolicy.ingressFrom` to restrict inbound traffic and deny web pod egress on clusters that enforce NetworkPolicy. The browser talks to the API. List extra first-party [browser apps](../../docs/browser-apps.md) in `browserApps`, each with a unique `origin` and `clientId`. An additional application needs its own deployment. The chart only serves Drive.
+
+Keep at least two web replicas for rolling updates. The API uses Recreate with a single writer when using a file volume. A PostgreSQL standby or another web replica cannot take over object writes. The [offline backup](#back-up-both-stores) procedure removes the web deployment during maintenance.
 
 ## Route a public origin
 

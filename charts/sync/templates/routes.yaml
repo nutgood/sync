@@ -1,55 +1,64 @@
-{{- if .Values.ingress.enabled }}
+{{- $name := include "sync.fullname" . -}}
+{{- $apps := list (dict "name" $name "url" .Values.publicUrl "tls" .Values.ingress.tlsSecret "port" .Values.service.port) -}}
+{{- if .Values.web.enabled -}}
+{{- $apps = append $apps (dict "name" (printf "%s-web" $name) "url" .Values.web.publicUrl "tls" .Values.web.tlsSecret "port" 8081) -}}
+{{- end -}}
+{{- range $app := $apps }}
+{{- if $.Values.ingress.enabled }}
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "sync.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $app.name }}
+  namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "sync.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+    {{- include "sync.labels" $ | nindent 4 }}
+  {{- with $.Values.ingress.annotations }}
   annotations: {{ toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.ingress.className }}
+  {{- with $.Values.ingress.className }}
   ingressClassName: {{ . | quote }}
   {{- end }}
   tls:
     - hosts:
-        - {{ include "sync.hostname" . | quote }}
-      {{- with .Values.ingress.tlsSecret }}
+        - {{ (urlParse $app.url).hostname | quote }}
+      {{- with $app.tls }}
       secretName: {{ . | quote }}
       {{- end }}
   rules:
-    - host: {{ include "sync.hostname" . | quote }}
+    - host: {{ (urlParse $app.url).hostname | quote }}
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ include "sync.fullname" . }}
+                name: {{ $app.name }}
                 port:
                   name: http
-{{- else if .Values.httpRoute.enabled }}
+{{- else if $.Values.httpRoute.enabled }}
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ include "sync.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $app.name }}
+  namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "sync.labels" . | nindent 4 }}
-  {{- with .Values.httpRoute.annotations }}
+    {{- include "sync.labels" $ | nindent 4 }}
+  {{- with $.Values.httpRoute.annotations }}
   annotations: {{ toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  parentRefs: {{ toYaml .Values.httpRoute.parentRefs | nindent 4 }}
+  parentRefs: {{ toYaml $.Values.httpRoute.parentRefs | nindent 4 }}
   hostnames:
-    - {{ include "sync.hostname" . | quote }}
+    - {{ (urlParse $app.url).hostname | quote }}
   rules:
     - backendRefs:
-        - name: {{ include "sync.fullname" . }}
-          port: {{ .Values.service.port }}
-      {{- with .Values.httpRoute.timeouts }}
+        - name: {{ $app.name }}
+          port: {{ $app.port }}
+      {{- with $.Values.httpRoute.timeouts }}
       timeouts: {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
 {{- end }}
