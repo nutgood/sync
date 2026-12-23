@@ -1,14 +1,15 @@
 # Encrypted Drive transfers
 
-Drive stages an encrypted file on the sender, uploads its objects and
-commits a signed change. The receiving browser can then list the file
-before downloading its contents. Measure all three times to separate
-the browser's local work from the cost of moving bytes over a link.
+Drive displays the name while it prepares the file. It uploads durable
+groups of encrypted objects during preparation. The other browser lists
+the file once the sender publishes a signed change. Measure the initial
+page update, the local save, visibility on the other device and its
+download separately.
 
-The [offline report](benchmarks/README.md) compares all four file sizes and
-six profiles. It also presents a separate object storage experiment.
+## Earlier one-gigabyte measurements
 
-## One gigabyte
+The table covers the earlier storage changes in `c3b9a2c`. The current
+browser overlaps more work and uses on-disk profiles by default.
 
 Median seconds for a 1,000,000,000-byte file. A lower time is faster.
 Upload includes local preparation. Download includes saving on the peer.
@@ -49,7 +50,10 @@ incompressible input files across the two builds. Each size and trial
 uses distinct content. No production account or user file is involved.
 
 1. Start the clock at file selection. Record `local_ms` when the sender
-   lists the file, then `upload_ms` when the peer lists it.
+   can open the file, then `upload_ms` when the peer lists it. The current
+   harness also records `feedbackMs` from the file input event until the
+   name appears on the page, and `sentAtLocal` for the traffic already sent
+   when the local save finishes.
 2. Start a new clock at the peer's download menu. Record `download_ms`
    when the browser finishes the save. Above 64 MiB the harness replaces
    only the native save dialog with a writable file in the browser's
@@ -97,13 +101,35 @@ export DRIVE_TRANSFER_BENCH=1
 export DRIVE_BENCH_FILES="$(mktemp -d)"
 export DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/results.jsonl"
 cd drive
-export NODE_OPTIONS="--require=$PWD/tests/benchmark/lean-cdp.cjs"
 npx playwright install chromium
 DRIVE_BENCH_NETWORKS=local DRIVE_BENCH_MB=1 \
   npm test -- --workers=1 tests/transfer-bench.spec.ts
 export DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/sweep.jsonl"
 DRIVE_BENCH_REPEAT=3 DRIVE_BENCH_NETWORKS=local,fiber,home,remote,mobile \
   DRIVE_BENCH_MB=1,10,100,1000 \
+  npm test -- --workers=1 tests/transfer-bench.spec.ts
+```
+
+The default test starts two independent browser profiles on disk. To
+reproduce the earlier measurements, use `DRIVE_BENCH_PROFILE=temporary`
+and set `NODE_OPTIONS="--require=$PWD/tests/benchmark/lean-cdp.cjs"` in
+the `drive` directory. Keep the profile mode and instrumentation the same
+across builds.
+
+For [selections](../../drive/tests/selection-bench.spec.ts), send 24
+different 64 kB files together. The peer lists every file, builds one
+ZIP and checks each member after the download timer stops. To test
+recovery during a download, change the simulated link after the first
+70 MB. The relay limits downloads to 3 Mbps for 100 seconds before
+restoring gigabit speed. This scenario has a separate report because its
+link speed changes during the test.
+
+```sh
+DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/selections.jsonl" \
+  DRIVE_SELECTION_BENCH=1 DRIVE_BENCH_REPEAT=3 \
+  npm test -- --workers=1 tests/selection-bench.spec.ts
+DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/slowdown.jsonl" \
+  DRIVE_BENCH_SLOWDOWN=1 DRIVE_BENCH_NETWORKS=fiber DRIVE_BENCH_MB=200 \
   npm test -- --workers=1 tests/transfer-bench.spec.ts
 ```
 
