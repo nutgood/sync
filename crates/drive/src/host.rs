@@ -37,6 +37,9 @@ pub struct Registration {
 
 #[derive(Serialize, Deserialize)]
 pub struct LoginToken {
+    /// Absent on login grants created before additional browser clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
     pub issuer: String,
     pub subject: String,
     pub email: Option<String>,
@@ -210,6 +213,7 @@ fn import_local(tx: &mut dyn WriteTx, path: &Path) -> Result<String, Failure> {
             tx,
             &hash,
             &LoginToken {
+                client_id: None,
                 issuer: format!("urn:drive:{salt}"),
                 email: Some(format!("{subject}@drive.invalid")),
                 subject,

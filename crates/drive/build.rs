@@ -2,7 +2,7 @@
 //! builds the UI first and explicitly supplies its output for this invocation.
 #![forbid(unsafe_code)]
 
-#[path = "src/public.rs"]
+#[path = "../drive-web/src/public.rs"]
 mod public;
 
 use std::env;
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/public.rs");
+    println!("cargo:rerun-if-changed=../drive-web/src/public.rs");
     println!("cargo:rerun-if-env-changed=DRIVE_EMBED_WEB");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("web.rs");
     let mut code = File::create(out)?;

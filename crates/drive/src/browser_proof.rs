@@ -54,8 +54,8 @@ async fn checkpoint_host() {
         .unwrap()
         .unwrap();
     // Playwright launches the test executable from drive/.
-    let web = assets(Some(std::path::Path::new("dist"))).unwrap();
-    let app = drive_router(&server, id, web);
+    let web = assets(Some(std::path::Path::new("dist")), &[], Site::Combined).unwrap();
+    let app = drive_router(&server, id, web, Sites::load(&cli, &origin).unwrap());
     let (stop, end) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.serve_router(app, listener, async {
         let _ = end.await;

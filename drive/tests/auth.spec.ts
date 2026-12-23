@@ -97,7 +97,7 @@ test("interrupted signup resumes in the same browser after another login", async
 for (const problem of ["connection loss", "proxy timeout", "request never sent"]) {
   test("one-time setup can resume after " + problem, async ({drive,page,context}) => {
     let creates = 0;
-    await context.route("**/drive/login",async route => {
+    await context.route("**/v1/identity/login",async route => {
       if (!route.request().postDataJSON().invite) return route.continue();
       if (++creates > 1) return route.continue();
       if (problem === "request never sent") return route.abort("failed");
@@ -134,7 +134,7 @@ test("losing the first session reply resumes recovery key setup without another 
     if (req.method() !== "POST") return;
     const path = new URL(req.url()).pathname;
     if (path === "/v1/accounts") accounts++;
-    if (path === "/drive/login" && req.postDataJSON().invite) invitations++;
+    if (path === "/v1/identity/login" && req.postDataJSON().invite) invitations++;
   });
   await context.route("**/v1/sessions",async route=>{
     if (route.request().method() !== "POST" || ++sessions !== 1) return route.continue();

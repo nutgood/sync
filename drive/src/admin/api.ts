@@ -40,6 +40,7 @@ type Ticket=Operator & {session:string;idle:number};
 export interface Host {
   adminLogin:{key:boolean;oidc:{name:string;issuer:string;subjects:number;groups:number}|null};
   login:import("../oidc").LoginOptions;
+  apps:{origin:string;clientId:string;callback:string}[];
   origin:string; backend:string; pool:number|null; version:string; connections:number; started:number;
   workers:boolean; plans:{name:string; quota:number}[]; defaultQuota:number; sessionSeconds:number; proxy:boolean;
 }
@@ -89,7 +90,7 @@ const pending="sync.admin.oidc.pending";
 
 async function signInRequest<T>(path:string,body?:object):Promise<T> {
   const res=await fetch("/admin/api/"+path,{
-    mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",
+    mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"same-origin",
     method:body?"POST":"GET",headers:body?{"Content-Type":"application/json"}:{},
     body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(35000),
   }).catch(()=>{throw new Error("Couldn’t contact Sync admin. Check the connection and try again.");});
@@ -167,14 +168,14 @@ export class AdminApi {
     const token=this.#session;
     this.clear();
     if (token) void fetch("/admin/api/session",{
-      method:"DELETE",headers:{Authorization:"Bearer "+token},redirect:"error",credentials:"omit",keepalive:true,
+      method:"DELETE",headers:{Authorization:"Bearer "+token},redirect:"error",credentials:"omit",mode:"same-origin",referrerPolicy:"same-origin",keepalive:true,
     }).catch(()=>{});
   }
   async request<T>(path:string,method="GET",body?:unknown,loginKey?:string,signal?:AbortSignal):Promise<T> {
     const token=loginKey ?? this.#session;
     if (!token) throw new Error("Sign in to Sync admin.");
     const res=await fetch("/admin/api"+path,{
-      method,signal,redirect:"error",cache:"no-store",credentials:"omit",
+      method,signal,redirect:"error",cache:"no-store",credentials:"omit",mode:"same-origin",referrerPolicy:"same-origin",
       headers:{Authorization:"Bearer "+token,...(body===undefined?{}:{"Content-Type":"application/json"})},
       body:body===undefined ? undefined : JSON.stringify(body),
     });

@@ -12,13 +12,32 @@ use axum::routing::get;
 
 use crate::{Failure, public};
 
-const EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
+fn configure(html: &Bytes, key: &str, value: &str) -> Result<Bytes, Failure> {
+    let marker = format!(r#"<meta name="{key}" content="">"#);
+    let source = std::str::from_utf8(html)?;
+    if !source.contains(&marker) {
+        return Err(format!("Missing {key} marker. Rebuild the web app.").into());
+    }
+    let tag = format!(r#"<meta name="{key}" content="{}">"#, crate::origin(value)?);
+    Ok(Bytes::from(source.replacen(&marker, &tag, 1)))
+}
 
-pub(super) fn assets(dir: Option<&Path>) -> Result<Router, Failure> {
+#[derive(Clone, Copy)]
+pub enum Site<'a> {
+    Combined,
+    Admin { drive: Option<&'a str> },
+    Drive { api: &'a str },
+}
+
+pub fn assets(
+    dir: Option<&Path>,
+    embedded: &'static [(&'static str, &'static [u8])],
+    site: Site<'_>,
+) -> Result<Router, Failure> {
     // Bundles don't inspect the working directory for web code. An explicit
     // --web overrides the complete app, so assets from two builds never mix.
-    let files: BTreeMap<String, Bytes> = if dir.is_none() && !EMBEDDED.is_empty() {
-        EMBEDDED
+    let files: BTreeMap<String, Bytes> = if dir.is_none() && !embedded.is_empty() {
+        embedded
             .iter()
             .map(|&(name, data)| (name.to_owned(), Bytes::from_static(data)))
             .collect()
@@ -41,17 +60,33 @@ pub(super) fn assets(dir: Option<&Path>) -> Result<Router, Failure> {
         .get("index.html")
         .ok_or("missing Drive index")?
         .clone();
+    let html = match site {
+        Site::Drive { api } => configure(&html, "sync-api", api)?,
+        Site::Admin { drive: Some(drive) } => configure(&html, "drive-origin", drive)?,
+        _ => html,
+    };
     let index =
         get(move || async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html) });
-    let mut app = Router::new()
-        .route("/", index.clone())
-        .route("/drive/oidc/callback", index.clone())
-        .route("/drive/oidc/connect", index.clone())
-        .route("/admin", index.clone())
-        .route("/admin/", index.clone())
-        .route("/admin/oidc/callback", index.clone())
-        .route("/link/{space}", index.clone())
-        .route("/join/{id}", index);
+    let mut app = Router::new();
+    if !matches!(site, Site::Drive { .. }) {
+        app = app
+            .route("/admin", index.clone())
+            .route("/admin/", index.clone())
+            .route("/admin/oidc/callback", index.clone());
+    }
+    if !matches!(site, Site::Admin { .. }) {
+        app = app
+            .route("/", index.clone())
+            .route("/drive/oidc/callback", index.clone())
+            .route("/drive/oidc/connect", index.clone())
+            .route("/link/{space}", index.clone())
+            .route("/join/{id}", index);
+    }
+    let prefix = if matches!(site, Site::Admin { .. }) {
+        "/admin"
+    } else {
+        ""
+    };
     for (file, data) in &files {
         let path = Path::new(file);
         let Some(mime) = public::mime(path) else {
@@ -79,7 +114,7 @@ pub(super) fn assets(dir: Option<&Path>) -> Result<Router, Failure> {
             "no-store"
         };
         app = app.route(
-            &format!("/{file}"),
+            &format!("{prefix}/{file}"),
             get(move |headers: HeaderMap| async move { body.respond(&headers, mime, cache) }),
         );
     }

@@ -44,7 +44,9 @@ enum Session {
 pub struct Drive {
     session: Session,
     host: Host,
+    // Session proofs and protocol links always use the API origin.
     origin: String,
+    web_origin: String,
     // The worker serializes list and scan commands. Hold on to a snapshot only for a
     // sequence of list/scan requests, so live pushes cannot skip or repeat rows.
     page: RefCell<Option<(SpaceId, Directory)>>,
@@ -111,13 +113,18 @@ fn config(origin: &str, label: &str) -> SyncConfig {
 
 #[wasm_bindgen]
 impl Drive {
-    pub async fn open(origin: String, label: String) -> Result<Drive, JsValue> {
+    pub async fn open(
+        origin: String,
+        label: String,
+        web_origin: Option<String>,
+    ) -> Result<Drive, JsValue> {
         let host = Host::new(Browser, Browser, Browser).with_id_tokens(Browser);
         let sync = Sync::open(config(&origin, &label), host.clone())
             .await
             .map_err(public_error)?;
         Ok(Self {
             session: Session::Device(sync),
+            web_origin: web_origin.unwrap_or_else(|| origin.clone()),
             host,
             origin,
             page: RefCell::default(),
@@ -127,16 +134,23 @@ impl Drive {
     }
 
     /// Link sessions never open a device's IndexedDB, credentials or outbox.
-    pub async fn link(origin: String, url: String) -> Result<Drive, JsValue> {
-        if !url.starts_with(&format!("{origin}/link/")) {
+    pub async fn link(
+        origin: String,
+        url: String,
+        web_origin: Option<String>,
+    ) -> Result<Drive, JsValue> {
+        let web_origin = web_origin.unwrap_or_else(|| origin.clone());
+        let Some(rest) = url.strip_prefix(&format!("{web_origin}/link/")) else {
             return Err(js_sys::Error::new("Open this link on the host that created it.").into());
-        }
+        };
+        let url = format!("{origin}/link/{rest}");
         let host = Host::new(Browser, MemoryStore::new(), Browser);
         let client = Sync::open_link(config(&origin, "Link viewer"), host.clone(), &url)
             .await
             .map_err(link_error)?;
         Ok(Self {
             session: Session::Link(client),
+            web_origin,
             host,
             origin,
             page: RefCell::default(),

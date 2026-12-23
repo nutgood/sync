@@ -1,15 +1,10 @@
+import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { TransferMeter } from "./transfers";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import type { DriveEvent, Entry, Login, Packet, Reply, WorkerMessage } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
-const origin = scope.location.origin;
-// Firefox can send Origin: null for worker POSTs under no-referrer. Restrict
-// the request and its referrer to our own origin so the server can pin both.
-const ownHost = {
-  credentials: "omit", mode: "same-origin", redirect: "error", referrerPolicy: "same-origin",
-} as const;
 const send = (reply: Reply) => scope.postMessage(reply);
 const meter = new TransferMeter(transfers => send({ transfers }));
 const event = (data: DriveEvent) => send({ event: data });
@@ -41,8 +36,8 @@ async function auth(path: string, data?: object) {
     }
     throw new Error("Could not reach the drive. Check your connection.");
   }
-  const response = await fetch(origin + "/drive/" + path, {
-    ...ownHost, method: data ? "POST" : "GET",
+  const response = await fetch(identityURL + path, {
+    ...directRequest, method: data ? "POST" : "GET",
     headers: data ? { "content-type": "application/json" } : {},
     body: data && JSON.stringify(data), signal: AbortSignal.timeout(30_000),
   }).catch(interrupted);
@@ -72,7 +67,7 @@ async function signIn(input: Login) {
   loginToken = { value: token, expires: oidc?.expires ?? (Date.now() + lifetime - 5000) };
   if (invite) event({ type: "registered" });
   db = await Replica.open(password, salt, username);
-  engine = await Drive.open(origin, label);
+  engine = await Drive.open(origin, label, scope.location.origin);
   const phase = await command({ op: "begin" });
   removed = phase.phase === "removed";
   return phase;
@@ -120,7 +115,7 @@ function validate(url: string, socket = false) {
   const expected = socket ? origin.replace(/^http/, "ws") : origin;
   const parsed = new URL(url);
   if (parsed.origin !== expected || parsed.username || parsed.password) {
-    throw new Error("This drive uses only its own host.");
+    throw new Error("Drive can only connect to its configured Sync server.");
   }
   return parsed;
 }
@@ -135,7 +130,7 @@ async function http(method: string, url: string, headers: [string, string][], bo
     activity = meter.request(target, method, body.length);
     const sendRequest = () => fetch(target, {
       method, headers, body: body.length ? body : undefined,
-      ...ownHost, signal: controller.signal, cache: "no-store",
+      ...directRequest, signal: controller.signal, cache: "no-store",
     });
     // A network switch can interrupt setup between consuming the invite
     // and opening the home folder. Only replay a safe or keyed request,
@@ -330,8 +325,12 @@ async function handle({ request, blob, stream }: Packet, signal?: AbortSignal) {
     }
     case "link":
       if (engine || db) throw new Error("Link viewers require an isolated session.");
-      validate(request.url);
-      engine = await Drive.link(origin, request.url);
+      // A shared link belongs to the UI. The Rust client maps only its
+      // validated /link/ path to the API before opening the view.
+      if (!request.url.startsWith(scope.location.origin + "/link/")) {
+        throw new Error("Open this link on the Drive site that created it.");
+      }
+      engine = await Drive.link(origin, request.url, scope.location.origin);
       return;
     case "home": {
       const id = await command(request);

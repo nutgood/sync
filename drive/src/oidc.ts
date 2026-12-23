@@ -1,3 +1,4 @@
+import { directRequest, identityURL } from "./endpoint";
 import type { OidcGrant } from "./types";
 
 export interface LoginOptions {
@@ -8,11 +9,10 @@ export interface ServerConfig extends LoginOptions {salt:string}
 type Pending = {state:string; browser:string; channel?:string};
 type Result = {grant:OidcGrant} | {error:string};
 const storageKey="drive.oidc.pending";
-const ownHost={mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"same-origin"} as const;
 
 async function request<T>(path:string,data?:unknown) {
-  const res=await fetch("/drive/"+path,{
-    ...ownHost,method:data?"POST":"GET",signal:AbortSignal.timeout(35_000),
+  const res=await fetch(identityURL+path,{
+    ...directRequest,method:data?"POST":"GET",signal:AbortSignal.timeout(35_000),
     headers:data?{"Content-Type":"application/json"}:{},body:data?JSON.stringify(data):undefined,
   }).catch(()=>{ throw new Error("Couldn’t contact Drive. Check your connection and try again."); });
   if (!res.ok) {
@@ -105,6 +105,6 @@ export function connectInWindow(signal:AbortSignal):Promise<OidcGrant> {
 }
 
 export function discardGrant(grant:OidcGrant) {
-  void fetch("/drive/logout",{...ownHost,method:"POST",keepalive:true,
+  void fetch(identityURL+"logout",{...directRequest,method:"POST",keepalive:true,
     headers:{"Content-Type":"application/json"},body:JSON.stringify({token:grant.token})}).catch(()=>{});
 }

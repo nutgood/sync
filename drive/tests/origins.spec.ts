@@ -1,0 +1,187 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { button, field, add, bytes, createLink, edit, heading, open, screenshot, sync } from "./actions";
+import { expect, finishSetup, Instance, password, register, test } from "./fixtures";
+import { loopbackPort } from "./ports";
+import { Provider } from "./oidc-provider";
+
+const bin = process.env.DRIVE_WEB_BIN;
+test.skip(!bin, "Run ./drive.sh test for the separate Drive web server");
+
+async function split(provider?: Provider) {
+  const server = new Instance(["--api-only"]);
+  const app = "http://127.0.0.1:" + await loopbackPort();
+  const api = "http://127.0.0.1:" + await loopbackPort();
+  const notes = "http://127.0.0.1:" + await loopbackPort();
+  const key = randomBytes(32).toString("hex");
+  const secret = resolve(server.data, "operator");
+  writeFileSync(secret, key + "\n", { mode: 0o600 });
+  server.environment = {
+    DRIVE_PUBLIC_URL: app, FSYNC_PUBLIC_URL: api, FSYNC_ADMIN_TOKEN_FILE: secret,
+    FSYNC_BROWSER_APPS: JSON.stringify([{ origin: notes, clientId: "notes-web" }]),
+  };
+  server.origin = api;
+  let child: ChildProcess | undefined;
+  const stop = async () => {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill();
+      await exited;
+    }
+  };
+  const start = async () => {
+    // The static server gets no credentials and no access to the API data.
+    const web = spawn(resolve(bin!), ["--listen", new URL(app).host, "--web", resolve("dist-drive")], {
+      env: { PATH: process.env.PATH, DRIVE_PUBLIC_URL: app, FSYNC_PUBLIC_URL: api },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child = web;
+    await new Promise<void>((ok, fail) => {
+      web.once("error", fail);
+      web.once("exit", () => fail(new Error("The web server exited")));
+      createInterface({ input: web.stdout }).on("line", line => {
+        if (line.startsWith("Drive is listening at ")) ok();
+      });
+    });
+  };
+  const cleanup = async () => { await stop(); await server.cleanup(); await provider?.close(); };
+  try {
+    if (provider) {
+      await provider.start();
+      provider.configure(server);
+      provider.allowAdmin = true;
+      server.environment.FSYNC_ADMIN_OIDC_USE_DRIVE = "true";
+      server.environment.FSYNC_ADMIN_OIDC_GROUPS = '["operators"]';
+      provider.override = { groups: ["operators"] };
+    }
+    await server.start(true, resolve("dist-admin"));
+    await start();
+    return { server, api, app, key, notes, stop, start, cleanup };
+  } catch (err) { await cleanup(); throw err; }
+}
+
+test("the static Drive app uses a different Sync host for sign-in, live links and downloads", async ({ page, browser, request }) => {
+  const { server, app, api, stop, start, cleanup } = await split();
+  try {
+    expect(new URL(server.setup).origin === app && new URL(server.invite()).origin === app).toBe(true);
+    const bootstrap = await request.get(app + "/");
+    expect(bootstrap.headers()["content-security-policy"]).toContain("connect-src 'self' " + api + " " + api.replace("http", "ws"));
+    expect((await request.get(app + "/admin/")).status()).toBe(404);
+    expect((await request.get(app + "/v1/identity/config")).status()).toBe(404);
+    expect((await request.get(api + "/")).status()).toBe(404);
+    expect((await request.get(api + "/drive/oidc/callback")).status()).toBe(404);
+    const discovery = await (await request.get(api + "/.well-known/fsync.json")).json();
+    expect(discovery.api).toBe(api);
+    expect(discovery.realtime).toBe(api + "/v1/realtime");
+    const urls = new Set<string>();
+    page.context().on("request", req => {
+      const u = new URL(req.url());
+      if (u.pathname.startsWith("/v1/")) urls.add(u.origin);
+    });
+    await register(page, server.setup, "harper");
+    const name = "Coastal stations.txt";
+    await add(page, name, "Survey from the northern cove");
+    const link = await createLink(page, name);
+    expect(new URL(link).origin === app).toBe(true);
+    const guest = await browser.newPage();
+    await guest.goto(link);
+    const reader = guest.getByRole("region", { name: "File preview" });
+    await expect(reader).toContainText("northern cove");
+    // Existing clients should keep talking to Sync with the UI server offline.
+    await stop();
+    await edit(page, name, "Two tidal stations and one weather buoy");
+    await sync(page);
+    await expect(reader).toContainText("weather buoy", { timeout: 30_000 });
+    const download = await bytes(guest, () => button(guest, "Download").click());
+    expect(download.data.toString()).toBe("Two tidal stations and one weather buoy");
+    await start();
+    await guest.reload();
+    await guest.goto(link);
+    await expect(reader).toContainText("weather buoy");
+    await expect(open(page, name)).toBeVisible();
+    expect([...urls]).toEqual([api]);
+    await screenshot(page, "separate-drive");
+    await guest.close();
+  } finally { await cleanup(); }
+});
+
+test("trusted apps share protocol access but cannot call operator routes", async ({ page, request }) => {
+  const { api, app, notes, key, cleanup } = await split();
+  try {
+    for (const origin of [app, notes]) {
+      const headers = { Origin: origin };
+      for (const path of ["/v1/identity/login", "/v1/spaces"]) {
+        const res = await request.fetch(api + path, { method: "OPTIONS", headers: {
+          ...headers, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type,authorization",
+        } });
+        expect(res.ok()).toBe(true);
+        expect(res.headers()["access-control-allow-origin"]).toBe(origin);
+        expect(res.headers()["access-control-allow-credentials"]).toBeUndefined();
+        expect(res.headers().vary.toLowerCase()).toContain("origin");
+      }
+      const denied = await request.post(api + "/admin/api/login", { headers: { ...headers, Authorization: "Bearer " + key } });
+      expect(denied.status()).toBe(403);
+      expect(denied.headers()["access-control-allow-origin"]).toBeUndefined();
+      expect((await request.get(api + "/admin/", { headers })).status()).toBe(403);
+    }
+    for (const Origin of [app + ".other", "null", "https://untrusted.invalid", api + "/"]) {
+      for (const path of ["/v1/identity/config", "/.well-known/fsync.json", "/v1/realtime"]) {
+        const res = await request.get(api + path, { headers: { Origin } });
+        expect(res.status()).toBe(403);
+        expect(res.headers()["access-control-allow-origin"]).toBeUndefined();
+      }
+    }
+    await page.goto(app);
+    expect(await page.evaluate(url => new Promise(resolve => {
+      const ws = new WebSocket(url, "fsync.v1");
+      ws.onopen = () => { ws.close(); resolve(true); };
+      ws.onerror = () => resolve(false);
+    }), api.replace("http", "ws") + "/v1/realtime")).toBe(true);
+    const login = await request.post(api + "/admin/api/login", { headers: { Authorization: "Bearer " + key } });
+    expect(login.status()).toBe(200);
+    const invite = await request.post(api + "/admin/api/invitations", {
+      headers: { Authorization: "Bearer " + (await login.json()).session }, data: { label: "Sample", hours: 2 },
+    });
+    expect(new URL((await invite.json()).url).origin).toBe(app);
+  } finally { await cleanup(); }
+});
+
+test("operator and Drive OIDC callbacks return to their own origins", async ({ page, request }) => {
+  const provider = new Provider();
+  const { api, app, notes, server, cleanup } = await split(provider);
+  try {
+    await page.goto(server.setup);
+    await button(page, "Continue with Northwind").click();
+    await expect(heading(page, "Protect this browser")).toBeVisible();
+    expect(provider.lastAuthorization!.get("redirect_uri")).toBe(app + "/drive/oidc/callback");
+    await field(page, "Browser password").fill(password);
+    await field(page, "Confirm browser password").fill(password);
+    await button(page, "Continue").click();
+    await finishSetup(page);
+    await page.goto(api + "/admin/");
+    await expect(page.getByRole("link", { name: "Open Drive" })).toHaveAttribute("href", app);
+    await button(page, "Continue with Northwind").click();
+    await expect(heading(page, "Overview")).toBeVisible();
+    expect(provider.lastAuthorization!.get("redirect_uri")).toBe(api + "/admin/oidc/callback");
+    await expect(page.getByRole("complementary").getByText(provider.email, { exact: true })).toBeVisible();
+    const begin = await request.post(api + "/v1/identity/oidc/start", { headers: { Origin: notes }, data: {} });
+    expect(begin.status()).toBe(200);
+    const pending = await begin.json();
+    expect(new URL(pending.url).searchParams.get("redirect_uri")).toBe(notes + "/sync/oidc/callback");
+    const result = await request.post(api + "/v1/identity/oidc/finish", {
+      headers: { Origin: app }, data: { code: "wrong-app", state: pending.state, browser: pending.browser },
+    });
+    expect(result.status()).toBe(401);
+    expect(provider.exchanges).toBe(2);
+    await page.getByRole("link", { name: "Instance", exact: true }).click();
+    const apps = page.getByRole("region", { name: "Browser apps" });
+    await expect(apps).toContainText(notes + "/sync/oidc/callback");
+    await expect(apps).toContainText(app + "/drive/oidc/callback");
+    await apps.scrollIntoViewIfNeeded();
+    await screenshot(page, "separate-admin");
+  } finally { await cleanup(); }
+});

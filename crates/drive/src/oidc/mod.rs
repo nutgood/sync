@@ -26,6 +26,7 @@ use crate::{
     Failure,
     host::{self, LoginToken},
     identity::{Identity, TOKEN_MS, digest, token, valid_token},
+    sites::{BrowserClient, DRIVE_ID, Sites},
 };
 pub(crate) use provider::Provider;
 use provider::{Challenge, denied};
@@ -68,6 +69,7 @@ struct Attempt {
 pub struct Settings {
     pub local: bool,
     provider: Option<Provider>,
+    apps: HashMap<Arc<str>, Provider>,
 }
 
 impl Default for Settings {
@@ -75,11 +77,21 @@ impl Default for Settings {
         Self {
             local: true,
             provider: None,
+            apps: HashMap::new(),
         }
     }
 }
 impl Settings {
-    pub fn from_env(cfg: &Config) -> Result<Self, Failure> {
+    fn browser(&self, client: &BrowserClient) -> Result<&Provider, Denied> {
+        if client.0.as_ref() == DRIVE_ID {
+            self.provider.as_ref()
+        } else {
+            self.apps.get(&client.0)
+        }
+        .ok_or(DISABLED)
+    }
+
+    pub fn from_env(cfg: &Config, sites: &Sites) -> Result<Self, Failure> {
         use std::env::{VarError::NotPresent, var};
         let local = match var("FSYNC_LOCAL_LOGIN").as_deref() {
             Ok("true") | Err(NotPresent) => true,
@@ -87,7 +99,7 @@ impl Settings {
             _ => return Err("FSYNC_LOCAL_LOGIN must be true or false".into()),
         };
         let provider = match var("FSYNC_OIDC_ISSUER") {
-            Ok(issuer) => Some(Provider::load(cfg, issuer)?),
+            Ok(issuer) => Some(Provider::load(cfg, issuer, &sites.drive, "drive")?),
             Err(NotPresent)
                 if local
                     && ![
@@ -107,7 +119,26 @@ impl Settings {
                 return Err("Set FSYNC_OIDC_ISSUER and FSYNC_OIDC_CLIENT_ID to enable OIDC".into());
             }
         };
-        Ok(Self { local, provider })
+        let mut apps = HashMap::new();
+        if let Some(drive) = &provider {
+            for (origin, id) in &sites.apps {
+                if id.as_ref() == DRIVE_ID {
+                    continue;
+                }
+                if drive.native_ids.iter().any(|name| name == id.as_ref()) {
+                    return Err("Keep native OIDC audiences separate from browser clients".into());
+                }
+                apps.insert(
+                    id.clone(),
+                    Provider::load(cfg, drive.issuer.clone(), origin, "sync")?,
+                );
+            }
+        }
+        Ok(Self {
+            local,
+            provider,
+            apps,
+        })
     }
     pub fn configure_sync(&self, cfg: &mut Config) {
         if let Some(p) = self.provider.as_ref().filter(|p| !p.native_ids.is_empty()) {
@@ -130,6 +161,7 @@ impl Settings {
         let id = p.native(token, now).await.map_err(|_| invalid())?;
         let open = p.open;
         let user = LoginToken {
+            client_id: None,
             issuer: id.issuer.clone(),
             subject: id.subject.clone(),
             email: None,
@@ -251,8 +283,8 @@ impl Provider {
 
 pub fn router() -> Router<Arc<Identity>> {
     Router::new()
-        .route("/drive/oidc/start", post(start))
-        .route("/drive/oidc/finish", post(finish))
+        .route("/oidc/start", post(start))
+        .route("/oidc/finish", post(finish))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -265,10 +297,11 @@ struct Start {
 async fn start(
     State(id): State<Arc<Identity>>,
     Extension(server): Extension<AppState>,
+    Extension(client): Extension<BrowserClient>,
     parts: Parts,
     Json(input): Json<Start>,
 ) -> Reply {
-    let p = id.login.provider.as_ref().ok_or(DISABLED)?;
+    let p = id.login.browser(&client)?;
     let ip = client_ip(&server, &parts.headers, &parts.extensions);
     id.limiter.sweep_idle();
     id.limiter
@@ -297,9 +330,10 @@ pub(crate) struct Finish {
 async fn finish(
     State(id): State<Arc<Identity>>,
     Extension(server): Extension<AppState>,
+    Extension(client): Extension<BrowserClient>,
     Json(input): Json<Finish>,
 ) -> Reply {
-    let p = id.login.provider.as_ref().ok_or(DISABLED)?;
+    let p = id.login.browser(&client)?;
     let (grant, invitation) = p.complete(&server, input).await?;
     let principal = provider::identity(grant.identity);
     let issued = server.now_ms();
@@ -315,6 +349,7 @@ async fn finish(
         .unwrap_or_else(|| format!("SSO {}", &fingerprint[..10]));
     let open = p.open;
     let row = LoginToken {
+        client_id: Some(client.0.to_string()),
         issuer,
         subject: principal.subject,
         email: principal.email,

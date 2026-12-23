@@ -21,6 +21,8 @@
 /bench-data/
 /drive/node_modules/
 /drive/dist/
+/drive/dist-drive/
+/drive/dist-admin/
 /drive/src/wasm/
 /drive/test-results/
 /drive/playwright-report/

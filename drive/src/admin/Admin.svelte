@@ -42,6 +42,9 @@
   let revision = 0;
   const api = new AdminApi(() => logout("Your administrator session expired. Sign in again."));
   const host = location.host;
+  const driveURL = import.meta.env.MODE === "admin"
+    ? document.querySelector<HTMLMetaElement>('meta[name="drive-origin"]')?.content
+    : "/";
   const controls = $derived({api,summary:summary!,inform,refresh});
   function navigate() {
     route=location.hash.slice(1);
@@ -171,7 +174,7 @@
         <div class="op-hint"><ShieldCheck size={18}/><span>{options.oidc?"Only authorized administrators can sign in.":"Use the key configured on this server."} Your admin session stays in this tab and ends after 30 minutes of inactivity.</span></div>
       {/if}
     </section>
-    <a class="op-back" href="/">Open Drive <ArrowUpRight size={14}/></a>
+    {#if driveURL}<a class="op-back" href={driveURL}>Open Drive <ArrowUpRight size={14}/></a>{/if}
   </main>
 {:else}
   <div class="console">
@@ -204,7 +207,7 @@
           <a href={"#"+section}>{title}</a>{#if accountId}<ChevronRight size={15}/><span>Details</span>{/if}
         </div>
         <div class="op-tools">
-          <a href="/" target="_blank" rel="noopener noreferrer">Open Drive<ArrowUpRight size={15}/></a>
+          {#if driveURL}<a href={driveURL} target="_blank" rel="noopener noreferrer">Open Drive<ArrowUpRight size={15}/></a>{/if}
           <IconButton label="Refresh data" disabled={busy} onclick={refresh}><RefreshCw size={17} class={busy?"op-spin":""}/></IconButton>
         </div>
       </header>

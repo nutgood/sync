@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Database, HardDrive, HeartPulse, ShieldCheck } from "@lucide/svelte";
+  import { Database, HardDrive, HeartPulse, ShieldCheck, AppWindow } from "@lucide/svelte";
   import { binarySize } from "../common";
   import { percent, timestamp, type AdminApi, type Operator, type StorageSample, type Summary } from "./api";
 
@@ -84,6 +84,16 @@
     {/if}
   </section>
 </div>
+<section class="op-panel browsers" aria-label="Browser apps">
+  <div class="op-panel-head"><h2><AppWindow size={19}/>Browser apps</h2><span>{host.apps.length} trusted {host.apps.length===1?"origin":"origins"}</span></div>
+  {#each host.apps as app (app.clientId)}
+    <div class="browser">
+      <div><span>Client ID</span><bdi>{app.clientId}</bdi></div>
+      <div><span>Origin</span><bdi>{app.origin}</bdi></div>
+      {#if host.login.oidc}<div><span>Sign-in callback</span><bdi>{app.callback}</bdi></div>{/if}
+    </div>
+  {/each}
+</section>
 <div class="op-grid">
   <section class="op-panel">
     <div class="op-panel-head"><h2><HeartPulse size={19}/>Health</h2></div>
@@ -93,7 +103,7 @@
       <div><dt>Background workers</dt><dd>{host.workers?"Enabled":"Disabled"}</dd></div>
       <div><dt>Live connections</dt><dd>{host.connections}</dd></div>
       <div><dt>Started</dt><dd>{timestamp(host.started)}</dd></div>
-      <div><dt>Drive version</dt><dd>{host.version}</dd></div>
+      <div><dt>Server version</dt><dd>{host.version}</dd></div>
     </dl>
   </section>
   <section class="op-panel">
@@ -134,6 +144,12 @@
   .measure progress::-webkit-progress-value { background:#169b87 }
   .measure progress::-moz-progress-bar { background:#169b87 }
   .op-panel { min-height:272px }
+  .op-panel.browsers { min-height:0; margin-bottom:20px }
+  .browser { display:grid; gap:14px; grid-template-columns:minmax(110px,.6fr) 1fr 1.5fr; font-size:13px; padding:16px 22px }
+  .browser+.browser { border-top:1px solid var(--line) }
+  .browser span { display:block; font-size:12px; color:var(--muted); margin-bottom:5px }
+  .browser bdi { overflow-wrap:anywhere; font-weight:550 }
+  @media(max-width:760px) { .browser { grid-template-columns:1fr; padding-inline:15px } }
   @media(max-width:560px) {
     .measure { padding-inline:15px }
     .measure progress { width:calc(100% - 30px) }

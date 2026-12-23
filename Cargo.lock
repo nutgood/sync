@@ -970,6 +970,7 @@ dependencies = [
  "axum",
  "blake3",
  "clap",
+ "drive-web",
  "fs4",
  "fsync-crypto",
  "fsync-oidc",
@@ -984,6 +985,17 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "drive-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]

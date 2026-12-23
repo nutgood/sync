@@ -193,13 +193,17 @@ case "${1:-}" in
     test)
         shift
         build_bundle
-        cargo test --locked --release -p drive
+        cargo test --locked --release -p drive -p drive-web
+        cargo build --locked --release -p drive-web
+        export DRIVE_WEB_BIN="$CARGO_TARGET_DIR/release/drive-web"
         test_wasm
         cargo build --locked --release -p fsync-client-native --features oidc --bins
         export DRIVE_SERVICE_BIN="$CARGO_TARGET_DIR/release/fsync-service"
         export DRIVE_NATIVE_BIN="$CARGO_TARGET_DIR/release/fsync"
         cd drive
         export DRIVE_BIN="$bundle" DRIVE_TEST_BUNDLE=1
+        npm run build:admin
+        npm run build:drive
         ensure_browser
         exec npm test -- "$@"
         ;;

@@ -2,31 +2,28 @@
 #![forbid(unsafe_code)]
 
 mod admin;
-mod assets;
 #[cfg(test)]
 mod browser_proof;
 mod health;
 mod host;
 mod identity;
 mod oidc;
-mod public;
+mod sites;
 
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use assets::assets;
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::middleware;
 use clap::{Parser, Subcommand};
+use drive_web::{Site, assets};
 use fsync_server::clock::system_ms;
 use fsync_server::{
     Clock, Config, DirMailer, Server, ServerDeps, StaticManifestFetcher, SystemClock, open_storage,
 };
 use identity::Identity;
+use sites::Sites;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -36,14 +33,23 @@ struct Cli {
     /// Directory for local accounts, encrypted objects and Sync metadata.
     #[arg(long, global = true, default_value = "./drive-data")]
     data: PathBuf,
-    /// Browser origin, including the port. Use HTTPS behind a reverse proxy.
+    /// Serve the Sync API and optionally the admin console, without Drive pages.
+    #[arg(long, env = "FSYNC_API_ONLY")]
+    api_only: bool,
+    /// Origin advertised to Sync protocol clients. Defaults to the Drive origin.
+    #[arg(long, global = true, env = "FSYNC_PUBLIC_URL")]
+    api_url: Option<String>,
+    /// Additional trusted browser apps as a JSON array of {origin, clientId}.
+    #[arg(long, env = "FSYNC_BROWSER_APPS", default_value = "[]")]
+    browser_apps: String,
+    /// Drive UI origin, including the port. Use HTTPS behind a reverse proxy.
     #[arg(long, global = true, env = "DRIVE_PUBLIC_URL")]
     url: Option<String>,
     /// Bind address. Port 0 selects a free port for tests.
     #[arg(long, global = true, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
     /// Override the embedded web app (unbundled builds use ./drive/dist).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "FSYNC_WEB_DIR")]
     web: Option<PathBuf>,
     /// Stored ciphertext quota per account.
     #[arg(long, global = true, default_value = "100GiB")]
@@ -86,55 +92,16 @@ enum Command {
     },
 }
 
-const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
-
-async fn secure(State(origin): State<Arc<str>>, req: Request, next: Next) -> Response {
-    // The UI, API and local login service have exactly one origin. Pin Host too,
-    // including for GET requests without an Origin header (DNS rebinding).
-    let expected = origin.split_once("://").map_or("", |(_, h)| h);
-    let headers = req.headers();
-    if headers.get(header::HOST).is_none_or(|h| h != expected)
-        || headers
-            .get(header::ORIGIN)
-            .is_some_and(|h| h != origin.as_ref())
-    {
-        return (StatusCode::FORBIDDEN, "Use the configured Drive URL.").into_response();
-    }
-    let mut res = next.run(req).await;
-    let headers = res.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        "cross-origin-resource-policy",
-        HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        "cross-origin-opener-policy",
-        HeaderValue::from_static("same-origin"),
-    );
-    headers
-        .entry(header::CACHE_CONTROL)
-        .or_insert(HeaderValue::from_static("no-store"));
-    res
-}
+const EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
 
 fn config(cli: &Cli, listen: SocketAddr) -> Result<Config, Failure> {
     let mut cfg = Config {
         listen,
         data_dir: cli.data.clone(),
         public_url: cli
-            .url
+            .api_url
             .clone()
+            .or_else(|| cli.url.clone())
             .unwrap_or_else(|| format!("http://{listen}")),
         ..Config::default()
     };
@@ -144,23 +111,7 @@ fn config(cli: &Cli, listen: SocketAddr) -> Result<Config, Failure> {
     cfg.rate_limit.trust_forwarded_for = cli.trust_proxy;
     cfg.plans.plan[0].quota.clone_from(&cli.quota);
     cfg.validate()?;
-    if cfg
-        .public_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .contains('/')
-    {
-        return Err("Use an origin without a path for --url".into());
-    }
-    // Browsers serialize an origin without a default port, lowercase domain
-    // names and use canonical IP literals. Pin the same string for API, Host,
-    // Origin, discovery and links, including when a proxy terminates TLS.
-    cfg.public_url = url::Url::parse(&cfg.public_url)?
-        .origin()
-        .ascii_serialization();
-    if !cfg.public_url_is_loopback() && !cfg.public_url.starts_with("https://") {
-        return Err("Outside loopback, set --url to the HTTPS origin of your reverse proxy".into());
-    }
+    cfg.public_url = drive_web::origin(&cfg.public_url)?;
     Ok(cfg)
 }
 
@@ -202,13 +153,24 @@ async fn local_services(
     ))
 }
 
-fn drive_router(server: &Server, id: Arc<Identity>, web: axum::Router) -> axum::Router {
-    let origin = Arc::<str>::from(server.state().cfg.public_url.as_str());
+fn drive_router(
+    server: &Server,
+    id: Arc<Identity>,
+    web: axum::Router,
+    sites: Sites,
+) -> axum::Router {
+    let ui = web.layer(middleware::from_fn_with_state(
+        sites.policy(),
+        sites::private_site,
+    ));
     server
         .router()
-        .merge(id.router(server.state()))
-        .merge(web)
-        .layer(middleware::from_fn_with_state(origin, secure))
+        .merge(id.router(server.state()).layer(fsync_server::http::cors()))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(sites),
+            sites::protocol,
+        ))
+        .merge(ui)
         .merge(health::router(server.state()))
 }
 
@@ -274,15 +236,30 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             cli.url = id.last_origin().await?;
         }
         let cfg = config(&cli, cli.listen)?;
+        let site = Sites::load(&cli, &cfg.public_url)?;
         if let Some(code) = id.invite(false, system_ms()).await? {
-            println!("{}/#setup={code}", cfg.public_url);
+            println!("{}/#setup={code}", site.drive);
         }
         return Ok(());
     }
     let lock = fs::File::create(cli.data.join("drive.lock"))?;
     lock.try_lock()
         .map_err(|_| "Another Drive process holds this data directory")?;
-    let mut web = assets(cli.web.as_deref())?;
+    let mut web = if cli.api_only {
+        // No implicit reads of a local checkout in API-only mode.
+        match cli.web.as_deref() {
+            Some(path) => assets(
+                Some(path),
+                &[],
+                Site::Admin {
+                    drive: cli.url.as_deref(),
+                },
+            )?,
+            None => axum::Router::new(),
+        }
+    } else {
+        assets(cli.web.as_deref(), EMBEDDED, Site::Combined)?
+    };
     let key = cli
         .admin_token_file
         .as_deref()
@@ -292,13 +269,19 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     let mut cfg = config(&cli, listener.local_addr()?)?;
     cfg.database = database;
-    let origin = cfg.public_url.clone();
-    let login = oidc::Settings::from_env(&cfg)?;
+    let sites = Sites::load(&cli, &cfg.public_url)?;
+    let origin = sites.drive.clone();
+    let login = oidc::Settings::from_env(&cfg, &sites)?;
     login.configure_sync(&mut cfg);
     let (id, deps) = local_services(&cfg, Arc::new(SystemClock), login).await?;
     let server = Server::new(cfg, deps).await?;
-    web = web.merge(admin::router(server.state(), key, id.login.public())?);
-    let app = drive_router(&server, id.clone(), web);
+    web = web.merge(admin::router(
+        server.state(),
+        key,
+        id.login.public(),
+        &sites,
+    )?);
+    let app = drive_router(&server, id.clone(), web, sites);
     let previous = id.last_origin().await?;
     if let Some(old) = &previous
         && old != &origin
@@ -311,7 +294,14 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     if previous.as_deref() != Some(origin.as_str()) {
         id.remember_origin(&origin).await?;
     }
-    println!("Drive is listening at {origin}/");
+    if cli.api_only {
+        println!(
+            "Sync API is listening at {}/",
+            server.state().cfg.public_url
+        );
+    } else {
+        println!("Drive is listening at {origin}/");
+    }
     if !cli.no_setup
         && let Some(code) = id.invite(true, system_ms()).await?
     {
@@ -417,7 +407,13 @@ mod http_tests {
             .unwrap();
         let code = id.invite(true, system_ms()).await.unwrap().unwrap();
         let server = Server::new(cfg, deps).await.unwrap();
-        let app = drive_router(&server, id, assets(Some(&web)).unwrap());
+        let sites = Sites::load(&cli, &base).unwrap();
+        let app = drive_router(
+            &server,
+            id,
+            assets(Some(&web), &[], Site::Combined).unwrap(),
+            sites,
+        );
         let (stop, end) = tokio::sync::oneshot::channel();
         let t = tokio::spawn(server.serve_router(app, listener, async {
             let _ = end.await;
@@ -425,7 +421,8 @@ mod http_tests {
         let client = Client::new();
         for path in ["/", "/link/abc", "/join/123"] {
             let res = client.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(res.headers()["content-security-policy"], CSP);
+            let csp = res.headers()["content-security-policy"].to_str().unwrap();
+            assert!(csp.contains("connect-src 'self';") && csp.contains("frame-ancestors 'none'"));
             assert_eq!(res.headers()["cache-control"], "no-store");
             assert_eq!(res.text().await.unwrap(), "drive");
         }

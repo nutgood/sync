@@ -38,7 +38,7 @@ pub(super) fn identity(id: fsync_oidc::Identity) -> VerifiedIdentity {
 }
 
 impl Provider {
-    pub fn load(cfg: &Config, issuer: String) -> Result<Self, Failure> {
+    pub fn load(cfg: &Config, issuer: String, origin: &str, site: &str) -> Result<Self, Failure> {
         let id = var("FSYNC_OIDC_CLIENT_ID").map_err(|_| "Missing FSYNC_OIDC_CLIENT_ID")?;
         let open = match var("FSYNC_OIDC_REGISTRATION").as_deref() {
             Ok("open") => true,
@@ -64,7 +64,15 @@ impl Provider {
                 native_ids.push(app.to_owned());
             }
         }
-        Self::new(cfg, issuer, id, "FSYNC_OIDC", "drive", open, native_ids)
+        Self::new(
+            cfg,
+            issuer,
+            id,
+            "FSYNC_OIDC",
+            format!("{origin}/{site}/oidc/callback"),
+            open,
+            native_ids,
+        )
     }
 
     pub(crate) fn admin(cfg: &Config, reuse_drive: bool) -> Result<Self, Failure> {
@@ -77,7 +85,15 @@ impl Provider {
             var(format!("{prefix}_ISSUER")).map_err(|_| format!("Missing {prefix}_ISSUER"))?;
         let id = var(format!("{prefix}_CLIENT_ID"))
             .map_err(|_| format!("Missing {prefix}_CLIENT_ID"))?;
-        Self::new(cfg, issuer, id, prefix, "admin", false, Vec::new())
+        Self::new(
+            cfg,
+            issuer,
+            id,
+            prefix,
+            format!("{}/admin/oidc/callback", cfg.public_url),
+            false,
+            Vec::new(),
+        )
     }
 
     fn new(
@@ -85,7 +101,7 @@ impl Provider {
         issuer: String,
         id: String,
         prefix: &str,
-        site: &str,
+        callback: String,
         open: bool,
         native_ids: Vec<String>,
     ) -> Result<Self, Failure> {
@@ -121,7 +137,7 @@ impl Provider {
             allow_loopback_http: cfg.public_url_is_loopback(),
             client_id: id,
             client_secret: secret,
-            callback: format!("{}/{site}/oidc/callback", cfg.public_url),
+            callback,
             ca_bundle,
             native_ids: native_ids.clone(),
         })?;

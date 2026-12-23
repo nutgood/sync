@@ -51,7 +51,7 @@ function resources() {
       path: new URL(e.name).pathname, start: performance.timeOrigin + e.startTime,
       raw: e.decodedBodySize, wire: e.transferSize ? e.encodedBodySize : 0,
     }))
-    .filter(e => e.path === "/" || e.path.startsWith("/assets/") || e.path === "/drive/config");
+    .filter(e => e.path === "/" || e.path.startsWith("/assets/") || e.path === "/v1/identity/config");
 }
 
 async function visit(page: Page, site: Instance, phase: Phase, recovery = "") {
@@ -101,11 +101,11 @@ async function visit(page: Page, site: Instance, phase: Phase, recovery = "") {
     }) as Record<string, number>),
   ]);
   const submitted = marks.origin + marks.submit;
-  const config = engine.find(e => e.path === "/drive/config" && e.start >= submitted);
+  const config = engine.find(e => e.path === "/v1/identity/config" && e.start >= submitted);
   if (!config || !marks.submit || !marks["first-contentful-paint"]) throw new Error("Missing browser timings");
   const assets = new Map<string, Asset>();
   for (const entry of [...shell, ...engine]) {
-    if (entry.path === "/drive/config" || entry.start > marks.origin + marks.files) continue;
+    if (entry.path === "/v1/identity/config" || entry.start > marks.origin + marks.files) continue;
     const h = headers.get(entry.path);
     if (!h || !entry.raw) throw new Error("Missing public asset sizes");
     // The logo can be used several times, including as a favicon.

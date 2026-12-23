@@ -250,7 +250,7 @@ pub(super) async fn invite(
     })
     .await?;
     Ok(Json(
-        json!({"id":hex::encode(id),"url":format!("{}/#setup={}",admin.state.cfg.public_url,code.as_str()),"expires":expires}),
+        json!({"id":hex::encode(id),"url":format!("{}/#setup={}",admin.drive_url,code.as_str()),"expires":expires}),
     ))
 }
 

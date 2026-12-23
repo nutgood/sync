@@ -3,7 +3,8 @@ import "./base.css";
 
 const target = document.getElementById("root")!;
 const returning=location.pathname==="/admin/oidc/callback";
-if (returning || /^\/admin\/?$/.test(location.pathname)) {
+if (import.meta.env.MODE === "admin" || (import.meta.env.MODE !== "drive" &&
+    (returning || /^\/admin\/?$/.test(location.pathname)))) {
   const callback=returning?new URLSearchParams(location.search):undefined;
   if (returning) history.replaceState(null,"","/admin/");
   document.title = "Sync admin";

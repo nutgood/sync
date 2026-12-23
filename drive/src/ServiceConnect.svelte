@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { syncOrigin } from "./endpoint";
   import { Check, Clipboard, FileKey2, ShieldCheck, Terminal, Upload } from "@lucide/svelte";
   import type { SheetProps } from "./content";
   import type { Id, ServiceRequest } from "./types";
@@ -9,7 +10,7 @@
   let {bridge, owner, back, connected, task}: Pick<SheetProps, "bridge"> & {
     owner: Id; back: () => void; connected: (id:Id) => Promise<void>; task: DialogTask;
   } = $props();
-  const command = $derived("fsync-service --data ./service-data init --url " + location.origin + " --owner " + owner);
+  const command = $derived("fsync-service --data ./service-data init --url " + syncOrigin + " --owner " + owner);
   let copied = $state(false);
   let file = $state<HTMLInputElement>();
   let request = "";

@@ -22,12 +22,25 @@ fn validate_role(role: Role) -> Result<(), Error> {
 impl Drive {
     // The Sync server already owns /invite/{id}. /join/{id} serves the Drive UI.
     fn invite_url(&self, url: &str) -> Result<String, Error> {
-        if !url.starts_with(&format!("{}/join/", self.origin)) || !url.contains('#') {
-            return Err(Error::InvalidArgument(
-                "Use the complete invitation from this host.".into(),
-            ));
+        let tail = url
+            .strip_prefix(&format!("{}/join/", self.web_origin))
+            .filter(|s| s.contains('#'))
+            .ok_or_else(|| {
+                Error::InvalidArgument("Use the complete invitation from this host.".into())
+            })?;
+        Ok(format!("{}/invite/{tail}", self.origin))
+    }
+
+    // Rewrite only a verified prefix. The secret stays in the URL fragment.
+    fn browser_link(&self, url: &str) -> Result<String, Error> {
+        for (api, ui) in [("link", "link"), ("invite", "join")] {
+            if let Some(tail) = url.strip_prefix(&format!("{}/{api}/", self.origin)) {
+                return Ok(format!("{}/{ui}/{tail}", self.web_origin));
+            }
         }
-        Ok(url.replacen("/join/", "/invite/", 1))
+        Err(Error::InvalidArgument(
+            "This link belongs to a different Sync server.".into(),
+        ))
     }
 
     pub(super) async fn sharing(&self, cmd: Command) -> Result<Value, Error> {
@@ -43,7 +56,9 @@ impl Drive {
                     .await?
                     .create_saved_link(LinkRights::Read)
                     .await?;
-                return Ok(json!({"url":link.url, "space":link.space_id, "member":link.member}));
+                return Ok(
+                    json!({"url":self.browser_link(&link.url)?, "space":link.space_id, "member":link.member}),
+                );
             }
             Access { space } => {
                 let target = self.space(space).await?;
@@ -52,7 +67,11 @@ impl Drive {
                 for m in target.members().await? {
                     let is_link = m.kind == MemberKind::Link;
                     let saved = if is_link {
-                        target.saved_link(m.member).await?.map(|l| l.url)
+                        target
+                            .saved_link(m.member)
+                            .await?
+                            .map(|l| self.browser_link(&l.url))
+                            .transpose()?
                     } else {
                         None
                     };
@@ -136,7 +155,7 @@ impl Drive {
                     })
                     .await?;
                 return Ok(
-                    json!({"url":inv.link.replacen("/invite/", "/join/", 1), "space":inv.space_id,
+                    json!({"url":self.browser_link(&inv.link)?, "space":inv.space_id,
                         "id":inv.invite_id, "withHistory":with_history, "role":role, "username":username}),
                 );
             }
@@ -151,7 +170,7 @@ impl Drive {
                             "Use the browser that created the invitation.".into(),
                         )
                     })?;
-                return Ok(json!(url.replacen("/invite/", "/join/", 1)));
+                return Ok(json!(self.browser_link(&url)?));
             }
             Invitations => {
                 let mut list = vec![];

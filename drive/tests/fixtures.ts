@@ -52,7 +52,7 @@ export class Instance {
       child.once("exit", code => fail(new Error("Drive exited (" + code + ") " + this.diagnostics.slice(-1000))));
       const lines = createInterface({ input: child.stdout });
       lines.on("line", line => {
-        if (line.startsWith("Drive is listening at ")) {
+        if (line.startsWith("Drive is listening at ") || line.startsWith("Sync API is listening at ")) {
           this.origin = new URL(line.split(" ").at(-1)!).origin;
           if (!expectSetup) done();
         }
@@ -161,7 +161,7 @@ export async function finishSetup(page: Page) {
 export async function shortLogin(context: BrowserContext) {
   let usableUntil = 0;
   let logins = 0;
-  await context.route("**/drive/login", async route => {
+  await context.route("**/v1/identity/login", async route => {
     logins++;
     const response = await route.fetch();
     // Shorten only the lifetime reported to the worker. It reserves 5s of

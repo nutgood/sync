@@ -1,3 +1,4 @@
+import { syncOrigin } from "./endpoint";
 import { writable } from "svelte/store";
 import { emptyTransfers } from "./transfers";
 import type { CallMap, DriveEvent, Packet, Reply, RequestData, WorkerMessage } from "./types";
@@ -22,7 +23,7 @@ export class Bridge {
 
   constructor() {
     try {
-      this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: "Drive" });
+      this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: syncOrigin });
     } catch { return; }
     // A tab can outlive the hashed worker or WASM bundle on the server.
     // Distinguish failed startup from a crash while a draft is open.

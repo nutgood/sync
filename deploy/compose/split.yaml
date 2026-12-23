@@ -1,0 +1,38 @@
+# Combine with the root compose.yaml. The existing "drive" service becomes
+# the API so that the database, volumes and backup commands keep their names.
+x-api: &api
+  image: ${SYNC_API_IMAGE:-sync-api:local}
+  build:
+    target: sync-api
+
+services:
+  init:
+    <<: *api
+  drive:
+    <<: *api
+    environment:
+      FSYNC_API_ONLY: "true"
+      FSYNC_PUBLIC_URL: ${FSYNC_PUBLIC_URL:-http://127.0.0.1:${DRIVE_PORT:-8080}}
+      DRIVE_PUBLIC_URL: ${DRIVE_PUBLIC_URL:-http://127.0.0.1:${DRIVE_UI_PORT:-8081}}
+      FSYNC_BROWSER_APPS:
+  drive-web:
+    image: ${DRIVE_WEB_IMAGE:-drive-web:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.drive
+      target: drive-web
+    user: "10001:10001"
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      DRIVE_PUBLIC_URL: ${DRIVE_PUBLIC_URL:-http://127.0.0.1:${DRIVE_UI_PORT:-8081}}
+      FSYNC_PUBLIC_URL: ${FSYNC_PUBLIC_URL:-http://127.0.0.1:${DRIVE_PORT:-8080}}
+    networks: [web]
+    ports:
+      - "127.0.0.1:${DRIVE_UI_PORT:-8081}:8081"
+    stop_grace_period: 15s
+
+networks:
+  web: {}

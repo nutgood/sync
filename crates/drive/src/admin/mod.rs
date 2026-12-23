@@ -76,6 +76,8 @@ fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
 struct Admin {
     state: AppState,
     login: Value,
+    drive_url: String,
+    apps: Vec<Value>,
     key: Option<blake3::Hash>,
     oidc: Option<sso::Policy>,
     limiter: RateLimiter,
@@ -110,6 +112,7 @@ pub fn router(
     state: &AppState,
     key: Option<blake3::Hash>,
     config: Value,
+    sites: &crate::Sites,
 ) -> std::result::Result<Router, Failure> {
     let oidc = sso::Policy::load(&state.cfg)?;
     if key.is_none() && oidc.is_none() {
@@ -120,6 +123,11 @@ pub fn router(
     let admin = Arc::new(Admin {
         state: state.clone(),
         login: config,
+        drive_url: sites.drive.clone(),
+        apps: sites.apps.iter().map(|(url, id)| {
+            let prefix = if id.as_ref()==crate::sites::DRIVE_ID { "drive" } else { "sync" };
+            json!({"origin":url,"clientId":id.as_ref(), "callback":format!("{url}/{prefix}/oidc/callback")})
+        }).collect(),
         key,
         oidc,
         limiter: RateLimiter::new(&Default::default(), state.clock.clone()),

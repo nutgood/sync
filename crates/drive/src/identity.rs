@@ -26,7 +26,7 @@ use crate::{Failure, oidc};
 
 pub const TOKEN_MS: Ms = 15 * 60 * 1000;
 const INVITE_MS: Ms = 24 * 60 * 60 * 1000;
-const CLIENT_ID: &str = "drive-web";
+use crate::sites::{BrowserClient, DRIVE_ID as CLIENT_ID};
 
 pub struct Identity {
     pub db: Db,
@@ -107,14 +107,18 @@ impl Identity {
     }
 
     pub fn router(self: Arc<Self>, server: &AppState) -> Router {
-        Router::new()
-            .route("/drive/config", get(config))
-            .route("/drive/login", post(login))
-            .route("/drive/logout", post(logout))
+        let auth = Router::new()
+            .route("/config", get(config))
+            .route("/login", post(login))
+            .route("/logout", post(logout))
             .layer(DefaultBodyLimit::max(2048))
             .merge(oidc::router())
             .layer(Extension(server.clone()))
-            .with_state(self)
+            .with_state(self);
+        // Support installed Drive clients while all apps can use the same API.
+        Router::new()
+            .nest("/v1/identity", auth.clone())
+            .nest("/drive", auth)
     }
 }
 
@@ -145,7 +149,7 @@ impl IdTokenVerifier for Identity {
                 subject: row.subject,
                 issued_ms: row.issued,
                 exp_ms: row.expires,
-                audiences: vec![CLIENT_ID.into()],
+                audiences: vec![row.client_id.unwrap_or_else(|| CLIENT_ID.into())],
                 azp: None,
             })
         })
@@ -199,6 +203,7 @@ fn valid_name(s: &str) -> bool {
 async fn login(
     State(id): State<Arc<Identity>>,
     Extension(server): Extension<AppState>,
+    Extension(client): Extension<BrowserClient>,
     parts: Parts,
     Json(req): Json<Login>,
 ) -> Result<Json<Value>, Rejection> {
@@ -219,11 +224,21 @@ async fn login(
             (&format!("user:{}", req.username), Rate::per(10., 60., 10.)),
         ])
         .map_err(|_| LIMITED)?;
-    let access = authenticate(&id, req, server.now_ms()).await?;
+    let access = authenticate_as(&id, req, server.now_ms(), &client.0).await?;
     Ok(Json(json!({"token": access, "lifetime": TOKEN_MS})))
 }
 
+#[cfg(test)]
 async fn authenticate(id: &Identity, req: Login, now: Ms) -> Result<String, Rejection> {
+    authenticate_as(id, req, now, CLIENT_ID).await
+}
+
+async fn authenticate_as(
+    id: &Identity,
+    req: Login,
+    now: Ms,
+    client_id: &str,
+) -> Result<String, Rejection> {
     let name = req.username;
     let pass = Zeroizing::new(req.credential);
     let register = req.invite.as_deref().map(digest);
@@ -275,6 +290,7 @@ async fn authenticate(id: &Identity, req: Login, now: Ms) -> Result<String, Reje
     let access = token().map_err(|_| INTERNAL)?;
     let access_hash = digest(&access);
     let row = LoginToken {
+        client_id: Some(client_id.to_owned()),
         issuer: id.issuer(),
         email: Some(format!("{name}@drive.invalid")),
         subject: name,
