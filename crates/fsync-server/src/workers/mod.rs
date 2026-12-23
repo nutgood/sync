@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use crate::clock::Ms;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::{deadlines::expire, run_write, tables};
+use crate::store::{deadlines::expire, tables};
 
 /// The workers of S-12.1, in `run_all_once` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -186,9 +186,6 @@ impl Workers {
     }
 }
 
-/// Rows examined per transaction by housekeeping.
-const SWEEP_BATCH: usize = 1000;
-
 /// Housekeeping (S-12.1): expired sessions, pending sessions older than 60 s, enrollments
 /// expired for more than a day, idempotency records older than 24 h, expired leases; idle
 /// rate-limit buckets and unused hub entries.
@@ -212,17 +209,7 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
     })
     .await?;
     total += expire(db, tables::lease::T, now, |_, _, _| Ok(())).await?;
-    loop {
-        let now = state.now_ms();
-        let n = run_write(state.meta.clone(), move |tx| {
-            Ok::<_, ApiError>(crate::idempotency::sweep_tx(tx, now, SWEEP_BATCH)?)
-        })
-        .await?;
-        total += n as u64;
-        if n < SWEEP_BATCH {
-            break;
-        }
-    }
+    total += crate::idempotency::sweep(db, now).await?;
     total += state.limits().sweep().await?;
     state.hub.sweep();
     Ok(total)

@@ -15,7 +15,7 @@ use crate::state::AppState;
 use crate::store::tables;
 use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteTx, run_write};
 
-use super::{BATCH, spaces_with_status};
+use super::{ActiveSpaces, BATCH};
 
 /// Verification window: 7 days after a checkpoint entry (spec 6.7).
 pub const CHECKPOINT_WINDOW_MS: Ms = 7 * DAY;
@@ -268,7 +268,8 @@ pub async fn run(state: &AppState) -> Result<u64, ApiError> {
         return Ok(0);
     }
     let mut total = 0u64;
-    for (s, _) in spaces_with_status(state, "active").await? {
+    let mut spaces = ActiveSpaces::default();
+    while let Some(s) = spaces.next(state).await? {
         total += truncate_space(state, s).await?;
     }
     Ok(total)

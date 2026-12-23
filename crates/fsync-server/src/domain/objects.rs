@@ -116,26 +116,36 @@ pub async fn reap(
     use futures_util::{StreamExt, stream};
     use std::ops::Bound;
     const PAGE: usize = 128;
+    const GROUP: usize = 24;
     let mut total = 0;
     loop {
-        let batch = run_write(db.clone(), move |tx| {
+        let keys = crate::store::run_read(db.clone(), move |tx| {
             let end = object_reap::prefix1(now.saturating_add(1));
             let range = KeyRange::new(Bound::Unbounded, Bound::Excluded(&end));
-            let keys = object_reap::T.scan_keys(tx, range, PAGE, Dir::Asc)?;
-            let mut batch = Vec::with_capacity(keys.len());
-            for key in keys {
-                if fence(tx, &key)? {
-                    let object = object_reap::decode_key(&key)?.object;
-                    batch.push((key, BlobKey(object)));
-                }
-            }
-            Ok::<_, StoreError>(batch)
+            object_reap::T.scan_keys(tx, range, PAGE, Dir::Asc)
         })
         .await?;
-        if batch.is_empty() {
-            return Ok(total);
+        let last = keys.len() < PAGE;
+        let mut batch = Vec::with_capacity(keys.len());
+        for part in keys.chunks(GROUP) {
+            let part = part.to_vec();
+            batch.extend(
+                run_write(db.clone(), move |tx| {
+                    tx.prefetch_for_update(
+                        &mut part.iter().map(|k| (object_reap::TABLE, k.clone())),
+                    )?;
+                    let mut fenced = Vec::with_capacity(part.len());
+                    for key in &part {
+                        if fence(tx, key)? {
+                            let object = object_reap::decode_key(key)?.object;
+                            fenced.push((key.clone(), BlobKey(object)));
+                        }
+                    }
+                    Ok::<_, StoreError>(fenced)
+                })
+                .await?,
+            );
         }
-        let last = batch.len() < PAGE;
         let mut results = stream::iter(batch)
             .map(|(key, object)| {
                 let blobs = blobs.clone();
@@ -151,9 +161,11 @@ pub async fn reap(
             }
         }
         total += done.len() as u64;
-        if !done.is_empty() {
+        for group in done.chunks(GROUP) {
+            let group = group.to_vec();
             run_write(db.clone(), move |tx| {
-                for key in &done {
+                tx.prefetch_for_update(&mut group.iter().map(|k| (object_reap::TABLE, k.clone())))?;
+                for key in &group {
                     object_reap::T.delete(tx, key)?;
                 }
                 Ok::<_, StoreError>(())

@@ -249,22 +249,54 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
 }
 
 /// Housekeeping (S-12.1): deletes `idem` rows older than 24 h. Returns how many.
+pub(crate) async fn sweep(
+    db: &Arc<dyn crate::store::MetaStore>,
+    now: Ms,
+) -> Result<u64, crate::store::StoreError> {
+    use tables::{idem, idem_expiry};
+    crate::store::deadlines::drain_index(
+        db,
+        idem_expiry::T,
+        idem_expiry::prefix1(now.saturating_sub(DAY).saturating_add(1)),
+        16,
+        idem_expiry::decode_key,
+        |d| [(idem::TABLE, idem::key(&d.scope, &d.idem_key))],
+        remove_expired,
+    )
+    .await
+}
+
+fn remove_expired(
+    tx: &mut dyn crate::store::WriteTx,
+    d: &tables::idem_expiry::Key,
+) -> Result<bool, crate::store::StoreError> {
+    use tables::idem;
+    let key = idem::key(&d.scope, &d.idem_key);
+    if idem::T
+        .get(tx, &key)?
+        .is_some_and(|row| row.at_ms == d.at_ms)
+    {
+        idem::T.delete(tx, &key)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Single-transaction variant for callers already holding a transaction.
+/// Returns the number of expiry entries drained. The background worker uses
+/// the paged variant above to avoid locking this range during normal traffic.
 pub fn sweep_tx(
     tx: &mut dyn crate::store::WriteTx,
     now: Ms,
     limit: usize,
 ) -> Result<usize, crate::store::StoreError> {
-    let end = tables::idem_expiry::prefix1(now - DAY + 1);
-    let keys = tables::idem_expiry::T.scan_keys(
-        tx,
-        crate::store::KeyRange::all().with_end(std::ops::Bound::Excluded(end.as_slice())),
-        limit,
-        crate::store::Dir::Asc,
-    )?;
+    use crate::store::{Dir, KeyRange, tables::idem_expiry};
+    let end = idem_expiry::prefix1(now.saturating_sub(DAY).saturating_add(1));
+    let range = KeyRange::all().with_end(std::ops::Bound::Excluded(&end));
+    let keys = idem_expiry::T.scan_keys(tx, range, limit, Dir::Asc)?;
     for k in &keys {
-        let d = tables::idem_expiry::decode_key(k)?;
-        tables::idem::T.delete(tx, &tables::idem::key(&d.scope, &d.idem_key))?;
-        tables::idem_expiry::T.delete(tx, k)?;
+        remove_expired(tx, &idem_expiry::decode_key(k)?)?;
+        idem_expiry::T.delete(tx, k)?;
     }
     Ok(keys.len())
 }

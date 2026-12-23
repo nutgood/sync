@@ -54,67 +54,78 @@ fn upto(end: &[u8]) -> KeyRange<'_> {
     KeyRange::new(Bound::Unbounded, Bound::Excluded(end))
 }
 
-/// Every space id with `status`, in id order.
-pub(crate) async fn spaces_with_status(
-    state: &AppState,
-    status: &'static str,
-) -> Result<Vec<([u8; 16], tables::SpaceRow)>, ApiError> {
-    let mut out = Vec::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let start = after.clone();
-        let rows = run_read(state.meta.clone(), move |tx| {
-            let r = match &start {
-                Some(a) => KeyRange::after(a),
-                None => KeyRange::all(),
-            };
-            Ok::<_, ApiError>(tables::space::T.scan(tx, r, BATCH, Dir::Asc)?)
-        })
-        .await?;
-        for (k, row) in &rows {
-            if row.status == status {
-                out.push((tables::space::decode_key(k)?.space_id, row.clone()));
+/// Keep at most one page, regardless of the number of spaces on the server.
+#[derive(Default)]
+struct ActiveSpaces {
+    after: Option<Vec<u8>>,
+    pending: std::vec::IntoIter<[u8; 16]>,
+    complete: bool,
+}
+
+impl ActiveSpaces {
+    async fn next(&mut self, state: &AppState) -> Result<Option<[u8; 16]>, ApiError> {
+        loop {
+            if let Some(s) = self.pending.next() {
+                return Ok(Some(s));
             }
+            if self.complete {
+                return Ok(None);
+            }
+            let start = self.after.take();
+            let (page, after, complete) = run_read(state.meta.clone(), move |tx| {
+                let r = match &start {
+                    Some(a) => KeyRange::after(a),
+                    None => KeyRange::all(),
+                };
+                let rows = tables::space::T.scan(tx, r, BATCH, Dir::Asc)?;
+                let complete = rows.len() < BATCH;
+                let after = rows.last().map(|(k, _)| k.clone());
+                let mut page = Vec::new();
+                for (k, row) in rows {
+                    if row.status == "active" {
+                        page.push(tables::space::decode_key(&k)?.space_id);
+                    }
+                }
+                Ok::<_, ApiError>((page, after, complete))
+            })
+            .await?;
+            self.pending = page.into_iter();
+            self.after = after;
+            self.complete = complete;
         }
-        if rows.len() < BATCH {
-            return Ok(out);
-        }
-        after = rows.last().map(|(k, _)| k.clone());
     }
 }
 
 /// Reservations (S-12.1; spec 11.2 "24-hour expiry"): every reservation whose
 /// `expires_ms <= now` releases `bytes - consumed` and is deleted.
 pub async fn expire_reservations(state: &AppState) -> Result<u64, ApiError> {
-    let mut total = 0u64;
-    loop {
-        let now = state.now_ms();
-        let n = run_write(state.meta.clone(), move |tx| {
-            let end = tables::reservation_expiry::prefix1(now.saturating_add(1));
-            let keys = tables::reservation_expiry::T.scan_keys(tx, upto(&end), BATCH, Dir::Asc)?;
-            let mut n = 0u64;
-            for k in &keys {
-                let id = tables::reservation_expiry::decode_key(k)?.reservation_id;
-                if let Some(row) = tables::reservation::T.get(tx, &tables::reservation::key(&id))? {
-                    release_reservation(tx, &id, &row)?;
-                }
-                tables::reservation_expiry::T.delete(tx, k)?;
-                n += 1;
+    use tables::{reservation, reservation_expiry};
+    Ok(crate::store::deadlines::drain_index(
+        &state.meta,
+        reservation_expiry::T,
+        reservation_expiry::prefix1(state.now_ms().saturating_add(1)),
+        8,
+        reservation_expiry::decode_key,
+        |d| [(reservation::TABLE, reservation::key(&d.reservation_id))],
+        |tx, d| {
+            let id = &d.reservation_id;
+            if let Some(row) = reservation::T.get(tx, &reservation::key(id))?
+                && row.expires_ms == d.expires_ms
+            {
+                release_reservation(tx, id, &row)?;
+                return Ok(true);
             }
-            Ok::<_, ApiError>((n, keys.len()))
-        })
-        .await?;
-        total += n.0;
-        if n.1 < BATCH {
-            return Ok(total);
-        }
-    }
+            Ok(false)
+        },
+    )
+    .await?)
 }
 
 /// Retention (S-9.6.4) for every active space: pages until the space's pass wraps.
 pub async fn run_retention(state: &AppState) -> Result<u64, ApiError> {
     let mut removed = 0u64;
-    for (s, _) in spaces_with_status(state, "active").await? {
+    let mut spaces = ActiveSpaces::default();
+    while let Some(s) = spaces.next(state).await? {
         loop {
             let st = state.clone();
             let page = run_write(state.meta.clone(), move |tx| {
@@ -140,47 +151,41 @@ pub async fn run_retention(state: &AppState) -> Result<u64, ApiError> {
 /// manifest that is an edge of another manifest stays (SI-12); it is dropped through the
 /// cascade when its last parent goes.
 pub async fn expire_pending_manifests(state: &AppState) -> Result<u64, ApiError> {
-    let mut total = 0u64;
-    loop {
-        let now = state.now_ms();
-        let (n, seen) = run_write(state.meta.clone(), move |tx| {
-            let end = tables::mstate_pending::prefix1(
-                now.saturating_sub(STAGED_TTL_MS).saturating_add(1),
-            );
-            let keys = tables::mstate_pending::T.scan_keys(tx, upto(&end), BATCH, Dir::Asc)?;
-            let mut n = 0u64;
-            for k in &keys {
-                let key = tables::mstate_pending::decode_key(k)?;
-                tables::mstate_pending::T.delete(tx, k)?;
-                let Some(st) = tables::mstate::T
-                    .get(tx, &tables::mstate::key(&key.owner, &key.manifest_id))?
-                else {
-                    continue;
-                };
-                if st.live || st.created_ms != key.created_ms {
-                    continue;
-                }
-                if tables::chunk_ref::T
-                    .get(tx, &tables::chunk_ref::key(&key.owner, &key.manifest_id))?
-                    > 0
-                    || tables::mroot::T
-                        .get(tx, &tables::mroot::key(&key.owner, &key.manifest_id))?
-                        > 0
-                {
-                    continue;
-                }
-                if enqueue_drop(tx, &key.owner, &key.manifest_id, now)? {
-                    n += 1;
-                }
+    use tables::{chunk_ref, manifest_drop, mroot, mstate, mstate_pending};
+    let now = state.now_ms();
+    let total = crate::store::deadlines::drain_index(
+        &state.meta,
+        mstate_pending::T,
+        mstate_pending::prefix1(now.saturating_sub(STAGED_TTL_MS).saturating_add(1)),
+        8,
+        mstate_pending::decode_key,
+        |d| {
+            [
+                (mstate::TABLE, mstate::key(&d.owner, &d.manifest_id)),
+                (chunk_ref::TABLE, chunk_ref::key(&d.owner, &d.manifest_id)),
+                (mroot::TABLE, mroot::key(&d.owner, &d.manifest_id)),
+                (
+                    manifest_drop::TABLE,
+                    manifest_drop::key(&d.owner, &d.manifest_id),
+                ),
+            ]
+        },
+        move |tx, d| {
+            let (owner, manifest) = (&d.owner, &d.manifest_id);
+            let Some(st) = mstate::T.get(tx, &mstate::key(owner, manifest))? else {
+                return Ok(false);
+            };
+            if st.live
+                || st.created_ms != d.created_ms
+                || chunk_ref::T.get(tx, &chunk_ref::key(owner, manifest))? > 0
+                || mroot::T.get(tx, &mroot::key(owner, manifest))? > 0
+            {
+                return Ok(false);
             }
-            Ok::<_, ApiError>((n, keys.len()))
-        })
-        .await?;
-        total += n;
-        if seen < BATCH {
-            break;
-        }
-    }
+            enqueue_drop(tx, owner, manifest, now)
+        },
+    )
+    .await?;
     if total > 0 {
         run_manifest_drops(state).await?;
     }

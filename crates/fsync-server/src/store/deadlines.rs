@@ -161,6 +161,58 @@ where
     }
 }
 
+type IndexRows<K, const N: usize> = fn(&K) -> [(Table, Vec<u8>); N];
+
+/// Drain a time-ordered secondary index. A read-only snapshot supplies
+/// candidates. The index and each small group of primary records are then
+/// locked together. A renewal can remove the candidate between transactions,
+/// so check both the entry here and the primary deadline in `act`.
+pub(crate) async fn drain_index<K: Send + 'static, const N: usize>(
+    db: &Arc<dyn MetaStore>,
+    index: MapTable<super::tables::Empty>,
+    end: Vec<u8>,
+    group: usize,
+    decode: fn(&[u8]) -> Result<K, StoreError>,
+    rows: IndexRows<K, N>,
+    act: impl Fn(&mut dyn WriteTx, &K) -> Result<bool, StoreError> + Send + Copy + 'static,
+) -> Result<u64, StoreError> {
+    use std::ops::Bound;
+    let mut count = 0;
+    loop {
+        let until = end.clone();
+        let keys = run_read(db.clone(), move |tx| {
+            let range = KeyRange::new(Bound::Unbounded, Bound::Excluded(&until));
+            index.scan_keys(tx, range, PAGE, Dir::Asc)
+        })
+        .await?;
+        let full = keys.len() == PAGE;
+        for batch in keys.chunks(group) {
+            let items = batch
+                .iter()
+                .map(|k| Ok((k.clone(), decode(k)?)))
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            count +=
+                run_write(db.clone(), move |tx| {
+                    tx.prefetch_for_update(&mut items.iter().flat_map(|(k, d)| {
+                        std::iter::once((index.table, k.clone())).chain(rows(d))
+                    }))?;
+                    let mut n = 0;
+                    for (k, d) in &items {
+                        if index.exists(tx, k)? {
+                            n += u64::from(act(tx, d)?);
+                            index.delete(tx, k)?;
+                        }
+                    }
+                    Ok::<_, StoreError>(n)
+                })
+                .await?;
+        }
+        if !full {
+            return Ok(count);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +262,36 @@ mod tests {
         assert_eq!(expire(&db, table, 1999, |_, _, _| Ok(())).await.unwrap(), 0);
         assert_eq!(expire(&db, table, 2000, |_, _, _| Ok(())).await.unwrap(), 1);
         assert!(page(&db, Table::Lease, 2000).await.unwrap().is_empty());
+
+        // Exercise paging on an existing secondary index. One key was
+        // reused before the sweep. Its old hint must leave the new reply.
+        use tables::{Empty, IdemRow, idem, idem_expiry};
+        run_write(db.clone(), |tx| {
+            for i in 0..=PAGE {
+                let scope = format!("a:{i}");
+                let at_ms = if i == PAGE { 2000 } else { 1000 };
+                let reply = IdemRow {
+                    req_hash: [4; 32],
+                    status: 201,
+                    content_type: "text/plain".into(),
+                    body: b"saved".to_vec(),
+                    at_ms,
+                };
+                idem::T.put(tx, &idem::key(&scope, "test"), &reply)?;
+                idem_expiry::T.put(tx, &idem_expiry::key(1000, &scope, "test"), &Empty {})?;
+                if at_ms > 1000 {
+                    idem_expiry::T.put(tx, &idem_expiry::key(at_ms, &scope, "test"), &Empty {})?;
+                }
+            }
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+        use crate::{DAY, idempotency::sweep};
+        assert_eq!(sweep(&db, DAY + 999).await.unwrap(), 0);
+        assert_eq!(sweep(&db, DAY + 1000).await.unwrap(), PAGE as u64);
+        assert_eq!(sweep(&db, DAY + 1001).await.unwrap(), 0);
+        assert_eq!(sweep(&db, DAY + 2000).await.unwrap(), 1);
     }
 
     #[tokio::test]

@@ -79,6 +79,9 @@ pub fn sub_clamped(
     key: &[u8],
     n: u64,
 ) -> Result<(), StoreError> {
+    if n == 0 {
+        return Ok(());
+    }
     let cur = counter_u64(t.get(tx, key)?);
     let d = cur.min(n);
     if d == 0 {
