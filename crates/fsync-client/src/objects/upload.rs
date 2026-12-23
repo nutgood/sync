@@ -2,13 +2,13 @@
 //! edge registration. The same machinery uploads checkpoint pages (C-12.2 step 4) and, for
 //! promotion, through the parent's paths (C-14.2 step 3).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{ChunkUpload, EdgesRequest, EdgesState, HaveRequest};
 use fsync_proto::codec::Encoder;
 use fsync_proto::ids::{ChunkId, EdgesHash, Hash32, ManifestId, SpaceId};
-use futures::stream::{FuturesOrdered, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::config::{HAVE_SLICE_MAX, UPLOAD_REQUEST_MAX};
 use crate::error::Error;
@@ -343,46 +343,76 @@ async fn put_local_group(
     put_group(inner, t, &items).await
 }
 
+// Free a network slot as soon as its request finishes. The durable cursor
+// must not cross a gap, even if several later groups arrive first.
+#[derive(Default)]
+struct Acknowledgements(HashMap<usize, usize>);
+
+impl Acknowledgements {
+    fn record(&mut self, cursor: usize, start: usize, end: usize) -> Option<usize> {
+        self.0.insert(start, end);
+        let mut next = cursor;
+        while let Some(end) = self.0.remove(&next) {
+            next = end;
+        }
+        (next > cursor).then_some(next)
+    }
+}
+
 async fn send_groups(
     inner: &Inner,
     owner: Owner<'_>,
     t: &Target,
     job: &mut UploadJob,
     mut groups: Groups,
+    pace: Option<super::streaming::Pace>,
 ) -> Result<(), Error> {
-    let mut pending = FuturesOrdered::new();
+    let mut pending = FuturesUnordered::new();
+    let mut completed = Acknowledgements::default();
     let mut limit = if job.chunks[groups.next..].iter().map(|c| c.1).sum::<u64>() > GROUP_BYTES {
         2 << 20
     } else {
         GROUP_BYTES
     };
+    let mut width = UPLOAD_WINDOW;
+    if let Some(pace) = pace {
+        width = width.min(pace.width);
+        limit = pace.bytes;
+    }
     let mut failure = None;
     let locality = job.locality;
     loop {
-        while failure.is_none() && pending.len() < UPLOAD_WINDOW {
+        // Bound both the wire bytes and the amount of work allowed to
+        // run ahead of a stalled group. Completed requests retain no data.
+        while failure.is_none() && pending.len() < width && completed.0.len() < width {
+            let start = groups.next;
             let Some((end, bytes, group)) = groups.take(&job.chunks, limit) else {
                 break;
             };
-            pending.push_back(async move {
+            pending.push(async move {
                 let started = inner.now_ms();
                 let result = put_local_group(inner, t, locality, group).await;
                 let elapsed = inner.now_ms().saturating_sub(started);
-                (end, result, next_limit(bytes, elapsed))
+                (start, end, result, next_limit(bytes, elapsed))
             });
         }
-        let Some((end, result, estimate)) = pending.next().await else {
+        let Some((start, end, result, estimate)) = pending.next().await else {
             break;
         };
         // On error, finish the in-flight requests so their reservations can
         // close. A retry probes have() for anything beyond the durable prefix.
-        if failure.is_some() {
+        if let Err(err) = result {
+            failure.get_or_insert(err);
             continue;
         }
-        if let Err(err) = result {
-            failure = Some(err);
-        } else {
-            limit = estimate;
-            failure = save_job(inner, owner, job, end).await.err();
+        limit = estimate;
+        if let Some(next) = completed.record(job.uploaded as usize, start, end)
+            && let Err(err) = save_job(inner, owner, job, next).await
+        {
+            // A failed local commit invalidates our in-memory cursor. Finish
+            // outstanding reservations but never use the cursor again.
+            while pending.next().await.is_some() {}
+            return Err(err);
         }
     }
     failure.map_or(Ok(()), Err)
@@ -400,7 +430,7 @@ async fn upload_job(
     if job.edges_done {
         return Ok(());
     }
-    inner.streaming.settle(t.space, job.locality).await;
+    let pace = inner.streaming.settle(t.space, job.locality).await;
     let n = job.chunks.len();
     let mut retries = 0;
     loop {
@@ -418,7 +448,7 @@ async fn upload_job(
             save_job(inner, owner, job, next).await?;
         }
         let plan = Groups { next, held };
-        send_groups(inner, owner, t, job, plan).await?;
+        send_groups(inner, owner, t, job, plan, pace).await?;
         match register_edges(inner, t, &job.manifest_id, &job.edges, &job.edges_hash).await {
             Ok(()) => break,
             Err(Error::Server {
@@ -523,6 +553,18 @@ mod tests {
         std::iter::from_fn(|| plan.take(chunks, GROUP_BYTES))
             .map(|(end, _, ids)| (end, ids))
             .collect()
+    }
+
+    #[test]
+    fn acknowledgements_advance_only_across_a_contiguous_prefix() {
+        let mut ack = Acknowledgements::default();
+        assert_eq!(ack.record(2, 7, 11), None);
+        assert_eq!(ack.record(2, 11, 15), None);
+        assert_eq!(ack.record(2, 2, 4), Some(4));
+        assert_eq!(ack.record(4, 17, 18), None);
+        assert_eq!(ack.record(4, 4, 7), Some(15));
+        assert_eq!(ack.record(15, 15, 17), Some(18));
+        assert!(ack.0.is_empty());
     }
 
     #[test]

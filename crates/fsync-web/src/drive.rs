@@ -878,6 +878,12 @@ impl Drive {
                 modified,
                 replace,
             } => {
+                // Small files fit in the first few outbox groups. An extra
+                // streaming probe would add a round trip with little overlap.
+                let stream = js_sys::Reflect::get(&transfer, &"size".into())
+                    .ok()
+                    .and_then(|size| size.as_f64())
+                    .is_some_and(|bytes| bytes >= 16. * 1024. * 1024.);
                 let data =
                     fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(transfer, 0)));
                 let opts = fsync_client::PutOptions {
@@ -890,11 +896,12 @@ impl Drive {
                     target.write_if_current(expected, data, opts).await?;
                     return Ok(json!(node));
                 }
-                let target = self
-                    .node(space, parent)
-                    .await?
-                    .create_file_streaming(&name, data, opts)
-                    .await?;
+                let parent = self.node(space, parent).await?;
+                let target = if stream {
+                    parent.create_file_streaming(&name, data, opts).await?
+                } else {
+                    parent.create_file(&name, data, opts).await?
+                };
                 return Ok(json!(target.id()));
             }
             SaveOffice {

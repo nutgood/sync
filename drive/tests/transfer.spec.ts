@@ -152,7 +152,9 @@ test("an interrupted upload repairs a gap without losing later acknowledged chun
   const peer=await browser.newPage();
   const name="Sound archive.bin";
   const file=info.outputPath(name);
-  const contents=randomBytes(24*1024*1024+11);
+  // Keep this under the early streaming threshold. Exercise a gap between
+  // parallel requests from a committed outbox job, after local preparation.
+  const contents=randomBytes(12*1024*1024+11);
   await writeFile(file,contents);
   try {
     await pair(page,peer,drive.origin,"marsh");
