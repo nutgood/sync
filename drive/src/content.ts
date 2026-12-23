@@ -1,5 +1,5 @@
 import type { Bridge } from "./bridge";
-import { materialize, safeName, target, type UploadFile } from "./model";
+import { materialize, safeName, smallFileLimit, target, type UploadFile, zipReadWindow } from "./model";
 import { ROOT, type Folder, type Item, type Space, type Version } from "./types";
 import plane from "./art/flight.webp";
 import boat from "./art/rowboat.jpg";
@@ -63,7 +63,8 @@ export async function saveDownload(name: string, size: number, receive: (stream?
 
 // Package only verified files. Separate names that would otherwise collide when
 // a concurrent edit gives two children the same name, including on Windows.
-export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<string, Space>) {
+export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<string, Space>,
+  progress?: (count:number, bytes:number)=>void) {
   const { Zip, ZipPassThrough } = await import("fflate");
   const chunks: BlobPart[] = [];
   let total = 0;
@@ -73,6 +74,23 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
     if (error) throw error;
     chunks.push(new Uint8Array(data));
   });
+  const queued: {path:string;space:string;node:string;size:number}[]=[];
+  let count=0;
+  const append = async (path:string,data:Blob) => {
+    total+=data.size;
+    if (total>max) throw new Error("The selection is too large for a browser ZIP.");
+    const part = new ZipPassThrough(path);
+    zip.add(part);
+    part.push(new Uint8Array(await data.arrayBuffer()), true);
+    progress?.(++count,total);
+  };
+  const flush = async () => {
+    if (!queued.length) return;
+    const items=queued.map(({space,node,size})=>({space,node,size}));
+    const blobs=await bridge.call("readZip",{items});
+    for (const [i,entry] of queued.entries()) await append(entry.path,blobs[i]);
+    queued.length=0;
+  };
   const visit = async (file: Item, base: string, stack: Set<string>) => {
     if (used.size >= 10000 || stack.size > 256) throw new Error("Choose a smaller folder for this ZIP.");
     const { space, node } = target(file);
@@ -85,6 +103,7 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
     for (let i = 2; used.has(path.toLowerCase()); i++) path = base + i + "-" + name;
     used.add(path.toLowerCase());
     if (file.kind === "folder") {
+      await flush();
       const folder = new ZipPassThrough(path + "/");
       zip.add(folder);
       folder.push(new Uint8Array(), true);
@@ -93,19 +112,23 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
         await visit(materialize(e, space, spaces), path + "/", new Set(stack).add(key));
       }
     } else if (file.kind === "file" || file.kind === "document") {
-      if (total + (file.size ?? 0) > max) throw new Error("ZIP exports are limited to 256 MB. Download large files individually.");
-      const data = file.kind === "document" ? documentBlob(await bridge.call("document", {space,node})) :
-        await bridge.call("read", { space, node });
-      total += data.size;
-      if (total > max) throw new Error("The selection is too large for a browser ZIP.");
-      const part = new ZipPassThrough(path);
-      zip.add(part);
-      part.push(new Uint8Array(await data.arrayBuffer()), true);
+      const reserved=queued.reduce((n,item)=>n+item.size,0);
+      if (total + reserved + (file.size ?? 0) > max) throw new Error("ZIP exports are limited to 256 MB. Download large files individually.");
+      if (file.kind==="file" && file.size!=null && file.size<=smallFileLimit) {
+        queued.push({space,node,path,size:file.size});
+        if (queued.length===zipReadWindow) await flush();
+      } else {
+        await flush();
+        const data = file.kind === "document" ? documentBlob(await bridge.call("document", {space,node})) :
+          await bridge.call("read", { space, node });
+        await append(path,data);
+      }
     } else {
       throw new Error("This folder includes an item that is unavailable in this view.");
     }
   };
   for (const file of files) await visit(file, "", new Set());
+  await flush();
   zip.end();
   saveBlob(new Blob(chunks, { type: "application/zip" }), (files.length === 1 ? files[0].name : "Drive files") + ".zip");
 }

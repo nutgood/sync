@@ -2,7 +2,7 @@ import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
 import { prepare, claim, discard, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
 import { TransferMeter } from "./transfers";
-import { safeName, upload } from "./model";
+import { safeName, smallFileLimit, upload, zipReadWindow } from "./model";
 import { drafts } from "./office/drafts";
 import { extension, isPdf, maxFile } from "./office/formats";
 import { Scans } from "./scan";
@@ -62,7 +62,7 @@ async function reloadTicket(client:Client) {
 }
 
 let paused = false;
-type Download = { progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
+type Download = { remaining?:number; progress?: (n: number) => void; chunks: BlobPart[]; writer?: WritableStreamDefaultWriter; signal?: AbortSignal };
 let closing = false;
 let removed = false;
 
@@ -382,6 +382,10 @@ const host = {
   },
   async receive(download: Download, bytes: Bytes) {
     download.signal?.throwIfAborted();
+    if (download.remaining!==undefined) {
+      if (bytes.byteLength>download.remaining) throw new Error("File changed while preparing ZIP.");
+      download.remaining-=bytes.byteLength;
+    }
     if (download.writer) await download.writer.write(bytes);
     else download.chunks.push(bytes);
     download.progress?.(bytes.byteLength);
@@ -548,6 +552,26 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       if (!blob) throw new Error("Choose a file to upload.");
       return stage(request,blob);
     }
+    case "readZip": {
+      // A single download lane owns a bounded window of small sinks.
+      // Finish all of them before releasing the lane, even on error.
+      if (!request.items.length || request.items.length>zipReadWindow ||
+          request.items.some(f=>!Number.isSafeInteger(f.size) || f.size<0 || f.size>smallFileLimit))
+        throw new Error("Invalid ZIP selection.");
+      const cancelled=signal && new Promise<void>(done=>
+        signal.addEventListener("abort",()=>done(),{once:true}));
+      const results=await Promise.allSettled(request.items.map(async ({space,node,size})=>{
+        const sink:Download={chunks:[],signal,remaining:size};
+        await command({op:"read",space,node},sink,cancelled);
+        signal?.throwIfAborted();
+        if (sink.remaining!==0) throw new Error("File changed while preparing ZIP. Refresh and try again.");
+        return new Blob(sink.chunks);
+      }));
+      return results.map(result=>{
+        if (result.status==="rejected") throw result.reason;
+        return result.value;
+      });
+    }
     case "read": case "readPreview": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
@@ -613,6 +637,7 @@ function lane({request, preview}: Packet) {
   switch (request.op) {
     case "latestDraft": case "stageDraft": case "discardDraft": case "drafts": return "drafts";
     case "readPreview": return preview ?? "previews";
+    case "readZip": return "downloads";
     case "read": case "getBlob": return preview ?? "downloads";
     case "exportPending": return "exports";
     // Serialize leaves after shows, separately from uploads and durable writes.
@@ -666,7 +691,7 @@ connections.listen(ready,(client,data) => {
   if (batch) { queued++; staging(); }
   // A tab can disappear during a stream. Release its read lane even when
   // a picker-backed destination is no longer consuming data.
-  const reading = data.preview || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="getBlob";
+  const reading = data.preview || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="readZip" || data.request.op==="getBlob";
   const controller = reading ? new AbortController() : undefined;
   if (controller) previews.set(data.id,controller);
   const run = async () => {

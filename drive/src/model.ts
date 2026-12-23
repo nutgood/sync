@@ -137,6 +137,9 @@ export async function fromDrop(data: DataTransfer): Promise<UploadFile[]> {
 }
 
 type UploadCommand = <K extends "list"|"mkdir"|"upload">(op:K,fields:CallMap[K][0],blob?:Blob)=>Promise<CallMap[K][1]>;
+export const smallFileLimit=256*1024;
+export const zipReadWindow=6;
+
 // Only group consecutive siblings. Keep replacements, ordering across
 // directories and large streams on their existing independent paths.
 function smallSiblings(files: UploadFile[], start: number) {
@@ -145,7 +148,7 @@ function smallSiblings(files: UploadFile[], start: number) {
   let size=0;
   for (let i=start; i<files.length && siblings.length<24; i++) {
     const next=files[i];
-    if (next.file.size>256*1024 || size+next.file.size>1792*1024 ||
+    if (next.file.size>smallFileLimit || size+next.file.size>1792*1024 ||
         next.path.length!==path.length || path.some((p,j)=>p!==next.path[j])) break;
     siblings.push(next.file);
     size+=next.file.size;
