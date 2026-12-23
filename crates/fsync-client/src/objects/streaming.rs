@@ -13,23 +13,50 @@ use futures::{FutureExt, StreamExt, future::Shared};
 use super::upload::{GROUP_BYTES, Target, have, put_group};
 use crate::inner::{Inner, SpaceCell, SpaceStatus};
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+pub(super) struct Pace {
+    pub width: usize,
+    pub bytes: u64,
+}
+
+impl Pace {
+    fn measured(bytes: u64, elapsed_ms: u64) -> Self {
+        // One sample includes the reservation round trip. Stay conservative
+        // on slow uplinks, but do not treat latency as a hard bandwidth cap.
+        let per_second = bytes.saturating_mul(1000) / elapsed_ms.max(1);
+        let width = (per_second / (512 << 10)).clamp(1, 6) as usize;
+        let bytes = if per_second >= 4 << 20 {
+            GROUP_BYTES
+        } else {
+            (per_second * 4 / width as u64).clamp(1 << 20, GROUP_BYTES)
+        };
+        Self { width, bytes }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    First,
+    Measuring,
+    Ready(Pace),
+    Failed,
+}
+
 struct File {
     space: SpaceId,
     epoch: u32,
     locality: [u8; 32],
-    failed: Rc<Cell<bool>>,
+    phase: Cell<Phase>,
 }
 
 struct Group {
-    file: File,
+    file: Rc<File>,
     chunks: Vec<SealedChunk>,
     done: oneshot::Sender<()>,
 }
 
 struct Receipt {
-    space: SpaceId,
-    locality: [u8; 32],
+    file: Rc<File>,
     done: Shared<oneshot::Receiver<()>>,
 }
 
@@ -51,12 +78,17 @@ fn available(inner: &Inner, cell: &SpaceCell) -> bool {
 }
 
 impl Queue {
-    fn offer(&self, file: &File, chunks: Vec<SealedChunk>) {
+    fn offer(&self, file: &Rc<File>, chunks: Vec<SealedChunk>) {
+        let width = match file.phase.get() {
+            Phase::First => 1,
+            Phase::Ready(pace) => pace.width,
+            Phase::Measuring | Phase::Failed => return,
+        };
         let mut sender = self.sender.borrow_mut();
         let Some(tx) = sender.as_mut() else { return };
         let mut receipts = self.receipts.borrow_mut();
         receipts.retain(|r| r.done.clone().now_or_never().is_none());
-        if receipts.len() >= self.limit.get() {
+        if receipts.len() >= self.limit.get().min(width) {
             // A slow link must never delay an offline-capable local write.
             // The durable Pending copy will be picked up by the outbox.
             return;
@@ -70,9 +102,11 @@ impl Queue {
             })
             .is_ok()
         {
+            if matches!(file.phase.get(), Phase::First) {
+                file.phase.set(Phase::Measuring);
+            }
             receipts.push(Receipt {
-                space: file.space,
-                locality: file.locality,
+                file: file.clone(),
                 done: rx.shared(),
             });
         }
@@ -80,28 +114,33 @@ impl Queue {
 
     /// Wait only for this file's outstanding requests before probing have().
     /// Success, failure and worker cancellation all lead to the same probe.
-    pub(super) async fn settle(&self, space: SpaceId, locality: [u8; 32]) {
+    pub(super) async fn settle(&self, space: SpaceId, locality: [u8; 32]) -> Option<Pace> {
         // Keep the capacity charged while waiting, even if this job is
         // cancelled and another file starts before the network completes.
         let waiting: Vec<_> = self
             .receipts
             .borrow()
             .iter()
-            .filter(|r| r.space == space && r.locality == locality)
-            .map(|r| r.done.clone())
+            .filter(|r| r.file.space == space && r.file.locality == locality)
+            .map(|r| (r.file.clone(), r.done.clone()))
             .collect();
-        for done in waiting {
+        let mut pace = None;
+        for (file, done) in waiting {
             let _ = done.await;
+            if let Phase::Ready(rate) = file.phase.get() {
+                pace = Some(rate);
+            }
         }
         self.receipts
             .borrow_mut()
             .retain(|r| r.done.peek().is_none());
+        pace
     }
 }
 
 /// A bounded group builder. Leave the final tail and root to the outbox.
 pub(super) struct Stream {
-    file: File,
+    file: Rc<File>,
     chunks: Vec<SealedChunk>,
     bytes: u64,
 }
@@ -125,31 +164,36 @@ impl Stream {
             return None;
         }
         Some(Self {
-            file: File {
+            file: Rc::new(File {
                 space: cell.id,
                 epoch,
                 locality,
-                failed: Rc::new(Cell::new(false)),
-            },
+                phase: Cell::new(Phase::First),
+            }),
             chunks: Vec::new(),
             bytes: 0,
         })
     }
 
     pub(super) fn push(&mut self, inner: &Inner, chunk: SealedChunk) {
-        if self.file.failed.get() {
-            return;
-        }
+        // Start one small request. Until it completes, never fill a
+        // desktop-sized window on an uplink of unknown capacity.
+        let limit = match self.file.phase.get() {
+            Phase::First => 2 << 20,
+            Phase::Measuring => GROUP_BYTES,
+            Phase::Ready(pace) => pace.bytes,
+            Phase::Failed => return,
+        };
         let size = chunk.container.len() as u64;
         if size > GROUP_BYTES {
             return;
         }
-        if self.bytes + size > GROUP_BYTES {
+        if self.bytes > 0 && self.bytes + size > limit {
             self.submit(inner);
         }
         self.bytes += size;
         self.chunks.push(chunk);
-        if self.bytes >= GROUP_BYTES - (1 << 19) {
+        if self.bytes >= limit - (1 << 19) {
             self.submit(inner);
         }
     }
@@ -167,7 +211,7 @@ async fn send(inner: &Inner, group: &Group) -> Result<(), crate::Error> {
     let Some(cell) = inner.space_cell(&file.space) else {
         return Ok(());
     };
-    if file.failed.get()
+    if matches!(file.phase.get(), Phase::Failed)
         || !available(inner, &cell)
         || cell.view().and_then(|v| v.state.current_epoch()) != Some(file.epoch)
     {
@@ -182,7 +226,17 @@ async fn send(inner: &Inner, group: &Group) -> Result<(), crate::Error> {
         .filter(|c| !held.contains(&c.id))
         .map(|c| (c.id, file.locality, c.container.as_slice()))
         .collect();
-    put_group(inner, &target, &missing).await
+    let start = inner.now_ms();
+    put_group(inner, &target, &missing).await?;
+    if matches!(file.phase.get(), Phase::Measuring) {
+        let bytes = missing.iter().map(|item| item.2.len() as u64).sum();
+        file.phase.set(if bytes == 0 {
+            Phase::First // A deduplication hit tells us nothing about the link.
+        } else {
+            Phase::Ready(Pace::measured(bytes, inner.now_ms().saturating_sub(start)))
+        });
+    }
+    Ok(())
 }
 
 /// This worker lives inside Sync::run and stops with it. No detached tasks
@@ -194,7 +248,7 @@ pub(crate) async fn run(inner: &Inner) {
     *inner.streaming.sender.borrow_mut() = Some(tx);
     rx.for_each_concurrent(limit, |group| async move {
         if send(inner, &group).await.is_err() {
-            group.file.failed.set(true);
+            group.file.phase.set(Phase::Failed);
         }
         let _ = group.done.send(());
     })
@@ -230,18 +284,31 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_sets_a_bounded_upload_budget() {
+        let slow = Pace::measured(2 << 20, 8_000);
+        assert_eq!((slow.width, slow.bytes), (1, 1 << 20));
+        let medium = Pace::measured(2 << 20, 1_600);
+        assert_eq!((medium.width, medium.bytes), (2, 5 << 19));
+        let fast = Pace::measured(2 << 20, 0);
+        assert_eq!((fast.width, fast.bytes), (6, GROUP_BYTES));
+    }
+
+    #[test]
     fn cancelling_a_wait_does_not_free_capacity_early() {
         let (_, _, space) = setup("window@example.org");
         let queue = Queue::default();
         let (tx, mut rx) = mpsc::channel(1);
         queue.limit.set(1);
         *queue.sender.borrow_mut() = Some(tx);
-        let file = File {
+        let file = Rc::new(File {
             space: space.id(),
             epoch: 0,
             locality: [1; 32],
-            failed: Rc::default(),
-        };
+            phase: Cell::new(Phase::Ready(Pace {
+                width: 4,
+                bytes: GROUP_BYTES,
+            })),
+        });
         queue.offer(&file, Vec::new());
         let first = block_on(rx.next()).unwrap();
         assert!(
@@ -285,6 +352,7 @@ mod tests {
             .borrow()
             .first()
             .expect("at least one queued group")
+            .file
             .locality;
         block_on(async {
             let completed = queue.settle(space.id(), tag);

@@ -94,20 +94,17 @@ test("remaining bytes decrease on acknowledgement and the progress panel stays u
   await inspectWorker(page);
   await register(page,drive.setup,"inlet");
   await sync(page);
-  const width=await page.workers()[0].evaluate(()=>{
-    const memory=(navigator as Navigator & {deviceMemory?:number}).deviceMemory;
-    if(navigator.hardwareConcurrency<=2 || (memory && memory<=2)) return 2;
-    return memory && memory>=8 && navigator.hardwareConcurrency>=8 ? 6 : 4;
-  });
+
   let release!:()=>void,first!:()=>void,count=0;
   const rest=new Promise<void>(done=>release=done);
   const initial=new Promise<void>(done=>first=done);
   await context.route("**/chunks?reservation=*",async route=>{
-    await (++count<=width ? initial : rest);
+    // Never fill a desktop-sized window before the first acknowledgement.
+    await (++count===1 ? initial : rest);
     await route.continue();
   });
   try {
-    // Fill even the largest staging window and leave another group pending.
+    // Let the local file finish while the bandwidth sample is held.
     const file=info.outputPath("Field survey.bin");
     await writeFile(file,randomBytes(64*1024*1024));
     await field(page,"Select files to upload").setInputFiles(file);
@@ -116,9 +113,9 @@ test("remaining bytes decrease on acknowledgement and the progress panel stays u
     await expect(buttonProgress).toContainText("remaining");
     const remaining=buttonProgress.locator(".info > span").first();
     const before=await remaining.innerText();
-    await expect.poll(()=>count).toBe(width);
+    expect(count).toBe(1);
     first();
-    await expect.poll(()=>count).toBeGreaterThan(width);
+    await expect.poll(()=>count).toBeGreaterThan(1);
     await expect(remaining).not.toHaveText(before);
     await expect(buttonProgress).toContainText("/s");
     await screenshot(page,"transfer-progress");
