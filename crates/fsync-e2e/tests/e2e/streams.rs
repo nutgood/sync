@@ -259,6 +259,69 @@ fn app_data_and_encrypted_blobs_survive_an_expired_log() {
 }
 
 #[test]
+fn last_value_objects_are_bounded_and_do_not_enter_the_file_catalogue() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let d = env
+            .account(
+                &env.person("preview@example.org"),
+                "Desktop",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let s = d.sync.space("previews").await.unwrap();
+        d.flush().await;
+        let stream = s.stream("app.attachment", 1).unwrap();
+        let view = stream.reader().await.unwrap();
+        assert!(view.latest(10).await.unwrap().is_none());
+        let id = view.replace_object(b"first").await.unwrap();
+        let pending = stream.reader().await.unwrap();
+        assert!(matches!(pending.latest(4).await, Err(Error::TxTooLarge)));
+        let item = pending.latest(5).await.unwrap().unwrap();
+        assert!(item.pending);
+        assert_eq!(item.id, id);
+        assert_eq!(item.data, b"first");
+        d.flush().await;
+        let page = s.log().read(view.verified(), 4).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].batch.ops.len(), 2);
+        let reader = stream.reader().await.unwrap();
+        reader.replace_object(b"second").await.unwrap();
+        reader.replace_object(b"last").await.unwrap();
+        assert_eq!(
+            stream
+                .reader()
+                .await
+                .unwrap()
+                .latest(4)
+                .await
+                .unwrap()
+                .unwrap()
+                .data,
+            b"last"
+        );
+        d.flush().await;
+        let other = env
+            .second_device(&d, "Mobile", DeviceOpts::http_only(), KeyChoice::Primary)
+            .await;
+        other.flush().await;
+        let remote = other.sync.space_by_id(s.id()).await.unwrap();
+        assert!(remote.blobs().list().await.unwrap().is_empty());
+        assert!(remote.list("/").await.unwrap().is_empty());
+        let view = remote
+            .stream("app.attachment", 1)
+            .unwrap()
+            .reader()
+            .await
+            .unwrap();
+        let latest = view.latest(4).await.unwrap().unwrap();
+        assert_eq!(latest.data, b"last");
+        assert!(!latest.pending);
+        assert_eq!(latest.through, page.through);
+    });
+}
+
+#[test]
 fn forty_mib_transaction_and_snapshot_use_one_batch_each_and_no_catalogue_rows() {
     run_local(async {
         let env = TestEnv::default_env().await;
@@ -386,6 +449,8 @@ fn history_break_keeps_old_events_private_rewraps_blobs_and_blocks_stale_pending
         let initial_reader = log.reader().await.unwrap();
         assert_eq!(initial_reader.history_generation(), 0);
         let guarded = initial_reader.guarded();
+        let preview = s.stream("app.cover", 1).unwrap().reader().await.unwrap();
+        preview.replace_object(b"old cover").await.unwrap();
         let secret = b"DELETE FROM old_table WHERE name = 'Cleo'";
         let historical = data("private history", 1_290_000);
         guarded.append(secret).await.unwrap();
@@ -513,6 +578,10 @@ fn history_break_keeps_old_events_private_rewraps_blobs_and_blocks_stale_pending
         );
         assert!(entries(&joined, SECRET_STREAM).await.is_empty());
         assert!(entries(&joined, CATALOGUE).await.is_empty());
+        assert!(entries(&joined, "app.cover").await.is_empty());
+        assert!(
+            matches!(preview.replace_object(b"stale").await, Err(Error::InvalidArgument(m)) if m == "history_changed")
+        );
         let visible = joined.blobs().list().await.unwrap();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id(), original.id());

@@ -365,6 +365,31 @@ impl StreamReader {
         Ok(out)
     }
 
+    /// Return the last entry in this view, including provisional writes.
+    /// Superseded objects are never downloaded. Bound the payload before
+    /// fetching a referenced object, even if the author is untrusted.
+    pub async fn latest(&self, max_bytes: usize) -> Result<Option<Entry>, Error> {
+        let mut last = None;
+        let mut after = 0;
+        while let Some(next) = self.indexed(after, 16).await?.pop() {
+            after = next.entry.seq;
+            last = Some(next);
+        }
+        match last {
+            Some(e) if e.size() > max_bytes => Err(Error::TxTooLarge),
+            Some(e) => Ok(Some(e.load(&self.space).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stage a complete replacement for a last-value stream. Store the
+    /// payload outside the log even when small, so syncing the index does
+    /// not fetch every attachment. Cover only this reader's verified
+    /// prefix and reject writes across a history-free grant.
+    pub async fn replace_object(&self, data: &[u8]) -> Result<EntryId, Error> {
+        self.guarded().write(self.verified, data, true).await
+    }
+
     /// Replay a snapshot followed by all subsequent and concurrent changes.
     /// Among concurrent snapshots prefer the greatest covered prefix and then
     /// the latest publication. Callers supplying snapshots must encode a complete
@@ -465,7 +490,7 @@ impl EventLog {
 
     /// Append locally and schedule the encrypted upload. Empty payloads are valid.
     pub async fn append(&self, data: &[u8]) -> Result<EntryId, Error> {
-        self.write(0, data).await
+        self.write(0, data, false).await
     }
 
     /// Replace the stream prefix ending at `through` with a complete state.
@@ -478,10 +503,10 @@ impl EventLog {
                 "An empty prefix cannot be compacted".into(),
             ));
         }
-        self.write(through, state).await
+        self.write(through, state, false).await
     }
 
-    async fn write(&self, through: u64, data: &[u8]) -> Result<EntryId, Error> {
+    async fn write(&self, through: u64, data: &[u8], force_object: bool) -> Result<EntryId, Error> {
         if self.key.name() == crate::blobs::NAME {
             return Err(Error::InvalidArgument("Reserved stream".into()));
         }
@@ -519,7 +544,7 @@ impl EventLog {
                         guard: self.guard.map(|_| epoch),
                     };
                     let mut ops = Vec::new();
-                    if parts as usize <= MAX_PARTS {
+                    if !force_object && parts as usize <= MAX_PARTS {
                         for index in 0..parts {
                             let start = index as usize * PART_BYTES;
                             let part = &data[start..(start + PART_BYTES).min(data.len())];
