@@ -72,7 +72,7 @@ pub(crate) async fn put_optional(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> 
     put_optional_group(inner, &[BlobWrite { id, bytes }]).await
 }
 
-/// Commit verified blobs together, then their size rows. Reads and
+/// Commit verified blobs and their size rows in groups. Reads and
 /// acknowledged uploads remain usable when there is no cache space.
 pub(super) async fn put_optional_group(
     inner: &Inner,
@@ -112,21 +112,16 @@ pub(crate) async fn put(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> Result<()
 }
 
 async fn put_group(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
-    // C-2.4 requires durable blobs before the size rows. A crash between
-    // commits is repaired by load(). No borrow across a storage await.
-    let result = async {
-        inner.db.blob_put_many(BlobKind::Cache, group).await?;
-        let mut batch = WriteBatch::default();
-        for blob in group {
-            let size = blob.bytes.len() as u64;
-            if !inner.cache_lru.borrow().has(blob.id, size) {
-                batch.put(table::META, cache_size_key(blob.id), encode_uint(size));
-            }
+    // Never expose size rows ahead of durable data. A host that supports
+    // both in one transaction can save a disk flush per group.
+    let mut batch = WriteBatch::default();
+    for blob in group {
+        let size = blob.bytes.len() as u64;
+        if !inner.cache_lru.borrow().has(blob.id, size) {
+            batch.put(table::META, cache_size_key(blob.id), encode_uint(size));
         }
-        inner.db.commit(batch).await
     }
-    .await;
-    if let Err(err) = result {
+    if let Err(err) = inner.db.commit_blobs(BlobKind::Cache, group, batch).await {
         if err == StoreError::QuotaExceeded {
             // A host may have written a prefix. Only remove untracked
             // blobs, leaving previously cached copies available.

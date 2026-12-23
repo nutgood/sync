@@ -78,11 +78,15 @@ function read<T>(db: IDBDatabase, table: string, key: string): Promise<T | undef
 // No crypto or await inside this transaction. Completion, not success of the
 // last request, is the durability boundary for a LocalStore WriteBatch.
 function write(db: IDBDatabase, table: string, apply: (store: IDBObjectStore) => void) {
+  return writeTransaction(db, table, tx => apply(tx.objectStore(table)));
+}
+
+function writeTransaction(db: IDBDatabase, tables: string | string[], apply: (tx: IDBTransaction) => void) {
   return new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(table, "readwrite", { durability: "strict" });
+    const tx = db.transaction(tables, "readwrite", { durability: "strict" });
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error ?? new Error("Browser storage transaction aborted."));
-    try { apply(tx.objectStore(table)); }
+    try { apply(tx); }
     catch (err) { tx.abort(); reject(err); }
   });
 }
@@ -313,9 +317,14 @@ export class Replica {
     return Promise.all(keys.map(async (key, i) => [key, await unseal(this.key, "row:" + key, values[i])]));
   }
 
-  async commit(ops: Edit[]) {
-    if (!ops.length) return;
-    const updated = ops.some(([, k]) => privateKey(k)) ? new Map(this.index) : this.index;
+  commit(ops: Edit[]) {
+    return this.commitRows(ops);
+  }
+
+  private async commitRows(ops: Edit[], containers?: {kind: number; group: [string, Bytes][]}) {
+    if (!ops.length && !containers?.group.length) return;
+    const hasPrivate = ops.some(([, k]) => privateKey(k));
+    const updated = hasPrivate ? new Map(this.index) : this.index;
     const mutations: Mutation[] = [];
     for (const op of ops) {
       const [name, key] = op;
@@ -344,13 +353,23 @@ export class Replica {
       }
       mutations.push([real, name === "put" ? await seal(this.key, "row:" + real, op[2]) : undefined]);
     }
-    await write(this.db, "rows", s => {
-      for (const [key, data] of mutations) {
-        if (data === undefined) s.delete(key);
-        else s.put(data, key as string);
+    const tables = containers ? (mutations.length ? ["rows", "blobs"] : "blobs") : "rows";
+    await writeTransaction(this.db, tables, tx => {
+      if (containers) {
+        const blobs = tx.objectStore("blobs");
+        for (const [id, ciphertext] of containers.group) {
+          blobs.put({version:2, ciphertext} satisfies Container, containers.kind + ":" + id);
+        }
+      }
+      if (mutations.length) {
+        const rows = tx.objectStore("rows");
+        for (const [key, data] of mutations) {
+          if (data === undefined) rows.delete(key);
+          else rows.put(data, key as string);
+        }
       }
     });
-    this.index = updated;
+    if (hasPrivate) this.index = updated;
   }
 
   async putBlob(kind: number, id: string, bytes: Bytes) {
@@ -361,18 +380,12 @@ export class Replica {
     await write(this.db, "blobs", s => s.put(data, key));
   }
 
-  // Keep per-id records and the same strict durability boundary. A
-  // group only succeeds after the entire IndexedDB transaction commits.
-  async putBlobs(kind:number, group:[string,Bytes][]) {
-    if (!isContainer(kind)) {
-      for (const [id,bytes] of group) await this.putBlob(kind,id,bytes);
-      return;
-    }
-    await write(this.db,"blobs",s=>{
-      for (const [id,ciphertext] of group) {
-        s.put({version:2,ciphertext} satisfies Container,kind+":"+id);
-      }
-    });
+  // A verified container and its size row can share one strict commit.
+  // Other blob types still require local encryption before writing.
+  async commitBlobs(kind: number, group: [string, Bytes][], ops: Edit[]) {
+    if (isContainer(kind)) return this.commitRows(ops, {kind, group});
+    for (const [id, bytes] of group) await this.putBlob(kind, id, bytes);
+    return this.commit(ops);
   }
 
   async getBlob(kind: number, id: string) {

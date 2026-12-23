@@ -207,8 +207,22 @@ test("small siblings share a pending upload with separate exports, and naming er
     await pair(page,peer,drive.origin,"coast");
     await sync(page);
     await page.context().setOffline(true);
+    const writes = await page.workers()[0].evaluateHandle(()=>{
+      const groups:number[] = [];
+      const host = Reflect.get(globalThis,"driveHost");
+      Reflect.set(globalThis,"driveHost",(op:string,args:unknown[])=>{
+        if (op==="commitBlobs" && args[0]===2) groups.push((args[1] as unknown[]).length);
+        if (op==="blobPut" && args[0]===2) groups.push(1);
+        return host(op,args);
+      });
+      return groups;
+    });
     await select.setInputFiles([file("East.txt","one"),file("West.txt","two"),file("Empty.txt","")]);
     await expect(open(page,"Empty.txt")).toBeVisible();
+    // All three manifests should share one durable transaction.
+    const groups = await writes.jsonValue();
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toBeGreaterThanOrEqual(3);
     await button(page,"Sync details").click();
     const row=dialog(page).locator(".activity-row").filter({hasText:"upload 3 files"});
     await expect(row).toHaveCount(1);
