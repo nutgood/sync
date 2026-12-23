@@ -370,31 +370,42 @@ pub fn space_tree(
     tx: &mut (impl ReadTx + ?Sized),
     root: [u8; 16],
 ) -> Result<Vec<[u8; 16]>, StoreError> {
+    // A broad level typically consists of many leaves. Resolve their
+    // first pages together, retaining parent order and bounding the
+    // number of keys in flight. Each full page resumes independently.
+    const PARENTS: usize = 256;
+    const FIRST: usize = 32;
+    const NEXT: usize = 1000;
     let mut out = vec![root];
+    let mut seen = std::collections::HashSet::from([root]);
     let mut i = 0;
     while i < out.len() {
-        let parent = out[i];
-        let prefix = tables::space_child::prefix1(&parent);
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let mut buf = Vec::new();
-            let mut r = KeyRange::prefix(&prefix, &mut buf);
-            if let Some(a) = &after {
-                r = r.with_start(std::ops::Bound::Excluded(a.as_slice()));
-            }
-            let keys = tables::space_child::T.scan_keys(tx, r, 1000, Dir::Asc)?;
-            for k in &keys {
-                let c = tables::space_child::decode_key(k)?.child_id;
-                if !out.contains(&c) {
-                    out.push(c);
+        let end = (i + PARENTS).min(out.len());
+        let prefixes: Vec<_> = out[i..end]
+            .iter()
+            .map(tables::space_child::prefix1)
+            .collect();
+        let pages = tx.prefix_keys(tables::space_child::TABLE, &prefixes, FIRST)?;
+        for (prefix, mut keys) in prefixes.into_iter().zip(pages) {
+            let mut limit = FIRST;
+            loop {
+                for key in &keys {
+                    let child = tables::space_child::decode_key(key)?.child_id;
+                    if seen.insert(child) {
+                        out.push(child);
+                    }
                 }
+                if keys.len() < limit {
+                    break;
+                }
+                let mut upper = Vec::new();
+                let range = KeyRange::prefix(&prefix, &mut upper)
+                    .with_start(std::ops::Bound::Excluded(keys.last().unwrap().as_slice()));
+                limit = NEXT;
+                keys = tables::space_child::T.scan_keys(tx, range, limit, Dir::Asc)?;
             }
-            if keys.len() < 1000 {
-                break;
-            }
-            after = keys.last().cloned();
         }
-        i += 1;
+        i = end;
     }
     Ok(out)
 }

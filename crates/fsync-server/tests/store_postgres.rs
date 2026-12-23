@@ -298,6 +298,9 @@ async fn empty_ranges_exclude_phantoms_across_pools_but_leave_other_prefixes_fre
             let range = KeyRange::prefix(&prefix, &mut buf);
             assert!(tx.scan(table, range, 1, Dir::Desc)?.is_empty());
             assert!(tx.scan_counters(counter, range, 1, Dir::Asc)?.is_empty());
+            let pages = tx.prefix_keys(table, &[vec![0x68; 32], vec![0x69; 32]], 8)?;
+            assert_eq!(pages.len(), 2);
+            assert!(pages.iter().all(Vec::is_empty));
             notify.take().unwrap().send(()).unwrap();
             release.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(tx.scan(table, range, 1, Dir::Asc)?.is_empty());
@@ -307,7 +310,7 @@ async fn empty_ranges_exclude_phantoms_across_pools_but_leave_other_prefixes_fre
     });
     started.await.unwrap();
     tokio::task::spawn_blocking(move || {
-        for mode in 0..6 {
+        for mode in 0..7 {
             let denied = b.write(&mut |tx| {
                 tx.put(table, &other, b"must roll back")?;
                 let _ignored = match mode {
@@ -315,6 +318,7 @@ async fn empty_ranges_exclude_phantoms_across_pools_but_leave_other_prefixes_fre
                     1 => tx.add(counter, &point, 1),
                     2 => tx.delete_range(table, KeyRange::all()),
                     3 => tx.delete_range(counter, KeyRange::from(&[0xff; 8])),
+                    6 => tx.put(table, &[0x69; 40], b"phantom"),
                     4 => tx.prefetch_for_update(
                         &mut [(table, point.to_vec()), (counter, other.to_vec())].into_iter(),
                     ),
@@ -509,4 +513,62 @@ async fn sqlite_caps_payloads_before_decoding() {
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn postgres_caps_payloads_before_decoding() {
     capped_pages(open().await).await.unwrap();
+}
+
+async fn prefix_pages(db: Arc<dyn MetaStore>) -> Result<(), StoreError> {
+    let table = Table::SpaceChild;
+    let start = vec![0x25; 16];
+    let missing = vec![0x35; 16];
+    let trailing = vec![0xff; 16];
+    let mut overlapping = start.clone();
+    overlapping.push(3);
+    let prefixes = vec![overlapping.clone(), missing, start.clone(), start.clone()];
+    let row = |k: &[u8], n: u8| [k, &[n]].concat();
+    run_write::<_, StoreError, _>(db.clone(), {
+        let start = start.clone();
+        let trailing = trailing.clone();
+        let prefixes = prefixes.clone();
+        move |tx| {
+            for i in (1..=4).rev() {
+                tx.put(table, &row(&start, i), &[i])?;
+            }
+            tx.put(table, &row(&trailing, 1), b"last")?;
+            let a = tx.prefix_keys(table, &prefixes, 2)?;
+            assert_eq!(a[0], [row(&start, 3)]);
+            assert!(a[1].is_empty());
+            assert_eq!(a[2], [row(&start, 1), row(&start, 2)]);
+            assert_eq!(a[3], a[2]);
+            tx.delete(table, &row(&start, 1))?;
+            assert_eq!(tx.prefix_keys(table, &prefixes, 1)?[2], [row(&start, 2)]);
+            Ok(())
+        }
+    })
+    .await?;
+    let too_many = prefixes.clone();
+    let invalid =
+        run_read::<_, StoreError, _>(db.clone(), move |tx| tx.prefix_keys(table, &too_many, 2501))
+            .await;
+    assert!(matches!(invalid, Err(StoreError::Backend(_))));
+    run_read::<_, StoreError, _>(db, move |tx| {
+        let grouped = tx.prefix_keys(table, &prefixes, 4)?;
+        assert_eq!(grouped[2], [row(&start, 2), row(&start, 3), row(&start, 4)]);
+        let edges = tx.prefix_keys(table, &[start.clone(), trailing.clone()], 3)?;
+        assert_eq!(edges[0], grouped[2]);
+        assert_eq!(edges[1], [row(&trailing, 1)]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_prefix_pages_observe_independent_limits_and_cached_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = fsync_server::store::SqliteStore::open(tmp.path().join("prefixes")).unwrap();
+    prefix_pages(Arc::new(db)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_prefix_pages_observe_independent_limits_and_cached_writes() {
+    prefix_pages(open().await).await.unwrap();
 }

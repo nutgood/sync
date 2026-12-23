@@ -300,6 +300,33 @@ impl StoreError {
     }
 }
 
+/// One page of ordered map keys per supplied prefix. The combined
+/// result is bounded by MAX_SCAN_LIMIT even if prefixes overlap.
+pub type KeyPages = Vec<Vec<Vec<u8>>>;
+
+fn prefix_pages_slow(
+    tx: &mut (impl ReadTx + ?Sized),
+    table: Table,
+    prefixes: &[Vec<u8>],
+    per_prefix: usize,
+) -> Result<KeyPages, StoreError> {
+    require_kind(table, TableKind::Map)?;
+    check_limit(prefixes.len().max(1).saturating_mul(per_prefix))?;
+    prefixes
+        .iter()
+        .map(|prefix| {
+            let mut buf = Vec::new();
+            tx.scan(
+                table,
+                KeyRange::prefix(prefix, &mut buf),
+                per_prefix,
+                Dir::Asc,
+            )
+            .map(|rows| rows.into_iter().map(|(k, _)| k).collect())
+        })
+        .collect()
+}
+
 /// Read operations of one transaction.
 pub trait ReadTx {
     /// Optional hint for a set of upcoming point reads. Implementations
@@ -322,6 +349,17 @@ pub trait ReadTx {
         limit: usize,
         dir: Dir,
     ) -> Result<Rows, StoreError>;
+    /// First page of ascending keys for each prefix, including empty
+    /// pages. The total of all requested page sizes must not exceed
+    /// MAX_SCAN_LIMIT. Writers retain locks for the complete predicates.
+    fn prefix_keys(
+        &mut self,
+        t: Table,
+        prefixes: &[Vec<u8>],
+        per_prefix: usize,
+    ) -> Result<KeyPages, StoreError> {
+        prefix_pages_slow(self, t, prefixes, per_prefix)
+    }
     /// An ordered map page bounded by both rows and encoded value bytes.
     /// Always include the first row, even when it exceeds the budget. A
     /// short page can mean the byte limit was reached. Resume after its
@@ -581,6 +619,15 @@ impl<X: ?Sized> ConflictSpy<'_, X> {
 }
 
 impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
+    fn prefix_keys(
+        &mut self,
+        t: Table,
+        prefixes: &[Vec<u8>],
+        per_prefix: usize,
+    ) -> Result<KeyPages, StoreError> {
+        let res = self.inner.prefix_keys(t, prefixes, per_prefix);
+        self.see(res)
+    }
     fn prefetch(
         &mut self,
         keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,

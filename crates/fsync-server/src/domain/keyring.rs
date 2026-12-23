@@ -461,9 +461,18 @@ fn active_tree(
     root: [u8; 16],
 ) -> Result<Vec<[u8; 16]>, StoreError> {
     let mut out = Vec::new();
-    for s in space_tree(tx, root)? {
-        if s == root || is_active(tx, &s)? {
-            out.push(s);
+    let tree = space_tree(tx, root)?;
+    for page in tree.chunks(512) {
+        tx.prefetch(
+            &mut page
+                .iter()
+                .filter(|&&s| s != root)
+                .map(|s| (tables::space::TABLE, tables::space::key(s))),
+        )?;
+        for &s in page {
+            if s == root || is_active(tx, &s)? {
+                out.push(s);
+            }
         }
     }
     // A deleted space's subtree is deleted with it (S-9.13), so dropping each non-active

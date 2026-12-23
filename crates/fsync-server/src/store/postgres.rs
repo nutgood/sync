@@ -676,6 +676,50 @@ impl PgTx<'_> {
 }
 
 impl ReadTx for PgTx<'_> {
+    fn prefix_keys(
+        &mut self,
+        t: Table,
+        prefixes: &[Vec<u8>],
+        per_prefix: usize,
+    ) -> Result<super::KeyPages> {
+        // A point lock covers the complete predicate exactly when the
+        // requested prefix contains the full lock key. Use the ordinary
+        // range path for shorter prefixes and unbounded upper endpoints.
+        if prefixes.len() < 2
+            || prefixes
+                .iter()
+                .any(|p| p.len() < locks::prefix_len(t) || p.iter().all(|&b| b == 0xff))
+        {
+            return super::prefix_pages_slow(self, t, prefixes, per_prefix);
+        }
+        self.protected(|this|{
+            require_kind(t,TableKind::Map)?;
+            check_limit(prefixes.len().saturating_mul(per_prefix))?;
+            if let Some(locks)=&mut this.locks{
+                let keys:Vec<_>=prefixes.iter().map(|p| (t,p.clone())).collect();
+                locks.acquire_page(&mut this.transaction,&keys,false)?;
+            }
+            this.pending.flush(&mut this.transaction)?;
+            let upper:Vec<_>=prefixes.iter().map(|p|{
+                let mut end=Vec::new();
+                super::prefix_successor(p,&mut end);
+                end
+            }).collect();
+            // Each prefix gets an independent ordered index seek and
+            // limit, including for missing, overlapping or repeated keys.
+            let sql=format!("SELECT n, part.k FROM unnest($2::bytea[], $3::bytea[]) WITH ORDINALITY AS p(lo,hi,n)
+                 CROSS JOIN LATERAL (SELECT k FROM {} WHERE t=$1 AND k>=p.lo AND k<p.hi ORDER BY k LIMIT $4) part
+                 ORDER BY n, part.k",table(t));
+            let rows=this.transaction.query(&sql,&[&i16::from(t.id()),&prefixes,&upper,&(per_prefix as i64)])?;
+            let mut pages=vec![vec![];prefixes.len()];
+            for row in rows{
+                let n:i64=row.try_get(0).map_err(db_error)?;
+                pages[n as usize-1].push(row.try_get(1).map_err(db_error)?);
+            }
+            Ok(pages)
+        })
+    }
+
     fn prefetch(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
         self.fetch(keys, false)
     }

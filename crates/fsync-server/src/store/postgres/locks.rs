@@ -138,7 +138,7 @@ pub(super) struct Locks {
     conflict: Option<(i64, bool)>,
 }
 
-fn prefix_len(table: Table) -> usize {
+pub(super) fn prefix_len(table: Table) -> usize {
     match table {
         // These tables start with a short text discriminator or time.
         Table::Transient
