@@ -127,7 +127,26 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
           };
           return stats;
         });
+        // Exhaust both fetch attempts for a later data group. The stream
+        // must re-plan the unread suffix without restarting the destination.
+        const interruption=await next.workers()[0].evaluateHandle(()=>{
+          const original=globalThis.fetch.bind(globalThis);
+          const stats={reads:0,broken:0};
+          let dropped:BodyInit|null|undefined;
+          globalThis.fetch=async(input,init)=>{
+            if(String(input).endsWith("/chunks/read")){
+              if(++stats.reads===4) dropped=init?.body;
+              if(dropped && init?.body===dropped){
+                stats.broken++;
+                throw new TypeError("Connection interrupted");
+              }
+            }
+            return original(input,init);
+          };
+          return stats;
+        });
         await verifySave();
+        expect((await interruption.jsonValue()).broken).toBe(2);
         const {created,closed}=await probe.jsonValue();
         expect(created).toBeGreaterThan(0);
         expect(created).toBeLessThanOrEqual(4);
