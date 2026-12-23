@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { credentials, expect, register, test, type Instance } from "../tests/fixtures";
+import { credentials, expect, inspectWorker, register, test, type Instance } from "../tests/fixtures";
 import {
   action,
   button,
@@ -513,6 +513,8 @@ test("11 · Merging and recovery", async ({ page, drive, browser }) => {
   await prepare(page);
   await register(page, drive.setup, "linden");
   const tablet = await profile(browser, "pair");
+  // Playwright's per-context network switch requires a dedicated worker.
+  await inspectWorker(tablet);
   const screens = both(page, tablet);
   try {
     await app(page);
@@ -591,6 +593,7 @@ test("11 · Merging and recovery", async ({ page, drive, browser }) => {
         await expect(heading(page, "No unresolved conflicts")).toBeVisible();
         await tap(page, "Tables");
         await expect(table(page).locator("tr").last().locator("td").last()).toHaveText("5");
+        await settled(page);
         await point(table(page).locator("tr").last().locator("td").last());
       },
     );
@@ -929,6 +932,8 @@ test("12 · Offline and private · A grant without history", async ({ page, driv
   await register(page, drive.setup, "darwin");
   const guest = await profile(browser);
   const tablet = await profile(browser);
+  // This tablet stays disconnected when the host returns for the other profiles.
+  await inspectWorker(tablet);
   const trip = "Excursions";
   const privateNote = "Private plans for Sunday";
   const lakeQuery = "SELECT name, votes, notes FROM stops WHERE id = 'lake';";

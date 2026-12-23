@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
@@ -20,6 +20,7 @@ import {
   type,
   wait,
 } from "./film";
+import { enableDexAdmin } from "../tests/dex-admin";
 import { createStack } from "../tests/host-stack";
 import { ConsoleView } from "./slate";
 
@@ -49,7 +50,7 @@ async function scope(page: Page, folder: string) {
 
 test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser }) => {
   test.setTimeout(600_000);
-  const stack = await createStack();
+  const stack = await createStack(false, true);
   const { origin, compose, cli, denied, dir, email } = stack;
   const actors: Page[] = [];
   const actor = async (size: "wide" | "board" | "phone" = "wide") => {
@@ -161,10 +162,10 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
     await login(
       1,
       "Choose an identity",
-      "Sign in through the host’s OpenID provider. Alex opts into an extra browser password for this shared computer.",
+      "Alex signs in through the host’s OpenID provider. A separate browser password is optional. We’ll leave it off on this computer.",
       owner,
       async () => {
-        await owner.getByRole("checkbox", { name: /Require a browser password/ }).check();
+        await expect(owner.getByRole("checkbox", { name: /Require a browser password/ })).not.toBeChecked();
         await point(button(owner, "Continue with Dex"));
         await wait(760);
         await tap(owner, "Continue with Dex");
@@ -183,27 +184,12 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
         await pass.fill(stack.password);
         await wait(800);
         await hit(owner.locator("button[type=submit]").first());
-        await expect(field(owner, "Browser password")).toBeVisible();
-      },
-    );
-    const local = randomUUID();
-    await login(
-      3,
-      "Protect the local keys",
-      "Alex chooses a separate password for the encrypted keys on this browser. Signing in with Dex alone cannot unlock a new device.",
-      owner,
-      async () => {
-        for (const label of ["Browser password", "Confirm browser password"]) {
-          await concealed(field(owner, label));
-          await field(owner, label).fill(local);
-          await wait(600);
-        }
-        await tap(owner, "Continue");
+        await expect(field(owner, "Browser password")).toHaveCount(0);
         await expect(heading(owner, "Save your recovery key")).toBeVisible();
       },
     );
     await login(
-      4,
+      3,
       "Save and check the key",
       "The download uses the same numbered groups as the screen. Save it somewhere safe. Two private groups confirm that you have it.",
       owner,
@@ -213,6 +199,41 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
         await wait(1500);
         await finishSetup(owner);
         await wait(800);
+      },
+    );
+    await sync(owner);
+    await login(
+      4,
+      "Refresh the browser",
+      "The account menu shows the address from Dex. Refresh the page. Drive reopens the same local copy with the session intact.",
+      owner,
+      async () => {
+        const account = owner.getByRole("button", { name: "Account menu for " + email });
+        await hit(account);
+        await expect(owner.getByText(email, { exact: true })).toBeVisible();
+        await wait(1300);
+        await owner.reload();
+        await expect(account).toBeVisible();
+        await wait(840);
+      },
+    );
+    await login(
+      5,
+      "Sign out and back in",
+      "Sign out and authenticate with Dex again. This browser remembers its device key. A new browser will need pairing or the recovery key.",
+      owner,
+      async () => {
+        await hit(owner.getByRole("button", { name: /Account menu for/ }));
+        await pick(owner, "Sign out");
+        await tap(owner, "Continue with Dex");
+        await owner.locator("input[name=login]").fill(email);
+        await concealed(pass);
+        await pass.fill(stack.password);
+        await wait(700);
+        await hit(owner.locator("button[type=submit]").first());
+        await expect(heading(owner, "My drive")).toBeVisible();
+        await expect(field(owner, "Browser password")).toHaveCount(0);
+        await wait(920);
       },
     );
     // Keep credentials and registration URLs outside every recorded frame.
@@ -230,7 +251,7 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
     await add(owner, "Private.txt", "Visible only to Alex.");
     await sync(owner);
     await login(
-      5,
+      6,
       "Separate the working folders",
       "Alex has two folders. An exporter will read invoices and write reports. A private file in the root will stay outside both grants.",
       owner,
@@ -727,6 +748,46 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
         await wait(1350);
       },
     );
+    // Switch just this disposable stack to subject-restricted administrator login.
+    // Discover the provider subject off camera. The Drive account grants no admin rights.
+    const enrollment = await actor();
+    await enableDexAdmin(stack, enrollment);
+    await desk.goto(origin + "/admin/#users");
+    await desk.reload();
+    await expect(button(desk, "Continue with Dex")).toBeVisible();
+    await expect(operatorKey).toHaveCount(0);
+    await recovery(
+      3,
+      "Administrator sign-in with Dex",
+      "This host now accepts an administrator approved by provider and subject. Signing in to Drive alone gives no access to this console.",
+      desk,
+      async () => {
+        await tap(desk, "Continue with Dex");
+        await desk.locator("input[name=login]").fill(email);
+        const secret = desk.locator("input[type=password]").first();
+        await concealed(secret);
+        await secret.fill(stack.password);
+        await wait(600);
+        await hit(desk.locator("button[type=submit]").first());
+        await expect(heading(desk, "Users")).toBeVisible();
+        await wait(1120);
+      },
+    );
+    await recovery(
+      4,
+      "Check the access policy",
+      "Refresh the admin console, then inspect the sign-in policy. Only one provider identity is allowed here. Operator key access is off.",
+      desk,
+      async () => {
+        await desk.reload();
+        await expect(heading(desk, "Users")).toBeVisible();
+        await op("Instance");
+        const policy = desk.getByText("1 subject · 0 groups");
+        await expect(policy).toBeVisible();
+        await point(policy);
+        await wait(1100);
+      },
+    );
     const verifiedTest = (file: string, name: string) => {
       const log = readFileSync(join(out, file + "-test.log"), "utf8").replace(/\x1B\[[0-9;]*m/g, "");
       const status = log.match(/^\s*1 passed \([^)]+\)/m)?.[0]?.trim();
@@ -740,7 +801,7 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
     );
     await screen.open("Recovery drill", "Compose   /   Verified browser test");
     await recovery(
-      3,
+      5,
       "Back up and restore both stores",
       "The Compose test pauses writes, copies both stores and restores into a fresh project. A new browser downloads the file and compares every byte.",
       board,
@@ -769,7 +830,7 @@ test("Compose, Dex, PostgreSQL 19 and an independent service", async ({ browser 
     );
     await screen.open("Kubernetes", "CloudNativePG   /   Verified browser test");
     await recovery(
-      4,
+      6,
       "Replace a database primary",
       "The Helm test replaces the PostgreSQL primary, writes again and checks a fresh restore. The database has three instances. One Drive pod owns the encrypted object volume.",
       board,

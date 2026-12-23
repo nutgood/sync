@@ -17,8 +17,9 @@ import soundfile as sf
 CHAPTER_LENGTHS = {
     "full-demo": [7, 21, 14, 8, 8, 8, 8, 8, 8, 10, 14, 10, 12, 9, 11],
     "music-demo": [9],
-    "host-demo": [4, 5, 10, 14, 4],
+    "host-demo": [4, 6, 10, 14, 6],
     "apps-demo": [9],
+    "office-demo": [5, 5, 5, 10],
 }
 FPS = 25
 RATE = 24000
@@ -291,6 +292,7 @@ def mux(parts, basename):
         "music-demo": "SQLite across apps",
         "host-demo": "Hosting, sign-in and service accounts",
         "apps-demo": "Native apps and account namespaces",
+        "office-demo": "Documents, spreadsheets and presentations",
     }.get(basename, "A self-hosted sync walkthrough")
     meta = [";FFMETADATA1", "title=Drive | " + title, "artist=Sync"]
     for i, (no, title, start) in enumerate(chapters):

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { add, button, bytes, dialog, field, heading, open, pair, sync } from "../tests/actions";
-import { credentials, expect, register, shortLogin, test } from "../tests/fixtures";
+import { expect, inspectWorker, register, shortLogin, test } from "../tests/fixtures";
 import { both, chapter, close, enter, more, point, prepare, profile, tap, type, wait } from "./film";
 import { board, ConsoleView } from "./slate";
 
@@ -15,6 +15,7 @@ test("02 · Preserve a pending transfer and retry a streamed save", async ({
   browser,
 }, info) => {
   await prepare(page);
+  await inspectWorker(page);
   await register(page, drive.setup, "casey");
   await add(page, "Field notes.txt", "Data from the water level recorder.");
   await sync(page);
@@ -74,6 +75,7 @@ test("02 · Preserve a pending transfer and retry a streamed save", async ({
   // browser owns the file stream, atomic replacement and final result.
   const next = await profile(browser, "wide");
   try {
+    await inspectWorker(next);
     await pair(page, next, drive.origin, "casey", "Second browser");
     await expect(open(next, name)).toBeVisible();
     const reads = "**/chunks/read";
@@ -182,8 +184,40 @@ test("02 · Preserve a pending transfer and retry a streamed save", async ({
   }
 });
 
-test("03 · One local writer, session renewal and draft rescue", async ({ drive, context, page }) => {
+test("03 · Two tabs share one local writer", async ({ drive, context, page }) => {
   await prepare(page);
+  await register(page, drive.setup, "taylor");
+  const name = "Crossing.txt";
+  await add(page, name, "Launch at seven.");
+  await sync(page);
+  const second = await context.newPage();
+  try {
+    await prepare(second);
+    await second.goto(drive.origin);
+    await expect(open(second, name)).toBeVisible();
+    await recovery(
+      10,
+      "Two tabs in one profile",
+      "Open the file in a second tab. Both tabs use one local writer. Refresh the first tab and the other keeps its place.",
+      both(page, second, "First tab", "Second tab"),
+      async () => {
+        await enter(second, name);
+        await expect(dialog(second)).toContainText("Launch at seven.");
+        await wait(960);
+        await page.reload();
+        await expect(open(page, name)).toBeVisible();
+        await expect(dialog(second)).toContainText("Launch at seven.");
+        await wait(1200);
+      },
+    );
+  } finally {
+    await second.close();
+  }
+});
+
+test("03 · Session renewal and draft rescue", async ({ drive, context, page }) => {
+  await prepare(page);
+  await inspectWorker(page);
   await page.addInitScript(() => {
     const Base = window.Worker;
     window.Worker = class extends Base {
@@ -200,27 +234,6 @@ test("03 · One local writer, session renewal and draft rescue", async ({ drive,
   const name = "Crossing.txt";
   await add(page, name, "Launch at seven.");
   await sync(page);
-  // Use a second tab in this profile, separate from the paired-device demo.
-  const second = await context.newPage();
-  try {
-    await prepare(second);
-    await second.goto(drive.origin);
-    await expect(button(second, "Sign in")).toBeEnabled();
-    await recovery(
-      10,
-      "Two tabs in one profile",
-      "These tabs share one local copy. Drive keeps a single writer for that copy. The second tab can’t unlock it while the first tab is using it.",
-      both(page, second, "First tab", "Second tab"),
-      async () => {
-        await credentials(second, "taylor", false);
-        await expect(second.getByRole("alert")).toContainText("another tab");
-        await wait(1900);
-      },
-    );
-  } finally {
-    await second.close();
-  }
-
   const draft = "Launch at eight. Wait for the tide.";
   await recovery(
     11,

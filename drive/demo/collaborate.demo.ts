@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { Page } from "@playwright/test";
-import { credentials, expect, register, test } from "../tests/fixtures";
+import { credentials, expect, inspectWorker, register, test } from "../tests/fixtures";
 import {
   action,
   add,
@@ -73,6 +73,8 @@ test("offline files and file views", async ({ page, drive, browser, context }) =
   const note = "Ferries leave the west pier every hour.";
   const weather = "Weather.txt";
   await prepare(page);
+  // Keep the paired tablet online while Playwright disconnects just this laptop.
+  await inspectWorker(page);
   await register(page, drive.setup, "robin");
   await photos(page, folder);
   await add(page, "Packing list.txt", marker);
