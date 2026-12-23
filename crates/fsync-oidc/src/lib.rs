@@ -113,6 +113,17 @@ pub struct Challenge {
     verifier: PkceCodeVerifier,
 }
 
+impl Challenge {
+    /// Export only the single-use nonce and PKCE verifier for a protected,
+    /// short-lived handoff to another instance of the same relying party.
+    /// The caller must encrypt the result before storing it.
+    pub fn suspend(self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        serde_json::to_vec(&(self.nonce.secret(), self.verifier.secret()))
+            .map(Zeroizing::new)
+            .map_err(|_| INVALID)
+    }
+}
+
 // Select a configured verifier from the untrusted audience. Only use
 // claims after the OpenID library has checked the signature and audience.
 #[derive(Deserialize)]
@@ -380,6 +391,19 @@ impl Provider {
                 verifier,
             },
         ))
+    }
+
+    /// Resume a decrypted challenge. The caller binds the encrypted state to
+    /// this issuer, client and callback, and consumes it before this call.
+    /// Discovery, TLS and client credentials come from local configuration.
+    pub async fn resume(&self, pending: &[u8]) -> Result<Challenge, Error> {
+        let (nonce, verifier): (String, String) =
+            serde_json::from_slice(pending).map_err(|_| INVALID)?;
+        Ok(Challenge {
+            client: self.clients().await?.browser.clone(),
+            nonce: Nonce::new(nonce),
+            verifier: PkceCodeVerifier::new(verifier),
+        })
     }
 
     pub async fn exchange(

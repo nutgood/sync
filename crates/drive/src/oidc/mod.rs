@@ -2,6 +2,7 @@
 //! to PKCE, state and nonce. Only the short-lived Drive grant leaves the
 //! server. Neither provider tokens nor refresh tokens are stored.
 mod provider;
+mod shared;
 
 use axum::{
     Json, Router,
@@ -216,23 +217,30 @@ impl Provider {
             .map_err(denied)?;
         let browser = token().map_err(|_| UNAVAILABLE)?;
         let now = server.now_ms();
+        let attempt = Attempt {
+            created: now,
+            proof: blake3::hash(browser.as_bytes()),
+            invitation,
+            challenge,
+        };
+        if server.cfg.cluster {
+            shared::save(server, &self.binding, &state, &browser, attempt).await?;
+        } else {
+            self.save(&state, attempt, now)?;
+        }
+        Ok(Json(
+            json!({"url":url.as_str(),"state":state,"browser":browser}),
+        ))
+    }
+
+    fn save(&self, state: &str, attempt: Attempt, now: Ms) -> Result<(), Denied> {
         let mut attempts = self.attempts.lock().map_err(|_| UNAVAILABLE)?;
         attempts.retain(|_, v| v.created + FLOW_MS > now);
         if attempts.len() >= MAX_ATTEMPTS {
             return Err(LIMITED);
         }
-        attempts.insert(
-            digest(&state),
-            Attempt {
-                created: now,
-                proof: blake3::hash(browser.as_bytes()),
-                invitation,
-                challenge,
-            },
-        );
-        Ok(Json(
-            json!({"url":url.as_str(),"state":state,"browser":browser}),
-        ))
+        attempts.insert(digest(state), attempt);
+        Ok(())
     }
 
     pub(crate) async fn complete(
@@ -249,7 +257,11 @@ impl Provider {
         {
             return Err(INVALID);
         }
-        let attempt = self.remove(&input.state, &input.browser, server.now_ms())?;
+        let attempt = if server.cfg.cluster {
+            shared::consume(server, self, &input.state, &input.browser).await?
+        } else {
+            self.remove(&input.state, &input.browser, server.now_ms())?
+        };
         let grant = self
             .client
             .exchange(

@@ -13,6 +13,7 @@ pub(crate) struct Provider {
     pub native_ids: Vec<String>,
     pub(super) client: fsync_oidc::Provider,
     pub(super) attempts: super::Attempts,
+    pub(crate) binding: [u8; 32],
 }
 
 pub(super) fn denied(error: fsync_oidc::Error) -> Denied {
@@ -135,6 +136,8 @@ impl Provider {
         let ca_bundle = std::env::var_os(format!("{prefix}_CA_FILE"))
             .map(|path| std::fs::read(path).map_err(|_| format!("Cannot read {prefix}_CA_FILE")))
             .transpose()?;
+        let binding =
+            *blake3::hash(&serde_json::to_vec(&(&issuer, &id, &callback, open))?).as_bytes();
         let client = fsync_oidc::Provider::new(fsync_oidc::Settings {
             issuer: issuer.clone(),
             allow_loopback_http: cfg.public_url_is_loopback(),
@@ -151,6 +154,7 @@ impl Provider {
             native_ids,
             client,
             attempts: Default::default(),
+            binding,
         })
     }
 

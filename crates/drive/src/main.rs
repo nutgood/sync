@@ -51,6 +51,9 @@ struct Cli {
     /// Drive UI origin, including the port. Use HTTPS behind a reverse proxy.
     #[arg(long, global = true, env = "DRIVE_PUBLIC_URL")]
     url: Option<String>,
+    /// Coordinate multiple API processes with PostgreSQL and S3.
+    #[arg(long, env = "FSYNC_CLUSTER")]
+    cluster: bool,
     /// Bind address. Port 0 selects a free port for tests.
     #[arg(long, global = true, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
@@ -282,6 +285,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let mut cfg = config(&cli, listener.local_addr()?)?;
     cfg.database = database;
     cfg.s3 = s3;
+    cfg.cluster = cli.cluster;
     cfg.validate()?;
     let sites = Sites::load(&cli, &cfg.public_url)?;
     let origin = sites.drive.clone();

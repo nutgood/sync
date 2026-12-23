@@ -18,6 +18,7 @@ pub const ENV_CONFIG: &str = "FSYNC_CONFIG";
 pub const ENV_LISTEN: &str = "FSYNC_LISTEN";
 pub const ENV_PUBLIC_URL: &str = "FSYNC_PUBLIC_URL";
 pub const ENV_DATA_DIR: &str = "FSYNC_DATA_DIR";
+pub const ENV_CLUSTER: &str = "FSYNC_CLUSTER";
 pub const ENV_LOG: &str = "FSYNC_LOG";
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +53,9 @@ pub struct Config {
     pub database: crate::store::DatabaseConfig,
     /// Shared immutable objects. None retains the local file store.
     pub s3: Option<crate::blob::S3Config>,
+    /// Share login, operator, rate limit and realtime state across API replicas.
+    /// Requires PostgreSQL, immutable shared objects and a configured issuer.
+    pub cluster: bool,
     pub session: SessionConfig,
     pub oidc: OidcConfig,
     pub metering: MeteringConfig,
@@ -76,6 +80,7 @@ impl Default for Config {
             require_nfs: false,
             database: Default::default(),
             s3: None,
+            cluster: false,
             session: SessionConfig::default(),
             oidc: OidcConfig::default(),
             metering: MeteringConfig::default(),
@@ -530,6 +535,12 @@ impl Config {
         self.database
             .apply_env(&env)
             .map_err(|e| invalid(e.to_string()))?;
+        if let Some(v) = env(ENV_CLUSTER) {
+            self.cluster = v.parse().map_err(|_| ConfigError::Env {
+                var: ENV_CLUSTER,
+                msg: "expected true or false".into(),
+            })?;
+        }
         if let Some(v) = env(ENV_LOG) {
             self.log_filter = v;
         }
@@ -542,6 +553,16 @@ impl Config {
         self.database
             .validate()
             .map_err(|e| invalid(e.to_string()))?;
+        if self.cluster {
+            if !self.database.enabled() || self.s3.is_none() || self.require_nfs {
+                return Err(invalid("FSYNC_CLUSTER requires PostgreSQL and S3 storage"));
+            }
+            if self.oidc.dev_issuer || self.oidc.dev_test_endpoints {
+                return Err(invalid(
+                    "FSYNC_CLUSTER cannot use a process-local development issuer",
+                ));
+            }
+        }
         if let Some(s3) = &self.s3 {
             if !self.database.enabled() || self.require_nfs {
                 return Err(invalid(
@@ -945,6 +966,30 @@ enabled = false
     }
 
     /// server.md S-15.1: environment overrides apply after the file.
+    #[test]
+    fn cluster_requires_shared_services() {
+        let mut cfg = Config::default();
+        assert!(!cfg.cluster);
+        assert!(
+            cfg.apply_env(|k| (k == ENV_CLUSTER).then(|| "auto".into()))
+                .is_err()
+        );
+        cfg.apply_env(|k| (k == ENV_CLUSTER).then(|| "true".into()))
+            .unwrap();
+        assert!(cfg.cluster);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("PostgreSQL and S3")
+        );
+        cfg.database.url = Some("host=localhost dbname=sync".into());
+        assert!(cfg.validate().is_err());
+        cfg.apply_env(|k| (k == ENV_CLUSTER).then(|| "false".into()))
+            .unwrap();
+        assert!(!cfg.cluster);
+    }
+
     #[test]
     fn env_overrides() {
         let dir = tempfile::tempdir().unwrap();
