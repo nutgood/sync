@@ -1,0 +1,7 @@
+run,build,docx_bytes,typing_seconds,keystrokes,local_draft_writes,local_payload_bytes,published_versions,save_confirmation_ms,reopened_exact
+1,before,45023580,30.002,270,25,1124561902,1,2367,true
+2,after,45023580,30.001,270,89,45755629,1,832,true
+3,after,45023580,30.001,270,90,45763601,1,818,true
+4,before,45023580,30.001,270,29,1304491797,1,2318,true
+5,before,45023580,30.001,270,30,1349474289,1,1829,true
+6,after,45023580,30.001,270,90,45763601,1,823,true

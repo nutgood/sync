@@ -1,0 +1,107 @@
+<script lang="ts">
+  import {
+    ArrowLeftRight,
+    FileText,
+    Radio,
+    Activity,
+    Database,
+    Download,
+    Moon,
+    Sun,
+  } from "@lucide/svelte";
+  import mark from "../../src/art/mark.svg?inline";
+  import { sources, type Source } from "./data";
+  import Transfers from "./Transfers.svelte";
+  import Documents from "./Documents.svelte";
+  import Realtime from "./Realtime.svelte";
+  import Api from "./Api.svelte";
+  import Capacity from "./Capacity.svelte";
+  import "./performance.css";
+
+  const tabs = [
+    { name: "Transfers", icon: ArrowLeftRight, key: "transfers" },
+    { name: "Office", icon: FileText, key: "office" },
+    { name: "Realtime", icon: Radio, key: "realtime" },
+    { name: "API", icon: Activity, key: "api" },
+    { name: "Capacity", icon: Database, key: "capacity" },
+  ];
+  const tabName = () => tabs.find((t) => t.key === location.hash.slice(1))?.key ?? "transfers";
+  let selection = $state(tabName());
+  let dark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
+  let objects = $state(false);
+  let throughput = $state(false);
+  let file: Source = $derived.by(() => {
+    switch (selection) {
+      case "office":
+        return "office-saves";
+      case "realtime":
+        return throughput ? "pushes" : "realtime";
+      case "api":
+        return "api";
+      case "capacity":
+        return "capacity";
+      default:
+        return objects ? "object-transfers" : "transfers";
+    }
+  });
+
+  const csv = (name: Source) => "data:text/csv;charset=utf-8," + encodeURIComponent(sources[name]);
+</script>
+
+<svelte:window
+  onhashchange={() => {
+    selection = tabName();
+    window.scrollTo(0, 0);
+  }}
+/>
+<div class={["app", { dark }]}>
+  <header class="mast">
+    <div class="shell top">
+      <div class="brand">
+        <img alt="" src={mark} width="32" height="32" />Sync <span>Performance</span>
+      </div>
+      <nav aria-label="Reports">
+        {#each tabs as tab}
+          <a href={"#" + tab.key} aria-current={selection === tab.key ? "page" : undefined}>
+            <tab.icon size={17} strokeWidth={1.9} />{tab.name}
+          </a>
+        {/each}
+      </nav>
+      <div class="utilities">
+        <a
+          class="export"
+          href={csv(file)}
+          download={"sync-" + file + ".csv"}
+          aria-label="Download measurements as CSV"
+        >
+          <Download size={17} />CSV
+        </a>
+        <button
+          class="theme"
+          aria-label={dark ? "Light theme" : "Dark theme"}
+          onclick={() => (dark = !dark)}
+        >
+          {#if dark}<Sun size={19} />{:else}<Moon size={19} />{/if}
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    {#if selection === "transfers"}
+      <Transfers bind:objects />
+    {:else if selection === "office"}
+      <Documents />
+    {:else if selection === "realtime"}
+      <Realtime bind:throughput />
+    {:else if selection === "api"}
+      <Api />
+    {:else if selection === "capacity"}
+      <Capacity />
+      <a class="secondary" download="sync-capacity-chunks.csv" href={csv("capacity-chunks")}>
+        <Download size={15} />Chunk samples
+      </a>
+    {/if}
+    <footer>Sync · December 2026 <span>Offline report</span></footer>
+  </main>
+</div>

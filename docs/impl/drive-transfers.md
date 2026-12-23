@@ -5,6 +5,9 @@ commits a signed change. The receiving browser can then list the file
 before downloading its contents. Measure all three times to separate
 the browser's local work from the cost of moving bytes over a link.
 
+The [offline report](benchmarks/README.md) compares all four file sizes and
+six profiles. It also presents a separate object storage experiment.
+
 ## One gigabyte
 
 Median seconds for a 1,000,000,000-byte file. A lower time is faster.

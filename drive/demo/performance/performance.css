@@ -1,0 +1,319 @@
+* { box-sizing: border-box }
+body, h1, h2, p { margin: 0 }
+body { font: 14px/1.5 Inter, system-ui, sans-serif; -webkit-font-smoothing: antialiased }
+.app {
+  color-scheme: light;
+  --bg: #f6f8fb;
+  --surface: #fff;
+  --ink: #15243a;
+  --secondary: #435670;
+  --dim: #586a82;
+  --line: #dce3ec;
+  --faint: #e9eef4;
+  --base: #eef2f7;
+  --blue: #285eee;
+  --link: #214fc9;
+  --teal: #008579;
+  --violet: #8252d9;
+  --orange: #ca741e;
+  --loss: #a44514;
+  --good: #006c55;
+  --old: #9daec4;
+  --accent: var(--blue);
+  --tint: color-mix(in srgb, var(--blue) 8%, var(--surface));
+  --shadow: 0 1px 2px #18396606;
+  min-height: 100vh;
+  color: var(--ink);
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+.app.dark {
+  color-scheme: dark;
+  --bg: #0e1520;
+  --surface: #161f2e;
+  --ink: #e7eef9;
+  --secondary: #b9c8de;
+  --dim: #a4b4ca;
+  --line: #303d51;
+  --faint: #273349;
+  --base: #222f42;
+  --blue: #749dff;
+  --link: #9ab7ff;
+  --teal: #44c6b3;
+  --violet: #bf9cf8;
+  --orange: #efa254;
+  --loss: #ffb585;
+  --good: #78dbc1;
+  --old: #6b819b;
+  --tint: #1e3052;
+  --shadow: none;
+}
+button, select { font: inherit; color: inherit; cursor: pointer; border: 0 }
+button { display: inline-flex; align-items: center; justify-content: center; background: none }
+a { color: inherit; text-decoration: none }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px }
+svg, img { display: block; flex: none }
+.sr-only { width: 1px; height: 1px; position: absolute; clip-path: inset(50%); overflow: hidden }
+.shell { width: min(100% - 72px, 1140px); margin: 0 auto }
+.mast { border-bottom: 1px solid var(--line); background: var(--surface) }
+.top, nav, nav a, .brand, .export, .utilities, .theme, .controls, .choices,
+.network, .section-head, .headline, .change, .pill, .check, .volume, .model-choices, .secondary {
+  display: flex; align-items: center
+}
+.top { justify-content: space-between; min-height: 66px; gap: 20px }
+.brand { gap: 9px; font-size: 20px; letter-spacing: -.75px; font-weight: 700 }
+.brand span { font-size: 14px; color: var(--dim); font-weight: 500; letter-spacing: -.22px; margin-left: 4px }
+nav { align-items: stretch; align-self: stretch; column-gap: 22px }
+nav a { gap: 7px; position: relative; color: var(--dim); font-weight: 540; font-size: 13px }
+nav a:hover, .export:hover, .theme:hover { color: var(--link) }
+nav a[aria-current] { color: var(--link); font-weight: 650 }
+nav a[aria-current]::after { position: absolute; content: ""; inset: auto 0 -1px; height: 3px; background: var(--blue); border-radius: 3px 3px 0 0 }
+.utilities { gap: 12px }
+.theme, .export { color: var(--secondary); border-radius: 9px; height: 35px }
+.theme { width: 35px }
+.theme:hover { background: var(--base) }
+.export { border: 1px solid var(--line); padding: 0 12px; gap: 7px; font-size: 13px; font-weight: 570 }
+.export:hover { border-color: var(--blue) }
+main.shell { padding: 29px 0 22px }
+.intro { display: flex; align-items: center; justify-content: space-between; gap: 12px 32px; margin-bottom: 22px }
+h1 { font-size: 31px; line-height: 1.23; font-weight: 670; letter-spacing: -1.12px; text-wrap: balance }
+h2 { letter-spacing: -.4px; font-size: 17px; font-weight: 620; line-height: 1.4 }
+h2 span { color: var(--dim); font-weight: 450 }
+.intro p { margin-top: 6px; color: var(--dim); font-size: 14px }
+.pill { color: var(--link); background: var(--tint); padding: 7px 13px; font-weight: 590; gap: 8px; white-space: nowrap; border-radius: 20px; font-size: 13px }
+.controls { justify-content: space-between; margin-bottom: 17px; gap: 12px 18px; flex-wrap: wrap }
+.choices { padding: 4px; gap: 2px; border-radius: 10px; background: color-mix(in srgb,var(--line) 63%,var(--surface)); flex-wrap: wrap; width: fit-content; max-width: 100% }
+.choices button { padding: 6px 14px; min-height: 31px; font-size: 13px; line-height: 1.3; color: var(--secondary); font-weight: 550; border-radius: 7px; white-space: nowrap; flex: 1 }
+.choices button:hover { color: var(--link) }
+.choices button[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: 0 1px 4px #0827591a; font-weight: 640 }
+.network, .check, .volume { gap: 13px; color: var(--dim); font-size: 13px; font-weight: 460 }
+.network { flex-wrap: wrap; row-gap: 7px }
+.check { cursor: pointer; gap: 8px; min-height: 34px }
+input { accent-color: var(--blue); cursor: pointer; margin: 0 }
+input[type="checkbox"] { width: 17px; height: 17px; flex: none }
+.volume { padding-inline: 1px; min-width: 0; flex: 1 0 235px; max-width: 460px; gap: 18px }
+.volume span { white-space: nowrap }
+.volume b { display: inline-block; min-width: 48px; margin-left: 6px; color: var(--ink) }
+.volume input { width: 0; flex: 1; min-width: 70px }
+.select { display: inline-flex; align-items: center; position: relative }
+.select select { appearance: none; background: var(--surface); color: var(--ink); font-weight: 550; border: 1px solid var(--line); border-radius: 9px; padding: 0 34px 0 13px; height: 38px; min-width: 128px; box-shadow: var(--shadow) }
+.select svg { position: absolute; right: 11px; pointer-events: none; color: var(--secondary) }
+.select:hover select { border-color: var(--old) }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 18px }
+.panel { border-radius: 16px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow); padding: 22px 25px }
+.teal { --accent: var(--teal) }
+.violet { --accent: var(--violet) }
+.headline { flex-wrap: wrap; column-gap: 15px; row-gap: 7px; margin: 6px 0 15px }
+.headline strong { font-size: clamp(32px, 3vw, 42px); font-weight: 650; line-height: 1.2; letter-spacing: -.05em }
+.change { gap: 2px; color: var(--good); background: color-mix(in srgb, currentColor 9%, var(--surface)); font-weight: 630; font-size: 14px; padding: 3px 9px 3px 6px; border-radius: 20px }
+.change.loss, .decrease { color: var(--loss) }
+.increase { color: var(--good) }
+.change.flat { color: var(--dim) }
+.bars { display: grid; gap: 11px }
+.bar-row { display: grid; gap: 13px; grid-template-columns: minmax(70px, auto) 1fr minmax(72px, auto); line-height: 1.45; color: var(--secondary); font-size: 13px; align-items: center }
+.bar-row b { color: var(--ink); text-align: right; font-weight: 600; min-width: 94px }
+.bar-row.prior b { font-weight: 500; color: var(--secondary) }
+.track { height: 13px; border-radius: 4px; background: var(--base); overflow: hidden }
+.fill { height: 100%; background: var(--accent); border-radius: inherit }
+.prior .fill { background: var(--old) }
+.note, .caption, .hint { color: var(--dim); font-size: 13px }
+.note, .caption { margin: 15px 0 0 }
+.bar-set .section-head { margin-bottom: 23px }
+.bar-set .bar-row { grid-template-columns: 89px 1fr minmax(65px, auto); min-height: 23px }
+.bar-set b { font-weight: 450; min-width: 60px }
+.bar-set .fill { opacity: .65 }
+.bar-set .best .fill { opacity: 1 }
+.bar-set .best b { font-weight: 730 }
+.series { margin-top: 18px; padding-top: 20px; padding-bottom: 12px }
+.section-head { justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 9px }
+table { width: 100%; border-spacing: 0; font-size: 13px; font-weight: 460; text-align: right }
+th, td { text-align: right; padding: 9px 10px; border-bottom: 1px solid var(--faint); line-height: 1.37 }
+thead th { font-weight: 500; color: var(--dim); font-size: 12px }
+th[scope="row"] { font-weight: 580 }
+th:first-child { text-align: left }
+th span { display: inline-flex; vertical-align: middle; gap: 5px; align-items: center }
+.unit { display: inline; font-weight: 440; color: var(--dim) }
+.peaks thead th:not([rowspan]), .peaks td { text-align: center; width: 16% }
+.peaks thead tr:first-child th:not([rowspan]) { background: var(--base); border-radius: 6px 6px 0 0 }
+.peaks thead tr:first-child th:last-child { background: var(--tint); color: var(--link) }
+.peaks thead th { padding-block: 5px }
+.peaks th { padding-inline: 4px }
+.series .choices button { padding-block: 3px; min-height: 25px; font-size: 12px }
+.transfers .section-head { margin-bottom: 4px }
+.byProfile td, .byProfile th { padding-block: 6px }
+@media (min-width: 686px) and (max-height: 780px) {
+  .byProfile td, .byProfile th, .peaks td, .peaks th { padding-block: 4px }
+  .peaks th, .peaks td { line-height: 1.3 }
+  .series:has(.peaks) { padding-block: 12px }
+  .peaks thead th:not([rowspan]), .peaks td { width: 15% }
+}
+tr:last-child td, tbody tr:last-child th { border-bottom-color: transparent }
+tr.selected { background: var(--tint); color: var(--link) }
+tr.selected th { border-radius: 6px 0 0 6px }
+tr.selected td:last-child { border-radius: 0 6px 6px 0 }
+.sizing { display: grid; grid-template-columns: minmax(240px,.95fr) 2fr; gap: 18px 36px; align-items: center }
+.sizing .headline { margin: 5px 0 }
+.sizing .note { margin-top: 4px }
+.stack { display: flex; height: 31px; border-radius: 6px; overflow: hidden; margin-bottom: 17px }
+.s0 { background: var(--blue) }
+.s1 { background: var(--teal) }
+.s2 { background: var(--violet) }
+.s3 { background: var(--orange) }
+.legend { display: grid; grid-template-columns: repeat(4,1fr); align-items: center; gap: 13px }
+.legend span { display: grid; grid-template-columns: 11px auto; align-items: center; font-size: 12px; column-gap: 6px; color: var(--dim) }
+.legend b { grid-column: 2; font-size: 15px; font-weight: 630; color: var(--ink) }
+.legend i { width: 10px; height: 10px; border-radius: 3px }
+.model-choices { gap: 8px; flex-wrap: wrap; font-size: 12px }
+.model-choices select { padding-inline: 10px 27px; height: 32px; min-width: 103px; border-radius: 7px }
+.model-choices svg { right: 7px }
+details { margin-top: 16px; color: var(--secondary); font-size: 13px }
+summary { cursor: pointer; font-weight: 550; width: fit-content; max-width: 100%; padding-block: 5px }
+summary:hover { color: var(--link) }
+.method { margin-top: 5px; max-width: 810px }
+.method p + p, .method table { margin-top: 8px }
+.secondary { gap: 7px; color: var(--link); font-size: 13px; margin-top: 9px; width: fit-content }
+footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 7px; flex-wrap: wrap; color: var(--dim); font-size: 12px }
+@media (min-width: 960px) and (max-height: 750px) {
+  .top { min-height: 58px }
+  main.shell { padding-top: 22px }
+  .intro { margin-bottom: 16px }
+  .panel { padding: 18px 22px }
+  .series { padding-block: 14px 10px; margin-top: 14px }
+  .two { gap: 14px }
+  .controls { margin-bottom: 14px }
+  .note, .caption { margin-top: 11px }
+  th, td { padding-block: 7px }
+  .sizing { padding-block: 15px }
+}
+@media (max-width: 1020px) {
+  .shell { width: calc(100% - 44px) }
+  .brand span { display:none }
+  .panel { padding: 18px }
+  nav { column-gap: 15px }
+  .top { gap: 12px }
+}
+@media screen and (max-width: 875px) {
+  .link-setting { display: none }
+  .top { flex-wrap: wrap; gap: 0 }
+  .brand { min-height: 58px }
+  .brand span { display: block }
+  nav { width: 100%; order: 3; min-height: 43px; justify-content: space-between; gap: 7px }
+  .intro { flex-wrap: wrap; margin-bottom: 16px }
+  .network { flex: 1; min-width: 220px }
+  .choices button { padding-inline: 10px }
+  .headline { column-gap: 9px }
+  .headline strong { font-size: 30px }
+  .bar-row { grid-template-columns: 62px 1fr 96px; gap: 9px }
+  .bar-row b { min-width: 0 }
+  .change { font-size: 13px }
+  .legend { grid-template-columns: repeat(2,1fr) }
+  .sizing { gap: 15px }
+  .sizing .stack { height: 20px; margin-bottom: 12px }
+  .two { gap: 12px }
+}
+@media (max-width: 685px) {
+  .shell { width: calc(100% - 30px) }
+  main.shell { padding-top: 22px }
+  .intro p { font-size: 13px }
+  h1 { font-size: 27px; line-height: 1.14; letter-spacing: -.8px }
+  h2 { font-size: 16px }
+  nav a { font-size: 12px; gap: 4px; min-height: 44px }
+  .two { grid-template-columns: 1fr }
+  .network { flex: 1 1 100%; gap: 10px }
+  .network > span { flex: 1 1 140px; line-height: 1.4 }
+  .sizing { grid-template-columns: 1fr }
+  .legend span { display:flex; align-items:center; flex-wrap:wrap }
+  .legend b { font-size:13px }
+  .bar-row { grid-template-columns: 66px 1fr 96px }
+  .headline strong { font-size: 32px }
+  .series { margin-top: 13px; padding: 15px 9px 9px }
+  .section-head { flex-wrap: wrap; margin-bottom: 9px; row-gap: 3px }
+  .series .section-head { margin-inline: 5px }
+  .hint { font-size: 12px }
+  .panel { border-radius: 13px }
+  table { font-size: 12px }
+  th, td { padding: 8px 5px }
+  th span svg { display: none }
+  .volume { max-width: none; flex-basis: 100%; min-height: 34px }
+  .model-choices { margin-top: 6px }
+  .note { margin-top: 12px }
+  .pill { font-size: 12px }
+  .bar-set .section-head { margin-bottom: 15px }
+  .brand img { width: 28px; height: 28px }
+}
+@media (max-width: 520px) {
+  nav a { flex-direction: column; justify-content: center; min-height: 57px; padding-bottom: 6px; flex: 1 }
+  .choices { width: 100% }
+  .legend span { display: grid }
+  .network, .controls { font-size: 12px }
+  .choices button { padding-inline: 6px }
+  .select select { min-width: 108px }
+  th, td { padding-inline: 3px; overflow-wrap: anywhere }
+  .transfers .choices { margin-block: 6px }
+  .peaks thead th:not([rowspan]), .peaks td { width: 15.5% }
+  .utilities { gap: 6px }
+  .intro { gap: 13px }
+  .section-head { flex-direction: column; align-items: flex-start }
+  .bar-set .section-head { flex-direction: row; align-items: center }
+  .brand { font-size:18px; gap:6px }
+  .brand span { font-size:13px }
+  .model-choices select { min-width: 0 }
+  .model-choices { gap: 5px }
+  tbody, thead th { font-size: 11.5px }
+  .panel.series { padding-inline: 7px }
+  table th { overflow-wrap: normal }
+}
+@media (max-width: 375px) {
+  .brand span { display: none }
+  .network > span { font-size: 11.5px }
+  .choices button { padding-inline: 4px; font-size: 12px }
+  nav { gap: 3px }
+  nav a { font-size: 11px }
+  .model-choices select { padding-inline: 6px 22px }
+  tbody, thead th { font-size: 11px }
+  .bar-row { gap: 7px }
+  .peaks th, .peaks td, .comparison th, .comparison td { padding-inline: 2px }
+}
+@media (pointer: coarse) {
+  .theme, .export, .choices button, .series .choices button, .select select, .check, summary, .volume { min-height: 44px }
+  .volume input { min-height: 44px }
+  .theme { width: 44px }
+  .select select { font-size: 16px }
+  .model-choices { width: 100% }
+  .model-choices .select { flex: 1 }
+  .model-choices select { width: 100%; font-size: 14px }
+}
+@media print {
+  @page { size: A4; margin: 12mm 12mm 11mm }
+  .app, .app.dark { min-height: 0; background: var(--surface); print-color-adjust: exact }
+  .app + .app { break-before: page }
+  .shell { width: 100% }
+  .top { min-height: 48px }
+  .brand span { display: inline }
+  nav, .utilities, .secondary, .select svg, .volume input, .transfers .choices { display: none }
+  main.shell { padding: 19px 0 0 }
+  .intro { flex-wrap: wrap; gap: 8px; margin-bottom: 15px }
+  h1 { font-size: 26px }
+  .intro p { font-size: 13px }
+  .controls { margin-bottom: 12px }
+  .choices button:not([aria-pressed="true"]) { display:none }
+  .choices, .choices button[aria-pressed="true"] { background: transparent; box-shadow: none; padding: 0 }
+  .select select { min-width: 0; padding-right: 12px }
+  .network { flex-wrap: nowrap }
+  .intro:has(+ .controls + .two + .transfers) .choices, .intro:has(+ .controls + .two + .transfers) + .controls .choices { display: none }
+  .link-setting { font-size: 12px; color: var(--dim) }
+  .pill { padding-inline: 8px }
+  .panel { padding: 16px; break-inside: avoid }
+  .bar-set .section-head { margin-bottom: 12px }
+  .series { padding-block: 12px; margin-top: 14px }
+  .headline strong { font-size: 28px }
+  .note { margin-top: 10px }
+  .peaks thead th:not([rowspan]), .peaks td { width: 15% }
+  .legend { grid-template-columns: repeat(2,1fr) }
+  td, th { padding-block: 6px }
+  .note, .caption, .hint, .check, details, .network { font-size: 12px }
+  details:not([open]), .method table { display: none }
+  summary { list-style: none; font-weight: 640 }
+  .method { margin-top: 2px }
+  footer { margin-top: 16px; padding-top: 9px }
+}

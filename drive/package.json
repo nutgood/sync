@@ -8,6 +8,9 @@
     "build": "npm run check && vite build",
     "build:drive": "vite build --mode drive --outDir dist-drive",
     "build:admin": "vite build --mode admin --base /admin/ --outDir dist-admin",
+    "report": "node demo/performance/build.mjs",
+    "report:check": "npm run report && node demo/performance/check.mjs",
+    "report:pdf": "npm run report && node demo/performance/export.mjs",
     "test": "playwright test"
   },
   "dependencies": {
