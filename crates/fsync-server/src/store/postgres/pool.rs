@@ -16,7 +16,7 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
-use super::{MakeRustlsConnect, PgConfig, Result, StoreError, db_error, failure};
+use super::{Admission, MakeRustlsConnect, PgConfig, Result, StoreError, db_error, failure};
 
 const CONNECT: Duration = Duration::from_secs(8);
 const PROBE: Duration = Duration::from_secs(3);
@@ -27,7 +27,7 @@ pub(super) struct Manager {
     pub partitions: u16,
     pub config: PgConfig,
     pub tls: MakeRustlsConnect,
-    pub epoch: watch::Sender<u64>,
+    pub epoch: watch::Sender<Admission>,
 }
 
 pub(super) struct Connection {
@@ -37,7 +37,7 @@ pub(super) struct Connection {
 
 pub(super) struct Driver {
     runtime: Runtime,
-    epoch: watch::Receiver<u64>,
+    epoch: watch::Receiver<Admission>,
     failed: bool,
     statements: LruCache<String, Statement>,
 }
@@ -107,15 +107,40 @@ impl r2d2::ManageConnection for Manager {
     type Error = StoreError;
 
     fn connect(&self) -> Result<Connection> {
+        if *self.epoch.borrow() == Admission::Detached {
+            return Err(StoreError::PoolBusy);
+        }
         let mut conn = self.bootstrap()?;
+        let token = match *conn.driver.epoch.borrow() {
+            Admission::Standalone => None,
+            Admission::Detached => return Err(StoreError::PoolBusy),
+            Admission::Bound(token) => Some(token),
+        };
         let row = conn.driver.wait(
             PROBE,
             conn.client.query_typed_one(
                 "SELECT version, EXISTS(SELECT FROM fsync_guard),
-                     current_setting('max_locks_per_transaction')::int FROM fsync_schema WHERE singleton",
-                &[],
+                     current_setting('max_locks_per_transaction')::int,
+                     CASE WHEN $1::bigint IS NULL THEN true
+                          ELSE NOT pg_try_advisory_xact_lock_shared($1) END
+                 FROM fsync_schema WHERE singleton",
+                &[(&token, Type::INT8)],
             ),
         )?;
+        // Only the admitting session holds the token exclusively. Shared
+        // probes never conflict with each other. On a promoted primary the
+        // probe succeeds, so revoke this generation before returning a socket.
+        if !row.try_get::<_, bool>(3).map_err(db_error)? {
+            self.epoch.send_if_modified(|v| {
+                if matches!(*v,Admission::Bound(t) if Some(t)==token) {
+                    *v = Admission::Detached;
+                    true
+                } else {
+                    false
+                }
+            });
+            return Err(StoreError::PoolBusy);
+        }
         if row.try_get::<_, i32>(0).map_err(db_error)? != super::VERSION {
             return Err(failure("unsupported PostgreSQL schema version"));
         }

@@ -53,6 +53,8 @@ Use a distinct label of 1–128 ASCII letters, digits, dots, hyphens or undersco
 - Check the database, bucket and gateway independently. Alert on no leader, repeated coordination loss, growing queue age, lagging standbys, blocked queries, connection exhaustion, persistent storage errors and frequent client reconnects. Track request rates and high-percentile latency for the busiest accounts as well as totals. Monitor individual table and index sizes, WAL, vacuum, transaction and MultiXact age. Large partitions and hot shared rows need particular attention.
 - The admission heartbeat runs every two seconds with an eight-second SQL timeout. Measure end-to-end recovery independently. On a lost session the server stops admitting work, interrupts the old pool, closes affected sockets and attempts to rejoin with a delay of up to ten seconds between attempts. Another connected server can take the maintenance lock when the old session ends. PostgreSQL must detect the broken session and the routing layer must remove unready backends.
 
+A dedicated coordination connection holds a fresh exclusive advisory lock for each admission. Every new pool connection and event reader must see this same lock on the database it reaches. This catches a proxy that keeps a broken session open while routing replacement connections to a promoted standby. Pending pool checkouts cannot carry work across that change. Always [fence the former primary](https://www.postgresql.org/docs/19/warm-standby-failover.html) before promoting a standby. The application cannot arbitrate between two writable database servers.
+
 ## What survives a restart
 
 | State | Behavior |

@@ -262,12 +262,16 @@ async fn participate(
     client: &Client,
     rx: mpsc::Receiver<events::Ticket>,
 ) -> io::Result<()> {
+    // A fresh identity for this admission, in a positive bigint range
+    // disjoint from table locks (0x5359...), row gates and two-int locks.
+    let token = (crate::ids::random_u64().map_err(disconnected)? as i64 & 0x1fff_ffff_ffff_ffff)
+        | 0x2000_0000_0000_0000;
     let admission = if state.cfg.cluster {
-        "SELECT pg_backend_pid(), pg_try_advisory_lock_shared(65109, 2)"
+        "SELECT pg_backend_pid(), pg_try_advisory_lock_shared(65109, 2), pg_try_advisory_lock($1::bigint)"
     } else {
-        "SELECT pg_backend_pid(), pg_try_advisory_lock(65109, 2)"
+        "SELECT pg_backend_pid(), pg_try_advisory_lock(65109, 2), pg_try_advisory_lock($1::bigint)"
     };
-    let row = timeout(TIMEOUT, client.query_one(admission, &[]))
+    let row = timeout(TIMEOUT, client.query_one(admission, &[&token]))
         .await
         .map_err(disconnected)?
         .map_err(disconnected)?;
@@ -278,6 +282,9 @@ async fn participate(
         ));
     }
 
+    if !row.get::<_, bool>(2) {
+        return Err(disconnected(()));
+    }
     compatible(client).await?;
     state.coordination.pid.store(pid, Ordering::Release);
     if state.cfg.cluster {
@@ -300,17 +307,15 @@ async fn participate(
         .try_acquire_owned()
         .map_err(disconnected)?;
     let meta = state.meta.clone();
-    let reconnect = started.is_none();
+    let mut lease = meta
+        .postgres()
+        .ok_or_else(|| disconnected(()))?
+        .bind_session(token);
     timeout(
         TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let pg = meta.postgres().ok_or_else(|| disconnected(()))?;
-            // The pool may have replenished idle connections while the
-            // previous primary still accepted traffic at the service name.
-            if reconnect {
-                pg.disconnect();
-            }
             pg.verify_primary().map_err(disconnected)
         }),
     )
@@ -319,10 +324,18 @@ async fn participate(
     .map_err(disconnected)??;
 
     let beats = heartbeat(state, started, client, pid);
-    if state.cfg.cluster {
-        events::relay(state, rx, beats).await
-    } else {
-        beats.await
+    // A replacement pool connection may find the new primary before the
+    // original coordinator socket detects its loss. Stop serving immediately.
+    tokio::select! {
+        biased;
+        _ = lease.wait_for(|v| *v != crate::store::postgres::Admission::Bound(token)) => Err(disconnected(())),
+        result = async {
+            if state.cfg.cluster {
+                events::relay(state, rx, token, beats).await
+            } else {
+                beats.await
+            }
+        } => result,
     }
 }
 

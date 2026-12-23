@@ -218,6 +218,7 @@ async fn receive(
 pub(super) async fn relay(
     state: &AppState,
     rx: mpsc::Receiver<Ticket>,
+    token: i64,
     heartbeat: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
     let (mut options, tls) = state
@@ -233,14 +234,23 @@ pub(super) async fn relay(
     let work = async {
         super::compatible(&client).await?;
         let (query, row) = timeout(TIMEOUT, async {
-            tokio::try_join!(
-                client.prepare(POLL),
-                client.query_one("SELECT pg_current_snapshot()::text,\n                    (extract(epoch FROM statement_timestamp()) * 1000)::bigint", &[])
-            )
+            tokio::try_join!(client.prepare(POLL), async {
+                client
+                    .query_one(
+                        "SELECT pg_current_snapshot()::text,
+                        (extract(epoch FROM statement_timestamp()) * 1000)::bigint,
+                        NOT pg_try_advisory_xact_lock_shared($1::bigint)",
+                        &[&token],
+                    )
+                    .await
+            })
         })
         .await
         .map_err(disconnected)?
         .map_err(disconnected)?;
+        if !row.try_get::<_, bool>(2).map_err(disconnected)? {
+            return Err(disconnected(()));
+        }
         let initial = Cursor {
             snapshot: row.try_get(0).map_err(disconnected)?,
             at_ms: row.try_get(1).map_err(disconnected)?,

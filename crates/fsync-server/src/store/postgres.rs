@@ -248,6 +248,16 @@ impl DatabaseConfig {
     }
 }
 
+/// The database session that admitted a shared-storage API owns a random
+/// exclusive advisory lock. A pool socket must see that lock on its own
+/// primary before use. A plain store or an offline command has no listener.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Standalone,
+    Detached,
+    Bound(i64),
+}
+
 /// A bounded pool shared by HTTP handlers, the maintenance workers and the
 /// host identity service. Tables are segregated by their stable numeric id.
 pub struct PostgresStore {
@@ -257,7 +267,7 @@ pub struct PostgresStore {
     // Keep the dedicated listener on the pool's endpoint, even if a
     // mounted DSN is replaced before the next rolling restart.
     target: (PgConfig, MakeRustlsConnect),
-    epoch: tokio::sync::watch::Sender<u64>,
+    epoch: tokio::sync::watch::Sender<Admission>,
 }
 
 fn db_error(err: tokio_postgres::Error) -> StoreError {
@@ -346,7 +356,7 @@ impl PostgresStore {
     pub fn open(options: &DatabaseConfig) -> Result<Self> {
         let (config, tls) = options.connection()?;
         let target = (config.clone(), tls.clone());
-        let epoch = tokio::sync::watch::channel(0).0;
+        let epoch = tokio::sync::watch::channel(Admission::Standalone).0;
         let mut manager = Manager {
             partitions: 1,
             config,
@@ -391,16 +401,50 @@ impl PostgresStore {
     }
 
     fn get(&self) -> Result<r2d2::PooledConnection<Manager>> {
-        let started = std::time::Instant::now();
-        let result = self.pool.as_ref().expect("live pool").get();
-        self.totals.checkout(started.elapsed(), result.is_ok());
-        result.map_err(|_| StoreError::PoolBusy)
+        self.checkout(None)
     }
 
-    /// Interrupt in-flight I/O and discard all checkouts of the old primary.
-    /// New connections subscribe to the current generation.
+    fn checkout(&self, budget: Option<Duration>) -> Result<r2d2::PooledConnection<Manager>> {
+        // A blocking task can outlive the request that queued it. Do not
+        // let a pending checkout silently migrate to a different admission.
+        let epoch = self.epoch.subscribe();
+        if *epoch.borrow() == Admission::Detached {
+            return Err(StoreError::PoolBusy);
+        }
+        let pool = self.pool.as_ref().expect("live pool");
+        let started = std::time::Instant::now();
+        let result = match budget {
+            Some(t) => pool.get_timeout(t),
+            None => pool.get(),
+        };
+        self.totals.checkout(started.elapsed(), result.is_ok());
+        if epoch.has_changed().unwrap_or(true) {
+            return Err(StoreError::PoolBusy);
+        }
+        result.map_err(|_| {
+            if budget.is_some() {
+                StoreError::Conflict
+            } else {
+                StoreError::PoolBusy
+            }
+        })
+    }
+
+    /// Retire all pre-admission sockets, including those opened while a
+    /// previous primary still accepted TCP connections at the service name.
+    pub(crate) fn bind_session(&self, token: i64) -> tokio::sync::watch::Receiver<Admission> {
+        self.epoch.send_replace(Admission::Bound(token));
+        self.epoch.subscribe()
+    }
+
+    /// Interrupt in-flight I/O. A coordinated pool must be explicitly
+    /// readmitted before another generation of connections can do work.
     pub(crate) fn disconnect(&self) {
-        self.epoch.send_modify(|v| *v = v.wrapping_add(1));
+        self.epoch.send_modify(|v| {
+            if matches!(v, Admission::Bound(_)) {
+                *v = Admission::Detached;
+            }
+        });
     }
 
     pub(crate) fn verify_primary(&self) -> Result<()> {
@@ -422,14 +466,7 @@ impl PostgresStore {
         f: impl FnOnce(&mut PgTx<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut conn = if retry.contended() {
-            let started = std::time::Instant::now();
-            let checkout = self
-                .pool
-                .as_ref()
-                .expect("live pool")
-                .get_timeout(retry.remaining()?);
-            self.totals.checkout(started.elapsed(), checkout.is_ok());
-            checkout.map_err(|_| StoreError::Conflict)?
+            self.checkout(Some(retry.remaining()?))?
         } else {
             self.get()?
         };
@@ -1092,6 +1129,71 @@ mod tests {
         assert!(matches!(job.join().unwrap(), Err(StoreError::Backend(_))));
         db.verify_primary().unwrap();
         assert!(lost.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+    fn live_pool_rejects_a_primary_without_its_coordinator() {
+        use r2d2::ManageConnection;
+
+        let cfg = DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            ..Default::default()
+        };
+        let db = PostgresStore::open(&cfg).unwrap();
+        let coordinator = PostgresStore::open(&cfg).unwrap();
+        let mut session = coordinator.get().unwrap();
+        let token = 0x2456_7ace_abcd_0001_i64;
+        session
+            .query_one("SELECT pg_advisory_lock($1::bigint)", &[&token])
+            .unwrap();
+        let lease = db.bind_session(token);
+        db.verify_primary().unwrap();
+        let (config, tls) = db.target();
+        let pool = Manager {
+            config,
+            tls,
+            partitions: 1,
+            epoch: db.epoch.clone(),
+        };
+        let mut old = pool.connect().unwrap();
+        assert!(
+            session
+                .query_one("SELECT pg_advisory_unlock($1::bigint)", &[&token])
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+
+        // A successful *shared* probe means coordination is absent. It
+        // cannot make another shared probe believe the token is present.
+        let mut guard = session.transaction().unwrap();
+        guard
+            .query_one("SELECT pg_advisory_xact_lock_shared($1::bigint)", &[&token])
+            .unwrap();
+        assert!(matches!(pool.connect(), Err(StoreError::PoolBusy)));
+        assert!(lease.has_changed().unwrap());
+        assert!(matches!(db.get(), Err(StoreError::PoolBusy)));
+        assert!(old.batch_execute("SELECT 1").is_err());
+        guard.rollback().unwrap();
+
+        // A different identity must restore the pool without restarting it.
+        let next = token + 1;
+        session
+            .query_one("SELECT pg_advisory_lock($1::bigint)", &[&next])
+            .unwrap();
+        let _lease = db.bind_session(next);
+        db.verify_primary().unwrap();
+        assert!(
+            session
+                .query_one("SELECT pg_advisory_unlock($1::bigint)", &[&next])
+                .unwrap()
+                .get::<_, bool>(0)
+        );
     }
 
     #[test]
