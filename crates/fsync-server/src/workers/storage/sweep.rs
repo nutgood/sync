@@ -6,12 +6,17 @@ use crate::domain::manifests::delete_owner_rows;
 use crate::store::{Dir, Table, run_read, run_write, tables};
 use crate::{ApiError, AppState, Ms, StoreError, WriteTx};
 use futures_util::{StreamExt, stream};
+use std::collections::HashMap;
 use std::ops::Bound;
 
 // The lanes share the normal pool. Keep at least two thirds of it for
 // interactive operations on a default configuration. SQLite has one writer.
 const LANES: usize = 4;
-const GROUP: usize = 32;
+const FILE_GROUP: usize = 32;
+// Shared stores need no in-process file stripes. Amortize the PostgreSQL
+// commit over more chunks, bounded by the reverse lookup (32 per chunk).
+const OBJECT_GROUP: usize = 80;
+const WINDOW: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChunkIndex {
@@ -123,7 +128,12 @@ async fn lane(
     rows: Vec<Candidate>,
 ) -> Result<Progress, StoreError> {
     let mut progress = Progress::default();
-    for page in rows.chunks(GROUP) {
+    let group_size = if state.blobs.shared() {
+        OBJECT_GROUP
+    } else {
+        FILE_GROUP
+    };
+    for page in rows.chunks(group_size) {
         let mut pending = vec![page];
         while let Some(group) = pending.pop() {
             // File deletes and uploads need the same local stripes. Shared
@@ -173,6 +183,9 @@ pub(super) async fn sweep_chunks(state: &AppState, which: ChunkIndex) -> Result<
     let lanes = state.meta.postgres().map_or(1, |_| {
         (state.cfg.database.pool_size as usize / 3).clamp(1, LANES)
     });
+    // Deadlines with the same timestamp are ordered by owner. A large
+    // deletion can otherwise fill an entire page with a single owner.
+    let window = if lanes > 1 { WINDOW } else { BATCH };
     let mut progress = Progress::default();
     let mut after: Option<Vec<u8>> = None;
     loop {
@@ -186,21 +199,28 @@ pub(super) async fn sweep_chunks(state: &AppState, which: ChunkIndex) -> Result<
             }
             match which {
                 ChunkIndex::Staged => {
-                    tables::owner_chunk_staged::T.scan_keys(tx, range, BATCH, Dir::Asc)
+                    tables::owner_chunk_staged::T.scan_keys(tx, range, window, Dir::Asc)
                 }
                 ChunkIndex::Deleted => {
-                    tables::owner_chunk_del::T.scan_keys(tx, range, BATCH, Dir::Asc)
+                    tables::owner_chunk_del::T.scan_keys(tx, range, window, Dir::Asc)
                 }
             }
         })
         .await?;
-        let complete = keys.len() < BATCH;
+        let complete = keys.len() < window;
         after = keys.last().cloned();
         let mut work = vec![vec![]; lanes];
+        let mut assignments = HashMap::new();
         for key in keys {
             match which.decode(key) {
-                // Keep each owner's counters in one lane.
-                Ok(c) => work[usize::from(c.owner[0]) % lanes].push(c),
+                // Keep an owner's counters in one lane. Give each new
+                // owner to the lane with the least work so far.
+                Ok(c) => {
+                    let lane = *assignments
+                        .entry(c.owner)
+                        .or_insert_with(|| (0..lanes).min_by_key(|&i| work[i].len()).unwrap());
+                    work[lane].push(c);
+                }
                 Err(e) => progress.skip(e, 1),
             }
         }
