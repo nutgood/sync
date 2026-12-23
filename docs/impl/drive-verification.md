@@ -43,7 +43,7 @@ WebKit needs an active network interface even when all traffic stays on loopback
 ### Optional browser checks
 
 - Set `DRIVE_TEST_PREVIOUS_WEB` to an older web bundle to test pending uploads across a storage upgrade. For the reverse direction, set `DRIVE_TEST_ROLLBACK_WEB` to a compatible fallback bundle. The [refresh tests](../../drive/tests/refresh.spec.ts) then stage unsent data, replace the UI on the same origin and verify the finished file on a second device. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
-- For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test a fresh, direct vendor download. Both options use disposable profiles.
+- For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test direct vendor downloads. The combined and split deployments each download a full suite into a fresh Chromium profile. The [split test](../../drive/tests/origins.spec.ts) starts typing during installation, switches to Writer and verifies the saved text after a reload without fetching the components again.
 - Run the [transfer benchmarks](drive-transfers.md) separately to compare the time until the name appears, the local save, peer visibility and a verified cold download.
 
 ## Exercise PostgreSQL

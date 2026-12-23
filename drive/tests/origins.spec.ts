@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { button, field, add, bytes, createLink, edit, heading, open, screenshot, sync } from "./actions";
+import { unzipSync } from "fflate";
+import office from "../src/office/engine.json" with { type: "json" };
+import { button, field, add, bytes, choose, createLink, edit, heading, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, Instance, register, test } from "./fixtures";
 import { driveWeb } from "./drive-web";
 import { loopbackPorts } from "./ports";
@@ -85,6 +87,68 @@ test("the static Drive app uses a different Sync host for sign-in, live links an
     await screenshot(page, "separate-drive");
     await guest.close();
   } finally { await cleanup(); }
+});
+
+test("a split Drive installation can hand a live Quick edit to Writer and reopen it after refresh", async ({ page, context, request, browserName }) => {
+  test.skip(process.env.DRIVE_TEST_OFFICE_CDN !== "1" || browserName !== "chromium",
+    "Opt in to the full vendor download in Chromium");
+  test.setTimeout(360_000);
+  const { server, app, api, cleanup } = await split();
+  const vendor = "https://cdn.zetaoffice.net";
+  const files: string[] = [];
+  const unexpected = new Set<string>();
+  let release!: () => void;
+  const waiting = new Promise<void>((done) => { release = done; });
+  try {
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (url.origin === vendor) files.push(url.pathname);
+      else if (/^https?:$/.test(url.protocol) && url.origin !== app && url.origin !== api)
+        unexpected.add(url.origin);
+      else if (url.pathname.startsWith("/office/v1/assets/")) unexpected.add("local mirror");
+    });
+    // Start typing before the real vendor package can finish on a fast link.
+    await context.route(vendor + "/zetaoffice_latest/soffice.data", async (route) => {
+      await waiting;
+      await route.continue();
+    });
+    expect(await (await request.get(app + "/office/v1/mode")).text()).toBe("auto");
+    await register(page, server.setup);
+    expect(await page.evaluate(() => crossOriginIsolated)).toBe(true);
+    expect(files).toHaveLength(0);
+    await button(page, "More upload options").click();
+    await choose(page, "New Office file");
+    await page.getByRole("button", { name: /^Document/ }).click();
+    await field(page, "Name").fill("Field journal");
+    await button(page, "Create and edit").click();
+    const first = field(page, "Paragraph 1");
+    await first.fill("Notes from the spring survey");
+    await expect(page.getByRole("progressbar", { name: "Office download" })).toBeVisible();
+    release();
+    await expect(button(page, "Open in Writer")).toBeEnabled({ timeout: 290_000 });
+    await expect(first).toHaveValue("Notes from the spring survey");
+    await button(page, "Open in Writer").click();
+    const canvas = page.frameLocator('iframe[title="Office editor"]').locator("canvas");
+    await expect(canvas).toBeFocused();
+    await page.keyboard.type("Day one. ");
+    await button(page, "Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await button(page, "Close file").click();
+    await sync(page);
+    await page.reload();
+    await open(page, "Field journal.odt").click();
+    const doc = await bytes(page, () => button(page, "Download original").click());
+    const xml = new TextDecoder().decode(unzipSync(doc.data)["content.xml"]);
+    expect(xml.replace(/<[^>]*>/g, "")).toContain("Day one. Notes from the spring survey");
+    await button(page, "Edit").click();
+    await expect(page.getByText("Writer", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(canvas).toBeVisible();
+    expect(files.sort()).toEqual(office.map((item) => "/zetaoffice_latest/" + item.name).sort());
+    expect([...unexpected]).toEqual([]);
+  } finally {
+    release();
+    await cleanup();
+  }
 });
 
 test("trusted apps share protocol access but cannot call operator routes", async ({ page, request }) => {
