@@ -64,6 +64,10 @@ export async function signOut(page: Page) {
 export async function pair(owner: Page, next: Page, host: string, user = "robin", label = "Second browser") {
   await next.goto(host);
   await credentials(next,user,false,label);
+  await approvePair(owner,next);
+}
+
+export async function approvePair(owner: Page, next: Page) {
   await button(next,"Pair with another device").click();
   await expect(heading(next,"Approve this browser")).toBeVisible();
   const shown = next.locator(".pair-values strong");

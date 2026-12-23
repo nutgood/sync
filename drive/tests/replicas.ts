@@ -27,11 +27,12 @@ export class Replicas {
   // Direct traffic for a test step, or alternate every HTTP request.
   target?: number;
   realtime?: number;
+  splitLogin = true;
 
   private route(req: IncomingMessage, ws = false) {
     const forced = (ws ? this.realtime : undefined) ?? this.target;
     let i = forced ?? this.turn++ % 2;
-    if (forced === undefined) {
+    if (forced === undefined && this.splitLogin) {
       if (req.url?.endsWith("/oidc/start")) i = 0;
       if (req.url?.endsWith("/oidc/finish")) i = 1;
     }

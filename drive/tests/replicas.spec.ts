@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { test, expect, finishSetup } from "./fixtures";
-import { add, button, bytes, heading, open, sync } from "./actions";
+import { add, approvePair, button, bytes, heading, newFolder, open, sync } from "./actions";
 import { clusterDatabase, Replicas } from "./replicas";
 
 const auth = (token: string) => ({ Authorization: "Bearer " + token });
 
-test("two PostgreSQL and S3 API replicas share sign-in and survive a backend change", async ({ page, request }) => {
+test("two PostgreSQL and S3 API replicas share sign-in and survive a backend change", async ({ browser, page, request }) => {
   test.skip(!clusterDatabase, "Set DRIVE_TEST_CLUSTER_DATABASE_FILE and FSYNC_TEST_S3_* for a fresh deployment");
   test.setTimeout(240_000);
   const replicas = new Replicas();
@@ -14,6 +14,8 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
     const site = replicas.origin;
     const admin = site + "/admin/api";
     const summary = (session: string) => request.get(admin + "/summary", { headers: auth(session) });
+
+    let operator = "";
 
     await test.step("one admin callback wins across replicas, only for its original browser", async () => {
       replicas.target = 0;
@@ -52,6 +54,24 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
       expect((await request.delete(admin + "/session", { headers: auth(session) })).status()).toBe(204);
       replicas.target = 0;
       expect((await summary(session)).status()).toBe(401);
+    });
+
+    await test.step("concurrent callbacks on different servers redeem the grant once", async () => {
+      replicas.target = undefined;
+      replicas.splitLogin = false;
+      const attempt = await request.post(admin + "/oidc/start", { data: {} });
+      const { url, state, browser } = await attempt.json();
+      const redirect = await request.get(url, { maxRedirects: 0 });
+      const params = new URL(redirect.headers().location).searchParams;
+      const data = { state, browser, code: params.get("code"), iss: params.get("iss") };
+      const before = [...replicas.hits];
+      const finish = () => request.post(admin + "/oidc/finish", { data });
+      const results = await Promise.all([finish(),finish()]);
+      expect(results.map(r => r.status()).sort()).toEqual([200,401]);
+      expect(replicas.hits.map((n,i) => n-before[i])).toEqual([1,1]);
+      operator = (await results.find(r => r.ok())!.json()).session;
+      expect(replicas.provider.exchanges).toBe(2);
+      replicas.splitLogin = true;
     });
 
     await test.step("one server runs maintenance and the other takes over on shutdown", async () => {
@@ -104,6 +124,7 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
 
     await test.step("Drive alternates every request, including a real provider exchange and file writes", async () => {
       replicas.target = undefined;
+      replicas.realtime = 1;
       await page.goto(site);
       await button(page, "Continue with Northwind").click();
       await finishSetup(page);
@@ -118,9 +139,42 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
       await button(page, "More actions for " + file).click();
       const copy = await bytes(page, () => page.getByRole("menuitem", {name:"Download",exact:true}).click());
       expect(copy.data.equals(data)).toBe(true);
-      expect(replicas.provider.exchanges).toBe(2);
+      expect(replicas.provider.exchanges).toBe(3);
       await replicas.resume(0);
       for (const count of replicas.hits) expect(count).toBeGreaterThan(10);
+    });
+    await test.step("pair two independent browsers, sync across nodes, revoke both from one admin session", async () => {
+      const peer = await browser.newPage();
+      const connections = async (index: number) => {
+        replicas.target = index;
+        const result = await summary(operator);
+        expect(result.status()).toBe(200);
+        return (await result.json()).host.connections;
+      };
+      try {
+        await expect.poll(() => connections(1)).toBe(1);
+        replicas.realtime = 0;
+        replicas.target = 0;
+        await peer.goto(site);
+        await button(peer, "Continue with Northwind").click();
+        await approvePair(page, peer);
+        await expect(open(peer, "Station readings.bin")).toBeVisible();
+        await expect.poll(() => connections(0)).toBe(1);
+        await newFolder(peer, "Archive");
+        await expect(open(page, "Archive")).toBeVisible();
+        replicas.target = 1;
+        await newFolder(page, "Incoming");
+        await expect(open(peer, "Incoming")).toBeVisible();
+        const headers = auth(operator);
+        const users = await request.get(admin + "/users?kind=person&refresh=true", { headers });
+        const record = (await users.json()).users[0];
+        const revoke = await request.patch(admin + "/users/" + record.id, { headers, data: {action:"endSessions"} });
+        expect(revoke.status()).toBe(200);
+        for (const node of [0, 1]) await expect.poll(() => connections(node)).toBe(0);
+        expect((await request.delete(admin + "/session", { headers })).status()).toBe(204);
+      } finally {
+        await peer.close();
+      }
     });
   } finally {
     await replicas.cleanup();
