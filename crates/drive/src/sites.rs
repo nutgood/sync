@@ -28,6 +28,9 @@ pub struct BrowserClient(pub Arc<str>);
 
 pub struct Sites {
     pub drive: String,
+    pub admin: String,
+    admin_policy: WebPolicy,
+    api_only: bool,
     pub apps: BTreeMap<String, Arc<str>>,
     policy: WebPolicy,
 }
@@ -35,6 +38,10 @@ pub struct Sites {
 impl Sites {
     pub fn load(cli: &Cli, api: &str) -> Result<Self, Failure> {
         let drive = origin(cli.url.as_deref().unwrap_or(api))?;
+        let admin = origin(cli.admin_url.as_deref().unwrap_or(api))?;
+        if admin != api && !admin.starts_with("https://") && api.starts_with("https://") {
+            return Err("Use HTTPS for the administrator hostname".into());
+        }
         if drive != api && !cli.api_only && cli.command.is_none() {
             return Err(
                 "Use --api-only and a separate Drive web app for different public URLs".into(),
@@ -72,15 +79,17 @@ impl Sites {
                 return Err("Do not trust an HTTP browser origin on an HTTPS API".into());
             }
         }
+        if admin != api && apps.contains_key(&admin) {
+            return Err("A separate administrator hostname must not be a browser app".into());
+        }
         Ok(Self {
             drive,
             apps,
+            admin_policy: WebPolicy::new(&admin, &admin)?,
+            admin,
+            api_only: cli.api_only,
             policy: WebPolicy::new(api, api)?,
         })
-    }
-
-    pub fn policy(&self) -> WebPolicy {
-        self.policy.clone()
     }
 }
 
@@ -93,7 +102,22 @@ fn denied() -> Response {
 }
 
 /// This layer is only installed on UI assets and the administrator API.
-pub async fn private_site(State(policy): State<WebPolicy>, req: Request, next: Next) -> Response {
+pub async fn private_site(State(sites): State<Arc<Sites>>, req: Request, next: Next) -> Response {
+    // Nested Axum routes can strip a matched prefix from the request URI.
+    // Match the original path. A separate API image has *only* admin assets.
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or(req.uri().path(), |uri| uri.path());
+    let admin = sites.api_only
+        || path == "/admin"
+        || path.starts_with("/admin/")
+        || (path.starts_with("/assets/") && sites.admin_policy.valid_host(req.headers()));
+    let policy = if admin {
+        &sites.admin_policy
+    } else {
+        &sites.policy
+    };
     if !policy.valid_host(req.headers()) || !policy.same_origin(req.headers()) {
         return denied();
     }
@@ -107,6 +131,15 @@ pub async fn private_site(State(policy): State<WebPolicy>, req: Request, next: N
 pub async fn protocol(State(sites): State<Arc<Sites>>, mut req: Request, next: Next) -> Response {
     let headers = req.headers();
     if !sites.policy.valid_host(headers) {
+        if req.method() == axum::http::Method::GET
+            && req.uri().path() == "/"
+            && sites.admin_policy.valid_host(headers)
+            && sites.admin_policy.same_origin(headers)
+        {
+            let mut res = axum::response::Redirect::temporary("/admin/").into_response();
+            sites.admin_policy.protect(res.headers_mut());
+            return res;
+        }
         return denied();
     }
     let cross_origin = if sites.policy.same_origin(headers) {

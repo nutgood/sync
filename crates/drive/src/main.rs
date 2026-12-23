@@ -39,6 +39,9 @@ struct Cli {
     /// Origin advertised to Sync protocol clients. Defaults to the Drive origin.
     #[arg(long, global = true, env = "FSYNC_PUBLIC_URL")]
     api_url: Option<String>,
+    /// Host serving operator pages and APIs. Defaults to the Sync API origin.
+    #[arg(long, env = "FSYNC_ADMIN_PUBLIC_URL")]
+    admin_url: Option<String>,
     /// Additional trusted browser apps as a JSON array of {origin, clientId}.
     #[arg(long, env = "FSYNC_BROWSER_APPS", default_value = "[]")]
     browser_apps: String,
@@ -159,17 +162,15 @@ fn drive_router(
     web: axum::Router,
     sites: Sites,
 ) -> axum::Router {
+    let sites = Arc::new(sites);
     let ui = web.layer(middleware::from_fn_with_state(
-        sites.policy(),
+        sites.clone(),
         sites::private_site,
     ));
     server
         .router()
         .merge(id.router(server.state()).layer(fsync_server::http::cors()))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(sites),
-            sites::protocol,
-        ))
+        .layer(middleware::from_fn_with_state(sites, sites::protocol))
         .merge(ui)
         .merge(health::router(server.state()))
 }

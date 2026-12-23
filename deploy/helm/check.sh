@@ -35,8 +35,10 @@ reject 'FSYNC_OIDC_'
 reject 'FSYNC_ADMIN_OIDC'
 accept 'FSYNC_ADMIN_TOKEN_FILE'
 render --set admin.oidc.enabled=true --set admin.oidc.issuer=https://id.example.org --set admin.oidc.clientId=ops \
-    --set 'admin.oidc.groups[0]=operators' --set admin.oidc.existingSecret=sync-operators --set admin.keyLogin=false
+    --set 'admin.oidc.groups[0]=operators' --set admin.oidc.existingSecret=sync-operators --set admin.keyLogin=false --set admin.publicUrl=https://ops.example.org
 accept 'FSYNC_ADMIN_OIDC_GROUPS'
+accept 'FSYNC_ADMIN_PUBLIC_URL'
+accept 'https://ops.example.org'
 accept 'FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE'
 accept 'secretName: "sync-operators"'
 reject 'FSYNC_ADMIN_TOKEN_FILE'
@@ -96,6 +98,7 @@ invalid -f deploy/helm/gateway.yaml --set ingress.enabled=true
 invalid --set networkPolicy.enabled=true
 invalid --set oidc.localLogin=false
 invalid --set oidc.enabled=true
+invalid --set admin.publicUrl=https://ops.example.org/admin
 invalid --set admin.keyLogin=false
 invalid --set admin.oidc.enabled=true --set admin.oidc.useDrive=true --set 'admin.oidc.groups[0]=operators'
 invalid --set admin.oidc.enabled=true --set 'admin.oidc.groups[0]=operators'

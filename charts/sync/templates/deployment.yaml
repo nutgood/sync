@@ -107,6 +107,10 @@ spec:
               value: {{ $v.publicUrl | quote }}
             - name: DRIVE_TRUST_PROXY
               value: {{ $v.trustProxy | quote }}
+            {{- if and $admin.enabled $admin.publicUrl }}
+            - name: FSYNC_ADMIN_PUBLIC_URL
+              value: {{ $admin.publicUrl | quote }}
+            {{- end }}
             {{- if $keyLogin }}
             - name: FSYNC_ADMIN_TOKEN_FILE
               value: {{ ternary "/run/credentials/operator/token" "/data/operator/token" (not (empty $admin.existingSecret)) | quote }}

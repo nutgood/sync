@@ -16,6 +16,12 @@ Open <http://127.0.0.1:8080/admin/> and enter the contents of the file. The key 
 
 With a reverse proxy, set `DRIVE_PUBLIC_URL` to the public HTTPS origin without a path. Forward the original Host header. Restrict **both** `/admin` and `/admin/*` to trusted networks or an additional authentication layer. Keep authorization headers, request bodies, invitation links and key files out of logs. Only enable `DRIVE_TRUST_PROXY` with a proxy that overwrites the forwarded client address and is the only client that can connect to Drive.
 
+## Private admin hostname
+
+Set `FSYNC_ADMIN_PUBLIC_URL=https://sync-admin.example.ts.net` or Helm `admin.publicUrl` to give operators their own origin. Route this name **only** on the private network, preserve its Host header and use the same Sync service as the backend. This setting creates no public Ingress or DNS entry. Block `/admin` and `/admin/*` on the public proxy as well. Never forward an arbitrary public Host or forwarded-host header to the private route. Clients connecting directly to the backend can choose their own Host header, so restrict the backend port to trusted proxies.
+
+The private name redirects `/` to `/admin/`. The public API origin refuses admin pages, calls and callbacks. Register the private sign-in callback, for example `https://sync-admin.example.ts.net/admin/oidc/callback`. Do not add this host to the trusted browser apps. Keep the backend's public Sync URL unchanged.
+
 ## Operator sign-in with OpenID Connect
 
 Register a dedicated web client with the exact callback `https://drive.example.org/admin/oidc/callback`. Use the [provider requirements](oidc.md#connect-a-provider) for discovery, code exchange, PKCE and signed ID tokens. Require MFA and restrict client access at your provider. The admin console has its own session and authorization policy. It can run without Drive sign-in, a Drive account or an invitation.

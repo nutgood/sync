@@ -2,6 +2,27 @@
 
 Drive can use a single external issuer alongside local accounts or as its only sign-in method. The administrator console has a [separate operator policy](admin.md#operator-sign-in-with-openid-connect) and can use its own issuer, the same provider, or an operator key. Changing the issuer or its subject identifiers creates different identities. An email change alone keeps the same Sync account.
 
+## Pocket ID
+
+Create two confidential clients. Give the Drive client the exact browser callback `https://drive.example.org/drive/oidc/callback`. Give the operator client the callback on the [private admin hostname](admin.md#private-admin-hostname). Restrict that client to the operator group in Pocket ID. Leave local login enabled until you have tested registration and recovery.
+
+For example, use the following environment for the API. Supply the two client secrets as separate, read-only files. The default registration policy requires an invitation for new Drive accounts.
+
+```sh
+export FSYNC_OIDC_NAME="Pocket ID"
+export FSYNC_OIDC_ISSUER=https://id.example.org
+export FSYNC_OIDC_CLIENT_ID=drive-client-id
+export FSYNC_OIDC_CLIENT_SECRET_FILE=/run/secrets/drive-client
+export FSYNC_ADMIN_PUBLIC_URL=https://sync-admin.example.ts.net
+export FSYNC_ADMIN_OIDC_NAME="Pocket ID"
+export FSYNC_ADMIN_OIDC_ISSUER=https://id.example.org
+export FSYNC_ADMIN_OIDC_CLIENT_ID=operator-client-id
+export FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE=/run/secrets/operator-client
+export FSYNC_ADMIN_OIDC_GROUPS='["sync-operators"]'
+```
+
+Use [OIDC Data Preview](https://pocket-id.org/docs/guides/clients) to check the signed ID token. The [groups scope](https://pocket-id.org/docs/guides/scopes-and-claims) should include the exact case-sensitive group names. A user who declines that scope cannot obtain group-based access. You can instead set `FSYNC_ADMIN_OIDC_SUBJECTS` to the specific operator subject IDs for this client. Confirm that an ordinary user is denied. Only after testing the recovery path, set `FSYNC_ADMIN_DISABLE_KEY=true` to disable key login and `FSYNC_LOCAL_LOGIN=false` to require the provider for Drive.
+
 ## Connect a provider
 
 1. Register a web client for the **authorization code** flow. Enable PKCE with S256, the `openid` and `email` scopes, and signed ID tokens. Register the exact redirect URI `https://drive.example.org/drive/oidc/callback`, replacing the origin with your own. Allow query response mode. Do not register a wildcard redirect.

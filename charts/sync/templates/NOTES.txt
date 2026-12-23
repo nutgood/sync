@@ -8,9 +8,9 @@ For local access, run
   kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "sync.fullname" . }} {{ default "80" (trimPrefix ":" (regexFind ":[0-9]+$" .Values.publicUrl)) }}:{{ .Values.service.port }}
 {{ end }}
 {{ if .Values.admin.enabled }}
-Open {{ .Values.publicUrl }}/admin/ to create invitations.
+Open {{ default .Values.publicUrl .Values.admin.publicUrl }}/admin/ to create invitations.
 {{ if .Values.admin.oidc.enabled -}}
-Use an authorized provider account and register {{ .Values.publicUrl }}/admin/oidc/callback.
+Use an authorized provider account and register {{ default .Values.publicUrl .Values.admin.publicUrl }}/admin/oidc/callback.
 {{ end -}}
 {{ if .Values.admin.keyLogin -}}
 {{ if .Values.admin.existingSecret -}}

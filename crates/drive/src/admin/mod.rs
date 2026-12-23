@@ -114,7 +114,9 @@ pub fn router(
     config: Value,
     sites: &crate::Sites,
 ) -> std::result::Result<Router, Failure> {
-    let oidc = sso::Policy::load(&state.cfg)?;
+    let mut admin_config = state.cfg.clone();
+    admin_config.public_url.clone_from(&sites.admin);
+    let oidc = sso::Policy::load(&admin_config)?;
     if key.is_none() && oidc.is_none() {
         return Ok(Router::new());
     }

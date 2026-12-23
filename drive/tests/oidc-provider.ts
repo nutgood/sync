@@ -86,7 +86,7 @@ export class Provider {
       const client=q.get("client_id") ?? "";
       const app=this.publicApps.has(client);
       const redirect=app?/^http:\/\/127\.0\.0\.1:\d+\/fsync\/oidc\/callback$/:
-        this.allowAdmin?/^http:\/\/127\.0\.0\.1:\d+\/(?:admin|drive)\/oidc\/callback$/:
+        this.allowAdmin?/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/(?:admin|drive)\/oidc\/callback$/:
         /^http:\/\/127\.0\.0\.1:\d+\/drive\/oidc\/callback$/;
       if ((!app && client!==this.id) || q.get("response_type")!=="code" || !q.get("state") || !q.get("nonce") ||
           q.get("code_challenge_method")!=="S256" || !q.get("code_challenge") || !q.get("scope")?.split(" ").includes("openid")

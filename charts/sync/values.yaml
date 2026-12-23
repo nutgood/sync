@@ -17,6 +17,8 @@ maintenance: false
 quota: 100GiB
 admin:
   enabled: true
+  # Optional private origin served through a separate, operator-only proxy.
+  publicUrl: ""
   # Empty generates one key on the private volume during first start.
   existingSecret: ""
   key: token

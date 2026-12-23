@@ -12,7 +12,7 @@ import { Provider } from "./oidc-provider";
 const bin = process.env.DRIVE_WEB_BIN;
 test.skip(!bin, "Run ./drive.sh test for the separate Drive web server");
 
-async function split(provider?: Provider) {
+async function split(provider?: Provider, privateAdmin=false) {
   const server = new Instance(["--api-only"]);
   const app = "http://127.0.0.1:" + await loopbackPort();
   const api = "http://127.0.0.1:" + await loopbackPort();
@@ -24,6 +24,8 @@ async function split(provider?: Provider) {
     DRIVE_PUBLIC_URL: app, FSYNC_PUBLIC_URL: api, FSYNC_ADMIN_TOKEN_FILE: secret,
     FSYNC_BROWSER_APPS: JSON.stringify([{ origin: notes, clientId: "notes-web" }]),
   };
+  const admin=privateAdmin?api.replace("127.0.0.1","localhost"):api;
+  if (privateAdmin) server.environment.FSYNC_ADMIN_PUBLIC_URL=admin;
   server.origin = api;
   let child: ChildProcess | undefined;
   const stop = async () => {
@@ -60,7 +62,7 @@ async function split(provider?: Provider) {
     }
     await server.start(true, resolve("dist-admin"));
     await start();
-    return { server, api, app, key, notes, stop, start, cleanup };
+    return { server, api, app, key, notes, stop, start, admin, cleanup };
   } catch (err) { await cleanup(); throw err; }
 }
 
@@ -183,5 +185,35 @@ test("operator and Drive OIDC callbacks return to their own origins", async ({ p
     await expect(apps).toContainText(app + "/drive/oidc/callback");
     await apps.scrollIntoViewIfNeeded();
     await screenshot(page, "separate-admin");
+  } finally { await cleanup(); }
+});
+
+test("a private admin hostname is required for pages, assets, API access and OIDC callbacks",async({page,request})=>{
+  const provider = new Provider();
+  const { api, admin, app, key, cleanup } = await split(provider,true);
+  try {
+    for (const path of ["/admin", "/admin/", "/admin/oidc/callback", "/admin/api/config", "/admin/api/users"]) {
+      expect((await request.get(api + path)).status()).toBe(403);
+    }
+    const body=await (await request.get(admin + "/admin/")).text();
+    const asset=body.match(/src="(\/admin\/assets\/[^"]+\.js)"/)?.[1];
+    expect(!!asset).toBe(true);
+    expect((await request.get(api+asset)).status()).toBe(403);
+    expect((await request.get(admin+asset)).status()).toBe(200);
+    expect((await request.get(admin + "/v1/identity/config")).status()).toBe(403);
+    const headers={Authorization:"Bearer "+key};
+    expect((await request.post(api + "/admin/api/login",{headers})).status()).toBe(403);
+    expect((await request.post(admin + "/admin/api/login",{headers:{...headers,Origin:api}})).status()).toBe(403);
+    expect((await request.post(admin + "/admin/api/login",{headers:{...headers,Origin:app}})).status()).toBe(403);
+    await page.goto(admin);
+    await expect(page).toHaveURL(admin+"/admin/");
+    await button(page,"Continue with Northwind").click();
+    await expect(heading(page,"Overview")).toBeVisible();
+    expect(provider.lastAuthorization!.get("redirect_uri")).toBe(admin + "/admin/oidc/callback");
+    const exchanges=provider.exchanges;
+    await page.reload();
+    await expect(heading(page,"Overview")).toBeVisible();
+    expect(provider.exchanges).toBe(exchanges);
+    await expect(page.getByRole("link",{name:"Open Drive"})).toHaveAttribute("href",app);
   } finally { await cleanup(); }
 });
