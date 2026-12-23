@@ -3,6 +3,8 @@ import { prepare, claim, discard, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
 import { TransferMeter } from "./transfers";
 import { upload } from "./model";
+import { drafts } from "./office/drafts";
+import { extension, maxFile } from "./office/formats";
 import { Scans } from "./scan";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
@@ -482,11 +484,20 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       }
       return command(request);
     }
+    case "latestDraft": case "stageDraft": case "discardDraft": case "drafts":
+      return drafts(store(),request,blob);
+    case "publishPreview":
+      if(!blob?.size || blob.size>(request.part==="cover" ? 192*1024 : 32*1024*1024)) throw Error("The preview is too large.");
+      return command(request,blob);
     case "uploadBatch": {
       const {files,destination,replace}=request;
+      const office:{space:string;node:string}[]=[];
       const errors=await upload(async(op,fields,file)=>{
         if (closing) throw new Error("Drive is locked.");
         const result=await handle(client,{id:0,request:{op,...fields} as RequestData,blob:file});
+        if (op==="upload" && file && file.size<=maxFile && "name" in fields && extension(fields)) {
+          office.push({space:fields.space,node:result});
+        }
         if (op!=="list") event({type:"changed"});
         return result;
       },destination,files,(file,index)=>{
@@ -495,9 +506,10 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         staging();
       },replace);
       if (client.closed && errors.length) event({type:"alert",message:errors.join("\n")});
-      return errors;
+      return {errors,office};
     }
-    case "upload": case "putBlob": {
+    case "saveOffice": case "upload": case "putBlob": {
+      if (request.op==="saveOffice" && (!blob?.size || blob.size>maxFile)) throw Error("Office files must fit within 64 MiB.");
       if (!blob) throw new Error("Choose a file to upload.");
       // WebKit may expose IndexedDB without StorageManager in workers.
       // Quota preflight is advisory. The durable write still checks errors.
@@ -509,7 +521,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       try { return await command(request, blob); }
       finally { scans.close(); connections.stopScanners(); meter.preparing(false); }
     }
-    case "read": case "getBlob": case "exportPending": {
+    case "read": case "readPreview": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
       if (request.op === "read" && request.downloadSize) {
@@ -534,6 +546,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         const result = await command(target, download, cancelled);
         signal?.throwIfAborted();
         await writer?.close();
+        if (request.op==="readPreview" && !result) return null;
         const body = new Blob(download.chunks);
         if (request.op !== "exportPending") return body;
         let offset = 0;
@@ -562,10 +575,12 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
 const lanes = {
   downloads:Promise.resolve(), exports:Promise.resolve(), previews:Promise.resolve(),
   thumbnails:Promise.resolve(), pages:Promise.resolve(), writes:Promise.resolve(),
-  presence:Promise.resolve(),
+  presence:Promise.resolve(), drafts:Promise.resolve(),
 };
 function lane({request, preview}: Packet) {
   switch (request.op) {
+    case "latestDraft": case "stageDraft": case "discardDraft": case "drafts": return "drafts";
+    case "readPreview": return preview ?? "previews";
     case "read": case "getBlob": return preview ?? "downloads";
     case "exportPending": return "exports";
     // Serialize leaves after shows, separately from uploads and durable writes.
@@ -582,7 +597,7 @@ function lane({request, preview}: Packet) {
 // Local outbox changes must reach other tabs even while the server is
 // unreachable. A later network acknowledgement may update the same row.
 const changes = new Set<RequestData["op"]>([
-  "mkdir","upload","relocate","star","trash","pin","restore","cancel","retry","accept",
+  "saveOffice","publishPreview","mkdir","upload","relocate","star","trash","pin","restore","cancel","retry","accept",
   "editDocument","createDocument","restoreDocument","tagDocument","complete","setRole",
   "removeLink","removeMember","grantService","runService","removeService","revokeService",
 ]);
@@ -596,7 +611,7 @@ connections.listen(ready,(client,data) => {
   if (batch) { queued++; staging(); }
   // A tab can disappear during a stream. Release its read lane even when
   // a picker-backed destination is no longer consuming data.
-  const reading = data.preview || data.request.op==="read" || data.request.op==="getBlob";
+  const reading = data.preview || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="getBlob";
   const controller = reading ? new AbortController() : undefined;
   if (controller) previews.set(data.id,controller);
   const run = async () => {

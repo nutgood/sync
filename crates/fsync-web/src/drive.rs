@@ -20,6 +20,7 @@ mod document;
 mod files;
 mod machine;
 mod pins;
+mod previews;
 mod sharing;
 mod sql;
 mod views;
@@ -171,7 +172,7 @@ impl Drive {
             .map_err(|_| js_sys::Error::new("Invalid drive command."))?;
         let link_poll =
             matches!(command, Command::Sync) && matches!(self.session, Session::Link(_));
-        let preview = matches!(command, Command::Read { .. });
+        let preview = matches!(command, Command::Read { .. } | Command::ReadPreview { .. });
         let work = self.dispatch(command, transfer);
         let result = if preview && let Some(cancelled) = cancelled {
             self.host
@@ -436,6 +437,24 @@ enum Command {
         media: Option<String>,
         modified: Option<u64>,
         replace: Option<(NodeId, VersionId)>,
+    },
+    SaveOffice {
+        space: SpaceId,
+        node: NodeId,
+        version: VersionId,
+        media: String,
+    },
+    ReadPreview {
+        space: SpaceId,
+        node: NodeId,
+        version: VersionId,
+        part: previews::Part,
+    },
+    PublishPreview {
+        space: SpaceId,
+        node: NodeId,
+        version: VersionId,
+        part: previews::Part,
     },
     Read {
         space: SpaceId,
@@ -858,6 +877,45 @@ impl Drive {
                     .create_file(&name, data, opts)
                     .await?;
                 return Ok(json!(target.id()));
+            }
+            SaveOffice {
+                space,
+                node,
+                version,
+                media,
+            } => {
+                let data =
+                    fsync_client::PutSource::Scanned(Box::new(crate::host::Upload(transfer, 0)));
+                let opts = fsync_client::PutOptions {
+                    media_type: Some(media),
+                    ..Default::default()
+                };
+                let id = self
+                    .node(space, node)
+                    .await?
+                    .write_if_current(version, data, opts)
+                    .await?;
+                return Ok(json!(id));
+            }
+            ReadPreview {
+                space,
+                node,
+                version,
+                part,
+            } => {
+                return self
+                    .preview(space, node, version, part, false, transfer)
+                    .await;
+            }
+            PublishPreview {
+                space,
+                node,
+                version,
+                part,
+            } => {
+                return self
+                    .preview(space, node, version, part, true, transfer)
+                    .await;
             }
             Read {
                 space,

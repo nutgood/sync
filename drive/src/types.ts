@@ -153,6 +153,9 @@ export interface RawBlob { name: string; id: Id; bytes: number; media: string }
 
 type Target = { space: Id; node: Id };
 type InSpace = { space: Id };
+type Versioned = Target & {version:Id};
+type Preview = Versioned & {part:"pdf"|"cover"};
+export type Draft = Versioned & {name:string; revision:string; time:number; media:string};
 type WithInvite = { space: Id; invite: Id };
 type None = Record<never, never>;
 export type OidcGrant = {
@@ -225,7 +228,14 @@ export type CallMap = {
   tagDocument: [Target & { name: string }, DocumentState];
   restoreDocument: [Target & { name: string }, DocumentState];
   docPresence: [Target & { update: CursorUpdate }, Participant[]];
-  uploadBatch: [{destination:Folder;files:import("./model").UploadFile[];replace?:Item},string[]];
+  uploadBatch: [{destination:Folder;files:import("./model").UploadFile[];replace?:Item},{errors:string[];office:Target[]}];
+  readPreview: [Preview, Blob|null];
+  publishPreview: [Preview, boolean];
+  saveOffice: [Versioned & {media:string}, Id];
+  latestDraft: [Target, {meta:Draft; blob:Blob}|null];
+  stageDraft: [Versioned & {name:string; media:string; previous?:string}, Draft];
+  discardDraft: [Target & {revision:string}, void];
+  drafts: [None, Draft[]];
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
   read: [Target & { version?: Id; downloadSize?: number }, Blob];
   relocate: [Target & { parent: Id; name: string }, void];

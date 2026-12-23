@@ -210,7 +210,7 @@
         if ("error" in result) throw result.error;
         const batchFiles = result.files;
         if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
-        const errors = await bridge.call("uploadBatch",{
+        const {errors} = await bridge.call("uploadBatch",{
           destination,files:batchFiles,replace:update,
         });
         if (errors.length) skipped = [...skipped,...errors];

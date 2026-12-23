@@ -1,15 +1,15 @@
 import { syncOrigin } from "./endpoint";
 
 // The Rust host uses lowercase hex(table byte || key). A hex range has exactly
-// the same order as its byte range. All values are sealed. Two tables also have
-// user-controlled names in their keys, so keep their sorted keys in memory only.
+// the same order as its byte range. All values are sealed. Keep the keys
+// for private tables in memory only. Non-hex prefixes are Drive-only.
 type Bytes = Uint8Array<ArrayBuffer>;
 type Edit = ["put", string, Bytes] | ["delete", string] | ["range", string, string];
 type Mutation = [string | IDBKeyRange, Bytes?];
 
 const text = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const privateTables = ["0f", "13"]; // SPACE_NAME and TREE_OVERLAY, client/store/mod.rs
+const privateTables = ["0f", "13", "om", "od"]; // SPACE_NAME, TREE_OVERLAY, draft index and body
 const privateKey = (key: string) => privateTables.includes(key.slice(0, 2));
 
 function hex(bytes: Bytes) {
