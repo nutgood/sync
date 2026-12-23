@@ -318,8 +318,16 @@ async fn start(
     let ip = client_ip(&server, &parts.headers, &parts.extensions);
     id.limiter.sweep_idle();
     id.limiter
+        .requests(&server)
         .check(&format!("oidc:{ip}"), Rate::per(30., 60., 30.))
-        .map_err(|_| LIMITED)?;
+        .await
+        .map_err(|err| {
+            if err.status() == StatusCode::TOO_MANY_REQUESTS {
+                LIMITED
+            } else {
+                UNAVAILABLE
+            }
+        })?;
     let invitation = if let Some(code) = input.invite {
         if !valid_token(&code) {
             return Err(INVITE);

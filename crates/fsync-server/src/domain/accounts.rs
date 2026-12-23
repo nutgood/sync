@@ -620,10 +620,13 @@ pub async fn enrollment_create(
     id: VerifiedIdentity,
     req: EnrollmentCreateRequest,
 ) -> ApiResult<EnrollmentCreateResponse> {
-    state.rate.check(
-        &format!("enroll:{}|{}", id.issuer, id.subject),
-        crate::ratelimit::enrollment_rate(),
-    )?;
+    state
+        .limits()
+        .check(
+            &format!("enroll:{}|{}", id.issuer, id.subject),
+            crate::ratelimit::enrollment_rate(),
+        )
+        .await?;
     if KemPublicKey::from_bytes(&req.dkem_public.0).is_err()
         || SigPublicKey::from_bytes(&req.dsig_public.0).is_err()
     {
@@ -802,10 +805,13 @@ pub async fn recovery_blob(state: &AppState, id: &VerifiedIdentity) -> ApiResult
     let id2 = id.clone();
     let (account, row) = run_read(state.meta.clone(), move |tx| bound_active(tx, &id2)).await?;
     let _ = st;
-    state.rate.check(
-        &format!("mb:{}", hex::encode(account)),
-        crate::ratelimit::master_blob_rate(),
-    )?;
+    state
+        .limits()
+        .check(
+            &format!("mb:{}", hex::encode(account)),
+            crate::ratelimit::master_blob_rate(),
+        )
+        .await?;
     let now = state.now_ms();
     let mut effects = vec![Effect::notify(
         account,
@@ -856,10 +862,13 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
     let st = state.clone();
     let id2 = id.clone();
     let (account, _) = run_read(state.meta.clone(), move |tx| bound_active(tx, &id2)).await?;
-    state.rate.check(
-        &format!("reset:{}", hex::encode(account)),
-        crate::ratelimit::reset_rate(),
-    )?;
+    state
+        .limits()
+        .check(
+            &format!("reset:{}", hex::encode(account)),
+            crate::ratelimit::reset_rate(),
+        )
+        .await?;
     let id2 = id.clone();
     let (requested, effective, started, email) = run_write(state.meta.clone(), move |tx| {
         let now = st.now_ms();

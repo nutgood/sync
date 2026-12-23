@@ -499,7 +499,7 @@ impl Conn {
             }
             "PONG" => Flow::Continue,
             "APPEND" => {
-                if let Err(e) = self.charge() {
+                if let Err(e) = self.charge().await {
                     self.send(reject(id, e)).await;
                     return Flow::Continue;
                 }
@@ -519,7 +519,7 @@ impl Conn {
                 Flow::Continue
             }
             "KEYRING_APPEND" => {
-                if let Err(e) = self.charge() {
+                if let Err(e) = self.charge().await {
                     self.send(reject(id, e)).await;
                     return Flow::Continue;
                 }
@@ -545,7 +545,7 @@ impl Conn {
                 };
                 match m.frame {
                     Frame::Subscribe(s) => {
-                        if let Err(e) = self.charge() {
+                        if let Err(e) = self.charge().await {
                             self.send(reject(id, e)).await;
                             return Flow::Continue;
                         }
@@ -579,11 +579,14 @@ impl Conn {
     }
 
     /// The per-account bucket of realtime requests (S-7.12).
-    fn charge(&self) -> ApiResult<()> {
-        self.st.rate.check(
-            &format!("a:{}", hex::encode(self.session.account_id)),
-            self.st.rate.account_rate(),
-        )
+    async fn charge(&self) -> ApiResult<()> {
+        self.st
+            .limits()
+            .check(
+                &format!("a:{}", hex::encode(self.session.account_id)),
+                self.st.rate.account_rate(),
+            )
+            .await
     }
 
     /// APPEND: exactly `POST .../log` (S-11.4).

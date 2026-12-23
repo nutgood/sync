@@ -66,6 +66,23 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
       expect((await summary(session)).status()).toBe(401);
     });
 
+    await test.step("restarts and a load balancer cannot multiply the operator sign-in budget", async () => {
+      // One successful key login used one of ten tokens. Race both nodes
+      // before a token can refill and verify the shared limit on each.
+      replicas.target = undefined;
+      const attempt = () => request.post(admin + "/login", { headers: auth(randomBytes(32).toString("hex")) });
+      const results = await Promise.all(Array.from({ length: 16 }, attempt));
+      expect(results.map(r => r.status()).sort()).toEqual([
+        ...Array(9).fill(401), ...Array(7).fill(429),
+      ]);
+      await replicas.stop(1);
+      await replicas.resume(1);
+      for (const i of [0, 1]) {
+        replicas.target = i;
+        expect((await attempt()).status()).toBe(429);
+      }
+    });
+
     await test.step("Drive alternates every request, including a real provider exchange and file writes", async () => {
       replicas.target = undefined;
       await page.goto(site);

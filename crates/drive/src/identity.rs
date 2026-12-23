@@ -220,11 +220,22 @@ async fn login(
     let ip = client_ip(&server, &parts.headers, &parts.extensions);
     id.limiter.sweep_idle();
     id.limiter
+        .requests(&server)
         .check_many(&[
             (&format!("ip:{ip}"), Rate::per(30., 60., 30.)),
             (&format!("user:{}", req.username), Rate::per(10., 60., 10.)),
         ])
-        .map_err(|_| LIMITED)?;
+        .await
+        .map_err(|err| {
+            if err.status() == StatusCode::TOO_MANY_REQUESTS {
+                LIMITED
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Local sign-in is unavailable.",
+                )
+            }
+        })?;
     let access = authenticate_as(&id, req, server.now_ms(), &client.0).await?;
     Ok(Json(json!({"token": access, "lifetime": TOKEN_MS})))
 }

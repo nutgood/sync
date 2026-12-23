@@ -281,7 +281,7 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
             break;
         }
     }
-    state.rate.sweep_idle();
+    total += state.limits().sweep().await?;
     state.hub.sweep();
     Ok(total)
 }

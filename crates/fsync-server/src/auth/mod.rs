@@ -237,15 +237,21 @@ pub async fn authenticate_session_headers(
 ) -> ApiResult<PendingSession> {
     match session_from_headers(state, parts).await {
         Ok(p) => {
-            state.rate.check(
-                &format!("a:{}", hex::encode(p.ctx.account_id)),
-                state.rate.account_rate(),
-            )?;
+            state
+                .limits()
+                .check(
+                    &format!("a:{}", hex::encode(p.ctx.account_id)),
+                    state.rate.account_rate(),
+                )
+                .await?;
             Ok(p)
         }
         Err(e) => {
             let ip = client_ip(state, &parts.headers, &parts.extensions);
-            state.rate.check(&format!("p:{ip}"), state.rate.ip_rate())?;
+            state
+                .limits()
+                .check(&format!("p:{ip}"), state.rate.ip_rate())
+                .await?;
             Err(e)
         }
     }
@@ -284,10 +290,13 @@ pub async fn lookup_link(
 pub async fn authenticate_link(state: &AppState, bearer: &str, ip: IpAddr) -> ApiResult<Principal> {
     match lookup_link(state, bearer).await? {
         Some((space_id, link_id, token_hash)) => {
-            state.rate.check(
-                &format!("l:{}", hex::encode(token_hash)),
-                state.rate.ip_rate(),
-            )?;
+            state
+                .limits()
+                .check(
+                    &format!("l:{}", hex::encode(token_hash)),
+                    state.rate.ip_rate(),
+                )
+                .await?;
             Ok(Principal::Link {
                 ip,
                 space_id,
@@ -296,7 +305,10 @@ pub async fn authenticate_link(state: &AppState, bearer: &str, ip: IpAddr) -> Ap
             })
         }
         None => {
-            state.rate.check(&format!("p:{ip}"), state.rate.ip_rate())?;
+            state
+                .limits()
+                .check(&format!("p:{ip}"), state.rate.ip_rate())
+                .await?;
             Err(ApiError::unauthorized())
         }
     }
@@ -460,7 +472,10 @@ impl axum::extract::FromRequestParts<AppState> for PublicIp {
             auth_scheme(&parts.headers),
             AuthScheme::Session(_) | AuthScheme::Link(_)
         ) {
-            state.rate.check(&format!("p:{ip}"), state.rate.ip_rate())?;
+            state
+                .limits()
+                .check(&format!("p:{ip}"), state.rate.ip_rate())
+                .await?;
         }
         Ok(PublicIp(ip))
     }

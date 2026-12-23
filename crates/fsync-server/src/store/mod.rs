@@ -362,6 +362,12 @@ pub enum StoreStats {
 
 /// A transactional ordered key-value store (spec 3.1, server.md S-3.1).
 pub trait MetaStore: Send + Sync + 'static {
+    /// Shared coordination needs the same PostgreSQL pool as the protocol store.
+    /// Hosts without this capability cannot opt in to clustering.
+    fn postgres(&self) -> Option<&PostgresStore> {
+        None
+    }
+
     /// Best-effort diagnostics for authenticated operators on a blocking thread.
     fn stats(&self) -> Result<Option<StoreStats>, StoreError> {
         Ok(None)

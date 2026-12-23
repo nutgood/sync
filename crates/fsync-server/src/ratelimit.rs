@@ -1,9 +1,9 @@
-//! In-memory token buckets (server.md S-7.12).
+//! Per-process or PostgreSQL-backed token buckets (server.md S-7.12).
 //!
 //! Buckets are keyed by principal: the account for Session calls (`a:<hex>`), the link
 //! token hash for Link calls (`l:<hex>`), the client IP otherwise (`p:<ip>`), plus the
-//! per-call buckets of the S-7.12 table. Time comes from the server [`Clock`], so tests
-//! that move the clock also refill buckets. Exceeding a bucket is `rate_limited` with
+//! per-call buckets of the S-7.12 table. Local time comes from the server [`Clock`],
+//! cluster time from the PostgreSQL primary. Exceeding a bucket is `rate_limited` with
 //! `retry_after = ceil(seconds until one token)`.
 
 use std::collections::HashMap;
@@ -14,6 +14,8 @@ use fsync_proto::ErrorCode;
 use crate::clock::{Clock, Ms};
 use crate::config::RateLimitConfig;
 use crate::error::ApiError;
+use crate::state::AppState;
+use crate::store::{MetaStore, PostgresStore, StoreError};
 
 /// A refill rate and a burst size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +114,15 @@ impl RateLimiter {
         }
     }
 
+    /// All HTTP and authenticated realtime requests use the deployment's
+    /// shared quota. A LIVE allowance belongs to just one socket and stays local.
+    pub fn requests<'a>(&'a self, state: &'a AppState) -> Requests<'a> {
+        Requests {
+            local: self,
+            cluster: state.cfg.cluster.then_some(&state.meta),
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -207,6 +218,86 @@ impl RateLimiter {
         });
         before - g.len()
     }
+}
+
+pub struct Requests<'a> {
+    local: &'a RateLimiter,
+    cluster: Option<&'a Arc<dyn MetaStore>>,
+}
+
+impl AppState {
+    pub fn limits(&self) -> Requests<'_> {
+        self.rate.requests(self)
+    }
+}
+
+impl Requests<'_> {
+    pub async fn check(&self, key: &str, rate: Rate) -> Result<(), ApiError> {
+        self.check_many(&[(key, rate)]).await
+    }
+
+    pub async fn check_many(&self, buckets: &[(&str, Rate)]) -> Result<(), ApiError> {
+        self.charge(buckets, 1.).await
+    }
+
+    pub async fn check_cost(&self, key: &str, rate: Rate, cost: f64) -> Result<(), ApiError> {
+        self.charge(&[(key, rate)], cost.min(rate.burst).max(0.))
+            .await
+    }
+
+    async fn charge(&self, buckets: &[(&str, Rate)], cost: f64) -> Result<(), ApiError> {
+        if !self.local.enabled || cost <= 0. || buckets.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.cluster else {
+            return self.local.check_many_cost(buckets, cost);
+        };
+        let mut keys: Vec<_> = buckets
+            .iter()
+            .map(|(k, rate)| (*blake3::hash(k.as_bytes()).as_bytes(), *rate))
+            .collect();
+        let wait = shared(store.clone(), move |pg| pg.charge(&mut keys, cost)).await?;
+        if wait == 0 {
+            Ok(())
+        } else {
+            Err(ApiError::new(ErrorCode::RateLimited).retry_after(wait))
+        }
+    }
+
+    pub(crate) async fn sweep(&self) -> Result<u64, ApiError> {
+        self.local.sweep_idle();
+        let Some(store) = self.cluster else {
+            return Ok(0);
+        };
+        let mut total = 0;
+        loop {
+            let n = shared(store.clone(), PostgresStore::sweep_limits).await?;
+            total += n;
+            if n == 0 {
+                return Ok(total);
+            }
+        }
+    }
+}
+
+async fn shared(
+    store: Arc<dyn MetaStore>,
+    f: impl FnOnce(&PostgresStore) -> Result<u64, StoreError> + Send + 'static,
+) -> Result<u64, ApiError> {
+    // No process-local fallback on a database error. Never translate a
+    // coordination failure into an incorrect "too many requests" response.
+    tokio::task::spawn_blocking(move || {
+        let pg = store.postgres().ok_or_else(|| {
+            StoreError::Backend("cluster coordination requires a PostgreSQL pool".into())
+        })?;
+        f(pg)
+    })
+    .await
+    .map_err(|_| ApiError::unavailable())?
+    .map_err(|err| {
+        tracing::warn!("shared request limit unavailable: {err}");
+        ApiError::unavailable()
+    })
 }
 
 #[cfg(test)]

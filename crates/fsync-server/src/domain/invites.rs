@@ -147,10 +147,13 @@ pub async fn send(
     })
     .await?;
     let key = format!("inv:{}", hex::encode(invite));
-    state.rate.check_many(&[
-        (&format!("{key}:m"), invite_minute_rate()),
-        (&format!("{key}:d"), invite_day_rate()),
-    ])?;
+    state
+        .limits()
+        .check_many(&[
+            (&format!("{key}:m"), invite_minute_rate()),
+            (&format!("{key}:d"), invite_day_rate()),
+        ])
+        .await?;
     let effects = run_write(state.meta.clone(), move |tx| {
         let now = st.now_ms();
         let (mut row, sp) = check_send(&st, tx, &p, space, invite, now)?;

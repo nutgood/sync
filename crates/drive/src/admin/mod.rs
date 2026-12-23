@@ -165,13 +165,18 @@ fn bearer(headers: &HeaderMap) -> Result<&str> {
         .ok_or(UNAUTHORIZED)
 }
 
-fn throttle(admin: &Admin, parts: &Parts, method: &str) -> Result<()> {
+async fn throttle(admin: &Admin, parts: &Parts, method: &str) -> Result<()> {
     let ip = client_ip(&admin.state, &parts.headers, &parts.extensions);
     admin.limiter.sweep_idle();
     admin
         .limiter
-        .check_many(&[(&format!("admin:{method}:{ip}"), Rate::per(10., 60., 10.))])
-        .map_err(|_| {
+        .requests(&admin.state)
+        .check(&format!("admin:{method}:{ip}"), Rate::per(10., 60., 10.))
+        .await
+        .map_err(|err| {
+            if err.status() != StatusCode::TOO_MANY_REQUESTS {
+                return UNAVAILABLE;
+            }
             Problem(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many attempts. Try again in a minute.",
@@ -180,7 +185,7 @@ fn throttle(admin: &Admin, parts: &Parts, method: &str) -> Result<()> {
 }
 
 async fn login(State(admin): State<Service>, parts: Parts) -> Reply {
-    throttle(&admin, &parts, "key")?;
+    throttle(&admin, &parts, "key").await?;
     let candidate = blake3::hash(bearer(&parts.headers)?.as_bytes());
     if Some(candidate) != admin.key {
         return Err(Problem(

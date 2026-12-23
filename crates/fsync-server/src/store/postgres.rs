@@ -2,6 +2,8 @@
 //!
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
+mod limits;
+
 use super::{
     CounterRows, Dir, KeyRange, MetaStore, ReadFn, ReadTx, Rows, StoreError, Table, TableKind,
     WriteFn, WriteTx, check_limit, require_kind,
@@ -235,6 +237,11 @@ const SCHEMA: &str = "
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
+    CREATE TABLE IF NOT EXISTS fsync_rate (
+      k bytea PRIMARY KEY, tokens double precision NOT NULL, at_ms bigint NOT NULL,
+      sweep_hour bigint NOT NULL
+    ) WITH (fillfactor=75);
+    CREATE INDEX IF NOT EXISTS fsync_rate_expiry ON fsync_rate (sweep_hour);
     CREATE TABLE IF NOT EXISTS fsync_counter (
       t smallint NOT NULL, k bytea NOT NULL, n bigint NOT NULL, PRIMARY KEY (t,k)
     );";
@@ -321,6 +328,10 @@ impl Drop for PostgresStore {
 }
 
 impl MetaStore for PostgresStore {
+    fn postgres(&self) -> Option<&Self> {
+        Some(self)
+    }
+
     fn stats(&self) -> Result<Option<super::StoreStats>> {
         // Sample the live connection before setting a read-only transaction.
         // A read-only transaction would hide a writable primary.

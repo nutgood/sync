@@ -129,7 +129,11 @@ async fn ip_rate_limit(State(state): State<AppState>, req: Request, next: Next) 
         AuthScheme::None | AuthScheme::Other
     ) {
         let ip = client_ip(&state, req.headers(), req.extensions());
-        if let Err(e) = state.rate.check(&format!("p:{ip}"), state.rate.ip_rate()) {
+        if let Err(e) = state
+            .limits()
+            .check(&format!("p:{ip}"), state.rate.ip_rate())
+            .await
+        {
             return e.into_response();
         }
     }

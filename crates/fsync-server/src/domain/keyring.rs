@@ -2016,11 +2016,14 @@ async fn run_locked(
     // authentication; one more per 32 entries or batches, capped at the burst).
     let extra = (req.entries.len() + req.batches.len()) / ENTRIES_PER_TOKEN;
     if extra > 0 {
-        state.rate.check_cost(
-            &format!("a:{}", hex::encode(session.account_id)),
-            state.rate.account_rate(),
-            extra as f64,
-        )?;
+        state
+            .limits()
+            .check_cost(
+                &format!("a:{}", hex::encode(session.account_id)),
+                state.rate.account_rate(),
+                extra as f64,
+            )
+            .await?;
     }
     let req = Arc::new(req);
     // DOS-2: every check that needs no write (chaining, authorization, signatures, K1-K9)

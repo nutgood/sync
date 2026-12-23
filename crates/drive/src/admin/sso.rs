@@ -183,7 +183,7 @@ pub(super) async fn start(
     Json(_): Json<Start>,
 ) -> Reply {
     let policy = admin.oidc.as_ref().ok_or(MISSING)?;
-    throttle(&admin, &parts, "oidc")?;
+    throttle(&admin, &parts, "oidc").await?;
     policy
         .provider
         .begin(&admin.state, None, true, policy.scope.as_deref())
