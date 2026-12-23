@@ -3,6 +3,8 @@
 //! batch in memory independently of PostgreSQL and verify it on a fresh API.
 
 mod common;
+#[path = "failover/files.rs"]
+mod files;
 #[path = "support/load.rs"]
 mod load;
 mod storage_util;

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Promote an isolated synchronous PostgreSQL standby under signed API load.
+"""Exercise promotion or a stalled standby on an isolated synchronous pair.
 
-Requires a local Docker engine, Python 3.10+, boto3 and the Rust test toolchain.
+Requires a local Docker engine, Python 3.10+ and the Rust test toolchain.
+Install boto3 for the object storage promotion drill.
 Uses only its own randomly named containers and network. Does not accept an
 existing endpoint. Ports are bound to loopback and secrets are temporary.
 """
@@ -20,9 +21,6 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-
-import boto3
-from botocore.config import Config
 
 POSTGRES = "postgres:19"
 OBJECTS = "rustfs/rustfs:1.1.0"
@@ -127,7 +125,50 @@ def test_binary():
     )
 
 
-def provision(tmp, cleanup, partitions):
+def provision_s3(tmp, container):
+    import boto3
+    from botocore.config import Config
+
+    access, secret = secrets.token_hex(22), secrets.token_hex(22)
+    (tmp / "s3.env").write_text(
+        f"RUSTFS_ACCESS_KEY={access}\nRUSTFS_SECRET_KEY={secret}\n"
+        "RUSTFS_CONSOLE_ENABLE=false\nRUSTFS_VOLUMES=/data\nRUSTFS_OBS_LOGGER_LEVEL=error\n"
+    )
+    (tmp / "access").write_text(access)
+    (tmp / "secret").write_text(secret)
+    _, s3_port = container("objects", 9000, "s3.env", OBJECTS)
+    endpoint = f"http://127.0.0.1:{s3_port}"
+
+    def healthy():
+        try:
+            with urllib.request.urlopen(endpoint + "/health", timeout=2) as response:
+                return response.status == 200
+        except OSError:
+            return False
+
+    wait_for("object storage", healthy)
+    s3 = boto3.client(
+        "s3",
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
+        endpoint_url=endpoint,
+        region_name="us-east-1",
+        config=Config(s3={"addressing_style": "path"}, proxies={}),
+    )
+    s3.create_bucket(Bucket="drill-test")
+
+    return {
+        "FSYNC_TEST_S3_ENDPOINT": endpoint,
+        "FSYNC_TEST_S3_BUCKET": "drill-test",
+        "FSYNC_TEST_S3_PREFIX": "testing",
+        "FSYNC_TEST_S3_REGION": "us-east-1",
+        "FSYNC_TEST_S3_ACCESS_KEY_ID_FILE": str(tmp / "access"),
+        "FSYNC_TEST_S3_SECRET_ACCESS_KEY_FILE": str(tmp / "secret"),
+        "FSYNC_TEST_S3_ALLOW_HTTP": "true",
+    }
+
+
+def provision(tmp, cleanup, partitions, files):
     network = "sync-drill-" + secrets.token_hex(7)
     docker("network", "create", network)
     cleanup.callback(docker, "network", "rm", network)
@@ -154,18 +195,11 @@ def provision(tmp, cleanup, partitions):
         assert bound.startswith("127.0.0.1:")
         return node, int(bound.split(":")[1])
 
-    password, access, secret = (secrets.token_hex(22) for _ in range(3))
+    password = secrets.token_hex(22)
     (tmp / "pg.env").write_text(
         f"POSTGRES_PASSWORD={password}\nPGPASSWORD={password}\n"
     )
-    (tmp / "s3.env").write_text(
-        f"RUSTFS_ACCESS_KEY={access}\nRUSTFS_SECRET_KEY={secret}\n"
-        "RUSTFS_CONSOLE_ENABLE=false\nRUSTFS_VOLUMES=/data\nRUSTFS_OBS_LOGGER_LEVEL=error\n"
-    )
-    (tmp / "access").write_text(access)
-    (tmp / "secret").write_text(secret)
-    _, s3_port = container("objects", 9000, "s3.env", OBJECTS)
-    endpoint = f"http://127.0.0.1:{s3_port}"
+    storage = {} if files else provision_s3(tmp, container)
 
     locks = max(128, 4 * partitions + 32)
     primary, old = container(
@@ -225,24 +259,6 @@ def provision(tmp, cleanup, partitions):
     assert sql(primary, "show synchronous_commit") == "on"
     assert sql(standby, "select pg_is_in_recovery()") == "t"
 
-    def healthy():
-        try:
-            with urllib.request.urlopen(endpoint + "/health", timeout=2) as response:
-                return response.status == 200
-        except OSError:
-            return False
-
-    wait_for("object storage", healthy)
-    s3 = boto3.client(
-        "s3",
-        aws_access_key_id=access,
-        aws_secret_access_key=secret,
-        endpoint_url=endpoint,
-        region_name="us-east-1",
-        config=Config(s3={"addressing_style": "path"}, proxies={}),
-    )
-    s3.create_bucket(Bucket="drill-test")
-
     proxy = cleanup.enter_context(Endpoint(old))
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     cleanup.callback(proxy.shutdown)
@@ -256,15 +272,39 @@ def provision(tmp, cleanup, partitions):
         FSYNC_TEST_FAILOVER_DIR=str(tmp),
         FSYNC_TEST_DATABASE_URL_FILE=str(uri),
         FSYNC_TEST_DATABASE_PARTITIONS=str(partitions),
-        FSYNC_TEST_S3_ENDPOINT=endpoint,
-        FSYNC_TEST_S3_BUCKET="drill-test",
-        FSYNC_TEST_S3_PREFIX="testing",
-        FSYNC_TEST_S3_REGION="us-east-1",
-        FSYNC_TEST_S3_ACCESS_KEY_ID_FILE=str(tmp / "access"),
-        FSYNC_TEST_S3_SECRET_ACCESS_KEY_FILE=str(tmp / "secret"),
-        FSYNC_TEST_S3_ALLOW_HTTP="true",
+        **storage,
     )
     return primary, standby, new, proxy, env, streaming
+
+
+def stalled_standby(tmp, primary, standby, clients, streaming):
+    def waiting():
+        if clients.poll() is not None:
+            raise RuntimeError("clients exited before timing out")
+        return (tmp / "timed-out").exists()
+
+    pending = (
+        "select count(*) from pg_stat_activity where datname='drill' "
+        "and wait_event_type='IPC' and wait_event='SyncRep'"
+    )
+    docker("pause", standby)
+    try:
+        (tmp / "paused").touch()
+        wait_for("replication wait", lambda: int(sql(primary, pending)) > 0)
+        print("File written, waiting for the client-side database deadline", flush=True)
+        wait_for("uncertain upload", waiting, 165)
+        count = int(sql(primary, pending))
+        assert count > 0
+    finally:
+        docker("unpause", standby)
+    wait_for("active standby", lambda: sql(primary, streaming) == "sync")
+    wait_for("all commits", lambda: int(sql(primary, pending)) == 0)
+    (tmp / "resumed").touch()
+    if clients.wait(timeout=45) != 0:
+        raise RuntimeError("file integrity checks failed")
+    result = json.loads((tmp / "result.json").read_text())
+    result.update(pending_commits=count)
+    return result
 
 
 def run(args):
@@ -275,7 +315,7 @@ def run(args):
     ):
         tmp = Path(directory)
         primary, standby, new, proxy, env, streaming = provision(
-            tmp, cleanup, args.partitions
+            tmp, cleanup, args.partitions, args.files
         )
         print("Starting signed clients on the synchronous pair", flush=True)
         clients = subprocess.Popen(
@@ -284,7 +324,9 @@ def run(args):
                 "--ignored",
                 "--nocapture",
                 "--exact",
-                "promotion_preserves_acknowledged_writes",
+                "files::pending_commit_keeps_file"
+                if args.files
+                else "promotion_preserves_acknowledged_writes",
             ],
             env=env,
         )
@@ -297,35 +339,43 @@ def run(args):
 
             wait_for("client traffic", writing)
             assert sql(primary, streaming) == "sync"
-            started = time.monotonic()
-            if args.stall:
-                proxy.stalled = True
-                time.sleep(0.2)
-            proxy.target = None
-            docker("kill", "--signal=KILL", primary)
-            if docker("inspect", "-f", "{{.State.Running}}", primary) != "false":
-                raise RuntimeError("former primary still running, refusing to promote")
-            docker(
-                "exec",
-                "-u",
-                "postgres",
-                standby,
-                "sh",
-                "-euc",
-                'pg_ctl promote -D "$PGDATA" -t 30 -w',
-            )
-            assert sql(standby, "select pg_is_in_recovery()") == "f"
-            proxy.target = new
-            (tmp / "promoted").touch()
-            promoted = round((time.monotonic() - started) * 1000)
-            print(f"Standby promoted in {promoted} ms including fencing", flush=True)
-            if clients.wait(timeout=125) != 0:
-                raise RuntimeError("signed client checks failed")
-            result = json.loads((tmp / "result.json").read_text())
-            assert result["verified"] == result["acknowledged"]
-            result.update(
-                promotion_ms=promoted, stall=args.stall, partitions=args.partitions
-            )
+            if args.files:
+                result = stalled_standby(tmp, primary, standby, clients, streaming)
+                result.update(partitions=args.partitions)
+            else:
+                started = time.monotonic()
+                if args.stall:
+                    proxy.stalled = True
+                    time.sleep(0.2)
+                proxy.target = None
+                docker("kill", "--signal=KILL", primary)
+                if docker("inspect", "-f", "{{.State.Running}}", primary) != "false":
+                    raise RuntimeError(
+                        "former primary still running, refusing to promote"
+                    )
+                docker(
+                    "exec",
+                    "-u",
+                    "postgres",
+                    standby,
+                    "sh",
+                    "-euc",
+                    'pg_ctl promote -D "$PGDATA" -t 30 -w',
+                )
+                assert sql(standby, "select pg_is_in_recovery()") == "f"
+                proxy.target = new
+                (tmp / "promoted").touch()
+                promoted = round((time.monotonic() - started) * 1000)
+                print(
+                    f"Standby promoted in {promoted} ms including fencing", flush=True
+                )
+                if clients.wait(timeout=125) != 0:
+                    raise RuntimeError("signed client checks failed")
+                result = json.loads((tmp / "result.json").read_text())
+                assert result["verified"] == result["acknowledged"]
+                result.update(
+                    promotion_ms=promoted, stall=args.stall, partitions=args.partitions
+                )
             if args.output:
                 with args.output.open("x") as f:
                     print(json.dumps(result), file=f)
@@ -338,7 +388,13 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--files",
+        action="store_true",
+        help="hold a file-backed upload in synchronous commit past its I/O deadline",
+    )
+    mode.add_argument(
         "--stall",
         action="store_true",
         help="keep stale TCP sockets open during promotion",

@@ -160,6 +160,14 @@ Eight signed HTTP clients alternate between two independently admitted servers. 
 - `retries_by_status` counts responses retried by the test, with zero for a two-second client timeout. The drill uses a short, fixed retry delay to measure recovery. Follow the normal retry guidance in applications.
 - Require `verified == acknowledged`, zero `acks_before_readmission`, one leader and no incorrect file bytes. Repeat on representative hardware. The disposable standby runs alone after promotion. The drill excludes standby replacement, regional loss, object service failure and backup restoration. Also test your actual routing layer and cluster manager before deployment.
 
+### Check file safety when replication stalls
+
+```sh
+python3 scripts/test-postgres-failover.py --files --output files.json
+```
+
+This variant needs no object service or Python packages. It pauses its own synchronous standby **after** a real file write and **before** publishing the chunk. The script checks for an [IPC SyncRep wait](https://www.postgresql.org/docs/19/monitoring-stats.html) on PostgreSQL. It holds the standby past the 65-second driver deadline and runs the delete worker with a previous deletion of that same chunk queued. The upload must report temporary unavailability and the 50,000-byte file must remain in place. After replication resumes the test checks the chunk inventory, registers a manifest and compares the downloaded bytes. It exercises the file backend on the local disk. Rehearse storage and network outages separately on an isolated copy of your own NFS setup.
+
 ## Decide whether to expand
 
 Repeat with a long-lived database at the anticipated key distribution and with the slowest storage tier. Track first-byte and complete transfer times, p95 and p99 request latency, throughput, retries, quota and spool rejections, session revocations, maintenance age, database and object errors, WAL and standby lag. Check the busiest account separately. An extra API server cannot fix a saturated database, disk or bucket.
