@@ -927,9 +927,16 @@ impl Conn {
             let (entries, records) = match r {
                 Ok(x) => x,
                 Err(e) => {
-                    // Not readable any more (removed, deleted, truncated): stop pushing.
-                    if *e.code() == ErrorCode::SeqTruncated {
-                        self.send(reject(0, e)).await;
+                    // After SUBSCRIBE has been acknowledged, a temporary read
+                    // failure must make the client reconnect and resume. A
+                    // silent unsubscribe would leave a live but stale socket.
+                    match e.code() {
+                        ErrorCode::NotMember | ErrorCode::KeyNotHeld | ErrorCode::NotFound => {}
+                        ErrorCode::SeqTruncated => self.send(reject(0, e)).await,
+                        ErrorCode::Unauthorized => {
+                            self.close(close::UNAUTHORIZED, "session ended").await
+                        }
+                        _ => self.close(close::GOING_AWAY, "backlog unavailable").await,
                     }
                     self.subs.remove(&space);
                     return;
@@ -986,7 +993,18 @@ impl Conn {
             let now = st.now_ms();
             let mut out = Vec::with_capacity(list.len());
             for s in &list {
-                let a = authorize_space(&st.chains, tx, &p, *s, Need::Read, now).ok();
+                let a = match authorize_space(&st.chains, tx, &p, *s, Need::Read, now) {
+                    Ok(a) => Some(a),
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            ErrorCode::NotMember | ErrorCode::KeyNotHeld | ErrorCode::NotFound
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
                 out.push((
                     *s,
                     a.map(|a| {
@@ -999,12 +1017,18 @@ impl Conn {
             Ok::<_, ApiError>(out)
         })
         .await;
-        let Ok(results) = r else {
-            // Close on a failed authorization read so subsequent queued
-            // events can never go out on a stale subscription.
-            self.close(close::GOING_AWAY, "membership unavailable")
-                .await;
-            return;
+        let results = match r {
+            Ok(results) => results,
+            Err(e) => {
+                // Never send a queued event on a stale subscription.
+                if *e.code() == ErrorCode::Unauthorized {
+                    self.close(close::UNAUTHORIZED, "session ended").await;
+                } else {
+                    self.close(close::GOING_AWAY, "membership unavailable")
+                        .await;
+                }
+                return;
+            }
         };
         for (s, res) in results {
             match res {

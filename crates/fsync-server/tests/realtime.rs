@@ -1025,3 +1025,25 @@ async fn live_cluster_realtime_across_replicas() {
         }
     }
 }
+
+#[tokio::test]
+async fn failed_backlog_read_after_ack_forces_reconnect() {
+    use fsync_server::store::{Table, tables};
+
+    let h = H::start().await;
+    let (a, s) = person(&h, "backlog@example.org").await;
+    let mut sp = create(&h, &a, &s, &[]).await;
+    commit(&h, &s, &mut sp, &a, 1).await;
+    let mut w = Ws::login(&h, &s).await;
+    // SUBSCRIBE reads only the head. Make the subsequent backlog read
+    // fail in the table decoder, after the ACK has already gone out.
+    let key = tables::log::key(&sp.id, sp.seq);
+    fsync_server::run_write(h.srv.server().state().meta.clone(), move |tx| {
+        tx.put(Table::Log, &key, &[])?;
+        Ok::<_, fsync_server::ApiError>(())
+    })
+    .await
+    .unwrap();
+    assert!(is_ack(&w.subscribe(9, &sp, 0, sp.len() - 1).await, 9));
+    assert_eq!(w.closed_with().await, Some(1001));
+}
