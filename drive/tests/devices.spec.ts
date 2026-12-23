@@ -155,7 +155,8 @@ test("file markers, password and recovery key stay out of requests, disk and raw
             const row = r.result;
             if (!row) { resolve(true); return; }
             count++;
-            const value = row.value instanceof Uint8Array ? new TextDecoder().decode(row.value) : JSON.stringify(row.value);
+            const data = table==="blobs" && row.value?.version===2 ? row.value.ciphertext : row.value;
+            const value = data instanceof Uint8Array ? new TextDecoder().decode(data) : JSON.stringify(data);
             if (!clean(String(row.key)) || !clean(value)) { resolve(false); return; }
             row.continue();
           };

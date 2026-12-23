@@ -5,20 +5,54 @@ import { add, button, bytes, createLink, field, heading, open, signOut, sync } f
 import { inspectWorker, expect, Instance, password, register, test } from "./fixtures";
 
 test("a refresh resumes a pending upload without issuing new login credentials", async ({ page, context, drive, browser }) => {
+  // For upgrade coverage, stage a real offline file with the older UI and
+  // then reload this version on the same origin, with the same IndexedDB.
+  const previous=process.env.DRIVE_TEST_PREVIOUS_WEB;
+  if(previous){
+    await drive.stop();
+    await drive.start(false,previous);
+  }
   const data=randomBytes(700_000);
+  const marker="This text must never be readable in a stored chunk.";
+  data.write(marker,0);
   let logins=0;
   let blocked=0;
   context.on("request",req=>{
     if (new URL(req.url()).pathname==="/v1/identity/login") logins++;
   });
   await inspectWorker(page);
-  await register(page,drive.setup);
+  await register(page,previous?drive.invite():drive.setup);
   await context.route("**/chunks?reservation=*",route=>{
     blocked++;
     return route.abort("failed");
   });
   await add(page,"Pending.bin",data,"application/octet-stream");
   await expect.poll(()=>blocked).toBeGreaterThan(0);
+  const storage=await page.evaluate(async marker=>{
+    const name=(await indexedDB.databases()).find(db=>db.name?.startsWith("drive-v1-"))?.name;
+    if(!name) throw Error("Missing browser replica");
+    const result=<T>(request:IDBRequest<T>)=>new Promise<T>((resolve,reject)=>{
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    const db=await result(indexedDB.open(name));
+    try {
+      const records=await result(db.transaction("blobs").objectStore("blobs")
+        .getAll(IDBKeyRange.bound("2:","2;",false,true)));
+      return records.map(record=>{
+        const legacy=record instanceof Uint8Array;
+        const bytes=legacy?record:record.ciphertext;
+        if(!(bytes instanceof Uint8Array) || !bytes.length || new TextDecoder().decode(bytes).includes(marker))
+          throw Error("Expected a sealed pending container");
+        return legacy?1:record.version;
+      });
+    } finally {db.close();}
+  },marker);
+  expect([...new Set(storage)]).toEqual([previous?1:2]);
+  if(previous){
+    await drive.stop();
+    await drive.start(false);
+  }
   await page.reload();
   await expect(open(page,"Pending.bin")).toBeVisible();
   await context.unroute("**/chunks?reservation=*");
