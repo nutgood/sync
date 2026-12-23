@@ -4,7 +4,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFile, open as file, mkdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { expect, Instance, register, test } from "./fixtures";
+import { expect, Instance, register } from "./fixtures";
+import { test } from "./benchmark/devices";
 import { action, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
 import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
@@ -86,7 +87,8 @@ const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
 const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
 const first = Number(env.DRIVE_BENCH_FIRST || 1);
 for (const network of enabled ? networks : []) {
-  test("verified cold transfer over " + network, async ({browser,page},info) => {
+  test("verified cold transfer over " + network, async ({devices},info) => {
+    const {page,peer,profile}=devices;
     if (!Object.hasOwn(profiles,network) || !Number.isSafeInteger(repeat) || repeat < 1 ||
       !Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(first + repeat) ||
       sizes.some(s=>!Number.isSafeInteger(s)||s<1||s>1000)) throw new Error("Invalid benchmark selection");
@@ -110,7 +112,6 @@ for (const network of enabled ? networks : []) {
     if (root && !settings.FSYNC_DATABASE_URL_FILE) throw new Error("Use a disposable PostgreSQL database with an external storage root");
     const host = new Instance([],settings,root);
     host.origin = "http://127.0.0.1:" + port;
-    const peer = await browser.newPage();
     try {
       await host.start(true,resolve(env.DRIVE_BENCH_WEB || "dist"));
       await register(page,host.setup,"river");
@@ -167,13 +168,12 @@ for (const network of enabled ? networks : []) {
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
-        const result = JSON.stringify({backend,network,...profiles[network],mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received});
+        const result = JSON.stringify({backend,profile,network,...profiles[network],mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received});
         console.log("TRANSFER",result);
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
       }
     } finally {
       link.close();
-      await peer.close();
       await host.cleanup();
     }
   });

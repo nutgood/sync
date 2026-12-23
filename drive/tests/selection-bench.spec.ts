@@ -8,7 +8,8 @@ import { unzipSync } from "fflate";
 import { button, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
 import { availablePort, profiles, type Profile, relay } from "./benchmark/link";
-import { expect, Instance, register, test } from "./fixtures";
+import { expect, Instance, register } from "./fixtures";
+import { test } from "./benchmark/devices";
 
 const env = process.env;
 const enabled = env.DRIVE_SELECTION_BENCH === "1";
@@ -28,7 +29,8 @@ async function listed(page:Page, names:string[]) {
 
 if (enabled && (!Number.isSafeInteger(repeat) || repeat<1 || repeat>100)) throw Error("Invalid trial count");
 for (const network of enabled ? networks : []) {
-  for (let trial=1;trial<=repeat;trial++) test("small files over "+network+" · "+trial,async({page,browser},info)=>{
+  for (let trial=1;trial<=repeat;trial++) test("small files over "+network+" · "+trial,async ({devices},info) => {
+    const {page,peer,profile}=devices;
     test.setTimeout(2*timeout);
     if (!Object.hasOwn(profiles,network)) throw Error("Unknown benchmark network");
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
@@ -43,7 +45,6 @@ for (const network of enabled ? networks : []) {
     const link=await relay(port);
     const host=new Instance([],{DRIVE_PUBLIC_URL:link.origin});
     host.origin="http://127.0.0.1:"+port;
-    const peer=await browser.newPage();
     try {
       await host.start(true,resolve(env.DRIVE_BENCH_WEB || "dist"));
       await register(page,host.setup,"river");
@@ -75,12 +76,11 @@ for (const network of enabled ? networks : []) {
       await download.delete();
       expect(sent).toBeGreaterThanOrEqual(size*count);
       expect(received).toBeGreaterThanOrEqual(size*count);
-      const result=JSON.stringify({network,...profiles[network],trial,count,size,localMs,uploadMs,downloadMs,sent,received});
+      const result=JSON.stringify({profile,network,...profiles[network],trial,count,size,localMs,uploadMs,downloadMs,sent,received});
       console.log("SELECTION",result);
       if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
     } finally {
       link.close();
-      await peer.close();
       await host.cleanup();
     }
   });
