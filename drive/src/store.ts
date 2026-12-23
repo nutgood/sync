@@ -7,6 +7,11 @@ type Bytes = Uint8Array<ArrayBuffer>;
 type Edit = ["put", string, Bytes] | ["delete", string] | ["range", string, string];
 type Mutation = [string | IDBKeyRange, Bytes?];
 
+// Read pending, cached and pinned Sync containers from a newer browser
+// after a rollback. Leave this build's write format unchanged.
+type Container = { version: 2; ciphertext: Bytes };
+const isContainer=(kind:number)=>kind===1 || kind===2 || kind===4; // Cache, Pending, Pinned
+
 const text = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const privateTables = ["0f", "13", "om", "od", "ox"]; // SPACE_NAME, TREE_OVERLAY, draft index, base and changes
@@ -355,8 +360,12 @@ export class Replica {
 
   async getBlob(kind: number, id: string) {
     const key = kind + ":" + id;
-    const data = await read<Bytes>(this.db, "blobs", key);
-    return data === undefined ? null : unseal(this.key, "blob:" + key, data);
+    const data = await read<Container | Bytes>(this.db, "blobs", key);
+    if (data === undefined) return null;
+    if (data instanceof Uint8Array) return unseal(this.key, "blob:" + key, data);
+    if (!isContainer(kind) || data?.version!==2 || !(data.ciphertext instanceof Uint8Array))
+      throw new Error("Incomplete encrypted container.");
+    return data.ciphertext;
   }
 
   deleteBlob(kind: number, id: string) {
