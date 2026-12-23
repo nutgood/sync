@@ -209,7 +209,9 @@ impl From<ErrorCode> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
-            StoreError::Conflict | StoreError::Superseded => ApiError::unavailable(),
+            StoreError::Conflict | StoreError::PoolBusy | StoreError::Superseded => {
+                ApiError::unavailable()
+            }
             other => ApiError::internal(format!("store: {other}")),
         }
     }
@@ -319,9 +321,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["retry_after"], 7);
 
-        let r = ApiError::from(StoreError::Conflict).into_response();
-        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+        for error in [StoreError::Conflict, StoreError::PoolBusy] {
+            let r = ApiError::from(error).into_response();
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+        }
 
         let e = ApiError::new(ErrorCode::StaleKeyring)
             .keyring_n(42)

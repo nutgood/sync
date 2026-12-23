@@ -52,7 +52,9 @@ pub(super) fn ensure_guards(conn: &mut super::pool::Connection) -> Result<()> {
 // PostgreSQL tuple locks are tracked on disk instead of taking one
 // shared-memory entry per prefix. A collision may serialize independent
 // keys. It never allows a conflicting read or write to escape.
-const SLOTS: i32 = 262144;
+// Changing the mapping requires a coordinated schema upgrade. One
+// million numeric rows take about 59 MiB on a PostgreSQL 19 primary.
+const SLOTS: i32 = 1 << 20;
 
 fn physical(key: i64) -> i32 {
     let table = (key >> 32) as u8;
@@ -110,16 +112,20 @@ impl Queues {
         Self((0..1024).map(|_| Arc::new(Mutex::new(()))).collect())
     }
     pub fn record(&self, retry: &mut WriteRetry, locks: &Locks) {
-        let Some((key, write)) = locks.conflict else {
+        let Some(&(key, _)) = locks.conflicts.first() else {
             return;
         };
         // The intent lock must precede all prefix locks in this table.
         retry
             .until
             .get_or_insert_with(|| Instant::now() + LOCK_BUDGET);
-        let root = key & !0xffff_ffff_i64;
-        retry.needed.entry(root).or_insert(false);
-        *retry.needed.entry(key).or_default() |= write;
+        // Learn every unavailable row in a page, even if the first
+        // callback consumed its error. Never retry one missing row at a time.
+        for &(id, write) in &locks.conflicts {
+            let root = id & !0xffff_ffff_i64;
+            retry.needed.entry(root).or_insert(false);
+            *retry.needed.entry(id).or_default() |= write;
+        }
         let index = ((key ^ (key >> 32)) as usize) % self.0.len();
         retry.local = Some(self.0[index].clone());
     }
@@ -135,7 +141,7 @@ pub(super) enum Access<'a> {
 #[derive(Default)]
 pub(super) struct Locks {
     held: HashMap<i64, bool>,
-    conflict: Option<(i64, bool)>,
+    conflicts: Vec<(i64, bool)>,
 }
 
 pub(super) fn prefix_len(table: Table) -> usize {
@@ -197,9 +203,22 @@ fn range_lock(table: Table, range: KeyRange<'_>) -> Option<i64> {
     }
 }
 
+// Probe and immediately release a shared gate before locking each
+// candidate row. This prevents barging while a writer is waiting, without
+// keeping thousands of advisory locks for a large manifest or scan. CASE
+// evaluates the unlock only after a successful probe. Close the connection
+// on statement errors in case cancellation landed between those calls.
+macro_rules! open_gate {
+    () => {
+        " AND CASE WHEN pg_try_advisory_lock_shared(-slot::bigint)
+            THEN pg_advisory_unlock_shared(-slot::bigint) ELSE false END "
+    };
+}
+
 impl Locks {
     pub(super) fn contested(&self) -> Option<Table> {
-        self.conflict
+        self.conflicts
+            .first()
             .and_then(|(key, _)| Table::from_id((key >> 32) as u8))
     }
 
@@ -238,7 +257,7 @@ impl Locks {
     }
 
     fn conflict(&mut self, key: i64, write: bool) -> Result<()> {
-        self.conflict = Some((key, write));
+        self.conflicts.push((key, write));
         Err(StoreError::Conflict)
     }
 
@@ -274,13 +293,23 @@ impl Locks {
             return Ok(());
         };
         let sql = if write {
-            "SELECT pg_try_advisory_xact_lock_shared($1), EXISTS(
-                SELECT FROM fsync_guard WHERE slot=$2 FOR UPDATE SKIP LOCKED)"
+            concat!(
+                "SELECT pg_try_advisory_xact_lock_shared($1), EXISTS(
+                SELECT FROM fsync_guard WHERE slot=$2",
+                open_gate!(),
+                "FOR UPDATE SKIP LOCKED)"
+            )
         } else {
-            "SELECT pg_try_advisory_xact_lock_shared($1), EXISTS(
-                SELECT FROM fsync_guard WHERE slot=$2 FOR SHARE SKIP LOCKED)"
+            concat!(
+                "SELECT pg_try_advisory_xact_lock_shared($1), EXISTS(
+                SELECT FROM fsync_guard WHERE slot=$2",
+                open_gate!(),
+                "FOR SHARE SKIP LOCKED)"
+            )
         };
-        let row = tx.query_one(sql, &[&root, &physical(slot)])?;
+        let row = tx
+            .query_one(sql, &[&root, &physical(slot)])
+            .inspect_err(|_| tx.discard())?;
         if !row.get::<_, bool>(0) {
             return self.conflict(root, false);
         }
@@ -315,21 +344,23 @@ impl Locks {
         roots.dedup();
         let slots: Vec<_> = requests.keys().copied().collect();
         let sql = if write {
-            "SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
+            concat!("SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
              UNION ALL SELECT slot::bigint, true FROM
-              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[]) FOR UPDATE SKIP LOCKED) AS held"
+              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[])",open_gate!(),"FOR UPDATE SKIP LOCKED) AS held")
         } else {
-            "SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
+            concat!("SELECT k, pg_try_advisory_xact_lock_shared(k) FROM unnest($1::bigint[]) AS intents(k)
              UNION ALL SELECT slot::bigint, true FROM
-              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[]) FOR SHARE SKIP LOCKED) AS held"
+              (SELECT slot FROM fsync_guard WHERE slot=ANY($2::int[])",open_gate!(),"FOR SHARE SKIP LOCKED) AS held")
         };
-        let rows = tx.query(sql, &[&roots, &slots])?;
+        let rows = tx
+            .query(sql, &[&roots, &slots])
+            .inspect_err(|_| tx.discard())?;
         let mut intents = 0;
         for row in rows {
             let key: i64 = row.get(0);
             if key >= NAMESPACE {
                 if !row.get::<_, bool>(1) {
-                    return self.conflict(key, false);
+                    self.conflicts.push((key, false));
                 }
                 intents += 1;
             } else {
@@ -341,8 +372,10 @@ impl Locks {
                 "incomplete PostgreSQL intent response".into(),
             ));
         }
-        if let Some(&slot) = requests.values().next() {
-            return self.conflict(slot, write);
+        self.conflicts
+            .extend(requests.into_values().map(|key| (key, write)));
+        if !self.conflicts.is_empty() {
+            return Err(StoreError::Conflict);
         }
         Ok(())
     }

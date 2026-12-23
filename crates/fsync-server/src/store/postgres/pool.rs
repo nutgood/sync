@@ -169,10 +169,14 @@ impl Connection {
 }
 
 impl Transaction<'_> {
-    /// Only this pre-callback operation may turn a lock timeout into a
-    /// conflict. An unknown failure after mutations (especially COMMIT)
-    /// must not cause a replay. Set the remaining budget before taking
-    /// each lock. PostgreSQL interprets zero as no timeout.
+    pub fn discard(&mut self) {
+        self.driver.failed = true;
+    }
+
+    /// A guard is normally probed without blocking. Only a retry that
+    /// already encountered contention can queue on a lock. Give the whole
+    /// statement a deadline. lock_timeout alone restarts its clock for
+    /// each holder of a shared row lock.
     pub fn prelock(
         &mut self,
         key: i64,
@@ -180,36 +184,71 @@ impl Transaction<'_> {
         guard: bool,
         remaining: Duration,
     ) -> Result<()> {
-        let ms = remaining.as_millis().max(1).to_string();
-        let acquire = match (guard, write) {
-            (false, false) => "SELECT old, pg_advisory_xact_lock_shared($1) FROM budget",
-            (false, true) => "SELECT old, pg_advisory_xact_lock($1) FROM budget",
-            (true, false) => {
-                "SELECT old FROM budget CROSS JOIN LATERAL (SELECT slot FROM fsync_guard WHERE slot=$1::bigint AND budget.old IS NOT NULL FOR SHARE) AS g"
-            }
-            (true, true) => {
-                "SELECT old FROM budget CROSS JOIN LATERAL (SELECT slot FROM fsync_guard WHERE slot=$1::bigint AND budget.old IS NOT NULL FOR UPDATE) AS g"
-            }
+        let started = std::time::Instant::now();
+        // The timeout has to be active when the acquisition statement
+        // begins. Respect a shorter timeout set by the operator.
+        let ms = remaining.as_millis().max(1) as i32;
+        let old: String = self
+            .query_one(
+                "WITH prior AS MATERIALIZED (SELECT current_setting('statement_timeout') old)
+             SELECT old, set_config('statement_timeout',
+                LEAST(NULLIF((EXTRACT(EPOCH FROM old::interval)*1000)::int,0), $1::int)::text,
+                true) FROM prior",
+                &[&ms],
+            )?
+            .get(0);
+        // Readers can join a row's existing share lock ahead of waiting
+        // writers. Close a gate for this slot before waiting for the row.
+        // The gate is needed only until the row lock is acquired. Negative
+        // bigint ids are disjoint from all transaction and coordinator ids.
+        let sql = match (guard, write) {
+            (false, false) => "SELECT true, pg_advisory_xact_lock_shared($1), set_config('statement_timeout',$2,true)",
+            (false, true) => "SELECT true, pg_advisory_xact_lock($1), set_config('statement_timeout',$2,true)",
+            (true, false) =>
+                "WITH gate AS MATERIALIZED (SELECT $1::bigint k, pg_advisory_lock_shared(-$1::bigint)),
+                held AS MATERIALIZED (SELECT g.slot FROM gate JOIN fsync_guard g ON g.slot=gate.k FOR SHARE OF g)
+                SELECT pg_advisory_unlock_shared(-slot::bigint), set_config('statement_timeout',$2,true) FROM held",
+            (true, true) =>
+                "WITH gate AS MATERIALIZED (SELECT $1::bigint k, pg_advisory_lock(-$1::bigint)),
+                held AS MATERIALIZED (SELECT g.slot FROM gate JOIN fsync_guard g ON g.slot=gate.k FOR UPDATE OF g)
+                SELECT pg_advisory_unlock(-slot::bigint), set_config('statement_timeout',$2,true) FROM held",
         };
-        let sql = format!(
-            "WITH prior AS MATERIALIZED (SELECT current_setting('lock_timeout') old),
-            budget AS MATERIALIZED (SELECT old, set_config('lock_timeout', $2, true) FROM prior),
-            acquired AS MATERIALIZED ({acquire})
-            SELECT set_config('lock_timeout', old, true) FROM acquired"
-        );
         let (driver, client) = self.parts();
-        let query = driver.prepare(client, &sql)?;
-        let acquired = driver.wait(IO, async {
-            match client.query_one(&query, &[&key, &ms]).await {
-                Ok(_) => Ok(true),
-                Err(e) if e.code() == Some(&super::SqlState::LOCK_NOT_AVAILABLE) => Ok(false),
+        let query = driver.prepare(client, sql)?;
+        let Some(budget) = remaining.checked_sub(started.elapsed()) else {
+            return Err(StoreError::Conflict);
+        };
+        let result = driver.wait(budget + Duration::from_millis(100), async {
+            match client.query_one(&query, &[&key, &old]).await {
+                Ok(row) => row.try_get::<_, bool>(0).map(Some),
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        Some(
+                            &super::SqlState::LOCK_NOT_AVAILABLE | &super::SqlState::QUERY_CANCELED
+                        )
+                    ) =>
+                {
+                    Ok(None)
+                }
                 Err(e) => Err(e),
             }
-        })?;
-        if !acquired {
-            return Err(StoreError::Conflict);
+        });
+        // Session-level gates survive a transaction rollback. If any error
+        // could have interrupted the matching unlock, retire the connection.
+        // The callback has not run yet, so only here can a timeout safely
+        // become a conflict. Never retry an uncertain COMMIT.
+        let interrupted = driver.failed;
+        if guard && !matches!(result, Ok(Some(true))) {
+            driver.failed = true;
         }
-        Ok(())
+        match result {
+            Ok(Some(true)) if started.elapsed() <= remaining => Ok(()),
+            Ok(Some(false)) => Err(failure("PostgreSQL guard gate was not held")),
+            Ok(_) => Err(StoreError::Conflict),
+            Err(_) if interrupted => Err(StoreError::Conflict),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn commit(self) -> Result<()> {

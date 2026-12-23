@@ -269,6 +269,10 @@ pub enum StoreError {
     /// Retryable: serialization failure, `SQLITE_BUSY`/`SQLITE_LOCKED`.
     #[error("transaction conflict")]
     Conflict,
+    /// No database connection was available before the checkout deadline.
+    /// Surface as temporary unavailability without multiplying the wait.
+    #[error("database pool is busy")]
+    PoolBusy,
     /// An operation lost its claim. Retrying the same transaction cannot
     /// regain ownership. The client may retry the entire request.
     #[error("request was superseded")]

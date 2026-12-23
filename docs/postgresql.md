@@ -35,14 +35,14 @@ For the standalone server, the corresponding configuration is under `[database]`
 
 ## Upgrade an existing PostgreSQL deployment
 
-**Schema 1 to 2 requires a full stop.** No data copy is required. The write transactions in these versions use different concurrency controls.
+**Upgrading schema 1 or a development build of schema 2 to schema 3 requires a full stop.** The locking protocols are incompatible. No application data copy is required. Budget about 60 MiB per database for a disposable lock table which the application also rebuilds after primary failover.
 
 1. Drain clients. Stop every API replica, worker, migration and administrative CLI using the database. Prevent old processes from restarting during the upgrade. Static Drive web servers can stay online.
 2. Back up the database, deployment configuration and encrypted objects as a consistent set. Test restoring into an isolated environment.
-3. Start one new API. It upgrades the version in a transaction under an exclusive admission lock and checks for old pools. A disconnected old process can escape that check. Leave every old instance stopped. Confirm `SELECT version FROM fsync_schema WHERE singleton` returns `2`, check readiness, then verify login and download before enabling traffic.
+3. Start one new API. It upgrades the version in a transaction under an exclusive admission lock and checks for old pools. A disconnected old process can escape that check. Leave every old instance stopped. Confirm `SELECT version FROM fsync_schema WHERE singleton` returns `3`, check readiness, then verify login and download before enabling traffic.
 4. Start any additional replicas in the same mode. Older binaries refuse the new version. To revert, stop the new version and restore the pre-upgrade backup together with its original binaries. Rolling back a backup discards later writes. Never force a downgrade by changing the version field.
 
-Schema 2 uses PostgreSQL snapshots for reads. Writers take transaction-scoped advisory locks for keys and complete range predicates before reading or changing them. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
+Schema 3 uses PostgreSQL snapshots for reads. Writers take advisory locks for table access and lock rows in `fsync_guard` for individual key prefixes. A range crossing prefixes takes the whole logical table. Locks also cover missing rows. A waiting writer temporarily prevents new readers in other write transactions from taking its slot. A pool connection interrupted while holding such a gate is discarded. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
 
 ## Move an existing Drive from SQLite
 

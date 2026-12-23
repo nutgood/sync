@@ -572,3 +572,75 @@ async fn sqlite_prefix_pages_observe_independent_limits_and_cached_writes() {
 async fn postgres_prefix_pages_observe_independent_limits_and_cached_writes() {
     prefix_pages(open().await).await.unwrap();
 }
+
+/// Overlapping upload checks read SpaceHead inside write transactions. A
+/// queued commit must be able to drain that stream across different pools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+async fn overlapping_readers_in_writers_cannot_starve_a_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::Instant;
+    let readers = open().await;
+    let writer = open().await;
+    const K: &[u8] = b"fairness-space-1";
+    run_write::<_, StoreError, _>(writer.clone(), |tx| tx.put(Table::SpaceHead, K, b"before"))
+        .await
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut joins = vec![];
+    for i in 0..8 {
+        let db = readers.clone();
+        let live = active.clone();
+        let end = stop.clone();
+        joins.push(tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + Duration::from_secs(7);
+            while !end.load(SeqCst) && Instant::now() < until {
+                let result = db.write(&mut |tx| {
+                    if i % 2 == 0 {
+                        tx.prefetch(&mut std::iter::once((Table::SpaceHead, K.to_vec())))?;
+                    }
+                    let row = tx.get(Table::SpaceHead, K)?;
+                    if row.as_deref() == Some(b"after".as_slice()) {
+                        return Ok(());
+                    }
+                    assert_eq!(row.as_deref(), Some(b"before".as_slice()));
+                    live.fetch_add(1, SeqCst);
+                    std::thread::sleep(Duration::from_millis(65 + i * 7));
+                    live.fetch_sub(1, SeqCst);
+                    assert_eq!(tx.get(Table::SpaceHead, K)?, row);
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => (),
+                    Err(StoreError::Conflict) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("reader: {e}"),
+                }
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while active.load(SeqCst) < 5 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("readers did not overlap");
+    let start = Instant::now();
+    let result =
+        run_write::<_, StoreError, _>(writer.clone(), |tx| tx.put(Table::SpaceHead, K, b"after"))
+            .await;
+    let elapsed = start.elapsed();
+    stop.store(true, SeqCst);
+    for j in joins {
+        j.await.unwrap();
+    }
+    result.unwrap();
+    println!("queued commit under eight readers: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+    run_write::<_, StoreError, _>(writer, |tx| tx.delete(Table::SpaceHead, K))
+        .await
+        .unwrap();
+}

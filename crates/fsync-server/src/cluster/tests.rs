@@ -57,7 +57,7 @@ async fn live_cluster_reconnect_refuses_a_newer_schema() {
     client
         .batch_execute(
             "CREATE TEMP TABLE fsync_schema(singleton bool, version integer);
-        INSERT INTO fsync_schema VALUES (true, 3)",
+        INSERT INTO fsync_schema VALUES (true, 9999)",
         )
         .await
         .unwrap();
