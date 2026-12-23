@@ -231,6 +231,11 @@ pub struct ScannedBlock {
 /// Trusted browser adapter. Ordinary byte sources never receive any keys.
 #[cfg(target_arch = "wasm32")]
 pub trait ScannedSource {
+    /// Use a trusted local worker to seal complete chunks on capable devices.
+    fn sealer(&self) -> Option<fsync_chunk::StartSeal> {
+        None
+    }
+
     /// The first call provides the derived scanning material for this file.
     fn next_block<'a>(
         &'a mut self,

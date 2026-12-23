@@ -11,9 +11,45 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
   // checks. The other engines still cross the streaming save threshold.
   const original = randomBytes((browserName==="chromium"?129:65)*1024*1024+117);
   await writeFile(file,original);
+  if(browserName==="chromium") await inspectWorker(page);
   await register(page,drive.setup,"river");
+  // Exercise worker completion out of order, a missing reply, a short
+  // container and a return to serial scanning. The final digest on the
+  // other device covers all four paths.
+  const upload=browserName!=="chromium" ? null : await page.workers()[0].evaluateHandle(()=>{
+    Object.defineProperty(navigator,"hardwareConcurrency",{value:16});
+    Object.defineProperty(navigator,"deviceMemory",{value:8});
+    const host=Reflect.get(globalThis,"driveHost");
+    const stats={seals:0,good:0,blocks:0,serial:false};
+    let release!:()=>void;
+    const second=new Promise<void>(resolve=>{release=resolve;});
+    Reflect.set(globalThis,"driveHost",async(op:string,args:unknown[])=>{
+      if(op==="sealChunk"){
+        const n=++stats.seals;
+        const value=await host(op,args);
+        if(n===1) await second;
+        if(n===2) {release();return null;}
+        if(n===3) return new Uint8Array(27);
+        if(value instanceof Uint8Array) stats.good++;
+        return value;
+      }
+      const result=await host(op,args);
+      if(op==="scanBlock" && ++stats.blocks===110) {
+        stats.serial=true;
+        return [result[0],undefined];
+      }
+      return result;
+    });
+    return stats;
+  });
   await field(page,"Select files to upload").setInputFiles(file);
   await expect(open(page,name)).toBeVisible({timeout:60_000});
+  if(upload) {
+    const {seals,good,serial}=await upload.jsonValue();
+    expect(seals).toBeGreaterThan(5);
+    expect(good).toBeGreaterThan(0);
+    expect(serial).toBe(true);
+  }
   await button(page,"Sync now").click();
   await expect(button(page,"Sync now")).toBeEnabled({timeout:60_000});
   await expect(page.getByRole("alert")).toHaveCount(0);

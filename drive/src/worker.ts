@@ -392,6 +392,9 @@ const host = {
   verifyChunk(pool:Verifiers,...input:VerifyInput) {
     return pool.verify(...input);
   },
+  sealChunk(key:Bytes,nonce:Bytes,chunk:Bytes) {
+    return scans.seal(key,nonce,chunk);
+  },
   async scanBlock(...args: Parameters<Scans["read"]>) {
     const block=await scans.read(...args);
     reportProgress(args[0],args[1]+block[0].length);

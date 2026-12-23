@@ -114,13 +114,20 @@ fn config(origin: &str, label: &str) -> SyncConfig {
 
 // Expand the bounded prefetch window only with explicit evidence of headroom.
 // An omitted or coarsened device-memory hint is common on mobile browsers.
-fn stream_window() -> usize {
+pub(crate) fn browser_capacity() -> (f64, Option<f64>) {
     let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
-        return 4;
+        return (4., None);
     };
     let number = |name: &str| js_sys::Reflect::get(&nav, &name.into()).ok()?.as_f64();
-    let cores = number("hardwareConcurrency").unwrap_or(4.);
-    match number("deviceMemory") {
+    (
+        number("hardwareConcurrency").unwrap_or(4.),
+        number("deviceMemory"),
+    )
+}
+
+fn stream_window() -> usize {
+    let (cores, memory) = browser_capacity();
+    match memory {
         Some(gib) if gib <= 2. => 2,
         Some(gib) if gib >= 8. && cores >= 8. => 8,
         _ if cores <= 2. => 2,

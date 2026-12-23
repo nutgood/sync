@@ -1,5 +1,8 @@
 //! Streaming object writer (chunker.md C-15.1, C-16.1).
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod parallel;
+
 use std::sync::Arc;
 
 use fsync_crypto::secret::FileKey;
@@ -155,18 +158,19 @@ impl ObjectWriter {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
-        let result = self.scanned_inner(data, candidates);
+        let result = self.scanned_inner(data, candidates, Self::seal_buffer);
         if let Err(e) = &result {
             self.failed = Some(e.clone());
         }
         result
     }
 
-    fn scanned_inner(
+    fn scanned_inner<T>(
         &mut self,
         data: &[u8],
         candidates: &[u32],
-    ) -> Result<Vec<SealedChunk>, ChunkError> {
+        mut on_cut: impl FnMut(&mut Self, &mut Vec<T>) -> Result<(), ChunkError>,
+    ) -> Result<Vec<T>, ChunkError> {
         use crate::consts::{MAX_CHUNK, MIN_CHUNK, WINDOW};
         if data.len() > crate::chunker::SCAN_BLOCK
             || candidates.first() == Some(&0)
@@ -204,7 +208,7 @@ impl ObjectWriter {
             {
                 return Err(ChunkError::BadRange);
             }
-            self.seal_buffer(&mut out)?;
+            on_cut(self, &mut out)?;
             offset = end;
         }
         Ok(out)
