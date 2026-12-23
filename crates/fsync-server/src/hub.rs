@@ -310,7 +310,8 @@ impl Hub {
         lock(&self.0.conns).len()
     }
 
-    /// Nothing to do: unused topics and sequencers are removed as soon as they are unused.
+    /// Kept for callers that used to schedule periodic topic cleanup.
+    #[deprecated(note = "topics and sequencers are removed when the last handle drops")]
     pub fn sweep(&self) {}
 }
 

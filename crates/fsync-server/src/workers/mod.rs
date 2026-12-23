@@ -243,7 +243,6 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
             .map_err(ApiError::from),
     );
     record(state.limits().sweep().await);
-    state.hub.sweep();
     failure.map_or(Ok(total), Err)
 }
 

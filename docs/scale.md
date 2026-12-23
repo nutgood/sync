@@ -113,6 +113,21 @@ Substitute the test binary and case below. The first five use a fresh `FSYNC_BEN
 
 Start small with `FSYNC_BENCH_SPACES=10000 FSYNC_BENCH_ACTIVE=100` for maintenance. Defaults are one million spaces and one thousand subsequently active spaces. Idle passes after indexing cost much less than a first pass or an audit. Include both when scheduling. Simulate the real database round trip, synchronous standby and object request latency. Fast disposable filesystems can estimate the cost of the code while hiding the cost of durable writes.
 
+### Measure idle subscriptions
+
+On Linux, run the hub test alone so unrelated tests do not change the memory readings.
+
+```sh
+for pairs in 1000 5000 10000 25000 50000; do
+    HUB_BENCH_TOPICS=$pairs cargo test --locked --release -p fsync-server \
+        --lib hub_idle_memory -- --ignored --nocapture --test-threads=1
+done
+```
+
+Each round creates one subscription per unique space, adds one per unique account and drops both sets. Compare the change in resident memory (KiB) over process startup at each step. The first round measures a cold allocator. Later rounds include memory it kept for reuse. The number of topics should return to zero immediately. Use several fresh processes per size.
+
+These numbers exclude sockets, TLS, forwarding tasks and messages in flight. For deployment sizing, also measure a real client workload with slow readers, active edits and reconnects. Track the peak per API and check that it can handle the remaining clients during a rollout.
+
 ## Measure Drive in a browser
 
 Install the [local build prerequisites](../drive/INSTALL.md#host-prerequisites-and-commands), then run a first pair of transfers. The benchmark creates and pairs two independent browser profiles. It only runs with the opt-in variable set.
