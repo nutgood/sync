@@ -1,6 +1,7 @@
 //! The realtime channel (API "Realtime channel"; server.md S-11; spec 12.1, 12.2, 6.6).
 
 mod common;
+mod storage_util;
 mod support;
 
 use std::time::Duration;
@@ -915,6 +916,82 @@ async fn large_pre_hello_message_closes_1009() {
     let mut w = Ws::open(&h).await;
     let _ = w.s.send(WsMsg::Binary(vec![0u8; 65_536].into())).await;
     assert_eq!(w.closed_with().await, Some(1009));
+}
+
+/// Validate all positions before writing the first page. Then exercise
+/// an unchanged backlog, catch-up on the last space and the next live event.
+async fn resume_spaces(writer: &H, reader: &H, n: usize) {
+    use fsync_server::store::tables::position;
+    use storage_util::{NS, r, seed_space};
+    let (a, s) = person(writer, "subscriber@example.org").await;
+    let mut sp = create(writer, &a, &s, &[]).await;
+    let mut spaces = Vec::with_capacity(n);
+    for _ in 1..n {
+        spaces.push(SubscribeSpace {
+            space_id: SpaceId(seed_space(writer, &a, NS).await),
+            seq: 0,
+            keyring_n: 1,
+        });
+    }
+    let mut ws = Ws::login(reader, &s).await;
+    spaces.push(SubscribeSpace {
+        space_id: SpaceId(sp.id),
+        seq: 1,
+        keyring_n: 1,
+    });
+    ws.send(
+        3,
+        Frame::Subscribe(Subscribe {
+            spaces: spaces.clone(),
+        }),
+    )
+    .await;
+    let rejected = ws.recv().await;
+    assert_eq!(reject_code(&rejected), "invalid_request");
+    let first = spaces[0].space_id.0;
+    let last = sp.id;
+    let device = a.dev.id;
+    let recorded = |space| {
+        r(reader, move |tx| {
+            Ok(position::T.get(tx, &position::key(&space, &device))?)
+        })
+    };
+    assert!(recorded(first).await.is_none());
+    commit(writer, &s, &mut sp, &a, 1).await;
+    spaces.last_mut().unwrap().seq = 0;
+    let start = std::time::Instant::now();
+    ws.send(4, Frame::Subscribe(Subscribe { spaces })).await;
+    assert!(is_ack(&ws.recv().await, 4));
+    let ack = start.elapsed();
+    let Frame::Batches(batch) = ws.recv().await.frame else {
+        panic!("expected backlog")
+    };
+    assert_eq!(batch.records[0].seq, 1);
+    eprintln!(
+        "SUBSCRIBED spaces={n} ack_ms={:.2} backlog_ms={:.2}",
+        ack.as_secs_f64() * 1000.0,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(recorded(first).await.unwrap().seq, 0);
+    assert_eq!(recorded(last).await.unwrap().seq, 0);
+    commit(writer, &s, &mut sp, &a, 2).await;
+    let Frame::Batches(batch) = ws.recv().await.frame else {
+        panic!("expected live update")
+    };
+    assert_eq!(batch.records[0].seq, 2);
+}
+
+#[tokio::test]
+async fn resume_across_position_pages() {
+    let h = H::start().await;
+    resume_spaces(&h, &h, 41).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn resume_maximum_message_across_replicas() {
+    let (writer, reader) = H::cluster_pair().await;
+    resume_spaces(&writer, &reader, 1_000).await;
 }
 
 /// Two independent PostgreSQL pools, listeners, hubs and object clients.

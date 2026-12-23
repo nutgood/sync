@@ -42,7 +42,7 @@ use crate::auth::{Principal, PublicIp, SessionCtx};
 use crate::clock::Ms;
 use crate::domain::commit::{self, Caller};
 use crate::domain::keyring::append_keyring;
-use crate::domain::state::{Need, authorize_space, wire_time};
+use crate::domain::state::{Need, authorize_space, space_keys, wire_time};
 use crate::domain::truncation::record_position;
 use crate::error::{ApiError, ApiResult};
 use crate::hub::{ConnHandle, ConnId, Notify, SpaceEvent, reauth_requested};
@@ -319,6 +319,61 @@ struct Forwarded {
     space: [u8; 16],
     generation: u64,
     event: Result<Arc<SpaceEvent>, ()>,
+}
+
+/// Position, access and head come from one snapshot. A receiver opened
+/// before this snapshot also covers changes between the check and the ACK.
+struct StartPosition {
+    expiry_ms: Option<Ms>,
+    backlog: bool,
+}
+
+fn validate_positions(
+    tx: &mut (impl crate::store::ReadTx + ?Sized),
+    st: &AppState,
+    caller: &Caller,
+    spaces: &[SubscribeSpace],
+    now: Ms,
+) -> ApiResult<Vec<StartPosition>> {
+    let session = caller.ctx()?;
+    tx.prefetch(
+        &mut session.check_keys().chain(
+            spaces
+                .iter()
+                .flat_map(|s| space_keys(&s.space_id.0, &session.account_id)),
+        ),
+    )?;
+    crate::auth::session::lookup_session_tx(&st.chains, tx, &session.token_hash, now)?;
+    let mut starts = Vec::with_capacity(spaces.len());
+    for s in spaces {
+        let sid = s.space_id.0;
+        let a = authorize_space(&st.chains, tx, &caller.principal, sid, Need::Read, now)
+            .map_err(|e| e.space_id(sid))?;
+        let h = a
+            .head
+            .ok_or_else(|| ApiError::internal("space without head"))?;
+        if s.seq.saturating_add(1) < h.oldest_seq {
+            return Err(ApiError::new(ErrorCode::SeqTruncated)
+                .oldest_seq(h.oldest_seq)
+                .space_id(sid));
+        }
+        if s.seq > h.seq || s.keyring_n >= h.keyring_len {
+            return Err(ApiError::invalid("position beyond the space's head").space_id(sid));
+        }
+        starts.push(StartPosition {
+            expiry_ms: a
+                .member
+                .filter(|m| m.kind == "machine")
+                .and_then(|m| m.expiry_ms),
+            backlog: s.seq < h.seq || s.keyring_n + 1 < h.keyring_len,
+        });
+    }
+    Ok(starts)
+}
+
+struct PendingSub {
+    rx: broadcast::Receiver<Arc<SpaceEvent>>,
+    start: StartPosition,
 }
 
 /// One subscribed space (S-11.5).
@@ -777,6 +832,64 @@ impl Conn {
         Flow::Continue
     }
 
+    /// Validate the entire request before recording any position. Recheck
+    /// authorization and truncation while writing each small group. If access
+    /// changes halfway through, no new subscription or push is installed.
+    /// Earlier groups only recorded positions a current member had presented.
+    async fn prepare_subscriptions(&self, spaces: &[SubscribeSpace]) -> ApiResult<Vec<PendingSub>> {
+        const GROUP: usize = 12;
+        let st = self.st.clone();
+        let caller = self.caller();
+        let list = spaces.to_vec();
+        run_read(self.st.meta.clone(), move |tx| {
+            validate_positions(tx, &st, &caller, &list, st.now_ms()).map(|_| ())
+        })
+        .await?;
+        let mut pending = Vec::with_capacity(spaces.len());
+        for part in spaces.chunks(GROUP) {
+            // Listen before the final head read. Unchanged subscriptions
+            // need no extra catch-up transaction per space. Lagged receivers
+            // always replay from the last delivered position.
+            let receivers: Vec<_> = part
+                .iter()
+                .map(|s| self.st.hub.space_bus(s.space_id.0))
+                .collect();
+            let st = self.st.clone();
+            let caller = self.caller();
+            let group = part.to_vec();
+            let starts = run_write(self.st.meta.clone(), move |tx| {
+                let now = st.now_ms();
+                let starts = validate_positions(tx, &st, &caller, &group, now)?;
+                let session = caller.ctx()?;
+                tx.prefetch_for_update(&mut group.iter().map(|s| {
+                    (
+                        tables::position::TABLE,
+                        tables::position::key(&s.space_id.0, &session.device_id),
+                    )
+                }))?;
+                for s in &group {
+                    record_position(
+                        tx,
+                        &s.space_id.0,
+                        &session.account_id,
+                        &session.device_id,
+                        s.seq,
+                        now,
+                    )?;
+                }
+                Ok::<_, ApiError>(starts)
+            })
+            .await?;
+            pending.extend(
+                receivers
+                    .into_iter()
+                    .zip(starts)
+                    .map(|(rx, start)| PendingSub { rx, start }),
+            );
+        }
+        Ok(pending)
+    }
+
     /// SUBSCRIBE (S-11.4): all-or-nothing validation, positions, `ACK {}`, then per space
     /// bus subscription, backlog and live pushes.
     async fn subscribe(&mut self, id: u64, spaces: Vec<SubscribeSpace>) {
@@ -800,50 +913,7 @@ impl Conn {
             .await;
             return;
         }
-        let st = self.st.clone();
-        let p = self.principal();
-        let session = self.session.clone();
-        let list = spaces.clone();
-        let res = run_write(self.st.meta.clone(), move |tx| {
-            let now = st.now_ms();
-            session.require_current(&st, tx, now)?;
-            let mut expiries = Vec::with_capacity(list.len());
-            for s in &list {
-                let sid = s.space_id.0;
-                let a = authorize_space(&st.chains, tx, &p, sid, Need::Read, now)
-                    .map_err(|e| e.space_id(sid))?;
-                let h = a
-                    .head
-                    .ok_or_else(|| ApiError::internal("space without head"))?;
-                if s.seq.saturating_add(1) < h.oldest_seq {
-                    return Err(ApiError::new(ErrorCode::SeqTruncated)
-                        .oldest_seq(h.oldest_seq)
-                        .space_id(sid));
-                }
-                if s.seq > h.seq || s.keyring_n >= h.keyring_len {
-                    return Err(ApiError::invalid("position beyond the space's head").space_id(sid));
-                }
-                let exp = a
-                    .member
-                    .as_ref()
-                    .filter(|m| m.kind == "machine")
-                    .and_then(|m| m.expiry_ms);
-                expiries.push(exp);
-            }
-            for s in &list {
-                record_position(
-                    tx,
-                    &s.space_id.0,
-                    &session.account_id,
-                    &session.device_id,
-                    s.seq,
-                    now,
-                )?;
-            }
-            Ok::<_, ApiError>(expiries)
-        })
-        .await;
-        let expiries = match res {
+        let pending = match self.prepare_subscriptions(&spaces).await {
             Ok(e) => e,
             Err(e) => {
                 self.send(reject(id, e)).await;
@@ -851,11 +921,13 @@ impl Conn {
             }
         };
         self.send(encode(id, Frame::Ack(Ack::default()))).await;
-        for (s, exp) in spaces.iter().zip(expiries) {
+        for (s, PendingSub { rx, start }) in spaces.iter().zip(pending) {
+            if self.closed {
+                return;
+            }
             let sid = s.space_id.0;
             let generation = self.next_generation;
             self.next_generation += 1;
-            let rx = self.st.hub.space_bus(sid);
             let task = spawn_forwarder(sid, generation, rx, self.ev_tx.clone());
             self.subs.insert(
                 sid,
@@ -864,10 +936,12 @@ impl Conn {
                     task,
                     delivered_n: s.keyring_n,
                     delivered_seq: s.seq,
-                    expiry_ms: exp,
+                    expiry_ms: start.expiry_ms,
                 },
             );
-            self.catch_up(sid).await;
+            if start.backlog {
+                self.catch_up(sid).await;
+            }
         }
     }
 
@@ -992,9 +1066,16 @@ impl Conn {
         }
         let st = self.st.clone();
         let p = self.principal();
+        let session = self.session.clone();
         let list = spaces.to_vec();
         let r = run_read(self.st.meta.clone(), move |tx| {
             let now = st.now_ms();
+            tx.prefetch(
+                &mut session
+                    .check_keys()
+                    .chain(list.iter().flat_map(|s| space_keys(s, &session.account_id))),
+            )?;
+            session.require_current(&st, tx, now)?;
             let mut out = Vec::with_capacity(list.len());
             for s in &list {
                 let a = match authorize_space(&st.chains, tx, &p, *s, Need::Read, now) {
