@@ -5,24 +5,46 @@
 //!   locks the sequencers of every space it touches ([`Hub::lock_spaces`], ascending
 //!   `space_id`), runs its single write transaction, publishes its events and only then
 //!   releases the guard, so per-space publication follows commit order.
-//! - **Space bus**: a broadcast channel per space carrying [`SpaceEvent`]s (capacity
-//!   1024; a lagging receiver re-reads from the store, S-11.5).
-//! - **Account bus**: a broadcast channel per account carrying [`Notify`] (capacity 256).
+//! - **Space bus**: a broadcast topic per space carrying [`SpaceEvent`]s (at most 1024
+//!   and 4 MiB unread; a lagging receiver re-reads from the store, S-11.5).
+//! - **Account bus**: a broadcast topic per account carrying [`Notify`] (at most 256 and
+//!   64 KiB unread).
 //! - **Connection registry**: realtime connections register with their account, device
 //!   and session; [`Hub::kill`] tells the matching connections to close with 4401
 //!   (session deletion, device removal, machine revocation, account reset).
+//!
+//! Sequencers and topics exist only while they are used, on every replica: the last guard
+//! or receiver to drop removes them.
 
+mod bus;
+mod sequencer;
+
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedMutexGuard, broadcast, watch};
+use tokio::sync::watch;
+
+use bus::{Bus, Receiver};
+pub use sequencer::SequencerGuard;
+use sequencer::Sequencers;
 
 /// Capacity of each space bus (S-11.6).
 pub const SPACE_BUS_CAPACITY: usize = 1024;
+/// Most payload bytes each space bus retains.
+pub const SPACE_BUS_MAX_BYTES: usize = 4 << 20;
 /// Capacity of each account bus (S-11.6).
 pub const ACCOUNT_BUS_CAPACITY: usize = 256;
+/// Most payload bytes each account bus retains.
+pub const ACCOUNT_BUS_MAX_BYTES: usize = 64 << 10;
+
+/// Receives a space's events.
+pub type SpaceReceiver = Receiver<[u8; 16], SpaceEvent>;
+/// Receives an account's notifications.
+pub type AccountReceiver = Receiver<[u8; 32], Notify>;
 
 /// Identifies one realtime connection.
 pub type ConnId = u64;
@@ -47,6 +69,46 @@ pub enum SpaceEvent {
     Removed { subject: [u8; 32] },
     /// The space was deleted.
     Deleted,
+}
+
+impl SpaceEvent {
+    /// Approximate memory held by the event.
+    fn bytes(&self) -> usize {
+        let payload = match self {
+            SpaceEvent::Keyring { entries, .. } => {
+                entries.iter().map(|e| size_of::<Bytes>() + e.len()).sum()
+            }
+            SpaceEvent::Batches { records } => records
+                .iter()
+                .map(|r| size_of_val(r) + r.2.len())
+                .sum::<usize>(),
+            SpaceEvent::Live { frame, .. } => frame.len(),
+            SpaceEvent::LogAdvanced { .. }
+            | SpaceEvent::KeyringRange { .. }
+            | SpaceEvent::Removed { .. }
+            | SpaceEvent::Deleted => 0,
+        };
+        size_of::<SpaceEvent>() + payload
+    }
+
+    /// Replaces durable contents too large for the bus by their position in the store.
+    /// Unlike lag, this keeps the event's place: a removed member still gets the keyring
+    /// range with its removal.
+    fn compact(self) -> SpaceEvent {
+        if self.bytes() <= SPACE_BUS_MAX_BYTES {
+            return self;
+        }
+        match self {
+            SpaceEvent::Batches { records } => SpaceEvent::LogAdvanced {
+                seq: records.last().map_or(0, |r| r.0),
+            },
+            SpaceEvent::Keyring { first_n, entries } => SpaceEvent::KeyringRange {
+                first_n,
+                last_n: first_n + (entries.len() as u32).saturating_sub(1),
+            },
+            other => other,
+        }
+    }
 }
 
 /// `NOTIFY` kinds (API Realtime, S-11.5).
@@ -105,25 +167,24 @@ struct ConnEntry {
     reauth: watch::Sender<u64>,
 }
 
-#[derive(Default)]
-struct Inner {
-    sequencers: HashMap<[u8; 16], Weak<tokio::sync::Mutex<()>>>,
-    space_buses: HashMap<[u8; 16], broadcast::Sender<Arc<SpaceEvent>>>,
-    account_buses: HashMap<[u8; 32], broadcast::Sender<Arc<Notify>>>,
-    conns: HashMap<ConnId, ConnEntry>,
-}
-
 struct Shared {
-    inner: Mutex<Inner>,
+    sequencers: Arc<Sequencers>,
+    spaces: Arc<Bus<[u8; 16], SpaceEvent>>,
+    accounts: Arc<Bus<[u8; 32], Notify>>,
+    conns: Mutex<HashMap<ConnId, ConnEntry>>,
     next_conn: AtomicU64,
 }
 
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Removes `key`, and most of the table once it is nearly empty: a peak of short-lived
+/// entries must not pin its memory.
+fn remove_and_shrink<K: Eq + Hash + Borrow<Q>, V, Q: Eq + Hash>(map: &mut HashMap<K, V>, key: &Q) {
+    map.remove(key);
+    if map.capacity() > 1024 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
     }
 }
 
@@ -137,99 +198,43 @@ impl Default for Hub {
     }
 }
 
-/// Held while a transaction that touches the locked spaces runs and its events are
-/// published (S-2.3).
-pub struct SequencerGuard {
-    _guards: Vec<OwnedMutexGuard<()>>,
-    spaces: Vec<[u8; 16]>,
-}
-
-impl SequencerGuard {
-    /// The locked spaces, ascending.
-    pub fn spaces(&self) -> &[[u8; 16]] {
-        &self.spaces
-    }
-}
-
 impl Hub {
     pub fn new() -> Self {
         Hub(Arc::new(Shared {
-            inner: Mutex::new(Inner::default()),
+            sequencers: Arc::default(),
+            spaces: Bus::new(SPACE_BUS_CAPACITY, SPACE_BUS_MAX_BYTES),
+            accounts: Bus::new(ACCOUNT_BUS_CAPACITY, ACCOUNT_BUS_MAX_BYTES),
+            conns: Mutex::default(),
             next_conn: AtomicU64::new(1),
         }))
     }
 
     /// Locks the sequencers of `spaces` (sorted and deduplicated here) in ascending order.
     pub async fn lock_spaces(&self, spaces: &[[u8; 16]]) -> SequencerGuard {
-        let mut sorted = spaces.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mutexes: Vec<Arc<tokio::sync::Mutex<()>>> = {
-            let mut g = self.0.lock();
-            g.sequencers.retain(|_, w| w.strong_count() > 0);
-            sorted
-                .iter()
-                .map(|s| {
-                    if let Some(m) = g.sequencers.get(s).and_then(Weak::upgrade) {
-                        m
-                    } else {
-                        let m = Arc::new(tokio::sync::Mutex::new(()));
-                        g.sequencers.insert(*s, Arc::downgrade(&m));
-                        m
-                    }
-                })
-                .collect()
-        };
-        let mut guards = Vec::with_capacity(mutexes.len());
-        for m in mutexes {
-            guards.push(m.lock_owned().await);
-        }
-        SequencerGuard {
-            _guards: guards,
-            spaces: sorted,
-        }
+        self.0.sequencers.lock(spaces).await
     }
 
     /// Subscribes to a space's events.
-    pub fn space_bus(&self, s: [u8; 16]) -> broadcast::Receiver<Arc<SpaceEvent>> {
-        let mut g = self.0.lock();
-        g.space_buses
-            .entry(s)
-            .or_insert_with(|| broadcast::channel(SPACE_BUS_CAPACITY).0)
-            .subscribe()
+    pub fn space_bus(&self, s: [u8; 16]) -> SpaceReceiver {
+        self.0.spaces.subscribe(s)
     }
 
     /// Subscribes to an account's notifications.
-    pub fn account_bus(&self, a: [u8; 32]) -> broadcast::Receiver<Arc<Notify>> {
-        let mut g = self.0.lock();
-        g.account_buses
-            .entry(a)
-            .or_insert_with(|| broadcast::channel(ACCOUNT_BUS_CAPACITY).0)
-            .subscribe()
+    pub fn account_bus(&self, a: [u8; 32]) -> AccountReceiver {
+        self.0.accounts.subscribe(a)
     }
 
     /// Publishes a space event to current subscribers (none: dropped).
     pub fn publish_space(&self, s: [u8; 16], e: SpaceEvent) {
-        let mut g = self.0.lock();
-        if let Some(tx) = g.space_buses.get(&s) {
-            if tx.receiver_count() == 0 {
-                g.space_buses.remove(&s);
-            } else {
-                let _ = tx.send(Arc::new(e));
-            }
-        }
+        let e = e.compact();
+        let bytes = e.bytes();
+        self.0.spaces.publish(&s, e, bytes);
     }
 
     /// Sends a notification to the account's connections (none: dropped).
     pub fn notify(&self, account: [u8; 32], n: Notify) {
-        let mut g = self.0.lock();
-        if let Some(tx) = g.account_buses.get(&account) {
-            if tx.receiver_count() == 0 {
-                g.account_buses.remove(&account);
-            } else {
-                let _ = tx.send(Arc::new(n));
-            }
-        }
+        let bytes = size_of::<Notify>() + n.r#ref.len();
+        self.0.accounts.publish(&account, n, bytes);
     }
 
     /// Registers a realtime connection; it is deregistered when the handle drops.
@@ -242,7 +247,7 @@ impl Hub {
         let id = self.0.next_conn.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(false);
         let (rtx, rrx) = watch::channel(0u64);
-        self.0.lock().conns.insert(
+        lock(&self.0.conns).insert(
             id,
             ConnEntry {
                 account,
@@ -262,9 +267,9 @@ impl Hub {
 
     /// Tells every matching connection to close (with 4401); returns how many matched.
     pub fn kill(&self, sel: KillSelector) -> usize {
-        let g = self.0.lock();
+        let conns = lock(&self.0.conns);
         let mut n = 0;
-        for c in g.conns.values() {
+        for c in conns.values() {
             let hit = match sel {
                 KillSelector::Session(t) => c.session == t,
                 KillSelector::Device(a, d) => c.account == a && c.device == d,
@@ -283,9 +288,9 @@ impl Hub {
     /// account chain changed which keys its devices hold, AUTHZ-2); returns how many
     /// matched.
     pub fn reauth(&self, sel: KillSelector) -> usize {
-        let g = self.0.lock();
+        let conns = lock(&self.0.conns);
         let mut n = 0;
-        for c in g.conns.values() {
+        for c in conns.values() {
             let hit = match sel {
                 KillSelector::Session(t) => c.session == t,
                 KillSelector::Device(a, d) => c.account == a && c.device == d,
@@ -302,16 +307,11 @@ impl Hub {
 
     /// Number of registered connections.
     pub fn connection_count(&self) -> usize {
-        self.0.lock().conns.len()
+        lock(&self.0.conns).len()
     }
 
-    /// Drops buses without subscribers (housekeeping).
-    pub fn sweep(&self) {
-        let mut g = self.0.lock();
-        g.space_buses.retain(|_, tx| tx.receiver_count() > 0);
-        g.account_buses.retain(|_, tx| tx.receiver_count() > 0);
-        g.sequencers.retain(|_, w| w.strong_count() > 0);
-    }
+    /// Nothing to do: unused topics and sequencers are removed as soon as they are unused.
+    pub fn sweep(&self) {}
 }
 
 /// A registered realtime connection.
@@ -330,7 +330,7 @@ impl ConnHandle {
     /// After a session refresh (S-11.2): the connection now runs under `session`.
     pub fn set_session(&self, session: [u8; 32]) {
         if let Some(h) = self.hub.upgrade()
-            && let Some(c) = h.lock().conns.get_mut(&self.id)
+            && let Some(c) = lock(&h.conns).get_mut(&self.id)
         {
             c.session = session;
         }
@@ -374,7 +374,7 @@ pub async fn reauth_requested(rx: &mut watch::Receiver<u64>) {
 impl Drop for ConnHandle {
     fn drop(&mut self) {
         if let Some(h) = self.hub.upgrade() {
-            h.lock().conns.remove(&self.id);
+            remove_and_shrink(&mut lock(&h.conns), &self.id);
         }
     }
 }
@@ -445,9 +445,152 @@ mod tests {
         assert_eq!(n.kind.as_str(), "reset_started");
         drop(ab);
         drop(rx);
-        hub.sweep();
-        assert!(hub.0.lock().space_buses.is_empty());
-        assert!(hub.0.lock().account_buses.is_empty());
+        assert_eq!((hub.0.spaces.len(), hub.0.accounts.len()), (0, 0));
+    }
+
+    /// Unread payloads are bounded by bytes, and contents that alone exceed the bound keep
+    /// their place as a position to read from the store.
+    #[tokio::test]
+    async fn space_payloads_are_bounded() {
+        let hub = Hub::new();
+        let s = [9u8; 16];
+        let mut rx = hub.space_bus(s);
+        let mib = Bytes::from(vec![0u8; 1 << 20]);
+        let batches = |seqs: std::ops::Range<u64>| SpaceEvent::Batches {
+            records: seqs.map(|n| (n, [0; 32], mib.clone())).collect(),
+        };
+        for n in 1..=10 {
+            hub.publish_space(s, batches(n..n + 1));
+        }
+        assert!(matches!(
+            rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(7))
+        ));
+        for n in 8..=10 {
+            assert_eq!(*rx.recv().await.unwrap(), batches(n..n + 1));
+        }
+
+        let keyring = SpaceEvent::Keyring {
+            first_n: 5,
+            entries: vec![mib.clone(); 4],
+        };
+        hub.publish_space(s, keyring);
+        hub.publish_space(s, SpaceEvent::Removed { subject: [1; 32] });
+        hub.publish_space(s, batches(11..16));
+        for want in [
+            SpaceEvent::KeyringRange {
+                first_n: 5,
+                last_n: 8,
+            },
+            SpaceEvent::Removed { subject: [1; 32] },
+            SpaceEvent::LogAdvanced { seq: 15 },
+        ] {
+            assert_eq!(*rx.recv().await.unwrap(), want);
+        }
+    }
+
+    /// A sequencer goes away with its last holder or waiter, including a cancelled one,
+    /// and stays the same mutex until then.
+    #[tokio::test]
+    async fn sequencers_are_removed_when_unused() {
+        let hub = Hub::new();
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        let held = hub.lock_spaces(&[b]).await;
+        let both = [a, b];
+        // Holds `a`, waits for `b`, then is cancelled.
+        let waiter = tokio::time::timeout(Duration::from_millis(10), hub.lock_spaces(&both));
+        assert!(waiter.await.is_err());
+        assert_eq!(hub.0.sequencers.len(), 1, "only `b` is in use");
+        drop(hub.lock_spaces(&[a]).await);
+
+        let hub2 = hub.clone();
+        let next = tokio::spawn(async move { hub2.lock_spaces(&[b]).await });
+        tokio::task::yield_now().await;
+        drop(held);
+        let next = next.await.unwrap();
+        let blocked = tokio::time::timeout(Duration::from_millis(10), hub.lock_spaces(&both));
+        assert!(
+            blocked.await.is_err(),
+            "the handed-over lock still excludes"
+        );
+        drop(next);
+        assert_eq!(hub.0.sequencers.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sequencers_exclude_under_contention() {
+        let hub = Hub::new();
+        let busy: Arc<[std::sync::atomic::AtomicBool; 3]> = Arc::default();
+        let tasks: Vec<_> = (0..8u8)
+            .map(|t| {
+                let (hub, busy) = (hub.clone(), busy.clone());
+                tokio::spawn(async move {
+                    for i in 0..500u32 {
+                        let x = (u32::from(t) + i) as u8 % 3;
+                        let pair = [[x; 16], [(x + 1) % 3; 16]];
+                        let wait = Duration::from_micros(u64::from(i % 5) * 50);
+                        let lock = tokio::time::timeout(wait, hub.lock_spaces(&pair));
+                        let Ok(guard) = lock.await else { continue };
+                        for s in guard.spaces() {
+                            assert!(!busy[usize::from(s[0])].swap(true, Ordering::SeqCst));
+                        }
+                        tokio::task::yield_now().await;
+                        for s in guard.spaces() {
+                            busy[usize::from(s[0])].store(false, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(30), t)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(hub.0.sequencers.len(), 0);
+    }
+
+    /// Resident memory of idle subscriptions, each to its own space and account:
+    /// `HUB_BENCH_TOPICS=10000 cargo test --release -p fsync-server --lib hub_idle_memory --
+    /// --ignored --nocapture` (default 50,000). Run it alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "memory benchmark"]
+    fn hub_idle_memory() {
+        fn rss() -> i64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+        let n: u64 = std::env::var("HUB_BENCH_TOPICS").map_or(50_000, |v| v.parse().unwrap());
+        let hub = Hub::new();
+        let mut key = [0u8; 32];
+        let start = rss();
+        // Later rounds show that memory the allocator keeps after a drop is reused.
+        for round in 1..=4 {
+            let (mut spaces, mut accounts) = (Vec::new(), Vec::new());
+            for i in 0..n {
+                key[..8].copy_from_slice(&i.to_le_bytes());
+                spaces.push(hub.space_bus(key[..16].try_into().unwrap()));
+            }
+            let with_spaces = rss();
+            for i in 0..n {
+                key[..8].copy_from_slice(&i.to_le_bytes());
+                accounts.push(hub.account_bus(key));
+            }
+            let with_both = rss();
+            drop((spaces, accounts));
+            let topics = hub.0.spaces.len() + hub.0.accounts.len();
+            println!(
+                "round {round}, RSS over start: {n} spaces {} KiB, with {n} accounts {} KiB, \
+                 after drop {} KiB and {topics} topics",
+                with_spaces - start,
+                with_both - start,
+                rss() - start,
+            );
+            assert_eq!(topics, 0);
+        }
     }
 
     /// server.md S-11.2: kill by session, device, account; handles deregister on drop.

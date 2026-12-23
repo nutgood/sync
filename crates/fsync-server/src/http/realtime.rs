@@ -45,7 +45,9 @@ use crate::domain::keyring::append_keyring;
 use crate::domain::state::{Need, authorize_space, space_keys, wire_time};
 use crate::domain::truncation::record_position;
 use crate::error::{ApiError, ApiResult};
-use crate::hub::{ConnHandle, ConnId, Notify, SpaceEvent, reauth_requested};
+use crate::hub::{
+    AccountReceiver, ConnHandle, ConnId, SpaceEvent, SpaceReceiver, reauth_requested,
+};
 use crate::ratelimit::live_rate;
 use crate::state::AppState;
 use crate::store::tables;
@@ -372,7 +374,7 @@ fn validate_positions(
 }
 
 struct PendingSub {
-    rx: broadcast::Receiver<Arc<SpaceEvent>>,
+    rx: SpaceReceiver,
     start: StartPosition,
 }
 
@@ -402,7 +404,7 @@ struct Conn {
     subs: HashMap<[u8; 16], Sub>,
     ev_tx: mpsc::Sender<Forwarded>,
     ev_rx: mpsc::Receiver<Forwarded>,
-    notes: broadcast::Receiver<Arc<Notify>>,
+    notes: AccountReceiver,
     reauth: tokio::sync::watch::Receiver<u64>,
     next_generation: u64,
     pending: Option<Pending>,
@@ -1322,7 +1324,7 @@ impl Conn {
 fn spawn_forwarder(
     space: [u8; 16],
     generation: u64,
-    mut rx: broadcast::Receiver<Arc<SpaceEvent>>,
+    mut rx: SpaceReceiver,
     tx: mpsc::Sender<Forwarded>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
