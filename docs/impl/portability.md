@@ -1,5 +1,8 @@
 # Client portability
 
+See [the transfer guide](transfers.md) for the standalone browser package,
+the native adapter and the default behavior of custom hosts.
+
 The same [Rust client](../../crates/fsync-client/src/lib.rs) runs on the
 native test host and in Drive's browser worker. The ARM64 Android and iOS
 checks cover Rust types, including the optional SQLite SDK. Shipping a

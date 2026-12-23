@@ -1,5 +1,9 @@
 # Add encrypted sync to an existing SQLite app
 
+For a browser application, start with the
+[standalone SQLite example](transfers.md#sqlite-and-application-blobs).
+It includes typed parameters, a counter merge rule and offline refresh.
+
 Use [`fsync-sqlite`](../../crates/fsync-sqlite/src/lib.rs) when
 devices need to edit the same data independently and reconcile later. Your
 app keeps its SQL queries, tables, indexes, views and supported triggers.

@@ -34,12 +34,16 @@ Restrict `/admin` and `/admin/*` to operators. Only health probes need `/healthz
 
 ## Add a first-party browser app
 
+Use the [standalone browser SDK](impl/transfers.md#browser) to open the
+device, save files, read application blobs and synchronize SQLite data.
+The application provides the sign-in UI and a token callback.
+
 Register the exact origin and a unique client ID in `FSYNC_BROWSER_APPS` on Sync. The Drive client is registered automatically as `drive-web`. Use HTTPS outside loopback. Wildcards, paths, duplicate names and ambiguous registrations fail startup. An allowed origin can send requests to the public protocol and browser identity endpoints. It receives no administrator permissions. Origin checks constrain browsers. A native request can set its own headers, so authorization still requires credentials, device proofs and space permissions.
 
 1. Use the app's own client ID and namespace. Read `GET /v1/identity/config` for the instance salt and enabled sign-in methods. Send credential-free CORS requests with redirects disabled and bearer credentials only in the protocol's explicit headers.
 2. For provider login, register the exact `https://notes.fsync.cloud/sync/oidc/callback` on the same provider client. Each extra app uses its own origin with the `/sync/oidc/callback` path. Drive retains its `/drive/oidc/callback` path. Keep native client IDs separate.
 3. POST JSON to `/v1/identity/oidc/start` with an optional invitation code in `invite`. Keep `state` and `browser` in the initiating tab and visit `url`. Check the returned state, clear the callback URL, then POST `state`, `browser`, `code` and the provider's `iss` if present to `/v1/identity/oidc/finish`. Use the short-lived grant with the Sync client. See the [Drive flow](../drive/src/oidc.ts) and [OIDC guide](oidc.md).
-4. For local login, derive the instance-specific credential using the [browser implementation](../drive/src/store.ts) and POST `username`, `credential` and an optional `invite` to `/v1/identity/login`. Never send the password or local unlock key. POST `token` to `/v1/identity/logout` on sign-out.
+4. For local login, derive the instance-specific credential using the [credential helper](../crates/fsync-web/browser/store.ts) with the [same derivation domain](../drive/src/store.ts) and POST `username`, `credential` and an optional `invite` to `/v1/identity/login`. Never send the password or local unlock key. POST `token` to `/v1/identity/logout` on sign-out.
 5. Each origin has its own encrypted replica and device keys. Pair a new browser or recover it using the existing account. Only trust first-party code at these addresses. Code served by a client origin can access the data its user opens there.
 
 ## Build without Docker

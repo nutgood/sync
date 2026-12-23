@@ -1,0 +1,333 @@
+# Transfer files and application data with Sync
+
+Use `Space::put` in Rust or `space.put` in the [browser module](../../crates/fsync-web/browser/index.ts).
+Both take a source and commit the write to the local replica. The client
+prepares chunks, schedules uploads and retries interrupted work. A second
+device can read the new version once it has received the verified log entry.
+
+| What the app needs | Browser | Rust |
+| --- | --- | --- |
+| Save a file, creating missing folders | `space.put(path, file)` | `space.put(path, source, opts)` |
+| Save several files together | `space.putMany(inputs)` | `space.put_many(inputs)` |
+| Replace only a known version | `put` with `expectedVersion` | `node.write_if_current` |
+| Watch a directory | `space.watch(path, receive)` | `sync.events()` and `space.list(path)` |
+| Stream to a destination | `space.readTo(path, writable)` | `node.read_to(&mut sink)` |
+| Save several files | `space.readManyTo(outputs)` | `fsync_client_native::save_files` |
+| Keep a file or folder offline | `space.pin(path)` | `space.pin(path, true)` |
+| Store immutable app data | `space.putBlob(name, data)` | `space.blobs().put(name, source, media)` |
+| Sync SQL transactions | `space.sqlite.open(name, schema)` | [`fsync-sqlite`](sqlite.md) |
+| Wait for one space's writes | `await space.flush()` | `space.flush().await?` |
+
+## Browser
+
+From the workspace root, build the public ES module and TypeScript declarations.
+
+```sh
+./drive.sh build-sdk
+# For an app without SQLite, use SYNC_WASM_SQLITE=0 ./drive.sh build-sdk
+# For a scalar Wasm build, add SYNC_WASM_SIMD=0
+```
+
+Copy the **whole** `crates/fsync-web/dist/` directory to a directory such as
+`/sync/` on the application origin. Serve the files together, including the
+worker scripts and `.wasm` with MIME type `application/wasm`. Keep `index.js`
+revalidatable, and retain previously referenced assets while old tabs are
+open. Workers resolve their URLs relative to the module. The example uses
+[an import alias](../../crates/fsync-web/example/vite.config.mts) for this
+directory. No package registry or Drive UI is required at runtime.
+
+[Register the application's origin and client ID](../browser-apps.md#add-a-first-party-browser-app)
+on Sync. Use a fixed API origin and allow the application's workers, Wasm,
+HTTP and WebSocket connections in its content security policy. Serve only code
+you trust on the application origin. It can read opened files and keys.
+
+### Open a device
+
+```js
+import { openSync } from "/sync/index.js";
+
+const sync = await openSync({
+  origin: "https://sync.example.org",
+  clientId: "music-web",
+  namespace: "org.example.music",
+  account: signedInUser.id,
+  label: "Music on this browser",
+  getToken: fresh => session.getToken(fresh),
+  onEvent: event => showSyncEvent(event),
+  onActivity: activity => showRates(activity.upRate, activity.downRate),
+  onError: error => showDeviceError(error),
+});
+const state = await sync.begin();
+```
+
+The app supplies the user, [sign-in grant](../browser-apps.md#add-a-first-party-browser-app)
+and UI callbacks. Use a stable account identifier. `getToken` returns a
+token for this account or `null` if none is available. `fresh` requests
+a new sign-in. An existing device can open its saved replica offline.
+Keep the same origin, account, client ID and namespace across reloads.
+An optional `password` protects the local device and must be supplied on
+each open. Automatic protection lets supported tabs share a worker.
+With password protection or without worker sharing, close the other
+writer before reopening the same replica.
+
+| `state.phase` | Next step |
+| --- | --- |
+| `ready` | Open a space. Sync starts the background loop. |
+| `backup` | Show `state.text` privately. Ask the user for the two `state.groups` and call `sync.confirm([[number, answer], …])`. Number from one, including the prefix. |
+| `newDevice` | Call `sync.requestEnrollment()` or restore with `sync.recover(key)`. |
+| `pairing` | Show the code and fingerprint. On an existing device, compare both and check the requesting app before using `sync.approve(request)` from `sync.enrollments()`. On the new device call `sync.awaitEnrollment()`. |
+| `removed` | Stop using the removed device and return to the application's account recovery flow. |
+
+Handle the phase returned by each step. Do not log recovery material, tokens
+or enrollment details. The [two-device test](../../drive/tests/benchmark/sdk.ts)
+automates these steps only for disposable local accounts.
+
+### Save and read
+
+```js
+const space = await sync.space("Library");
+const stop = space.watch("/", renderDirectory, {onError: showFileError});
+const {id, write} = await space.put("/tracks/live.flac", file, {
+  signal: controller.signal,
+  onProgress: bytes => showPrepared(bytes, file.size),
+});
+await space.flush(); // Optional. The local save already returned a receipt.
+stop();
+```
+
+Subscribe to a path that exists, or start with `"/"`. For a list of
+files, use one `putMany`. Paths must be distinct and target the same
+space. The result has ordered `ids` and one `write` receipt. The local
+write is atomic. A batch beyond the server limit fails as a unit. Split
+larger collections into smaller selections when atomicity across the
+entire collection is unnecessary.
+
+```js
+await space.putMany(files.map(file => ({path: "/" + file.name, file})));
+const info = await space.stat("/concert.flac");
+if (info?.version) {
+  await space.readTo("/concert.flac", await destination.createWritable(), {
+    version: info.version,
+    onProgress: bytes => showSaved(bytes, info.size),
+  });
+}
+```
+
+The destination can be any `WritableStream<Uint8Array>`. Sync waits for
+each write, closes on success and requests an abort on failure. The
+destination owns publication of the result. Use a temporary destination
+if a partial result would be unsafe. `readManyTo` opens destinations only
+when their slot is available. Each closes independently. A failed
+selection can leave earlier completed files in place.
+
+`space.read(path, {range: [start, end]})` returns a Blob in memory.
+The end is exclusive. Prefer `readTo` for a whole large file. For an
+existing version, pass `{version}`. To guard an edit with the version
+you opened, pass `{expectedVersion: info.version}` to `put`. Other
+devices may still make concurrent edits. Check `stat().conflict`.
+
+### Receipts and progress
+
+* `write.space` and `write.intent` identify a durable operation. Treat
+  IDs and log sequences as opaque strings. `write.bytes` counts input
+  bytes. `write.pendingBytes` is a snapshot of queued encrypted bytes.
+* `onProgress` counts prepared input or delivered output. `onActivity`
+  reports aggregate device rates in bytes per second. Browser uploads
+  count completed requests, so their rate changes in steps.
+* Install a listener for `committed` and `blocked` before starting work.
+  `space.pending()` lists unsettled writes after a restart. Zero remaining
+  bytes can still mean a manifest or log entry needs confirmation.
+* `space.flush()` rejects on a connection failure or a blocked write.
+  `sync.flush()` covers all followed spaces and returns status. Check
+  `pending`, `blocked` and `faults`. Keep the client open to make progress.
+  A closed browser resumes durable work when reopened.
+* An `AbortSignal` can stop a read or cancel staging. Once the local
+  commit begins, await the result. Use `sync.discard(write)` for a
+  cancellable queued write. Discarding a batch affects every file in it.
+  `sync.retry()` retries blocked operations. Neither undoes a published edit.
+* Release subscriptions and call `await sync.close()` when finished.
+  Closing releases this connection and keeps its replica on the device.
+
+### Offline storage
+
+The browser has a 128 MiB opportunistic cache. Sequential reads larger
+than the budget bypass it. A later read may need a connection. A pin
+is an explicit device-local selection with a separate budget. Wait
+for `ready` and check `skipped` when pinning a folder. Nested mounts
+need their own selections. `sync.pins()` lists selections and usage.
+`sync.refreshPins()` checks the current tree and refreshes changed
+copies. `sync.unpin(item)` works by ID after a rename. Files, folders
+and databases can all be pinned. Keep enough quota for pending work.
+Clearing site data or browser eviction of the entire origin can erase
+unsynced edits. Keep a separate backup.
+
+### SQLite and application blobs
+
+The default package includes SQLite. Each client opens the same
+application-defined schema. Use `create` once if other devices should be
+able to discover the schema. `open` uses the definition supplied by
+your app. Review a discovered or imported schema before using it.
+
+```js
+/** @type {import("/sync/index.js").Schema} */
+const schema = {
+  version: 1,
+  ddl: "CREATE TABLE tracks(id INTEGER PRIMARY KEY, title TEXT, plays INTEGER, cover BLOB)",
+  rules: [{table: "tracks", column: "plays", merge: "counter"}],
+};
+const db = await space.sqlite.open("library", schema);
+await db.execute("INSERT INTO tracks VALUES (?, ?, 0, ?)", [1, "Live", coverBytes]);
+await db.execute("UPDATE tracks SET plays = plays + 1 WHERE id = ?", [1]);
+await space.flush();
+await db.refresh();
+const {rows} = await db.query("SELECT title, plays FROM tracks");
+await db.close();
+```
+
+Route writes through the handle. `query` reads the current local snapshot.
+On a space change, refresh the database and inspect `db.state.conflicts`.
+Counter increments from separate devices add together. Register, set
+and text rules have different merge behavior. BLOBs cross the worker
+boundary as typed arrays and large integers use `bigint`. For schema
+support, row identity, import, conflict handling and payload limits, see
+[SQLite sync](sqlite.md) and the [working example](../../crates/fsync-web/example/library.ts).
+
+For a large independent attachment, use `space.putBlob(name, blob)`.
+Store its returned `id` in a row or document and use
+`space.getBlobTo(id, writable)` to retrieve it. A blob upload and a SQL
+transaction are separate writes. The [stream and blob guide](streams.md)
+describes retention and access after sharing.
+
+## Rust
+
+Supply the native host with the application's ID token provider or use
+`open_native` with a configured device. Drive `sync.run()` on a local
+executor for a persistent application. A short-lived command can use
+`sync.with_transfers` around the save and flush. The
+[two-device Rust example](../../crates/fsync-e2e/examples/transfers.rs)
+includes setup, multi-file writes and byte verification.
+
+```rust
+use std::path::Path;
+use fsync_client::{Space, Sync};
+use fsync_client_native::{file_source, save_file, FileMode};
+
+async fn copy(
+    sync: &Sync, space: &Space, input: &Path, output: &Path,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let source = file_source(input).await?;
+    let node = sync.with_transfers(async {
+        let node = space.put("/video.mp4", source, Default::default()).await?;
+        space.flush().await?;
+        Ok::<_, fsync_client::Error>(node)
+    }).await?;
+    Ok(save_file(node.read(None), output, FileMode::CreateNew).await?)
+}
+```
+
+`file_source` reads incrementally. For regular files, it checks the
+observed length and modification time. Use an immutable snapshot for
+a source with concurrent writers. `save_file` publishes via a temporary
+file beside the chosen destination. Use `FileMode::Replace` only when
+overwriting the destination is intentional. `Writer` adapts a Tokio
+writer for `read_to`. Flush your own writer afterwards.
+
+* `space.put_many(vec![(path, source, options), …])` groups upserts in
+  input order. `parent.create_files` creates new siblings only. For
+  multi-file downloads, supply distinct local paths to `save_files`.
+* `let job = sync.transfer()` creates an optional handle. Wrap one
+  operation in `job.run(space.put(...)).await`. A clone can call
+  `progress()` or `cancel()` while it runs. Keep polling to completion.
+  `cancel()` returns false once committing starts. After a successful
+  put, `progress().intent` identifies the outbox entry and
+  `TransferPhase::Synced(seq)` confirms it in the verified log.
+  `Space::cancel_pending` is a separate operation on an eligible intent.
+* `space.blobs().put` and application streams use the same staging
+  machinery. SQL transactions guarded by a specific log head keep their
+  publication checks. Large inputs are prepared outside the space lock.
+* For a custom native transport or store, wrap `Host::new(...)` with
+  `fsync_client_native::with_native_transfers`. On a portable host the
+  optional `TransferWorkers` trait supplies trusted local helpers.
+  `LocalStore::commit_blobs` can combine a durable group and its metadata.
+  `replace_cache` can atomically evict old cache entries in that write.
+  Both have portable defaults.
+
+## What Sync does automatically
+
+A running, connected client can send **durably staged encrypted chunks**
+while reading a large input. This can consume bandwidth and leave
+unreferenced ciphertext on the server if a save is cancelled. The
+manifest, edges and signed changes wait for the local commit.
+`Host::with_upload_policy(UploadPolicy::AfterCommit)` delays all upload
+traffic until then. Explicit transactions use this behavior already.
+
+Workers scan and seal batches within a memory budget. Uploads probe the
+link, group short writes, and persist the contiguous acknowledged prefix.
+After interruption the outbox rechecks which chunks the server holds.
+Reads fetch ahead within a bounded window and deliver verified bytes to
+the sink in order. A temporary network interruption can resume at an
+undelivered range of the same version. If the read ultimately fails,
+reopen a fresh destination or request the remaining range of that exact
+version. Drive handles the conflict UI and assembles ZIP archives. No new server route is required.
+
+## Run the checks
+
+From the root of the workspace, use the [build prerequisites](../../drive/INSTALL.md).
+Browser tests start temporary API and application origins and use two
+isolated disk-backed browser profiles. They do not need an existing account.
+
+```sh
+./drive.sh test-sdk
+SYNC_WASM_SQLITE=0 ./drive.sh test-sdk
+cargo run --release --locked -p fsync-e2e --example transfers -- ./video.mp4
+```
+
+The native command accepts one or more local files and prints JSON.
+It uses a fresh local server and two enrolled devices. `committed_s`
+measures the first device's flush, `visible_s` includes the peer's
+refresh and `download_s` measures the save. Byte comparisons run
+outside these timers. See [the benchmark instructions](#measure-the-browser-client)
+to compare a standalone browser app with Drive.
+
+### Measure the browser client
+
+```sh
+out=$(mktemp -d)
+export DRIVE_BENCH_FILES="$out/input"
+export DRIVE_BENCH_NETWORKS=fiber,remote
+export DRIVE_BENCH_MB=1,10,100,1000
+export DRIVE_BENCH_REPEAT=3
+export DRIVE_TRANSFER_BENCH=1 DRIVE_SELECTION_BENCH=1
+DRIVE_SDK_BENCH=1 DRIVE_BENCH_REPORT="$out/sdk.jsonl" \
+  ./drive.sh test-sdk --grep 'standalone client (files|selection)'
+```
+
+The harness generates incompressible inputs and reuses each trial's
+files. Keep the input directory and compare the same files and link
+profiles on Drive. The separate web server must be built before
+measuring the split deployment.
+
+```sh
+./drive.sh build
+(cd drive && npm run build:admin && npm run build:drive)
+cargo build --release --locked -p drive-web
+bin="${CARGO_TARGET_DIR:-$PWD/target}/release"
+export DRIVE_BIN="$bin/drive" DRIVE_BENCH_WEB_BIN="$bin/drive-web"
+export DRIVE_BENCH_REPORT="$out/drive.jsonl"
+(cd drive && npm test -- --workers=1 tests/transfer-bench.spec.ts tests/selection-bench.spec.ts)
+```
+
+Use absolute paths for a custom `CARGO_TARGET_DIR`. Link profiles are
+defined in [the TCP relay](../../drive/tests/benchmark/link.ts).
+Bandwidth and delay are shared across the browser connections in
+each direction. The relay does not simulate packet loss. For a fast
+smoke test choose `local` and `1,10`. The 1 GB `mobile` case takes
+roughly 17 minutes **per application and trial**.
+
+`localMs` ends when the first device has saved the write. `uploadMs`
+starts at the same action and ends when the second device sees the
+file. `downloadMs` measures saving from that second device. It excludes
+subsequent content comparisons. The SDK writes each file in a selection
+to its own destination. Drive saves a ZIP, which the test unpacks to
+check every file. Use medians of matching trials and keep the link,
+browser, storage profile and deployment constant.

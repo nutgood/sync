@@ -1,5 +1,8 @@
 # Application streams and immutable blobs
 
+The [browser and Rust transfer guide](transfers.md) covers incremental
+uploads and verified downloads for application attachments.
+
 Draft 0.3 §13.4 exposes the signed log, named event streams, local reducers
 and encrypted, content-addressed storage. These Rust APIs work in the native
 and browser clients. The Drive database demo uses named streams. There is no

@@ -1,5 +1,9 @@
 # Encrypted Drive transfers
 
+For new applications, see [Sync transfers](transfers.md) and the
+[standalone browser benchmark](transfers.md#measure-the-browser-client).
+The measurements below describe the earlier Drive experiments.
+
 On a simulated gigabit link with Drive and Sync on **separate origins**,
 a 1 GB file appeared on the other device in **10.412 seconds**, down
 from 37.340. Saving it there took **8.509 seconds**, down from 11.848.

@@ -69,6 +69,19 @@ See the [two-browser guide](docs/impl/drive.md) for detailed steps, including wh
   <img src="docs/impl/drive/shared-mobile.png" width="29%" alt="A photo opened through a view-only link on a phone">
 </p>
 
+## Build your own client
+
+Use the [Sync transfer guide](docs/impl/transfers.md) for browser and Rust applications.
+Save files with `space.put`, submit selections together and stream verified reads to a destination.
+The same client handles application blobs, offline edits and SQLite changes.
+
+Run `./drive.sh build-sdk` to produce a static browser module with workers,
+WebAssembly and TypeScript declarations under `crates/fsync-web/dist/`.
+The [file example](crates/fsync-web/example/files.ts) and
+[SQLite example](crates/fsync-web/example/library.ts) import only the public module.
+The [native example](crates/fsync-e2e/examples/transfers.rs) creates two temporary
+devices and checks every byte.
+
 ## Try SQLite sync
 
 Open **App data → Try trip planner**. Have each browser edit the same stop while disconnected. Add votes, change tags and edit the note. On reconnect, check the combined result in both the planner and the SQL console. **Try a merge → Run merge** also demonstrates a conflict using two local copies on a single device.
@@ -119,6 +132,7 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh bundle` | Builds a standalone executable under `target/drive-bundle/` for the build machine's platform. |
 | `./drive.sh test` | Builds the standalone executable, runs native and WebAssembly tests, then exercises fresh instances in Chromium. |
 | `./drive.sh test-wasm` | Runs portable Rust tests under Node.js without a browser. |
+| `./drive.sh test-sdk` | Builds and tests a separate browser app against Sync, including an offline restart and interrupted transfers. |
 | `DRIVE_BROWSER=firefox ./drive.sh test` | Runs the same browser scenarios in Firefox. Use `webkit` for WebKit. |
 | `./drive.sh test-compose` | Checks container replacement, HTTP and HTTPS, PostgreSQL 19, operator key rotation and backup recovery. |
 | `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Verifies database failover and a full restore in a [disposable kind cluster](charts/sync/README.md#reproduce-the-checks). |
