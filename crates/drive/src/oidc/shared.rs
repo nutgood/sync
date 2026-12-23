@@ -10,8 +10,13 @@ use zeroize::Zeroizing;
 use super::*;
 
 const ATTEMPTS: MapTable<Pending> = MapTable::new(Table::Transient);
-const INDEX: &[u8] = b"oidc/expiry/1/";
-const LOGIN: &[u8] = b"oidc/login/1/";
+const INDEX: &[u8] = b"oidc/expiry/2/";
+const LOGIN: &[u8] = b"oidc/login/2/";
+// The first byte of the server-generated state digest selects one of
+// 256 independent ranges per provider/callback. Cap the work and storage
+// of each, even when browsers abandon their logins.
+const PER_SHARD: usize = 128;
+const CLEANUP: usize = 8;
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
@@ -29,14 +34,18 @@ fn browser_key(proof: &str) -> Result<AeadKey, Denied> {
 }
 
 fn key(binding: &[u8; 32], state: &str) -> Vec<u8> {
-    [LOGIN, binding, &digest(state)].concat()
+    let hash = digest(state);
+    [LOGIN, &hash[..1], binding, &hash].concat()
+}
+
+fn scope(id: &[u8]) -> Vec<u8> {
+    [INDEX, &id[LOGIN.len()..id.len() - 32]].concat()
 }
 
 fn index(id: &[u8], created: Ms) -> Vec<u8> {
-    let (binding, hash) = id[LOGIN.len()..].split_at(32);
+    let hash = &id[id.len() - 32..];
     [
-        INDEX,
-        binding,
+        scope(id).as_slice(),
         &created.saturating_add(FLOW_MS).to_be_bytes(),
         hash,
     ]
@@ -77,10 +86,9 @@ impl Pending {
     }
 
     fn insert(&self, tx: &mut dyn WriteTx, id: &[u8]) -> Result<bool, StoreError> {
-        // Count only the small expiry keys. Keep the same bounded limit per
-        // provider and callback across all API replicas. Clear expired entries
-        // even if no browser ever returned to redeem them.
-        let scope = [INDEX, &id[LOGIN.len()..LOGIN.len() + 32]].concat();
+        // Only inspect expiry keys for this shard. Expired attempts are
+        // rejected on redemption regardless of when they are collected.
+        let scope = scope(id);
         let end = [
             scope.as_slice(),
             &self.created.saturating_add(1).to_be_bytes(),
@@ -89,11 +97,11 @@ impl Pending {
         let rows = tx.scan(
             Table::Transient,
             KeyRange::prefix(&scope, &mut Vec::new()),
-            MAX_ATTEMPTS,
+            PER_SHARD,
             Dir::Asc,
         )?;
         let mut active = rows.len();
-        for (entry, _) in rows.into_iter().take_while(|(k, _)| *k < end) {
+        for (entry, _) in rows.into_iter().take(CLEANUP).take_while(|(k, _)| *k < end) {
             let hash = entry
                 .get(scope.len() + 8..)
                 .filter(|v| v.len() == 32)
@@ -104,7 +112,7 @@ impl Pending {
             tx.delete(Table::Transient, &entry)?;
             active -= 1;
         }
-        if active >= MAX_ATTEMPTS || ATTEMPTS.exists(tx, id)? {
+        if active >= PER_SHARD || ATTEMPTS.exists(tx, id)? {
             return Ok(false);
         }
         ATTEMPTS.put(tx, id, self)?;
@@ -279,6 +287,71 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    async fn live_postgres_parallel_sign_in_challenges() {
+        use fsync_server::{DatabaseConfig, PostgresStore};
+        let cfg = DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            ..Default::default()
+        };
+        let stores = tokio::task::spawn_blocking(move || {
+            [0, 1].map(|_| Arc::new(PostgresStore::open(&cfg).unwrap()) as Arc<dyn MetaStore>)
+        })
+        .await
+        .unwrap();
+        let binding = *blake3::hash(token().unwrap().as_bytes()).as_bytes();
+        const N: usize = 384;
+        let mut attempts = JoinSet::new();
+        let gate = Arc::new(tokio::sync::Semaphore::new(32));
+        let start = std::time::Instant::now();
+        for i in 0..N {
+            let proof = token().unwrap();
+            let id = key(&binding, &token().unwrap());
+            let row = Pending::new(&id, NOW, None, &proof, SAMPLE).unwrap();
+            let db = stores[i % 2].clone();
+            let gate = gate.clone();
+            attempts.spawn(async move {
+                let _permit = gate.acquire().await.unwrap();
+                let lookup = id.clone();
+                assert!(run_write(db, move |tx| row.insert(tx, &id)).await.unwrap());
+                (i, proof, lookup)
+            });
+        }
+        let mut issued = Vec::new();
+        while let Some(result) = attempts.join_next().await {
+            issued.push(result.unwrap());
+        }
+        assert_eq!(issued.len(), N);
+        let saved = start.elapsed();
+        let mut callbacks = JoinSet::new();
+        for (i, proof, id) in issued {
+            let secret = browser_key(&proof).unwrap();
+            let db = stores[1 - i % 2].clone();
+            let gate = gate.clone();
+            callbacks.spawn(async move {
+                let _permit = gate.acquire().await.unwrap();
+                let data = run_write(db, move |tx| take(tx, &id, &secret, NOW + 1))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&*data.challenge, SAMPLE);
+            });
+        }
+        while let Some(result) = callbacks.join_next().await {
+            result.unwrap();
+        }
+        eprintln!(
+            "shared challenge store, {N} attempts, 32 concurrent, save {saved:?}, consume {:?}",
+            start.elapsed() - saved
+        );
+    }
+
     #[tokio::test]
     async fn capacity_and_expiry_are_per_callback() {
         let (_dir, db) = db();
@@ -290,12 +363,24 @@ mod tests {
             assert!(take(tx, &id, &browser_key(&proof).unwrap(), NOW + FLOW_MS)?.is_none());
             // Populate the full index directly. Only the bound and cleanup
             // matter here, not sealing hundreds of identical test payloads.
-            for i in 0..MAX_ATTEMPTS {
-                let k = key(&[1; 32], &i.to_string());
+            for i in 0..PER_SHARD {
+                let mut k = id.clone();
+                let n = k.len();
+                k[n - 4..].copy_from_slice(&(i as u32).to_be_bytes());
                 ATTEMPTS.put(tx, &k, &row)?;
                 tx.put(Table::Transient, &index(&k, NOW), &[])?;
             }
             assert!(!row.insert(tx, &id)?);
+            // A full shard does not reject a different shard.
+            let adjacent = (0..1024)
+                .map(|i| key(&[1; 32], &i.to_string()))
+                .find(|k| scope(k) != scope(&id))
+                .unwrap();
+            assert!(
+                Pending::new(&adjacent, NOW, None, &proof, SAMPLE)
+                    .unwrap()
+                    .insert(tx, &adjacent)?
+            );
             let other = key(&[2; 32], "first");
             assert!(
                 Pending::new(&other, NOW, None, &proof, SAMPLE)
@@ -305,9 +390,9 @@ mod tests {
             let later = Pending::new(&id, NOW + FLOW_MS, None, &proof, SAMPLE).unwrap();
             assert!(later.insert(tx, &id)?);
             assert_eq!(
-                tx.scan(Table::Transient, KeyRange::all(), 8, Dir::Asc)?
+                tx.scan(Table::Transient, KeyRange::all(), 1000, Dir::Asc)?
                     .len(),
-                4
+                2 * (PER_SHARD - CLEANUP + 3)
             );
             Ok(())
         })
