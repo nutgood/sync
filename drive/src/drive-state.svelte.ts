@@ -4,7 +4,7 @@ import { online } from "svelte/reactivity/window";
 import { message, OfflineError } from "./bridge";
 import { browse, type Location, type View, titles } from "./model";
 import type { Session } from "./session";
-import { ROOT, type Folder, type Item, type Offline, type Space, type SyncStatus, type Usage } from "./types";
+import { ROOT, type Folder, type Item, type Offline, type Space, type StagedFile, type SyncStatus, type Usage } from "./types";
 
 // One instance per unlocked session. URLs and history carry only a page index.
 // All decrypted labels and the search term live in memory.
@@ -32,7 +32,7 @@ export class DriveState {
   paused = $state(false);
   linkError = $state("");
   linkOffline = $state(false);
-  staging = $state.raw({count:0,file:""});
+  staging = $state.raw<{count:number;file:string;adding?:StagedFile}>({count:0,file:""});
   progress = $state.raw({done:0,total:0});
   downloadProgress = $state.raw({done:0,total:0});
   private tick = $state(0);

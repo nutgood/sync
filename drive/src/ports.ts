@@ -107,7 +107,7 @@ export class Connections {
     if ("transfers" in reply) this.snapshots.set("transfers",reply);
     if ("event" in reply) {
       const type = reply.event.type;
-      if (type==="status" || type==="staging" || type==="progress" || type==="downloadProgress") this.snapshots.set(type,reply);
+      if (type==="status" || type==="staging" || type==="progress") this.snapshots.set(type,reply);
       if (type==="reauth" || type==="paused") this.snapshots.set("paused",reply);
       if (type==="resumed") this.snapshots.delete("paused");
     }

@@ -90,6 +90,11 @@
   const searching = $derived(!!drive.query.trim());
   const top = $derived(!loc.path.length);
   const view = $derived(searching ? "search" : top ? loc.view : "drive");
+  const adding = $derived.by(()=>{
+    const file=drive.staging.adding;
+    return file && view==="drive" && file.space===here.space && file.parent===here.node &&
+      !files?.some(f=>f.name===file.name) ? file : undefined;
+  });
   const title = $derived(searching ? "Search results" : viewer || !top ? here.name : titles[loc.view]);
   const canWrite = $derived(!viewer && view === "drive" && writable(drive.current) && drive.current?.root?.kind === "folder");
   const canEdit = (f:Item) => !viewer && writable(spaces.get(target(f).space));
@@ -479,9 +484,9 @@
               {/if}
               {#if allEditable}<IconButton label="Trash selected" disabled={!!job} onclick={() => show({kind:"trash",files:picked})}><Trash2 size={18}/></IconButton>{/if}
             </div>
-          {:else if !single && files?.length}
+          {:else if !single && (files?.length || adding)}
             <div class="tools-row">
-              <span>{files.length} {files.length === 1 ? "item" : "items"}</span>
+              <span>{#if files?.length}{files.length} {files.length === 1 ? "item" : "items"}{adding ? " · " : ""}{/if}{adding ? "1 preparing" : ""}</span>
               <ViewControls {grid} setGrid={v => grid = v} order={sort} change={v => sort = v}/>
             </div>
           {/if}
@@ -491,8 +496,9 @@
             <SharedDocument {bridge} file={files[0]}/>
           {:else if single && files[0]}
             <SharedFile {bridge} file={files[0]} {open}/>
-          {:else if files.length}
-            <Library {grid} {bridge} {view} {spaces} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}/>
+          {:else if files.length || adding}
+            <Library {grid} {bridge} {view} {spaces} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}
+              {adding} prepared={drive.progress.done}/>
           {:else if view!=="offline" || !drive.offline?.databases.length}
             <Empty {view} first={top && view === "drive" && !viewer} canWrite={canWrite && !job} add={() => picker?.click()}
               samples={() => transfer(samples)} join={() => show({kind:"join"})}/>

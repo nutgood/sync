@@ -42,6 +42,12 @@
           {#if queued>1}<small>+{queued-1} queued</small>{/if}
         </div>
         {@render amount(progress,progress.total && progress.done>=progress.total ? "Saving locally" : "Encrypting on device","")}
+        {#if traffic.uploading && !(showNetwork && uploading)}
+          <div class="info">
+            <span>Uploading encrypted data</span>
+            <span>{traffic.upRate ? readable(traffic.upRate)+"/s" : "Measuring…"}</span>
+          </div>
+        {/if}
       </div>
     {/if}
     {#if job}

@@ -9,7 +9,7 @@ import { Scans } from "./scan";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import { Connections, type Client } from "./ports";
-import type { DriveEvent, Entry, Login, OpenDrive, Packet, RequestData } from "./types";
+import type { DriveEvent, Entry, Login, OpenDrive, Packet, RequestData, StagedFile } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const connections = new Connections();
@@ -372,12 +372,12 @@ const host = {
   blobList: (kind: number) => store().listBlobs(kind),
   async scanBlock(...args: Parameters<Scans["read"]>) {
     const block=await scans.read(...args);
-    event({type:"progress",done:args[1]+block[0].length,total:args[0].size});
+    reportProgress(args[0],args[1]+block[0].length);
     return block;
   },
   async slice(file: Blob, start: number, size: number) {
     const chunk = new Uint8Array(await file.slice(start, start + size).arrayBuffer());
-    event({ type: "progress", done: start + chunk.length, total: file.size });
+    reportProgress(file,start+chunk.length);
     return chunk;
   },
   async receive(download: Download, bytes: Bytes) {
@@ -494,13 +494,23 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       const office:{space:string;node:string}[]=[];
       const errors=await upload(async(op,fields,file)=>{
         if (closing) throw new Error("Drive is locked.");
-        const result=await handle(client,{id:0,request:{op,...fields} as RequestData,blob:file});
+        if(op==="upload" && file && !replace && "name" in fields){
+          adding={space:fields.space,parent:fields.parent,name:fields.name,size:file.size,media:file.type||null};
+          staging();
+        }
+        const run=()=>handle(client,{id:0,request:{op,...fields} as RequestData,blob:file});
+        // Nested folder uploads use the same paginated directory snapshot
+        // as the visible folder. Do not let either replace the other's cursor.
+        const result=op==="list" ? await enqueue("pages",run) : await run();
         if (op==="upload" && file && file.size<=maxFile && "name" in fields && (extension(fields)||isPdf(fields))) {
           office.push({space:fields.space,node:result});
         }
         if (op!=="list") event({type:"changed"});
         return result;
       },destination,files,(file,index)=>{
+        adding=undefined;
+        currentSource=file;
+        progressAt=-Infinity;
         currentFile = files.length>1 ? (index+1)+" of "+files.length+" · "+file.name : file.name;
         event({type:"progress",done:0,total:file.size});
         staging();
@@ -532,7 +542,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
           const now = performance.now();
           if (done >= total || now-last >= 80) {
             last = now;
-            event({type:"downloadProgress",done,total});
+            client.send({event:{type:"downloadProgress",done,total}});
           }
         };
       }
@@ -577,6 +587,11 @@ const lanes = {
   thumbnails:Promise.resolve(), pages:Promise.resolve(), writes:Promise.resolve(),
   presence:Promise.resolve(), drafts:Promise.resolve(),
 };
+function enqueue<T>(lane:keyof typeof lanes,run:()=>Promise<T>){
+  const job=lanes[lane].then(run,run);
+  lanes[lane]=job.then(()=>{},()=>{});
+  return job;
+}
 function lane({request, preview}: Packet) {
   switch (request.op) {
     case "latestDraft": case "stageDraft": case "discardDraft": case "drafts": return "drafts";
@@ -603,7 +618,17 @@ const changes = new Set<RequestData["op"]>([
 ]);
 let queued=0;
 let currentFile="";
-const staging=()=>event({type:"staging",count:queued,file:currentFile});
+let currentSource:Blob|undefined;
+let adding:StagedFile|undefined;
+let progressAt=-Infinity;
+function reportProgress(file:Blob,done:number){
+  if(file!==currentSource) return;
+  const now=performance.now();
+  if(done<file.size && now-progressAt<60) return;
+  progressAt=now;
+  event({type:"progress",done,total:file.size});
+}
+const staging=()=>event({type:"staging",count:queued,file:currentFile,adding});
 let syncing: Promise<unknown> | undefined;
 connections.listen(ready,(client,data) => {
   const {previews}=client;
@@ -638,6 +663,8 @@ connections.listen(ready,(client,data) => {
       if (batch) {
         queued--;
         currentFile="";
+        currentSource=undefined;
+        adding=undefined;
         event({type:"progress",done:0,total:0});
         staging();
       }
@@ -648,6 +675,6 @@ connections.listen(ready,(client,data) => {
     }
   };
   const key = lane(data);
-  if (key) lanes[key] = lanes[key].then(run,run);
+  if (key) void enqueue(key,run);
   else void run();
 },()=>scans.releaseSlots());

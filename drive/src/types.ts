@@ -124,13 +124,14 @@ export interface Incoming { id: Id; from: string; role: Role; status: string; sp
 export interface Access { members: Member[]; invites: Invite[] }
 export interface Pending { space: Id; intent: number; label: string; state: string; blocked: string | null; bytes: number; staged: number }
 export interface Checkpoint { seq: number; signed: number; objections: number }
+export type StagedFile={space:Id;parent:Id;name:string;size:number;media:string|null};
 export type DriveEvent =
   | { type: "live"; space: Id }
   | { type: "status"; status: SyncStatus }
   | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" }
   | { type:"resumed"; username?:string; emailUnverified?:boolean }
   | { type: "alert" | "fatal" | "signedOut"; message: string }
-  | { type:"staging"; count:number; file:string }
+  | { type:"staging"; count:number; file:string; adding?:StagedFile }
   | { type: "progress"; done: number; total: number }
   | { type: "downloadProgress"; done: number; total: number }
   | { type: "registered" | "setupInterrupted" };
