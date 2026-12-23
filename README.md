@@ -1,6 +1,6 @@
 # Sync and Drive
 
-**Sync** is a portable Rust client and single-node server for [Draft 0.3](PROTOCOL.md). It supports files and versions, collaborative documents, typed metadata, indexes, application event streams, blobs and end-to-end encrypted SQLite data.
+**Sync** is a portable Rust client and self-hosted server for [Draft 0.3](PROTOCOL.md). It supports files and versions, collaborative documents, typed metadata, indexes, application event streams, blobs and end-to-end encrypted SQLite data.
 
 **Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. The host stores the encrypted changes. The clients reconcile them.
 
@@ -41,7 +41,7 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 
 **Upgrading an existing server** requires a maintenance window for SQLite schema 2 and PostgreSQL schema 4. Stop all API processes and back up the database and corresponding files or objects together before starting the new version. SQLite upgrades on first open. Follow [the PostgreSQL upgrade procedure](docs/postgresql.md) for PostgreSQL. Old binaries cannot maintain the new indexes. To roll back, restore the matching backup before starting the old version.
 
-- [Run multiple Sync API servers](docs/replicas.md) on PostgreSQL and shared object storage.
+- [Run multiple Sync API servers](docs/replicas.md) on PostgreSQL and shared object storage with the [Helm cluster profile](charts/sync/README.md#run-multiple-api-replicas).
 - [Size PostgreSQL and test throughput](docs/scale.md) with real uploads, retention and object deletion.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
 - [Run Drive separately from the Sync API](docs/browser-apps.md) and register additional browser clients.

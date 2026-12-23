@@ -39,7 +39,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "uploads", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
+  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "cluster", "s3", "uploads", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
   "properties": {
     "global": { "type": "object" },
     "image": {
@@ -125,6 +125,41 @@
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)$"
     },
+    "cluster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "replicas", "rollingUpdate", "drainSeconds"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "rollingUpdate": { "type": "boolean" },
+        "drainSeconds": { "type": "integer", "minimum": 0, "maximum": 600 }
+      }
+    },
+    "s3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "bucket", "prefix", "region", "auth", "accessKeyIdKey", "secretAccessKeyKey", "caKey", "audience", "maxRequests", "bulkDelete"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "bucket": { "type": "string", "maxLength": 63, "pattern": "^([a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)*)?$" },
+        "prefix": { "type": "string", "maxLength": 512, "pattern": "^[-._A-Za-z0-9]+(/[-._A-Za-z0-9]+)*$" },
+        "region": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9-]+$" },
+        "endpoint": { "type": "string", "pattern": "^(https://[a-z0-9.-]+(:[1-9][0-9]{0,4})?/?)?$" },
+        "caSecret": { "$ref": "#/definitions/name" },
+        "caKey": { "$ref": "#/definitions/key" },
+        "maxRequests": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "bulkDelete": { "type": "boolean" },
+        "auth": { "type": "string", "enum": ["files", "web-identity"] },
+        "existingSecret": { "$ref": "#/definitions/name" },
+        "accessKeyIdKey": { "$ref": "#/definitions/key" },
+        "secretAccessKeyKey": { "$ref": "#/definitions/key" },
+        "sessionTokenKey": { "$ref": "#/definitions/optionalKey" },
+        "serviceAccountName": { "$ref": "#/definitions/name" },
+        "roleArn": { "type": "string", "pattern": "^(arn:[a-z0-9-]+:iam::[0-9]{12}:role/[-A-Za-z0-9_+=,.@/]+)?$" },
+        "audience": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^[:space:]]+$" }
+      }
+    },
     "uploads": {
       "type": "object", "additionalProperties": false,
       "required": ["spoolSize", "maxConcurrent", "maxPerAccount", "idleTimeoutSeconds"],
@@ -200,12 +235,13 @@
     "database": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "poolSize", "cnpg", "external"],
+      "required": ["mode", "poolSize", "partitions", "cnpg", "external"],
       "properties": {
         "mode": {
           "type": "string",
           "enum": ["cnpg", "external", "sqlite"]
         },
+        "partitions": { "type": "integer", "enum": [0, 1, 2, 4, 8, 16, 32, 64, 128, 256] },
         "poolSize": {
           "type": "integer",
           "minimum": 1,

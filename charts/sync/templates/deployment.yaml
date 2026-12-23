@@ -6,6 +6,9 @@
 {{- $cluster := include "sync.database" . -}}
 {{- $oidc := $v.oidc -}}
 {{- $admin := $v.admin -}}
+{{- $s3 := $v.s3 -}}
+{{- $mode := $v.cluster -}}
+{{- $rolling := and $mode.enabled $mode.rollingUpdate (not $v.maintenance) -}}
 {{- $keyLogin := and $admin.enabled $admin.keyLogin -}}
 {{- $a := $admin.oidc -}}
 apiVersion: apps/v1
@@ -18,10 +21,19 @@ metadata:
     {{- include "sync.labels" . | nindent 4 }}
     {{- include "sync.selectorLabels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ ternary (ternary 0 1 $s3.enabled) (int $mode.replicas) $v.maintenance }}
   revisionHistoryLimit: 3
+  {{- if $rolling }}
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- else }}
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "sync.selectorLabels" . | nindent 6 }}
@@ -38,6 +50,9 @@ spec:
       {{- end }}
     spec:
       automountServiceAccountToken: false
+      {{- if and $s3.enabled (not $v.maintenance) $s3.serviceAccountName }}
+      serviceAccountName: {{ $s3.serviceAccountName | quote }}
+      {{- end }}
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ $v.terminationGracePeriodSeconds }}
       securityContext:
@@ -103,6 +118,17 @@ spec:
             - --quota
             - {{ $v.quota | quote }}
           env:
+            {{- if $s3.enabled }}
+            {{- include "sync.s3Env" $s3 | nindent 12 }}
+            {{- end }}
+            {{- if $mode.enabled }}
+            - name: FSYNC_CLUSTER
+              value: "true"
+            - name: FSYNC_REPLICA_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
             - name: DRIVE_PUBLIC_URL
               value: {{ ternary $v.web.publicUrl $v.publicUrl $v.web.enabled | quote }}
             {{- if $v.web.enabled }}
@@ -179,6 +205,10 @@ spec:
             {{- if or $pg $external }}
             - name: FSYNC_DATABASE_POOL_SIZE
               value: {{ $v.database.poolSize | quote }}
+            {{- if $v.database.partitions }}
+            - name: FSYNC_DATABASE_PARTITIONS
+              value: {{ $v.database.partitions | quote }}
+            {{- end }}
             {{- end }}
             {{- if $pg }}
             - name: FSYNC_DATABASE_URL
@@ -223,6 +253,12 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+          {{- if and $mode.enabled $mode.drainSeconds }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-ec", "sleep {{ $mode.drainSeconds }}"]
+          {{- end }}
           startupProbe:
             httpGet:
               path: /healthz
@@ -243,8 +279,18 @@ spec:
             timeoutSeconds: 3
             periodSeconds: 15
             failureThreshold: 4
-          resources: {{ toYaml $v.resources | nindent 12 }}
+          resources: {{ include "sync.apiResources" . | nindent 12 }}
           volumeMounts:
+            {{- if $s3.enabled }}
+            - name: s3
+              mountPath: /run/credentials/s3
+              readOnly: true
+            {{- if $s3.caSecret }}
+            - name: s3-ca
+              mountPath: /run/credentials/s3-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- if and (not $v.web.enabled) $v.web.office.existingClaim }}
             {{- include "sync.officeMount" $v.web.office | nindent 12 }}
             {{- end }}
@@ -295,9 +341,17 @@ spec:
       {{- end }}
       volumes:
         - name: data
+          {{- if $s3.enabled }}
+          emptyDir:
+            sizeLimit: {{ add (include "sync.spoolBytes" $v.uploads.spoolSize) 134217728 | quote }}
+          {{- else }}
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
+          {{- end }}
         {{- if not $v.maintenance }}
+        {{- if $s3.enabled }}
+        {{- include "sync.s3Volumes" $s3 | nindent 8 }}
+        {{- end }}
         {{- if and (not $v.web.enabled) $v.web.office.existingClaim }}
         {{- include "sync.officeVolume" $v.web.office | nindent 8 }}
         {{- end }}
@@ -341,6 +395,16 @@ spec:
       {{- with $v.tolerations }}
       tolerations: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $v.affinity }}
-      affinity: {{ toYaml . | nindent 8 }}
+      {{- if $v.affinity }}
+      affinity: {{ toYaml $v.affinity | nindent 8 }}
+      {{- else if $mode.enabled }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "sync.selectorLabels" . | nindent 20 }}
       {{- end }}

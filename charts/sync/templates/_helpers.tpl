@@ -85,6 +85,7 @@ seccompProfile:
 {{- end -}}
 
 {{- define "sync.validate" -}}
+{{- include "sync.validateStorage" . -}}
 {{- if lt (include "sync.spoolBytes" .Values.uploads.spoolSize | int64) 67108864 -}}
 {{ fail "uploads.spoolSize must be at least 64MiB" }}
 {{- end -}}

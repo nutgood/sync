@@ -1,5 +1,17 @@
 {{- if eq .Values.database.mode "cnpg" }}
 {{- $db := .Values.database.cnpg }}
+{{- $parameters := deepCopy (default dict $db.parameters) }}
+{{- $partitions := int .Values.database.partitions }}
+{{- if gt $partitions 1 }}
+{{- $floor := add (mul 4 $partitions) 32 }}
+{{- if hasKey $parameters "max_locks_per_transaction" }}
+{{- if lt (int $parameters.max_locks_per_transaction) $floor }}
+{{ fail (printf "database.cnpg.parameters.max_locks_per_transaction must be at least %d for %d partitions" $floor $partitions) }}
+{{- end }}
+{{- else if gt $floor 128 }}
+{{- $_ := set $parameters "max_locks_per_transaction" (toString $floor) }}
+{{- end }}
+{{- end }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -40,7 +52,7 @@ spec:
     {{- end }}
     pg_hba:
       - hostnossl all all all reject
-    {{- with $db.parameters }}
+    {{- with $parameters }}
     parameters: {{ toYaml . | nindent 6 }}
     {{- end }}
   storage:

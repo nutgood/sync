@@ -1,0 +1,63 @@
+# Example for a new installation with an existing object store and ingress.
+# Replace all origins, credentials, resource sizes and both image digests.
+# Install with --set cluster.replicas=1 before enabling the full replica count.
+image:
+  repository: ghcr.io/nutgood/sync
+  tag: main
+publicUrl: https://sync.example.org
+web:
+  enabled: true
+  publicUrl: https://drive.example.org
+  image:
+    repository: ghcr.io/nutgood/drive
+    tag: main
+
+cluster:
+  enabled: true
+  replicas: 3
+s3:
+  enabled: true
+  bucket: sync-encrypted
+  prefix: primary/files
+  region: us-east-1
+  endpoint: https://objects.example.org
+  existingSecret: sync-objects
+database:
+  mode: cnpg
+  poolSize: 12
+  partitions: 16
+  cnpg:
+    instances: 3
+    synchronous: required
+    storage:
+      size: 100Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        memory: 4Gi
+
+oidc:
+  enabled: true
+  issuer: https://id.example.org
+  clientId: drive-web-oidc
+  existingSecret: drive-oidc
+  localLogin: false
+  registration: invite
+admin:
+  publicUrl: https://sync-admin.example.org
+  keyLogin: false
+  oidc:
+    enabled: true
+    issuer: https://id.example.org
+    clientId: sync-operators
+    existingSecret: sync-admin-oidc
+    groups: [sync-operators]
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 2Gi

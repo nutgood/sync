@@ -1,0 +1,15 @@
+{{- if and .Values.cluster.enabled (gt (int .Values.cluster.replicas) 1) (not .Values.maintenance) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "sync.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "sync.selectorLabels" . | nindent 6 }}
+      sync-serving: "true"
+{{- end }}

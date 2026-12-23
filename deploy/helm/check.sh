@@ -191,4 +191,102 @@ invalid -f "$lab" --set web.replicas=0
 invalid -f "$lab" --set admin.publicUrl=https://drive.example.org
 invalid -f "$lab" --set 'browserApps[0].origin=https://music.example.org' --set 'browserApps[0].clientId=drive-web'
 invalid -f "$lab" --set 'browserApps[0].origin=https://sync-admin.example.ts.net' --set 'browserApps[0].clientId=other'
+# Shared S3 storage and PostgreSQL use the cluster settings on API pods only.
+cluster=deploy/helm/cluster.yaml
+helm lint --strict "$chart" -f "$cluster"
+render -f "$cluster"
+test "$(grep -c '^kind: PodDisruptionBudget$' "$out")" -eq 2
+accept 'maxUnavailable: 1'
+accept 'replicas: 3'
+accept 'minReadySeconds: 10'
+accept 'maxUnavailable: 0'
+accept 'name: FSYNC_S3_ACCESS_KEY_ID_FILE'
+accept 'name: FSYNC_S3_SECRET_ACCESS_KEY_FILE'
+accept 'secretName: "sync-objects"'
+accept 'name: FSYNC_DATABASE_PARTITIONS'
+accept 'name: FSYNC_REPLICA_NAME'
+accept 'fieldPath: metadata.name'
+accept 'name: FSYNC_CLUSTER'
+accept 'name: FSYNC_S3_BULK_DELETE'
+accept 'sizeLimit: "2281701376"'
+accept 'ephemeral-storage: "2415919104"'
+accept 'podAntiAffinity:'
+accept 'preStop:'
+reject 'kind: PersistentVolumeClaim'
+reject 'persistentVolumeClaim:'
+reject 'kind: Secret'
+reject 'name: admin-key'
+reject 'FSYNC_S3_ALLOW_HTTP'
+reject 'FSYNC_S3_SESSION_TOKEN_FILE'
+if sed -n '/^# Source: sync\/templates\/web.yaml$/,/^---/p' "$out" |
+    grep -Eq 'secretName|volumeMounts|FSYNC_(S3|CLUSTER|DATABASE|ADMIN)|serviceAccountName'; then
+    echo 'Object access exposed to Drive web' >&2
+    exit 1
+fi
+render -f "$cluster" --set cluster.replicas=1 --set cluster.rollingUpdate=false \
+    --set s3.caSecret=objects-ca --set s3.sessionTokenKey=token --set s3.maxRequests=22 \
+    --set database.partitions=256 --set s3.bulkDelete=false
+test "$(grep -c '^kind: PodDisruptionBudget$' "$out")" -eq 1
+accept 'type: Recreate'
+accept 'max_locks_per_transaction: "1056"'
+accept 'name: FSYNC_S3_CA_FILE'
+accept 'secretName: "objects-ca"'
+accept 'name: FSYNC_S3_SESSION_TOKEN_FILE'
+accept 'path: session-token'
+accept 'value: "22"'
+render -f "$cluster" --set s3.auth=web-identity --set s3.existingSecret= \
+    --set s3.roleArn=arn:aws:iam::123456789012:role/sync --set s3.serviceAccountName=sync-objects
+accept 'serviceAccountName: "sync-objects"'
+accept 'audience: "sts.amazonaws.com"'
+accept 'name: FSYNC_S3_WEB_IDENTITY_TOKEN_FILE'
+accept 'serviceAccountToken:'
+reject 'secretName: "sync-objects"'
+reject 'FSYNC_S3_ACCESS_KEY_ID_FILE'
+reject 'FSYNC_S3_SECRET_ACCESS_KEY_FILE'
+render -f "$cluster" --set maintenance=true
+accept 'replicas: 0'
+reject 'secretName:'
+reject 'name: FSYNC_'
+reject 'name: drive-web'
+reject 'kind: PodDisruptionBudget'
+reject 'helm.sh/hook: test'
+render -f deploy/helm/external.yaml --set s3.enabled=true --set s3.bucket=sync-test \
+    --set s3.existingSecret=sync-store --set admin.existingSecret=sync-admin \
+    --set uploads.spoolSize=64MiB --set database.partitions=32
+accept 'name: FSYNC_S3_BUCKET'
+accept 'type: Recreate'
+accept 'sizeLimit: "201326592"'
+reject 'FSYNC_CLUSTER'
+reject 'kind: Cluster'
+reject 'persistentVolumeClaim:'
+render -f "$cluster" --set cluster.replicas=5 --set-string database.cnpg.parameters.max_connections=160 \
+    --set-string database.cnpg.parameters.max_locks_per_transaction=2000 --set database.partitions=128
+accept 'max_locks_per_transaction: "2000"'
+accept 'max_connections: "160"'
+invalid --set cluster.enabled=true
+invalid --set cluster.replicas=2
+invalid --set s3.existingSecret=oops
+invalid --set database.mode=sqlite --set database.partitions=16
+invalid -f "$cluster" --set cluster.replicas=0
+invalid -f "$cluster" --set cluster.replicas=5
+invalid -f "$cluster" --set cluster.enabled=false
+invalid -f "$cluster" --set database.mode=sqlite
+invalid -f "$cluster" --set database.partitions=3
+invalid -f "$cluster" --set database.partitions=512
+invalid -f "$cluster" --set database.partitions=64 --set-string database.cnpg.parameters.max_locks_per_transaction=287
+invalid -f "$cluster" --set terminationGracePeriodSeconds=5
+invalid -f "$cluster" --set persistence.requireNfs=true
+invalid -f "$cluster" --set persistence.existingClaim=old-volume
+invalid -f "$cluster" --set admin.keyLogin=true
+invalid -f "$cluster" --set s3.endpoint=http://objects.example.org
+invalid -f "$cluster" --set s3.endpoint=https://user:pass@objects.example.org
+invalid -f "$cluster" --set s3.bucket=127.0.0.1
+invalid -f "$cluster" --set s3.prefix=sync/../other
+invalid -f "$cluster" --set s3.auth=web-identity
+invalid -f "$cluster" --set s3.existingSecret=
+invalid -f "$cluster" --set s3.secretAccessKey=inline
+invalid -f "$cluster" --set s3.accessKeyIdKey=secret-access-key
+invalid -f "$cluster" --set s3.sessionTokenKey=secret-access-key
+invalid -f "$cluster" --set s3.maxRequests=2049
+invalid -f "$cluster" --set s3.roleArn=arn:aws:iam::123456789012:role/sync
 echo "Sync chart render checks passed."

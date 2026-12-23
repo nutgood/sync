@@ -1,4 +1,4 @@
-{{- if not .Values.persistence.existingClaim }}
+{{- if not (or .Values.s3.enabled .Values.persistence.existingClaim) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

@@ -1,11 +1,11 @@
 # Sync on Kubernetes
 
-The default deployment serves Drive, the Sync API and [Sync admin](../../docs/admin.md) in one pod. The [split deployment](#separate-drive-and-sync) gives Drive its own origin and stateless replicas. By default the chart provisions a three-instance PostgreSQL 19 cluster through CloudNativePG. Drive stores encrypted objects on a separate PVC. A database failover can interrupt requests. Drive reconnects through the writable service. Plan for downtime when the application moves, restarts or upgrades.
+The default deployment serves Drive, the Sync API and [Sync admin](../../docs/admin.md) in one pod. The [split deployment](#separate-drive-and-sync) gives Drive its own origin and stateless replicas. By default the chart provisions a three-instance PostgreSQL 19 cluster through CloudNativePG. The default API stores encrypted objects on a separate PVC. The [cluster profile](#run-multiple-api-replicas) supports multiple API pods sharing an object store. A database failover can interrupt requests. Drive reconnects through the writable service. Plan for downtime when the application moves, restarts or upgrades.
 
 | Component | Default | Alternatives |
 | --- | --- | --- |
 | Database | CloudNativePG with 20 GiB per instance | [External PostgreSQL](#use-an-existing-database) or SQLite |
-| Files | 100 GiB ReadWriteOnce PVC | Set `persistence.existingClaim` to a dedicated writable PVC |
+| Files | 100 GiB ReadWriteOnce PVC | A dedicated `persistence.existingClaim` or [S3](#run-multiple-api-replicas) |
 | Access | ClusterIP and local port forwarding | Gateway API or Ingress with HTTPS |
 | Sign-in | Local accounts by invitation | [OpenID Connect](../../docs/oidc.md), optionally alongside local sign-in |
 | Administration | Private key generated once on the volume | [Operator OIDC](#administrator-sign-in), an existing Secret or `admin.enabled=false` |
@@ -75,6 +75,65 @@ For [Office](../../docs/impl/office.md#local-mirror), the default `web.office.mo
 
 Keep at least two web replicas for rolling updates. The API uses Recreate with a single writer when using a file volume. A PostgreSQL standby or another web replica cannot take over object writes. The [offline backup](#back-up-both-stores) procedure removes the web deployment during maintenance.
 
+## Run multiple API replicas
+
+Use the [cluster example](../../deploy/helm/cluster.yaml) with [PostgreSQL and a dedicated S3 prefix](../../docs/replicas.md). The API and the web app have independent replica counts. Keep the API hostname stable and send all requests, including WebSockets, to ready backends. No sticky sessions are required.
+
+### Prepare the deployment
+
+1. Start with an empty database and a new, empty prefix. Enabling S3 on a file installation cannot migrate the encrypted objects. Use the [object storage checklist](../../docs/object-storage.md) for bucket operations, retention and restore requirements. Keep the marker, bucket and metadata together.
+2. Copy the example to `your-values.yaml`. Replace the example hosts, issuer, OIDC clients, allowed administrator group and Secret names. Set `image.digest` and `web.image.digest` from the same release. Configure the [private admin route](#separate-drive-and-sync) and both public origins at your gateway. The example leaves route creation to the operator.
+3. Configure `s3.bucket`, `region`, `prefix` and the HTTPS `endpoint`. Leave the endpoint empty for AWS. Use `s3.caSecret` and `caKey` for private trust roots. Set `s3.bulkDelete: false` if the service lacks verbose multi-object deletion receipts. Bound concurrency with `s3.maxRequests` per API.
+4. Choose a credential source below. Use operator OIDC with `admin.keyLogin: false` or supply an existing `admin.existingSecret`. S3 pods have no persistent shared directory for an automatically generated key.
+5. Size [database connections and locks](#plan-capacity) and storage. Rehearse the backup and recovery procedure before routing users.
+
+### Supply object credentials
+
+The example uses `s3.auth: files`. Create `s3.existingSecret` with two keys. The chart projects only those entries into the API. Override their names with `accessKeyIdKey` and `secretAccessKeyKey`. For a fixed session token, set `sessionTokenKey` as well. Restart the pods after a rotation.
+
+```sh
+kubectl -n files create secret generic sync-objects \
+  --from-file=access-key-id=secrets/access-key-id \
+  --from-file=secret-access-key=secrets/secret-access-key
+```
+
+Alternatively, use `web-identity` with a pre-created ServiceAccount. Configure the role trust policy for the cluster's issuer, the exact namespace and ServiceAccount subject, and the expected audience. The chart projects a [short-lived token](https://kubernetes.io/docs/concepts/storage/projected-volumes/#serviceaccounttoken) with that audience. The standard Kubernetes API token remains disabled. Allow egress to the identity exchange endpoint.
+
+```yaml
+s3:
+  auth: web-identity
+  existingSecret: ""
+  serviceAccountName: sync-objects
+  roleArn: arn:aws:iam::123456789012:role/sync-objects
+  audience: sts.amazonaws.com
+```
+
+### Plan capacity
+
+- `cluster.replicas` defaults to 1. Set `cluster.enabled: true` to enable coordination, including when starting with one API. Keep it enabled as you scale. The chart rejects a second API on file storage.
+- Each clustered process uses up to `database.poolSize + 2` PostgreSQL connections. This includes two dedicated sessions. A [rolling update](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment) can leave terminating pods using connections beyond the surge. With CNPG, the chart budgets two generations for rolling updates, one for Recreate and ten extra connections. For example, three replicas with pools of 12 need a budget of 94. Above 100 or with an explicit override, set `database.cnpg.parameters.max_connections` as a quoted string. Leave additional headroom for your other clients and repeated rollouts. Check external database limits yourself.
+- `database.partitions: 0` detects an existing layout and creates an unpartitioned layout by default. Only a new database can select a different count. For a pinned partition count greater than one the chart checks the [PostgreSQL lock floor](../../docs/postgresql.md#size-the-metadata-tables) and raises the PostgreSQL 19 setting in CNPG if needed. Explicit database parameters take precedence and must meet the floor. Keep the same settings on every primary and standby.
+- Each API uses a separate disk-backed `emptyDir` sized for `uploads.spoolSize` plus 128 MiB. The default [ephemeral storage request](https://kubernetes.io/docs/concepts/storage/ephemeral-storage/) reserves another 128 MiB for temporary files and logs. Set `resources.requests.ephemeral-storage` to override it. Account for all replicas and surge capacity. Set any storage limit high enough to avoid eviction under load.
+- The scheduler prefers separate nodes for the API replicas. Provide `affinity` for a stricter placement policy. With two or more replicas a [disruption budget](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) allows one voluntary API disruption at a time. It cannot prevent a machine failure or limit a Deployment rollout.
+
+### Start, update and recover
+
+```sh
+helm upgrade --install team charts/sync -n files -f your-values.yaml \
+  --set cluster.replicas=1 --wait --timeout 10m
+helm test team -n files
+# Verify the first API and storage pairing before bringing up the other pods.
+helm upgrade team charts/sync -n files -f your-values.yaml --wait --timeout 10m
+helm test team -n files
+kubectl -n files get pods -l app.kubernetes.io/instance=team -o wide
+```
+
+In [Sync admin](../../docs/admin.md), check the replica count and one active maintenance leader. Upload a test file, replace a pod and download the file from another browser. Also test revocation, identity redirects and failover through the real gateway.
+
+- **Compatible restarts only.** With `cluster.rollingUpdate: true`, Kubernetes may add one new pod, waits for ten seconds of readiness and targets zero unavailable pods. A [pre-stop hook](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) pauses for `cluster.drainSeconds` (default 5) before SIGTERM. Increase the grace period for slower load balancers or long requests. Plan for client reconnects.
+- **Schema, authentication policy or deployment mode changes.** Drain traffic, pause reconciliation and set `maintenance: true` using the **currently installed** chart and values. Verify every serving process has stopped, including outside this release. In the S3 profile the API scales to zero and the web deployment is removed. Complete a paired backup, follow the [schema upgrade instructions](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment), then start a single new API before scaling. Use your complete values with the new chart. Avoid `--reuse-values` across chart versions.
+- **Restore or rollback.** Follow [object recovery](../../docs/object-storage.md#failure-and-recovery) for S3 deployments. The file-volume archive helper below does not copy a bucket. Restore the matching database and object versions in isolation, check a known file and verify access before switching traffic. Rolling back only an image after a schema change can leave the older build unable to start.
+
 ## Route a public origin
 
 Copy [the Gateway API example](../../deploy/helm/gateway.yaml) or [the Ingress example](../../deploy/helm/ingress.yaml). Replace the example domains, registry, route parent or class, storage and Secret references. Validate the configuration with the API server before installing it.
@@ -86,7 +145,7 @@ helm template team charts/sync -n files -f your-values.yaml | \
 
 - Set `publicUrl` to the exact HTTPS origin without a path or trailing slash. Both routing templates derive the hostname from it. Terminate TLS at your gateway or ingress controller. For Gateway API, permit routes from the release namespace on the specified HTTPS listener.
 - Preserve Host, WebSocket upgrades, long-lived streams and encrypted upload bodies. Serve the root paths unchanged. Avoid logging query strings and caching private responses.
-- Enable `trustProxy` only if the trusted proxy rewrites `X-Forwarded-For` and is the only way to reach Drive. With `networkPolicy.enabled`, set `ingressFrom` to your actual gateway sources and use a policy-enforcing CNI. The chart also permits the Helm test pod. Egress is unrestricted unless you specify rules. Allow DNS, database and identity provider traffic. The policy selects only the application pod.
+- Enable `trustProxy` only if the trusted proxy rewrites `X-Forwarded-For` and is the only way to reach Drive. With `networkPolicy.enabled`, set `ingressFrom` to your actual gateway sources and use a policy-enforcing CNI. The chart also permits the Helm test pod. Egress is unrestricted unless you specify rules. Allow DNS, database, identity provider, object store and credential exchange traffic as needed. The web policy blocks egress.
 - The pod runs as UID and GID 10001, drops Linux capabilities, uses a read-only root filesystem and has no Kubernetes API token. Ensure the storage driver honors `fsGroup` or pre-provision writable directories. Restrict access to Secrets, pod execution, volumes and backups.
 
 ### Supply credentials
@@ -132,7 +191,7 @@ The default cluster uses the operator's `-rw` service, the application role `syn
 
 With three or more database instances the default requires one synchronous standby and enables failover quorum. Losing the required quorum can stop writes. `database.cnpg.synchronous: preferred` allows writes when synchronous standbys are unavailable. Set it to `"off"` for asynchronous replication. With one or two instances the chart omits synchronous replication. See [replication and failure modes](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/docs/src/replication.md). Spread database instances over independent failure domains and provision storage for WAL and growth.
 
-Drive uses one replica and a Recreate strategy because file locks, local maintenance and live connections belong to one process. Keep the data PVC mounted even with an external database. Set the per-account `quota` and provision enough aggregate capacity. Quotas do not reserve space in the volume.
+File storage uses one API replica with a Recreate strategy. Keep the data PVC mounted even with an external database. Set the per-account `quota` and provision enough aggregate capacity. Quotas do not reserve space in the volume.
 
 ### Upload limits
 
@@ -152,7 +211,7 @@ Omit `caSecret` for a publicly trusted certificate. Omit `passwordKey` if the pa
 
 ## Back up both stores
 
-The [backup helper](../../deploy/helm/storage.sh) works with this chart's CloudNativePG mode and shares the [Compose backup format](../../deploy/compose/README.md). It needs Helm, kubectl, a SHA-256 utility and operator access to the two pods. It streams the dump and file archive to the local machine. Budget time and space for the full dataset. Keep credentials, chart version and private values separately. Pause GitOps reconciliation and any other writers for the entire operation.
+The [backup helper](../../deploy/helm/storage.sh) works with this chart's CloudNativePG mode and **file storage** and shares the [Compose backup format](../../deploy/compose/README.md). It needs Helm, kubectl, a SHA-256 utility and operator access to the two pods. It streams the dump and file archive to the local machine. Budget time and space for the full dataset. Keep credentials, chart version and private values separately. Pause GitOps reconciliation and any other writers for the entire operation.
 
 Choose the context and **check the namespace and deployment**. Use the same chart version and values as the running release. The sample assumes context `my-cluster`, namespace `files`, release `team` and deployment `team-sync`.
 

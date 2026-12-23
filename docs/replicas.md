@@ -1,6 +1,6 @@
 # Running multiple Sync API servers
 
-Choose the deployment by storage type. The Drive website can run on multiple hosts in every case. Browsers use a single stable Sync URL.
+For Kubernetes, start with the [Helm cluster profile](../charts/sync/README.md#run-multiple-api-replicas). Choose the deployment by storage type. The Drive website can run on multiple hosts in every case. Browsers use a single stable Sync URL.
 
 | Metadata | Encrypted files | Active API processes |
 | --- | --- | --- |

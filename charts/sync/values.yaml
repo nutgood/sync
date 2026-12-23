@@ -38,9 +38,45 @@ web:
 # Additional trusted apps, each with a unique origin and clientId.
 browserApps: []
 trustProxy: false
-# Pause all requests and mount only the data PVC for offline backups or restore.
+# Pause all requests. File storage retains a maintenance pod for offline
+# backups and restores. Object storage scales the API to zero.
 maintenance: false
 quota: 100GiB
+
+# Multiple APIs require a shared PostgreSQL primary and the S3 profile below.
+# Keep one replica during initial setup and schema upgrades.
+cluster:
+  enabled: false
+  replicas: 1
+  # For compatible, same-schema releases only. Use maintenance for migrations.
+  rollingUpdate: true
+  # Let load balancers notice retiring endpoints before sending SIGTERM.
+  drainSeconds: 5
+
+# Enabling this replaces the persistent data volume with private per-pod
+# scratch space. Start with a dedicated empty bucket prefix and database.
+s3:
+  enabled: false
+  bucket: ""
+  prefix: sync
+  region: us-east-1
+  # Leave empty for AWS. Custom endpoints require an HTTPS origin.
+  endpoint: ""
+  caSecret: ""
+  caKey: ca.crt
+  maxRequests: 64
+  bulkDelete: true
+  # files projects only the named keys of an existing Secret.
+  auth: files
+  existingSecret: ""
+  accessKeyIdKey: access-key-id
+  secretAccessKeyKey: secret-access-key
+  sessionTokenKey: ""
+  # web-identity uses a dedicated ServiceAccount and a projected token.
+  serviceAccountName: ""
+  roleArn: ""
+  audience: sts.amazonaws.com
+
 # Per API pod. Leave enough space for the upload spool in the data directory.
 uploads:
   spoolSize: 2GiB
@@ -91,6 +127,9 @@ database:
   # external uses an existing PostgreSQL Secret. sqlite uses the object PVC.
   mode: cnpg
   poolSize: 12
+  # 0 detects the existing layout and creates one partition for a new install.
+  # A positive power of two pins the count. Only fresh stores can choose it.
+  partitions: 0
   cnpg:
     instances: 3
     image: ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie
@@ -123,7 +162,7 @@ database:
     caSecret: ""
     caKey: ca.crt
 
-# One Drive pod owns this volume. Recreate deployment strategy is intentional.
+# File storage only. One API pod owns this volume and uses Recreate.
 persistence:
   # Fail startup if the data path is not on Linux NFS. Requires PostgreSQL.
   requireNfs: false

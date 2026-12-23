@@ -1,4 +1,7 @@
-{{ if .Values.maintenance -}}
+{{ if and .Values.maintenance .Values.s3.enabled -}}
+Offline maintenance. Wait for every API pod and administrative command to exit.
+Back up the PostgreSQL database and the matching S3 prefix together.
+{{ else if .Values.maintenance -}}
 Drive is offline. Only the maintenance container can access the data volume.
 Check the database and file backup together before setting maintenance=false.
 {{ else -}}
@@ -40,5 +43,12 @@ For a private one-use invitation, run
 {{ end }}
 Check readiness with
   helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{ if .Values.s3.enabled -}}
+Save the database and the encrypted S3 prefix together. Per-pod scratch is disposable.
+{{ if .Values.cluster.enabled -}}
+Check API replicas in Sync admin. Expect {{ .Values.cluster.replicas }} serving and one maintenance leader.
+{{ end -}}
+{{ else -}}
 Keep the encrypted object volume and metadata together when backing up or restoring.
+{{ end -}}
 {{- end }}
