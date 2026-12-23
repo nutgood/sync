@@ -491,7 +491,15 @@ impl PostgresStore {
             if retry.contended() {
                 self.totals.queued(retry.local_wait + started.elapsed());
             }
-            Some(result?)
+            match result {
+                Ok(held) => Some(held),
+                Err(e) => {
+                    // Dropping tokio-postgres's transaction only queues the
+                    // rollback. Drive it now instead of waiting for reuse.
+                    let _ = transaction.rollback();
+                    return Err(e);
+                }
+            }
         };
         let mut tx = PgTx {
             pending: batch::Batch::default(),
@@ -905,6 +913,48 @@ impl WriteTx for PgTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A private current-thread runtime does not run an implicit ROLLBACK
+    /// until the next checkout. An abandoned transaction must close its
+    /// connection even if nobody ever borrows from this pool again.
+    #[test]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    fn live_drop_before_commit_releases_guards_without_a_checkout() {
+        let cfg = DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            pool_size: 2,
+            ..Default::default()
+        };
+        let db = PostgresStore::open(&cfg).unwrap();
+        let mut observer = db.get().unwrap();
+        let mut holder = db.get().unwrap();
+        let mut tx = holder.store_transaction(false).unwrap();
+        tx.prelock(123, true, true, Duration::from_secs(2)).unwrap();
+        let mut available = || {
+            observer
+                .query_opt(
+                    "SELECT 1 FROM fsync_guard WHERE slot=123 FOR UPDATE SKIP LOCKED",
+                    &[],
+                )
+                .unwrap()
+                .is_some()
+        };
+        assert!(!available());
+        drop(tx);
+        drop(holder);
+        let start = std::time::Instant::now();
+        while !available() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "guard remained locked after returning to the pool"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     /// Opening a CLI or adding an API server cannot wait on an unrelated
     /// transaction which holds RowExclusiveLock on the relay or a rate table.

@@ -39,6 +39,9 @@ pub(super) struct Driver {
     runtime: Runtime,
     epoch: watch::Receiver<Admission>,
     failed: bool,
+    // An early return or panic can drop a transaction without driving
+    // ROLLBACK. Do not return a session with outstanding locks to the pool.
+    transaction_open: bool,
     statements: LruCache<String, Statement>,
 }
 
@@ -92,6 +95,7 @@ impl Manager {
                 .map_err(|_| failure("PostgreSQL driver unavailable"))?,
             epoch: self.epoch.subscribe(),
             failed: false,
+            transaction_open: false,
             statements: LruCache::new(NonZeroUsize::new(64).unwrap()),
         };
         let (client, wire) = driver.wait(CONNECT, self.config.connect(self.tls.clone()))?;
@@ -156,7 +160,7 @@ impl r2d2::ManageConnection for Manager {
     }
 
     fn has_broken(&self, conn: &mut Connection) -> bool {
-        conn.driver.stale() || conn.client.is_closed()
+        conn.driver.transaction_open || conn.driver.stale() || conn.client.is_closed()
     }
 }
 
@@ -167,6 +171,7 @@ pub(super) struct Transaction<'a> {
 
 impl Connection {
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        self.driver.transaction_open = true;
         let transaction = self.driver.wait(IO, self.client.transaction())?;
         Ok(Transaction {
             driver: &mut self.driver,
@@ -188,6 +193,7 @@ impl Connection {
             .read_only(read_only)
             .deferrable(false)
             .start();
+        self.driver.transaction_open = true;
         let transaction = self.driver.wait(IO, start)?;
         Ok(Transaction {
             driver: &mut self.driver,
@@ -280,11 +286,15 @@ impl Transaction<'_> {
     }
 
     pub fn commit(self) -> Result<()> {
-        self.driver.wait(IO, self.transaction.commit())
+        self.driver.wait(IO, self.transaction.commit())?;
+        self.driver.transaction_open = false;
+        Ok(())
     }
 
     pub fn rollback(self) -> Result<()> {
-        self.driver.wait(IO, self.transaction.rollback())
+        self.driver.wait(IO, self.transaction.rollback())?;
+        self.driver.transaction_open = false;
+        Ok(())
     }
 }
 
