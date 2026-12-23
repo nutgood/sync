@@ -1,5 +1,6 @@
 //! ID-based file manager operations. Keep a single provisional snapshot while
 //! paging, even if a sync tick commits another batch between two calls.
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use fsync_tree::{NodeRecord, ROOT, TreeOp, kind};
@@ -259,45 +260,91 @@ impl Node {
         opts: PutOptions,
         stream: bool,
     ) -> Result<Node, Error> {
-        check_name(name)?;
-        let parent = self.id;
-        let cell = self.space.check_writable()?;
-        if self
-            .prov()
-            .await?
-            .state
-            .lookup(parent, name)
-            .await
-            .map_err(terr)?
-            .is_some()
-        {
-            return Err(Error::InvalidArgument(
-                "an item with that name already exists".into(),
-            ));
-        }
         let node = objects::new_node_id()?;
-        let data = objects::prechunk_file(
-            &self.space.inner,
-            &cell,
-            data,
-            &opts,
-            stream.then_some(node),
-        )
-        .await?;
-        self.space
-            .staged(format!("upload {name}"), async |inner, c, st| {
-                check_target(st, parent, name, None).await?;
-                st.tree(TreeOp::Create {
-                    node,
-                    parent,
-                    name: name.to_owned(),
-                    kind: kind::FILE,
-                })
-                .await?;
-                st.write_version(inner, c, node, name, data, opts).await
-            })
+        self.create_with_ids(vec![(node, name.to_owned(), data, opts)], stream)
             .await?;
         Ok(self.space.node_handle(node))
+    }
+
+    /// Create several new files in this folder as a single local transaction.
+    /// Returns the handles in input order. A name collision or unreadable file
+    /// leaves the whole selection uncommitted. No existing item is replaced.
+    pub async fn create_files(
+        &self,
+        files: Vec<(String, PutSource, PutOptions)>,
+    ) -> Result<Vec<Node>, Error> {
+        let mut nodes = Vec::with_capacity(files.len());
+        let mut inputs = Vec::with_capacity(files.len());
+        for (name, data, opts) in files {
+            let node = objects::new_node_id()?;
+            nodes.push(self.space.node_handle(node));
+            inputs.push((node, name, data, opts));
+        }
+        self.create_with_ids(inputs, false).await?;
+        Ok(nodes)
+    }
+
+    async fn create_with_ids(
+        &self,
+        files: Vec<(NodeId, String, PutSource, PutOptions)>,
+        stream: bool,
+    ) -> Result<(), Error> {
+        let label = match files.as_slice() {
+            [] => return Ok(()),
+            [(_, name, _, _)] => format!("upload {name}"),
+            _ => format!("upload {} files", files.len()),
+        };
+        let parent = self.id;
+        let cell = self.space.check_writable()?;
+        {
+            let prov = self.prov().await?;
+            let mut seen = HashSet::new();
+            for (_, name, _, _) in &files {
+                check_name(name)?;
+                if (files.len() > 1 && !seen.insert(name))
+                    || prov
+                        .state
+                        .lookup(parent, name)
+                        .await
+                        .map_err(terr)?
+                        .is_some()
+                {
+                    return Err(Error::InvalidArgument(
+                        "an item with that name already exists".into(),
+                    ));
+                }
+            }
+        }
+        // Host reads may block. Keep them outside the space mutex and
+        // recheck every target against the latest tree once we have it.
+        let mut ready = Vec::with_capacity(files.len());
+        for (node, name, data, opts) in files {
+            let data = objects::prechunk_file(
+                &self.space.inner,
+                &cell,
+                data,
+                &opts,
+                stream.then_some(node),
+            )
+            .await?;
+            ready.push((node, name, data, opts));
+        }
+        self.space
+            .staged(label, async move |inner, c, st| {
+                for (node, name, data, opts) in ready {
+                    check_target(st, parent, &name, None).await?;
+                    st.tree(TreeOp::Create {
+                        node,
+                        parent,
+                        name: name.clone(),
+                        kind: kind::FILE,
+                    })
+                    .await?;
+                    st.write_version(inner, c, node, &name, data, opts).await?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Move and/or rename by ID in this space. Reject a local collision or
