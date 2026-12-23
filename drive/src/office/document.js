@@ -29,7 +29,7 @@ Module.zetajs.then(z=>{
     // and acknowledge only edits captured by that particular snapshot.
     listener=z.unoObject([css.util.XModifyListener, css.document.XDocumentEventListener],{
       modified(){
-        if(active===generation && !writing) report({type:"modified"});
+        if(active===generation && !writing && model.isModified()) report({type:"modified"});
       },
       documentEventOccured(e){
         if(active===generation && !writing && e.EventName==="OnSaveDone") report({type:"save"});
@@ -71,6 +71,8 @@ Module.zetajs.then(z=>{
         if(kind==="calc") ctrl.setActiveSheet(doc.getSheets().getByIndex(page-1));
       } catch { /* Page positions change during layout and pagination. */ }
     }
+    // Finish deferred layout before announcing that input can begin.
+    css.awt.Toolkit.create(z.getUnoComponentContext()).processEventsToIdle();
     listen(doc);
   }
   function pdf(){
@@ -91,6 +93,7 @@ Module.zetajs.then(z=>{
           // While a Calc cell is being edited, its value lives in the
           // input line. XStorable.store() only sees committed cell values.
           if(kind==="calc"){
+            css.awt.Toolkit.create(z.getUnoComponentContext()).processEventsToIdle();
             css.frame.DispatchHelper.create(z.getUnoComponentContext()).executeDispatch(
               doc.getCurrentController().getFrame(),".uno:AcceptFormula","",0,[]);
           }
