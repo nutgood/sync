@@ -176,6 +176,18 @@ async fn postgresql_binary_keys_durability_rollback_and_contention() -> Result<(
         Ok(())
     })
     .await?;
+    let activity = db.postgres().unwrap().activity();
+    assert_eq!(activity.commits, 80);
+    assert_eq!(activity.failures, 2);
+    assert_eq!(activity.attempts, 82 + activity.conflicts);
+    assert_eq!(activity.retries, activity.conflicts);
+    assert!(activity.checkouts >= activity.attempts);
+    assert!(activity.write_us > 0 && activity.capacity >= activity.open);
+    assert!(
+        !serde_json::to_string(&activity)
+            .unwrap()
+            .contains("postgres-conformance")
+    );
     run_write(db, |tx| {
         for t in [MAP, COUNTER] {
             tx.delete_range(t, KeyRange::prefix(KEY, &mut vec![]))?;

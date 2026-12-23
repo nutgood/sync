@@ -2,6 +2,8 @@
 //!
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
+mod activity;
+pub use activity::DatabaseActivity;
 mod batch;
 mod limits;
 mod locks;
@@ -233,6 +235,7 @@ impl DatabaseConfig {
 pub struct PostgresStore {
     pool: Option<r2d2::Pool<Manager>>,
     queues: locks::Queues,
+    totals: activity::Totals,
     // Keep the dedicated listener on the pool's endpoint, even if a
     // mounted DSN is replaced before the next rolling restart.
     target: (PgConfig, MakeRustlsConnect),
@@ -343,6 +346,7 @@ impl PostgresStore {
         let store = Self {
             pool: Some(pool),
             queues: locks::Queues::new(),
+            totals: activity::Totals::new(),
             epoch,
             target,
         };
@@ -364,11 +368,10 @@ impl PostgresStore {
     }
 
     fn get(&self) -> Result<r2d2::PooledConnection<Manager>> {
-        self.pool
-            .as_ref()
-            .expect("live pool")
-            .get()
-            .map_err(|_| failure("PostgreSQL pool timed out"))
+        let started = std::time::Instant::now();
+        let result = self.pool.as_ref().expect("live pool").get();
+        self.totals.checkout(started.elapsed(), result.is_ok());
+        result.map_err(|_| failure("PostgreSQL pool timed out"))
     }
 
     /// Interrupt in-flight I/O and discard all checkouts of the old primary.
@@ -400,7 +403,12 @@ impl PostgresStore {
         let locks = if read {
             None
         } else {
-            Some(Locks::start(&mut transaction, retry)?)
+            let started = std::time::Instant::now();
+            let result = Locks::start(&mut transaction, retry);
+            if retry.contended() {
+                self.totals.queued(retry.local_wait + started.elapsed());
+            }
+            Some(result?)
         };
         let mut tx = PgTx {
             pending: batch::Batch::default(),
@@ -409,6 +417,9 @@ impl PostgresStore {
             error: None,
         };
         let result = f(&mut tx);
+        if let Some(locks) = &tx.locks {
+            self.totals.locked(locks);
+        }
         // A callback may have mapped a storage conflict to a domain error.
         // Always roll back failed transactions, even if the caller returned Ok.
         let result = tx
@@ -497,7 +508,10 @@ impl MetaStore for PostgresStore {
         self.write_attempt(&mut WriteRetry::default(), f)
     }
     fn write_attempt(&self, retry: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
-        self.execute(false, retry, |tx| f(tx))
+        let started = std::time::Instant::now();
+        let result = self.execute(false, retry, |tx| f(tx));
+        self.totals.finished(started.elapsed(), &result);
+        result
     }
 }
 

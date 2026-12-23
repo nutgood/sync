@@ -42,14 +42,20 @@ const PER_TABLE: usize = 32;
 pub struct WriteRetry {
     needed: BTreeMap<i64, bool>,
     local: Option<Arc<Mutex<()>>>,
+    pub(super) local_wait: std::time::Duration,
 }
 
 impl WriteRetry {
-    pub(in crate::store) async fn enter(&self) -> Option<OwnedMutexGuard<()>> {
-        match &self.local {
-            Some(lock) => Some(lock.clone().lock_owned().await),
-            None => None,
-        }
+    pub(in crate::store) async fn enter(&mut self) -> Option<OwnedMutexGuard<()>> {
+        let lock = self.local.clone()?;
+        let start = std::time::Instant::now();
+        let guard = lock.lock_owned().await;
+        self.local_wait = start.elapsed();
+        Some(guard)
+    }
+
+    pub(super) fn contended(&self) -> bool {
+        !self.needed.is_empty()
     }
 }
 
@@ -148,6 +154,17 @@ fn range_lock(table: Table, range: KeyRange<'_>) -> Option<i64> {
 }
 
 impl Locks {
+    pub(super) fn contested(&self) -> Option<Table> {
+        self.conflict
+            .and_then(|(key, _)| Table::from_id((key >> 32) as u8))
+    }
+
+    pub(super) fn covers_table(&self) -> bool {
+        self.held
+            .iter()
+            .any(|(&key, &exclusive)| exclusive && key & 0xffff_ffff == 0)
+    }
+
     pub fn start(tx: &mut Transaction<'_>, retry: &WriteRetry) -> Result<Self> {
         let mut locks = Self::default();
         if !retry.needed.is_empty() {
