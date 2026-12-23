@@ -318,6 +318,7 @@ impl Node {
         // Host reads may block. Keep them outside the space mutex and
         // recheck every target against the latest tree once we have it.
         let mut ready = Vec::with_capacity(files.len());
+        let mut tails = (files.len() > 1).then(objects::PendingTails::default);
         for (node, name, data, opts) in files {
             let data = objects::prechunk_file(
                 &self.space.inner,
@@ -325,9 +326,13 @@ impl Node {
                 data,
                 &opts,
                 stream.then_some(node),
+                tails.as_mut(),
             )
             .await?;
             ready.push((node, name, data, opts));
+        }
+        if let Some(mut tails) = tails {
+            tails.flush(&self.space.inner).await?;
         }
         self.space
             .staged(label, async move |inner, c, st| {

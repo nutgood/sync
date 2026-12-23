@@ -101,7 +101,7 @@ pub(crate) async fn prechunk(
     data: PutSource,
     opts: &PutOptions,
 ) -> Result<Data, Error> {
-    prechunk_file(inner, cell, data, opts, None).await
+    prechunk_file(inner, cell, data, opts, None, None).await
 }
 
 pub(crate) async fn prechunk_file(
@@ -110,6 +110,7 @@ pub(crate) async fn prechunk_file(
     data: PutSource,
     opts: &PutOptions,
     streaming_node: Option<NodeId>,
+    tails: Option<&mut PendingTails>,
 ) -> Result<Data, Error> {
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
     let e = view.state.current_epoch().ok_or(Error::KeyUnavailable)?;
@@ -119,7 +120,7 @@ pub(crate) async fn prechunk_file(
     let media_type = media_type_of(opts);
     let stream = streaming_node
         .and_then(|n| streaming::Stream::start(inner, cell, e, keys.stk.node_tag(&n.0)));
-    let obj = chunk_stream(inner, cell, &keys.dk, data, &media_type, stream).await?;
+    let obj = chunk_stream(inner, cell, &keys.dk, data, &media_type, stream, tails).await?;
     Ok(Data::Chunked(obj, keys.epoch))
 }
 
@@ -585,7 +586,7 @@ pub(crate) async fn chunk_source(
     data: PutSource,
     media_type: &str,
 ) -> Result<Chunked, Error> {
-    chunk_stream(inner, cell, dk, data, media_type, None).await
+    chunk_stream(inner, cell, dk, data, media_type, None, None).await
 }
 
 async fn chunk_stream(
@@ -595,6 +596,7 @@ async fn chunk_stream(
     data: PutSource,
     media_type: &str,
     stream: Option<streaming::Stream>,
+    tails: Option<&mut PendingTails>,
 ) -> Result<Chunked, Error> {
     let mut sink = ChunkSink::new(inner, cell, dk)?;
     sink.stream = stream;
@@ -696,7 +698,7 @@ async fn chunk_stream(
             }
         }
     }
-    sink.finish(media_type).await
+    sink.finish(media_type, tails).await
 }
 
 /// The writer of [`chunk_source`]: plaintext in, sealed containers out as `Pending` blobs.
@@ -750,7 +752,11 @@ impl<'a> ChunkSink<'a> {
         Ok(())
     }
 
-    async fn finish(self, media_type: &str) -> Result<Chunked, Error> {
+    async fn finish(
+        self,
+        media_type: &str,
+        tails: Option<&mut PendingTails>,
+    ) -> Result<Chunked, Error> {
         let ChunkSink {
             inner,
             fk,
@@ -763,7 +769,14 @@ impl<'a> ChunkSink<'a> {
             Content::Subs(s) => s.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
         };
-        put_sealed(inner, &mut lens, f.sealed).await?;
+        for sc in &f.sealed {
+            lens.insert(sc.id, sc.container.len() as u64);
+        }
+        if let Some(tails) = tails {
+            tails.append(inner, f.sealed).await?;
+        } else {
+            store_pending(inner, f.sealed).await?;
+        }
         let mut order = Vec::with_capacity(f.edges.len() + 1);
         for c in f.edges.iter().filter(|c| !subs.contains(c)) {
             order.push(JobChunk(*c, lens.get(c).copied().unwrap_or(0)));
@@ -801,20 +814,45 @@ async fn store_pending(
             bytes: &c.container,
         })
         .collect();
-    inner.db.blob_put_many(BlobKind::Pending, &values).await?;
+    inner
+        .db
+        .commit_blobs(BlobKind::Pending, &values, WriteBatch::default())
+        .await?;
     Ok(group)
 }
 
-/// Writes sealed containers as `Pending` blobs and records their lengths.
-async fn put_sealed(
-    inner: &Inner,
-    lens: &mut HashMap<ChunkId, u64>,
-    sealed: Vec<fsync_chunk::SealedChunk>,
-) -> Result<(), Error> {
-    for sc in store_pending(inner, sealed).await? {
-        lens.insert(sc.id, sc.container.len() as u64);
+/// Final chunks and manifests of sibling files can share one disk flush.
+/// A selection is staged only after the last group has become durable.
+#[derive(Default)]
+pub(crate) struct PendingTails {
+    group: Vec<fsync_chunk::SealedChunk>,
+    bytes: usize,
+}
+
+impl PendingTails {
+    async fn append(
+        &mut self,
+        inner: &Inner,
+        chunks: Vec<fsync_chunk::SealedChunk>,
+    ) -> Result<(), Error> {
+        for chunk in chunks {
+            let size = chunk.container.len();
+            if self.group.len() >= 48 || self.bytes + size > 2 * 1024 * 1024 {
+                self.flush(inner).await?;
+            }
+            self.bytes += size;
+            self.group.push(chunk);
+        }
+        Ok(())
     }
-    Ok(())
+
+    pub(crate) async fn flush(&mut self, inner: &Inner) -> Result<(), Error> {
+        if !self.group.is_empty() {
+            store_pending(inner, std::mem::take(&mut self.group)).await?;
+            self.bytes = 0;
+        }
+        Ok(())
+    }
 }
 
 /// An object chunked under an older epoch, chunked again under `keys` (the epoch changed
@@ -853,7 +891,7 @@ async fn rechunk(
             sink.write(&piece).await?;
         }
     }
-    let new = sink.finish(media_type).await?;
+    let new = sink.finish(media_type, None).await?;
     for c in &old.order {
         if !new.order.iter().any(|n| n.0 == c.0) {
             inner.db.blob_delete(BlobKind::Pending, &c.0.0).await?;

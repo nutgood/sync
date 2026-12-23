@@ -215,6 +215,23 @@ impl RealtimeConnection for Socket {
     }
 }
 
+fn edits(batch: WriteBatch) -> Array {
+    let ops = Array::new();
+    for op in batch.ops {
+        let row = match op {
+            WriteOp::Put { table, key, value } => {
+                args!["put", row_key(table, &key), bytes(&value)]
+            }
+            WriteOp::Delete { table, key } => args!["delete", row_key(table, &key)],
+            WriteOp::DeleteRange { table, start, end } => {
+                args!["range", row_key(table, &start), row_key(table, &end)]
+            }
+        };
+        ops.push(&row);
+    }
+    ops
+}
+
 impl LocalStore for Browser {
     async fn get(&self, t: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         opt_bytes(call("get", args![row_key(t, key)]).await.map_err(storage)?)
@@ -244,19 +261,7 @@ impl LocalStore for Browser {
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
-        let ops = Array::new();
-        for op in batch.ops {
-            let row = match op {
-                WriteOp::Put { table, key, value } => {
-                    args!["put", row_key(table, &key), bytes(&value)]
-                }
-                WriteOp::Delete { table, key } => args!["delete", row_key(table, &key)],
-                WriteOp::DeleteRange { table, start, end } => {
-                    args!["range", row_key(table, &start), row_key(table, &end)]
-                }
-            };
-            ops.push(&row);
-        }
+        let ops = edits(batch);
         call("commit", args![ops]).await.map_err(storage)?;
         Ok(())
     }
@@ -267,13 +272,18 @@ impl LocalStore for Browser {
             .map_err(storage)?;
         Ok(())
     }
-    async fn blob_put_many(&self, k: BlobKind, blobs: &[BlobWrite<'_>]) -> Result<(), StoreError> {
+    async fn commit_blobs(
+        &self,
+        k: BlobKind,
+        blobs: &[BlobWrite<'_>],
+        batch: WriteBatch,
+    ) -> Result<(), StoreError> {
         let group = Array::new();
         for blob in blobs {
             let item = args![hex::encode(blob.id), bytes(blob.bytes)];
             group.push(&item);
         }
-        call("blobPutMany", args![k as u8, group])
+        call("commitBlobs", args![k as u8, group, edits(batch)])
             .await
             .map_err(storage)?;
         Ok(())

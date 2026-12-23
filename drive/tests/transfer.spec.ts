@@ -214,8 +214,8 @@ test("closing a preview during a cache write still records the stored chunk",asy
     await expect(open(next,"letter.txt")).toBeVisible();
     const worker = next.workers()[0];
     const probe = await worker.evaluateHandle(() => {
-      // Pause after a real IndexedDB blob commit, before Rust can record
-      // its size. The worker remains free to receive the close message.
+      // Pause after the IndexedDB commit, before Rust sees it finish.
+      // The worker remains free to receive the close message.
       let release!: () => void;
       const gate = new Promise<void>(done => release = done);
       const state = {held:false,cancelled:false,accounted:false,release};
@@ -223,16 +223,14 @@ test("closing a preview during a cache write still records the stored chunk",asy
         if (state.held && "cancelPreview" in e.data) state.cancelled = true;
       });
       const host = Reflect.get(globalThis,"driveHost");
-      let key = "";
       Reflect.set(globalThis,"driveHost",async (op:string,args:unknown[]) => {
         const result = await host(op,args);
-        if (!key && op === "blobPut" && args[0] === 1) {
-          key = "01636163686500" + args[1]; // META, cache\0, container ID
+        if (!state.held && op === "commitBlobs" && args[0] === 1) {
+          const group = args[1] as [string,Uint8Array][];
+          const key = "01636163686500" + group[0][0]; // META, cache\0, container ID
           state.held = true;
           await gate;
-        } else if (key && op === "commit") {
-          const edits = args[0] as [string,string][];
-          if (edits.some(([action,id]) => action === "put" && id === key)) state.accounted = true;
+          state.accounted = (await host("get",[key])) instanceof Uint8Array;
         }
         return result;
       });
@@ -364,5 +362,60 @@ test("a failed grouped disk write publishes no partial file and can be retried",
     expect(await probe.evaluate(s=>s.committed)).toBeGreaterThan(0);
     const saved=await bytes(peer,()=>action(peer,name,"Download"),40_000);
     expect(saved.data.equals(payload)).toBe(true);
+  } finally {await peer.close();}
+});
+
+test("cache quota failure rolls back data and sizes together without blocking a save",async({drive,page,browser})=>{
+  await register(page,drive.setup,"cedar");
+  const contents=randomBytes(3*1024*1024);
+  const name="Forest.bin";
+  await add(page,name,contents,"application/octet-stream");
+  await sync(page);
+  const peer=await browser.newPage();
+  try {
+    await inspectWorker(peer);
+    await pair(page,peer,drive.origin,"cedar");
+    const probe=await peer.workers()[0].evaluateHandle(()=>{
+      const state={full:true,attempts:0,aborted:0,committed:0,stale:false};
+      const put=IDBObjectStore.prototype.put;
+      const prefix="01636163686500";
+      const seen=new WeakSet<IDBTransaction>();
+      IDBObjectStore.prototype.put=function(...args:Parameters<typeof put>){
+        const tx=this.transaction;
+        const key=String(args[1]);
+        if (this.name==="rows" && key.startsWith(prefix) && tx.objectStoreNames.contains("blobs") && !seen.has(tx)) {
+          seen.add(tx);
+          state.attempts++;
+          tx.addEventListener("complete",()=>state.committed++);
+          if (state.full) {
+            const db=tx.db;
+            tx.addEventListener("abort",()=>{
+              const read=db.transaction(["rows","blobs"]);
+              const row=read.objectStore("rows").get(key);
+              const blob=read.objectStore("blobs").get("1:"+key.slice(prefix.length));
+              read.oncomplete=()=>{
+                if (row.result!==undefined || blob.result!==undefined) state.stale=true;
+                state.aborted++;
+              };
+            });
+            // Blob puts have already been queued in this same transaction.
+            throw new DOMException("No room for cache metadata","QuotaExceededError");
+          }
+        }
+        return put.apply(this,args);
+      };
+      return state;
+    });
+    const save=()=>bytes(peer,()=>action(peer,name,"Download"));
+    expect((await save()).data.equals(contents)).toBe(true);
+    await expect.poll(()=>probe.evaluate(s=>s.aborted)).toBeGreaterThanOrEqual(2);
+    const stats=await probe.jsonValue();
+    expect(stats.aborted).toBe(stats.attempts);
+    expect(stats.committed).toBe(0);
+    expect(stats.stale).toBe(false);
+    await probe.evaluate(s=>{s.full=false;});
+    expect((await save()).data.equals(contents)).toBe(true);
+    expect(await probe.evaluate(s=>s.committed)).toBeGreaterThan(0);
+    await expect(peer.getByRole("alert")).toHaveCount(0);
   } finally {await peer.close();}
 });

@@ -264,15 +264,20 @@ pub trait LocalStore {
     /// Durable when it returns `Ok`. Overwriting with the same bytes is a no-op.
     async fn blob_put(&self, kind: BlobKind, id: &[u8; 32], bytes: &[u8])
     -> Result<(), StoreError>;
-    /// Store a group of immutable blobs. All must be durable on success.
-    /// After an error, a subset may already exist. Retrying is safe.
-    async fn blob_put_many(
+    /// Commit the atomic row batch after or together with these immutable
+    /// blobs. On failure the rows must not change. Some blobs may already
+    /// have been stored and are safe to write again.
+    async fn commit_blobs(
         &self,
         kind: BlobKind,
         blobs: &[BlobWrite<'_>],
+        batch: WriteBatch,
     ) -> Result<(), StoreError> {
         for blob in blobs {
             self.blob_put(kind, blob.id, blob.bytes).await?;
+        }
+        if !batch.is_empty() {
+            self.commit(batch).await?;
         }
         Ok(())
     }
@@ -404,10 +409,11 @@ pub(crate) trait DynStore {
         id: &'a [u8; 32],
         bytes: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
-    fn blob_put_many<'a>(
+    fn commit_blobs<'a>(
         &'a self,
         kind: BlobKind,
         blobs: &'a [BlobWrite<'a>],
+        batch: WriteBatch,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
     fn blob_get<'a>(
         &'a self,
@@ -455,12 +461,13 @@ impl<S: LocalStore> DynStore for S {
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(LocalStore::blob_put(self, kind, id, bytes))
     }
-    fn blob_put_many<'a>(
+    fn commit_blobs<'a>(
         &'a self,
         kind: BlobKind,
         blobs: &'a [BlobWrite<'a>],
+        batch: WriteBatch,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(LocalStore::blob_put_many(self, kind, blobs))
+        Box::pin(LocalStore::commit_blobs(self, kind, blobs, batch))
     }
     fn blob_get<'a>(
         &'a self,

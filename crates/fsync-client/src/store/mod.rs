@@ -1157,15 +1157,16 @@ impl Db {
         self.store.blob_put(k, id, bytes).await
     }
 
-    pub(crate) async fn blob_put_many(
+    pub(crate) async fn commit_blobs(
         &self,
         kind: BlobKind,
         blobs: &[BlobWrite<'_>],
+        batch: WriteBatch,
     ) -> Result<(), StoreError> {
         match blobs {
-            [] => Ok(()),
-            [blob] => self.store.blob_put(kind, blob.id, blob.bytes).await,
-            _ => self.store.blob_put_many(kind, blobs).await,
+            [] => self.commit(batch).await,
+            [blob] if batch.is_empty() => self.store.blob_put(kind, blob.id, blob.bytes).await,
+            _ => self.store.commit_blobs(kind, blobs, batch).await,
         }
     }
 
