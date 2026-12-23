@@ -6,6 +6,8 @@
 //! implement itself. Every decision reads the server `Clock`; each unit of work is one
 //! transaction; every worker is idempotent and crash-safe (re-running continues).
 
+mod sweep;
+use sweep::{ChunkIndex, sweep_chunks};
 mod purge;
 mod truncation;
 
@@ -13,7 +15,7 @@ use std::ops::Bound;
 
 use crate::blob::BlobKey;
 use crate::clock::{DAY, Ms};
-use crate::domain::manifests::{DropStep, delete_owner_row, drop_manifest_step, enqueue_drop};
+use crate::domain::manifests::{DropStep, drop_manifest_step, enqueue_drop};
 use crate::domain::quota::release_reservation;
 use crate::domain::retention::retention_page;
 use crate::error::ApiError;
@@ -225,106 +227,6 @@ pub async fn run_manifest_drops(state: &AppState) -> Result<u64, ApiError> {
             }
         }
     }
-}
-
-/// Whether an owner row may be deleted now (no references, no manifest state).
-fn unreferenced(
-    tx: &mut (impl crate::store::ReadTx + ?Sized),
-    owner: &[u8; 32],
-    chunk: &[u8; 32],
-) -> Result<bool, crate::store::StoreError> {
-    Ok(
-        tables::chunk_ref::T.get(tx, &tables::chunk_ref::key(owner, chunk))? == 0
-            && !tables::mstate::T.exists(tx, &tables::mstate::key(owner, chunk))?,
-    )
-}
-
-/// Which time index a chunk sweep walks.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ChunkIndex {
-    Staged,
-    Deleted,
-}
-
-/// StagedChunks (spec 10.1 "A staged chunk that no live or pending manifest references
-/// is deleted after 7 days") and Gc (spec 10.4 "MUST NOT be physically deleted until 30
-/// days later"): owner row deletion (S-12.2) for due index rows whose chunk is still
-/// unreferenced and in the indexed state; stale index rows are dropped.
-async fn sweep_chunks(state: &AppState, which: ChunkIndex) -> Result<u64, ApiError> {
-    let ttl = match which {
-        ChunkIndex::Staged => STAGED_TTL_MS,
-        ChunkIndex::Deleted => GC_GRACE_MS,
-    };
-    let mut total = 0u64;
-    let mut queued_blob_delete = false;
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let now = state.now_ms();
-        let start = after.clone();
-        let keys = run_read(state.meta.clone(), move |tx| {
-            // Both indexes start with the `ms` component.
-            let end =
-                tables::owner_chunk_staged::prefix1(now.saturating_sub(ttl).saturating_add(1));
-            let mut r = upto(&end);
-            if let Some(a) = &start {
-                r = r.with_start(Bound::Excluded(a.as_slice()));
-            }
-            let keys = match which {
-                ChunkIndex::Staged => {
-                    tables::owner_chunk_staged::T.scan_keys(tx, r, BATCH, Dir::Asc)?
-                }
-                ChunkIndex::Deleted => {
-                    tables::owner_chunk_del::T.scan_keys(tx, r, BATCH, Dir::Asc)?
-                }
-            };
-            Ok::<_, ApiError>(keys)
-        })
-        .await?;
-        for k in &keys {
-            let (at, owner, chunk) = match which {
-                ChunkIndex::Staged => {
-                    let d = tables::owner_chunk_staged::decode_key(k)?;
-                    (d.staged_ms, d.owner, d.chunk_id)
-                }
-                ChunkIndex::Deleted => {
-                    let d = tables::owner_chunk_del::decode_key(k)?;
-                    (d.del_ms, d.owner, d.chunk_id)
-                }
-            };
-            let _g = state.chunk_locks.lock(&chunk).await;
-            let key = k.clone();
-            let (deleted, queued) = run_write(state.meta.clone(), move |tx| {
-                let row =
-                    tables::owner_chunk::T.get(tx, &tables::owner_chunk::key(&owner, &chunk))?;
-                let indexed = row.as_ref().is_some_and(|r| match which {
-                    ChunkIndex::Staged => r.del_ms.is_none() && r.staged_ms == at,
-                    ChunkIndex::Deleted => r.del_ms == Some(at),
-                });
-                if indexed && unreferenced(tx, &owner, &chunk)? {
-                    let q = delete_owner_row(tx, &owner, &chunk, now)?;
-                    return Ok::<_, ApiError>((true, q));
-                }
-                match which {
-                    ChunkIndex::Staged => tables::owner_chunk_staged::T.delete(tx, &key)?,
-                    ChunkIndex::Deleted => tables::owner_chunk_del::T.delete(tx, &key)?,
-                }
-                Ok((false, false))
-            })
-            .await?;
-            if deleted {
-                total += 1;
-            }
-            queued_blob_delete |= queued;
-        }
-        if keys.len() < BATCH {
-            break;
-        }
-        after = keys.last().cloned();
-    }
-    if queued_blob_delete {
-        state.kicks.kick(Worker::BlobDeletes);
-    }
-    Ok(total)
 }
 
 /// StagedChunks (S-12.1).

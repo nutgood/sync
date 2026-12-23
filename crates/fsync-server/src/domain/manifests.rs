@@ -1163,6 +1163,91 @@ pub fn delete_owner_row(
     chunk: &[u8; 32],
     now: Ms,
 ) -> Result<bool, StoreError> {
+    delete_owner_rows(tx, &[(*owner, *chunk)], now)
+}
+
+/// Consume a bounded set of rows while the caller holds the file stripes
+/// or the shared store's owner and blob locks. Read the first page of
+/// reverse edges for all chunks before removing any of them. A popular
+/// chunk with many more references falls back to ordinary paging.
+pub(crate) fn delete_owner_rows(
+    tx: &mut (impl WriteTx + ?Sized),
+    selected: &[([u8; 32], [u8; 32])],
+    now: Ms,
+) -> Result<bool, StoreError> {
+    const FIRST: usize = 32;
+    if selected.is_empty() {
+        return Ok(false);
+    }
+    let prefixes: Vec<_> = selected
+        .iter()
+        .map(|(_, c)| tables::chunk_space::prefix1(c))
+        .collect();
+    let pages = tx.prefix_keys(Table::ChunkSpace, &prefixes, FIRST)?;
+    let mut locks = Vec::new();
+    let mut counters = Vec::new();
+    let mut spaces = HashSet::new();
+    for ((owner, chunk), keys) in selected.iter().zip(&pages) {
+        let Some(row) = tables::owner_chunk::T.get(tx, &tables::owner_chunk::key(owner, chunk))?
+        else {
+            continue;
+        };
+        locks.push((Table::ChunkOwner, tables::chunk_owner::key(chunk, owner)));
+        locks.push((
+            Table::OwnerChunkStaged,
+            tables::owner_chunk_staged::key(row.staged_ms, owner, chunk),
+        ));
+        if let Some(at) = row.del_ms {
+            locks.push((
+                Table::OwnerChunkDel,
+                tables::owner_chunk_del::key(at, owner, chunk),
+            ));
+        } else {
+            counters.push((Table::NsUsed, tables::ns_used::key(owner, &row.namespace)));
+            counters.push((
+                Table::WriterUsed,
+                tables::writer_used::key(&row.space_id, &row.writer),
+            ));
+        }
+        // Two different owners can release the same chunk in one page.
+        // Reserve the physical retirement key even before the first decrement.
+        if let Some(blob) = tables::blob::T.get(tx, &tables::blob::key(chunk))? {
+            match blob.object {
+                Some(object) => locks.push((
+                    Table::ObjectReap,
+                    tables::object_reap::key(
+                        now.saturating_add(super::objects::RECOVERY_WINDOW),
+                        &object,
+                    ),
+                )),
+                None => locks.push((Table::BlobDelete, tables::blob_delete::key(chunk))),
+            }
+        }
+        for k in keys {
+            let space = tables::chunk_space::decode_key(k)?.space_id;
+            spaces.insert(space);
+            locks.push((Table::ChunkSpace, k.clone()));
+            locks.push((Table::SpaceChunk, tables::space_chunk::key(&space, chunk)));
+        }
+    }
+    tx.prefetch(&mut spaces.iter().map(|s| (Table::Space, tables::space::key(s))))?;
+    tx.prefetch_for_update(&mut counters.into_iter())?;
+    tx.prepare_writes(&mut locks.into_iter())?;
+    let mut queued = false;
+    for ((owner, chunk), keys) in selected.iter().zip(pages) {
+        queued |= delete_one(tx, owner, chunk, now, keys, FIRST)?;
+    }
+    Ok(queued)
+}
+
+fn delete_one(
+    tx: &mut (impl WriteTx + ?Sized),
+    owner: &[u8; 32],
+    chunk: &[u8; 32],
+    now: Ms,
+    mut keys: Vec<Vec<u8>>,
+    mut page_size: usize,
+) -> Result<bool, StoreError> {
     let ok = tables::owner_chunk::key(owner, chunk);
     let Some(row) = tables::owner_chunk::T.get(tx, &ok)? else {
         return Ok(false);
@@ -1181,14 +1266,7 @@ pub fn delete_owner_row(
     }
     // Reachability rows of spaces owned by O (or already gone).
     let prefix = tables::chunk_space::prefix1(chunk);
-    let mut after: Option<Vec<u8>> = None;
     loop {
-        let mut buf = Vec::new();
-        let mut r = KeyRange::prefix(&prefix, &mut buf);
-        if let Some(a) = &after {
-            r = r.with_start(std::ops::Bound::Excluded(a.as_slice()));
-        }
-        let keys = tables::chunk_space::T.scan_keys(tx, r, 1000, Dir::Asc)?;
         for k in &keys {
             let s = tables::chunk_space::decode_key(k)?.space_id;
             let mine = tables::space::T
@@ -1199,10 +1277,14 @@ pub fn delete_owner_row(
                 tables::space_chunk::T.delete(tx, &tables::space_chunk::key(&s, chunk))?;
             }
         }
-        if keys.len() < 1000 {
+        if keys.len() < page_size {
             break;
         }
-        after = keys.last().cloned();
+        let mut buf = Vec::new();
+        let r = KeyRange::prefix(&prefix, &mut buf)
+            .with_start(std::ops::Bound::Excluded(keys.last().unwrap().as_slice()));
+        page_size = 1000;
+        keys = tables::chunk_space::T.scan_keys(tx, r, page_size, Dir::Asc)?;
     }
     let bk = tables::blob::key(chunk);
     let Some(mut blob) = tables::blob::T.get(tx, &bk)? else {

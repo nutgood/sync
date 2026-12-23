@@ -655,7 +655,12 @@ impl PgTx<'_> {
                 .collect()
         })
     }
-    fn fetch(&mut self, keys: &mut dyn Iterator<Item = batch::Key>, write: bool) -> Result<()> {
+    fn fetch(
+        &mut self,
+        keys: &mut dyn Iterator<Item = batch::Key>,
+        write: bool,
+        fetch: bool,
+    ) -> Result<()> {
         self.protected(|this| {
             let mut page = Vec::new();
             loop {
@@ -666,8 +671,10 @@ impl PgTx<'_> {
                 if let Some(locks) = &mut this.locks {
                     locks.acquire_page(&mut this.transaction, &page, write)?;
                 }
-                this.pending.limit(&mut this.transaction)?;
-                this.pending.prefetch(&mut this.transaction, &page)?;
+                if fetch {
+                    this.pending.limit(&mut this.transaction)?;
+                    this.pending.prefetch(&mut this.transaction, &page)?;
+                }
                 page.clear();
             }
             Ok(())
@@ -721,7 +728,7 @@ impl ReadTx for PgTx<'_> {
     }
 
     fn prefetch(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
-        self.fetch(keys, false)
+        self.fetch(keys, false, true)
     }
 
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -762,7 +769,11 @@ impl ReadTx for PgTx<'_> {
 
 impl WriteTx for PgTx<'_> {
     fn prefetch_for_update(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
-        self.fetch(keys, true)
+        self.fetch(keys, true, true)
+    }
+
+    fn prepare_writes(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
+        self.fetch(keys, true, false)
     }
     fn broadcast(&mut self, signal: super::Signal<'_>) -> Result<()> {
         self.op(Access::Relay, |tx, _| {

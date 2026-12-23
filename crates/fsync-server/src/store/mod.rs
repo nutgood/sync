@@ -411,6 +411,16 @@ pub trait WriteTx: ReadTx {
     ) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Hint for upcoming blind writes. Unlike prefetch_for_update the
+    /// caller will not need the previous values. Every write must remain
+    /// safe if the implementation ignores this hint.
+    fn prepare_writes(
+        &mut self,
+        _keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Queue one ordered, transaction-scoped notification on a shared deployment.
     /// Only called by the clustered runtime. A rollback also discards the event.
     fn broadcast(&mut self, _signal: Signal<'_>) -> Result<(), StoreError> {
@@ -677,6 +687,13 @@ impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
 }
 
 impl<X: WriteTx + ?Sized> WriteTx for ConflictSpy<'_, X> {
+    fn prepare_writes(
+        &mut self,
+        keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        let result = self.inner.prepare_writes(keys);
+        self.see(result)
+    }
     fn prefetch_for_update(
         &mut self,
         keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
