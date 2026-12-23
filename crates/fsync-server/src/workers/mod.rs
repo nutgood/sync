@@ -138,11 +138,17 @@ impl Workers {
     /// Runs every worker once, in enum order, each to completion (S-12.1).
     pub async fn run_all_once(&self) -> Result<WorkReport, ApiError> {
         let mut r = WorkReport::default();
+        let mut failure = None;
         for w in Worker::ALL {
-            let one = self.run(w).await?;
-            r.done.extend(one.done);
+            match self.run(w).await {
+                Ok(one) => r.done.extend(one.done),
+                Err(error) => {
+                    tracing::warn!(worker = w.name(), "maintenance pass failed");
+                    failure.get_or_insert(error);
+                }
+            }
         }
-        Ok(r)
+        failure.map_or(Ok(r), Err)
     }
 
     /// Runs one worker to completion.

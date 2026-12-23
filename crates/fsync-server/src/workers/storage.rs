@@ -198,31 +198,56 @@ pub async fn expire_pending_manifests(state: &AppState) -> Result<u64, ApiError>
 /// (cascades add rows while it runs). Returns the number of drop transactions.
 pub async fn run_manifest_drops(state: &AppState) -> Result<u64, ApiError> {
     let mut total = 0u64;
+    let mut failure = None;
+    let mut after: Option<Vec<u8>> = None;
+    let mut changed = false;
     loop {
-        let queued = run_read(state.meta.clone(), |tx| {
-            Ok::<_, ApiError>(tables::manifest_drop::T.scan_keys(
-                tx,
-                KeyRange::all(),
-                BATCH,
-                Dir::Asc,
-            )?)
+        let cursor = after.take();
+        let queued = run_read(state.meta.clone(), move |tx| {
+            let range = cursor
+                .as_deref()
+                .map_or_else(KeyRange::all, KeyRange::after);
+            tables::manifest_drop::T.scan_keys(tx, range, BATCH, Dir::Asc)
         })
         .await?;
         if queued.is_empty() {
-            return Ok(total);
+            // A cascade may have inserted a new key before the cursor.
+            // Only wrap while making progress, so a bad record cannot spin.
+            if changed {
+                changed = false;
+                continue;
+            }
+            return failure.map_or(Ok(total), Err);
         }
+        after = queued.last().cloned();
         for k in queued {
-            let key = tables::manifest_drop::decode_key(&k)?;
+            let key = match tables::manifest_drop::decode_key(&k) {
+                Ok(key) => key,
+                Err(e) => {
+                    failure.get_or_insert_with(|| ApiError::from(e));
+                    continue;
+                }
+            };
             loop {
                 let now = state.now_ms();
                 let (o, m) = (key.owner, key.manifest_id);
                 let step = run_write(state.meta.clone(), move |tx| {
-                    Ok::<_, ApiError>(drop_manifest_step(tx, &o, &m, now)?)
+                    drop_manifest_step(tx, &o, &m, now)
                 })
-                .await?;
-                total += 1;
-                if !matches!(step, DropStep::Progress(_)) {
-                    break;
+                .await;
+                match step {
+                    Ok(step) => {
+                        total += 1;
+                        changed |= step != DropStep::Absent;
+                        if !matches!(step, DropStep::Progress(_)) {
+                            break;
+                        }
+                    }
+                    Err(e @ (crate::StoreError::Corrupt { .. } | crate::StoreError::Conflict)) => {
+                        failure.get_or_insert_with(|| ApiError::from(e));
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -252,35 +277,101 @@ pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
         .await;
     }
     let mut total = 0u64;
+    let mut after: Option<Vec<u8>> = None;
+    let mut failure = None;
+
     loop {
-        let keys = run_read(state.meta.clone(), |tx| {
-            Ok::<_, ApiError>(tables::blob_delete::T.scan_keys(
-                tx,
-                KeyRange::all(),
-                BATCH,
-                Dir::Asc,
-            )?)
+        let cursor = after.take();
+        let wrapped = cursor.is_none();
+        let keys = run_read(state.meta.clone(), move |tx| {
+            let range = cursor
+                .as_deref()
+                .map_or_else(KeyRange::all, KeyRange::after);
+            tables::blob_delete::T.scan_keys(tx, range, BATCH, Dir::Asc)
         })
         .await?;
         if keys.is_empty() {
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if !wrapped {
+                continue;
+            }
             return Ok(total);
         }
-        for k in keys {
-            let c = tables::blob_delete::decode_key(&k)?.chunk_id;
-            let _g = state.chunk_locks.lock(&c).await;
-            let back = run_read(state.meta.clone(), move |tx| {
-                Ok::<_, ApiError>(tables::blob::T.exists(tx, &tables::blob::key(&c))?)
-            })
-            .await?;
-            if !back {
-                state.blobs.delete(BlobKey(c)).await?;
-                total += 1;
+        after = keys.last().cloned();
+
+        for page in keys.chunks(16) {
+            let mut chunks = Vec::with_capacity(page.len());
+            for key in page {
+                match tables::blob_delete::decode_key(key) {
+                    Ok(k) => chunks.push(k.chunk_id),
+                    Err(e) => {
+                        failure.get_or_insert_with(|| ApiError::from(e));
+                    }
+                }
             }
-            run_write(state.meta.clone(), move |tx| {
-                tables::blob_delete::T.delete(tx, &tables::blob_delete::key(&c))?;
-                Ok::<_, ApiError>(())
-            })
-            .await?;
+            if !chunks.is_empty() {
+                let (n, err) = delete_files(state, chunks).await?;
+                total += n;
+                if failure.is_none() {
+                    failure = err;
+                }
+            }
         }
     }
+}
+
+/// Keep the stripes through the acknowledgement. Even after an ambiguous
+/// error on disk, another upload cannot slip between the last metadata
+/// check and a DELETE. Only successful or already revived rows leave the
+/// queue. The next pass checks failures again from the beginning.
+async fn delete_files(
+    state: &AppState,
+    ids: Vec<[u8; 32]>,
+) -> Result<(u64, Option<ApiError>), ApiError> {
+    use crate::store::Table;
+    let _guards = state.chunk_locks.lock_many(&ids).await;
+    let check = ids.clone();
+    let candidates = run_read(state.meta.clone(), move |tx| {
+        tx.prefetch(&mut check.iter().map(|c| (Table::Blob, tables::blob::key(c))))?;
+        check
+            .iter()
+            .map(|c| tables::blob::T.exists(tx, &tables::blob::key(c)))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await?;
+    let results = futures_util::future::join_all(ids.iter().copied().zip(candidates).map(
+        |(c, revived)| async move {
+            if !revived {
+                state.blobs.delete(BlobKey(c)).await?;
+            }
+            Ok::<_, crate::BlobError>((c, !revived))
+        },
+    ))
+    .await;
+    let mut error = None;
+    let mut deleted = 0;
+    let mut finished = vec![];
+    for result in results {
+        match result {
+            Ok((c, removed)) => {
+                deleted += u64::from(removed);
+                finished.push((Table::BlobDelete, tables::blob_delete::key(&c)));
+            }
+            Err(e) if error.is_none() => error = Some(ApiError::from(e)),
+            Err(_) => {}
+        }
+    }
+    if !finished.is_empty() {
+        run_write(state.meta.clone(), move |tx| {
+            tx.prepare_writes(&mut finished.iter().cloned())?;
+            for (_, k) in &finished {
+                tables::blob_delete::T.delete(tx, k)?;
+            }
+            Ok::<_, ApiError>(())
+        })
+        .await?;
+    }
+    Ok((deleted, error))
 }

@@ -339,3 +339,132 @@ async fn popular_chunk_keeps_other_owners_and_only_retires_on_last_release() {
     assert_eq!(count(db.clone(), Table::ObjectReap).await, 1);
     assert_eq!(count(db, Table::Blob).await, 0);
 }
+
+/// Treat the file queue as a retry log. One prefix is read-only and a
+/// different file has been uploaded again before the pass starts.
+#[tokio::test]
+async fn file_errors_do_not_starve_later_pages_or_housekeeping() {
+    use bytes::Bytes;
+    use fsync_server::{BlobError, BlobKey, BlobStore, blob::BoxFut, testing::TestServer};
+    use tables::*;
+    struct FailFirst {
+        inner: Arc<dyn BlobStore>,
+        failed: AtomicBool,
+    }
+    impl BlobStore for FailFirst {
+        fn delete(&self, key: BlobKey) -> BoxFut<'_, Result<(), BlobError>> {
+            if key.0 == [0; 32] && !self.failed.swap(true, Ordering::Relaxed) {
+                return Box::pin(async { Err(BlobError::Unavailable("delete")) });
+            }
+            self.inner.delete(key)
+        }
+        fn get_range(&self, k: BlobKey, o: u64, n: u64) -> BoxFut<'_, Result<Bytes, BlobError>> {
+            self.inner.get_range(k, o, n)
+        }
+        fn len(&self, k: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+            self.inner.len(k)
+        }
+        fn put(&self, k: BlobKey, b: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
+            self.inner.put(k, b)
+        }
+    }
+    let server = TestServer::with_blob_layer(Default::default(), |inner| {
+        Arc::new(FailFirst {
+            inner,
+            failed: AtomicBool::new(false),
+        })
+    })
+    .await
+    .unwrap();
+    let state = server.server().state();
+    let db = state.meta.clone();
+    let id = |i: u32| {
+        let mut key = [0; 32];
+        key[28..].copy_from_slice(&i.to_be_bytes());
+        key
+    };
+    for i in [0, 1, 1024] {
+        state
+            .blobs
+            .put(BlobKey(id(i)), Bytes::from_static(b"data"))
+            .await
+            .unwrap();
+    }
+    run_write::<_, StoreError, _>(db.clone(), move |tx| {
+        for i in 0..=1024 {
+            blob_delete::T.put(tx, &blob_delete::key(&id(i)), &Empty {})?;
+        }
+        blob::T.put(
+            tx,
+            &blob::key(&id(1)),
+            &BlobRow {
+                size: 4,
+                owners: 1,
+                object: None,
+            },
+        )?;
+        session::T.put(
+            tx,
+            &session::key(&[7; 32]),
+            &SessionRow {
+                session_id: "expired".into(),
+                account_id: [2; 32],
+                device_id: [3; 16],
+                session_key: [4; 32].into(),
+                created_ms: 0,
+                expires_ms: 1,
+                email: None,
+            },
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(server.workers.run_all_once().await.is_err());
+    assert_eq!(count(db.clone(), Table::Session).await, 0);
+    assert_eq!(count(db.clone(), Table::BlobDelete).await, 1);
+    let len = |i| state.blobs.len(BlobKey(id(i)));
+    assert_eq!(len(0).await.unwrap(), Some(4));
+    assert_eq!(len(1).await.unwrap(), Some(4));
+    assert_eq!(len(1024).await.unwrap(), None);
+    server.workers.run_all_once().await.unwrap();
+    assert_eq!(len(0).await.unwrap(), None);
+    assert_eq!(len(1).await.unwrap(), Some(4));
+    assert_eq!(count(db, Table::BlobDelete).await, 0);
+}
+
+#[tokio::test]
+async fn undecodable_manifest_does_not_repeat_the_first_page() {
+    use tables::*;
+    let h = H::start().await;
+    let state = h.srv.server().state();
+    let db = state.meta.clone();
+    run_write::<_, StoreError, _>(db.clone(), |tx| {
+        tx.put(
+            Table::ManifestDrop,
+            &manifest_drop::key(&[0; 32], &[0; 32]),
+            b"bad",
+        )?;
+        for i in 1..=7 {
+            manifest_drop::T.put(
+                tx,
+                &manifest_drop::key(&[i; 32], &[i; 32]),
+                &ManifestDropRow {
+                    enqueued_ms: 1,
+                    next_index: 0,
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fsync_server::workers::storage::run_manifest_drops(state),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(count(db, Table::ManifestDrop).await, 1);
+}
