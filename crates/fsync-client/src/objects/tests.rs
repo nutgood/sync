@@ -138,6 +138,68 @@ fn read_to_reports_only_the_remaining_verified_range_and_stops_on_sink_error() {
     assert_eq!(sink, [7]);
 }
 
+#[test]
+fn adapter_verification_can_fall_back_and_preserves_offline_cache() {
+    use crate::testing::{TestIdTokens, config};
+    use crate::{ChunkVerifier, Host, KeyChoice, TransferWorkers};
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Clone, Default)]
+    struct Workers(Rc<Cell<usize>>);
+    impl TransferWorkers for Workers {
+        fn verifier(&self, _: u64) -> Option<Rc<dyn ChunkVerifier>> {
+            Some(Rc::new(self.clone()))
+        }
+    }
+    impl ChunkVerifier for Workers {
+        fn verify<'a>(
+            &'a self,
+            reference: &'a fsync_chunk::ChunkRef,
+            sealed: &'a [u8],
+        ) -> crate::LocalFuture<'a, Option<Vec<u8>>> {
+            Box::pin(async move {
+                let n = self.0.get();
+                self.0.set(n + 1);
+                if n.is_multiple_of(2) {
+                    crate::testing::yield_now().await;
+                    fsync_chunk::open_data_chunk(reference, sealed).ok()
+                } else {
+                    None
+                }
+            })
+        }
+    }
+
+    let email = "workers@example.org";
+    let (server, sender, space) = setup(email);
+    let data = data(71, 11 << 20);
+    put(&space, "/video", data.clone());
+    block_on(sender.flush()).unwrap();
+    let workers = Workers::default();
+    let host = Host::new(server.clone(), MemoryStore::new(), server.clock.clone())
+        .with_id_tokens(TestIdTokens::new(email))
+        .with_transfer_workers(workers.clone());
+    let receiver = block_on(Sync::open(config("receiver"), host)).unwrap();
+    let request = block_on(receiver.request_enrollment(KeyChoice::Primary)).unwrap();
+    block_on(
+        sender
+            .devices()
+            .approve(&request.enrollment_id, KeyChoice::Primary),
+    )
+    .unwrap();
+    block_on(receiver.await_enrollment()).unwrap();
+    block_on(receiver.flush()).unwrap();
+    let space = block_on(receiver.space("files")).unwrap();
+    let file = block_on(space.node("/video")).unwrap().unwrap();
+    assert_eq!(block_on(file.read_all()).unwrap(), data);
+    assert!(workers.0.get() >= 2);
+    server.set_intercept(|_| panic!("a verified download must be available offline"));
+    assert_eq!(block_on(file.read_all()).unwrap(), data);
+    let mut slice = Vec::new();
+    block_on(file.read(Some((309, 10_000_001))).read_to(&mut slice)).unwrap();
+    assert_eq!(slice, data[309..10_000_001]);
+}
+
 /// Cancelling a data fetch leaves a completed manifest in the cache and
 /// doesn't cancel a later download or a read served entirely from disk.
 #[test]

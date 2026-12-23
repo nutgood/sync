@@ -1,6 +1,5 @@
 //! Streaming object writer (chunker.md C-15.1, C-16.1).
 
-#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod parallel;
 
 use std::sync::Arc;

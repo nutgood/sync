@@ -95,9 +95,12 @@ pub(super) async fn chunk_stream(
     tails: Option<&mut PendingTails>,
 ) -> Result<Chunked, Error> {
     let mut sink = ChunkSink::new(inner, cell, dk, stream)?;
+    let data = match &inner.host.workers {
+        Some(workers) => workers.prepare(data),
+        None => data,
+    };
     match data {
         PutSource::Bytes(b) => sink.write(&b).await?,
-        #[cfg(target_arch = "wasm32")]
         PutSource::Scanned(mut source) => {
             let mut first = Some(cell.obj_chunking.borrow_mut().get(dk).scanner_material());
             let mut pipeline = sink.w.pipeline(source.sealer());

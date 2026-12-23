@@ -254,8 +254,10 @@ struct Prepared {
 
 enum Incoming {
     Containers(Prepared),
-    #[cfg(target_arch = "wasm32")]
-    Verified(Vec<Vec<u8>>),
+    Verified {
+        plain: Vec<Vec<u8>>,
+        cache: Vec<(ChunkId, Vec<u8>)>,
+    },
 }
 
 // Consecutive files on the same link can avoid an extra round trip
@@ -341,11 +343,9 @@ pub(crate) struct Reader {
     // Only the ordered consumer advances this range. Speculative reads can
     // finish or fail in any order. None means the stream used its one resume.
     resume: Option<std::ops::Range<u64>>,
-    #[cfg(target_arch = "wasm32")]
     verifier: Option<Rc<dyn crate::ChunkVerifier>>,
 }
 
-#[cfg(target_arch = "wasm32")]
 impl crate::ReadStream {
     /// Initialize this read with a trusted local verifier. The verifier
     /// receives only full chunks of this stream above the cache budget.
@@ -380,7 +380,6 @@ impl Reader {
             prepared: VecDeque::new(),
             stream_bytes: range.1.saturating_sub(range.0),
             resume: Some(range.0..range.1),
-            #[cfg(target_arch = "wasm32")]
             verifier: None,
         }
     }
@@ -423,6 +422,12 @@ impl Reader {
         // bandwidth drop, even after cancelling the old requests.
         #[cfg(target_arch = "wasm32")]
         let capacity = capacity.min(3);
+        if self.verifier.is_none()
+            && let Some(workers) = &inner.host.workers
+        {
+            self.verifier = workers.verifier(self.stream_bytes);
+        }
+        let cache = self.stream_bytes <= inner.config.policy.cache_limit_bytes;
         let max = READ_GROUP_MAX.min(super::upload::GROUP_BYTES);
         let (width, limit) =
             if pace.0 == 0 && inner.recent_read.fresh(self.source.s, inner.now_ms()) {
@@ -434,7 +439,6 @@ impl Reader {
             let group = self.take_group(limit);
             let source = self.source.clone();
             let host = inner.clone();
-            #[cfg(target_arch = "wasm32")]
             let verifier = self
                 .verifier
                 .as_ref()
@@ -446,13 +450,23 @@ impl Reader {
                 .cloned();
             self.pending.push_back(
                 async move {
-                    let prepared = source.prepare(&host, group, false).await?;
-                    #[cfg(target_arch = "wasm32")]
+                    let mut prepared = source.prepare(&host, group, false).await?;
                     if let Some(verifier) = verifier {
-                        return source
-                            .verify(&prepared, verifier.as_ref())
-                            .await
-                            .map(Incoming::Verified);
+                        let plain = source.verify(&prepared, verifier.as_ref()).await?;
+                        // Cache only requested, authenticated whole containers.
+                        // Defer side effects until this group reaches the front.
+                        let mut verified = Vec::new();
+                        if cache {
+                            for span in &prepared.group {
+                                if let Some(bytes) = prepared.fetched.remove(&span.id) {
+                                    verified.push((span.id, bytes));
+                                }
+                            }
+                        }
+                        return Ok(Incoming::Verified {
+                            plain,
+                            cache: verified,
+                        });
                     }
                     Ok(Incoming::Containers(prepared))
                 }
@@ -524,8 +538,16 @@ impl Reader {
             Incoming::Containers(prepared) => {
                 self.source.open(inner, prepared, None, cache).await?
             }
-            #[cfg(target_arch = "wasm32")]
-            Incoming::Verified(plain) => plain,
+            Incoming::Verified { plain, cache } => {
+                if !cache.is_empty() {
+                    let entries: Vec<_> = cache
+                        .iter()
+                        .map(|(id, bytes)| BlobWrite { id: &id.0, bytes })
+                        .collect();
+                    super::cache::put_optional_group(inner, &entries).await?;
+                }
+                plain
+            }
         };
         if let Some(range) = &mut self.resume {
             range.start += pieces.iter().map(|piece| piece.len() as u64).sum::<u64>();
@@ -635,10 +657,8 @@ impl Source {
         })
     }
 
-    // A whole-file download above the cache budget has no cache or pin
-    // writes to order. Each span still needs its own authenticated ref,
+    // Each full span still needs its own authenticated ref,
     // even when several spans point to the same ciphertext.
-    #[cfg(target_arch = "wasm32")]
     async fn verify(
         &self,
         prepared: &Prepared,

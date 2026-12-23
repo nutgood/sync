@@ -1,4 +1,4 @@
-//! Ordered, bounded work for a trusted local WebAssembly adapter.
+//! Ordered, bounded work for a trusted local adapter.
 //! Only a single chunk's derived key leaves the writer for each operation.
 
 use std::{collections::VecDeque, future::Future, pin::Pin};

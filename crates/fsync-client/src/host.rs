@@ -567,6 +567,7 @@ pub struct Host {
     read_cancel: Rc<RefCell<Option<ReadCancel>>>,
     pub(crate) stream_window: usize,
     pub(crate) upload_policy: UploadPolicy,
+    pub(crate) workers: Option<Rc<dyn crate::TransferWorkers>>,
 }
 
 impl core::fmt::Debug for Host {
@@ -593,6 +594,7 @@ impl Host {
             read_cancel: Rc::default(),
             stream_window: 4,
             upload_policy: UploadPolicy::default(),
+            workers: None,
         }
     }
 
@@ -602,6 +604,13 @@ impl Host {
     /// change the wire limits or require the network for a local write.
     pub fn with_stream_window(mut self, groups: usize) -> Self {
         self.stream_window = groups.clamp(1, 8);
+        self
+    }
+
+    /// Install trusted platform workers for large transfers. The local
+    /// serial implementation remains available if a worker is unavailable.
+    pub fn with_transfer_workers(mut self, workers: impl crate::TransferWorkers + 'static) -> Self {
+        self.workers = Some(Rc::new(workers));
         self
     }
 

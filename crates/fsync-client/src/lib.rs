@@ -211,7 +211,6 @@ pub struct DirEntry {
 /// Receives a single chunk key and its ciphertext. Only the authenticated
 /// plaintext from that function may be returned. None requests synchronous
 /// verification, including on worker startup or processing errors.
-#[cfg(target_arch = "wasm32")]
 pub trait ChunkVerifier {
     /// Authenticate a complete data chunk, or request the in-process fallback.
     fn verify<'a>(
@@ -221,8 +220,24 @@ pub trait ChunkVerifier {
     ) -> LocalFuture<'a, Option<Vec<u8>>>;
 }
 
-/// A block and optional candidate boundaries from the browser's local workers.
-#[cfg(target_arch = "wasm32")]
+/// Optional CPU workers installed by a trusted platform adapter. The
+/// portable client still controls ordering, durability, keys and fallback.
+/// Ordinary application sources must never receive scanning or sealing keys.
+pub trait TransferWorkers {
+    /// Wrap large inputs in a bounded [`ScannedSource`] when appropriate.
+    /// Keep already accelerated sources and small inputs unchanged.
+    fn prepare(&self, source: PutSource) -> PutSource {
+        source
+    }
+
+    /// Supply a trusted verifier for whole chunks of a read of this size.
+    /// Partial chunks always use the portable authenticated range reader.
+    fn verifier(&self, _bytes: u64) -> Option<Rc<dyn ChunkVerifier>> {
+        None
+    }
+}
+
+/// A block and optional candidate boundaries from trusted local workers.
 pub struct ScannedBlock {
     /// At most one scan block of file data, empty at end of file.
     pub bytes: Vec<u8>,
@@ -230,8 +245,7 @@ pub struct ScannedBlock {
     pub candidates: Option<Vec<u32>>,
 }
 
-/// Trusted browser adapter. Ordinary byte sources never receive any keys.
-#[cfg(target_arch = "wasm32")]
+/// Trusted local adapter. Ordinary byte sources never receive any keys.
 pub trait ScannedSource {
     /// Expected remaining bytes if the host knows the length.
     fn size_hint(&self) -> Option<u64> {
@@ -256,8 +270,7 @@ pub enum PutSource {
     Bytes(Vec<u8>),
     /// Streamed.
     Reader(Box<dyn ByteSource>),
-    /// Browser-owned parallel scanner. Only use with a trusted local host.
-    #[cfg(target_arch = "wasm32")]
+    /// Platform-owned parallel scanner. Only use with a trusted local host.
     Scanned(Box<dyn ScannedSource>),
 }
 
@@ -272,7 +285,6 @@ impl PutSource {
         match self {
             Self::Bytes(data) => Some(data.len() as u64),
             Self::Reader(reader) => reader.size_hint(),
-            #[cfg(target_arch = "wasm32")]
             Self::Scanned(reader) => reader.size_hint(),
         }
     }
@@ -289,7 +301,6 @@ impl core::fmt::Debug for PutSource {
         match self {
             PutSource::Bytes(b) => write!(f, "PutSource::Bytes({} bytes)", b.len()),
             PutSource::Reader(_) => write!(f, "PutSource::Reader"),
-            #[cfg(target_arch = "wasm32")]
             PutSource::Scanned(_) => write!(f, "PutSource::Scanned"),
         }
     }

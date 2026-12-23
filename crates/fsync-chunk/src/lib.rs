@@ -34,6 +34,5 @@ pub use fsync_proto::ids::{ChunkId, EdgesHash, ManifestId};
 pub use keys::{BoundaryScanner, SpaceChunking};
 pub use manifest::{Content, Manifest, SubManifest, SubRef, validate};
 pub use read::{ReadSpan, plan_range};
-#[cfg(any(target_arch = "wasm32", test))]
 pub use writer::parallel::{ScanPipeline, SealResult, StartSeal};
 pub use writer::{FinishedObject, ObjectWriter, WriteProgress};
