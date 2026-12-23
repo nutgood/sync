@@ -1520,6 +1520,7 @@ dependencies = [
  "blake3",
  "fsync-chunk",
  "fsync-client",
+ "fsync-crypto",
  "fsync-proto",
  "fsync-sqlite",
  "fsync-tree",

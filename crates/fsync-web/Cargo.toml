@@ -22,6 +22,7 @@ simd = ["blake3/wasm32_simd"]
 blake3 = { workspace = true, optional = true }
 fsync-client.workspace = true
 fsync-chunk.workspace = true
+fsync-crypto.workspace = true
 fsync-sqlite.workspace = true
 fsync-tree.workspace = true
 fsync-proto.workspace = true

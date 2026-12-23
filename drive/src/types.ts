@@ -270,4 +270,4 @@ export type Packet = {
   preview?: "thumbnails" | "previews";
 };
 export type WorkerMessage = Packet | { cancelPreview: number } | { detach: true } | { lease:string };
-export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };
+export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };
