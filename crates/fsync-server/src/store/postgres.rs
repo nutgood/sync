@@ -707,7 +707,6 @@ impl ReadTx for PgTx<'_> {
             return super::prefix_pages_slow(self, t, prefixes, per_prefix);
         }
         self.protected(|this|{
-            require_kind(t,TableKind::Map)?;
             check_limit(prefixes.len().saturating_mul(per_prefix))?;
             if let Some(locks)=&mut this.locks{
                 let keys:Vec<_>=prefixes.iter().map(|p| (t,p.clone())).collect();

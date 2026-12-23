@@ -12,7 +12,7 @@
 //! - [`unref_manifest`]: retention (S-9.6.3) and checkpoint release (S-9.7.3);
 //! - [`register_edges`], [`stage_chunk`], [`authorize_read`]: the storage calls (S-10.6).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{EdgesRequest, EdgesResponse, EdgesState};
@@ -576,6 +576,68 @@ pub fn validate_edges_request(req: &EdgesRequest) -> ApiResult<u32> {
 /// reachable from the space (implementation note server-storage-2).
 pub const SLICE_SEARCH_BUDGET: usize = 4 * SEARCH_MAX_MANIFESTS;
 
+/// Chunks not directly linked to this space. Keep the first possible
+/// parent (if any) as a hint for the ordinary bounded reachability check.
+#[derive(Default)]
+struct MissingLinks(HashMap<[u8; 32], Option<[u8; 32]>>);
+
+impl MissingLinks {
+    fn load(
+        tx: &mut (impl ReadTx + ?Sized),
+        owner: &[u8; 32],
+        space: &[u8; 16],
+        ids: &[[u8; 32]],
+    ) -> Result<Self, StoreError> {
+        let mut missing = Self::default();
+        for id in ids {
+            if !tables::space_chunk::T.exists(tx, &tables::space_chunk::key(space, id))? {
+                missing.0.insert(*id, None);
+            }
+        }
+        if missing.0.is_empty() {
+            return Ok(missing);
+        }
+        // Reusing a retained manifest from another space can introduce
+        // thousands of sibling edges. Fetch one reverse entry per leaf.
+        // More complicated paths fall back to the normal ordered search.
+        let prefixes: Vec<_> = missing.0.keys().map(|c| [*owner, *c].concat()).collect();
+        let heads = tx.prefix_keys(Table::MedgeRev, &prefixes, 1)?;
+        let keys = heads.into_iter().flatten().collect::<Vec<_>>();
+        tx.prefetch(&mut keys.iter().map(|k| (Table::MedgeRev, k.clone())))?;
+        for k in keys {
+            if tables::medge_rev::T.get(tx, &k)? > 0 {
+                let edge = tables::medge_rev::decode_key(&k)?;
+                if let Some(parent) = missing.0.get_mut(&edge.chunk_id) {
+                    *parent = Some(edge.manifest_id);
+                }
+            }
+        }
+        tx.prefetch(&mut missing.0.iter().flat_map(|(c, p)| {
+            let direct = (Table::SpaceManifest, tables::space_manifest::key(space, c));
+            std::iter::once(direct).chain(p.iter().flat_map(|m| {
+                [
+                    (Table::Mstate, tables::mstate::key(owner, m)),
+                    (Table::SpaceManifest, tables::space_manifest::key(space, m)),
+                ]
+            }))
+        }))?;
+        Ok(missing)
+    }
+
+    fn prepare(
+        &self,
+        tx: &mut (impl WriteTx + ?Sized),
+        space: &[u8; 16],
+    ) -> Result<(), StoreError> {
+        tx.prepare_writes(&mut self.0.keys().flat_map(|c| {
+            [
+                (Table::SpaceChunk, tables::space_chunk::key(space, c)),
+                (Table::ChunkSpace, tables::chunk_space::key(c, space)),
+            ]
+        }))
+    }
+}
+
 /// One edge slice in one transaction (S-9.4.2). `account` is the caller (the writer).
 /// Returns `Ok(Err(e))` when the transaction must commit and still fail (the
 /// `edges_hash`/size rollback of step 6).
@@ -673,6 +735,12 @@ pub fn register_edges_tx(
     // 3. Idempotent resend of slices already received.
     let end = u64::from(offset) + u64::from(len);
     if end <= u64::from(st.received) && (len > 0 || st.complete) {
+        tx.prefetch(&mut (0..len).map(|i| {
+            (
+                Table::Medge,
+                tables::medge::key(owner, manifest, offset + i),
+            )
+        }))?;
         for (i, c) in ids.iter().enumerate() {
             let at = tables::medge::T
                 .get(tx, &tables::medge::key(owner, manifest, offset + i as u32))?;
@@ -709,6 +777,7 @@ pub fn register_edges_tx(
     }))?;
     // 4a. Every chunk exists for the owner (staged, referenced or marked) and is
     // reachable from this space (spec 10.1, 11.3; note server-storage-2).
+    let mut links = MissingLinks::load(tx, owner, space, &ids)?;
     let mut budget = SLICE_SEARCH_BUDGET;
     let mut known: HashSet<[u8; 32]> = HashSet::new();
     for c in &ids {
@@ -718,7 +787,12 @@ pub fn register_edges_tx(
             ));
         }
         if !tables::owner_chunk::T.exists(tx, &tables::owner_chunk::key(owner, c))?
-            || !chunk_reachable(tx, owner, space, c, &mut known, &mut budget)?
+            || match links.0.get(c) {
+                None => false,
+                Some(parent) => {
+                    !reachable_via(tx, owner, space, c, &mut known, &mut budget, *parent)?
+                }
+            }
         {
             return Err(ApiError::with_detail(
                 ErrorCode::MissingChunk,
@@ -794,7 +868,9 @@ pub fn register_edges_tx(
             return Ok(Err(e));
         }
     }
-    // 4c. Apply the slice.
+    // 4c. Apply the slice. Lock both directions of every new link
+    // before the loop, even when this is a whole page of reused chunks.
+    links.prepare(tx, space)?;
     for (i, c) in ids.iter().enumerate() {
         let idx = offset + i as u32;
         tables::medge::T.put(tx, &tables::medge::key(owner, manifest, idx), c)?;
@@ -803,7 +879,7 @@ pub fn register_edges_tx(
         chunk_ref_add(tx, owner, c, 1, now)?;
         // Staging wrote both reachability indexes atomically. Avoid
         // rewriting the reverse index for every chunk in a large file.
-        if !tables::space_chunk::T.exists(tx, &tables::space_chunk::key(space, c))? {
+        if links.0.remove(c).is_some() {
             put_space_chunk(tx, space, c)?;
         }
     }
@@ -1460,10 +1536,34 @@ pub fn chunk_reachable(
     known: &mut HashSet<[u8; 32]>,
     budget: &mut usize,
 ) -> Result<bool, StoreError> {
-    if known.contains(chunk)
-        || tables::space_chunk::T.exists(tx, &tables::space_chunk::key(space, chunk))?
-        || space_refs(tx, space, chunk)?
+    if tables::space_chunk::T.exists(tx, &tables::space_chunk::key(space, chunk))? {
+        return Ok(true);
+    }
+    reachable_via(tx, owner, space, chunk, known, budget, None)
+}
+
+fn reachable_via(
+    tx: &mut (impl ReadTx + ?Sized),
+    owner: &[u8; 32],
+    space: &[u8; 16],
+    chunk: &[u8; 32],
+    known: &mut HashSet<[u8; 32]>,
+    budget: &mut usize,
+    first_parent: Option<[u8; 32]>,
+) -> Result<bool, StoreError> {
+    if known.contains(chunk) || space_refs(tx, space, chunk)? {
+        return Ok(true);
+    }
+    // Same first step, state check and visit cost as search_up. Never
+    // skip over a missing manifest or an earlier, unproven branch.
+    if let Some(parent) = first_parent
+        && parent != *chunk
+        && *budget > 0
+        && tables::mstate::T.exists(tx, &tables::mstate::key(owner, &parent))?
+        && (known.contains(&parent) || space_refs(tx, space, &parent)?)
     {
+        *budget -= 1;
+        known.insert(parent);
         return Ok(true);
     }
     let mut b = (*budget).min(SEARCH_MAX_MANIFESTS);

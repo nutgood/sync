@@ -278,3 +278,71 @@ async fn edge_cycles_are_rejected() {
         .await
         .expect(400, "invalid_request");
 }
+
+/// A retained parent may supply several new links. A sibling that is
+/// not reachable must still reject the entire request, including all
+/// indexes. A re-sent slice never increments its final counts twice.
+#[tokio::test]
+async fn reused_links_preserve_isolation_order_and_multiplicity() {
+    let h = H::start().await;
+    let (owner, session, source) = owner_setup(&h).await;
+    let destination = seed_space(&h, &owner, NS).await;
+    let (a, ai) = chunk(1, 100);
+    let (b, bi) = chunk(2, 101);
+    let (secret, si) = chunk(3, 102);
+    let (parent, pi) = chunk(4, 200);
+    let (new, ni) = chunk(5, 300);
+    upload(&h, &session, &source, &[&a, &b, &secret, &parent]).await;
+    register(&h, &session, &source, &pi, &[ai, bi]).await;
+    make_live(&h, owner.id, destination, pi).await;
+    upload(&h, &session, &destination, &[&new]).await;
+    let bad = [ai, si, bi];
+    edges_raw(
+        &h,
+        &session,
+        &destination,
+        &ni,
+        0,
+        &bad,
+        true,
+        Some(edges_hash(&bad)),
+    )
+    .await
+    .expect(422, "missing_chunk");
+    let linked = async |id: [u8; 32]| {
+        r(&h, move |tx| {
+            let a =
+                tables::space_chunk::T.exists(tx, &tables::space_chunk::key(&destination, &id))?;
+            let b =
+                tables::chunk_space::T.exists(tx, &tables::chunk_space::key(&id, &destination))?;
+            assert_eq!(a, b);
+            Ok(a)
+        })
+        .await
+    };
+    assert!(!linked(ai).await && !linked(si).await);
+    let valid = [bi, ai, bi];
+    for _ in 0..2 {
+        register(&h, &session, &destination, &ni, &valid).await;
+        assert!(linked(ai).await && linked(bi).await);
+        assert!(!linked(si).await);
+        assert_eq!(
+            counter(
+                &h,
+                tables::medge_rev::T,
+                tables::medge_rev::key(&owner.id, &bi, &ni)
+            )
+            .await,
+            2
+        );
+        assert_eq!(
+            counter(
+                &h,
+                tables::chunk_ref::T,
+                tables::chunk_ref::key(&owner.id, &bi)
+            )
+            .await,
+            3
+        );
+    }
+}

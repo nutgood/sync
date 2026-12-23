@@ -7,7 +7,7 @@ use fsync_proto::{
 use fsync_server::{
     domain::manifests::{StageCtx, register_edges_tx, stage_chunk},
     store::{
-        DatabaseConfig, MetaStore, PostgresStore, StoreError, run_read, run_write,
+        DatabaseConfig, MetaStore, PostgresStore, StoreError, Table, run_read, run_write,
         tables::{self, *},
     },
 };
@@ -117,20 +117,55 @@ async fn hot_owner(db: Db, stats: Arc<Stats>, contexts: Vec<StageCtx>) {
     }
 }
 
-async fn seed(db: Db, owner: [u8; 32], space: [u8; 16], chunks: Vec<ChunkId>) {
+async fn seed(db: Db, owner: [u8; 32], space: [u8; 16], chunks: Vec<ChunkId>, reused: bool) {
+    let parent = id();
+    let source = if reused {
+        id()[..16].try_into().unwrap()
+    } else {
+        space
+    };
     run_write(db, move |tx| {
+        if reused {
+            // Each leaf can only be reached through a retained manifest
+            // registered in another space. Seed only the rows consulted by
+            // edge registration, outside the measurement.
+            mstate::T.put(
+                tx,
+                &mstate::key(&owner, &parent),
+                &MStateRow {
+                    edges_hash: edges_hash(&chunks).0,
+                    received: chunks.len() as u32,
+                    complete: true,
+                    live: true,
+                    space_id: source,
+                    created_ms: 1_000_000,
+                },
+            )?;
+            space_manifest::T.add(tx, &space_manifest::key(&space, &parent), 1)?;
+            tx.prefetch_for_update(&mut chunks.iter().flat_map(|k| {
+                [
+                    (Table::MedgeRev, medge_rev::key(&owner, &k.0, &parent)),
+                    (Table::ChunkRef, chunk_ref::key(&owner, &k.0)),
+                ]
+            }))?;
+        }
         for (i, key) in chunks.iter().enumerate() {
             let ms = 1_000_000 + i as i64;
             let row = OwnerChunkRow {
                 size: 1,
-                space_id: space,
+                space_id: source,
                 namespace: "test".into(),
                 writer: owner,
                 staged_ms: ms,
                 del_ms: None,
             };
             owner_chunk::T.put(tx, &owner_chunk::key(&owner, &key.0), &row)?;
-            space_chunk::T.put(tx, &space_chunk::key(&space, &key.0), &tables::Empty {})?;
+            space_chunk::T.put(tx, &space_chunk::key(&source, &key.0), &tables::Empty {})?;
+            if reused {
+                medge_rev::T.add(tx, &medge_rev::key(&owner, &key.0, &parent), 1)?;
+                chunk_ref::T.add(tx, &chunk_ref::key(&owner, &key.0), 1)?;
+                continue;
+            }
             owner_chunk_staged::T.put(
                 tx,
                 &owner_chunk_staged::key(ms, &owner, &key.0),
@@ -158,7 +193,8 @@ async fn manifest(
         chunk_ids: chunks,
     };
     let counter = stats.clone();
-    let result = run_write(db, move |tx| {
+    let first = request.chunk_ids[0].0;
+    let result = run_write(db.clone(), move |tx| {
         counter.attempts.fetch_add(1, Ordering::Relaxed);
         register_edges_tx(tx, &owner, &space, &manifest, &request, &owner, 2_000_000)
     })
@@ -166,6 +202,12 @@ async fn manifest(
     match result {
         Ok(Ok(state)) => {
             assert_eq!(state.received, 5000);
+            run_read::<_, StoreError, _>(db, move |tx| {
+                assert!(space_chunk::T.exists(tx, &space_chunk::key(&space, &first))?);
+                Ok(())
+            })
+            .await
+            .unwrap();
             stats.committed.fetch_add(1, Ordering::Relaxed);
         }
         Ok(Err(_)) | Err(_) => {
@@ -207,14 +249,24 @@ async fn tenant_isolation() {
     let (db, other) = tokio::task::spawn_blocking(|| (open(), open()))
         .await
         .unwrap();
-    for workload in ["hot_owner", "manifest"] {
+    let cases =
+        std::env::var("FSYNC_BENCH_CASES").unwrap_or_else(|_| "hot_owner,manifest,reuse".into());
+    for workload in cases.split(',') {
+        assert!(matches!(workload, "hot_owner" | "manifest" | "reuse"));
         let owner = id();
         let space = id()[..16].try_into().unwrap();
         let chunks = (0..5000).map(|_| ChunkId(id())).collect::<Vec<_>>();
         let contexts = if workload == "hot_owner" {
             reservations(db.clone(), owner, space).await
         } else {
-            seed(db.clone(), owner, space, chunks.clone()).await;
+            seed(
+                db.clone(),
+                owner,
+                space,
+                chunks.clone(),
+                workload == "reuse",
+            )
+            .await;
             Vec::new()
         };
         let stats = Arc::new(Stats::default());

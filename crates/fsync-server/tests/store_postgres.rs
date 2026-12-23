@@ -538,6 +538,21 @@ async fn prefix_pages(db: Arc<dyn MetaStore>) -> Result<(), StoreError> {
             assert!(a[1].is_empty());
             assert_eq!(a[2], [row(&start, 1), row(&start, 2)]);
             assert_eq!(a[3], a[2]);
+            let reverse = Table::MedgeRev;
+            tx.add(reverse, &row(&start, 2), 1)?;
+            tx.add(reverse, &row(&start, 1), 1)?;
+            tx.add(reverse, &row(&start, 2), -1)?;
+            let p = tx.prefix_keys(reverse, &prefixes, 2)?;
+            assert!(p[0].is_empty() && p[1].is_empty());
+            assert_eq!(p[2], [row(&start, 1)]);
+            assert_eq!(p[3], p[2]);
+            assert_eq!(tx.counter(reverse, &row(&start, 2))?, 0);
+            tx.delete(reverse, &row(&start, 1))?;
+            assert!(
+                tx.prefix_keys(reverse, &prefixes, 1)?
+                    .iter()
+                    .all(Vec::is_empty)
+            );
             tx.delete(table, &row(&start, 1))?;
             assert_eq!(tx.prefix_keys(table, &prefixes, 1)?[2], [row(&start, 2)]);
             Ok(())

@@ -237,7 +237,14 @@ impl Batch {
                 }
             }
         }
-        self.clear();
+        // A range read needs preceding writes in the database, but it
+        // does not invalidate any point read. Keep the bounded cache,
+        // including explicit absences, until the transaction ends, a
+        // range deletion invalidates it, or the budget is exhausted.
+        for entry in self.entries.values_mut() {
+            entry.dirty = false;
+        }
+        self.dirty = false;
         Ok(())
     }
 }

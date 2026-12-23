@@ -304,7 +304,7 @@ impl StoreError {
     }
 }
 
-/// One page of ordered map keys per supplied prefix. The combined
+/// One page of ordered map or counter keys per supplied prefix. The combined
 /// result is bounded by MAX_SCAN_LIMIT even if prefixes overlap.
 pub type KeyPages = Vec<Vec<Vec<u8>>>;
 
@@ -314,19 +314,20 @@ fn prefix_pages_slow(
     prefixes: &[Vec<u8>],
     per_prefix: usize,
 ) -> Result<KeyPages, StoreError> {
-    require_kind(table, TableKind::Map)?;
     check_limit(prefixes.len().max(1).saturating_mul(per_prefix))?;
     prefixes
         .iter()
         .map(|prefix| {
             let mut buf = Vec::new();
-            tx.scan(
-                table,
-                KeyRange::prefix(prefix, &mut buf),
-                per_prefix,
-                Dir::Asc,
-            )
-            .map(|rows| rows.into_iter().map(|(k, _)| k).collect())
+            let range = KeyRange::prefix(prefix, &mut buf);
+            match table.kind() {
+                TableKind::Map => tx
+                    .scan(table, range, per_prefix, Dir::Asc)
+                    .map(|rows| rows.into_iter().map(|(k, _)| k).collect()),
+                TableKind::Counter => tx
+                    .scan_counters(table, range, per_prefix, Dir::Asc)
+                    .map(|rows| rows.into_iter().map(|(k, _)| k).collect()),
+            }
         })
         .collect()
 }
@@ -353,7 +354,7 @@ pub trait ReadTx {
         limit: usize,
         dir: Dir,
     ) -> Result<Rows, StoreError>;
-    /// First page of ascending keys for each prefix, including empty
+    /// First ascending map or counter keys for each prefix, including empty
     /// pages. The total of all requested page sizes must not exceed
     /// MAX_SCAN_LIMIT. Writers retain locks for the complete predicates.
     fn prefix_keys(
