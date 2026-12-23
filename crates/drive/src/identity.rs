@@ -89,7 +89,7 @@ impl Identity {
             {
                 return Ok(false);
             }
-            host::expire(tx, now)?;
+
             host::save_invite(
                 tx,
                 &hash,
@@ -334,7 +334,7 @@ async fn authenticate_as(
         } else if current.as_ref() != Some(&phc) {
             return Ok(Err(DENIED));
         }
-        host::expire(tx, now)?;
+
         host::save_token(tx, &access_hash, &row)?;
         Ok(Ok(()))
     })

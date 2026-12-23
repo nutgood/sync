@@ -326,7 +326,11 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         println!("Create your first account (private, single use, expires in 24 hours)");
         println!("{origin}/#setup={code}");
     }
-    server.serve_router(app, listener, shutdown()).await?;
+    let state = server.state().clone();
+    tokio::select! {
+        result = server.serve_router(app, listener, shutdown()) => result?,
+        _ = host::housekeeping(state) => unreachable!(),
+    }
     Ok(())
 }
 

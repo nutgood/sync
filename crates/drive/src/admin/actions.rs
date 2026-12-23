@@ -246,7 +246,6 @@ pub(super) async fn invite(
         format!("{label} · {} hours", request.hours),
     )?;
     run_write(admin.state.meta.clone(), move |tx| {
-        host::expire(tx, now)?;
         host::save_invite(tx, &id, &item)?;
         event.record(tx)
     })

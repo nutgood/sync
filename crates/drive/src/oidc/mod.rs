@@ -384,7 +384,6 @@ async fn finish(
     let access_hash = digest(&access);
     let enrollment = format!("oidc/{fingerprint}");
     let outcome = run_write(id.db.clone(), move |tx| {
-        host::expire(tx, issued)?;
         if !host::allowed(tx, &row)? {
             return Ok::<_, fsync_server::StoreError>(Err((
                 StatusCode::FORBIDDEN,
