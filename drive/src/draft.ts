@@ -1,9 +1,7 @@
 import { createContext } from "svelte";
 
-export interface Draft {
-  name: string;
-  contents: string;
-}
+export type FileDraft={name:string;media:string;blob:Blob;changes?:Blob;incomplete:boolean};
+export type Draft={name:string;contents:string}|FileDraft;
 export type ReadDraft = () => Draft | null;
 
 // Register a reader, so the app can rescue an unsaved edit synchronously

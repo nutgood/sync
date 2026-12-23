@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { Download, MonitorDown, X } from "@lucide/svelte";
+  import { trackDraft } from "../draft";
   import { message } from "../bridge";
   import { date, saveBlob } from "../common";
   import type { Session } from "../session";
@@ -36,6 +37,12 @@
   let tasks=Promise.resolve();
   let alive=true;
   type Target={space:string;node:string};
+
+  const register=trackDraft();
+  $effect(()=>{
+    const editor=view?.editor;
+    if(editor) return register(()=>editor.rescue());
+  });
 
   function engine(){
     if(!runtime || runtime.disposed) runtime=new Runtime(host);

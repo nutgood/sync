@@ -171,7 +171,9 @@
   $effect(() => session?.bridge.on(e => {
     if (e.type === "fatal" || e.type === "signedOut") {
       // Lock immediately on revocation, even when a draft needs saving.
-      rescued = draft?.() ?? null;
+      try {rescued = draft?.() ?? null;}
+      catch {rescued = null;}
+      exportError = "";
       discarding = false;
       reset(e.message, e.type === "signedOut" ? session?.account : undefined);
     }
@@ -218,8 +220,21 @@
     void bridge?.call("defer").catch(() => {});
   }
 
-  function downloadDraft() {
-    if (!rescued) return;
+  let exporting = $state(false);
+  let exportError = $state("");
+  async function downloadDraft() {
+    if (!rescued || exporting) return;
+    if ("blob" in rescued) {
+      const copy=rescued;
+      exporting=true;
+      exportError="";
+      try {
+        const file=copy.changes ? await (await import("./office/recovery")).assemble(copy,copy.blob,copy.changes) : copy.blob;
+        if(copy===rescued) saveBlob(file,copy.name);
+      } catch(err) { exportError=message(err); }
+      finally { exporting=false; }
+      return;
+    }
     const name = rescued.name || "Draft.txt";
     saveBlob(new Blob([rescued.contents],{type:"text/plain"}),/\.txt$/i.test(name) ? name : name + ".txt");
   }
@@ -234,17 +249,23 @@
   <AuthFrame>
     <ShieldAlert size={28}/><h1>Save your draft</h1>
     <p class="notice" role="alert">{notice}</p>
-    <p>Drive is locked. This draft is available only in this tab. Save a copy before leaving.</p>
-    <label>Unsaved text<textarea readonly rows="7" value={rescued.contents}></textarea></label>
+    {#if "contents" in rescued}
+      <p>Drive is locked. This draft is available only in this tab. Save a copy before leaving.</p>
+      <label>Unsaved text<textarea readonly rows="7" value={rescued.contents}></textarea></label>
+    {:else}
+      <p>Drive is locked. Download a local copy of <bdi>{rescued.name}</bdi> before leaving.</p>
+      {#if rescued.incomplete}<p>This copy includes the last completed draft. Edits in progress may be missing.</p>{/if}
+    {/if}
     <div class="button-group">
-      <Button class="primary" onclick={downloadDraft}>Download draft</Button>
-      <CopyButton text={rescued.contents} label="Copy text"/>
+      <Button class="primary" disabled={exporting} onclick={downloadDraft}>Download draft</Button>
+      {#if "contents" in rescued}<CopyButton text={rescued.contents} label="Copy text"/>{/if}
     </div>
+    {#if exportError}<p role="alert" class="notice error">{exportError}</p>{/if}
     {#if discarding}
-      <p>Clear this draft and return to sign in?</p>
+      <p>Clear this copy and return to sign in?</p>
       <div class="button-group">
         <Button onclick={() => discarding = false}>Keep draft</Button>
-        <Button class="danger" onclick={() => rescued = null}>Clear draft</Button>
+        <Button class="danger" disabled={exporting} onclick={() => rescued = null}>Clear draft</Button>
       </div>
     {:else}
       <button class="text-button" onclick={() => discarding = true}>Return to sign in</button>

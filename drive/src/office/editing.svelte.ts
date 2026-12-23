@@ -1,5 +1,6 @@
 import { message } from "../bridge";
 import { saveBlob } from "../common";
+import type { FileDraft } from "../draft";
 import { syncOrigin } from "../endpoint";
 import { safeName, target } from "../model";
 import type { Session } from "../session";
@@ -147,6 +148,16 @@ export class Editing {
       this.capturing=false;
       if(!this.closed && this.edits!==n) this.schedule();
     }
+  }
+  rescue():FileDraft|null{
+    if(this.closed || (!this.dirty && !this.draft)) return null;
+    const file={name:this.file.name,media:this.media};
+    // Lock immediately on sign-out. Retain no account handle, worker or
+    // live editor, only the unsaved package needed for a local download.
+    const patch=this.editor.checkpoint?.();
+    if(patch) return {...file,blob:patch.base,changes:new Blob([JSON.stringify(patch.parts)]),incomplete:false};
+    if(this.draft && "blob" in this.draft) return {...file,blob:this.draft.blob,incomplete:this.dirty};
+    return null;
   }
   private savedBytes(draft:Checkpoint){
     return "blob" in draft?draft.blob:this.editor.snapshot(draft.parts);

@@ -1,7 +1,7 @@
 import { unzipSync } from "fflate";
 import { docx, odf, pptx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
-import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, sync } from "./actions";
+import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, signOut, sync } from "./actions";
 import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
 import type { Page } from "@playwright/test";
@@ -86,6 +86,29 @@ test("an interrupted edit survives an offline tab close and can be recovered fro
   await expect(second.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
   await button(second,"Close file").click();
   await sync(second);
+});
+
+test("sign-out in a different tab offers a standalone copy of the open Office edit",async({page,drive,context})=>{
+  await register(page,drive.setup);
+  await upload(page,"odt");
+  const other=await context.newPage();
+  await other.goto(drive.origin);
+  await expect(open(other,"Fieldwork.odt")).toBeVisible();
+  await open(page,"Fieldwork.odt").click();
+  await button(page,"Edit").click();
+  await field(page,"Paragraph 1").fill("Morning tide");
+  await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+  await field(page,"Paragraph 2").fill("High water at eight");
+  await signOut(other);
+  await expect(page.getByRole("heading",{name:"Save your draft"})).toBeVisible();
+  await expect(button(other,"Sign in")).toBeVisible();
+  const copy=await bytes(page,()=>button(page,"Download draft").click());
+  expect(copy.name).toBe("Fieldwork.odt");
+  expect(content(copy.data)).toContain("Morning tide");
+  expect(content(copy.data)).toContain("High water at eight");
+  await button(page,"Return to sign in").click();
+  await button(page,"Clear draft").click();
+  await expect(button(page,"Sign in")).toBeVisible();
 });
 
 test("a removed browser can export its only local Office draft before clearing the device",async({page,drive,browser})=>{
