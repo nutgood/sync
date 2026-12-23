@@ -106,6 +106,8 @@ pub(crate) struct CountingStore {
     pub pending_groups: Rc<std::cell::RefCell<Vec<usize>>>,
     pub fail_pending_group: Rc<Cell<Option<usize>>>,
     pub cache_gets: Rc<Cell<u32>>,
+    pub cache_groups: Rc<std::cell::RefCell<Vec<usize>>>,
+    pub stall_cache: Rc<Cell<bool>>,
     pub commit_quota: Rc<Cell<bool>>,
     /// Simulate a store committing a prefix of a grouped cache write.
     pub cache_full_at: Rc<Cell<Option<[u8; 32]>>>,
@@ -167,6 +169,12 @@ impl crate::host::LocalStore for CountingStore {
         blobs: &[crate::host::BlobWrite<'_>],
         batch: crate::host::WriteBatch,
     ) -> Result<(), crate::host::StoreError> {
+        if kind == crate::host::BlobKind::Cache {
+            self.cache_groups.borrow_mut().push(blobs.len());
+            if self.stall_cache.get() {
+                futures::future::pending::<()>().await;
+            }
+        }
         if kind == crate::host::BlobKind::Pending {
             let mut groups = self.pending_groups.borrow_mut();
             groups.push(blobs.len());

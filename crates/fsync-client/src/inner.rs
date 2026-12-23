@@ -222,6 +222,8 @@ pub(crate) struct Inner {
     pub edges_checked: RefCell<std::collections::HashSet<(SpaceId, fsync_proto::ids::VersionId)>>,
     /// LRU order of `Cache` blobs (C-10.6).
     pub cache_lru: RefCell<crate::objects::cache::Lru>,
+    /// Coalesce concurrent small cache commits without delaying a lone reader.
+    pub cache_writes: crate::objects::cache::Writes,
     /// Explicit offline copies, independent of the evictable cache.
     pub pins: crate::pins::Pins,
     /// Pending objects currently being assembled outside an outbox row.
@@ -275,6 +277,7 @@ impl Inner {
             seen_skips: Cell::new(0),
             edges_checked: RefCell::new(Default::default()),
             cache_lru: RefCell::new(Default::default()),
+            cache_writes: Default::default(),
             pins: crate::pins::Pins::default(),
             staging: Default::default(),
             transfers: Default::default(),

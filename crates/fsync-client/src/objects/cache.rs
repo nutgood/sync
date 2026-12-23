@@ -3,7 +3,11 @@
 //! `SyncPolicy::cache_limit_bytes`; the access order is kept in memory only (after a restart
 //! the order is the store's `blob_list` order); sizes are kept in `meta` rows.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::{Rc, Weak};
+
+use futures::lock::Mutex;
 
 use crate::error::Error;
 use crate::host::{BlobKind, BlobWrite, StoreError, WriteBatch};
@@ -111,7 +115,80 @@ pub(crate) async fn put(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> Result<()
     put_group(inner, &[BlobWrite { id, bytes }]).await
 }
 
+// A stream of small downloads can otherwise pay for two strict store
+// commits per file, each blocking the next read. While one commit is in
+// flight, let the next writer combine the waiters in a single transaction.
+// Keep the uncontended path free of copies, timers and extra yields.
+#[derive(Default)]
+pub(crate) struct Writes {
+    active: Mutex<()>,
+    waiting: RefCell<Vec<Weak<Small>>>,
+}
+
+struct Small {
+    id: [u8; 32],
+    bytes: Vec<u8>,
+    saved: Cell<bool>,
+}
+
 async fn put_group(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
+    let [blob] = group else {
+        return commit(inner, group).await;
+    };
+    if blob.bytes.len() > 256 * 1024 {
+        return commit(inner, group).await;
+    }
+    let writes = &inner.cache_writes;
+    if let Some(_active) = writes.active.try_lock() {
+        return commit(inner, group).await;
+    }
+    // At most 16 extra copies of 256 KiB. Cancelled futures release
+    // their buffers immediately unless another writer already took them.
+    if writes.waiting.borrow().len() >= 16 {
+        writes
+            .waiting
+            .borrow_mut()
+            .retain(|r| r.strong_count() != 0);
+        if writes.waiting.borrow().len() >= 16 {
+            return commit(inner, group).await;
+        }
+    }
+    let request = Rc::new(Small {
+        id: *blob.id,
+        bytes: blob.bytes.to_vec(),
+        saved: Cell::new(false),
+    });
+    writes.waiting.borrow_mut().push(Rc::downgrade(&request));
+    let _active = writes.active.lock().await;
+    if request.saved.get() {
+        return Ok(());
+    }
+    // Always include our own write. A previous leader can have drained
+    // the queue and then been cancelled, or failed to commit its group.
+    let waiting: Vec<_> = writes
+        .waiting
+        .take()
+        .into_iter()
+        .filter_map(|r| r.upgrade())
+        .collect();
+    let mut seen = HashSet::from([*blob.id]);
+    let mut merged = vec![*blob];
+    for next in &waiting {
+        if seen.insert(next.id) {
+            merged.push(BlobWrite {
+                id: &next.id,
+                bytes: &next.bytes,
+            });
+        }
+    }
+    commit(inner, &merged).await?;
+    for next in waiting {
+        next.saved.set(true);
+    }
+    Ok(())
+}
+
+async fn commit(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
     // Never expose size rows ahead of durable data. A host that supports
     // both in one transaction can save a disk flush per group.
     let mut batch = WriteBatch::default();

@@ -1508,6 +1508,63 @@ fn verified_reads_survive_cache_quota() {
 }
 
 #[test]
+fn concurrent_cache_writes_share_commits_and_survive_cancellation() {
+    use crate::host::{BlobKind, LocalStore};
+    use futures::poll;
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone());
+    let sync = block_on(Sync::open(crate::testing::config("cache"), host)).unwrap();
+    let put = |n: u8| {
+        let inner = &sync.inner;
+        async move { super::cache::put_optional(inner, &[n; 32], &[n; 64]).await }
+    };
+    block_on(async {
+        store.stall_cache.set(true);
+        let mut first = Box::pin(put(1));
+        let mut cancelled = Box::pin(put(2));
+        let mut second = Box::pin(put(3));
+        let mut third = Box::pin(put(4));
+        let mut duplicate = Box::pin(put(3));
+        for task in [
+            &mut first,
+            &mut cancelled,
+            &mut second,
+            &mut third,
+            &mut duplicate,
+        ] {
+            assert!(poll!(task).is_pending());
+        }
+        drop(cancelled);
+        drop(first);
+        store.stall_cache.set(false);
+        second.await.unwrap();
+        third.await.unwrap();
+        duplicate.await.unwrap();
+        assert_eq!(*store.cache_groups.borrow(), [1, 2]);
+        assert_eq!(sync.inner.cache_lru.borrow().total(), 128);
+
+        store.stall_cache.set(true);
+        let mut first = Box::pin(put(5));
+        let mut leader = Box::pin(put(6));
+        let mut next = Box::pin(put(7));
+        for task in [&mut first, &mut leader, &mut next] {
+            assert!(poll!(task).is_pending());
+        }
+        drop(first);
+        assert!(poll!(&mut leader).is_pending());
+        drop(leader); // The queue was drained but the commit did not finish.
+        store.stall_cache.set(false);
+        next.await.unwrap();
+        assert_eq!(*store.cache_groups.borrow(), [1, 2, 1, 2, 1]);
+        for n in 1..=7 {
+            let entry = store.blob_get(BlobKind::Cache, &[n; 32]).await.unwrap();
+            assert_eq!(entry, matches!(n, 3 | 4 | 7).then_some(vec![n; 64]));
+        }
+    });
+}
+
+#[test]
 fn grouped_cache_writes_do_not_strand_partial_groups_on_quota() {
     use crate::host::{BlobKind, BlobWrite, LocalStore};
     let srv = server();
