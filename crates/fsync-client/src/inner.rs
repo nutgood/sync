@@ -226,7 +226,7 @@ pub(crate) struct Inner {
     pub pins: crate::pins::Pins,
     /// Pending objects currently being assembled outside an outbox row.
     pub staging: crate::objects::Staging,
-    /// In-flight data from opt-in streaming file uploads.
+    /// In-flight durable containers from large local writes.
     pub streaming: crate::objects::streaming::Queue,
     /// A short-lived, in-memory bandwidth hint for consecutive reads.
     pub recent_read: crate::objects::read::RecentRead,

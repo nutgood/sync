@@ -1,4 +1,4 @@
-//! Opportunistic staging for an explicitly streamed file. The durable
+//! Opportunistic staging for large writes. The durable
 //! outbox remains authoritative, even when the network or this worker stops.
 //! Only sealed containers enter this queue. The final manifest, edges
 //! and signed write always go through the normal outbox after local commit.
@@ -12,6 +12,10 @@ use futures::{FutureExt, StreamExt, future::Shared};
 
 use super::upload::{GROUP_BYTES, Target, have, put_group};
 use crate::inner::{Inner, SpaceCell, SpaceStatus};
+
+/// Smaller inputs fit in the first few outbox groups. An early probe
+/// adds a round trip but saves little local preparation time.
+const EARLY_BYTES: u64 = 16 << 20;
 
 #[derive(Clone, Copy)]
 pub(super) struct Pace {
@@ -104,6 +108,13 @@ fn available(inner: &Inner, cell: &SpaceCell) -> bool {
 }
 
 impl Queue {
+    fn running(&self) -> bool {
+        self.sender
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| !s.is_closed())
+    }
+
     fn offer(&self, file: &Rc<File>, chunks: Vec<SealedChunk>) {
         let width = match file.phase.get() {
             Phase::First => 1,
@@ -167,29 +178,40 @@ impl Queue {
 /// A bounded group builder. Leave the final tail and root to the outbox.
 pub(super) struct Stream {
     file: Rc<File>,
+    skip: u64,
     chunks: Vec<SealedChunk>,
     bytes: u64,
 }
 
-impl Stream {
-    pub(super) fn start(
+/// Hints can accelerate a probe, never truncate input or change the format.
+/// With no hint we wait for evidence of a large source on disk.
+pub(super) struct Start(u64);
+
+impl Start {
+    pub(super) fn plan(
         inner: &Inner,
         cell: &SpaceCell,
-        epoch: u32,
-        locality: [u8; 32],
+        source: &crate::PutSource,
+        explicit: bool,
     ) -> Option<Self> {
-        if !available(inner, cell)
+        if inner.host.upload_policy == crate::UploadPolicy::AfterCommit
+            || !available(inner, cell)
             || inner.status.borrow().pending_batches != 0
-            || inner
-                .streaming
-                .sender
-                .borrow()
-                .as_ref()
-                .is_none_or(|s| s.is_closed())
+            || !inner.streaming.running()
         {
             return None;
         }
-        Some(Self {
+        match source.size_hint() {
+            _ if explicit => Some(Self(0)),
+            Some(bytes) if bytes < EARLY_BYTES => None,
+            Some(_) => Some(Self(0)),
+            None => Some(Self(EARLY_BYTES)),
+        }
+    }
+
+    pub(super) fn begin(self, cell: &SpaceCell, epoch: u32, locality: [u8; 32]) -> Stream {
+        Stream {
+            skip: self.0,
             file: Rc::new(File {
                 space: cell.id,
                 epoch,
@@ -198,10 +220,16 @@ impl Stream {
             }),
             chunks: Vec::new(),
             bytes: 0,
-        })
+        }
     }
+}
 
+impl Stream {
     pub(super) fn push(&mut self, inner: &Inner, chunk: SealedChunk) {
+        self.skip = self.skip.saturating_sub(chunk.container.len() as u64);
+        if self.skip > 0 {
+            return;
+        }
         // Start one small request. Until it completes, never fill a
         // desktop-sized window on an uplink of unknown capacity.
         let limit = match self.file.phase.get() {
@@ -261,8 +289,28 @@ async fn send(inner: &Inner, group: &Group) -> Result<(), crate::Error> {
     Ok(())
 }
 
-/// This worker lives inside Sync::run and stops with it. No detached tasks
-/// retain the account, keys or a network session across sign-out.
+impl crate::Sync {
+    /// Run a short-lived command with early uploads, without starting the
+    /// realtime loop. Include [`Self::flush`] in the command to wait for sync.
+    /// Applications already driving [`Self::run`] can simply call the write APIs.
+    /// Dropping this future stops its worker. Durable writes stay in the outbox.
+    pub async fn with_transfers<T>(&self, command: impl Future<Output = T>) -> T {
+        if self.inner.streaming.running() {
+            return command.await;
+        }
+        let background = run(&self.inner);
+        futures::pin_mut!(background, command);
+        // Poll the worker first so the sender exists before a synchronous
+        // source starts producing data. Never await the network on return.
+        match futures::future::select(background, command).await {
+            futures::future::Either::Right((output, _)) => output,
+            futures::future::Either::Left((_, command)) => command.await,
+        }
+    }
+}
+
+/// The worker lives inside Sync::run or a short-lived command. No detached
+/// tasks retain the account, keys or a network session across sign-out.
 pub(crate) async fn run(inner: &Inner) {
     let limit = inner.host.stream_window;
     let (tx, rx) = mpsc::channel(limit - 1);
@@ -374,6 +422,122 @@ mod tests {
         assert!(queue.receipts.borrow().is_empty());
         queue.offer(&file, Vec::new());
         assert!(rx.next().now_or_never().flatten().is_some());
+    }
+
+    #[test]
+    fn ordinary_uploads_can_stage_before_eof_and_recheck_the_winner() {
+        let (srv, sync, space) = setup("default-stream@example.org");
+        let node = block_on(space.put("/existing", vec![1].into(), Default::default())).unwrap();
+        block_on(sync.flush()).unwrap();
+        sync.inner.set_online(true);
+        let version = block_on(node.versions()).unwrap()[0].id;
+        for action in ["put", "create", "replace"] {
+            let (end, rx) = oneshot::channel();
+            let source = PutSource::reader(Paused {
+                bytes: data(action.len() as u8, 27 << 20),
+                offset: 0,
+                end: rx,
+            });
+            let before = srv.state.borrow().chunks.len();
+            let mut task = Box::pin(sync.with_transfers(async {
+                match action {
+                    "put" => {
+                        space.put("/new", source, Default::default()).await?;
+                    }
+                    "create" => {
+                        space
+                            .node("/")
+                            .await?
+                            .unwrap()
+                            .create_file("new", source, Default::default())
+                            .await?;
+                    }
+                    _ => {
+                        node.write_if_current(version, source, Default::default())
+                            .await?;
+                    }
+                }
+                Ok::<_, crate::Error>(())
+            }));
+            assert!(task.as_mut().now_or_never().is_none());
+            let queue = &sync.inner.streaming;
+            let tag = queue
+                .receipts
+                .borrow()
+                .last()
+                .expect("early request")
+                .file
+                .locality;
+            let done = Box::pin(queue.settle(space.id(), tag));
+            assert!(matches!(
+                block_on(futures::future::select(task.as_mut(), done)),
+                futures::future::Either::Right(_)
+            ));
+            assert!(srv.state.borrow().chunks.len() > before, "{action}");
+            assert!(block_on(space.pending()).unwrap().is_empty());
+            if action == "replace" {
+                block_on(node.write(vec![2].into(), Default::default())).unwrap();
+                end.send(Ok(0)).unwrap();
+                assert!(matches!(
+                    block_on(task),
+                    Err(crate::Error::InvalidArgument(_))
+                ));
+                assert_eq!(block_on(node.read_all()).unwrap(), vec![2]);
+            } else {
+                end.send(Err(HostError::Cancelled)).unwrap();
+                assert!(block_on(task).is_err());
+                assert!(block_on(space.node("/new")).unwrap().is_none());
+            }
+            assert!(!sync.inner.streaming.running());
+        }
+    }
+
+    #[test]
+    fn after_commit_policy_and_transactions_never_stage_early() {
+        let server = crate::testing::flows::server();
+        for deferred in [true, false] {
+            let host = crate::Host::new(
+                server.clone(),
+                crate::MemoryStore::new(),
+                server.clock.clone(),
+            )
+            .with_id_tokens(crate::testing::TestIdTokens::new(if deferred {
+                "deferred@example.org"
+            } else {
+                "tx@example.org"
+            }))
+            .with_upload_policy(if deferred {
+                crate::UploadPolicy::AfterCommit
+            } else {
+                crate::UploadPolicy::Automatic
+            });
+            let sync = block_on(crate::Sync::open(crate::testing::config("device"), host)).unwrap();
+            crate::testing::flows::signed_up(&sync);
+            let space = block_on(sync.create_space("files")).unwrap();
+            block_on(sync.flush()).unwrap();
+            sync.inner.set_online(true);
+            let source = PutSource::Bytes(data(35, 20 << 20));
+            let before = server.state.borrow().log.len();
+            block_on(sync.with_transfers(async {
+                if deferred {
+                    space
+                        .node("/")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .create_file_streaming("x", source, Default::default())
+                        .await
+                        .unwrap();
+                } else {
+                    let mut tx = space.tx();
+                    tx.put("/x", source, Default::default()).await.unwrap();
+                    tx.commit().await.unwrap();
+                }
+                assert!(sync.inner.streaming.receipts.borrow().is_empty());
+            }));
+            assert_eq!(server.state.borrow().log.len(), before);
+            block_on(sync.flush()).unwrap();
+        }
     }
 
     #[test]

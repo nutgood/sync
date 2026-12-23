@@ -519,6 +519,8 @@ fn cancelling_an_older_upload_keeps_chunks_in_use_by_a_new_write() {
         &cell,
         PutSource::Bytes(bytes.clone()),
         &Default::default(),
+        super::Destination::Path("/second"),
+        None,
     ))
     .unwrap();
     block_on(space.cancel_pending(id)).unwrap();
@@ -1029,9 +1031,11 @@ fn prechunked_object_is_rechunked_after_an_epoch_change() {
         &cell,
         PutSource::Bytes(body.clone()),
         &PutOptions::default(),
+        super::Destination::Path("/r.bin"),
+        None,
     ))
     .unwrap();
-    let crate::objects::Data::Chunked(old, e0) = &pre else {
+    let crate::objects::Data::Chunked(old, e0, _) = &pre else {
         panic!("chunked")
     };
     let old_ids: Vec<_> = old.order.iter().map(|c| c.0).collect();
@@ -1556,6 +1560,53 @@ fn selected(name: &str, bytes: Vec<u8>) -> (String, PutSource, PutOptions) {
         PutSource::Bytes(bytes),
         PutOptions::default(),
     )
+}
+
+#[test]
+fn put_many_is_one_ordered_atomic_upsert_with_shared_requests() {
+    let (server, sync, space) = setup("many@example.org");
+    let existing = put(&space, "/music/0", vec![0]);
+    block_on(sync.flush()).unwrap();
+    let files: Vec<_> = (0..24)
+        .map(|i| selected(&format!("/music/{i}"), data(i, 64_000)))
+        .collect();
+    let nodes = block_on(space.put_many(files)).unwrap();
+    assert_eq!(nodes.len(), 24);
+    assert_eq!(nodes[0].id(), existing.id());
+    for (index, node) in nodes.iter().enumerate() {
+        assert_eq!(
+            block_on(node.path()).unwrap(),
+            Some(format!("/music/{index}"))
+        );
+    }
+    assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+    let start = server.state.borrow().log.len();
+    block_on(sync.flush()).unwrap();
+    let puts = server.state.borrow().log[start..]
+        .iter()
+        .filter(|(m, p)| *m == crate::Method::Put && p.ends_with("/chunks"))
+        .count();
+    assert_eq!(puts, 1);
+    let other = crate::testing::flows::second_device(&server, &sync, "many@example.org");
+    let copy = block_on(other.space("files")).unwrap();
+    for i in 0..24 {
+        let n = block_on(copy.node(&format!("/music/{i}")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(block_on(n.read_all()).unwrap(), data(i, 64_000));
+    }
+    assert!(block_on(space.put_many(Vec::new())).unwrap().is_empty());
+    for second in ["/music/0", "/music/0/invalid", "relative"] {
+        assert!(
+            block_on(space.put_many(vec![
+                selected("/music/0", vec![1]),
+                selected(second, vec![2])
+            ]))
+            .is_err()
+        );
+        assert_eq!(block_on(existing.read_all()).unwrap(), data(0, 64_000));
+        assert!(block_on(space.pending()).unwrap().is_empty());
+    }
 }
 
 #[test]

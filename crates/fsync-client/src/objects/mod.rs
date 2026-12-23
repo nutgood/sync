@@ -83,7 +83,7 @@ pub(crate) enum Data {
     /// Chunked while staging.
     Source(PutSource),
     /// Chunked beforehand under epoch `.1`.
-    Chunked(Chunked, u32),
+    Chunked(Chunked, u32, Option<NodeId>),
 }
 
 impl From<PutSource> for Data {
@@ -92,37 +92,76 @@ impl From<PutSource> for Data {
     }
 }
 
-/// C-10.1 step 3 before the space mutex is taken: a host stream (a browser stream, mobile
-/// storage) can take arbitrarily long, and the space's commits, pushes and other writes
-/// must not wait for it. Chunks under the newest epoch known now; the stage re-chunks from
-/// the local `Pending` blobs in the rare case the epoch changed meanwhile.
+/// Only path-based upserts may need a fresh node for the upload locality.
+/// Re-resolve at commit. A concurrent create wins over our speculative ID.
+pub(crate) enum Destination<'a> {
+    Path(&'a str),
+    Node(NodeId),
+    Stream(NodeId),
+}
+
+async fn upload_node(inner: &Inner, cell: &SpaceCell, path: &str) -> Result<Option<NodeId>, Error> {
+    let components = parse_path(path)?;
+    let (name, parents) = components
+        .split_last()
+        .ok_or_else(|| Error::InvalidArgument("cannot write the space root".into()))?;
+    let tree = crate::tree::prov(inner, cell).await?;
+    match crate::tree::walk(&tree.state, parents).await? {
+        Walk::Found(parent) => {
+            crate::tree::child_of_kind(&tree.state, parent, name, kind::FILE).await
+        }
+        Walk::Missing { .. } => Ok(None),
+        Walk::Mount { .. } => Err(Error::InvalidArgument(
+            "cannot cross a mount in one write".into(),
+        )),
+    }
+}
+
+/// C-10.1 step 3 before the space mutex is taken. An open input must
+/// never block commits or pulls. Recheck the epoch in the final stage.
 pub(crate) async fn prechunk(
     inner: &Inner,
     cell: &SpaceCell,
     data: PutSource,
     opts: &PutOptions,
-) -> Result<Data, Error> {
-    prechunk_file(inner, cell, data, opts, None, None).await
-}
-
-pub(crate) async fn prechunk_file(
-    inner: &Inner,
-    cell: &SpaceCell,
-    data: PutSource,
-    opts: &PutOptions,
-    streaming_node: Option<NodeId>,
+    dest: Destination<'_>,
     tails: Option<&mut PendingTails>,
 ) -> Result<Data, Error> {
+    for (field, _) in &opts.meta {
+        check_field(field)?;
+    }
+    let mut create = None;
+    let plan = streaming::Start::plan(inner, cell, &data, matches!(dest, Destination::Stream(_)));
+    let target = match plan {
+        None => None,
+        Some(start) => {
+            let node = match dest {
+                Destination::Node(n) | Destination::Stream(n) => n,
+                Destination::Path(path) => match upload_node(inner, cell, path).await? {
+                    Some(n) => n,
+                    None => *create.insert(new_node_id()?),
+                },
+            };
+            Some((start, node))
+        }
+    };
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
     let e = view.state.current_epoch().ok_or(Error::KeyUnavailable)?;
     let keys = Deriver::new(inner)
         .epoch_keys(&cell.id, e)
         .ok_or(Error::KeyUnavailable)?;
-    let media_type = media_type_of(opts);
-    let stream = streaming_node
-        .and_then(|n| streaming::Stream::start(inner, cell, e, keys.stk.node_tag(&n.0)));
-    let obj = chunk_stream(inner, cell, &keys.dk, data, &media_type, stream, tails).await?;
-    Ok(Data::Chunked(obj, keys.epoch))
+    let stream = target.map(|(start, node)| start.begin(cell, e, keys.stk.node_tag(&node.0)));
+    let obj = chunk_stream(
+        inner,
+        cell,
+        &keys.dk,
+        data,
+        &media_type_of(opts),
+        stream,
+        tails,
+    )
+    .await?;
+    Ok(Data::Chunked(obj, keys.epoch, create))
 }
 
 fn media_type_of(opts: &PutOptions) -> String {
@@ -266,11 +305,15 @@ impl Stage {
         for (f, _) in &opts.meta {
             check_field(f)?;
         }
+        let data = data.into();
         let parent = self.folders(parent_comps).await?;
         let node = match crate::tree::child_of_kind(&self.state, parent, name, kind::FILE).await? {
             Some(n) => n,
             None => {
-                let n = new_node_id()?;
+                let n = match &data {
+                    Data::Chunked(_, _, Some(n)) => *n,
+                    _ => new_node_id()?,
+                };
                 self.push(plain_tree(&TreeOp::Create {
                     node: n,
                     parent,
@@ -315,8 +358,8 @@ impl Stage {
         let media_type = media_type_of(&opts);
         let mut obj = match data.into() {
             Data::Source(d) => chunk_source(inner, cell, &self.keys.dk, d, &media_type).await?,
-            Data::Chunked(o, e) if e == self.keys.epoch => o,
-            Data::Chunked(o, _) => rechunk(inner, cell, &self.keys, o, &media_type).await?,
+            Data::Chunked(o, e, _) if e == self.keys.epoch => o,
+            Data::Chunked(o, _, _) => rechunk(inner, cell, &self.keys, o, &media_type).await?,
         };
         if let Some(e) = self.debug_edges.take() {
             obj.edges_hash = fsync_chunk::edges_hash(&e);

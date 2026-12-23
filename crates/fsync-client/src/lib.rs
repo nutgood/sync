@@ -76,7 +76,7 @@ pub use events::{Event, EventStream, NewAccountWarning, Status};
 pub use host::{
     BlobKind, BlobWrite, ByteSource, Clock, Host, HostError, HttpRequest, HttpResponse,
     IdTokenSource, LocalStore, Method, RealtimeConnection, StoreError, TableId, Transport,
-    TransportError, WriteBatch, WriteOp,
+    TransportError, UploadPolicy, WriteBatch, WriteOp,
 };
 pub use inner::SpaceStatus;
 pub use live::{LiveOp, LiveOps, LiveUpdate, Presence};
@@ -231,6 +231,11 @@ pub struct ScannedBlock {
 /// Trusted browser adapter. Ordinary byte sources never receive any keys.
 #[cfg(target_arch = "wasm32")]
 pub trait ScannedSource {
+    /// Expected remaining bytes if the host knows the length.
+    fn size_hint(&self) -> Option<u64> {
+        None
+    }
+
     /// Use a trusted local worker to seal complete chunks on capable devices.
     fn sealer(&self) -> Option<fsync_chunk::StartSeal> {
         None
@@ -252,6 +257,29 @@ pub enum PutSource {
     /// Browser-owned parallel scanner. Only use with a trusted local host.
     #[cfg(target_arch = "wasm32")]
     Scanned(Box<dyn ScannedSource>),
+}
+
+impl PutSource {
+    /// Use a byte stream without buffering it in memory.
+    pub fn reader(reader: impl ByteSource + 'static) -> Self {
+        Self::Reader(Box::new(reader))
+    }
+
+    /// Expected remaining bytes, if known. Reading never stops at this hint.
+    pub fn size_hint(&self) -> Option<u64> {
+        match self {
+            Self::Bytes(data) => Some(data.len() as u64),
+            Self::Reader(reader) => reader.size_hint(),
+            #[cfg(target_arch = "wasm32")]
+            Self::Scanned(reader) => reader.size_hint(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for PutSource {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes)
+    }
 }
 
 impl core::fmt::Debug for PutSource {
@@ -1299,26 +1327,101 @@ impl Space {
         Ok(out)
     }
 
-    /// Writes a file (C-10.1): returns after the local part; the upload and the batch follow
-    /// in the background (spec 13.2). Paths below a mount are written in the child space.
-    pub async fn put(&self, path: &str, data: PutSource, opts: PutOptions) -> Result<Node, Error> {
+    async fn write_path(&self, path: &str) -> Result<(Space, String), Error> {
         let comps = tree::parse_path(path)?;
         let Some((last, parents)) = comps.split_last() else {
             return Err(Error::InvalidArgument("cannot write the space root".into()));
         };
         let (space, mut rest) = self.route(parents).await?;
         rest.push((*last).to_string());
-        let p = format!("/{}", rest.join("/"));
+        Ok((space, format!("/{}", rest.join("/"))))
+    }
+
+    /// Write a file and return after the local commit. A running client
+    /// can upload durable encrypted chunks while still reading the source.
+    /// Publication always follows commit. See [`UploadPolicy`].
+    /// Paths below a mount are written in the child space.
+    pub async fn put(&self, path: &str, data: PutSource, opts: PutOptions) -> Result<Node, Error> {
+        let (space, p) = self.write_path(path).await?;
         let label = format!("put {path}");
         // C-10.1 step 3 before the space mutex (the host stream may be slow).
         let c = space.check_writable()?;
-        let data = objects::prechunk(&space.inner, &c, data, &opts).await?;
+        let data = objects::prechunk(
+            &space.inner,
+            &c,
+            data,
+            &opts,
+            objects::Destination::Path(&p),
+            None,
+        )
+        .await?;
         let n = space
             .staged(label, async |inner, c, stage| {
                 stage.put(inner, c, &p, data, opts).await
             })
             .await?;
         Ok(space.node_handle(n))
+    }
+
+    /// Create or replace files together in input order, with one durable
+    /// commit and one signed change. Paths must be distinct and resolve
+    /// into the same space. Failure, including [`Error::TxTooLarge`],
+    /// publishes none of the selection. For create-only sibling files use
+    /// [`Node::create_files`]. Empty input is a no-op.
+    pub async fn put_many(
+        &self,
+        files: Vec<(String, PutSource, PutOptions)>,
+    ) -> Result<Vec<Node>, Error> {
+        let mut target: Option<Space> = None;
+        let mut paths = std::collections::HashSet::new();
+        let mut inputs = Vec::with_capacity(files.len());
+        for (path, source, opts) in files {
+            let (space, path) = self.write_path(&path).await?;
+            if target.as_ref().is_some_and(|s| s.id != space.id) {
+                return Err(Error::InvalidArgument(
+                    "a file batch cannot span spaces".into(),
+                ));
+            }
+            if !paths.insert(path.clone()) {
+                return Err(Error::InvalidArgument(
+                    "duplicate file path in batch".into(),
+                ));
+            }
+            target = Some(space);
+            inputs.push((path, source, opts));
+        }
+        let Some(space) = target else {
+            return Ok(Vec::new());
+        };
+        let cell = space.check_writable()?;
+        let mut tails = objects::PendingTails::default();
+        let mut ready = Vec::with_capacity(inputs.len());
+        for (path, source, opts) in inputs {
+            let data = objects::prechunk(
+                &space.inner,
+                &cell,
+                source,
+                &opts,
+                objects::Destination::Path(&path),
+                Some(&mut tails),
+            )
+            .await?;
+            ready.push((path, data, opts));
+        }
+        tails.flush(&space.inner).await?;
+        let ids = space
+            .staged(
+                format!("put {} files", ready.len()),
+                async move |inner, c, stage| {
+                    let mut nodes = Vec::with_capacity(ready.len());
+                    for (path, data, opts) in ready {
+                        nodes.push(stage.put(inner, c, &path, data, opts).await?);
+                    }
+                    Ok(nodes)
+                },
+            )
+            .await?;
+        Ok(ids.into_iter().map(|n| space.node_handle(n)).collect())
     }
 
     /// Resolves a path (C-11.3) in the provisional layer, continuing through mounts into
@@ -1726,6 +1829,12 @@ pub(crate) fn op_estimate(o: &store::PlainOp) -> u64 {
     (padded + o.plain.len() + 256) as u64
 }
 
+fn stale_write() -> Error {
+    Error::InvalidArgument(
+        "This file changed while it was open. Save a copy or reopen the current version.".into(),
+    )
+}
+
 /// A node handle (C-3.6).
 #[derive(Clone)]
 pub struct Node {
@@ -1944,16 +2053,30 @@ impl Node {
         expected: Option<VersionId>,
     ) -> Result<VersionId, Error> {
         let n = self.id;
-        let name = self.space.directory().await?.entry(n).await?.name;
+        let current = self.space.directory().await?.entry(n).await?;
+        if let Some(id) = expected
+            && current.version != Some(id)
+        {
+            return Err(stale_write());
+        }
+        let name = current.name;
         // C-10.1 step 3 before the space mutex (the host stream may be slow).
         let c = self.space.check_writable()?;
-        let data = objects::prechunk(&self.space.inner, &c, data, &opts).await?;
+        let data = objects::prechunk(
+            &self.space.inner,
+            &c,
+            data,
+            &opts,
+            objects::Destination::Node(n),
+            None,
+        )
+        .await?;
         self.space
             .staged(format!("write {name}"), async |inner, c, st| {
                 if let Some(id) = expected {
                     let r = st.record(n).await?.ok_or(Error::NotFound)?;
                     if r.winner().is_none_or(|h| h.version_id != id.0) {
-                        return Err(Error::InvalidArgument("This file changed while it was open. Save a copy or reopen the current version.".into()));
+                        return Err(stale_write());
                     }
                 }
                 st.write_version(inner, c, n, &name, data, opts).await

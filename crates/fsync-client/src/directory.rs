@@ -240,8 +240,8 @@ impl Node {
         self.create_file_inner(name, data, opts, false).await
     }
 
-    /// Like [`Node::create_file`], but lets a running online client stage
-    /// sealed chunks while reading the file. If the read fails or its name
+    /// Like [`Node::create_file`], requesting early upload even for short
+    /// or unknown-length inputs. If the read fails or its name
     /// is taken, no version is published. Unreferenced staged chunks are
     /// reclaimed by the server. Local writes never wait for the upload.
     pub async fn create_file_streaming(
@@ -320,12 +320,16 @@ impl Node {
         let mut ready = Vec::with_capacity(files.len());
         let mut tails = (files.len() > 1).then(objects::PendingTails::default);
         for (node, name, data, opts) in files {
-            let data = objects::prechunk_file(
+            let data = objects::prechunk(
                 &self.space.inner,
                 &cell,
                 data,
                 &opts,
-                stream.then_some(node),
+                if stream {
+                    objects::Destination::Stream(node)
+                } else {
+                    objects::Destination::Node(node)
+                },
                 tails.as_mut(),
             )
             .await?;

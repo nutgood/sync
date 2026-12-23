@@ -178,7 +178,15 @@ impl Metadata {
     ) -> Result<Node, Error> {
         let changes = self.complete(std::mem::take(&mut options.meta))?;
         let cell = self.space.check_writable()?;
-        let data = objects::prechunk(&self.space.inner, &cell, data, &options).await?;
+        let data = objects::prechunk(
+            &self.space.inner,
+            &cell,
+            data,
+            &options,
+            objects::Destination::Path(path),
+            None,
+        )
+        .await?;
         let id = self
             .space
             .staged(format!("put {path}"), async |inner, cell, stage| {

@@ -332,6 +332,12 @@ pub trait IdTokenSource {
 
 /// A byte source for streaming puts (C-3.5).
 pub trait ByteSource {
+    /// Expected remaining bytes, if known. Only a performance hint.
+    /// Reads, including the final zero-length read, determine the actual size.
+    fn size_hint(&self) -> Option<u64> {
+        None
+    }
+
     /// Reads up to `buf.len()` bytes; 0 = end.
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> LocalBoxFuture<'a, Result<usize, HostError>>;
 }
@@ -525,6 +531,17 @@ impl<I: IdTokenSource> DynIdTokenSource for I {
 
 type ReadCancel = Shared<LocalBoxFuture<'static, ()>>;
 
+/// When the client may send encrypted containers for an ongoing local write.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UploadPolicy {
+    /// On an online client, overlap large writes with upload. Only durable
+    /// containers may leave the device. Publication waits for local commit.
+    #[default]
+    Automatic,
+    /// Defer all uploads until their write is durably in the outbox.
+    AfterCommit,
+}
+
 /// Everything the host provides, type-erased once (C-2.8). Cheap to clone.
 #[derive(Clone)]
 pub struct Host {
@@ -534,6 +551,7 @@ pub struct Host {
     pub(crate) id_tokens: Option<Rc<dyn DynIdTokenSource>>,
     read_cancel: Rc<RefCell<Option<ReadCancel>>>,
     pub(crate) stream_window: usize,
+    pub(crate) upload_policy: UploadPolicy,
 }
 
 impl core::fmt::Debug for Host {
@@ -559,6 +577,7 @@ impl Host {
             id_tokens: None,
             read_cancel: Rc::default(),
             stream_window: 4,
+            upload_policy: UploadPolicy::default(),
         }
     }
 
@@ -568,6 +587,13 @@ impl Host {
     /// change the wire limits or require the network for a local write.
     pub fn with_stream_window(mut self, groups: usize) -> Self {
         self.stream_window = groups.clamp(1, 8);
+        self
+    }
+
+    /// Set the early upload policy, including for explicit streaming creates.
+    /// A transaction built with [`crate::Space::tx`] always waits for commit.
+    pub fn with_upload_policy(mut self, policy: UploadPolicy) -> Self {
+        self.upload_policy = policy;
         self
     }
 
