@@ -695,18 +695,7 @@ async fn run_loop(
             }
             continue;
         }
-        let r = if inner.config.policy.use_realtime {
-            match realtime_session(inner, wake_rx, backoff).await {
-                Err(Error::Server { code, .. })
-                    if code == ErrorCode::Other("unsupported".into()) =>
-                {
-                    long_poll(inner, wake_rx, backoff).await
-                }
-                r => r,
-            }
-        } else {
-            long_poll(inner, wake_rx, backoff).await
-        };
+        let r = session(inner, wake_rx, backoff).await;
         match r {
             Ok(true) => return Ok(()),
             Ok(false) => {
@@ -765,29 +754,64 @@ async fn wait(
     true
 }
 
-/// One realtime connection (C-15.2). `Ok(true)` = shutdown; `Ok(false)` = reconnect.
-/// A host without realtime surfaces as `Error::Server(Other("unsupported"))`.
-async fn realtime_session(
-    inner: &Inner,
-    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
-    backoff: &mut Backoff,
-) -> Result<bool, Error> {
-    // 1. Session and connection.
+/// A live channel and the local expiry of its authenticated session.
+struct Connected {
+    rt: RtConn,
+    expires_ms: u64,
+}
+
+/// Unsupported transports stay on HTTP. An upgrade blocked in transit may
+/// recover later. Authentication and protocol errors still go to the caller.
+async fn connect(inner: &Inner) -> Result<Option<Connected>, Error> {
     let session = inner.api.sessions.current(&inner.api).await?;
     let url = realtime_url(&inner.api.instance()?.realtime);
     let conn = match inner.host.transport.connect_realtime(&url).await {
         Ok(c) => c,
-        Err(crate::host::TransportError::Unsupported) => {
-            return Err(Error::server(fsync_proto::Problem::new(
-                ErrorCode::Other("unsupported".into()),
-                "no realtime on this host",
-            )));
-        }
+        Err(crate::host::TransportError::Unsupported) => return Ok(None),
         Err(_) => return Err(Error::Offline),
     };
     let rt = RtConn::new(conn);
-    // `WELCOME.expires` is server time; the loop works in local time (C-7.2 offset).
-    let mut expires_ms = session.local_ms(rt.handshake(&session).await?);
+    let welcome = match select(
+        Box::pin(rt.handshake(&session)),
+        inner.host.clock.sleep_ms(RT_DEAD_AFTER_MS),
+    )
+    .await
+    {
+        Either::Left((r, _)) => r,
+        Either::Right(_) => Err(Error::Offline),
+    };
+    match welcome {
+        Ok(expires) => Ok(Some(Connected {
+            rt,
+            expires_ms: session.local_ms(expires),
+        })),
+        Err(e) => {
+            rt.close().await;
+            Err(e)
+        }
+    }
+}
+
+/// One run of the selected transport (C-15.2, C-15.4).
+async fn session(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+) -> Result<bool, Error> {
+    let first = if inner.config.policy.use_realtime {
+        connect(inner).await
+    } else {
+        Ok(None)
+    };
+    let channel = match first {
+        Ok(Some(connected)) => Some(connected),
+        Ok(None) => long_poll(inner, wake_rx, backoff, false).await?,
+        Err(Error::Offline) => long_poll(inner, wake_rx, backoff, true).await?,
+        Err(e) => return Err(e),
+    };
+    let Some(Connected { rt, mut expires_ms }) = channel else {
+        return Ok(true);
+    };
     inner.set_online(true);
     inner.update_status(|s| s.realtime = true);
     let r = realtime_body(inner, &rt, wake_rx, backoff, &mut expires_ms).await;
@@ -1305,16 +1329,39 @@ pub(crate) async fn after_poll(
     }
 }
 
-/// Long-poll mode (C-15.4). `Ok(true)` = shutdown.
+/// Probe independently of HTTP. A gateway silently dropping upgrades must
+/// not interrupt log reads or an outbox flush. Spread retries across clients.
+async fn reconnect(inner: &Inner, enabled: bool) -> Result<Connected, Error> {
+    if !enabled {
+        return futures::future::pending().await;
+    }
+    loop {
+        let jitter = fsync_crypto::rng::u32().unwrap_or_default();
+        let delay = RT_PING_INTERVAL_MS + u64::from(jitter) % RT_PING_INTERVAL_MS;
+        inner.host.clock.sleep_ms(delay).await;
+        match connect(inner).await {
+            Ok(Some(connected)) => return Ok(connected),
+            Ok(None) => return futures::future::pending().await,
+            Err(Error::Offline) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Long-poll mode (C-15.4). Return the live channel on recovery, None on shutdown.
 async fn long_poll(
     inner: &Inner,
     wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
     backoff: &mut Backoff,
-) -> Result<bool, Error> {
+    retry_live: bool,
+) -> Result<Option<Connected>, Error> {
     refresh_spaces(inner).await?;
     catch_up_all(inner).await?;
     complete_invites(inner).await?;
     inner.set_online(true);
+    backoff.reset();
+    let probe = reconnect(inner, retry_live);
+    futures::pin_mut!(probe);
     let mut polls: FuturesUnordered<PollFuture<'_>> = FuturesUnordered::new();
     let mut polling: BTreeSet<SpaceId> = BTreeSet::new();
     // Spaces whose last poll was redirected (`wrong_region`): a second redirect in a row
@@ -1333,7 +1380,7 @@ async fn long_poll(
     let mut last_tick = inner.now_ms();
     loop {
         if inner.shutdown.get() {
-            return Ok(true);
+            return Ok(None);
         }
         let now = inner.now_ms();
         let mut deadline = (last_refresh + SPACE_LIST_REFRESH_MS)
@@ -1352,19 +1399,22 @@ async fn long_poll(
             }
             polls.next().await
         };
-        let tick = match select(
+        let next = select(
             Box::pin(wake_rx.next()),
             Box::pin(select(Box::pin(sleep), Box::pin(poll_next))),
-        )
-        .await
-        {
+        );
+        let tick = match select(&mut probe, next).await {
+            Either::Left((connection, _)) => return connection.map(Some),
+            Either::Right((tick, _)) => tick,
+        };
+        let tick = match tick {
             Either::Left((w, _)) => Tick::Wake(w),
             Either::Right((Either::Left(_), _)) => Tick::Timer,
             Either::Right((Either::Right((Some((s, r)), _)), _)) => Tick::Poll(s, r),
             Either::Right((Either::Right((None, _)), _)) => Tick::Timer,
         };
         match tick {
-            Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(true),
+            Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(None),
             Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
                 if w == Wake::Refresh {
                     refresh_spaces(inner).await?;

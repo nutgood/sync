@@ -172,6 +172,7 @@ pub(crate) struct State {
     session_ms: u64,
     realtime: bool,
     rt_connects: u32,
+    upgrade_blocked: bool,
     /// Entries per `GET .../keyring` and `GET .../chain` response (server: 10,000).
     pub(crate) page_max: usize,
     /// Largest `limit` of a cursor-paged list (server: 1,000).
@@ -1728,6 +1729,9 @@ impl Transport for FakeServer {
     type Realtime = FakeRt;
 
     async fn connect_realtime(&self, url: &str) -> Result<FakeRt, TransportError> {
+        if self.state.borrow().upgrade_blocked {
+            return Err(TransportError::Unavailable("upgrade blocked".into()));
+        }
         if !self.state.borrow().realtime {
             return Err(TransportError::Unsupported);
         }
@@ -1885,6 +1889,10 @@ impl FakeServer {
     /// Enables the realtime channel.
     pub(crate) fn enable_realtime(&self) {
         self.state.borrow_mut().realtime = true;
+    }
+
+    pub(crate) fn block_upgrades(&self, blocked: bool) {
+        self.state.borrow_mut().upgrade_blocked = blocked;
     }
 
     /// Number of realtime connections opened.

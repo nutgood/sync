@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
-import { inspectWorker, expect, register, test } from "./fixtures";
+import { once } from "node:events";
+import { createServer, request } from "node:http";
+import { inspectWorker, expect, Instance, register, test } from "./fixtures";
+import { loopbackPort } from "./ports";
 
 test("sync details measure encrypted reads and distinguish local changes from a running upload", async ({ drive, page, browser }) => {
   await register(page, drive.setup);
@@ -113,4 +116,50 @@ test("remaining bytes decrease on acknowledgement and the progress panel stays u
   } finally { first(); release(); }
   await sync(page);
   await expect(button(page,"Show upload progress")).toHaveCount(0);
+});
+
+test("a proxy blocking WebSockets still allows automatic uploads and downloads across browsers", async ({ page, browser }) => {
+  // Use a real HTTP proxy. Page routes do not see a shared worker's WebSocket.
+  const port=await loopbackPort();
+  let blocked=0;
+  const proxy=createServer((req,res)=>{
+    const upstream=request({hostname:"127.0.0.1",port,path:req.url,headers:req.headers,method:req.method},reply=>{
+      res.writeHead(reply.statusCode!,reply.headers);
+      reply.pipe(res);
+    });
+    upstream.on("error",()=>res.destroy());
+    res.on("close",()=>upstream.destroy());
+    req.pipe(upstream);
+  });
+  proxy.on("upgrade",(_req,socket)=>{ blocked++; socket.destroy(); });
+  proxy.listen(0,"127.0.0.1");
+  await once(proxy,"listening");
+  const address=proxy.address();
+  if (!address || typeof address==="string") throw new Error("Missing proxy address");
+  const origin="http://127.0.0.1:"+address.port;
+  const server=new Instance([],{DRIVE_PUBLIC_URL:origin});
+  server.origin="http://127.0.0.1:"+port;
+  const peer=await browser.newPage();
+  try {
+    await server.start(true);
+    await register(page,server.setup);
+    await pair(page,peer,origin);
+    await expect.poll(()=>blocked).toBeGreaterThanOrEqual(2);
+    const data=randomBytes(100_000);
+    await add(page,"Tunnel.bin",data,"application/octet-stream");
+    await expect(open(peer,"Tunnel.bin")).toBeVisible();
+    const file=await bytes(peer,()=>action(peer,"Tunnel.bin","Download"));
+    expect(file.data.equals(data)).toBe(true);
+    await newFolder(peer,"Receipt");
+    await expect(open(page,"Receipt")).toBeVisible();
+    await expect(page.locator("#sync-status")).toHaveText("Synced");
+    await button(page,"Sync details").click();
+    await expect(dialog(page).getByText("Reconnecting",{exact:true})).toBeVisible();
+    await screenshot(page,"http-fallback");
+  } finally {
+    proxy.close();
+    proxy.closeAllConnections();
+    await peer.close();
+    await server.cleanup();
+  }
 });

@@ -659,6 +659,52 @@ fn realtime_unsupported_falls_back() {
     assert_eq!(srv.rt_connects(), 0);
 }
 
+/// The network may block only upgrades. HTTP drains the queue and a
+/// later successful probe restores pushes without a user action.
+#[test]
+fn realtime_blocked_polls_then_recovers() {
+    let srv = server();
+    srv.enable_realtime();
+    srv.block_upgrades(true);
+    let store = MemoryStore::new();
+    let email = "poll@example.org";
+    let a = open(&srv, &store, email, "desktop");
+    signed_up(&a);
+    let s = block_on(a.create_space("offline")).unwrap();
+    let mut cfg = config("desktop");
+    cfg.policy.use_realtime = true;
+    let host =
+        Host::new(srv.clone(), store, srv.clock.clone()).with_id_tokens(TestIdTokens::new(email));
+    let device = block_on(Sync::open(cfg, host)).unwrap();
+    let driver = async {
+        for _ in 0..10_000 {
+            if device.status().pending_batches == 0 && srv.log_len(&s.id()) == 1 {
+                break;
+            }
+            yield_now().await;
+        }
+        assert_eq!(srv.log_len(&s.id()), 1);
+        assert!(device.status().online && !device.status().realtime);
+        assert_eq!(srv.rt_connects(), 0);
+        srv.block_upgrades(false);
+        for _ in 0..10_000 {
+            if device.status().realtime {
+                break;
+            }
+            yield_now().await;
+        }
+        assert!(device.status().online && device.status().realtime);
+        device.shutdown();
+    };
+    block_on(async {
+        let (result, ()) = futures::join!(device.run(), driver);
+        result
+    })
+    .unwrap();
+    assert_eq!(srv.rt_connects(), 1);
+    assert_eq!(srv.log_len(&s.id()), 1);
+}
+
 /// spec 6.5 step 5: a server that replays a committed batch at a new position is caught
 /// (the device_seq does not continue).
 #[test]

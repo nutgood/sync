@@ -117,11 +117,13 @@ The worker keeps the short-lived login token in memory. A signed device challeng
 
 Open the Drive address again in the same browser profile. A new tab joins the open account. Each tab has its own folder history, selection, dialogs and editor drafts. File changes, sync status and upload progress are shared. You can close the original tab after Drive has accepted an upload selection. Keep at least one tab open until the files finish syncing. A download to a local file still needs its destination tab.
 
-Choose **Use another account** in the account menu to open a separate session. If several accounts are open, a new tab offers a choice. **Sign out** locks every tab for that account. Other accounts and public links remain separate. Use separate profiles to simulate separate devices.
+Choose **Use another account** in the account menu to open a separate session. If several accounts are open, a new tab offers a choice. **Sign out** locks every tab for that account. An idle tab can rejoin when you sign in to that account again. A different account signing in leaves the tab locked. Other accounts and public links remain separate. Use separate profiles to simulate separate devices.
 
 [Session discovery](../../drive/src/tabs.ts) uses short-lived Web Locks containing random session and tab IDs. Each account has one [shared worker](../../drive/src/worker.ts), one encrypted replica and one sync loop. Each tab has a private [message channel](../../drive/src/ports.ts) for commands and replies. The worker keeps the exclusive database lock across tab changes. Browser profiles that disable shared workers or lock discovery use the dedicated single-tab path. A tab from an older release may need to reload before sharing is possible.
 
 The [multi-tab tests](../../drive/tests/tabs.spec.ts) cover concurrent writes while the host is down, signing out with an unfinished draft, simultaneous reloads, loss of the original tab during encryption, isolated accounts and fallback lock ownership.
+
+When a network blocks WebSocket upgrades, Drive switches to authenticated HTTP long polling. The shared queue still sends edits and receives changes automatically. **Sync details** shows **Reconnecting** for live updates. Drive retries the live connection every 30–60 seconds while polling continues. Live features such as cursors resume when the connection returns. The [proxy test](../../drive/tests/transfers.spec.ts) transfers and verifies a file between browsers with every WebSocket upgrade blocked.
 
 ### Refreshing a tab
 
