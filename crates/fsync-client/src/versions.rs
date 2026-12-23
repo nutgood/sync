@@ -217,6 +217,37 @@ fn info_of_head(rec: &NodeRecord, h: &Head) -> VersionInfo {
     }
 }
 
+/// Point lookup for a version-bound read. The index covers both local and
+/// committed writes. Check both IDs because acknowledgement may move the
+/// local record between the index and record reads.
+pub(crate) async fn at(
+    inner: &Inner,
+    space: &SpaceId,
+    state: &TreeState<ClientPages>,
+    node: NodeId,
+    id: VersionId,
+) -> Result<VersionInfo, Error> {
+    if let Some(r) = record_of(inner, space, &id).await?
+        && r.node_id == node
+        && r.version_id == id
+    {
+        let current = state.record(node).await.map_err(terr)?;
+        let heads = current.as_ref().map_or(&[][..], |r| r.heads.as_slice());
+        return Ok(info_of(&r, heads));
+    }
+    // A checkpoint head may lack a version row. Also preserve the
+    // distinction between unavailable history and an unknown version.
+    let all = versions(inner, space, state, node).await?;
+    if let Some(info) = all.iter().find(|x| x.id == id) {
+        return Ok(info.clone());
+    }
+    let first = Deriver::new(inner).first_obtainable(space);
+    if first.is_none_or(|f| f > 0) && all.iter().any(|x| x.parents.contains(&id)) {
+        return Err(Error::KeyUnavailable);
+    }
+    Err(Error::NotFound)
+}
+
 /// The known version DAG of `node`, newest first (C-3.6 `Node::versions`).
 pub(crate) async fn versions(
     inner: &Inner,
@@ -224,16 +255,12 @@ pub(crate) async fn versions(
     state: &TreeState<ClientPages>,
     node: NodeId,
 ) -> Result<Vec<VersionInfo>, Error> {
-    let heads = state
-        .record(node)
-        .await
-        .map_err(terr)?
-        .map(|r| r.heads)
-        .unwrap_or_default();
+    let current = state.record(node).await.map_err(terr)?;
+    let heads = current.as_ref().map_or(&[][..], |r| r.heads.as_slice());
     let mut recs = records_of(inner, s, &node).await?;
     recs.sort_by_key(|r| core::cmp::Reverse((r.0, r.1)));
-    let mut out: Vec<VersionInfo> = recs.iter().map(|(_, _, r)| info_of(r, &heads)).collect();
-    if let Some(rec) = state.record(node).await.map_err(terr)? {
+    let mut out: Vec<VersionInfo> = recs.iter().map(|(_, _, r)| info_of(r, heads)).collect();
+    if let Some(rec) = current {
         for h in &rec.heads {
             if !out.iter().any(|v| v.id.0 == h.version_id) {
                 out.push(info_of_head(&rec, h));

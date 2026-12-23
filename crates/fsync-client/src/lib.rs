@@ -2057,18 +2057,12 @@ impl Node {
     /// before a join without history), is `KeyUnavailable`, not `NotFound`
     /// (Implementation note e2e-9).
     pub async fn at(&self, v: VersionId) -> Result<VersionView, Error> {
-        let all = self.versions().await?;
-        if let Some(info) = all.iter().find(|x| x.id == v).cloned() {
-            return Ok(VersionView {
-                node: self.clone(),
-                info,
-            });
-        }
-        let first = keyring::keys::Deriver::new(&self.space.inner).first_obtainable(&self.space.id);
-        if first.is_none_or(|f| f > 0) && all.iter().any(|x| x.parents.contains(&v)) {
-            return Err(Error::KeyUnavailable);
-        }
-        Err(Error::NotFound)
+        let p = self.prov().await?;
+        let info = versions::at(&self.space.inner, &self.space.id, &p.state, self.id, v).await?;
+        Ok(VersionView {
+            node: self.clone(),
+            info,
+        })
     }
 
     /// Restores version `v` (C-10.5): a version with every head as parent.

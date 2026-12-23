@@ -30,6 +30,38 @@ fn put(s: &Space, path: &str, bytes: Vec<u8>) -> crate::Node {
 }
 
 #[test]
+fn version_lookup_does_not_walk_the_file_history() {
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(crate::testing::TestIdTokens::new("revisions@example.org"));
+    let sync = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    let other = put(&space, "/other", vec![0]);
+    let node = put(&space, "/note", vec![1]);
+    for value in 2..=16 {
+        put(&space, "/note", vec![value]);
+    }
+    block_on(sync.flush()).unwrap();
+    put(&space, "/note", vec![17]);
+    let versions = block_on(node.versions()).unwrap();
+    assert_eq!(versions.len(), 17);
+    assert!(store.version_scans.get() > 0);
+    store.version_scans.set(0);
+    for (i, version) in versions.iter().rev().enumerate() {
+        let view = block_on(node.at(version.id)).unwrap();
+        assert_eq!(&view.info, version);
+        assert_eq!(block_on(view.read_all()).unwrap(), [i as u8 + 1]);
+    }
+    assert_eq!(store.version_scans.get(), 0);
+    assert!(matches!(
+        block_on(other.at(versions[0].id)),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
 fn a_sized_download_keeps_its_original_revision() {
     let (_, sync, space) = setup("snapshot@example.org");
     let node = put(&space, "/small", b"first".to_vec());

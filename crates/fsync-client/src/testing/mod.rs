@@ -103,6 +103,7 @@ pub(crate) struct CountingStore {
     pub inner: crate::store::memory::MemoryStore,
     pub outbox_scans: Rc<Cell<u32>>,
     pub pending_scans: Rc<Cell<u32>>,
+    pub version_scans: Rc<Cell<u32>>,
     pub pending_updates: Rc<std::cell::RefCell<Vec<usize>>>,
     pub pending_groups: Rc<std::cell::RefCell<Vec<usize>>>,
     pub fail_pending_group: Rc<Cell<Option<usize>>>,
@@ -136,6 +137,9 @@ impl crate::host::LocalStore for CountingStore {
         }
         if table == crate::store::table::PENDING_OBJ {
             self.pending_scans.set(self.pending_scans.get() + 1);
+        }
+        if table == crate::store::table::VERSION {
+            self.version_scans.set(self.version_scans.get() + 1);
         }
         self.inner.scan(table, start, end, limit).await
     }
