@@ -269,6 +269,60 @@ pub struct LogQuery {
     pub wait: Duration,
 }
 
+/// Revalidate the exact session or link in the snapshot that serves the
+/// history, including after a long poll has slept. The HTTP middleware
+/// cannot cover access changes that occur during that wait.
+fn log_available(
+    st: &AppState,
+    tx: &mut (impl crate::store::ReadTx + ?Sized),
+    p: &Principal,
+    space: [u8; 16],
+    after: u64,
+    now: Ms,
+) -> ApiResult<bool> {
+    use crate::domain::state::space_keys;
+    match p {
+        Principal::Session { session, .. } => {
+            tx.prefetch(
+                &mut session
+                    .check_keys()
+                    .chain(space_keys(&space, &session.account_id)),
+            )?;
+            crate::auth::session::lookup_session_tx(&st.chains, tx, &session.token_hash, now)?;
+        }
+        Principal::Link {
+            token_hash,
+            link_id,
+            ..
+        } => {
+            let k = tables::link_token::key(token_hash);
+            tx.prefetch(
+                &mut space_keys(&space, link_id)
+                    .into_iter()
+                    .chain([(tables::link_token::TABLE, k.clone())]),
+            )?;
+            if !tables::link_token::T
+                .get(tx, &k)?
+                .is_some_and(|l| l.space_id == space && l.link_id == *link_id)
+            {
+                return Err(ApiError::not_found());
+            }
+        }
+        _ => return Err(ApiError::unauthorized()),
+    }
+    let a = authorize_space(&st.chains, tx, p, space, Need::Read, now)?;
+    let h = a
+        .head
+        .ok_or_else(|| ApiError::internal("space without head"))?;
+    if after.saturating_add(1) < h.oldest_seq {
+        return Err(ApiError::new(ErrorCode::SeqTruncated).oldest_seq(h.oldest_seq));
+    }
+    if after > h.seq {
+        return Err(ApiError::invalid("after is beyond the log head"));
+    }
+    Ok(after < h.seq)
+}
+
 /// `GET /v1/spaces/{id}/log` (S-10.5.6).
 pub async fn log_get(
     state: &AppState,
@@ -276,53 +330,45 @@ pub async fn log_get(
     space: [u8; 16],
     q: LogQuery,
 ) -> ApiResult<Vec<u8>> {
-    // Authorization, the truncation and range checks, and (Session) the position.
-    let st = state.clone();
-    let p2 = p.clone();
-    run_write(state.meta.clone(), move |tx| {
-        let now = st.now_ms();
-        let a = authorize_space(&st.chains, tx, &p2, space, Need::Read, now)?;
-        let h = a
-            .head
-            .ok_or_else(|| ApiError::internal("space without head"))?;
-        if q.after.saturating_add(1) < h.oldest_seq {
-            return Err(ApiError::new(ErrorCode::SeqTruncated).oldest_seq(h.oldest_seq));
-        }
-        if q.after > h.seq {
-            return Err(ApiError::invalid("after is beyond the log head"));
-        }
-        if let Principal::Session { session, .. } = &p2 {
-            record_position(
-                tx,
-                &space,
-                &session.account_id,
-                &session.device_id,
-                q.after,
-                now,
-            )?;
-        }
-        Ok::<_, ApiError>(())
-    })
-    .await?;
     let read = |state: &AppState| {
         let st = state.clone();
         let p = p.clone();
         async move {
             run_read(st.meta.clone(), move |tx| {
-                let now = st.now_ms();
-                let a = authorize_space(&st.chains, tx, &p, space, Need::Read, now)?;
-                let h = a
-                    .head
-                    .ok_or_else(|| ApiError::internal("space without head"))?;
-                if q.after.saturating_add(1) < h.oldest_seq {
-                    return Err(ApiError::new(ErrorCode::SeqTruncated).oldest_seq(h.oldest_seq));
+                if log_available(&st, tx, &p, space, q.after, st.now_ms())? {
+                    read_records(tx, &space, q.after, q.limit)
+                } else {
+                    Ok(Vec::new())
                 }
-                read_records(tx, &space, q.after, q.limit)
             })
             .await
         }
     };
-    let recs = read(state).await?;
+
+    // Serve the first page in the same transaction as the position.
+    // Links never present a position, so a snapshot suffices.
+    let recs = if let Principal::Session { session, .. } = p {
+        let st = state.clone();
+        let p = p.clone();
+        let (account, device) = (session.account_id, session.device_id);
+        run_write(state.meta.clone(), move |tx| {
+            let now = st.now_ms();
+            let available = log_available(&st, tx, &p, space, q.after, now)?;
+            tx.prefetch_for_update(&mut std::iter::once((
+                tables::position::TABLE,
+                tables::position::key(&space, &device),
+            )))?;
+            record_position(tx, &space, &account, &device, q.after, now)?;
+            if available {
+                read_records(tx, &space, q.after, q.limit)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .await?
+    } else {
+        read(state).await?
+    };
     if !recs.is_empty() || q.wait.is_zero() {
         return Ok(encode_records(&recs));
     }

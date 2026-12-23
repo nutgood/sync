@@ -425,6 +425,37 @@ async fn log_read_and_long_poll() {
     assert!(r.body.is_empty());
 }
 
+#[tokio::test]
+async fn long_poll_rechecks_a_revoked_session_before_delivering_new_data() {
+    use fsync_server::store::{run_read, tables::position};
+    let h = H::start().await;
+    let (a, s) = person(&h, "poll@example.org").await;
+    let sender = h.session(&a).await;
+    let mut sp = create(&h, &a, &sender, &[]).await;
+    let url = format!("/v1/spaces/{}/log?after=0&wait=10", sp.hex());
+    let rb = h.signed_at(&s, Method::GET, &url, Vec::new(), None, h.ts());
+    let poll = tokio::spawn(async move { rb.send().await.unwrap() });
+    // Wait until the original request has committed its position.
+    let db = h.srv.server().state().meta.clone();
+    let (sid, device) = (sp.id, a.dev.id);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !run_read(db.clone(), move |tx| {
+            position::T.exists(tx, &position::key(&sid, &device))
+        })
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.sdelete(&s, "/v1/sessions/current").await.status, 204);
+    let b = sp.batch(&a, vec![tree_op(8, sp.cur_epoch())]);
+    append(&h, &sender, &sp, &b).await.ok();
+    assert_eq!(poll.await.unwrap().status(), 401);
+}
+
 /// spec 7.5 / server.md S-10.5.8, SI-24: an admin takes a 5-second lease; other devices'
 /// appends get `lease_held` with `retry_after`; the holder appends; no renewal; it expires.
 #[tokio::test]
