@@ -2193,7 +2193,8 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
   `REJECT` and no subscription changes. On success: record positions (S-9.7.1), reply
   `ACK {}` (SI-7, CL-2), then per space: subscribe to the space bus, then send
   backlog `KEYRING` (entries `n > keyring_n`, ≤ 1,000 per message) followed by `BATCHES`
-  (`seq+1 ..= current`, ≤ 100 records or 8 MiB per message), then live pushes. Re-subscribing
+  (`seq+1 ..= current`, ≤ 100 records per message), then live pushes. Both use a 2 MiB
+  payload target and allow a single larger entry or record. Re-subscribing
   an already subscribed space restarts it from the given position. Semantics of
   `keyring_n`: newest index the client holds (SI-7).
 - **UNSUBSCRIBE** `{spaces}`: drop; reply `ACK {}`.
@@ -2216,7 +2217,9 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
   or a bus `Lagged` error triggers a re-read from the store from `delivered + 1`; events
   at or below `delivered` are skipped.
 - After pushing a `KEYRING` that removes this connection's account from the space (or
-  after the space is deleted), the server stops pushing for that space (no message).
+  after the space is deleted), the server stops pushing for that space. When a gap could
+  have hidden a membership loss, it closes with 1001 so the client reconnects and
+  rechecks membership before resuming.
 - `NOTIFY {kind, ref}`: kinds and refs exactly the API table; `ref` is lowercase hex for
   IDs, the raw string for `enrollment_id`. Targets:
 
@@ -2236,26 +2239,41 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
 pub struct Hub { /* Mutex<HashMap<..>> maps; all methods non-blocking except sequencer */ }
 impl Hub {
     pub async fn lock_spaces(&self, spaces: &[[u8;16]]) -> SequencerGuard; // sorted, deduped
-    pub fn space_bus(&self, s: [u8;16]) -> broadcast::Receiver<Arc<SpaceEvent>>;  // cap 1024
-    pub fn account_bus(&self, a: [u8;32]) -> broadcast::Receiver<Arc<Notify>>;     // cap 256
-    pub fn publish(&self, e: Effect);
+    pub fn space_bus(&self, s: [u8;16]) -> SpaceReceiver;
+    pub fn account_bus(&self, a: [u8;32]) -> AccountReceiver;
+    pub fn publish_space(&self, s: [u8;16], event: SpaceEvent);
+    pub fn notify(&self, account: [u8;32], event: Notify);
     pub fn register_conn(&self, account: [u8;32], device: [u8;16], session: [u8;32]) -> ConnHandle;
-    pub fn kill(&self, sel: KillSelector);   // by session | device | account; sends close 4401
+    pub fn kill(&self, sel: KillSelector) -> usize;   // by session | device | account; sends close 4401
 }
 pub enum SpaceEvent {
     Keyring { first_n: u32, entries: Vec<Bytes> },
     Batches { records: Vec<(u64, [u8;32], Bytes)> },
+    LogAdvanced { seq: u64 },                // read the durable records from the log
+    KeyringRange { first_n: u32, last_n: u32 },
     Live { from: ConnId, frame: Bytes },      // pre-encoded LIVE message
     Removed { subject: [u8;32] },             // member removal: matching connections stop
     Deleted,
 }
 ```
 
-Connection task: one `tokio::select!` loop over the socket reader, the per-space bus
-receivers (via a `StreamMap`-like set), the account bus, a 30 s `PING` interval and a
-90 s inactivity deadline (close 1001 when nothing was received for 90 s). Outbound goes
-through a bounded mpsc (256); if full, LIVE frames are dropped and durable events are
-recovered by the re-read rule.
+Each space retains up to 1,024 unread events and 4 MiB of payload across readers.
+Each account retains up to 256 notifications and 64 KiB. The hub allocates queues on
+demand and removes a topic when its last reader drops. An account notification can
+be missed when a reader falls behind. Clients refresh from the API after reconnecting.
+
+A connection checks the socket, subscribed spaces, account notifications, session and
+membership. It sends a `PING` every 30 s and closes with 1001 after 90 s of client
+inactivity, excluding time spent pushing. Up to 4,096 events and 4 MiB of payload can
+wait for a connection. An event can carry only the position of a durable change.
+A lagging subscriber resumes from the store. `LIVE` can use only the first half of the
+queue capacity and may be dropped.
+
+The socket writer has up to 256 messages and 8 MiB of payload, including the current
+send. A single larger message travels alone. The writer allows 30 s plus the message
+size divided by 32 KiB/s before giving up. Revoking a session discards queued frames
+and attempts to close with 4401. These limits cover payloads and exclude protocol
+buffers, socket memory and the client’s incoming request.
 
 ---
 
@@ -3345,7 +3363,7 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
   subscription whose catch-up (gap or lag) finds its position truncated receives an id-0
   `REJECT seq_truncated` with `oldest_seq` and `space_id` and is dropped; a machine
   member's subscription stops pushing after its expiry (spec 7.9); a catch-up that fails
-  authorization (removed, deleted) drops the subscription silently (S-11.5). A `PROVE`
+  authorization can require a reconnect (1001) as described in S-11.5. A `PROVE`
   without a pending refresh `HELLO` is `REJECT invalid_request`. Message types a client
   may not send (`CHALLENGE`, `WELCOME`, `ACK`, ...) are answered like unknown types.
 
@@ -3450,7 +3468,7 @@ Supersedes the parts of server-storage-1 it contradicts.
   most 64 KiB with at most 64 engines of at most 64 bytes (`KeyringState` keeps every
   policy); an invite `secret` at most 4,096 wraps. `GET .../keyring` and
   `GET /v1/accounts/{id}/chain` stop before 16 MiB (at least one entry, still at most
-  10,000); realtime `KEYRING` pushes (backlog and live) stop before 8 MiB (at least one
+  10,000); realtime `KEYRING` pushes (backlog and live) target 2 MiB (at least one
   entry, at most 1,000). A response may thus be shorter than 10,000 entries without being
   the end: clients repeat with `after` until an empty response (client.md Implementation
   note client-22).
