@@ -761,8 +761,8 @@ END;`);
   }finally{await second.close();}
 });
 
-test("a database refresh during a click keeps the row editor and its confirmation in place",async ({page,drive})=>{
-  // Hold one genuine refresh until the pointer is down on the row action.
+// Hold a real reply after it leaves the worker. The UI remains interactive.
+async function controlRefresh(page: Page) {
   await inspectWorker(page);
   await page.addInitScript(()=>{
     const Base=window.Worker;
@@ -787,6 +787,37 @@ test("a database refresh during a click keeps the row editor and its confirmatio
       }
     };
   });
+}
+
+test("an offline database action can finish during refresh and a late snapshot cannot undo it",async ({page,drive})=>{
+  await controlRefresh(page);
+  await register(page,drive.setup,"sora");
+  await sample(page);
+  await button(page,"Keep database offline").click();
+  await expect(button(page,"Remove offline database")).toBeEnabled();
+  await button(page,"Close").click();
+  await sync(page);
+  await page.evaluate(()=>{document.documentElement.dataset.refresh="delay";});
+  await sample(page,false);
+  await button(page,"Schema").click();
+  await expect(page.locator("html")).toHaveAttribute("data-refresh","held");
+  const remove=button(page,"Remove offline database");
+  const keep=button(page,"Keep database offline");
+  try {
+    await expect(remove).toBeEnabled({timeout:2_000});
+    await remove.click();
+    await expect(keep).toBeEnabled();
+    await expect(button(page,"Keep offline")).toBeEnabled();
+  } finally {await page.evaluate(()=>window.dispatchEvent(new Event("finish-refresh")));}
+  await expect(button(page,"Refresh database")).toBeEnabled();
+  await expect(keep).toBeEnabled();
+  await button(page,"Keep offline").click();
+  await expect(remove).toBeEnabled();
+  await expect(dialog(page).getByRole("region",{name:"Offline copy"})).toContainText("Available offline");
+});
+
+test("a database refresh during a click keeps the row editor and its confirmation in place",async ({page,drive})=>{
+  await controlRefresh(page);
   await register(page,drive.setup,"klaas");
   await sample(page);
   await button(page,"Close").click();
