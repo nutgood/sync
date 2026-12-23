@@ -82,11 +82,8 @@ impl Driver {
     }
 }
 
-impl r2d2::ManageConnection for Manager {
-    type Connection = Connection;
-    type Error = StoreError;
-
-    fn connect(&self) -> Result<Connection> {
+impl Manager {
+    pub(super) fn bootstrap(&self) -> Result<Connection> {
         let mut driver = Driver {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -101,6 +98,22 @@ impl r2d2::ManageConnection for Manager {
             let _ = wire.await;
         });
         Ok(Connection { driver, client })
+    }
+}
+
+impl r2d2::ManageConnection for Manager {
+    type Connection = Connection;
+    type Error = StoreError;
+
+    fn connect(&self) -> Result<Connection> {
+        let mut conn = self.bootstrap()?;
+        let row = conn
+            .driver
+            .wait(PROBE, conn.client.query_typed_one(super::VERSION_SQL, &[]))?;
+        if row.try_get::<_, i32>(0).map_err(db_error)? != super::VERSION {
+            return Err(failure("unsupported PostgreSQL schema version"));
+        }
+        Ok(conn)
     }
 
     fn is_valid(&self, conn: &mut Connection) -> Result<()> {

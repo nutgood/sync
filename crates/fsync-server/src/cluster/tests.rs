@@ -45,6 +45,41 @@ async fn wait_for(test: impl Fn() -> bool) {
 
 #[tokio::test]
 #[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+async fn live_cluster_reconnect_refuses_a_newer_schema() {
+    let _db = DATABASE.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let node = node(root.path(), "paused", true).await;
+    // Shadow the real table only for the reconnecting session. It will
+    // acquire the deployment lock but must not begin serving or electing.
+    let (config, tls) = node.meta.postgres().unwrap().target();
+    let (client, driver) = config.connect(tls).await.unwrap();
+    let task = tokio::spawn(driver);
+    client
+        .batch_execute(
+            "CREATE TEMP TABLE fsync_schema(singleton bool, version integer);
+        INSERT INTO fsync_schema VALUES (true, 3)",
+        )
+        .await
+        .unwrap();
+    let (_, rx) = mpsc::channel(1);
+    let error = timeout(TIMEOUT, participate(&node, &mut None, &client, rx))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported PostgreSQL schema version")
+    );
+    assert!(!node.serving() && !node.worker_leader());
+    drop(client);
+    task.await.unwrap().unwrap();
+    let _tasks = start(&node).await.unwrap();
+    assert!(node.serving());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
 async fn live_cluster_leadership_and_reconnect() {
     let _db = DATABASE.lock().await;
     let root = tempfile::tempdir().unwrap();

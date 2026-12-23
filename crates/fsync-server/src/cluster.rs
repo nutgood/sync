@@ -242,6 +242,20 @@ async fn session(state: &AppState, started: &mut Option<Startup>) -> io::Result<
     }
 }
 
+/// Check in a new statement after admission. A query that checked in
+/// the same snapshot could admit a paused binary after a migration.
+async fn compatible(client: &Client) -> io::Result<()> {
+    use crate::store::postgres::{VERSION, VERSION_SQL};
+    let row = timeout(TIMEOUT, client.query_typed_one(VERSION_SQL, &[]))
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+    if row.try_get::<_, i32>(0).map_err(disconnected)? != VERSION {
+        return Err(io::Error::other("unsupported PostgreSQL schema version"));
+    }
+    Ok(())
+}
+
 async fn participate(
     state: &AppState,
     started: &mut Option<Startup>,
@@ -264,6 +278,7 @@ async fn participate(
         ));
     }
 
+    compatible(client).await?;
     state.coordination.pid.store(pid, Ordering::Release);
     if state.cfg.cluster {
         timeout(TIMEOUT, state.coordination.live.join(client))

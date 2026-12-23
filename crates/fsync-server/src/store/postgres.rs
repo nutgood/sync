@@ -255,6 +255,8 @@ fn db_error(err: tokio_postgres::Error) -> StoreError {
     }
 }
 
+pub(crate) const VERSION_SQL: &str = "SELECT version FROM fsync_schema WHERE singleton";
+pub(crate) const VERSION: i32 = 2;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS fsync_schema (
       singleton boolean PRIMARY KEY CHECK (singleton), version integer NOT NULL
@@ -295,11 +297,9 @@ const SCHEMA: &str = "
 /// taking explicit predicate locks at READ COMMITTED. The migration lock
 /// serializes startup, and version 1 binaries reject a later schema.
 fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
-    let version: i32 = tx
-        .query_one("SELECT version FROM fsync_schema WHERE singleton", &[])?
-        .get(0);
+    let version: i32 = tx.query_one(VERSION_SQL, &[])?.get(0);
     match version {
-        2 => Ok(()),
+        VERSION => Ok(()),
         1 => {
             // Pre-cluster builds have no admission session. Check for their
             // pool as an additional safeguard. Operators still have to stop
@@ -331,30 +331,15 @@ impl PostgresStore {
         let (config, tls) = options.connection()?;
         let target = (config.clone(), tls.clone());
         let epoch = tokio::sync::watch::channel(0).0;
-        let pool = r2d2::Pool::builder()
-            .max_size(options.pool_size)
-            .min_idle(Some(1))
-            .connection_timeout(Duration::from_secs(10))
-            .error_handler(Box::new(r2d2::NopErrorHandler))
-            .build(Manager {
-                config,
-                tls,
-                epoch: epoch.clone(),
-            })
-            .map_err(|_| {
-                failure(
-                    "cannot connect to PostgreSQL, check host, credentials and TLS configuration",
-                )
-            })?;
-        let store = Self {
-            pool: Some(pool),
-            queues: locks::Queues::new(),
-            totals: activity::Totals::new(),
-            epoch,
-            target,
+        let manager = Manager {
+            config,
+            tls,
+            epoch: epoch.clone(),
         };
+        // Only a bootstrap connection can access or migrate an older schema.
+        // No unchecked or pre-migration session can enter the ordinary pool.
         {
-            let mut conn = store.get()?;
+            let mut conn = manager.bootstrap()?;
             let mut tx = conn.transaction()?;
             tx.batch_execute(
                 "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
@@ -363,7 +348,24 @@ impl PostgresStore {
             check_schema(&mut tx)?;
             tx.commit()?;
         }
-        Ok(store)
+        let pool = r2d2::Pool::builder()
+            .max_size(options.pool_size)
+            .min_idle(Some(1))
+            .connection_timeout(Duration::from_secs(10))
+            .error_handler(Box::new(r2d2::NopErrorHandler))
+            .build(manager)
+            .map_err(|_| {
+                failure(
+                    "cannot connect to PostgreSQL, check host, credentials and TLS configuration",
+                )
+            })?;
+        Ok(Self {
+            pool: Some(pool),
+            queues: locks::Queues::new(),
+            totals: activity::Totals::new(),
+            epoch,
+            target,
+        })
     }
 
     pub(crate) fn target(&self) -> (PgConfig, MakeRustlsConnect) {

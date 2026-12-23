@@ -231,6 +231,7 @@ pub(super) async fn relay(
         .map_err(disconnected)?
         .map_err(disconnected)?;
     let work = async {
+        super::compatible(&client).await?;
         let (query, row) = timeout(TIMEOUT, async {
             tokio::try_join!(
                 client.prepare(POLL),
