@@ -3,6 +3,7 @@
 //! and the cache (C-10.6).
 
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesOrdered};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -257,7 +258,71 @@ enum Incoming {
     Verified(Vec<Vec<u8>>),
 }
 
+// Consecutive files on the same link can avoid an extra round trip
+// each. Trust only substantial network responses for a few seconds, for
+// one space and at most two initial groups. Each file then uses its own
+// measurements, so the hint can never keep a slow stream running wide.
+#[derive(Default)]
+pub(crate) struct RecentRead(Cell<Option<(SpaceId, u64)>>);
+
+impl RecentRead {
+    pub(crate) fn reset(&self) {
+        self.0.set(None);
+    }
+
+    fn record(&self, space: SpaceId, bytes: u64, ms: u64, now: u64) {
+        if bytes >= 512 << 10 {
+            let fast = bytes.saturating_mul(1_000) >= ms.saturating_mul(2 << 20);
+            self.0.set(fast.then_some((space, now)));
+        }
+    }
+
+    fn fresh(&self, space: SpaceId, now: u64) -> bool {
+        self.0.get().is_some_and(|(id, when)| {
+            id == space && now.checked_sub(when).is_some_and(|age| age < 10_000)
+        })
+    }
+}
+
+// A desktop can buffer many requests even when its link cannot complete
+// them inside the per-request deadline. Begin with a small probe and size
+// the outstanding bytes from actual network reads, excluding cache hits.
+#[derive(Clone, Copy, Default)]
+struct ReadPace(u64);
+
+impl ReadPace {
+    fn sample(self, bytes: u64, ms: u64) -> Self {
+        if bytes == 0 {
+            return self;
+        }
+        let rate = (bytes.saturating_mul(1000) / ms.max(1)).max(1);
+        // Concurrent requests each measure a share of the link. Keep the
+        // best sample unless a response is starting to risk a timeout.
+        if ms > crate::config::HTTP_TIMEOUT_MS / 3 {
+            Self(rate)
+        } else {
+            Self(self.0.max(rate))
+        }
+    }
+
+    fn window(self, capacity: usize, max: u64) -> (usize, u64) {
+        if self.0 == 0 {
+            // Even the two largest indivisible chunks can take more than
+            // a minute together on a 1 Mbps connection. Probe with one group.
+            return (1, 4 << 20);
+        }
+        // Aim for at most sixteen seconds of traffic in flight. take_group
+        // can always include a single indivisible container, up to 4 MiB
+        // plus framing, even on very slow connections.
+        let budget = self.0.saturating_mul(16).min(max * capacity as u64);
+        let min_width = if self.0 < 192 << 10 { 1 } else { 2 };
+        let width = (budget.div_ceil(max) as usize).max(min_width).min(capacity);
+        (width, (budget / width as u64).clamp(1 << 20, max))
+    }
+}
+
 struct Source {
+    pace: Cell<ReadPace>,
     s: SpaceId,
     base: Option<String>,
     opened: Opened,
@@ -297,7 +362,12 @@ impl Reader {
     pub(crate) fn new(s: SpaceId, base: Option<String>, opened: Opened, range: (u64, u64)) -> Self {
         let spans = plan_range(&opened.refs, range.0..range.1).into();
         Reader {
-            source: Rc::new(Source { s, base, opened }),
+            source: Rc::new(Source {
+                pace: Cell::default(),
+                s,
+                base,
+                opened,
+            }),
             spans,
             pending: FuturesOrdered::new(),
             prepared: VecDeque::new(),
@@ -338,10 +408,16 @@ impl Reader {
     /// Streams may own futures between calls. A dedicated pin or copy instead
     /// borrows the host, and consumes one group at a time.
     fn refill(&mut self, inner: &Rc<Inner>) {
-        let limit = READ_GROUP_MAX.min(super::upload::GROUP_BYTES);
-        while !self.spans.is_empty()
-            && self.pending.len() + self.prepared.len() < inner.host.stream_window
-        {
+        let pace = self.source.pace.get();
+        let capacity = inner.host.stream_window;
+        let max = READ_GROUP_MAX.min(super::upload::GROUP_BYTES);
+        let (width, limit) =
+            if pace.0 == 0 && inner.recent_read.fresh(self.source.s, inner.now_ms()) {
+                (capacity.min(2), max)
+            } else {
+                pace.window(capacity, max)
+            };
+        while !self.spans.is_empty() && self.pending.len() + self.prepared.len() < width {
             let group = self.take_group(limit);
             let source = self.source.clone();
             let host = inner.clone();
@@ -408,7 +484,8 @@ impl Reader {
         inner: &Inner,
         pin: Option<&crate::pins::Sink<'_>>,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let group = self.take_group(READ_GROUP_MAX);
+        let (_, limit) = self.source.pace.get().window(1, READ_GROUP_MAX);
+        let group = self.take_group(limit);
         let prepared = self.source.prepare(inner, group, pin.is_some()).await?;
         self.source.open(inner, prepared, pin, true).await
     }
@@ -475,14 +552,22 @@ impl Source {
         let fetched = if req.is_empty() {
             HashMap::new()
         } else {
-            fetch(
+            let started = inner.now_ms();
+            let fetched = fetch(
                 inner,
                 &self.s,
                 self.base.clone(),
                 &self.opened.manifest_id,
                 req,
             )
-            .await?
+            .await
+            .inspect_err(|_| inner.recent_read.reset())?;
+            let now = inner.now_ms();
+            let elapsed = now.saturating_sub(started);
+            let bytes = fetched.values().map(|b| b.len() as u64).sum();
+            inner.recent_read.record(self.s, bytes, elapsed, now);
+            self.pace.set(self.pace.get().sample(bytes, elapsed));
+            fetched
         };
         Ok(Prepared {
             group,
@@ -732,6 +817,50 @@ mod tests {
     use pollster::block_on;
 
     #[test]
+    fn only_recent_network_data_from_the_same_space_can_skip_the_probe() {
+        let hint = RecentRead::default();
+        let s = SpaceId([1; 16]);
+        hint.record(s, 64 << 10, 1, 100);
+        assert!(!hint.fresh(s, 100));
+        hint.record(s, 1 << 20, 200, 300);
+        assert!(hint.fresh(s, 5_000));
+        assert!(!hint.fresh(SpaceId([2; 16]), 500));
+        assert!(!hint.fresh(s, 299));
+        assert!(!hint.fresh(s, 10_300));
+        hint.record(s, 1 << 20, 2_000, 10_520);
+        assert!(!hint.fresh(s, 10_521));
+        hint.record(s, 1 << 20, 200, 10_722);
+        hint.reset();
+        assert!(!hint.fresh(s, 10_723));
+    }
+
+    #[test]
+    fn cold_download_expands_on_success_and_slows_after_a_long_read() {
+        let cold = ReadPace::default();
+        assert_eq!(cold.window(8, 8 << 20), (1, 4 << 20));
+        assert_eq!(
+            cold.sample(0, 1).window(8, 8 << 20),
+            cold.window(8, 8 << 20)
+        );
+        let narrow = cold.sample(4 << 20, 34_000);
+        assert_eq!(narrow.window(8, 8 << 20).0, 1);
+        assert!(narrow.window(1, READ_GROUP_MAX).1 <= 2 << 20);
+        let slow = cold.sample(2 << 20, 6_000);
+        let (width, limit) = slow.window(8, 8 << 20);
+        assert_eq!(width, 2);
+        assert!(limit < 3 << 20);
+        assert_eq!(slow.window(1, 8 << 20).0, 1);
+        let fast = slow.sample(1 << 20, 20);
+        assert_eq!(fast.window(8, 8 << 20), (8, 8 << 20));
+        assert_eq!(fast.window(2, 8 << 20), (2, 8 << 20));
+        assert_eq!(
+            fast.sample(8 << 20, 7_000).window(8, 8 << 20),
+            fast.window(8, 8 << 20)
+        );
+        assert_eq!(fast.sample(4 << 20, 33_000).window(8, 8 << 20).0, 1);
+    }
+
+    #[test]
     fn completed_prefetches_keep_their_slots_and_order() {
         let (_, sync, space) = setup("prefetch@example.org");
         let inner = &sync.inner;
@@ -761,6 +890,11 @@ mod tests {
             refs,
         };
         let mut reader = Reader::new(space.id(), None, opened, (0, size));
+        // Exercise the full window even though all chunks in this fixture are local.
+        reader
+            .source
+            .pace
+            .set(ReadPace::default().sample(1 << 20, 20));
         let mut count = 0;
         while !reader.done() {
             for _ in 0..8 {
