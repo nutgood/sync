@@ -30,6 +30,7 @@ use crate::blob::BlobKey;
 use crate::domain::manifests::{
     ReadTarget, StageCtx, authorize_read, have_tx, register_edges, stage_chunk,
 };
+use crate::domain::objects;
 use crate::domain::quota::{finish_upload_reservation, reserve, upload_reservation};
 use crate::domain::state::{Need, authorize_space};
 use crate::error::{ApiError, ApiResult};
@@ -179,6 +180,24 @@ struct Verified {
     at: Option<u64>,
 }
 
+/// At most 16 MiB per outstanding group, even for maximum-sized chunks.
+fn page(items: &[Verified], limit: usize) -> &[Verified] {
+    const BUFFER: u64 = 16 * 1024 * 1024;
+    const {
+        assert!(MAX_CHUNK_BYTES <= BUFFER);
+    }
+    let mut size = 0;
+    let count = items
+        .iter()
+        .take(limit)
+        .take_while(|v| {
+            size += v.len;
+            size <= BUFFER
+        })
+        .count();
+    &items[..count]
+}
+
 /// What the parser reported so far.
 #[derive(Default)]
 struct Collected {
@@ -285,7 +304,7 @@ async fn upload(
     // 4. The request MAC over the streamed body (nothing is stored before it verifies).
     let ctx = pending.finish(&body_hash)?;
 
-    // 5. Store and stage each verified chunk in order, under its stripe lock, then
+    // 5. Store and stage each verified chunk in order, then
     // release what is left of the reservation. Detached, so that a client disconnect
     // cannot interrupt it between a blob write and its staging transaction.
     let sctx = StageCtx {
@@ -330,27 +349,52 @@ async fn store_and_stage(
     let mut staged: Vec<ChunkId> = Vec::new();
     // Finish (or shrink) the reservation on every staging path, including
     // read errors in the spool and metadata errors during cleanup.
+    let mut finished = false;
     let failure = async {
         if !st.blobs.shared() {
             return files::store(&st, &mut spool, &verified, &sctx, &principal, &mut staged).await;
         }
 
-        for v in &verified {
-            let bytes = match v.at {
-                Some(at) => Some(spool.read(at, v.len).await?),
-                None => None,
-            };
-            match crate::domain::objects::upload(&st, &sctx, &principal, v.chunk_id, v.len, bytes)
+        let mut rest = verified.as_slice();
+        while !rest.is_empty() {
+            let group = page(rest, 8);
+            let _permit = st
+                .file_batches
+                .acquire()
                 .await
-            {
-                Ok(()) => staged.push(ChunkId(v.chunk_id)),
-                Err(error) => return Ok(Some((v.chunk_id, error))),
+                .map_err(|_| ApiError::unavailable())?;
+            let mut items = Vec::with_capacity(group.len());
+            for v in group {
+                let data = match v.at {
+                    Some(at) => Some(spool.read(at, v.len).await?),
+                    None => None,
+                };
+                items.push(objects::Upload {
+                    id: v.chunk_id,
+                    size: v.len,
+                    data,
+                });
             }
+            rest = &rest[group.len()..];
+            let failed = match objects::upload(&st, &sctx, &principal, items, rest.is_empty()).await
+            {
+                Ok(failed) => failed,
+                Err(error) => Some((0, error)),
+            };
+            let count = failed.as_ref().map_or(group.len(), |f| f.0);
+            staged.extend(group[..count].iter().map(|v| ChunkId(v.chunk_id)));
+            if let Some((index, error)) = failed {
+                return Ok(Some((group[index].chunk_id, error)));
+            }
+            finished = rest.is_empty();
         }
         Ok(None)
     }
     .await;
     drop(spool);
+    if finished {
+        return Ok((staged, failure?));
+    }
     let (rid, space, writer) = (sctx.reservation_id, sctx.space_id, sctx.writer);
     run_write(st.meta.clone(), move |tx| {
         Ok::<_, ApiError>(finish_upload_reservation(tx, &rid, &space, &writer)?)

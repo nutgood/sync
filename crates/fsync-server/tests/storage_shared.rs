@@ -1,0 +1,180 @@
+//! Authenticated uploads through the generation-based object lifecycle.
+mod common;
+mod storage_util;
+
+use bytes::Bytes;
+use common::H;
+use fsync_server::store::tables;
+use fsync_server::{BlobError, BlobKey, BlobStore, blob::BoxFut, testing::TestServer};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use storage_util::*;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+#[derive(Default)]
+struct Control {
+    written: Mutex<Vec<(usize, BlobKey)>>,
+    started: Notify,
+    resume: Notify,
+}
+
+struct Delayed {
+    store: Arc<dyn BlobStore>,
+    control: Arc<Control>,
+}
+
+impl BlobStore for Delayed {
+    fn shared(&self) -> bool {
+        true
+    }
+    fn get_range(
+        &self,
+        key: BlobKey,
+        offset: u64,
+        len: u64,
+    ) -> BoxFut<'_, Result<Bytes, BlobError>> {
+        self.store.get_range(key, offset, len)
+    }
+    fn delete(&self, key: BlobKey) -> BoxFut<'_, Result<(), BlobError>> {
+        self.store.delete(key)
+    }
+    fn len(&self, key: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+        self.store.len(key)
+    }
+    fn put(&self, key: BlobKey, bytes: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
+        Box::pin(async move {
+            let len = bytes.len();
+            self.store.put(key, bytes).await?;
+            self.control.written.lock().unwrap().push((len, key));
+            match len {
+                100 => {
+                    self.control.started.notify_one();
+                    self.control.resume.notified().await;
+                }
+                // Emulate an ambiguous failure after the object was written.
+                200 => return Err(BlobError::Unavailable("finishing PUT")),
+                300 => self.control.resume.notify_one(),
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn server() -> (H, Arc<Control>) {
+    let control = Arc::new(Control::default());
+    let srv = TestServer::with_blob_layer(Default::default(), |store| {
+        Arc::new(Delayed {
+            store,
+            control: control.clone(),
+        })
+    })
+    .await
+    .unwrap();
+    (
+        H {
+            srv,
+            http: reqwest::Client::new(),
+        },
+        control,
+    )
+}
+
+#[tokio::test]
+async fn failed_object_keeps_only_the_ordered_prefix_and_reaps_late_writes() {
+    let (h, control) = server().await;
+    let owner = h.create_person("owner@example.org").await;
+    let s = h.session(&owner).await;
+    let space = seed_space(&h, &owner, NS).await;
+    let (a, first) = chunk(1, 100);
+    let (b, second) = chunk(2, 200);
+    let (c, _) = chunk(3, 300);
+    // The first PUT cannot complete until the third PUT finishes.
+    let v = timeout(
+        Duration::from_secs(5),
+        upload(&h, &s, &space, &[&a, &a, &b, &c, &a]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["staged"], json!([hex::encode(first), hex::encode(first)]));
+    assert_eq!(v["failed"]["chunk_id"], hex::encode(second));
+    assert_eq!(used(&h, &s).await, 100);
+    assert_eq!(me_usage(&h, &s).await["account"]["reserved"], 0);
+    assert_eq!(h.srv.blob_count().await, 1);
+    let writes = control.written.lock().unwrap().clone();
+    assert_eq!(writes.len(), 3);
+    h.advance_secs(86401);
+    h.srv.run_maintenance_once().await;
+    for (len, key) in writes {
+        let size = h.srv.server().state().blobs.len(key).await.unwrap();
+        assert_eq!(size, (len == 100).then_some(100));
+    }
+}
+
+#[tokio::test]
+async fn session_revocation_during_put_prevents_publication() {
+    let (h, control) = server().await;
+    let owner = h.create_person("owner@example.org").await;
+    let session = h.session(&owner).await;
+    let observer = h.session(&owner).await;
+    let space = seed_space(&h, &owner, NS).await;
+    let reservation = reserve(&h, &session, &space, 900).await;
+    let body = upload_body(&[&chunk(1, 100).0, &chunk(2, 400).0]);
+    let run = async {
+        tokio::join!(put_raw(&h, &session, &space, &reservation, body), async {
+            control.started.notified().await;
+            assert_eq!(
+                h.sdelete(&session, "/v1/sessions/current").await.status,
+                204
+            );
+            control.resume.notify_one();
+        })
+    };
+    let (reply, _) = timeout(Duration::from_secs(5), run).await.unwrap();
+    reply.expect(401, "unauthorized");
+    assert_eq!(h.srv.blob_count().await, 0);
+    assert_eq!(used(&h, &observer).await, 0);
+    assert_eq!(me_usage(&h, &observer).await["account"]["reserved"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires dedicated PostgreSQL and S3 test storage"]
+async fn replicas_race_duplicate_groups_and_preserve_one_mapping() {
+    let (a, b) = H::cluster_pair().await;
+    let owner = a.create_person("owner@example.org").await;
+    let s = a.session(&owner).await;
+    let space = seed_space(&a, &owner, NS).await;
+    let data = (1..=13)
+        .map(|i| chunk(i, 1024 + usize::from(i)))
+        .collect::<Vec<_>>();
+    let mut parts = data.iter().map(|(v, _)| v.as_slice()).collect::<Vec<_>>();
+    parts.push(parts[0]);
+    let (x, y) = tokio::join!(
+        upload(&a, &s, &space, &parts),
+        upload(&b, &s, &space, &parts)
+    );
+    assert_eq!(x["staged"].as_array().unwrap().len(), parts.len());
+    assert_eq!(x, y);
+    assert_eq!(
+        used(&a, &s).await,
+        data.iter().map(|(v, _)| v.len() as u64).sum::<u64>()
+    );
+    assert_eq!(me_usage(&b, &s).await["account"]["reserved"], 0);
+    let blobs = b.srv.server().state().blobs.clone();
+    for (v, id) in data {
+        let row = r(&a, move |tx| {
+            Ok(tables::blob::T.get(tx, &tables::blob::key(&id))?.unwrap())
+        })
+        .await;
+        assert_eq!(row.owners, 1);
+        assert_eq!(
+            blobs
+                .get_range(BlobKey(row.object.unwrap()), 0, row.size)
+                .await
+                .unwrap(),
+            v
+        );
+    }
+}

@@ -4,22 +4,6 @@
 use super::*;
 use fsync_proto::ErrorCode;
 
-const FILES: usize = 12;
-const BUFFER: u64 = 16 * 1024 * 1024;
-
-fn page(items: &[Verified]) -> &[Verified] {
-    let mut size = 0;
-    let count = items
-        .iter()
-        .take(FILES)
-        .take_while(|v| {
-            size += v.len;
-            size <= BUFFER
-        })
-        .count();
-    &items[..count]
-}
-
 async fn publish(
     st: &AppState,
     principal: &Principal,
@@ -34,7 +18,7 @@ async fn publish(
         let now = state.now_ms();
         // Check authorization again after the file I/O, in the same snapshot
         // as the reservation and every charge (TOCTOU-1).
-        authorize_space(&state.chains, tx, &caller, ctx.space_id, Need::Write, now)?;
+        objects::authorize_upload(&state, tx, &caller, &ctx, now)?;
         for item in &items {
             stage_chunk(tx, &ctx, &item.chunk_id, item.len, now)?;
         }
@@ -76,7 +60,7 @@ pub(super) async fn store(
     staged: &mut Vec<ChunkId>,
 ) -> ApiResult<Option<([u8; 32], ApiError)>> {
     while !rest.is_empty() {
-        let items = page(rest);
+        let items = page(rest, 12);
         let permit = st
             .file_batches
             .acquire()

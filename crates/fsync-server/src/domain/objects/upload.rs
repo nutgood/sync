@@ -1,0 +1,195 @@
+//! One bounded group of already verified ciphertext. Group commit amortizes
+//! the two durable writes (intent, publication). Never hold a transaction open
+//! across a PUT. Concurrent requests may choose different object generations.
+use super::*;
+use crate::auth::session::lookup_session_tx;
+use crate::domain::quota::finish_upload_reservation;
+use bytes::Bytes;
+use futures_util::future::join_all;
+
+pub(crate) struct Upload {
+    pub id: [u8; 32],
+    pub size: u64,
+    /// None for a duplicate, possibly of a chunk in the same group.
+    pub data: Option<Bytes>,
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    id: [u8; 32],
+    size: u64,
+    intent: Option<Intent>,
+}
+
+/// The body or a remote PUT may have taken minutes, during which the
+/// account, writer role, session or device could have been revoked.
+pub(crate) fn authorize_upload(
+    st: &AppState,
+    tx: &mut dyn WriteTx,
+    principal: &Principal,
+    ctx: &StageCtx,
+    now: Ms,
+) -> ApiResult<()> {
+    let Principal::Session { session, .. } = principal else {
+        return Err(ApiError::unauthorized());
+    };
+    lookup_session_tx(&st.chains, tx, &session.token_hash, now)?;
+    authorize_space(&st.chains, tx, principal, ctx.space_id, Need::Write, now)?;
+    Ok(())
+}
+
+async fn prepare(
+    st: &AppState,
+    ctx: &StageCtx,
+    principal: &Principal,
+    items: &[Upload],
+) -> ApiResult<Vec<Plan>> {
+    let (state, sc, caller) = (st.clone(), ctx.clone(), principal.clone());
+    let candidates = items
+        .iter()
+        .map(|item| {
+            let intent = if item.data.is_some() {
+                Some(Intent::new(st.now_ms())?)
+            } else {
+                None
+            };
+            Ok::<_, ApiError>(Plan {
+                id: item.id,
+                size: item.size,
+                intent,
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    run_write(st.meta.clone(), move |tx| {
+        authorize_upload(&state, tx, &caller, &sc, state.now_ms())?;
+        let mut plan = candidates.clone();
+        for item in &mut plan {
+            if let Some(intent) = item.intent {
+                if existing(tx, &item.id)? {
+                    item.intent = None;
+                } else {
+                    intent.save(tx)?;
+                }
+            }
+        }
+        Ok(plan)
+    })
+    .await
+}
+
+impl Plan {
+    fn stage(&self, tx: &mut dyn WriteTx, ctx: &StageCtx, now: Ms) -> ApiResult<()> {
+        if let Some(intent) = self.intent {
+            return intent.publish(tx, ctx, &self.id, self.size, now);
+        }
+        // First occurrence must be visible in this transaction. A previous
+        // generation could have disappeared since prepare; never invent a
+        // blob row with no backing object.
+        if !existing(tx, &self.id)? {
+            return Err(ApiError::unavailable());
+        }
+        stage_stored(tx, ctx, &self.id, self.size, now, None)?;
+        Ok(())
+    }
+}
+
+struct Failure {
+    index: usize,
+    error: ApiError,
+}
+
+impl From<StoreError> for Failure {
+    fn from(error: StoreError) -> Self {
+        // This includes uncertain commits. Never replay them.
+        Self {
+            index: 0,
+            error: error.into(),
+        }
+    }
+}
+
+async fn publish(
+    st: &AppState,
+    ctx: &StageCtx,
+    principal: &Principal,
+    plan: &[Plan],
+    finish: bool,
+) -> Result<(), Failure> {
+    let (state, sc, caller) = (st.clone(), ctx.clone(), principal.clone());
+    let plan = plan.to_vec();
+    run_write(st.meta.clone(), move |tx| {
+        let now = state.now_ms();
+        authorize_upload(&state, tx, &caller, &sc, now)
+            .map_err(|error| Failure { index: 0, error })?;
+        for (index, item) in plan.iter().enumerate() {
+            item.stage(tx, &sc, now)
+                .map_err(|error| Failure { index, error })?;
+        }
+        if finish {
+            finish_upload_reservation(tx, &sc.reservation_id, &sc.space_id, &sc.writer)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Returns the first failed position. All earlier entries are staged,
+/// regardless of PUT completion order. The caller releases the reservation
+/// after a failure or an empty request.
+pub(crate) async fn upload(
+    st: &AppState,
+    ctx: &StageCtx,
+    principal: &Principal,
+    items: Vec<Upload>,
+    last: bool,
+) -> ApiResult<Option<(usize, ApiError)>> {
+    let plan = prepare(st, ctx, principal, &items).await?;
+    let puts = plan.iter().zip(items).map(|(item, upload)| async move {
+        if let Some(intent) = item.intent {
+            let bytes = upload.data.ok_or_else(ApiError::unavailable)?;
+            st.blobs.put(BlobKey(intent.object), bytes).await?;
+        }
+        Ok::<_, ApiError>(())
+    });
+    let mut failure = join_all(puts)
+        .await
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, result)| result.err().map(|error| (index, error)));
+    loop {
+        let count = failure.as_ref().map_or(plan.len(), |f| f.0);
+        if count == 0 {
+            break;
+        }
+        match publish(
+            st,
+            ctx,
+            principal,
+            &plan[..count],
+            last && failure.is_none(),
+        )
+        .await
+        {
+            Ok(()) => break,
+            // Only a callback that aborted before COMMIT can return a
+            // non-zero index. Retry a strictly shorter prefix in that case.
+            Err(e) => failure = Some((e.index, e.error)),
+        }
+    }
+    if let Some((index, _)) = &failure {
+        // Even a failed PUT may have arrived after the reaper's DELETE.
+        // Keep pending intents and published generations intact on ambiguity.
+        let rest = plan[*index..].to_vec();
+        let now = st.now_ms();
+        run_write(st.meta.clone(), move |tx| {
+            for item in &rest {
+                if let Some(intent) = item.intent {
+                    intent.abandon(tx, &item.id, now)?;
+                }
+            }
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+    }
+    Ok(failure)
+}

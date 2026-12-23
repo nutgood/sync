@@ -47,7 +47,14 @@ pub(super) struct Locks {
 fn prefix_len(table: Table) -> usize {
     match table {
         // These tables start with a short text discriminator or time.
-        Table::Transient | Table::Host | Table::IdemExpiry | Table::ReservationExpiry => 24,
+        Table::Transient
+        | Table::Host
+        | Table::IdemExpiry
+        | Table::ReservationExpiry
+        | Table::MstatePending
+        | Table::ObjectReap
+        | Table::OwnerChunkStaged
+        | Table::OwnerChunkDel => 24,
         _ => 8,
     }
 }

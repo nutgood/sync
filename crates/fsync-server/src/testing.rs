@@ -79,6 +79,15 @@ impl TestServer {
     }
 
     pub async fn try_start(opts: TestOptions) -> Result<TestServer, StartError> {
+        Self::with_blob_layer(opts, |store| store).await
+    }
+
+    /// Decorate the real backend to exercise failure, delay and recovery in
+    /// the full authenticated streaming path.
+    pub async fn with_blob_layer(
+        opts: TestOptions,
+        layer: impl FnOnce(Arc<dyn crate::BlobStore>) -> Arc<dyn crate::BlobStore>,
+    ) -> Result<TestServer, StartError> {
         let data_dir = tempfile::tempdir().map_err(|e| StartError::Storage(e.into()))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -124,7 +133,7 @@ impl TestServer {
         let deps = ServerDeps {
             clock: clock.clone(),
             meta,
-            blobs,
+            blobs: layer(blobs),
             mailer: mailer.clone(),
             manifests: manifests.clone(),
             id_tokens: Arc::new(JwksVerifier::new(&cfg.oidc, Some(dev.clone()))?),

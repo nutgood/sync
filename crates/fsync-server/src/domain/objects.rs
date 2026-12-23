@@ -7,7 +7,8 @@ use crate::store::tables::{self, ObjectReapRow, object_reap};
 use crate::{
     ApiError, ApiResult, AppState, BlobKey, DAY, Ms, Principal, StoreError, WriteTx, run_write,
 };
-use bytes::Bytes;
+mod upload;
+pub(crate) use upload::{Upload, authorize_upload, upload};
 
 const UPLOAD_WINDOW: Ms = DAY;
 /// Extra time after the last logical reference was collected for in-flight
@@ -79,52 +80,6 @@ fn existing(tx: &mut dyn WriteTx, id: &[u8; 32]) -> ApiResult<bool> {
         }
         row => Ok(row.is_some()),
     }
-}
-
-pub async fn upload(
-    st: &AppState,
-    ctx: &StageCtx,
-    principal: &Principal,
-    id: [u8; 32],
-    size: u64,
-    bytes: Option<Bytes>,
-) -> ApiResult<()> {
-    let intent = Intent::new(st.now_ms())?;
-    let (state, sc, p) = (st.clone(), ctx.clone(), principal.clone());
-    let need_put = run_write(st.meta.clone(), move |tx| {
-        let now = state.now_ms();
-        authorize_space(&state.chains, tx, &p, sc.space_id, Need::Write, now)?;
-        if existing(tx, &id)? {
-            stage_stored(tx, &sc, &id, size, now, None)?;
-            return Ok::<_, ApiError>(false);
-        }
-        intent.save(tx)?;
-        Ok(true)
-    })
-    .await?;
-    if !need_put {
-        return Ok(());
-    }
-    let data = bytes.ok_or_else(ApiError::unavailable)?;
-    let result = async {
-        st.blobs.put(BlobKey(intent.object), data).await?;
-        let (state, sc, p) = (st.clone(), ctx.clone(), principal.clone());
-        run_write(st.meta.clone(), move |tx| {
-            let now = state.now_ms();
-            authorize_space(&state.chains, tx, &p, sc.space_id, Need::Write, now)?;
-            intent.publish(tx, &sc, &id, size, now)
-        })
-        .await
-    }
-    .await;
-    if result.is_err() {
-        // A process could have been suspended after saving an intent but
-        // before sending the PUT, even past the reaper's DELETE. Re-enqueue
-        // a late write, but never a generation published by an ambiguous commit.
-        let now = st.now_ms();
-        run_write(st.meta.clone(), move |tx| intent.abandon(tx, &id, now)).await?;
-    }
-    result
 }
 
 pub fn retire(

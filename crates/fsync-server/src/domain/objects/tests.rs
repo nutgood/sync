@@ -2,6 +2,7 @@ use super::*;
 use crate::domain::manifests::delete_owner_row;
 use crate::store::tables::{BlobRow, ReservationRow};
 use crate::{BlobStore, FsBlobStore, MetaStore, SqliteStore, run_read};
+use bytes::Bytes;
 use std::sync::Arc;
 
 const OWNER: [u8; 32] = [0x27; 32];
