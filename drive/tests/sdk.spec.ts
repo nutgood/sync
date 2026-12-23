@@ -128,6 +128,73 @@ test("aborting work and a failing writer leave the browser client usable", async
   } finally { await cleanup(); }
 });
 
+test("a cancelled selection releases pending pickers and aborts late destinations", async ({devices}) => {
+  const {page, peer} = devices;
+  const {cleanup} = await openDevices(page, peer);
+  try {
+    const result = await page.evaluate(async () => {
+      const {space} = window.example;
+      const path = "/song";
+      await space.put(path, new Blob(["music"]));
+      const outcomes = [];
+      for (const cancel of [true, false]) {
+        const controller = new AbortController();
+        const failure = new Error("Picker dismissed");
+        let late!: (stream: WritableStream) => void;
+        const picker = new Promise<WritableStream>(resolve => { late = resolve; });
+        const first = {path, open() {
+          if (cancel) controller.abort(failure);
+          return picker;
+        }};
+        const second = {path, open(): never { throw failure; }};
+        const reason = await space.readManyTo([first, second], {signal: controller.signal})
+          .then(() => false, error => error === failure);
+        const aborted = new Promise<boolean>(resolve => {
+          late(new WritableStream({
+            abort(error) { resolve(error === failure); },
+            write() { resolve(false); },
+          }));
+        });
+        outcomes.push({reason, aborted: await aborted});
+      }
+      return {outcomes, text: await (await space.read(path)).text()};
+    });
+    expect(result).toEqual({
+      outcomes: [{reason: true, aborted: true}, {reason: true, aborted: true}], text: "music",
+    });
+  } finally { await cleanup(); }
+});
+
+test("small download slots bound both open destinations and their declared bytes", async ({devices}) => {
+  const {page, peer} = devices;
+  const {cleanup} = await openDevices(page, peer);
+  try {
+    const result = await page.evaluate(async () => {
+      const {space} = window.example;
+      const sizes = [0, 64_000, 256 * 1024, 320 * 1024];
+      await space.putMany(sizes.map(size => ({path: "/" + size, file: new Blob([new Uint8Array(size)])})));
+      const results = [];
+      for (const [size, slots] of [[0, 24], [64_000, 24], [256 * 1024, 6], [320 * 1024, 1]]) {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        let active = 0, peak = 0;
+        const total = await space.readManyTo(Array.from({length: slots + 2}, () => ({
+          path: "/" + size,
+          async open() {
+            peak = Math.max(peak, ++active);
+            if (active === slots) release();
+            await gate;
+            return new WritableStream({close() { active--; }});
+          },
+        })));
+        results.push([peak, active, total === size * (slots + 2)]);
+      }
+      return results;
+    });
+    expect(result).toEqual([[24, 0, true], [24, 0, true], [6, 0, true], [1, 0, true]]);
+  } finally { await cleanup(); }
+});
+
 test("tabs share a replica while request numbers, cancellation and destinations stay private", async ({devices}) => {
   const {page, peer} = devices;
   const {app, cleanup} = await openDevices(page, peer);

@@ -2,9 +2,11 @@
 export const smallFileLimit = 256 * 1024;
 export const maxBatchFiles = 24;
 
-// Small reads can share a browser connection pool. A large file uses
-// the entire adaptive chunk window by itself.
-export const smallReadWindow = 6;
+// Many small downloads can overlap network round trips and share durable
+// cache commits. Keep the original six-file byte ceiling and bound the
+// number of simultaneous sinks separately (including empty files).
+export const smallReadWindow = 24;
+export const smallReadBudget = 6 * smallFileLimit;
 
 // Only group consecutive siblings. Directory creation, replacements
 // and conflict policy stay with the application.

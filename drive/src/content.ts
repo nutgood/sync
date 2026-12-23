@@ -1,5 +1,5 @@
 import type { Bridge } from "./bridge";
-import { materialize, safeName, smallFileLimit, target, type UploadFile, zipReadWindow } from "./model";
+import { materialize, safeName, smallFileLimit, smallReadBudget, target, type UploadFile, zipReadWindow } from "./model";
 import { ROOT, type Folder, type Item, type Space, type Version } from "./types";
 import plane from "./art/flight.webp";
 import boat from "./art/rowboat.jpg";
@@ -115,6 +115,7 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
       const reserved=queued.reduce((n,item)=>n+item.size,0);
       if (total + reserved + (file.size ?? 0) > max) throw new Error("ZIP exports are limited to 256 MB. Download large files individually.");
       if (file.kind==="file" && file.size!=null && file.size<=smallFileLimit) {
+        if (reserved + file.size > smallReadBudget) await flush();
         queued.push({space,node,path,size:file.size});
         if (queued.length===zipReadWindow) await flush();
       } else {

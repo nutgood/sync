@@ -3,7 +3,7 @@ import { connect, type Options, type TransferOptions, type Invoke } from "./conn
 import { Watches, type WatchOptions } from "./watch";
 import { sqlite } from "./sqlite";
 import type { DatabasePin } from "./sqlite-types";
-import { smallFileLimit, smallReadWindow } from "./selection";
+import { smallFileLimit, smallReadBudget, smallReadWindow } from "./selection";
 import type { Action, Result, Receipt, Status, WriteId } from "./wire";
 
 export type { Database, SqlParameter, SqlQuery, SqlValue } from "./sqlite";
@@ -82,11 +82,33 @@ function receipt(result: Result<unknown>): Receipt {
   return result.write;
 }
 
+// An application-provided picker can stay open after a batch is cancelled.
+// Reject promptly, then discard any writable it eventually returns.
+async function openOutput(output: Output, info: Metadata, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const opening = output.open(info);
+  if (!("then" in opening)) return opening;
+  return new Promise<Destination>((resolve, reject) => {
+    const cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, {once: true});
+    opening.then(sink => {
+      signal.removeEventListener("abort", cancel);
+      if (signal.aborted) void sink.abort(signal.reason).catch(() => {});
+      else resolve(sink);
+    }, error => {
+      signal.removeEventListener("abort", cancel);
+      reject(error);
+    });
+  });
+}
+
 async function stream(
   invoke: Invoke, action: Action, destination: Destination, options: ReadOptions,
 ) {
   const {range, signal, onProgress} = options;
-  if (range && (!range.every(Number.isSafeInteger) || range[0] < 0 || range[1] < range[0]))
+  if (range && (range.length !== 2 || !Number.isSafeInteger(range[0]) ||
+    !Number.isSafeInteger(range[1]) || range[0] < 0 || range[1] < range[0]))
     throw new RangeError("Expected [start, end) byte offsets.");
   const writer = destination.getWriter();
   const {port1, port2} = new MessageChannel();
@@ -171,16 +193,22 @@ function openSpace(invoke: Invoke, space: string, watches: Watches) {
     /** Small downloads overlap. Each destination closes independently. */
     async readManyTo(outputs: readonly Output[], options: TransferOptions = {}) {
       let bytes = 0;
+      let reserved = 0;
       let failed: {reason: unknown} | undefined;
       const active = new Set<Promise<void>>();
-      const check = () => {
-        if (failed) throw failed.reason;
-        options.signal?.throwIfAborted();
+      const batch = new AbortController();
+      const stop = (reason: unknown) => {
+        failed ??= {reason};
+        batch.abort(reason);
       };
+      const abort = () => stop(options.signal?.reason);
+      options.signal?.throwIfAborted();
+      options.signal?.addEventListener("abort", abort, {once: true});
+      const check = () => batch.signal.throwIfAborted();
       const one = async (output: Output, info: Metadata, version: string) => {
         let prior = 0;
-        await readTo(output.path, await output.open(info), {
-          version, signal: options.signal,
+        await readTo(output.path, await openOutput(output, info, batch.signal), {
+          version, signal: batch.signal,
           onProgress: n => {
             bytes += n - prior;
             prior = n;
@@ -199,16 +227,24 @@ function openSpace(invoke: Invoke, space: string, watches: Watches) {
             check();
             await one(output, info, info.version);
           } else {
+            const size = info.size;
+            while (reserved + size > smallReadBudget) await Promise.race(active);
             check();
+            reserved += size;
             const done = one(output, info, info.version)
-              .catch(reason => { failed ??= {reason}; })
-              .finally(() => active.delete(done));
+              .catch(stop)
+              .finally(() => {
+                reserved -= size;
+                active.delete(done);
+              });
             active.add(done);
           }
         }
+      } catch (error) {
+        stop(error);
       } finally {
-        // A failed operation never leaves a destination writing after it returns.
         await Promise.all(active);
+        options.signal?.removeEventListener("abort", abort);
       }
       if (failed) throw failed.reason;
       return bytes;

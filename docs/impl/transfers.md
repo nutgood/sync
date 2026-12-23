@@ -117,8 +117,12 @@ The destination can be any `WritableStream<Uint8Array>`. Sync waits for
 each write, closes on success and requests an abort on failure. The
 destination owns publication of the result. Use a temporary destination
 if a partial result would be unsafe. `readManyTo` opens destinations only
-when their slot is available. Each closes independently. A failed
-selection can leave earlier completed files in place.
+when their slot is available. Up to 24 small files can read at once,
+with at most 1.5 MiB of declared file content in that group. Files over
+256 KiB use the full transfer window on their own. Each destination
+closes independently. If a picker fails or the batch is cancelled,
+Sync stops the other reads and aborts any destination that opens later.
+Earlier completed files stay in place.
 
 `space.read(path, {range: [start, end]})` returns a Blob in memory.
 The end is exclusive. Prefer `readTo` for a whole large file. For an

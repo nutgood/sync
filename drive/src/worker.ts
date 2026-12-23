@@ -3,7 +3,7 @@ import { prepare, claim, discard, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
 import { installHost, type Download } from "../../crates/fsync-web/browser/host";
 import { sleep } from "../../crates/fsync-web/browser/network";
-import { safeName, smallFileLimit, upload, zipReadWindow } from "./model";
+import { safeName, smallFileLimit, smallReadBudget, upload, zipReadWindow } from "./model";
 import { drafts } from "./office/drafts";
 import { extension, isPdf, maxFile } from "./office/formats";
 import { Verifiers } from "../../crates/fsync-web/browser/verify";
@@ -370,7 +370,8 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
       // A single download lane owns a bounded window of small sinks.
       // Finish all of them before releasing the lane, even on error.
       if (!request.items.length || request.items.length>zipReadWindow ||
-          request.items.some(f=>!Number.isSafeInteger(f.size) || f.size<0 || f.size>smallFileLimit))
+          request.items.some(f=>!Number.isSafeInteger(f.size) || f.size<0 || f.size>smallFileLimit) ||
+          request.items.reduce((total, f) => total + f.size, 0) > smallReadBudget)
         throw new Error("Invalid ZIP selection.");
       const cancelled=signal && new Promise<void>(done=>
         signal.addEventListener("abort",()=>done(),{once:true}));

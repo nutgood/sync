@@ -139,7 +139,7 @@ export async function fromDrop(data: DataTransfer): Promise<UploadFile[]> {
 }
 
 type UploadCommand = <K extends "list"|"mkdir"|"upload">(op:K,fields:CallMap[K][0],blob?:Blob)=>Promise<CallMap[K][1]>;
-export { smallReadWindow as zipReadWindow } from "../../crates/fsync-web/browser/selection";
+export { smallReadBudget, smallReadWindow as zipReadWindow } from "../../crates/fsync-web/browser/selection";
 
 export async function upload(call: UploadCommand, here: Folder, files: UploadFile[],
   progress: (file: File, index: number) => void,

@@ -255,9 +255,11 @@ test("small siblings share a pending upload with separate exports, and naming er
 test("a failed ZIP member leaves no partial archive and the next download succeeds in order",async({page,browser,drive})=>{
   await register(page,drive.setup,"porch");
   const peer=await browser.newPage();
+  // Exercise both the byte ceiling on parallel reads and a larger file
+  // between two groups, while keeping a zero-byte member at the start.
   const files=Array.from({length:13},(_,i)=>({
     name:"item-"+String(i+1).padStart(2,"0")+".bin",mimeType:"application/octet-stream",
-    buffer:randomBytes(i===8 ? 300_123 : i*1234),
+    buffer:randomBytes(i===8 ? 300_123 : i>0 && i<8 ? 256*1024 : i*1234),
   }));
   try {
     await inspectWorker(peer);
