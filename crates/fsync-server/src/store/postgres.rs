@@ -198,7 +198,7 @@ impl DatabaseConfig {
             // Have the driver verify transaction_read_only for every new
             // connection, including pool replacements after a failover.
             .target_session_attrs(TargetSessionAttrs::ReadWrite)
-            .application_name("fsync")
+            .application_name("fsync-v2")
             .connect_timeout(Duration::from_secs(5));
         let mut roots = RootCertStore::empty();
         if let Some(path) = &self.ca_file {
@@ -253,7 +253,7 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS fsync_schema (
       singleton boolean PRIMARY KEY CHECK (singleton), version integer NOT NULL
     );
-    INSERT INTO fsync_schema VALUES (true, 1) ON CONFLICT DO NOTHING;
+    INSERT INTO fsync_schema VALUES (true, 2) ON CONFLICT DO NOTHING;
     CREATE TABLE IF NOT EXISTS fsync_kv (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
@@ -280,6 +280,41 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS fsync_counter (
       t smallint NOT NULL, k bytea NOT NULL, n bigint NOT NULL, PRIMARY KEY (t,k)
     );";
+
+/// The database version also identifies the locking and relay protocols.
+/// Version 1 writers used SSI. Never admit them alongside version 2 writers
+/// taking explicit predicate locks at READ COMMITTED. The migration lock
+/// serializes startup, and version 1 binaries reject a later schema.
+fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
+    let version: i32 = tx
+        .query_one("SELECT version FROM fsync_schema WHERE singleton", &[])?
+        .get(0);
+    match version {
+        2 => Ok(()),
+        1 => {
+            // Pre-cluster builds have no admission session. Check for their
+            // pool as an additional safeguard. Operators still have to stop
+            // every old process, including disconnected or paused nodes.
+            let ok: bool = tx
+                .query_one(
+                    "SELECT pg_try_advisory_xact_lock(65109, 2) AND NOT EXISTS (
+                    SELECT FROM pg_stat_activity WHERE datname = current_database()
+                    AND application_name = 'fsync' AND pid <> pg_backend_pid()
+                )",
+                    &[],
+                )?
+                .get(0);
+            if !ok {
+                return Err(failure(
+                    "stop all older Sync servers before the PostgreSQL schema 2 upgrade",
+                ));
+            }
+            tx.execute("UPDATE fsync_schema SET version=2 WHERE singleton", &[])?;
+            Ok(())
+        }
+        _ => Err(failure("unsupported PostgreSQL schema version")),
+    }
+}
 
 impl PostgresStore {
     /// Open and migrate in one transaction. Must be called on a blocking thread.
@@ -314,12 +349,7 @@ impl PostgresStore {
                 "SET LOCAL lock_timeout = '10s'; SELECT pg_advisory_xact_lock(65109, 1);",
             )?;
             tx.batch_execute(SCHEMA)?;
-            let version: i32 = tx
-                .query_one("SELECT version FROM fsync_schema WHERE singleton", &[])?
-                .get(0);
-            if version != 1 {
-                return Err(failure("unsupported PostgreSQL schema version"));
-            }
+            check_schema(&mut tx)?;
             tx.commit()?;
         }
         Ok(store)
@@ -682,6 +712,60 @@ impl WriteTx for PgTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    fn live_migration_refuses_active_admission_sessions_and_old_pools() {
+        let cfg = DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            pool_size: 2,
+            ..Default::default()
+        };
+        let db = PostgresStore::open(&cfg).unwrap();
+        let mut old = db.get().unwrap();
+        let mut current = db.get().unwrap();
+        // Shadow the version table only on this connection.
+        current
+            .batch_execute(
+                "CREATE TEMP TABLE fsync_schema(singleton boolean, version integer);
+            INSERT INTO fsync_schema VALUES(true, 1)",
+            )
+            .unwrap();
+        old.batch_execute("SELECT pg_advisory_lock_shared(65109,2)")
+            .unwrap();
+        for test in 0..2 {
+            let mut tx = current.transaction().unwrap();
+            let err = check_schema(&mut tx).unwrap_err();
+            assert!(err.to_string().contains("stop all older"));
+            tx.rollback().unwrap();
+            if test == 0 {
+                old.batch_execute(
+                    "SELECT pg_advisory_unlock_shared(65109,2);
+                    SET application_name='fsync'",
+                )
+                .unwrap();
+            }
+        }
+        old.batch_execute("SET application_name='fsync-v2'")
+            .unwrap();
+        let mut tx = current.transaction().unwrap();
+        check_schema(&mut tx).unwrap();
+        let version: i32 = tx
+            .query_one("SELECT version FROM fsync_schema", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 2);
+        check_schema(&mut tx).unwrap();
+        tx.execute("UPDATE fsync_schema SET version=3", &[])
+            .unwrap();
+        assert!(check_schema(&mut tx).is_err());
+        tx.rollback().unwrap();
+    }
 
     #[test]
     #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]

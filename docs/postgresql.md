@@ -4,7 +4,7 @@ For a new single-host installation with automatic provisioning, use [Docker Comp
 
 Drive and the standalone Sync API use SQLite by default. Set a database URL to put the account directory, invitations, login grants, sessions, encrypted metadata, namespace usage and protocol logs in PostgreSQL. Both backends implement the same ordered transactions and counters. This choice is independent of SQLite databases synced **by** client applications.
 
-Encrypted chunks still live on a writable, persistent filesystem. Run **one Sync process** per database and volume. The process owns the local chunk locks, workers and live connections. A replicated database improves database availability without making the application horizontally scalable.
+Encrypted chunks live on a [persistent filesystem](nfs.md) or in [object storage](object-storage.md). Run **one Sync process** for a filesystem, including NFS. The process owns the chunk locks for that volume. Multiple active processes require shared object storage, a common PostgreSQL primary and explicit cluster mode.
 
 ## Connect an empty database
 
@@ -31,7 +31,18 @@ The default requires TLS with server identity verification. The Rust connector a
 
 Drive requires a writable database endpoint. For a newly provisioned primary you can pass `--wait-for-database 240` to allow up to four minutes for the initial connection. The driver checks that new connections accept writes, including replacements after a failover. Existing in-flight requests can still fail during an outage. Monitor readiness with `drive healthcheck --connect 127.0.0.1:8080`.
 
-For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file` and `pool_size`. Startup creates the schema inside a transaction protected by an advisory lock. The tables are `fsync_schema`, `fsync_kv` and `fsync_counter`. Values use the same encodings as the SQLite store. Application code performs multi-key changes at serializable isolation with bounded retries for transaction conflicts.
+For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file` and `pool_size`. Startup creates the schema inside a transaction protected by an advisory lock. Durable protocol records use `fsync_kv` and `fsync_counter`, with the same value encodings as the SQLite store. `fsync_schema` records the storage and coordination version. Use a direct connection to the writable primary. Session-level admission and worker locks and the LIVE listener require session affinity.
+
+## Upgrade an existing PostgreSQL deployment
+
+**Schema 1 to 2 requires a full stop.** No data copy is required. The write transactions in these versions use different concurrency controls.
+
+1. Drain clients. Stop every API replica, worker, migration and administrative CLI using the database. Prevent old processes from restarting during the upgrade. Static Drive web servers can stay online.
+2. Back up the database, deployment configuration and encrypted objects as a consistent set. Test restoring into an isolated environment.
+3. Start one new API. It upgrades the version in a transaction under an exclusive admission lock and checks for old pools. A disconnected old process can escape that check. Leave every old instance stopped. Confirm `SELECT version FROM fsync_schema WHERE singleton` returns `2`, check readiness, then verify login and download before enabling traffic.
+4. Start any additional replicas in the same mode. Older binaries refuse the new version. To revert, stop the new version and restore the pre-upgrade backup together with its original binaries. Rolling back a backup discards later writes. Never force a downgrade by changing the version field.
+
+Schema 2 uses PostgreSQL snapshots for reads. Writers take transaction-scoped advisory locks for keys and complete range predicates before reading or changing them. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
 
 ## Move an existing Drive from SQLite
 
