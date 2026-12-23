@@ -21,7 +21,8 @@ pub struct NewVersion {
 
 /// Inserts `version[S, node_tag, seq, op]` with `superseded = false` and
 /// `version_id[S, node_tag, version_id]`; marks every parent found in this node's records
-/// superseded (missing parents are ignored; S-9.2 step 12).
+/// superseded (missing parents are ignored; S-9.2 step 12). Schedules retention when
+/// this leaves anything it could ever remove, so plain uploads cost it nothing.
 pub fn insert_version(
     tx: &mut (impl WriteTx + ?Sized),
     space: &[u8; 16],
@@ -30,6 +31,7 @@ pub fn insert_version(
     v: &NewVersion,
     now: Ms,
 ) -> Result<(), StoreError> {
+    let mut prunable = v.kind == "tombstone";
     for p in &v.parents {
         let Some(at) =
             tables::version_id::T.get(tx, &tables::version_id::key(space, &v.node_tag, p))?
@@ -42,7 +44,11 @@ pub fn insert_version(
         {
             row.superseded = true;
             tables::version::T.put(tx, &k, &row)?;
+            prunable = true;
         }
+    }
+    if prunable {
+        crate::domain::retention::touch(tx, space, now)?;
     }
     tables::version::T.put(
         tx,

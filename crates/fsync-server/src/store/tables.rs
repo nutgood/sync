@@ -694,12 +694,22 @@ pub struct VersionIdRow {
     pub op: u16,
 }
 
-/// `retention_cursor` value.
+/// `retention_cursor` value: a retention pass over one space in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionCursorRow {
     #[serde(with = "serde_bytes")]
     pub after: Vec<u8>,
     pub pass_started_ms: Ms,
+    /// Log head when the pass started. Absent in cursors of older servers,
+    /// which cannot be resumed.
+    #[serde(default)]
+    pub seq: Option<u64>,
+    /// Digest of the policy applied so far.
+    #[serde(default, with = "serde_bytes")]
+    pub policy: Vec<u8>,
+    /// Earliest future removal among the nodes already evaluated.
+    #[serde(default)]
+    pub next_ms: Option<Ms>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

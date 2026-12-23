@@ -1723,6 +1723,8 @@ fn kind_rules(
         }
         Applied::MemberRemove { before } => {
             tables::member::T.delete(tx, &tables::member::key(space, &before.member.0))?;
+            // Positions of a removed account no longer hold back the log.
+            crate::domain::truncation::hasten(tx, space, now)?;
             match &before.link {
                 Some(l) => {
                     tables::link_token_by_space::T.delete(
@@ -1844,6 +1846,7 @@ fn kind_rules(
                 },
             )?;
             ref_manifest(tx, &row.owner, space, &c.manifest_id.0)?;
+            crate::domain::truncation::touch(tx, space, now)?;
             Ok(())
         }
     }

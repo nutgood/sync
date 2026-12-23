@@ -9,6 +9,7 @@
 mod sweep;
 use sweep::{ChunkIndex, sweep_chunks};
 mod purge;
+mod retention;
 mod truncation;
 
 use std::ops::Bound;
@@ -17,13 +18,13 @@ use crate::blob::BlobKey;
 use crate::clock::{DAY, Ms};
 use crate::domain::manifests::{DropStep, drop_manifest_step, enqueue_drop};
 use crate::domain::quota::release_reservation;
-use crate::domain::retention::retention_page;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::tables;
 use crate::store::{Dir, KeyRange, run_read, run_write};
 
 pub use purge::{PURGE_AFTER_MS, purge_space};
+pub use retention::run_retention;
 pub use truncation::{CHECKPOINT_WINDOW_MS, DEVICE_ACTIVITY_MS, truncate_space, truncation_point};
 
 use super::Worker;
@@ -56,48 +57,6 @@ fn upto(end: &[u8]) -> KeyRange<'_> {
     KeyRange::new(Bound::Unbounded, Bound::Excluded(end))
 }
 
-/// Keep at most one page, regardless of the number of spaces on the server.
-#[derive(Default)]
-struct ActiveSpaces {
-    after: Option<Vec<u8>>,
-    pending: std::vec::IntoIter<[u8; 16]>,
-    complete: bool,
-}
-
-impl ActiveSpaces {
-    async fn next(&mut self, state: &AppState) -> Result<Option<[u8; 16]>, ApiError> {
-        loop {
-            if let Some(s) = self.pending.next() {
-                return Ok(Some(s));
-            }
-            if self.complete {
-                return Ok(None);
-            }
-            let start = self.after.take();
-            let (page, after, complete) = run_read(state.meta.clone(), move |tx| {
-                let r = match &start {
-                    Some(a) => KeyRange::after(a),
-                    None => KeyRange::all(),
-                };
-                let rows = tables::space::T.scan(tx, r, BATCH, Dir::Asc)?;
-                let complete = rows.len() < BATCH;
-                let after = rows.last().map(|(k, _)| k.clone());
-                let mut page = Vec::new();
-                for (k, row) in rows {
-                    if row.status == "active" {
-                        page.push(tables::space::decode_key(&k)?.space_id);
-                    }
-                }
-                Ok::<_, ApiError>((page, after, complete))
-            })
-            .await?;
-            self.pending = page.into_iter();
-            self.after = after;
-            self.complete = complete;
-        }
-    }
-}
-
 /// Reservations (S-12.1; spec 11.2 "24-hour expiry"): every reservation whose
 /// `expires_ms <= now` releases `bytes - consumed` and is deleted.
 pub async fn expire_reservations(state: &AppState) -> Result<u64, ApiError> {
@@ -121,30 +80,6 @@ pub async fn expire_reservations(state: &AppState) -> Result<u64, ApiError> {
         },
     )
     .await?)
-}
-
-/// Retention (S-9.6.4) for every active space: pages until the space's pass wraps.
-pub async fn run_retention(state: &AppState) -> Result<u64, ApiError> {
-    let mut removed = 0u64;
-    let mut spaces = ActiveSpaces::default();
-    while let Some(s) = spaces.next(state).await? {
-        loop {
-            let st = state.clone();
-            let page = run_write(state.meta.clone(), move |tx| {
-                let now = st.now_ms();
-                Ok::<_, ApiError>(retention_page(&st, tx, &s, now)?)
-            })
-            .await?;
-            removed += page.removed;
-            if page.wrapped {
-                break;
-            }
-        }
-    }
-    if removed > 0 {
-        state.kicks.kick(Worker::ManifestDrops);
-    }
-    Ok(removed)
 }
 
 /// PendingManifests (S-12.1; spec 10.4 "A pending manifest that is not made live within

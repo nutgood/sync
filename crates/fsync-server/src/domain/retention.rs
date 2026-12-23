@@ -7,7 +7,12 @@
 //! - [`prune_node_versions_none`]: the `versions: none` pruning of S-9.2 step 12 (and the
 //!   deferred pruning at the end of a `KeyringAppend`, S-9.3 step 9);
 //! - [`space_retention`]: the effective policy of a space (S-9.12.4);
-//! - [`retention_page`]: one transaction of the worker pass (S-9.6.4).
+//! - [`Pass`]: the worker's evaluation of one space (S-9.6.4), page by page;
+//! - [`touch`] and [`plan_changed`]: what makes the worker visit a space.
+//!
+//! Between those events a space's versions change only when one ages into the next phase
+//! or out of the trash. [`next_removal`] computes that time exactly, so an unchanged
+//! space is not visited before it, and never again if there is none.
 
 use std::collections::BTreeMap;
 
@@ -18,6 +23,7 @@ use crate::domain::manifests::unref_manifest;
 use crate::domain::usage::{plan_of, policy};
 use crate::nsmanifest::effective_retention;
 use crate::state::AppState;
+use crate::store::deadlines::wake::{self, Queue};
 use crate::store::tables::{self, RetentionCursorRow, SpaceRow, VersionRow};
 use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteTx};
 
@@ -155,6 +161,64 @@ pub fn evaluate_node(records: &[NodeRecord], r: &Retention, now: Ms) -> Vec<usiz
     remove
 }
 
+/// When [`evaluate_node`] first selects something from `records`, given that it selects
+/// nothing at `now` and nothing is written in the meantime.
+///
+/// Versions only become removable by entering a phase (or leaving the last one). The
+/// calendar group of a record never changes and older records enter each phase first. So
+/// a record entering a grouped phase causes a removal exactly when the record before it
+/// is of the same day or month, and has not moved on to a later phase itself.
+pub fn next_removal(records: &[NodeRecord], r: &Retention, now: Ms) -> Option<Ms> {
+    let mut next: Option<i128> = None;
+    let mut found = |at: i128| next = Some(next.map_or(at, |n| n.min(at)));
+    let mut heads = records.iter().filter(|r| !r.row.superseded).peekable();
+    if heads.peek().is_some() && heads.clone().all(|h| h.row.kind == "tombstone") {
+        let newest = heads.map(|h| h.row.committed_ms).max().unwrap_or(0);
+        let trash = if is_versions_none(r) { 0 } else { r.trash_days };
+        found(i128::from(newest) + i128::from(trash) * i128::from(DAY));
+    }
+    if let RetentionVersions::Rules(rules) = &r.versions {
+        let mut times: Vec<Ms> = records
+            .iter()
+            .filter(|r| r.row.superseded)
+            .map(|r| r.row.committed_ms)
+            .collect();
+        times.sort_unstable();
+        for (i, &at) in times.iter().enumerate() {
+            let before = i.checked_sub(1).map(|i| times[i]);
+            let mut start: i128 = 0;
+            for rule in rules {
+                let Some(days) = rule.for_days else { break };
+                start += i128::from(days) * i128::from(DAY);
+                let enters = i128::from(at) + start;
+                if enters <= i128::from(now) {
+                    continue;
+                }
+                let phase = |committed: Ms| {
+                    let age = enters - i128::from(committed);
+                    phase_of(Ms::try_from(age).unwrap_or(Ms::MAX), rules)
+                };
+                let entered = phase(at);
+                let removes = match entered.map(|p| rules[p].keep) {
+                    None => true,
+                    Some(Keep::All) => false,
+                    Some(Keep::Daily) => before.is_some_and(|b| {
+                        b.div_euclid(DAY) == at.div_euclid(DAY) && phase(b) == entered
+                    }),
+                    Some(Keep::Monthly) => before
+                        .is_some_and(|b| year_month(b) == year_month(at) && phase(b) == entered),
+                };
+                if removes {
+                    found(enters);
+                    break;
+                }
+            }
+        }
+    }
+    // Beyond the range of the clock is never.
+    next.and_then(|at| Ms::try_from(at.max(i128::from(now) + 1)).ok())
+}
+
 /// The effective retention of a space (S-9.12.4): owner's plan → instance → verified
 /// manifest → protocol default; a verified manifest's `versions: none` is final.
 pub fn space_retention(
@@ -263,122 +327,328 @@ pub fn prune_node_versions_none(
     prune_node(tx, owner, space, node_tag, &versions_none(), now)
 }
 
-/// Outcome of one retention transaction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RetentionPage {
-    pub removed: u64,
-    /// The pass over this space wrapped (the cursor was reset).
-    pub wrapped: bool,
+/// Evaluate the space in the next worker pass. Whatever supersedes a version or deletes
+/// a node calls this in the same transaction. Nothing else a commit does can make a
+/// record removable.
+pub fn touch(
+    tx: &mut (impl WriteTx + ?Sized),
+    space: &[u8; 16],
+    now: Ms,
+) -> Result<(), StoreError> {
+    wake::touch(tx, Queue::Retention, space, now)
 }
 
-/// One transaction of the retention pass (S-9.6.4): from `retention_cursor[S].after`,
-/// at most [`RETENTION_PAGE`] records extended to the end of the last node, evaluated
-/// node by node; the cursor advances, and is reset when the scan wraps.
-pub fn retention_page(
-    state: &AppState,
+/// Whether the record alone suggests that its node may lose records some day. A node
+/// without such a record keeps everything under any policy.
+pub fn prunable(row: &VersionRow) -> bool {
+    row.superseded || row.kind == "tombstone"
+}
+
+/// Call after changing `account.plan`, in the same transaction. The next worker pass
+/// finds the account's spaces to which the new retention applies.
+pub fn plan_changed(
     tx: &mut (impl WriteTx + ?Sized),
-    space_id: &[u8; 16],
+    account: &[u8; 32],
     now: Ms,
-) -> Result<RetentionPage, StoreError> {
-    let Some(space) = tables::space::T
-        .get(tx, &tables::space::key(space_id))?
-        .filter(|s| s.status == "active")
-    else {
-        tables::retention_cursor::T.delete(tx, &tables::retention_cursor::key(space_id))?;
-        return Ok(RetentionPage {
-            removed: 0,
-            wrapped: true,
-        });
-    };
-    let policy = space_retention(state, tx, &space, now)?;
-    let ck = tables::retention_cursor::key(space_id);
-    let cursor = tables::retention_cursor::T.get(tx, &ck)?;
-    let prefix = tables::version::prefix1(space_id);
-    let rows = {
-        let mut buf = Vec::new();
-        let mut r = KeyRange::prefix(&prefix, &mut buf);
-        if let Some(c) = &cursor {
-            r = r.with_start(std::ops::Bound::Excluded(c.after.as_slice()));
-        }
-        tables::version::T.scan(tx, r, RETENTION_PAGE, Dir::Asc)?
-    };
-    let full = rows.len() == RETENTION_PAGE;
-    // Group by node; the last node is completed below.
+) -> Result<(), StoreError> {
+    wake::restart(tx, Queue::Owner, account, now)
+}
+
+/// One page of whole nodes.
+struct Page {
+    nodes: Vec<([u8; 32], Vec<NodeRecord>)>,
+    /// Last key read. Absent on the final page.
+    after: Option<Vec<u8>>,
+}
+
+/// At most [`RETENTION_PAGE`] records after `after`, extended to the end of the last node.
+fn read_page(
+    tx: &mut (impl ReadTx + ?Sized),
+    space: &[u8; 16],
+    after: &[u8],
+) -> Result<Page, StoreError> {
+    let prefix = tables::version::prefix1(space);
+    let mut buf = Vec::new();
+    let mut r = KeyRange::prefix(&prefix, &mut buf);
+    if !after.is_empty() {
+        r = r.with_start(std::ops::Bound::Excluded(after));
+    }
+    let mut rows = tables::version::T.scan(tx, r, RETENTION_PAGE, Dir::Asc)?;
+    let more = rows.len() == RETENTION_PAGE;
     let mut nodes: Vec<([u8; 32], Vec<NodeRecord>)> = Vec::new();
-    let mut last_key: Option<Vec<u8>> = None;
-    for (k, row) in &rows {
-        let key = tables::version::decode_key(k)?;
-        let rec = NodeRecord {
-            seq: key.seq,
-            op: key.op,
-            row: row.clone(),
+    let mut last = None;
+    loop {
+        let full = rows.len() == RETENTION_PAGE;
+        for (k, row) in std::mem::take(&mut rows) {
+            let key = tables::version::decode_key(&k)?;
+            let rec = NodeRecord {
+                seq: key.seq,
+                op: key.op,
+                row,
+            };
+            match nodes.last_mut() {
+                Some((node, records)) if *node == key.node_tag => records.push(rec),
+                _ => nodes.push((key.node_tag, vec![rec])),
+            }
+            last = Some(k);
+        }
+        let (true, Some((node, _)), Some(k)) = (full, nodes.last(), &last) else {
+            break;
         };
-        match nodes.last_mut() {
-            Some((nt, v)) if *nt == key.node_tag => v.push(rec),
-            _ => nodes.push((key.node_tag, vec![rec])),
-        }
-        last_key = Some(k.clone());
+        // Never evaluate part of a node.
+        let prefix = node_prefix(space, node);
+        let mut buf = Vec::new();
+        let r = KeyRange::prefix(&prefix, &mut buf).with_start(std::ops::Bound::Excluded(k));
+        rows = tables::version::T.scan(tx, r, RETENTION_PAGE, Dir::Asc)?;
     }
-    if let (Some((nt, v)), Some(lk)) = (nodes.last_mut(), last_key.as_ref()) {
-        // Extend the page to the node's end.
-        let np = node_prefix(space_id, nt);
-        let mut after = lk.clone();
-        loop {
-            let mut buf = Vec::new();
-            let r = KeyRange::prefix(&np, &mut buf)
-                .with_start(std::ops::Bound::Excluded(after.as_slice()));
-            let more = tables::version::T.scan(tx, r, RETENTION_PAGE, Dir::Asc)?;
-            for (k, row) in &more {
-                let key = tables::version::decode_key(k)?;
-                v.push(NodeRecord {
-                    seq: key.seq,
-                    op: key.op,
-                    row: row.clone(),
-                });
+    Ok(Page {
+        nodes,
+        after: last.filter(|_| more),
+    })
+}
+
+fn policy_digest(r: &Retention) -> Result<Vec<u8>, StoreError> {
+    let bytes = serde_json::to_vec(r).map_err(|e| StoreError::Backend(e.to_string()))?;
+    Ok(blake3::hash(&bytes).as_bytes().to_vec())
+}
+
+/// The inputs of a pass other than the version records. Unchanged from the first page to
+/// the last, they prove that no record was added behind the cursor and that every node
+/// was measured by the same policy.
+struct Inputs {
+    space: SpaceRow,
+    policy: Retention,
+    digest: Vec<u8>,
+    seq: u64,
+}
+
+impl Inputs {
+    /// `None` when the space is gone or closed.
+    fn read(
+        state: &AppState,
+        tx: &mut (impl ReadTx + ?Sized),
+        id: &[u8; 16],
+        now: Ms,
+    ) -> Result<Option<Inputs>, StoreError> {
+        let Some(space) = tables::space::T
+            .get(tx, &tables::space::key(id))?
+            .filter(|s| s.status == "active")
+        else {
+            return Ok(None);
+        };
+        let policy = space_retention(state, tx, &space, now)?;
+        // Every commit advances the head in the transaction adding its versions.
+        let seq = tables::space_head::T
+            .get(tx, &tables::space_head::key(id))?
+            .map_or(0, |h| h.seq);
+        Ok(Some(Inputs {
+            digest: policy_digest(&policy)?,
+            space,
+            policy,
+            seq,
+        }))
+    }
+
+    fn start(&self, now: Ms) -> RetentionCursorRow {
+        RetentionCursorRow {
+            after: Vec::new(),
+            pass_started_ms: now,
+            seq: Some(self.seq),
+            policy: self.digest.clone(),
+            next_ms: None,
+        }
+    }
+}
+
+/// A pass over one space (S-9.6.4), held by the worker between transactions.
+#[derive(Clone, Debug)]
+pub struct Pass {
+    task: wake::Task,
+    space: [u8; 16],
+    /// Progress so far. `None` before the first page.
+    cursor: Option<RetentionCursorRow>,
+}
+
+/// What to do after one page.
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// The page has records to remove, see [`Pass::prune`].
+    Prune(Pass),
+    /// Nothing to remove up to here.
+    Continue(Pass),
+    /// Every page was evaluated, see [`Pass::finish`].
+    Finish(Pass),
+    /// The pass is over, or belongs to another process now.
+    Done,
+}
+
+impl Pass {
+    pub(crate) fn new(task: wake::Task) -> Result<Pass, StoreError> {
+        let space =
+            task.row.as_slice().try_into().map_err(|_| {
+                StoreError::corrupt(crate::store::Table::Due, "expected a space id")
+            })?;
+        Ok(Pass {
+            task,
+            space,
+            cursor: None,
+        })
+    }
+
+    /// Continue the given progress, or that of an interrupted pass, if it still applies.
+    fn resume(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        inputs: &Inputs,
+        now: Ms,
+    ) -> Result<RetentionCursorRow, StoreError> {
+        let cursor = match &self.cursor {
+            Some(c) => Some(c.clone()),
+            None => {
+                tables::retention_cursor::T.get(tx, &tables::retention_cursor::key(&self.space))?
             }
-            match more.last() {
-                Some((k, _)) => {
-                    after = k.clone();
-                    last_key = Some(k.clone());
-                }
-                None => break,
+        };
+        Ok(cursor
+            .filter(|c| c.seq.is_some() && c.policy == inputs.digest)
+            .unwrap_or_else(|| inputs.start(now)))
+    }
+
+    fn at(self, cursor: RetentionCursorRow) -> Pass {
+        Pass {
+            cursor: Some(cursor),
+            ..self
+        }
+    }
+
+    /// Evaluates the next page without changing anything. Most visits find nothing to
+    /// remove, and then need a single write at the end.
+    pub fn inspect(
+        self,
+        state: &AppState,
+        tx: &mut (impl ReadTx + ?Sized),
+        now: Ms,
+    ) -> Result<Step, StoreError> {
+        if !self.task.current(tx)? {
+            return Ok(Step::Done);
+        }
+        let Some(inputs) = Inputs::read(state, tx, &self.space, now)? else {
+            return Ok(Step::Finish(self));
+        };
+        let mut cursor = self.resume(tx, &inputs, now)?;
+        let page = read_page(tx, &self.space, &cursor.after)?;
+        for (_, records) in &page.nodes {
+            if !evaluate_node(records, &inputs.policy, now).is_empty() {
+                return Ok(Step::Prune(self.at(cursor)));
             }
-            if more.len() < RETENTION_PAGE {
-                break;
+            let next = next_removal(records, &inputs.policy, now);
+            cursor.next_ms = cursor.next_ms.into_iter().chain(next).min();
+        }
+        Ok(match page.after {
+            Some(after) => {
+                cursor.after = after;
+                Step::Continue(self.at(cursor))
             }
+            None => Step::Finish(self.at(cursor)),
+        })
+    }
+
+    /// Evaluates the same page again and removes what it selects, all in one
+    /// transaction. Returns the number removed.
+    pub fn prune(
+        self,
+        state: &AppState,
+        tx: &mut (impl WriteTx + ?Sized),
+        now: Ms,
+    ) -> Result<(u64, Step), StoreError> {
+        if !self.task.current(tx)? {
+            return Ok((0, Step::Done));
+        }
+        let Some(inputs) = Inputs::read(state, tx, &self.space, now)? else {
+            return Ok((0, Step::Finish(self)));
+        };
+        let mut cursor = self.resume(tx, &inputs, now)?;
+        let page = read_page(tx, &self.space, &cursor.after)?;
+        let mut removed = 0;
+        for (node, mut records) in page.nodes {
+            // Ascending, see `evaluate_node`.
+            for i in evaluate_node(&records, &inputs.policy, now)
+                .into_iter()
+                .rev()
+            {
+                let rec = records.remove(i);
+                remove_record(tx, &inputs.space.owner, &self.space, &node, &rec, now)?;
+                removed += 1;
+            }
+            let next = next_removal(&records, &inputs.policy, now);
+            cursor.next_ms = cursor.next_ms.into_iter().chain(next).min();
+        }
+        let Some(after) = page.after else {
+            self.at(cursor).finish(state, tx, now)?;
+            return Ok((removed, Step::Done));
+        };
+        cursor.after = after;
+        let pass = self.at(cursor);
+        pass.save(tx)?;
+        Ok((removed, Step::Continue(pass)))
+    }
+
+    /// Lets another process continue from here.
+    pub fn save(&self, tx: &mut (impl WriteTx + ?Sized)) -> Result<(), StoreError> {
+        match &self.cursor {
+            Some(c) if self.task.current(tx)? => {
+                tables::retention_cursor::T.put(tx, &tables::retention_cursor::key(&self.space), c)
+            }
+            _ => Ok(()),
         }
     }
-    let mut removed = 0u64;
-    for (nt, recs) in &nodes {
-        for &i in &evaluate_node(recs, &policy, now) {
-            remove_record(tx, &space.owner, space_id, nt, &recs[i], now)?;
-            removed += 1;
+
+    /// Schedules the next visit, or none. A commit or policy change during the pass may
+    /// concern pages it had already read. Visit those again in the next run.
+    pub fn finish(
+        &self,
+        state: &AppState,
+        tx: &mut (impl WriteTx + ?Sized),
+        now: Ms,
+    ) -> Result<(), StoreError> {
+        if !self.task.current(tx)? {
+            return Ok(());
         }
+        let next = match (Inputs::read(state, tx, &self.space, now)?, &self.cursor) {
+            (None, _) => None,
+            (Some(i), Some(c)) if c.seq == Some(i.seq) && c.policy == i.digest => c.next_ms,
+            _ => Some(now),
+        };
+        tables::retention_cursor::T.delete(tx, &tables::retention_cursor::key(&self.space))?;
+        wake::settle(tx, Queue::Retention, &self.space, next)
     }
-    match (full, last_key) {
-        (true, Some(lk)) => {
-            let started = cursor.map_or(now, |c| c.pass_started_ms);
-            tables::retention_cursor::T.put(
-                tx,
-                &ck,
-                &RetentionCursorRow {
-                    after: lk,
-                    pass_started_ms: started,
-                },
-            )?;
-            Ok(RetentionPage {
-                removed,
-                wrapped: false,
-            })
-        }
-        _ => {
-            tables::retention_cursor::T.delete(tx, &ck)?;
-            Ok(RetentionPage {
-                removed,
-                wrapped: true,
-            })
-        }
+}
+
+/// When the space needs its next visit, according to its first page. Larger spaces with
+/// anything prunable are always worth a full pass.
+pub fn next_visit(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    space: &[u8; 16],
+    now: Ms,
+) -> Result<Option<Ms>, StoreError> {
+    let Some(inputs) = Inputs::read(state, tx, space, now)? else {
+        return Ok(None);
+    };
+    let page = read_page(tx, space, &[])?;
+    if page.after.is_some() {
+        return Ok(Some(now));
     }
+    let mut next = None;
+    for (_, records) in &page.nodes {
+        if !evaluate_node(records, &inputs.policy, now).is_empty() {
+            return Ok(Some(now));
+        }
+        next = next
+            .into_iter()
+            .chain(next_removal(records, &inputs.policy, now))
+            .min();
+    }
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -537,6 +807,77 @@ mod tests {
         assert!(evaluate_node(&recs, &big, 0).is_empty());
         assert!(evaluate_node(&[], &big, T0).is_empty());
         assert_eq!(phase_of(-5, &[]), None);
+    }
+
+    /// `next_removal` is the first time `evaluate_node` selects anything, for random
+    /// histories and policies including empty, repeated and unbounded phases.
+    #[test]
+    fn next_removal_matches_the_evaluation() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let hour = DAY / 24;
+        let (mut waited, mut never) = (0, 0);
+        for case in 0..4_000 {
+            let mut rules: Vec<_> = (0..random(4))
+                .map(|_| VersionRule {
+                    keep: [Keep::All, Keep::Daily, Keep::Monthly][random(3) as usize],
+                    for_days: Some(random(12) as u32),
+                })
+                .collect();
+            if random(2) == 0 {
+                rules.push(VersionRule {
+                    keep: [Keep::All, Keep::Daily, Keep::Monthly][random(3) as usize],
+                    for_days: None,
+                });
+            }
+            let policy = if random(12) == 0 {
+                versions_none()
+            } else {
+                Retention {
+                    versions: RetentionVersions::Rules(rules),
+                    trash_days: random(20) as u32,
+                }
+            };
+            let kinds = ["version", "tombstone", "moved"];
+            let n = random(7);
+            let mut records: Vec<_> = (1..=n)
+                .map(|seq| {
+                    let at = T0 - T0 % hour + random(24 * 15) as Ms * hour;
+                    let kind = kinds[random(3) as usize];
+                    rec(seq, kind, at, seq < n && random(5) > 0)
+                })
+                .collect();
+            let mut now = T0 + random(24 * 20) as Ms * hour;
+            for _ in 0..12 {
+                for i in evaluate_node(&records, &policy, now).into_iter().rev() {
+                    records.remove(i);
+                }
+                assert!(evaluate_node(&records, &policy, now).is_empty());
+                let end = now + 90 * DAY;
+                let expected = (now / hour + 1..=end / hour)
+                    .map(|h| h * hour)
+                    .find(|&t| !evaluate_node(&records, &policy, t).is_empty());
+                let next = next_removal(&records, &policy, now);
+                assert_eq!(
+                    next.filter(|&t| t <= end),
+                    expected,
+                    "{case}: {policy:?} {records:?}"
+                );
+                match next {
+                    Some(t) => (now, waited) = (t, waited + 1),
+                    None => {
+                        never += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(waited > 1_000 && never > 1_000, "{waited} {never}");
     }
 
     #[test]

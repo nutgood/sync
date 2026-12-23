@@ -72,6 +72,8 @@ fn update_access(
                 return Err(bad("Unknown plan."));
             }
             row.plan.clone_from(name);
+            // The new plan may keep fewer versions of existing files.
+            fsync_server::domain::retention::plan_changed(tx, &id, now)?;
             ("Changed plan", name.clone())
         }
         Change::Suspend | Change::EndSessions => {

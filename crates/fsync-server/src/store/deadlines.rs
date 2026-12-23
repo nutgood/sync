@@ -9,6 +9,8 @@ use crate::Ms;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
+pub(crate) mod wake;
+
 pub(crate) const PAGE: usize = 512;
 const IMPORT: usize = 24;
 const WRITE: usize = 12;
@@ -104,10 +106,24 @@ where
 
 /// Markers start with zero. Every table id is nonzero.
 pub async fn page(db: &Arc<dyn MetaStore>, table: Table, now: Ms) -> Result<Vec<Due>, StoreError> {
+    page_after(db, table, now, None).await
+}
+
+/// The page following index entry `after`, for passes which leave failed or
+/// renewed entries behind instead of draining from the front.
+async fn page_after(
+    db: &Arc<dyn MetaStore>,
+    table: Table,
+    now: Ms,
+    after: Option<Vec<u8>>,
+) -> Result<Vec<Due>, StoreError> {
     run_read(db.clone(), move |tx| {
         let start = [table.id()];
         let end = key(table, &[], now.saturating_add(1));
-        let range = KeyRange::between(&start, &end);
+        let mut range = KeyRange::between(&start, &end);
+        if let Some(k) = &after {
+            range = range.with_start(std::ops::Bound::Excluded(k));
+        }
         let mut out = Vec::new();
         for (index, _) in tx.scan(Table::Due, range, PAGE, Dir::Asc)? {
             let mut reader = KeyReader::new(Table::Due, &index[1..]);

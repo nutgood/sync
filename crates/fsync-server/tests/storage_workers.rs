@@ -16,9 +16,8 @@ use fsync_server::BlobKey;
 use fsync_server::domain::manifests::unref_manifest;
 use fsync_server::domain::quota::{BatchQuota, batch_quota, record_batch_quota};
 use fsync_server::domain::retention::prune_node_versions_none;
-use fsync_server::store::tables::{
-    self, CheckpointRow, Empty, LogRow, PositionRow, VersionIdRow, VersionRow,
-};
+use fsync_server::domain::truncation;
+use fsync_server::store::tables::{self, CheckpointRow, Empty, LogRow, VersionIdRow, VersionRow};
 use fsync_server::testing::TestOptions;
 use serde_json::json;
 use storage_util::*;
@@ -207,7 +206,9 @@ type Rec = (u64, &'static str, Option<[u8; 32]>, i64, bool);
 
 /// Writes version records like the commit path (S-9.2 step 12) and references manifests.
 async fn seed_versions(h: &H, owner: [u8; 32], space: [u8; 16], node: [u8; 32], recs: Vec<Rec>) {
+    let now = h.now_ms();
     w(h, move |tx| {
+        fsync_server::domain::retention::touch(tx, &space, now)?;
         for (seq, kind, m, at, superseded) in &recs {
             let vid = [*seq as u8; 32];
             tables::version::T.put(
@@ -471,6 +472,7 @@ async fn checkpoint(h: &H, l: &LogSpace, n: u32, seq: u64, m: [u8; 32]) {
             },
         )?;
         fsync_server::domain::manifests::ref_manifest(tx, &o, &s, &m)?;
+        truncation::touch(tx, &s, now)?;
         Ok(())
     })
     .await;
@@ -479,16 +481,7 @@ async fn checkpoint(h: &H, l: &LogSpace, n: u32, seq: u64, m: [u8; 32]) {
 async fn position(h: &H, l: &LogSpace, device: [u8; 16], seq: u64) {
     let (o, s, now) = (l.owner, l.space, h.now_ms());
     w(h, move |tx| {
-        tables::position::T.put(
-            tx,
-            &tables::position::key(&s, &device),
-            &PositionRow {
-                account_id: o,
-                seq,
-                at_ms: now,
-            },
-        )?;
-        Ok(())
+        Ok(truncation::record_position(tx, &s, &o, &device, seq, now)?)
     })
     .await;
 }
@@ -574,8 +567,11 @@ async fn truncation_objection_and_device_floor_spec_6_7() {
         10,
         "objection blocks truncation"
     );
+    // No request withdraws an objection. Schedule the space as a new checkpoint would.
+    let now = h.now_ms();
     w(&h, move |tx| {
         tables::objection::T.delete(tx, &tables::objection::key(&sp_, 4, 9, &o))?;
+        truncation::touch(tx, &sp_, now)?;
         Ok(())
     })
     .await;
