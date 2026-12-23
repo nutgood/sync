@@ -741,7 +741,11 @@ pub fn register_edges_tx(
         tables::medge_set::T.add(tx, &tables::medge_set::key(owner, manifest, c), 1)?;
         tables::medge_rev::T.add(tx, &tables::medge_rev::key(owner, c, manifest), 1)?;
         chunk_ref_add(tx, owner, c, 1, now)?;
-        put_space_chunk(tx, space, c)?;
+        // Staging wrote both reachability indexes atomically. Avoid
+        // rewriting the reverse index for every chunk in a large file.
+        if !tables::space_chunk::T.exists(tx, &tables::space_chunk::key(space, c))? {
+            put_space_chunk(tx, space, c)?;
+        }
     }
     // 5. Progress.
     st.received += len;

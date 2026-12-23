@@ -681,13 +681,17 @@ impl Conn {
         let caller = self.caller();
         // LIVE is best effort. Check authority against the same snapshot
         // that queues the frame, even before a removal reaches this node.
-        let result = run_write(self.st.meta.clone(), move |tx| {
-            let now = st.now_ms();
-            caller.ctx()?.require_current(&st, tx, now)?;
-            authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
-            st.coordination.send_live(tx, space, from, &frame)?;
-            Ok::<_, ApiError>(())
-        })
+        let result = crate::store::run_write_retries(
+            self.st.meta.clone(),
+            move |tx| {
+                let now = st.now_ms();
+                caller.ctx()?.require_current(&st, tx, now)?;
+                authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
+                st.coordination.send_live(tx, space, from, &frame)?;
+                Ok::<_, ApiError>(())
+            },
+            0,
+        )
         .await;
         if let Err(e) = result
             && matches!(

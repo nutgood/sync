@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use keys::{K, KeyReader};
-pub use postgres::{DatabaseConfig, PostgresStore};
+pub use postgres::{DatabaseConfig, PostgresStore, WriteRetry};
 pub use sqlite::{SqliteOptions, SqliteStore};
 
 /// Kind of a table (server.md S-3.2).
@@ -402,8 +402,12 @@ pub trait MetaStore: Send + Sync + 'static {
     /// more than once (after rolling back) when the backend reports Conflict; returns
     /// Conflict to the caller only when its own retry budget is exhausted.
     fn write(&self, f: &mut WriteFn<'_>) -> Result<(), StoreError>;
-    /// Repeated conflicts may use a more conservative admission policy.
-    fn write_attempt(&self, _attempt: u32, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
+    /// A retried callback may queue on a specific conflicting lock.
+    fn write_attempt(
+        &self,
+        _retry: &mut WriteRetry,
+        f: &mut WriteFn<'_>,
+    ) -> Result<(), StoreError> {
         self.write(f)
     }
 }
@@ -602,14 +606,31 @@ where
     E: From<StoreError> + Send + 'static,
     F: FnMut(&mut dyn WriteTx) -> Result<T, E> + Send + 'static,
 {
+    run_write_retries(store, f, WRITE_RETRIES).await
+}
+
+/// Best-effort traffic can opt out of retries, even during contention.
+pub(crate) async fn run_write_retries<T, E, F>(
+    store: Arc<dyn MetaStore>,
+    f: F,
+    retries: u32,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<StoreError> + Send + 'static,
+    F: FnMut(&mut dyn WriteTx) -> Result<T, E> + Send + 'static,
+{
     let mut f = f;
     let mut attempt: u32 = 0;
+    let mut retry = WriteRetry::default();
     loop {
         let st = Arc::clone(&store);
+        let turn = retry.enter().await;
         let res = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             let mut slot_err: Option<E> = None;
             let mut slot_ok: Option<T> = None;
-            let r = st.write_attempt(attempt, &mut |tx| {
+            let r = st.write_attempt(&mut retry, &mut |tx| {
                 slot_err = None;
                 slot_ok = None;
                 let mut spy = ConflictSpy {
@@ -636,16 +657,17 @@ where
                 Err(StoreError::Conflict) => WriteOutcome::Conflict,
                 r => WriteOutcome::Done(finish(r, slot_ok, slot_err)),
             };
-            (f, out)
+            (f, out, retry)
         })
         .await;
         match res {
-            Ok((_, WriteOutcome::Done(r))) => return r,
-            Ok((back, WriteOutcome::Conflict)) => {
-                if attempt >= WRITE_RETRIES {
+            Ok((_, WriteOutcome::Done(r), _)) => return r,
+            Ok((back, WriteOutcome::Conflict, plan)) => {
+                if attempt >= retries {
                     return Err(E::from(StoreError::Conflict));
                 }
                 f = back;
+                retry = plan;
                 tokio::time::sleep(write_backoff(attempt)).await;
                 attempt += 1;
             }

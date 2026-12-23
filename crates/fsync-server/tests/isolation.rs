@@ -1,0 +1,265 @@
+//! Real PostgreSQL transaction latency under unrelated writes. See docs/scale.md.
+//! Uses the same domain functions as the API. No object traffic or HTTP.
+use fsync_proto::{
+    api::EdgesRequest,
+    ids::{ChunkId, edges_hash},
+};
+use fsync_server::{
+    domain::manifests::{StageCtx, register_edges_tx, stage_chunk},
+    store::{
+        DatabaseConfig, MetaStore, PostgresStore, StoreError, run_read, run_write,
+        tables::{self, *},
+    },
+};
+use serde_json::json;
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+type Db = Arc<dyn MetaStore>;
+
+fn id() -> [u8; 32] {
+    fsync_crypto::rng::random32().unwrap()
+}
+
+fn open() -> Db {
+    Arc::new(
+        PostgresStore::open(&DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .expect("supply a disposable database")
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+}
+
+#[derive(Default)]
+struct Stats {
+    attempts: AtomicUsize,
+    committed: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+/// Use the real reservation and staging transactions for the hot owner.
+async fn reservations(db: Db, owner: [u8; 32], space: [u8; 16]) -> Vec<StageCtx> {
+    run_write(db, move |tx| {
+        let mut contexts = Vec::new();
+        for _ in 0..32 {
+            let rid = hex::encode(id());
+            reservation::T.put(
+                tx,
+                &reservation::key(&rid),
+                &ReservationRow {
+                    space_id: space,
+                    owner,
+                    writer: owner,
+                    namespace: "test".into(),
+                    bytes: 1 << 25,
+                    consumed: 0,
+                    expires_ms: i64::MAX,
+                },
+            )?;
+            contexts.push(StageCtx {
+                reservation_id: rid,
+                space_id: space,
+                writer: owner,
+            });
+        }
+        acct_reserved::T.add(tx, &acct_reserved::key(&owner), 1 << 30)?;
+        ns_reserved::T.add(tx, &ns_reserved::key(&owner, "test"), 1 << 30)?;
+        writer_reserved::T.add(tx, &writer_reserved::key(&space, &owner), 1 << 30)?;
+        Ok::<_, StoreError>(contexts)
+    })
+    .await
+    .unwrap()
+}
+
+async fn hot_owner(db: Db, stats: Arc<Stats>, contexts: Vec<StageCtx>) {
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut jobs = Vec::new();
+    for ctx in contexts {
+        let db = db.clone();
+        let stats = stats.clone();
+        jobs.push(tokio::spawn(async move {
+            while Instant::now() < until {
+                let ctx = ctx.clone();
+                let key = id();
+                let s = stats.clone();
+                let result = run_write(db.clone(), move |tx| {
+                    s.attempts.fetch_add(1, Ordering::Relaxed);
+                    stage_chunk(tx, &ctx, &key, 1024, 1_000_000)
+                })
+                .await;
+                match result {
+                    Ok(true) => {
+                        stats.committed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(false) => panic!("new chunk was unexpectedly deduplicated"),
+                    Err(_) => {
+                        stats.failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+    for job in jobs {
+        job.await.unwrap();
+    }
+}
+
+async fn seed(db: Db, owner: [u8; 32], space: [u8; 16], chunks: Vec<ChunkId>) {
+    run_write(db, move |tx| {
+        for (i, key) in chunks.iter().enumerate() {
+            let ms = 1_000_000 + i as i64;
+            let row = OwnerChunkRow {
+                size: 1,
+                space_id: space,
+                namespace: "test".into(),
+                writer: owner,
+                staged_ms: ms,
+                del_ms: None,
+            };
+            owner_chunk::T.put(tx, &owner_chunk::key(&owner, &key.0), &row)?;
+            space_chunk::T.put(tx, &space_chunk::key(&space, &key.0), &tables::Empty {})?;
+            owner_chunk_staged::T.put(
+                tx,
+                &owner_chunk_staged::key(ms, &owner, &key.0),
+                &tables::Empty {},
+            )?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+}
+
+async fn manifest(
+    db: Db,
+    stats: Arc<Stats>,
+    owner: [u8; 32],
+    space: [u8; 16],
+    chunks: Vec<ChunkId>,
+) {
+    let manifest = id();
+    let request = EdgesRequest {
+        offset: 0,
+        r#final: false,
+        edges_hash: Some(edges_hash(&chunks)),
+        chunk_ids: chunks,
+    };
+    let counter = stats.clone();
+    let result = run_write(db, move |tx| {
+        counter.attempts.fetch_add(1, Ordering::Relaxed);
+        register_edges_tx(tx, &owner, &space, &manifest, &request, &owner, 2_000_000)
+    })
+    .await;
+    match result {
+        Ok(Ok(state)) => {
+            assert_eq!(state.received, 5000);
+            stats.committed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Err(_)) | Err(_) => {
+            stats.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Keep independent owners writing to a second API pool during both tests.
+async fn probes(other: Db, done: Arc<AtomicBool>) -> Vec<u64> {
+    let owner = id();
+    let mut samples = Vec::new();
+    while !done.load(Ordering::Acquire) {
+        let now = Instant::now();
+        run_write(other.clone(), move |tx| {
+            let key = ns_used::key(&owner, "probe");
+            let _ = ns_used::T.get(tx, &key)?;
+            ns_used::T.add(tx, &key, 1)
+        })
+        .await
+        .unwrap();
+        samples.push(now.elapsed().as_micros() as u64);
+    }
+    samples
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a disposable PostgreSQL database and fresh JSONL output"]
+async fn tenant_isolation() {
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(std::env::var_os("FSYNC_BENCH_OUTPUT").expect("supply a new output path"))
+        .unwrap();
+    let limit: f64 = std::env::var("FSYNC_BENCH_STALL_MS")
+        .unwrap_or_else(|_| "1000".into())
+        .parse()
+        .unwrap();
+    let (db, other) = tokio::task::spawn_blocking(|| (open(), open()))
+        .await
+        .unwrap();
+    for workload in ["hot_owner", "manifest"] {
+        let owner = id();
+        let space = id()[..16].try_into().unwrap();
+        let chunks = (0..5000).map(|_| ChunkId(id())).collect::<Vec<_>>();
+        let contexts = if workload == "hot_owner" {
+            reservations(db.clone(), owner, space).await
+        } else {
+            seed(db.clone(), owner, space, chunks.clone()).await;
+            Vec::new()
+        };
+        let stats = Arc::new(Stats::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let jobs = (0..4)
+            .map(|_| tokio::spawn(probes(other.clone(), done.clone())))
+            .collect::<Vec<_>>();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let start = Instant::now();
+        if workload == "hot_owner" {
+            hot_owner(db.clone(), stats.clone(), contexts).await;
+        } else {
+            manifest(db.clone(), stats.clone(), owner, space, chunks).await;
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        done.store(true, Ordering::Release);
+        let mut times = Vec::new();
+        for job in jobs {
+            times.extend(job.await.unwrap());
+        }
+        times.sort_unstable();
+        let ms = |p: usize| times[((times.len() - 1) * p).div_ceil(100)] as f64 / 1000.;
+        let committed = stats.committed.load(Ordering::Relaxed);
+        let failures = stats.failures.load(Ordering::Relaxed);
+        if workload == "hot_owner" {
+            let used = run_read(other.clone(), move |tx| {
+                ns_used::T.get(tx, &ns_used::key(&owner, "test"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(used, committed as i64 * 1024);
+        }
+        let result = json!({
+            "work":workload, "seconds":elapsed, "attempts":stats.attempts.load(Ordering::Relaxed),
+            "committed":committed, "failed":failures, "other_writes":times.len(),
+            "median_ms":ms(50), "p95_ms":ms(95), "p99_ms":ms(99), "worst_ms":ms(100),
+        });
+        println!("{result}");
+        writeln!(output, "{result}").unwrap();
+        if limit > 0. {
+            assert_eq!(failures, 0);
+            assert!(
+                committed > 0 && ms(99) < limit / 2. && ms(100) < limit,
+                "{result}"
+            );
+        }
+    }
+}

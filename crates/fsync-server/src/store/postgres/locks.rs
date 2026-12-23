@@ -17,19 +17,63 @@
 //!
 //! Thus conflicting transactions serialize in commit order. A read-only
 //! callback takes one MVCC snapshot and can be ordered at that snapshot.
-//! A common gate bounds lock memory on bulk operations and gives a repeatedly
-//! conflicting transaction a queued, exclusive turn. All writers of the
-//! logical tables must use this protocol, including maintenance and imports.
+//! A conflict identifies the precise lock to queue on before the next
+//! attempt. Only these predeclared locks can block, in ascending order.
+//! All locks discovered inside the callback are nonblocking. Bulk operations
+//! escalate only within the affected logical table. All writers must follow
+//! the protocol, including maintenance and imports.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{KeyRange, Query, Result, StoreError, Table, Transaction};
 
 // One-bigint locks occupy a separate namespace from the two-int session
 // locks. Use a stable encoding across processes and software upgrades.
-const ROOT: i64 = 0x5359_0000_0000_0000;
+const NAMESPACE: i64 = 0x5359_0000_0000_0000;
 const MAX_PREFIXES: usize = 64;
+const PER_TABLE: usize = 32;
+
+/// Hints carried across retries of exactly one callback. Only failed
+/// lock acquisitions add a hint. Never reuse them for another request.
+#[derive(Default)]
+pub struct WriteRetry {
+    needed: BTreeMap<i64, bool>,
+    local: Option<Arc<Mutex<()>>>,
+}
+
+impl WriteRetry {
+    pub(in crate::store) async fn enter(&self) -> Option<OwnedMutexGuard<()>> {
+        match &self.local {
+            Some(lock) => Some(lock.clone().lock_owned().await),
+            None => None,
+        }
+    }
+}
+
+/// Queue contending requests before checkout so a single owner cannot
+/// consume every connection waiting for the same database lock. Collisions
+/// affect only requests already retrying, never the uncontended path.
+pub(super) struct Queues(Vec<Arc<Mutex<()>>>);
+
+impl Queues {
+    pub fn new() -> Self {
+        Self((0..1024).map(|_| Arc::new(Mutex::new(()))).collect())
+    }
+    pub fn record(&self, retry: &mut WriteRetry, locks: &Locks) {
+        let Some((key, write)) = locks.conflict else {
+            return;
+        };
+        // The intent lock must precede all prefix locks in this table.
+        let root = key & !0xffff_ffff_i64;
+        retry.needed.entry(root).or_insert(false);
+        *retry.needed.entry(key).or_default() |= write;
+        let index = ((key ^ (key >> 32)) as usize) % self.0.len();
+        retry.local = Some(self.0[index].clone());
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Access<'a> {
@@ -40,8 +84,8 @@ pub(super) enum Access<'a> {
 
 #[derive(Default)]
 pub(super) struct Locks {
-    exclusive: bool,
     held: HashMap<i64, bool>,
+    conflict: Option<(i64, bool)>,
 }
 
 fn prefix_len(table: Table) -> usize {
@@ -55,16 +99,27 @@ fn prefix_len(table: Table) -> usize {
         | Table::ObjectReap
         | Table::OwnerChunkStaged
         | Table::OwnerChunkDel => 24,
+        // Point-only lookups. An issuer or scope alone can span every
+        // account of a deployment. A scan still covers the whole table.
+        Table::Identity | Table::IdentityReset | Table::Idem => usize::MAX,
         _ => 8,
     }
 }
 
 fn scope(table: Table) -> i64 {
-    ROOT | i64::from(table.id()) << 32
+    NAMESPACE | i64::from(table.id()) << 32
 }
 
 fn key_lock(table: Table, key: &[u8]) -> i64 {
     let key = &key[..key.len().min(prefix_len(table))];
+    // Expiry indexes sort by time, but writers touch many timestamps
+    // for one owner. A narrow range fixes both the timestamp and owner.
+    let key = match table {
+        Table::OwnerChunkStaged | Table::OwnerChunkDel | Table::MstatePending => {
+            key.get(8..).unwrap_or(key)
+        }
+        _ => key,
+    };
     let hash = blake3::hash(key);
     // A collision only adds contention. Zero is reserved for the table.
     let slot = u32::from_be_bytes(hash.as_bytes()[..4].try_into().unwrap()).max(1);
@@ -92,70 +147,78 @@ fn range_lock(table: Table, range: KeyRange<'_>) -> Option<i64> {
 }
 
 impl Locks {
-    pub fn start(tx: &mut Transaction<'_>, exclusive: bool) -> Result<Self> {
-        let sql = if exclusive {
-            "SELECT pg_advisory_xact_lock($1)"
-        } else {
-            "SELECT pg_advisory_xact_lock_shared($1)"
-        };
-        tx.query_one(sql, &[&ROOT])?;
-        Ok(Self {
-            exclusive,
-            held: HashMap::new(),
-        })
+    pub fn start(tx: &mut Transaction<'_>, retry: &WriteRetry) -> Result<Self> {
+        let mut locks = Self::default();
+        if !retry.needed.is_empty() {
+            tx.batch_execute("SET LOCAL lock_timeout='4s'")?;
+            // At most two keys per conflict (intent and prefix). All
+            // blocking acquisitions use the same total order. An upgrade
+            // during a callback always uses a try-lock, never a wait.
+            for (&key, &write) in &retry.needed {
+                let sql = if write {
+                    "SELECT pg_advisory_xact_lock($1)"
+                } else {
+                    "SELECT pg_advisory_xact_lock_shared($1)"
+                };
+                tx.query_one(sql, &[&key])?;
+                locks.held.insert(key, write);
+            }
+        }
+        Ok(locks)
+    }
+
+    fn enough(&self, key: i64, write: bool) -> bool {
+        self.held
+            .get(&key)
+            .is_some_and(|exclusive| *exclusive || !write)
+    }
+
+    fn conflict(&mut self, key: i64, write: bool) -> Result<()> {
+        self.conflict = Some((key, write));
+        Err(StoreError::Conflict)
     }
 
     pub fn acquire(&mut self, tx: &mut Transaction<'_>, access: Access<'_>) -> Result<()> {
-        if self.exclusive {
-            return Ok(());
-        }
         let (table, slot, write) = match access {
             Access::Key(t, k, w) => (t, Some(key_lock(t, k)), w),
             Access::Range(t, r, w) => (t, range_lock(t, r), w),
-            // Append-only outbox rows and best-effort LIVE have no logical
-            // keys. Mutation and delivery still share a commit boundary.
             Access::Relay => return Ok(()),
         };
         let root = scope(table);
-        if self.held.contains_key(&root) {
+        if self.enough(root, true) {
             return Ok(());
         }
+        let slot = slot.filter(|&key| {
+            self.held.contains_key(&key)
+                || (self.held.len() < MAX_PREFIXES
+                    && (self.held.len() < PER_TABLE
+                        || self.held.keys().filter(|&&k| k >> 32 == root >> 32).count()
+                            < PER_TABLE))
+        });
         let Some(slot) = slot else {
             if !tx
                 .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&root])?
                 .get::<_, bool>(0)
             {
-                return Err(StoreError::Conflict);
+                return self.conflict(root, true);
             }
             self.held.insert(root, true);
             return Ok(());
         };
-        if self
-            .held
-            .get(&slot)
-            .is_some_and(|exclusive| *exclusive || !write)
-        {
+        if self.enough(slot, write) {
             return Ok(());
         }
-        if self.held.len() >= MAX_PREFIXES {
-            if !tx
-                .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&ROOT])?
-                .get::<_, bool>(0)
-            {
-                return Err(StoreError::Conflict);
-            }
-            self.exclusive = true;
-            return Ok(());
-        }
-        // Never wait for an upgrade or hold two locks in a blocking cycle.
         let sql = if write {
             "SELECT pg_try_advisory_xact_lock_shared($1),pg_try_advisory_xact_lock($2)"
         } else {
             "SELECT pg_try_advisory_xact_lock_shared($1),pg_try_advisory_xact_lock_shared($2)"
         };
         let row = tx.query_one(sql, &[&root, &slot])?;
-        if !row.get::<_, bool>(0) || !row.get::<_, bool>(1) {
-            return Err(StoreError::Conflict);
+        if !row.get::<_, bool>(0) {
+            return self.conflict(root, false);
+        }
+        if !row.get::<_, bool>(1) {
+            return self.conflict(slot, write);
         }
         self.held.insert(slot, write);
         Ok(())
@@ -168,7 +231,15 @@ mod tests {
 
     #[test]
     fn every_key_in_a_narrow_scan_is_covered_by_its_lock() {
-        for t in [Table::Space, Table::NsUsed, Table::Host, Table::Transient] {
+        for t in [
+            Table::Space,
+            Table::NsUsed,
+            Table::Host,
+            Table::Transient,
+            Table::OwnerChunkStaged,
+            Table::OwnerChunkDel,
+            Table::MstatePending,
+        ] {
             let mut keys = vec![Vec::new()];
             for stem in [0u8, 1, 128, 254, 255] {
                 for n in [1, prefix_len(t) - 1, prefix_len(t), prefix_len(t) + 1] {

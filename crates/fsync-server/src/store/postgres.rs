@@ -4,6 +4,7 @@
 //! the blocking pool via run_read/run_write, never from an async executor.
 mod limits;
 mod locks;
+pub use locks::WriteRetry;
 use locks::{Access, Locks};
 mod pool;
 mod relay;
@@ -230,6 +231,7 @@ impl DatabaseConfig {
 /// host identity service. Tables are segregated by their stable numeric id.
 pub struct PostgresStore {
     pool: Option<r2d2::Pool<Manager>>,
+    queues: locks::Queues,
     // Keep the dedicated listener on the pool's endpoint, even if a
     // mounted DSN is replaced before the next rolling restart.
     target: (PgConfig, MakeRustlsConnect),
@@ -339,6 +341,7 @@ impl PostgresStore {
             })?;
         let store = Self {
             pool: Some(pool),
+            queues: locks::Queues::new(),
             epoch,
             target,
         };
@@ -388,7 +391,7 @@ impl PostgresStore {
     fn execute(
         &self,
         read: bool,
-        exclusive: bool,
+        retry: &mut WriteRetry,
         f: impl FnOnce(&mut PgTx<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut conn = self.get()?;
@@ -396,7 +399,7 @@ impl PostgresStore {
         let locks = if read {
             None
         } else {
-            Some(Locks::start(&mut transaction, exclusive)?)
+            Some(Locks::start(&mut transaction, retry)?)
         };
         let mut tx = PgTx {
             locks,
@@ -408,6 +411,9 @@ impl PostgresStore {
         // Always roll back failed transactions, even if the caller returned Ok.
         if let Err(e) = tx.error.map_or(result, Err) {
             let _ = tx.transaction.rollback();
+            if let Some(locks) = tx.locks {
+                self.queues.record(retry, &locks);
+            }
             return Err(e);
         }
         tx.transaction.commit()
@@ -472,7 +478,7 @@ impl MetaStore for PostgresStore {
 
     fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
         for attempt in 0..=3 {
-            let result = self.execute(true, false, |tx| f(tx));
+            let result = self.execute(true, &mut WriteRetry::default(), |tx| f(tx));
             if !matches!(result, Err(StoreError::Conflict)) || attempt == 3 {
                 return result;
             }
@@ -482,10 +488,10 @@ impl MetaStore for PostgresStore {
         unreachable!()
     }
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
-        self.write_attempt(0, f)
+        self.write_attempt(&mut WriteRetry::default(), f)
     }
-    fn write_attempt(&self, attempt: u32, f: &mut WriteFn<'_>) -> Result<()> {
-        self.execute(false, attempt >= 4, |tx| f(tx))
+    fn write_attempt(&self, retry: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
+        self.execute(false, retry, |tx| f(tx))
     }
 }
 
