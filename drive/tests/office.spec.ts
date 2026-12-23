@@ -2,6 +2,7 @@ import { unzipSync } from "fflate";
 import { docx, odf, pptx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, field, open, pair, screenshot, sync } from "./actions";
+import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
 import type { Page } from "@playwright/test";
 
@@ -122,6 +123,27 @@ test("a removed browser can export its only local Office draft before clearing t
     await open(page,"Fieldwork.odt").click();
     await expect(page.getByText("Untitled document",{exact:true})).toBeVisible();
   } finally {await remote.close();}
+});
+
+test("document search keeps earlier hits past the text cache and counts unavailable previews",()=>{
+  const index=new PreviewIndex();
+  const items=Array.from({length:600},(_,i)=>String(i)+":v1");
+  const key=(s:string)=>s;
+  for(let n=1;n<=10;n++){
+    const {batch,remaining}=index.page("inlet",items,key,n*64);
+    expect(batch.length).toBe(n===10?24:64);
+    expect(remaining).toBe(Math.max(0,600-n*64));
+    for(const id of batch) index.record(id,id==="2:v1"?undefined:id==="0:v1"||id==="599:v1"?"Inlet":"Other");
+  }
+  const finished=index.page("inlet",items,key,640);
+  expect(finished.searched).toBe(599);
+  expect(finished.batch).toEqual([]);
+  expect([...finished.hits]).toEqual(["0:v1","599:v1"]);
+  items[0]="0:v2";
+  const changed=index.page("inlet",items,key,640);
+  expect(changed.batch).toEqual(["0:v2"]);
+  expect([...changed.hits]).toEqual(["599:v1"]);
+  expect(index.page("seals",items,key,64).hits.size).toBe(0);
 });
 
 test("encrypted previews can be searched on a second device and follow replacement versions",async({page,browser,drive})=>{
