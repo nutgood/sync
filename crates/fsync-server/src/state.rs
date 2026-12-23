@@ -38,6 +38,7 @@ pub struct AppInner {
     /// The bundled dev issuer (S-13.1), when enabled.
     pub dev_issuer: Option<Arc<DevIssuer>>,
     pub hub: Hub,
+    pub(crate) coordination: crate::cluster::Coordination,
     pub rate: RateLimiter,
     pub idem: IdemLocks,
     pub chunk_locks: ChunkLocks,

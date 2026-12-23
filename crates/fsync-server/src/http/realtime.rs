@@ -23,7 +23,6 @@ use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUp
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use fsync_crypto::secret::SessionKey;
 use fsync_proto::ErrorCode;
 use fsync_proto::api::KeyringAppendResponse;
 use fsync_proto::codec::Encode;
@@ -188,12 +187,27 @@ struct Pending {
 }
 
 async fn run(st: AppState, socket: WebSocket) {
+    let mut restarts = st.coordination.restarts();
+    if !st.serving() {
+        return;
+    }
     let (sink, mut stream) = socket.split();
     let (out_tx, out_rx) = mpsc::channel::<Out>(OUT_QUEUE);
     let w = tokio::spawn(writer(sink, out_rx));
     if let Some((lookup, _)) = handshake(&st, &mut stream, &out_tx).await {
         let mut c = Conn::new(st, lookup, out_tx.clone());
-        c.main_loop(&mut stream).await;
+        // Register before re-reading so a concurrent logout either invalidates
+        // the read or reaches the registered connection. Cover the gap between
+        // HELLO and PROVE as well as a dropped cluster lease.
+        if let Some(Flow::Close(code, reason)) = c.validate_session().await {
+            c.close(code, reason).await;
+        } else {
+            tokio::select! {
+                biased;
+                _ = restarts.changed() => c.close(close::GOING_AWAY, "server restarting").await,
+                _ = c.main_loop(&mut stream) => {}
+            }
+        }
     }
     drop(out_tx);
     let _ = w.await;
@@ -328,7 +342,6 @@ impl Drop for Sub {
 struct Conn {
     st: AppState,
     session: SessionCtx,
-    key: SessionKey,
     handle: ConnHandle,
     out: mpsc::Sender<Out>,
     subs: HashMap<[u8; 16], Sub>,
@@ -363,7 +376,6 @@ impl Conn {
         Conn {
             st,
             session: lookup.ctx,
-            key: lookup.key,
             handle,
             out,
             subs: HashMap::new(),
@@ -410,6 +422,16 @@ impl Conn {
             let _ =
                 tokio::time::timeout(SEND_TIMEOUT, self.out.send(Out::Close(code, reason))).await;
             self.closed = true;
+        }
+    }
+
+    async fn validate_session(&self) -> Option<Flow> {
+        match lookup_session(&self.st, self.session.token_hash).await {
+            Ok(_) => None,
+            Err(e) if *e.code() == ErrorCode::Unauthorized => {
+                Some(Flow::Close(close::UNAUTHORIZED, "session ended"))
+            }
+            Err(_) => Some(Flow::Close(close::GOING_AWAY, "session unavailable")),
         }
     }
 
@@ -714,8 +736,9 @@ impl Conn {
         }
         self.handle.set_session(p.lookup.ctx.token_hash);
         self.session = p.lookup.ctx;
-        self.key = p.lookup.key;
-        let _ = &self.key;
+        if let Some(flow) = self.validate_session().await {
+            return flow;
+        }
         self.send(encode(
             id,
             Frame::Welcome(Welcome {

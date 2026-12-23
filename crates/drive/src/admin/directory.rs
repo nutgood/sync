@@ -464,7 +464,7 @@ pub(super) async fn summary(State(admin): State<Service>, Query(filter): Query<F
         "host":{"apps":admin.apps,"requireNfs":cfg.require_nfs,"objects":objects,"login":admin.login,"adminLogin":{"key":admin.key.is_some(),"oidc":admin.oidc.as_ref().map(sso::Policy::details)},"origin":cfg.public_url,"backend":if cfg.database.enabled(){"PostgreSQL"}else{"SQLite"},
             "pool":cfg.database.enabled().then_some(cfg.database.pool_size),"version":env!("CARGO_PKG_VERSION"),
             "connections":admin.state.hub.connection_count(),"started":admin.started,
-            "workers":cfg.workers.enabled,"plans":plans,"defaultQuota":cfg.plans.default_plan().and_then(|p|p.quota_bytes()),
+            "workers":cfg.workers.enabled,"cluster":cfg.cluster,"workerLeader":admin.state.worker_leader(),"plans":plans,"defaultQuota":cfg.plans.default_plan().and_then(|p|p.quota_bytes()),
             "sessionSeconds":cfg.session.ttl_secs,"proxy":cfg.rate_limit.trust_forwarded_for}
     })))
 }

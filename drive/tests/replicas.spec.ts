@@ -54,11 +54,30 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
       expect((await summary(session)).status()).toBe(401);
     });
 
-    await test.step("a key session is shared and logout is immediate", async () => {
+    await test.step("one server runs maintenance and the other takes over on shutdown", async () => {
       replicas.target = 1;
       const response = await request.post(admin + "/login", { headers: auth(replicas.key) });
       expect(response.status()).toBe(200);
       const { session } = await response.json();
+      const isLeader = async (i: number) => {
+        replicas.target = i;
+        const result = await summary(session);
+        expect(result.status()).toBe(200);
+        const { host } = await result.json();
+        expect(host.cluster).toBe(true);
+        return host.workerLeader as boolean;
+      };
+      const roles = async () => [await isLeader(0), await isLeader(1)];
+      await expect.poll(roles).toContain(true);
+      const initial = await roles();
+      expect(initial.filter(Boolean)).toHaveLength(1);
+      const leader = initial.indexOf(true);
+      const other = 1 - leader;
+      await replicas.stop(leader);
+      await expect.poll(() => isLeader(other), { timeout: 8000 }).toBe(true);
+      await replicas.resume(leader);
+      expect(await isLeader(leader)).toBe(false);
+      expect(await isLeader(other)).toBe(true);
       replicas.target = 0;
       expect((await summary(session)).status()).toBe(200);
       expect((await request.delete(admin + "/session", { headers: auth(session) })).status()).toBe(204);

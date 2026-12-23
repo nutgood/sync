@@ -1,4 +1,4 @@
-//! Sync single-node server (server.md).
+//! Sync server (server.md).
 //!
 //! - Storage: [`store`] (the transactional [`store::MetaStore`] of spec 3.1, keyspace
 //!   S-4, SQLite S-5), [`blob`] (spec 3.1 blob store, local files S-6), [`clock`] (S-2.1),
@@ -12,6 +12,7 @@
 
 pub mod blob;
 pub mod clock;
+mod cluster;
 pub mod config;
 pub mod ids;
 pub mod store;
@@ -162,7 +163,14 @@ impl Server {
         } else {
             None
         };
+        if cfg.cluster && (deps.meta.postgres().is_none() || !deps.blobs.shared()) {
+            return Err(StorageOpenError::Store(StoreError::Backend(
+                "cluster requires a PostgreSQL pool and shared objects".into(),
+            ))
+            .into());
+        }
         let inner = state::AppInner {
+            coordination: cluster::Coordination::new(cfg.database.enabled() && deps.blobs.shared()),
             rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),
             metering: Arc::new(nsmanifest::MeteringKeys::from_config(&cfg.metering)),
             cfg,
@@ -221,25 +229,25 @@ impl Server {
         listener: tokio::net::TcpListener,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let handles = if self.state.cfg.workers.enabled {
-            self.workers().spawn_periodic()
+        let _tasks = cluster::start(&self.state).await?;
+        let app = if self.state.coordination.required {
+            app.layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                cluster::available,
+            ))
         } else {
-            Vec::new()
+            app
         };
-        let hub = self.state.hub.clone();
-        let res = axum::serve(
+        let state = self.state.clone();
+        axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             shutdown.await;
-            hub.kill(hub::KillSelector::All);
+            state.coordination.disconnect();
         })
-        .await;
-        for h in handles {
-            h.abort();
-        }
-        res
+        .await
     }
 }
 

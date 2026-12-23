@@ -1,0 +1,221 @@
+//! Coordination for shared object stores. A dedicated PostgreSQL session
+//! both gates admission and owns the maintenance lease. File installations
+//! continue to use the host's data directory lock, without an extra client.
+//!
+//! Two-int advisory keys in this database use 65109, then 1 for migrations,
+//! 2 for the deployment mode, and 3 for periodic workers. Advisory locks
+//! expire with the database session. Never put this through a transaction
+//! pooler.
+
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{interval, sleep, timeout};
+use tokio_postgres::Client;
+
+use crate::{ApiError, AppState, Workers};
+
+const HEARTBEAT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) struct Coordination {
+    pub(crate) required: bool,
+    ready: AtomicBool,
+    leader: AtomicBool,
+    restart: watch::Sender<u64>,
+    #[cfg(test)]
+    pid: std::sync::atomic::AtomicI32,
+}
+
+impl Coordination {
+    pub(crate) fn new(required: bool) -> Self {
+        Self {
+            required,
+            ready: AtomicBool::new(!required),
+            leader: AtomicBool::new(false),
+            restart: watch::channel(0).0,
+            #[cfg(test)]
+            pid: std::sync::atomic::AtomicI32::new(0),
+        }
+    }
+
+    pub(crate) fn restarts(&self) -> watch::Receiver<u64> {
+        self.restart.subscribe()
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.ready.store(false, Ordering::Release);
+        self.leader.store(false, Ordering::Release);
+        // A subscriber may have missed a session revocation or space update.
+        // Reconnect and prove from scratch without reporting a false logout.
+        self.restart.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+impl AppState {
+    pub fn serving(&self) -> bool {
+        self.coordination.ready.load(Ordering::Acquire)
+    }
+
+    pub fn worker_leader(&self) -> bool {
+        self.coordination.leader.load(Ordering::Acquire)
+    }
+}
+
+/// Stop taking traffic during loss of the session. A live process must
+/// still answer its liveness probe while it waits for a new primary.
+pub(crate) async fn available(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if !state.serving() && req.uri().path() != "/healthz" {
+        return ApiError::unavailable().into_response();
+    }
+    next.run(req).await
+}
+
+#[derive(Default)]
+pub(crate) struct Tasks(Vec<JoinHandle<()>>);
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+fn maintenance(state: &AppState) -> Tasks {
+    if !state.cfg.workers.enabled {
+        return Tasks::default();
+    }
+    state.coordination.leader.store(true, Ordering::Release);
+    Tasks(Workers::new(state.clone()).spawn_periodic())
+}
+
+pub(crate) async fn start(state: &AppState) -> io::Result<Tasks> {
+    if !state.coordination.required {
+        return Ok(maintenance(state));
+    }
+    let (started, started_rx) = oneshot::channel();
+    let state = state.clone();
+    let tasks = Tasks(vec![tokio::spawn(supervise(state, started))]);
+    started_rx
+        .await
+        .map_err(|_| io::Error::other("coordination task stopped"))??;
+    Ok(tasks)
+}
+
+type Startup = oneshot::Sender<io::Result<()>>;
+
+async fn supervise(state: AppState, started: Startup) {
+    let mut started = Some(started);
+    let mut delay = 1;
+    loop {
+        let result = session(&state, &mut started).await;
+        if state.serving() {
+            delay = 1;
+        }
+        state.coordination.disconnect();
+        if let Some(started) = started.take() {
+            let _ = started.send(result);
+            return;
+        }
+        if let Err(e) = result {
+            tracing::warn!("coordination interrupted, reconnecting: {e}");
+        }
+        sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(10);
+    }
+}
+
+// Only static messages cross this boundary. A driver error can carry
+// server-supplied text, database names or connection information.
+fn disconnected<E>(_: E) -> io::Error {
+    io::Error::other("PostgreSQL coordination session unavailable")
+}
+
+async fn session(state: &AppState, started: &mut Option<Startup>) -> io::Result<()> {
+    let (mut options, tls) = state
+        .meta
+        .postgres()
+        .ok_or_else(|| disconnected(()))?
+        .target();
+    options.application_name("fsync-coordination");
+    let (client, mut connection) = timeout(TIMEOUT, options.connect(tls))
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+    // Poll the driver in this future so cancellation always drops the
+    // connection (and both advisory locks), even during a reconnect.
+    tokio::select! {
+        result = &mut connection => Err(disconnected(result)),
+        result = participate(state, started, &client) => result,
+    }
+}
+
+async fn participate(
+    state: &AppState,
+    started: &mut Option<Startup>,
+    client: &Client,
+) -> io::Result<()> {
+    let admission = if state.cfg.cluster {
+        "SELECT pg_backend_pid(), pg_try_advisory_lock_shared(65109, 2)"
+    } else {
+        "SELECT pg_backend_pid(), pg_try_advisory_lock(65109, 2)"
+    };
+    let row = timeout(TIMEOUT, client.query_one(admission, &[]))
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+    let pid: i32 = row.get(0);
+    if !row.get::<_, bool>(1) {
+        return Err(io::Error::other(
+            "another server holds this database in an incompatible mode, stop it before changing FSYNC_CLUSTER",
+        ));
+    }
+
+    #[cfg(test)]
+    state.coordination.pid.store(pid, Ordering::Release);
+
+    let mut tick = interval(HEARTBEAT);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut workers = None;
+    loop {
+        tick.tick().await;
+        // Never acquire a second copy of a session-level lock. A worker
+        // candidate tries again only if another replica held the lease.
+        let candidate = state.cfg.workers.enabled && workers.is_none();
+        let row = timeout(
+            TIMEOUT,
+            client.query_one(
+                "SELECT pg_backend_pid() = $1 AND NOT pg_is_in_recovery()
+                 AND EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                    AND pid = $1 AND classid = 65109 AND objid = 2
+                    AND objsubid = 2 AND granted),
+                CASE WHEN $2::bool THEN pg_try_advisory_lock(65109, 3)
+                     ELSE false END",
+                &[&pid, &candidate],
+            ),
+        )
+        .await
+        .map_err(disconnected)?
+        .map_err(disconnected)?;
+        if !row.get::<_, bool>(0) {
+            return Err(io::Error::other("lost dedicated PostgreSQL session"));
+        }
+        if row.get::<_, bool>(1) {
+            workers = Some(maintenance(state));
+        }
+        state.coordination.ready.store(true, Ordering::Release);
+        if let Some(started) = started.take() {
+            let _ = started.send(Ok(()));
+        }
+    }
+}

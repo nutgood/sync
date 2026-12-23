@@ -211,6 +211,9 @@ impl DatabaseConfig {
 /// host identity service. Tables are segregated by their stable numeric id.
 pub struct PostgresStore {
     pool: Option<r2d2::Pool<Manager>>,
+    // Keep the dedicated listener on the pool's endpoint, even if a
+    // mounted DSN is replaced before the next rolling restart.
+    target: (PgConfig, MakeRustlsConnect),
 }
 
 fn db_error(err: postgres::Error) -> StoreError {
@@ -250,6 +253,7 @@ impl PostgresStore {
     /// Open and migrate in one transaction. Must be called on a blocking thread.
     pub fn open(options: &DatabaseConfig) -> Result<Self> {
         let (config, tls) = options.connection()?;
+        let target = (config.clone(), tls.clone());
         let pool = r2d2::Pool::builder()
             .max_size(options.pool_size)
             .min_idle(Some(1))
@@ -261,7 +265,10 @@ impl PostgresStore {
                     "cannot connect to PostgreSQL, check host, credentials and TLS configuration",
                 )
             })?;
-        let store = Self { pool: Some(pool) };
+        let store = Self {
+            pool: Some(pool),
+            target,
+        };
         {
             let mut conn = store.get()?;
             let mut tx = conn.transaction().map_err(db_error)?;
@@ -280,6 +287,10 @@ impl PostgresStore {
             tx.commit().map_err(db_error)?;
         }
         Ok(store)
+    }
+
+    pub(crate) fn target(&self) -> (PgConfig, MakeRustlsConnect) {
+        self.target.clone()
     }
 
     fn get(&self) -> Result<r2d2::PooledConnection<Manager>> {
