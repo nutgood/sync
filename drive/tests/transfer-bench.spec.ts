@@ -58,7 +58,8 @@ async function receive(page:Page, name:string, size:number, expected:string[]) {
     for (;;) {
       const handle = await dir.getFileHandle(name).catch(() => null);
       if (handle && (await handle.getFile()).size === size) break;
-      if (document.querySelector(".notice.error")) throw new Error("Save failed");
+      const error=document.querySelector(".notice.error");
+      if (error) throw new Error("Save failed. "+error.textContent?.trim().slice(0,240));
       await new Promise(resolve=>setTimeout(resolve,30));
     }
   },{name,size});
@@ -156,7 +157,13 @@ for (const network of enabled ? networks : []) {
         expect(sent).toBeGreaterThanOrEqual(size);
         console.log("Visible",network,mb,"MB",localMs,uploadMs);
         const down = link.down.bytes;
-        const downloadMs = Math.round(await receive(peer,name,size,hashes));
+        const downloadMs = Math.round(await receive(peer,name,size,hashes).catch(error=>{
+          // The runner normally defers failure details until all profiles
+          // finish, which may be over an hour later. Never log credentials.
+          console.error("Save check failed",network,mb,trial,"bytes received",link.down.bytes-down,
+            error instanceof Error ? error.message.split("\n")[0].slice(0,300) : "unknown");
+          throw error;
+        }));
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
