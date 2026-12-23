@@ -241,6 +241,14 @@ impl Server {
             app
         };
         let state = self.state.clone();
+        // A streamed response may flush its headers before the first small
+        // body frame is ready. Send that frame without waiting for a TCP ACK.
+        use axum::serve::ListenerExt;
+        let listener = listener.tap_io(|socket| {
+            if let Err(error) = socket.set_nodelay(true) {
+                tracing::warn!(%error, "could not disable TCP buffering");
+            }
+        });
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
