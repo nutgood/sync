@@ -34,6 +34,7 @@ export async function newFolder(page: Page, name: string) {
 export async function edit(page: Page, name: string, body: string) {
   await open(page,name).click();
   await button(page,"Edit").click();
+  if(/\.[ct]sv$/i.test(name)) await button(page,"Edit as text").click();
   await page.getByRole("textbox",{name:"Contents",exact:true}).fill(body);
   await button(page,"Save version").click();
   await expect(dialog(page)).toHaveCount(0);

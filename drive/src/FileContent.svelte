@@ -4,6 +4,7 @@
   import type { Item } from "./types";
   import FileIcon from "./ui/FileIcon.svelte";
   import CsvPreview from "./CsvPreview.svelte";
+  import TextView from "./reader/TextView.svelte";
   import { separator } from "./csv";
   import Spinner from "./ui/Spinner.svelte";
 
@@ -32,7 +33,7 @@
   {:else if data.text && type === "sheet"}
     <CsvPreview name={file.name} text={data.text.body} delimiter={separator(file)}/>
   {:else if data.text}
-    <pre>{data.text.body}</pre>
+    {#key file.id+"/"+file.version}<TextView {file} text={data.text.body}/>{/key}
   {:else}
     <div class="no-preview">
       <FileIcon entry={file} size={76}/>

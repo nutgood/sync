@@ -4,6 +4,8 @@
   import { fileType } from "./common";
   import { parseSheet, separator } from "./csv";
   import CsvEditor from "./CsvEditor.svelte";
+  import MarkdownEdit from "./reader/MarkdownEdit.svelte";
+  import { language } from "./reader/text";
   import type { SheetProps } from "./content";
   import { DialogTask } from "./dialogTask.svelte";
   import { safeName, target } from "./model";
@@ -13,12 +15,13 @@
   import Modal from "./ui/Modal.svelte";
   import Spinner from "./ui/Spinner.svelte";
 
-  let { bridge, folder, home, file, initial, close, changed, success }:
-    SheetProps & {folder:Folder; home:string; file?:Item; initial?:TextDocument} = $props();
-  const original = untrack(() => ({name:file?.name ?? "Untitled.txt",text:initial?.body ?? ""}));
+  let { bridge, folder, home, file, initial, close, changed, success, startName="Untitled.txt" }:
+    SheetProps & {folder:Folder; home:string; file?:Item; initial?:TextDocument; startName?:string} = $props();
+  const original = untrack(() => ({name:file?.name ?? startName,text:initial?.body ?? ""}));
   let name = $state(original.name);
   let text = $state(original.text);
   const tabular = $derived(file && fileType(file)==="sheet");
+  const markdown=$derived(!tabular && language({name,media:file?.media})==="Markdown");
   const sheet = $derived(tabular && file ? parseSheet(text,separator(file)) : null);
   let raw=$state(false);
   const inTable=$derived(!!sheet && !sheet.clipped && !raw);
@@ -51,7 +54,7 @@
       const body = new Blob([encodedText()],{type:"text/plain"});
       if (body.size > 1024 * 1024) throw new Error("The text editor supports files up to 1 MB. Save your text outside Drive and upload it as a file.");
       await bridge.call("upload",{
-        space, parent, name:safeName(name), media:file?.media || "text/plain", modified:Date.now(),
+        space, parent, name:safeName(name), media:markdown?"text/markdown":file?.media || "text/plain", modified:Date.now(),
         replace:replace && ref ? [ref.node,replace.version!] : undefined,
       },body);
       close();
@@ -62,7 +65,8 @@
 </script>
 
 <svelte:window onbeforeunload={e => { if (dirty || task.busy) { e.preventDefault(); e.returnValue = true; } }}/>
-<Modal title={inTable?"Edit table":file ? "Edit text" : "New text file"} onClose={dismiss} class={inTable?"editor wide-editor":"editor"} busy={task.busy}>
+<Modal title={inTable?"Edit table":markdown?(file?"Edit Markdown":"New Markdown file"):file ? "Edit text" : "New text file"}
+  onClose={dismiss} class={inTable||markdown?"editor wide-editor":"editor"} busy={task.busy}>
   <form onsubmit={submit}>
     {#if !file}<p>Save in <strong><bdi>{folder.name}</bdi></strong></p>{/if}
     <label>Name<input data-focus={!file || undefined} required bind:value={name} readonly={!!file && !copy} disabled={task.busy}/></label>
@@ -77,6 +81,8 @@
     {/if}
     {#if inTable && sheet}
       <CsvEditor {sheet} {text} change={value=>text=value} disabled={task.busy}/>
+    {:else if markdown}
+      <MarkdownEdit bind:text disabled={task.busy}/>
     {:else}
       <label>Contents<textarea data-focus={!!file || undefined} class="editor-text" rows="14" bind:value={text} disabled={task.busy} oninput={()=>raw=true}></textarea></label>
     {/if}

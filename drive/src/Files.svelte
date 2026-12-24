@@ -6,7 +6,7 @@
   import { Bot, NotebookPen, PanelsTopLeft, SquareTerminal } from "@lucide/svelte";
   import {
     ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Download, FilePenLine,
-    FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LogOut, MailOpen,
+    FilePlus2, FileText, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LogOut, MailOpen,
     Menu as Burger, UserRoundPlus, MonitorSmartphone, RefreshCw, RotateCcw, Search, Share2, Star, StarOff, Trash2, Upload, X,
   } from "@lucide/svelte";
   import { canShareTabs } from "./tabs";
@@ -57,7 +57,7 @@
 
   type Dialog = {kind:"sync" | "devices" | "developer" | "views" | "leave"}
     | {kind:"apps"; database?:OfflineDatabase}
-    | {kind:"folder" | "note" | "newDocument"; folder:Folder}
+    | {kind:"folder" | "note" | "markdown" | "newDocument"; folder:Folder}
     | {kind:"join"; initial?:string}
     | {kind:"machines"; file?:Item}
     | {kind:"preview" | "document" | "versions" | "share" | "rename" | "info"; file:Item}
@@ -581,6 +581,7 @@
           <Option icon={FileUp} action={() => picker?.click()}>Upload files</Option>
           <Option icon={FolderUp} action={() => folders?.click()}>Upload folder</Option>
           <hr/><Option icon={FilePlus2} action={() => show({kind:"note",folder:here})}>New text file</Option>
+          <Option icon={FileText} action={() => show({kind:"markdown",folder:here})}>New Markdown file</Option>
           <Option icon={NotebookPen} action={() => show({kind:"newDocument",folder:here})}>Collaborative document</Option>
           <Option icon={PanelsTopLeft} action={()=>void office(w=>w.start(here))}>New Office file</Option>
         {/if}
@@ -610,6 +611,7 @@
         share={canShare(dialog.file) ? () => {if (dialog?.kind === "document") show({kind:"share",file:dialog.file});} : undefined}/>
     {:else if dialog?.kind === "folder"}<NameDialog {...act} folder={dialog.folder}/>
     {:else if dialog?.kind === "note"}<Editor {...act} folder={dialog.folder} {home}/>
+    {:else if dialog?.kind === "markdown"}<Editor {...act} folder={dialog.folder} {home} startName="Untitled.md"/>
     {:else if dialog?.kind === "rename"}<NameDialog {...act} folder={here} file={dialog.file}/>
     {:else if dialog?.kind === "move"}<MoveDialog {...act} files={dialog.files} rootName={spaces.get(dialog.files[0].space)?.root?.name || "Shared folder"}/>
     {:else if dialog?.kind === "trash"}<TrashDialog {...act} files={dialog.files}/>

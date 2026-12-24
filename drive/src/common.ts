@@ -1,6 +1,7 @@
 import type { Entry, Id } from "./types";
 import { playbackType } from "./playback";
 import { importFormat } from "./office/formats";
+import { syntax } from "./reader/text";
 export function readable(bytes: number | null | undefined) {
   return formatBytes(bytes, ["B", "KB", "MB", "GB", "TB", "PB"]);
 }
@@ -49,7 +50,8 @@ export function fileType(item: Pick<Entry, "kind" | "media" | "name">) {
   if (/\.(pptx?|odp)$/i.test(item.name)) return "slides";
   if (type === "text/csv" || type==="text/tab-separated-values" || /\.(csv|tsv|xlsx?|numbers|ods)$/i.test(item.name)) return "sheet";
   if (/\.(zip|tar|gz|bz2|7z|rar|xz)$/i.test(item.name)) return "archive";
-  if (/\.(json|html?|xml|svg|css|tsx?|jsx?|rs|py|sh|toml|ya?ml|go|c|cpp|java)$/i.test(item.name)) return "code";
-  if (type.startsWith("text/") || /\.(log|md|txt|rtf)$/i.test(item.name)) return "text";
+  const source=syntax(item);
+  if(source) return source;
+  if (type.startsWith("text/")) return "text";
   return "file";
 }
