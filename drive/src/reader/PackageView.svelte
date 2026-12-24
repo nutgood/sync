@@ -40,6 +40,14 @@
   {:else if archive}
     {#if kind==="zip"}
       <ArchiveBrowser {archive}/>
+    {:else if kind==="epub"}
+      {#await import("./BookReader.svelte")}
+        <div class="status"><Spinner/></div>
+      {:then module}
+        <module.default {archive}/>
+      {:catch}
+        <div class="status" role="alert">The book reader could not load.</div>
+      {/await}
     {:else if pages[page]}
       <div class="bar">
         {#if kind==="cbz"}

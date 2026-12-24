@@ -23,6 +23,7 @@
     "fflate": "0.8.4",
     "marked": "18.4.4",
     "pdfjs-dist": "6.5.438",
+    "saxes": "6.0.0",
     "svelte": "5.63.0",
     "zetajs": "1.2.0"
   },
