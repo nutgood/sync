@@ -9,7 +9,7 @@ use crate::{
     ratelimit::{Budget, Rate},
     store::{
         ClusterStore, DatabaseActivity, FoundationStore,
-        foundation::{Admission, Control, Cursor, Peer, Pulse},
+        foundation::{Admission, CONTROL_TIMEOUT_MS, Control, Cursor, Peer, Pulse},
     },
 };
 use bytes::Bytes;
@@ -24,7 +24,7 @@ use tokio::{
 };
 
 const SECOND: Duration = Duration::from_secs(1);
-const HEARTBEAT_DEADLINE: Duration = Duration::from_millis(3200);
+const HEARTBEAT_DEADLINE: Duration = Duration::from_millis(CONTROL_TIMEOUT_MS as u64 + 200);
 const LIVE_AGE: Duration = Duration::from_secs(2);
 const MAX_GAP: Duration = SECOND.saturating_mul(20);
 const RETENTION: Duration = SECOND.saturating_mul(60);
@@ -41,6 +41,10 @@ async fn control<T: Send + 'static>(
 ) -> io::Result<T> {
     db.control(work, f).await.map_err(|e| match e {
         StoreError::Backend(msg) => io::Error::other(msg),
+        StoreError::Interrupted => {
+            io::Error::new(io::ErrorKind::ConnectionReset, "admission interrupted")
+        }
+        StoreError::Conflict => io::Error::new(io::ErrorKind::WouldBlock, "admission changed"),
         StoreError::Superseded => io::Error::new(
             io::ErrorKind::AddrInUse,
             "another server holds the deployment or LIVE address",
@@ -113,18 +117,31 @@ async fn beat(
     join: bool,
     workers: bool,
 ) -> io::Result<Pulse> {
-    let a = admission.clone();
-    let start = Instant::now();
-    let pulse = timeout(
-        HEARTBEAT_DEADLINE,
-        control(Control::Heartbeat, db, move |db| {
-            db.pulse(&a, join, workers)
-        }),
-    )
+    timeout(HEARTBEAT_DEADLINE, async {
+        loop {
+            let a = admission.clone();
+            let start = Instant::now();
+            let result = control(Control::Heartbeat, db, move |db| {
+                if join {
+                    db.pulse(&a, true, workers)
+                } else {
+                    db.renew(&a, workers)
+                }
+            })
+            .await;
+            if matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                // A wave of new replicas serializes on the registry.
+                // Keep this session and jitter outside the transaction.
+                sleep(crate::store::write_backoff(3)).await;
+                continue;
+            }
+            let pulse = result?;
+            db.bind(admission, start).map_err(unavailable)?;
+            return Ok(pulse);
+        }
+    })
     .await
-    .map_err(unavailable)??;
-    db.bind(admission, start).map_err(unavailable)?;
-    Ok(pulse)
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 async fn session(
@@ -143,15 +160,23 @@ async fn session(
     } else {
         None
     };
-    let admission =
-        Admission::new(transport.as_ref().map(|t| t.endpoint())).map_err(unavailable)?;
     let joining = Instant::now();
-    let pulse = loop {
+    let (admission, pulse) = loop {
+        let admission =
+            Admission::new(transport.as_ref().map(|t| t.endpoint())).map_err(unavailable)?;
         match beat(db, &admission, true, state.cfg.workers.enabled).await {
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && joining.elapsed() < SECOND * 10 => {
-                sleep(SECOND / 4).await;
+            Err(e)
+                if joining.elapsed() < SECOND * 10
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrInUse
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                sleep(SECOND / 4).await
             }
-            result => break result?,
+            result => break (admission, result?),
         }
     };
     let (peers, view) = watch::channel(Arc::new(pulse.peers.clone()));

@@ -106,8 +106,12 @@ impl FoundationStore {
     }
 
     fn begin(&self) -> Result<Transaction> {
+        self.begin_with_timeout(4500)
+    }
+
+    fn begin_with_timeout(&self, ms: i32) -> Result<Transaction> {
         let tx = self.db.create_trx().map_err(classify)?;
-        tx.set_option(TransactionOption::Timeout(4500))
+        tx.set_option(TransactionOption::Timeout(ms.into()))
             .map_err(classify)?;
         Ok(tx)
     }
@@ -130,9 +134,17 @@ impl FoundationStore {
         Ok(version)
     }
 
-    fn retry<T>(&self, mut f: impl FnMut(&Transaction) -> Result<T>) -> Result<T> {
+    fn retry<T>(&self, f: impl FnMut(&Transaction) -> Result<T>) -> Result<T> {
+        self.retry_with_timeout(4500, f)
+    }
+
+    fn retry_with_timeout<T>(
+        &self,
+        ms: i32,
+        mut f: impl FnMut(&Transaction) -> Result<T>,
+    ) -> Result<T> {
         retry(|| {
-            let tx = self.begin()?;
+            let tx = self.begin_with_timeout(ms)?;
             let v = f(&tx)?;
             commit(tx)?;
             Ok(v)

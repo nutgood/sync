@@ -32,7 +32,10 @@ fn regressed() -> StoreError {
 // Both the database clock and a local observation must expire. Neither
 // elapsed time nor a version jump alone can cancel a peer's registration.
 const EXPIRE: i64 = 8_000_000;
-const LOCAL_LEASE: Duration = Duration::from_secs(4);
+// Leave room for an ordinary database recovery between two pulses. The
+// local lease still ends before another replica can expire our gate.
+const LOCAL_LEASE: Duration = Duration::from_millis(7500);
+pub(crate) const CONTROL_TIMEOUT_MS: i32 = 6000;
 pub(crate) const MAX_NODES: usize = 128;
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -372,6 +375,26 @@ impl FoundationStore {
         read_version(&self.begin()?)
     }
 
+    /// A lost reply to a renewal can only trigger a fresh pulse after a
+    /// successful independent read of this exact, still-live admission.
+    /// Never retry a join with an uncertain outcome or replay a user write.
+    pub(crate) fn renew(&self, a: &Admission, workers: bool) -> Result<Pulse> {
+        self.confirm_renewal(a, self.pulse(a, false, workers))
+    }
+
+    fn confirm_renewal(&self, a: &Admission, result: Result<Pulse>) -> Result<Pulse> {
+        if matches!(result, Err(StoreError::Interrupted)) {
+            let tx = self.begin()?;
+            if self
+                .fence(&tx)?
+                .is_some_and(|active| active.member.nonce == a.member.nonce)
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
+        result
+    }
+
     pub(crate) fn pulse(&self, a: &Admission, joining: bool, workers: bool) -> Result<Pulse> {
         let previous = match &*self
             .shared
@@ -393,7 +416,7 @@ impl FoundationStore {
         } else {
             Vec::new()
         };
-        self.retry(|tx| {
+        self.retry_with_timeout(CONTROL_TIMEOUT_MS, |tx| {
             let version = self.check_clock(tx)?;
             if get(tx, &self.key(SCHEMA, &[]))?.as_deref() != Some(FORMAT) {
                 return Err(invalid("unsupported FoundationDB metadata format"));
@@ -448,7 +471,15 @@ impl FoundationStore {
             {
                 return Err(StoreError::Interrupted);
             }
-            tx.set(&self.key(BEAT, &key), &version.to_be_bytes());
+            let beat = self.key(BEAT, &key);
+            if !joining {
+                // A delayed renewal whose acknowledgement was lost cannot
+                // overwrite the heartbeat of a later successful attempt.
+                let (lo, hi) = prefix_range(&beat);
+                tx.add_conflict_range(&lo, &hi, foundationdb::options::ConflictRangeType::Read)
+                    .map_err(classify)?;
+            }
+            tx.set(&beat, &version.to_be_bytes());
             tx.atomic_op(
                 &self.key(HIGH_WATER, &[]),
                 &version.to_le_bytes(),
@@ -624,6 +655,31 @@ mod tests {
             db.observe(&[(member.clone(), v + 1)], v + EXPIRE * 100)?,
             vec![member.nonce]
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+    fn ambiguous_renewal_requires_a_fresh_gate_read() -> Result<()> {
+        let db = super::super::tests::open()?;
+        let a = Admission::new(None)?;
+        db.pulse(&a, true, true)?;
+        db.bind(&a, Instant::now())?;
+        let uncertain = || Err(classify(FdbError::from_code(1021)));
+        db.pulse(&a, false, true)?;
+        assert!(matches!(
+            db.confirm_renewal(&a, uncertain()),
+            Err(StoreError::Conflict)
+        ));
+        assert!(db.renew(&a, true)?.leader);
+        db.retry(|tx| {
+            tx.clear(&db.key(GATE, &a.id().to_be_bytes()));
+            Ok(())
+        })?;
+        assert!(matches!(
+            db.confirm_renewal(&a, uncertain()),
+            Err(StoreError::Interrupted)
+        ));
         Ok(())
     }
 

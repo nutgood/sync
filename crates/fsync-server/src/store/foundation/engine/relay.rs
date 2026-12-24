@@ -81,7 +81,7 @@ impl FoundationStore {
     }
 
     fn poll_once(&self, start: &Cursor) -> Result<Page> {
-        let tx = self.begin()?;
+        let tx = self.begin_with_timeout(membership::CONTROL_TIMEOUT_MS)?;
         self.fence(&tx)?;
         let version = block_on(tx.get_read_version()).map_err(classify)?;
         if version < start.version

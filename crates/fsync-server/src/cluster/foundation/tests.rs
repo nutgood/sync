@@ -197,3 +197,52 @@ async fn live_foundation_cluster_graceful_restart_reuses_address_and_exclusive_s
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE and FSYNC_TEST_S3_*"]
+async fn live_foundation_cluster_simultaneous_starts_preserve_active_replicas() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = hex::encode(crate::ids::random_bytes::<8>().unwrap());
+    let first = node(root.path(), "first", &prefix, true).await;
+    let _original = start(&first).await.unwrap();
+    let restarts = first.coordination.restarts();
+    let mut joins = tokio::task::JoinSet::new();
+    let mut addresses = std::collections::HashSet::from([first.cfg.foundationdb.live_addr]);
+    let mut queued = Vec::new();
+    for i in 0..32 {
+        loop {
+            let n = node(root.path(), &format!("api-{i}"), &prefix, true).await;
+            if addresses.insert(n.cfg.foundationdb.live_addr) {
+                queued.push(n);
+                break;
+            }
+        }
+    }
+    for n in queued {
+        joins.spawn(async move { (start(&n).await, n) });
+    }
+    let mut started = Vec::new();
+    let mut errors = Vec::new();
+    let start = Instant::now();
+    while let Some(job) = joins.join_next().await {
+        match job.unwrap() {
+            (Ok(tasks), state) => started.push((tasks, state)),
+            (Err(error), _) => errors.push(error),
+        }
+    }
+    eprintln!(
+        "{} members ready in {:?}, {} failed",
+        started.len(),
+        start.elapsed(),
+        errors.len()
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(first.replicas().unwrap().len(), 33);
+    assert!(!restarts.has_changed().unwrap());
+    assert!(first.serving() && first.worker_leader());
+    assert!(
+        started
+            .iter()
+            .all(|(_, n)| n.serving() && !n.worker_leader())
+    );
+}
