@@ -129,8 +129,9 @@ export class Bridge {
     return this.send({request: { ...data, op } as RequestData, blob, stream});
   }
 
-  filesystemRead(data:CallMap["filesystemRead"][0],signal:AbortSignal,progress?:(n:number)=>void):Promise<Blob>{
-    return this.send({request:{...data,op:"filesystemRead"},preview:progress?undefined:"previews"},signal,progress);
+  filesystemRead(data:CallMap["filesystemRead"][0],signal:AbortSignal,progress?:(n:number)=>void,
+    stream?:WritableStream<Uint8Array>):Promise<Blob>{
+    return this.send({request:{...data,op:"filesystemRead"},stream,preview:progress?undefined:"previews"},signal,progress);
   }
 
   filesystemPart(data:CallMap["filesystemPart"][0],blob:Blob,signal:AbortSignal,progress:(n:number)=>void):Promise<number>{

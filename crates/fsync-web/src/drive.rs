@@ -274,6 +274,17 @@ struct SelectedFile {
     modified: u64,
 }
 
+/// A browser download can span an entire file. The SDK splits it into
+/// bounded HTTP reads and writes verified parts to the destination in order.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryRange {
+    target: fsync_proto::filesystem::Target,
+    version: Option<u64>,
+    offset: u64,
+    length: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
@@ -284,7 +295,7 @@ enum Command {
     },
     FilesystemRead {
         library: String,
-        read: fsync_proto::filesystem::Read,
+        read: LibraryRange,
     },
     FilesystemPart {
         library: String,
@@ -639,12 +650,9 @@ impl Drive {
                 ));
             }
             FilesystemRead { library, read } => {
-                if read.length > WINDOW {
-                    return Err(Error::InvalidArgument("Invalid download length.".into()));
-                }
                 let end = read
                     .offset
-                    .checked_add(u64::from(read.length))
+                    .checked_add(read.length)
                     .ok_or_else(|| Error::InvalidArgument("Invalid download offset.".into()))?;
                 let n = self
                     .device()?

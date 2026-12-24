@@ -4,8 +4,8 @@ import type { Item } from "../types";
 import type { Action, Library, NativeEntry, Page, PendingUpload, Response, Target, Version } from "./types";
 
 const partSize = 4 * 1024 * 1024;
-// Keep a sliding four-part window full across several upload rounds.
-// The SDK reads the Blob incrementally. Downloads must fit in memory.
+// Bound each in-memory preview. Picker-backed downloads stream straight
+// from the worker and keep the SDK's sliding network window between writes.
 const windowSize = 4 * partSize;
 export const target = ({node,revision}:Target):Target=>({node,revision});
 export function conflict(e:unknown) {
@@ -94,7 +94,7 @@ export class LibraryClient {
   }
 
   async read(file:NativeEntry,start:number,end:number,signal:AbortSignal,version?:Version,
-    progress?:Progress,writer?:WritableStreamDefaultWriter<Uint8Array>){
+    progress?:Progress){
     const size=version?.size??file.size;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 || end<start || end>size)
       throw Error("Invalid file range.");
@@ -111,8 +111,7 @@ export class LibraryClient {
       const data=await this.bridge.filesystemRead({library:this.library.id,read},signal,track);
       signal.throwIfAborted();
       if(data.size!==length)throw Error("This download was interrupted.");
-      if(writer)await writer.write(new Uint8Array(await data.arrayBuffer()));
-      else parts.push(data);
+      parts.push(data);
       progress?.(offset+length-start,end-start);
     };
     if(start===end)await send(start,0);
@@ -126,16 +125,12 @@ export class LibraryClient {
 
   async download(file:NativeEntry,signal:AbortSignal,progress:Progress,version?:Version){
     const size=version?.size??file.size;
-    await saveDownload(file.name,size,async stream=>{
-      const writer=stream?.getWriter();
-      try{
-        const data=await this.read(file,0,size,signal,version,progress,writer);
-        await writer?.close();
-        return data;
-      }catch(e){
-        await writer?.abort(e).catch(()=>{});
-        throw e;
-      }finally{writer?.releaseLock();}
+    await saveDownload(file.name,size,stream=>{
+      if(!stream)return this.read(file,0,size,signal,version,progress);
+      const read={target:target(file),version:version?.version,offset:0,length:size};
+      return this.bridge.filesystemRead({library:this.library.id,read},signal,n=>{
+        if(!signal.aborted)progress(n,size);
+      },stream);
     });
   }
 

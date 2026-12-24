@@ -402,6 +402,7 @@ async function handle(client:Client, { id, request, blob, stream }: Packet, sign
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
       if (request.op === "filesystemRead") {
+        download.remaining=request.read.length;
         let received=0;
         download.progress=n=>client.send({id,transferred:received+=n});
       }
@@ -419,6 +420,11 @@ async function handle(client:Client, { id, request, blob, stream }: Packet, sign
         };
       }
       try {
+        if(request.op==="filesystemRead"){
+          const {length}=request.read;
+          if(!Number.isSafeInteger(length) || length<0 || (!writer && length>16*1024*1024))
+            throw new Error("Invalid library download length.");
+        }
         const cancelled = signal && new Promise<void>(done =>
           signal.addEventListener("abort",() => done(),{once:true}));
         // The save dialog's estimate belongs to the UI. Pass only the
@@ -427,6 +433,8 @@ async function handle(client:Client, { id, request, blob, stream }: Packet, sign
           { op:"read", space:request.space, node:request.node, version:request.version, range:request.range } : request;
         const result = await command(target, download, cancelled);
         signal?.throwIfAborted();
+        if (request.op==="filesystemRead" && (download.remaining!==0 || result!==request.read.length))
+          throw new Error("This download was interrupted.");
         await writer?.close();
         if (request.op==="readPreview" && !result) return null;
         const body = new Blob(download.chunks);

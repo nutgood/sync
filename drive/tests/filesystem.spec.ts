@@ -10,6 +10,8 @@ import type { Page } from "@playwright/test";
 import { diagnose, expect, inspectWorker, Instance, register, test } from "./fixtures";
 import { action, button, bytes, choose, dialog, field, heading, newFolder, open, screenshot } from "./actions";
 import { relay } from "./benchmark/link";
+import { receive } from "./benchmark/download";
+import { fingerprints } from "./benchmark/verify";
 
 test.skip(process.platform!=="linux","Native host libraries require Linux.");
 
@@ -150,6 +152,60 @@ test("native multipart upload, download, move, replace, restore and permanently 
     await button(page,"Delete permanently").click();
     await expect(heading(page,"Library trash is empty")).toBeVisible();
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("a native download commits to disk only after every range of one revision arrives",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>release=resolve);
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base,"managed");
+    test.skip(!await page.evaluate(()=>"showSaveFilePicker" in window),"Requires a streaming save picker");
+    const name="Depth map.bin",path=join(root,name);
+    const size=68*1024*1024+17;
+    const payload=randomBytes(size);
+    await writeFile(path,payload);
+    await button(page,"Refresh library").click();
+    await expect(open(page,name)).toBeVisible();
+    const saved=await page.evaluateHandle(async name=>{
+      const file=await (await navigator.storage.getDirectory()).getFileHandle(name,{create:true});
+      const writer=await file.createWritable();
+      await writer.write("Previous contents");
+      await writer.close();
+      Object.defineProperty(window,"showSaveFilePicker",{configurable:true,value:async()=>file});
+      return file;
+    },name);
+    const original=async()=>expect(await saved.evaluate(async handle=>(await handle.getFile()).text())).toBe("Previous contents");
+    let held=0,paused=true;
+    let replace:Promise<void>|undefined;
+    await context.route("**/v1/filesystem/field/read",async route=>{
+      if(route.request().postDataJSON().offset===0)return route.continue();
+      if(paused){
+        held++;
+        await gate;
+        return route.abort().catch(()=>{});
+      }
+      // Change the host file between the first SDK part and the rest.
+      await (replace??=writeFile(path,"A new revision"));
+      return route.continue();
+    });
+    await action(page,name,"Download");
+    await expect.poll(()=>held).toBeGreaterThan(0);
+    await button(page,"Cancel transfer").click();
+    await expect(button(page,"Cancel transfer")).toHaveCount(0);
+    await original();
+    paused=false;
+    release();
+    await action(page,name,"Download");
+    await expect(page.getByRole("alert")).toContainText(/changed|no longer available/);
+    await original();
+    await context.unroute("**/v1/filesystem/field/read");
+    await writeFile(path,payload);
+    await button(page,"Refresh").click();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await receive(page,name,size,await fingerprints(path,size),30_000);
+  }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
 test("a slow native upload leaves other edits responsive and active and queued transfers cancellable", async({context,page})=>{
