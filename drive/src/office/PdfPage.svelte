@@ -2,7 +2,7 @@
   import { message } from "../bridge";
   import type { Pages } from "./pdf";
   import Spinner from "../ui/Spinner.svelte";
-  let {pdf,index,width,height,zoom}:{pdf:Pages; index:number; width:number; height:number; zoom:number}=$props();
+  let {pdf,index,width,height,zoom,rotation}:{pdf:Pages; index:number; width:number; height:number; zoom:number; rotation:number}=$props();
   let host:HTMLDivElement;
   let failure=$state("");
   let loading=$state(true);
@@ -16,7 +16,7 @@
     canvas.setAttribute("aria-label","Page "+index);
     loading=true;
     failure="";
-    void pdf.draw(canvas,index,available*ratio,maxHeight*ratio,token.signal).then(()=>{
+    void pdf.draw(canvas,index,available*ratio,maxHeight*ratio,token.signal,rotation).then(()=>{
       if(token.signal.aborted) return;
       canvas.style.width=Math.min(available,maxHeight*canvas.width/canvas.height)+"px";
       host.replaceChildren(canvas);

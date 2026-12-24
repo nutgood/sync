@@ -4,6 +4,8 @@
   import type { Line } from "./xml";
   import Paper from "./Paper.svelte";
   import PdfPage from "./PdfPage.svelte";
+  import PdfTools from "./PdfTools.svelte";
+  import PdfText from "./PdfText.svelte";
   import Spinner from "../ui/Spinner.svelte";
   import IconButton from "../ui/IconButton.svelte";
 
@@ -16,6 +18,9 @@
   let height=$state(0);
   let zoom=$state(1);
   let fit=$state(false);
+  let rotation=$state(0);
+  let plain=$state(false);
+  let highlight=$state("");
   let cover=$state("");
   const gap=$derived(presenting?0:width<650?20:54);
   const w=$derived(Math.max(1,width-gap));
@@ -37,6 +42,8 @@
     area?.scrollTo(0,0);
   });
   function turn(value:number) {
+    if(!Number.isInteger(value)) return;
+    highlight="";
     view.page=Math.max(1,Math.min(view.count,value));
   }
   function key(e:KeyboardEvent){
@@ -56,14 +63,19 @@
 </script>
 
 <svelte:window onkeydown={key}/>
+{#if view.pdf && view.kind==="pdf"}
+  <PdfTools pdf={view.pdf} bind:page={view.page} bind:rotation bind:plain bind:highlight/>
+{/if}
 <div class={["pages",{presenting,sheet}]} bind:this={area} bind:clientWidth={width} bind:clientHeight={height}>
   {#if view.current}
     <div class={["page",{sheet,slide}]} style:font-size={sheet?(14*currentZoom)+"px":undefined}
       style:width={sheet?"100%":(Math.min(previewWidth,maxHeight*(slide?16/9:.758))*currentZoom)+"px"}>
       <Paper page={view.current} {slide} changed={view.editor ? change : undefined}/>
     </div>
+  {:else if view.pdf && plain}
+    <PdfText pdf={view.pdf} index={view.page} {highlight} zoom={currentZoom}/>
   {:else if view.pdf}
-    <div class="pdf"><PdfPage pdf={view.pdf} index={view.page} width={previewWidth} height={maxHeight} zoom={currentZoom}/></div>
+    <div class="pdf"><PdfPage pdf={view.pdf} index={view.page} width={previewWidth} height={maxHeight} zoom={currentZoom} {rotation}/></div>
   {:else if cover}
     <img class="first" src={cover} alt="First page" style:max-width={w+"px"} style:max-height={h+"px"}/>
   {:else if view.failure}
@@ -81,6 +93,13 @@
       <select aria-label="Sheet" value={view.page} onchange={e=>turn(Number(e.currentTarget.value))}>
         {#each view.basic.pages as p,i}<option value={i+1}>{p.title}</option>{/each}
       </select>
+    {:else if view.kind==="pdf"}
+      <label class="jump">
+        <span>Page</span>
+        <input type="number" min="1" max={view.count} value={view.page} aria-label="Go to page"
+          onchange={e=>{turn(e.currentTarget.valueAsNumber);e.currentTarget.value=String(view.page);}}/>
+        <span class="of">of</span> {view.count}
+      </label>
     {:else}
       <span aria-live="polite">{label} {view.page} <span class="of">of</span> {view.count}</span>
     {/if}
@@ -93,7 +112,7 @@
       <IconButton label="Zoom out" disabled={zoom<=.5} onclick={()=>zoom-=.25}><Minus size={16}/></IconButton>
       <button title="Reset zoom" aria-label="Reset zoom" onclick={()=>zoom=1}>{Math.round(zoom*100)}%</button>
       <IconButton label="Zoom in" disabled={zoom>=3} onclick={()=>zoom+=.25}><Plus size={16}/></IconButton>
-      {#if !sheet && !slide}
+      {#if !sheet && !slide && !plain}
         <IconButton label={fit?"Fit width":"Fit page"} onclick={()=>{zoom=1;fit=!fit;}}>
           {#if fit}<Expand size={16}/>{:else}<Maximize size={16}/>{/if}
         </IconButton>
@@ -117,6 +136,13 @@
   .zoom::before{content:"";width:1px;background:var(--line);height:20px;margin-right:6px}
   .zoom button{min-width:43px;text-align:center}
   .pagination .of{font-weight:420;color:var(--muted)}
+  .jump{flex-direction:row;gap:6px;align-items:center}
+  .jump input{width:64px;font-size:13px;padding:5px 7px;text-align:center;border-radius:7px}
+  @media(max-width:520px){
+    .jump{gap:4px}
+    .jump span:first-child{display:none}
+    .jump input{width:48px;padding:5px 2px}
+  }
   .pagination select{padding:6px 8px;max-width:16em;font-size:13px;border-color:var(--line)}
   .unavailable,.loading{color:var(--muted);margin:auto;font-size:14px}
   .unavailable{text-align:center;padding:20px;max-width:435px}

@@ -5,7 +5,7 @@ import { installHost, type Download } from "../../crates/fsync-web/browser/host"
 import { sleep } from "../../crates/fsync-web/browser/network";
 import { safeName, smallFileLimit, smallReadBudget, upload, zipReadWindow } from "./model";
 import { drafts } from "./office/drafts";
-import { extension, isPdf, maxFile } from "./office/formats";
+import { extension, isPdf, maxFile, maxPdf } from "./office/formats";
 import { Verifiers } from "../../crates/fsync-web/browser/verify";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
@@ -332,7 +332,8 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         // Nested folder uploads use the same paginated directory snapshot
         // as the visible folder. Do not let either replace the other's cursor.
         const result=op==="list" ? await enqueue("pages",run) : await run();
-        if (op==="upload" && file && file.size<=maxFile && "name" in fields && (extension(fields)||isPdf(fields))) {
+        if (op==="upload" && file && "name" in fields &&
+            (extension(fields) ? file.size<=maxFile : isPdf(fields) && file.size<=maxPdf)) {
           office.push({space:fields.space,node:result});
         }
         if (op!=="list") event({type:"changed"});

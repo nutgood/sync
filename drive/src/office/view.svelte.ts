@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { message } from "../bridge";
+import { download } from "../content";
 import { saveBlob } from "../common";
 import { target } from "../model";
 import type { Session } from "../session";
@@ -79,7 +80,7 @@ export class View {
     const {bridge,viewer}=this.session;
     const file=this.file;
     if(this.handler===pdf){
-      await this.showPdf(await this.bytes(),false);
+      await this.showPdf(undefined,false);
       return;
     }
     if(!viewer) {
@@ -117,8 +118,17 @@ export class View {
       await saveCover(this.session.bridge,this.file,cover,publish);
     } catch { /* An optional thumbnail must not interrupt editing. */ }
   }
-  private async showPdf(bytes:Blob,publish:boolean){
-    const doc=await pdf.preview(this.file,bytes);
+  private async originalPdf(){
+    const {version,size}=this.file;
+    if(!version || !size || size<=2*1024*1024) return pdf.preview(this.file,await this.bytes());
+    const {openPdf}=await import("./pdf");
+    this.signal.throwIfAborted();
+    const file={...target(this.file),version};
+    return openPdf({size,signal:this.signal,read:(start,end,signal)=>
+      this.session.bridge.preview({...file,range:[start,end]},false,signal)});
+  }
+  private async showPdf(bytes:Blob|undefined,publish:boolean){
+    const doc=bytes?await pdf.preview(this.file,bytes):await this.originalPdf();
     if(this.signal.aborted || this.full || this.editor){doc.dispose();return;}
     this.pdf?.dispose();
     this.previewBytes=bytes;
@@ -132,7 +142,7 @@ export class View {
         if(this.signal.aborted || this.file!==file) return;
         this.cover=cover;
         let shared=false;
-        if(publish && file.version && bytes.size<=32*1024*1024){
+        if(publish && file.version && bytes && bytes.size<=32*1024*1024){
           shared=await bridge.call("publishPreview",{...target(file),version:file.version,part:"pdf"},bytes);
         }
         await saveCover(bridge,file,cover,shared);
@@ -161,7 +171,7 @@ export class View {
     const {bridge}=this.session;
     if(!this.file.version || this.session.viewer || !this.options.edit || this.pushed) return;
     if(this.handler===pdf){
-      const pages=await pdf.preview(this.file,await this.bytes());
+      const pages=await this.originalPdf();
       try {
         const cover=await pdf.thumbnail(pages);
         this.signal.throwIfAborted();
@@ -312,8 +322,10 @@ export class View {
   }
   async download(){
     if(this.editor) return this.editor.download();
-    try {saveBlob(await this.bytes(),this.file.name);}
-    catch(err){this.warning=message(err);}
+    try {
+      if(this.handler===pdf && !this.source) await download(this.session.bridge,this.file);
+      else saveBlob(await this.bytes(),this.file.name);
+    } catch(err){if((err as Error).name!=="AbortError") this.warning=message(err);}
   }
   async leave(keep=false){
     if(this.working) return false;

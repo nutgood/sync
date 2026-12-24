@@ -11,6 +11,9 @@ export type Extension=keyof typeof formats;
 export const extensions=Object.keys(formats) as Extension[];
 export type OfficeKind=typeof formats[Extension]["kind"];
 export const maxFile=64*1024*1024;
+// PDF.js builds an addressable buffer the size of the document. Limit it
+// separately from editable archives and fetch only the ranges it requests.
+export const maxPdf=512*1024*1024;
 
 export function extension(item:{name:string;media?:string|null}):Extension|undefined{
   const suffix=item.name.split(".").at(-1)?.toLowerCase();
@@ -23,5 +26,6 @@ export function isPdf(file:{name:string;media?:string|null}){
   return file.media?.split(";")[0].toLowerCase()==="application/pdf" || /\.pdf$/i.test(file.name);
 }
 export function supported(file:{kind:string;name:string;size:number|null;media?:string|null;deleted:boolean}){
-  return file.kind==="file" && !file.deleted && !!file.size && file.size<=maxFile && !!(extension(file)||isPdf(file));
+  if(file.kind!=="file" || file.deleted || !file.size) return false;
+  return extension(file) ? file.size<=maxFile : isPdf(file) && file.size<=maxPdf;
 }
