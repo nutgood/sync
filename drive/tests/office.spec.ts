@@ -292,6 +292,15 @@ test("a link recipient can read an Office file without an account or edit contro
   await guest.close();
 });
 
+// Writer may finish autosaving between two status checks. The downloaded
+// document in each test is the assertion that the typed text survived.
+async function waitForWriterSave(page:Page,offline=false) {
+  const status=page.locator("dialog[open] .meta [aria-live]");
+  await expect(status).toHaveText(offline
+    ? /^(Draft saved on this device|Saved locally)$/
+    : /^(Draft saved on this device|Saved locally|Saved)$/);
+}
+
 async function downloadParts(page:Page,name:string) {
   await button(page,"Save").click();
   await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
@@ -520,9 +529,7 @@ test("optional full editor renders, exports, saves offline and reuses verified b
     await host.stop();
     try {
       await page.keyboard.type("Revised ");
-      // Autosave may already have promoted the encrypted draft into the
-      // offline outbox. The download below checks the resulting file.
-      await expect(page.locator("dialog[open] .meta")).toContainText(/Draft saved on this device|Saved locally/);
+      await waitForWriterSave(page,true);
       await button(page,"Save").click();
       await expect(page.getByText("Saved locally",{exact:true})).toBeVisible();
     } finally {await host.start(false);}
@@ -617,7 +624,7 @@ test("installing Office during Quick edit keeps the open document and its unsave
     await expect(frame.locator("canvas")).toBeFocused();
     await expect(field(page,"Paragraph 1")).toHaveCount(0);
     await page.keyboard.type("January ");
-    await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+    await waitForWriterSave(page);
     await screenshot(page,"office-quick-to-writer");
     const files=await downloadParts(page,"Shoreline survey.odt");
     // Writer can put the inserted words in a separate styled span.
@@ -939,7 +946,7 @@ test("a collaborative document started before installation opens as an independe
     const frame=page.frameLocator('iframe[title="Office editor"]');
     await expect(frame.locator("canvas")).toBeFocused();
     await page.keyboard.type("Day 1. ");
-    await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+    await waitForWriterSave(page);
     const docs=await downloadParts(page,"Coastal walk.odt");
     expect(docs["content.xml"].replace(/<[^>]*>/g,"")).toContain("Day 1. "+original);
     expect(requested).toHaveLength(manifest.length);
