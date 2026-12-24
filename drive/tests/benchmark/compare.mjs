@@ -16,7 +16,19 @@ function group(raw) {
     const length = r.mb ? r.mb * 1e6 : r.count * r.size;
     if (!(r.sent >= length && r.received >= length)) throw Error("Incomplete transfer");
     const size = r.mb ? r.mb + " MB" : r.count + " × " + r.size + " B";
-    const label = [r.backend, r.deployment, r.profile, r.network, r.up, r.down, r.rtt, size].join(" ");
+    const link = [r.network, r.up, r.down, r.rtt];
+    if (r.network === "fiber-narrow-fiber") {
+      const {up, down, rtt} = r.slowProfile ?? {};
+      if (![up, down, rtt, r.slowMs, r.slowedAt, r.restoredAt].every(v => Number.isSafeInteger(v) && v > 0) ||
+          r.slowedAt < 70_000_000 || r.slowedAt >= r.restoredAt || r.restoredAt >= r.received ||
+          r.downloadMs < r.slowMs) throw Error("Incomplete bandwidth change");
+      // The observed switch offsets can differ by a TCP read. Match the
+      // scheduled duration and link settings across applications.
+      link.push("via", up, down, rtt, r.slowMs + "ms");
+    } else if (["slowProfile", "slowMs", "slowedAt", "restoredAt"].some(key => key in r)) {
+      throw Error("Unexpected bandwidth change");
+    }
+    const label = [r.backend, r.deployment, r.profile, ...link, size].join(" ");
     const runs = groups.get(label) ?? new Map();
     if (runs.has(r.trial)) throw Error("Duplicate trial " + r.trial + " in " + label);
     runs.set(r.trial, r);

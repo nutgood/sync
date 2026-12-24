@@ -36,4 +36,15 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
     [row, {...row, trial: 2, sent: "1000020"}],
     [row, {...row, trial: 2, count: 1, size: 1_000_000}],
   ]) expect(compare(control, invalid).status).toBe(1);
+
+  const switching = {
+    ...row, network: "fiber-narrow-fiber", mb: 200, sent: 202_000_000, received: 203_000_000,
+    downloadMs: 103_000, slowedAt: 70_001_000, restoredAt: 110_000_000, slowMs: 100_000,
+    slowProfile: {up: 100, down: 3, rtt: 100},
+  };
+  expect(compare([switching], [{...switching, slowedAt: 70_600_000}]).status).toBe(0);
+  for (const change of [
+    {slowMs: 95_000}, {slowProfile: {...switching.slowProfile, down: 5}},
+    {slowedAt: 60_000_000}, {restoredAt: 203_000_000}, {downloadMs: 90_000}, {network: "fiber"},
+  ]) expect(compare([switching], [{...switching, ...change}]).status).toBe(1);
 });

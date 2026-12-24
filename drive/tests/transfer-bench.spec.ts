@@ -9,7 +9,7 @@ import { test } from "./benchmark/devices";
 import { action, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
 import { benchmarkStorage, transferHost } from "./benchmark/host";
-import { profiles, type Profile, type relay } from "./benchmark/link";
+import { profiles, slowDownload, type Profile } from "./benchmark/link";
 
 const env = process.env;
 const timeout = 40 * 60 * 1000;
@@ -51,29 +51,6 @@ async function receive(page:Page, name:string, size:number, expected:string[]) {
   await expect(page.getByRole("alert")).toHaveCount(0);
   await verifySaved(page, name, expected);
   return ms;
-}
-
-// Let the reader reach full speed before taking the bandwidth away.
-// Keep the same sockets and queued traffic during both switches.
-function slowDownload(link:Awaited<ReturnType<typeof relay>>) {
-  const start=link.down.bytes;
-  const stats={slowedAt:0,restoredAt:0};
-  let restore:NodeJS.Timeout|undefined;
-  const watch=setInterval(()=>{
-    if(link.down.bytes-start<70_000_000) return;
-    clearInterval(watch);
-    stats.slowedAt=link.down.bytes-start;
-    link.profile("narrow");
-    restore=setTimeout(()=>{
-      stats.restoredAt=link.down.bytes-start;
-      link.profile("fiber");
-    },100_000);
-  },8);
-  return {stats,stop(){
-    clearInterval(watch);
-    clearTimeout(restore);
-    link.profile("fiber");
-  }};
 }
 
 const enabled = env.DRIVE_TRANSFER_BENCH === "1";
@@ -148,16 +125,12 @@ for (const network of enabled ? networks : []) {
             error instanceof Error ? error.message.split("\n")[0].slice(0,300) : "unknown");
           throw error;
         }).finally(()=>change?.stop()));
-        if (change) {
-          expect(change.stats.slowedAt).toBeGreaterThanOrEqual(70_000_000);
-          expect(change.stats.restoredAt).toBeGreaterThan(change.stats.slowedAt);
-        }
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const result = JSON.stringify({
-          backend,deployment,profile,network:change?"fiber-narrow-fiber":network,...profiles[network],
+          backend,deployment,profile,network,...profiles[network],
           mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received,
-          ...(change && {...change.stats,slowProfile:profiles.narrow,slowMs:100_000}),
+          ...change?.report(),
         });
         console.log("TRANSFER",result);
         if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");

@@ -8,11 +8,12 @@ import { test } from "./benchmark/devices";
 import { benchmarkStorage } from "./benchmark/host";
 import { openDevices, visible } from "./benchmark/sdk";
 import { fingerprints, verifySaved } from "./benchmark/verify";
-import { profiles, type Profile, type relay } from "./benchmark/link";
+import { profiles, slowDownload, type Profile, type relay } from "./benchmark/link";
 
 const env = process.env;
 const timeout = 40 * 60_000;
 const enabled = env.DRIVE_SDK_BENCH === "1";
+const slowdown = env.DRIVE_BENCH_SLOWDOWN === "1";
 const networks = (env.DRIVE_BENCH_NETWORKS || "fiber").split(",") as Profile[];
 const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
 const first = Number(env.DRIVE_BENCH_FIRST || 1);
@@ -53,10 +54,11 @@ async function transfer(
   const sent = link.up.bytes - up;
   expect(sent).toBeGreaterThanOrEqual(total);
   const down = link.down.bytes;
+  const change = slowdown && mb ? slowDownload(link) : undefined;
   const save = performance.now();
   const bytes = await peer.evaluate(names => names.length === 1
     ? window.example.save(names[0])
-    : window.example.saveSelection(names), names);
+    : window.example.saveSelection(names), names).finally(() => change?.stop());
   const downloadMs = Math.round(performance.now() - save);
   const received = link.down.bytes - down;
   expect(bytes).toBe(total);
@@ -66,6 +68,7 @@ async function transfer(
   const result = JSON.stringify({
     backend, deployment: "split", profile, network, ...profiles[network],
     ...(mb ? {mb} : {count, size}), trial, localMs, uploadMs, downloadMs, sentAtLocal, sent, received,
+    ...change?.report(),
   });
   console.log("SDK", result);
   if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT, result + "\n");
@@ -73,6 +76,8 @@ async function transfer(
 
 for (const network of enabled ? networks : []) {
   if (!Object.hasOwn(profiles, network)) throw Error("Unknown benchmark network");
+  if (slowdown && (network !== "fiber" || sizes.some(size => size < 200)))
+    throw Error("Run the slowdown test on fiber with files of at least 200 MB");
   // Mirror the selection benchmark's fresh device pair for every repetition.
   const batches = env.DRIVE_SELECTION_BENCH === "1" ? trials : [];
   const scenarios = env.DRIVE_TRANSFER_BENCH === "1" ? [...batches, 0] : batches;

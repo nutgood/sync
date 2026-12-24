@@ -102,3 +102,34 @@ export async function relay() {
     },
   };
 }
+
+// Drop from fiber to a 3 Mbps download after the reader has filled its
+// window. Keep queued traffic and every connection across both changes.
+export function slowDownload(link: Awaited<ReturnType<typeof relay>>) {
+  const start = link.down.bytes;
+  const slowMs = 100_000;
+  let slowedAt = 0, restoredAt = 0;
+  let restore: NodeJS.Timeout | undefined;
+  const watch = setInterval(() => {
+    if (link.down.bytes - start < 70_000_000) return;
+    clearInterval(watch);
+    slowedAt = link.down.bytes - start;
+    link.profile("narrow");
+    restore = setTimeout(() => {
+      restoredAt = link.down.bytes - start;
+      link.profile("fiber");
+    }, slowMs);
+  }, 8);
+  return {
+    stop() {
+      clearInterval(watch);
+      clearTimeout(restore);
+      link.profile("fiber");
+    },
+    report() {
+      if (slowedAt < 70_000_000 || restoredAt <= slowedAt)
+        throw Error("The download did not span both link changes");
+      return {network: "fiber-narrow-fiber", slowedAt, restoredAt, slowProfile: profiles.narrow, slowMs};
+    },
+  };
+}
