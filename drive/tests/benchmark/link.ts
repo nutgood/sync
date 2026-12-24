@@ -13,6 +13,8 @@ export const profiles = {
   mobile: { up: 10, down: 40, rtt: 90 },
   // Exercise the first-request budget and long uploads.
   limited: { up: 2, down: 20, rtt: 80 },
+  // A single 4 MiB part would take more than a minute to cross this uplink.
+  edge: { up: 0.5, down: 5, rtt: 160 },
   // Verify that the download window fits the transport deadline.
   narrow: { up: 100, down: 3, rtt: 100 },
 } as const;
