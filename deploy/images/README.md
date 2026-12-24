@@ -37,6 +37,8 @@ Verify downloads on a connected machine before transferring them to an offline n
 
 ## Reproduce the build
 
+The publication job waits for native image tests on both architectures, the Compose and Helm render checks, the storage tests and the [PostgreSQL file recovery drills](../../docs/scale.md#check-file-safety-when-replication-stalls).
+
 Run from the repository root with Bash, Docker Buildx, curl and gzip. No registry credentials are required to build locally.
 
 ```sh
