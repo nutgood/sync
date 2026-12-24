@@ -209,7 +209,7 @@ case "${1:-}" in
             npm run build:drive
             exec bash tests/benchmark/run.sh
         fi
-        exec npm test -- --workers=1 tests/sdk.spec.ts tests/sdk-bench.spec.ts tests/sdk-data-bench.spec.ts "$@"
+        exec npm test -- --workers=1 tests/sdk.spec.ts tests/sdk-login.spec.ts tests/sdk-renewal.spec.ts tests/sdk-bench.spec.ts tests/sdk-data-bench.spec.ts "$@"
         ;;
     test-helm)
         [[ "${DRIVE_TEST_KIND_CONTEXT:-}" == kind-?* ]] || die 'Set DRIVE_TEST_KIND_CONTEXT to your disposable kind context.'
