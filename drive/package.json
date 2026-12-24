@@ -9,7 +9,7 @@
     "build:drive": "vite build --mode drive --outDir dist-drive",
     "build:admin": "vite build --mode admin --base /admin/ --outDir dist-admin",
     "build:sdk": "tsc -p ../crates/fsync-web/browser/tsconfig.json && vite build ../crates/fsync-web/browser --config ../crates/fsync-web/sdk.config.mts && tsc -p ../crates/fsync-web/browser/tsconfig.types.json",
-    "build:example": "tsc -p ../crates/fsync-web/example/tsconfig.json && vite build ../crates/fsync-web/example --config ../crates/fsync-web/example/vite.config.mts",
+    "build:example": "bash ../crates/fsync-web/example/build.sh",
     "report": "node demo/performance/build.mjs",
     "report:check": "npm run report && node demo/performance/check.mjs",
     "report:pdf": "npm run report && node demo/performance/export.mjs",

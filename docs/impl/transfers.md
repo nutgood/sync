@@ -39,8 +39,8 @@ npm install /path/to/fsync-browser-0.1.0.tgz
 ```
 
 Import `{ openSync }` from `"@fsync/browser"` and call it in the browser.
-The [example](../../crates/fsync-web/example/vite.config.mts) resolves
-that import to the local build. Vite can rename the workers and module,
+The [example build](../../crates/fsync-web/example/build.sh) installs
+the archive in an empty project offline. Vite can rename the workers and module,
 including when the app lives under a path prefix. Keep all four assets
 on the application origin. Use the static option if your bundler cannot
 resolve `new URL(..., import.meta.url)` assets.
