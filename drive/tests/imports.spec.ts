@@ -9,7 +9,13 @@ import { docx, odf } from "./office-fixtures";
 
 test("Graphviz and gettext source files keep their text editors",async({drive,page})=>{
   await register(page,drive.setup);
-  for(const [name,text,media] of [["paths.dot","graph { A -- B }","text/vnd.graphviz"],["fr.pot",'msgid "Open"',"text/x-gettext-translation-template"]]){
+  for(const [name,text,media] of [
+    ["paths.dot","graph { A -- B }","text/vnd.graphviz"],
+    ["fr.pot",'msgid "Open"',"text/x-gettext-translation-template"],
+    ["roads.dot","graph { X -- Y }","application/msword"],
+    ["messages.pot",'msgid "Home"',"application/vnd.ms-powerpoint"],
+    ["empty.dot","graph {}",""],["empty.pot","# hello","application/octet-stream"],
+  ]){
     await add(page,name,text,media);
     await open(page,name).click();
     await button(page,"Edit").click();

@@ -1,5 +1,5 @@
 import { Basic } from "./basic";
-import { formats, type ImportFormat } from "./formats";
+import { formats, isCompound, type ImportFormat } from "./formats";
 import { openDocument } from "./new";
 import { officeNS, parse } from "./xml";
 import type { Runtime } from "./runtime.svelte";
@@ -60,9 +60,8 @@ export async function inspectSource(format:ImportFormat,blob:Blob) {
     return {basic};
   }
   const header=new Uint8Array(await blob.slice(0,8).arrayBuffer());
-  const compound=[0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1];
   if(format.ext==="rtf" ? !new TextDecoder().decode(header).startsWith("{\\rtf") :
-     !compound.every((b,i)=>header[i]===b)) throw Error(invalid);
+     !isCompound(header)) throw Error(invalid);
   return {};
 }
 

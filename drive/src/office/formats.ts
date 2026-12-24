@@ -44,6 +44,12 @@ const legacyMedia=new Map([
   ["application/msword","doc"],["application/vnd.ms-excel","xls"],
   ["application/vnd.ms-powerpoint","ppt"],["application/rtf","rtf"],["text/rtf","rtf"],
 ]);
+export function ambiguousTemplate(name:string){return /\.(dot|pot)$/i.test(name);}
+
+export function isCompound(header:Uint8Array){
+  return [0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1].every((b,i)=>header[i]===b);
+}
+
 export function importFormat(item:{name:string;media?:string|null}){
   const suffix=item.name.includes(".")?item.name.split(".").at(-1)!.toLowerCase():"";
   if(suffix && Object.hasOwn(formats,suffix)) return;

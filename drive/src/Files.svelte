@@ -1,7 +1,7 @@
 <script lang="ts">
   import { CircleAlert } from "@lucide/svelte";
   import { onMount, tick, untrack } from "svelte";
-  import { supported } from "./office/formats";
+  import { ambiguousTemplate, isCompound, supported } from "./office/formats";
   import { CircleCheck, CircleMinus, HardDriveDownload } from "@lucide/svelte";
   import { Bot, NotebookPen, PanelsTopLeft, SquareTerminal } from "@lucide/svelte";
   import {
@@ -214,10 +214,32 @@
   function open(file: Item) {
     if (!file.deleted && file.kind === "document") { show({kind:"document",file}); return; }
     if (file.deleted || (file.kind !== "folder" && file.kind !== "file")) { show({kind:"info",file}); return; }
-    if (supported(file)) { void office(w=>w.open(file)); return; }
-    if (file.kind === "file") { show({kind:"preview",file}); return; }
+    if (file.kind === "file") {
+      if (ambiguousTemplate(file.name) && file.version && file.size!==null) {
+        const at=loc, before=dialog, version=file.version, size=file.size;
+        void perform("Opening "+file.name,async()=>{
+          // Both suffixes also belong to source files. Browsers may guess
+          // Word or PowerPoint from the suffix even when the bytes are text.
+          const ref={...target(file),version};
+          const prefix=size<8?new Uint8Array():new Uint8Array(await (
+            await bridge.preview({...ref,range:[0,8]},false,new AbortController().signal)
+          ).arrayBuffer());
+          if(at!==loc || before!==dialog)return;
+          const dot=/\.dot$/i.test(file.name);
+          const media=isCompound(prefix)?dot?"application/msword":"application/vnd.ms-powerpoint"
+            :dot?"text/vnd.graphviz":"text/x-gettext-translation-template";
+          openFile({...file,media});
+        });
+      }else openFile(file);
+      return;
+    }
     const path = searching ? [] : loc.path;
     drive.go(searching ? "drive" : loc.view,[...path,{...target(file),name:file.name}]);
+  }
+
+  function openFile(file:Item){
+    if(supported(file))void office(w=>w.open(file));
+    else show({kind:"preview",file});
   }
 
   async function perform(label: string, run: () => Promise<void>) {
