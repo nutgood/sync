@@ -1,7 +1,7 @@
 // Mirrors fsync_proto::filesystem. Keep these node numbers distinct from
 // encrypted-space IDs so that no operation implicitly crosses the boundary.
 export type Library = {
-  id:string; name:string; access:"reader"|"editor"|"owner"; history:"managed"|"full"; keep:number;
+  id:string; name:string; access:"reader"|"editor"|"owner"; history:"managed"|"full"; keep:number; trashDays?:number;
 };
 export type Target = { node:number; revision:number };
 export type NativeEntry = Target & {
@@ -12,7 +12,19 @@ export type Version = { version:number; size:number; modified:number };
 export type Crumb = Pick<NativeEntry,"node"|"name">;
 export type Location = { id:string; path:Crumb[]; trash:boolean };
 export type Range = {target:Target; offset:number; length:number; version?:number};
+export type Usage={
+  files:number;bytes:number;trashItems:number;trashBytes:number;trashDays:number|null;
+  historyBytes:number;maxHistoryBytes:number|null;pendingFiles:number;stagedBytes:number;
+  maxStagedBytes:number;availableBytes:number;minFreeBytes:number;deferred:number;
+};
+export type PendingUpload={
+  upload:string;parent:number;name:string;size:number;offset:number;expires:number;
+  replace:Target|null;modified:number|null;
+};
+export type SkipNotice={name:string;reason:"unavailable"|"ignored"|"unsupported"};
 export type Action =
+  | {op:"usage"|"uploads"}
+  | {op:"uploadChecksums";upload:string;offset:number;through:number}
   | {op:"list";parent:number;trash?:boolean;after?:number}
   | {op:"changes";after:number}
   | {op:"versions"|"delete"|"purge";target:Target}
@@ -23,9 +35,12 @@ export type Action =
   | {op:"begin";parent:number;name:string;size:number;modified?:number;replace?:Target}
   | {op:"finish";upload:string;copyAs?:string}
   | {op:"uploadStatus"|"cancel";upload:string};
-export type Page={kind:"page";revision:number;entries:NativeEntry[];next:number|null;skipped:number};
+export type Page={kind:"page";revision:number;entries:NativeEntry[];next:number|null;skipped:number;notices?:SkipNotice[]};
 export type Response =
   | Page
+  | {kind:"usage";usage:Usage}
+  | {kind:"uploads";uploads:PendingUpload[]}
+  | {kind:"checksums";checksums:string[]}
   | {kind:"changes";reset:boolean;revision:number;more:boolean;changes:{node:number;revision:number;from:number|null;to:number|null;purged:boolean}[]}
   | {kind:"versions";versions:Version[]}
   | {kind:"entry";entry:NativeEntry}

@@ -2,10 +2,10 @@ import { untrack } from "svelte";
 import type { Bridge } from "../bridge";
 import type { UploadFile } from "../model";
 import { conflict, copyName, LibraryClient, reason, validate } from "./client";
-import type { Library, Location, NativeEntry, Page, Version } from "./types";
+import type { Library, Location, NativeEntry, Page, PendingUpload, Version } from "./types";
 
 export type Progress = {
-  name:string; done:number; total:number; action:"Downloading"|"Uploading"; speed:number; index:number; files:number;
+  name:string; done:number; total:number; action:"Downloading"|"Uploading"|"Checking"; speed:number; index:number; files:number;
 };
 
 export class Browser {
@@ -111,11 +111,12 @@ export class Browser {
     finally{this.controller=undefined;this.transfer=undefined;}
   }
 
-  private meter(action:Progress["action"],name:string,index=1,files=1){
-    const start=performance.now();
+  private meter(action:Progress["action"],name:string,index=1,files=1,base=0){
+    let start=0;
     return (done:number,total:number)=>{
+      start ||= performance.now();
       const elapsed=(performance.now()-start)/1000;
-      this.transfer={name,action,done,total,index,files,speed:elapsed>0.08?done/elapsed:0};
+      this.transfer={name,action,done,total,index,files,speed:elapsed>0.08?(done-base)/elapsed:0};
     };
   }
 
@@ -133,6 +134,16 @@ export class Browser {
     this.success(file.name===name?"Saved to "+this.library().name:"Saved as "+file.name);
     void this.refresh();
     return file;
+  }
+
+  async resume(item:PendingUpload,data:File){
+    if(!this.writable)throw Error("Choose a writable server folder first.");
+    const api=this.api;
+    try{
+      const file=await this.run(signal=>api.resume(item,data,signal,
+        this.meter("Checking",item.name),this.meter("Uploading",item.name,1,1,item.offset),this.resolve));
+      this.success("Saved "+file.name);
+    }finally{void this.refresh();}
   }
 
   async upload(files:UploadFile[],replace?:NativeEntry){

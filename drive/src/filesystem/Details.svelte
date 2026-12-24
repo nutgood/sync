@@ -6,6 +6,7 @@
   import IconButton from "../ui/IconButton.svelte";
   import Modal from "../ui/Modal.svelte";
   import Spinner from "../ui/Spinner.svelte";
+  import Storage from "./Storage.svelte";
   import { reason,target,validate } from "./client";
   import type { Browser } from "./browser.svelte";
   import type { Dialog } from "./dialogs";
@@ -102,15 +103,16 @@
 {/snippet}
 
 <Modal title={restore?"Restore version?":titles[dialog.kind]} onClose={close} {busy}
-  class={dialog.kind==="note"||dialog.kind==="versions"?"library-wide":""}>
+  class={dialog.kind==="note"||dialog.kind==="versions"||dialog.kind==="info"?"library-wide":""}>
   <form onsubmit={submit}>
     {#if dialog.kind==="info"}
       <div class="host"><Server size={22}/><strong><bdi>{library.name}</bdi></strong><span class="view-only">{library.access}</span></div>
       <p>This folder is shared with applications on the host. Anyone with access on the server can read the original files and file names.</p>
       <p>{library.history==="full"
         ?"The server saves a copy of each file version it observes. Changes between scans may be missed."
-        :"The server keeps versions replaced or deleted through Sync. Changes in other apps may have no saved copy."}</p>
-      <p>Up to {library.keep} earlier {library.keep===1?"version":"versions"} per file. Files in this library require an online connection.</p>
+        :"Sync keeps previous versions when you replace files here. Deletions go to library trash. Changes made in other apps may have no saved copy."}</p>
+      <p>Up to {library.keep} earlier {library.keep===1?"version":"versions"} per file. {#if library.trashDays}Trash is cleared after {library.trashDays} {library.trashDays===1?"day":"days"}.{/if} Files in this library require an online connection.</p>
+      {#if library.access==="owner"}<Storage client={browser.api}/>{/if}
     {:else if dialog.kind==="folder" || dialog.kind==="rename" || dialog.kind==="note"}
       <label>{dialog.kind==="folder"?"Folder name":dialog.kind==="note"?"File name":"Name"}
         <input required data-focus bind:value={name} autocomplete="off"/>
@@ -127,7 +129,7 @@
     {:else if dialog.kind==="delete"}
       <p><strong><bdi>{dialog.file.name}</bdi></strong> will also disappear from the server folder and other apps using it.
         {#if dialog.file.kind==="folder"}This includes everything inside the folder.{/if}</p>
-      <p>You can restore it until the library owner empties the trash.</p>
+      <p>{#if library.trashDays}Library trash automatically removes items after {library.trashDays} {library.trashDays===1?"day":"days"}. The owner can remove them sooner.{:else}You can restore it until the library owner empties the trash.{/if}</p>
     {:else if dialog.kind==="empty" || dialog.kind==="purge"}
       <p>{#if dialog.kind==="empty"}
         Permanently delete all <strong>{dialog.count} {dialog.count===1?"item":"items"}</strong> in the trash for <strong><bdi>{library.name}</bdi></strong>?

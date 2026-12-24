@@ -1,7 +1,7 @@
 import { message, OfflineError, type Bridge } from "../bridge";
 import { saveDownload } from "../content";
 import type { Item } from "../types";
-import type { Action, Library, NativeEntry, Page, Response, Target, Version } from "./types";
+import type { Action, Library, NativeEntry, Page, PendingUpload, Response, Target, Version } from "./types";
 
 const partSize = 4 * 1024 * 1024;
 export const target = ({node,revision}:Target):Target=>({node,revision});
@@ -14,7 +14,7 @@ export function reason(e:unknown) {
   if (text.includes("not_found")) return "This item or folder is no longer available. Go back to the library and refresh.";
   if (text.includes("not_admin")) return "Only the library owner can permanently delete files.";
   if (text.includes("not_writer")) return "This library is read-only for your account.";
-  if (text.includes("quota_exceeded")) return "The server is out of space or the upload exceeds the library’s staging limit.";
+  if (text.includes("quota_exceeded")) return "The library has reached a storage limit. Check free space, version history and unfinished uploads.";
   if (text.includes("invalid_request")) return "Check the name and destination. Folders with unsupported items can’t be moved to Trash.";
   if (text.includes("unavailable") || e instanceof OfflineError) return "Can’t reach this library. Check your connection and try again.";
   return text;
@@ -141,10 +141,40 @@ export class LibraryClient {
       name=validate(copy);
       return begin(name);
     });
-    const {upload}=staged;
+    return this.continueWrite(staged.upload,name,data,0,signal,progress,resolve,true);
+  }
+
+  async resume(item:PendingUpload,data:File,signal:AbortSignal,check:Progress,progress:Progress,
+    resolve:(name:string)=>Promise<string|undefined>){
+    const {upload,name,size,offset:through}=item;
+    if(data.size!==size)throw Error("That file has a different size. Choose the original file to resume.");
+    if(!Number.isSafeInteger(through)||through<0||through>size)throw Error("Invalid upload position.");
+    // A file name, modification time and size do not prove that this is
+    // the same file. Compare the entire accepted prefix without uploading
+    // it again. The server checks the device and offset for each batch.
+    check(0,through);
+    for(let offset=0;offset<through;){
+      const from=offset;
+      const {checksums}=await retry(()=>this.request({op:"uploadChecksums",upload,offset:from,through},"checksums"),signal);
+      if(!checksums.length || checksums.length>16)throw Error("Invalid resume checksums.");
+      for(const expected of checksums){
+        signal.throwIfAborted();
+        if(offset>=through)throw Error("Invalid upload position.");
+        const end=Math.min(offset+partSize,through);
+        const hash=await crypto.subtle.digest("SHA-256",await data.slice(offset,end).arrayBuffer());
+        const encoded=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,"0")).join("");
+        if(encoded!==expected)throw Error("This file differs from the saved upload. Choose the original file to resume.");
+        check(offset=end,through);
+      }
+    }
+    return this.continueWrite(upload,name,data,through,signal,progress,resolve,false);
+  }
+
+  private async continueWrite(upload:string,name:string,data:Blob,from:number,signal:AbortSignal,progress:Progress,
+    resolve:(name:string)=>Promise<string|undefined>,fresh:boolean){
     try{
-      progress(0,data.size);
-      for(let offset=0;offset<data.size;){
+      progress(from,data.size);
+      for(let offset=from;offset<data.size;){
         const chunk=data.slice(offset,offset+partSize);
         const next=await retry(()=>this.bridge.call("filesystemPart",{
           library:this.library.id,upload,offset,length:chunk.size,
@@ -166,7 +196,11 @@ export class LibraryClient {
         }
       }
     }catch(e){
-      await this.request({op:"cancel",upload},"done").catch(()=>{});
+      // A failed connection must leave durable progress available on
+      // this device. A rejected resume must not erase another tab's work.
+      if(fresh && ((e as Error)?.name==="AbortError" || !(data instanceof File))){
+        await this.request({op:"cancel",upload},"done").catch(()=>{});
+      }
       throw e;
     }
   }

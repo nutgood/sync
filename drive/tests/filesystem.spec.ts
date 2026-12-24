@@ -3,7 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { diagnose, expect, type Instance, register, test } from "./fixtures";
+import { diagnose, expect, inspectWorker, type Instance, register, test } from "./fixtures";
 import { action, button, bytes, dialog, field, heading, open, screenshot } from "./actions";
 
 test.skip(process.platform!=="linux","Native host libraries require Linux.");
@@ -143,5 +143,64 @@ test("native multipart upload, download, move, replace, restore and permanently 
     await button(page,"Empty trash").click();
     await button(page,"Delete permanently").click();
     await expect(heading(page,"Library trash is empty")).toBeVisible();
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("interrupted native upload verifies the saved prefix before resuming on refresh",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    const size=4*1024*1024;
+    const payload=randomBytes(2*size+155);
+    const name="Lake survey.dat";
+    const file={name,mimeType:"application/octet-stream",buffer:payload};
+    const offsets:number[]=[];
+    let interrupt=true;
+    await context.route("**/v1/filesystem/field/uploads/**",async route=>{
+      const req=route.request();
+      if(req.method()==="PUT"){
+        const offset=Number(req.url().split("/").at(-1));
+        if(interrupt && offset>=size)return route.abort("failed");
+        offsets.push(offset);
+      }
+      return route.continue();
+    });
+    await field(page,"Upload library files").setInputFiles(file);
+    const pending=page.getByRole("region",{name:"Unfinished uploads"});
+    await expect(pending).toBeVisible({timeout:10_000});
+    expect(offsets).toEqual([0]);
+    await expect(open(page,name)).toHaveCount(0);
+    await page.reload();
+    await button(page,"Field archive").click();
+    await expect(pending).toContainText(name);
+    await screenshot(page,"native-resume");
+    await button(page,"Library storage").click();
+    await expect(dialog(page).getByText("Reserved for uploads")).toBeVisible();
+    await screenshot(page,"native-storage");
+    await button(page,"Done").click();
+    interrupt=false;
+    const wrong=Buffer.from(payload);
+    wrong[32770]^=1;
+    const select=async(buffer:Buffer)=>{
+      const chooser=page.waitForEvent("filechooser");
+      await pending.getByRole("button",{name:"Resume"}).click();
+      await (await chooser).setFiles({...file,buffer});
+    };
+    await select(wrong);
+    await expect(pending.getByRole("alert")).toContainText("differs from the saved upload");
+    expect(offsets).toEqual([0]);
+    await expect(open(page,name)).toHaveCount(0);
+    await select(payload);
+    await expect(open(page,name)).toBeVisible();
+    await expect(pending).toHaveCount(0);
+    expect(offsets).toEqual([0,size,2*size]);
+    expect((await readFile(join(root,name))).equals(payload)).toBe(true);
+    await writeFile(join(root,"~$journal.xlsx"),"temporary");
+    await button(page,"My drive").click();
+    await button(page,"Field archive").click();
+    await page.getByText("Skipped 1 entry",{exact:true}).click();
+    await expect(page.getByText("~$journal.xlsx")).toBeVisible();
+    await expect(open(page,"~$journal.xlsx")).toHaveCount(0);
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });

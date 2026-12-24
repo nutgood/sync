@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount,untrack } from "svelte";
   import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Download, Ellipsis, FilePenLine,
-    FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LockKeyholeOpen,
+    FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, HardDrive, History, Info, LockKeyholeOpen,
     RefreshCw, RotateCcw, Trash2, Upload, X } from "@lucide/svelte";
   import type { Bridge } from "../bridge";
   import { date, readable } from "../common";
@@ -19,6 +19,7 @@
   import Details from "./Details.svelte";
   import FileView from "./FileView.svelte";
   import SaveCopy from "./SaveCopy.svelte";
+  import Pending from "./Pending.svelte";
   import type { Dialog } from "./dialogs";
 
   let {bridge,library,location,query,go,success,paused,renew}:{
@@ -153,6 +154,9 @@
       <Check size={15}/>{rows.length.toLocaleString()} {rows.length===1?"item":"items"}
     {/if}
   </span>
+  {#if owner}
+    <IconButton label="Library storage" onclick={()=>dialog={kind:"info"}}><HardDrive size={17}/></IconButton>
+  {/if}
   {#if !trash}
     <button class="trash-link" onclick={()=>go({id:library.id,path:[],trash:true})}><Trash2 size={16}/>Library trash</button>
   {/if}
@@ -166,10 +170,22 @@
   </div>
 {/if}
 {#if page?.skipped}
-  <p class="notice">Skipped {page.skipped} {page.skipped===1?"entry":"entries"}. Only ordinary files and folders with supported names appear here.</p>
+  <details class="notice skipped">
+    <summary>Skipped {page.skipped} {page.skipped===1?"entry":"entries"}</summary>
+    <ul>
+      {#each page.notices??[] as item}
+        <li><strong><bdi>{item.name}</bdi></strong> · {item.reason==="ignored"?"Excluded by library settings":item.reason==="unavailable"?"Busy or temporarily unavailable":"Unsupported file type, link or mount"}</li>
+      {/each}
+    </ul>
+    {#if page.skipped>(page.notices?.length??0)}Some entries have unsupported names or exceed this list’s limit.{/if}
+  </details>
+{/if}
+{#if edit && !trash && page}
+  {#key library.id}<Pending {browser}/>{/key}
 {/if}
 {#if trash}
-  <p class="notice">Deleted items in <bdi>{library.name}</bdi> stay here until the owner removes them.
+  <p class="notice">Deleted items in <bdi>{library.name}</bdi>
+    {#if library.trashDays}are kept for up to {library.trashDays} {library.trashDays===1?"day":"days"}.{:else}stay here until the owner removes them.{/if}
     {#if library.history==="managed"} Files deleted outside Drive may have no saved copy.{/if}
   </p>
 {/if}
@@ -215,7 +231,7 @@
           {:else if trash && edit && file.recoverable}
             <IconButton class="quick" label={"Restore "+file.name} disabled={busy} onclick={()=>dialog={kind:"restore",file}}><RotateCcw size={16}/></IconButton>
           {/if}
-          <IconButton label={"More actions for "+file.name} aria-haspopup="menu" onclick={e=>menu={at:anchor(e),file}}><Ellipsis size={20}/></IconButton>
+          <IconButton label={"More actions for "+file.name} disabled={busy || browser.loading} aria-haspopup="menu" onclick={e=>menu={at:anchor(e),file}}><Ellipsis size={20}/></IconButton>
         </div>
       </div>
     {/each}
@@ -289,6 +305,9 @@
 
 <style>
   h1 { overflow-wrap:anywhere }
+  .skipped {margin-bottom:14px}
+  .skipped summary {cursor:pointer;font-weight:550}
+  .skipped ul {list-style:none;margin:8px 0 0;padding:0;line-height:1.65}
   .native-toolbar,.mode,.trash-link,.native-count,.entry,.row-actions,.by,.transfer { display:flex; align-items:center }
   .native-toolbar { gap:17px; margin:18px 0 22px; flex-wrap:wrap; font-size:13px; color:var(--muted) }
   .mode { padding:6px 10px; gap:7px; border-radius:8px; font-size:12px; font-weight:550; background:#fff4df; color:#85510e }
