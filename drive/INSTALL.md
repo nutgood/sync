@@ -80,6 +80,14 @@ site data, changing origins or deleting the browser profile. A browser
 that evicts site data can lose unsent edits. See
 [offline storage and limits](../docs/impl/offline.md).
 
+## Play video and audio
+
+Open a supported recording to play or seek in the browser, including from a view-only link. Drive reads and verifies the portions the player requests. Opening a recording does not require saving it or waiting for the full transfer. A player can buffer ahead, request the end of the file for its index, or eventually read the whole file. **Download** still saves a separate copy.
+
+Serve Drive over HTTPS or loopback. Allow service workers on the Drive origin and serve `/drive-media.js` directly from the web image without caching or redirects. Keep the default Drive headers. The worker handles playback in the viewing tab, with a fresh URL per preview. It holds no session keys or persistent media cache. API traffic continues to use the configured Sync origin. Closing the viewer cancels outstanding reads. If another device replaces the file while you seek, reopen it to switch revisions.
+
+Playback depends on browser and device codecs. For a file the browser cannot decode, use **Download** and a local player. The server does no transcoding.
+
 ## Office files
 
 Drive includes PDF previews and lightweight editing for DOCX, XLSX, PPTX, ODT, ODS and ODP. The optional full editor runs on the user's device. By default, the browser downloads the editor directly from the vendor on first Office use. Set `DRIVE_OFFICE=ask` to require a click before downloading. To serve it from your own host, prepare a directory with `./drive.sh office "$HOME/sync-office-v1"` and set `DRIVE_OFFICE="$HOME/sync-office-v1"` on the web service. Set `DRIVE_OFFICE=off` to disable the optional suite. The [Office guide](../docs/impl/office.md) covers browser requirements, mirrors, file limits and recovery.

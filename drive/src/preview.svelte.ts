@@ -3,6 +3,7 @@ import { message } from "./bridge";
 import { fileType } from "./common";
 import { canText } from "./content";
 import { target } from "./model";
+import { playback, playbackType } from "./playback";
 import type { Item } from "./types";
 
 export type TextDocument = { body: string; bom: boolean; newline: string | null };
@@ -41,6 +42,8 @@ export function preview(client: () => Bridge, get: () => Item, thumb: boolean, e
   const node = $derived(target(get()).node);
   const version = $derived(get().version);
   const media = $derived(get().media?.split(";")[0].toLowerCase());
+  const format = $derived(playbackType(get().name, media));
+  const bytes = $derived(get().size);
   const text = $derived(canText(get()));
   const allowed = $derived.by(() => {
     const item = get();
@@ -48,7 +51,7 @@ export function preview(client: () => Bridge, get: () => Item, thumb: boolean, e
     const kind = fileType(item);
     const size = (item.size ?? Infinity) / (1024 * 1024);
     return text || (kind === "image" && size < (thumb ? 2 : 32)) ||
-      (!thumb && (kind === "audio" || kind === "video") && size < 128);
+      (!thumb && (kind === "audio" || kind === "video"));
   });
   $effect(() => {
     if (!allowed) { data = {}; return; }
@@ -59,6 +62,13 @@ export function preview(client: () => Bridge, get: () => Item, thumb: boolean, e
     const { signal } = controller;
     let url = "";
     data = {loading:true};
+    if (!thumb && !asText && format) {
+      if (!version || !bytes) { data = {error:"This file has no playable content."}; return; }
+      void playback(client(), {space,node,version}, format, bytes, signal).then(src => {
+        if (!signal.aborted) data = {url:src};
+      }).catch(err => { if (!signal.aborted) data = {error:message(err)}; });
+      return () => controller.abort();
+    }
     void client().preview({space,node},thumb,signal).then(async blob => {
       if (signal.aborted) return;
       if (asText) {

@@ -1,46 +1,12 @@
-import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { unzipSync } from "fflate";
 import office from "../src/office/engine.json" with { type: "json" };
 import { button, field, add, bytes, choose, createLink, edit, heading, open, screenshot, sync } from "./actions";
-import { expect, finishSetup, Instance, register, test } from "./fixtures";
-import { driveWeb } from "./drive-web";
-import { loopbackPorts } from "./ports";
+import { expect, finishSetup, register, test } from "./fixtures";
+import { split } from "./split";
 import { Provider } from "./oidc-provider";
 
 const bin = process.env.DRIVE_WEB_BIN;
 test.skip(!bin, "Run ./drive.sh test for the separate Drive web server");
-
-async function split(provider?: Provider, privateAdmin=false) {
-  const server = new Instance(["--api-only"]);
-  const [app, api, notes] = (await loopbackPorts(3)).map((port) => "http://127.0.0.1:" + port);
-  const key = randomBytes(32).toString("hex");
-  const secret = resolve(server.data, "operator");
-  writeFileSync(secret, key + "\n", { mode: 0o600 });
-  server.environment = {
-    DRIVE_PUBLIC_URL: app, FSYNC_PUBLIC_URL: api, FSYNC_ADMIN_TOKEN_FILE: secret,
-    FSYNC_BROWSER_APPS: JSON.stringify([{ origin: notes, clientId: "notes-web" }]),
-  };
-  const admin=privateAdmin?api.replace("127.0.0.1","localhost"):api;
-  if (privateAdmin) server.environment.FSYNC_ADMIN_PUBLIC_URL=admin;
-  server.origin = api;
-  const { start, stop } = driveWeb(bin!, app, api);
-  const cleanup = async () => { await stop(); await server.cleanup(); await provider?.close(); };
-  try {
-    if (provider) {
-      await provider.start();
-      provider.configure(server);
-      provider.allowAdmin = true;
-      server.environment.FSYNC_ADMIN_OIDC_USE_DRIVE = "true";
-      server.environment.FSYNC_ADMIN_OIDC_GROUPS = '["operators"]';
-      provider.override = { groups: ["operators"] };
-    }
-    await server.start(true, resolve("dist-admin"));
-    await start();
-    return { server, api, app, key, notes, stop, start, admin, cleanup };
-  } catch (err) { await cleanup(); throw err; }
-}
 
 test("the static Drive app uses a different Sync host for sign-in, live links and downloads", async ({ page, browser, request }) => {
   const { server, app, api, stop, start, cleanup } = await split();

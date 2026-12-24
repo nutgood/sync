@@ -66,13 +66,15 @@ impl WebPolicy {
             format!(" {api} {}", api.replacen("http", "ws", 1))
         };
         let csp = format!(
-            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'{extra}; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'{extra}; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
         );
         Ok(Self {
             host: HeaderValue::from_str(site.split_once("://").unwrap().1)?,
             origin: HeaderValue::from_str(&site)?,
-            csp: HeaderValue::from_str(&csp)?,
-            drive_csp: HeaderValue::from_str(&format!("{csp}; frame-src 'self'"))?,
+            csp: HeaderValue::from_str(&format!("{csp}; media-src blob:"))?,
+            drive_csp: HeaderValue::from_str(&format!(
+                "{csp}; media-src 'self' blob:; frame-src 'self'"
+            ))?,
         })
     }
 

@@ -8,18 +8,24 @@
 
   let {file,data}: {file:Item; data:Content} = $props();
   const type = $derived(fileType(file));
+  let failed = $state<string>();
 </script>
 
 <div class="preview-stage">
   {#if data.loading}
     <Spinner size={32}/>
+  {:else if data.url && failed === data.url}
+    <div class="no-preview" role="alert">
+      <FileIcon entry={file} size={64}/>
+      <p>Playback stopped. Reopen this file to try again or download it to use another player.</p>
+    </div>
   {:else if data.url && type === "image"}
     <img alt={file.name} src={data.url}/>
   {:else if data.url && type === "video"}
     <!-- svelte-ignore a11y_media_has_caption (user-provided media may have embedded captions) -->
-    <video src={data.url} controls></video>
+    <video src={data.url} aria-label={file.name} crossorigin="anonymous" controls playsinline preload="metadata" onerror={()=>failed=data.url}></video>
   {:else if data.url && type === "audio"}
-    <audio src={data.url} controls></audio>
+    <audio src={data.url} aria-label={file.name} crossorigin="anonymous" controls preload="metadata" onerror={()=>failed=data.url}></audio>
   {:else if data.text && type === "sheet"}
     <CsvPreview name={file.name} text={data.text.body}/>
   {:else if data.text}

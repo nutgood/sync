@@ -98,6 +98,9 @@ pub fn assets(
         get(|| async { StatusCode::NOT_FOUND }),
     );
     for (file, data) in &files {
+        if file == "drive-media.js" && matches!(site, Site::Admin { .. }) {
+            continue;
+        }
         let path = Path::new(file);
         let Some(mime) = public::mime(path) else {
             continue;

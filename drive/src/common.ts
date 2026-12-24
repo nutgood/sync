@@ -1,4 +1,5 @@
 import type { Entry, Id } from "./types";
+import { playbackType } from "./playback";
 export function readable(bytes: number | null | undefined) {
   return formatBytes(bytes, ["B", "KB", "MB", "GB", "TB", "PB"]);
 }
@@ -38,8 +39,8 @@ export function fileType(item: Pick<Entry, "kind" | "media" | "name">) {
   if (item.kind === "document") return "document";
   const type = item.media?.split(";")[0].toLowerCase() || "";
   if (/^image\/(jpeg|png|gif|webp|avif|bmp)$/.test(type)) return "image";
-  if (/^video\/(mp4|webm|ogg|quicktime)$/.test(type)) return "video";
-  if (/^audio\/(mpeg|ogg|webm|aac|flac|wav|x-wav|mp4)$/.test(type)) return "audio";
+  const format = playbackType(item.name, type);
+  if (format) return format.startsWith("video/") ? "video" : "audio";
   if (type === "application/pdf" || /\.pdf$/i.test(item.name)) return "pdf";
   if (/\.(docx?|odt)$/i.test(item.name)) return "word";
   if (/\.(pptx?|odp)$/i.test(item.name)) return "slides";

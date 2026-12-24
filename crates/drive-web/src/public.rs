@@ -29,6 +29,14 @@ pub fn files(root: &Path) -> io::Result<Vec<String>> {
         ));
     }
     let mut paths = vec!["index.html".to_string()];
+    // The media fetch worker must be served at the Drive origin root.
+    // Keep the exact name allowlisted and reject links just like index.html.
+    match root.join("drive-media.js").symlink_metadata() {
+        Ok(meta) if meta.is_file() => paths.push("drive-media.js".into()),
+        Ok(_) => return Err(io::Error::other("expected a regular media worker")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     for entry in fs::read_dir(&assets)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() || mime(&entry.path()).is_none() {
@@ -107,6 +115,9 @@ mod tests {
         symlink("../private", assets.join("other.js")).unwrap();
         fs::write(assets.join("other.js.br"), b"other").unwrap();
         assert_eq!(files(root).unwrap(), ["assets/check.js", "index.html"]);
+        symlink("private", root.join("drive-media.js")).unwrap();
+        assert!(files(root).is_err());
+        fs::remove_file(root.join("drive-media.js")).unwrap();
         fs::rename(&assets, root.join("elsewhere")).unwrap();
         symlink("elsewhere", &assets).unwrap();
         assert!(files(root).is_err());
