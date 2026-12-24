@@ -153,8 +153,9 @@ impl NativeHandle {
         self.shared.run_result.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Stops `sync.run()`, drops pending jobs and, unless called from the client thread
-    /// itself, waits for the thread to exit (at most about [`SHUTDOWN_WAIT`]).
+    /// Signals `sync.run()` to stop and gives the loop up to ten seconds to finish.
+    /// Drops unfinished jobs and waits for the client thread to exit unless called
+    /// from that thread.
     pub fn shutdown(self) {
         let _ = self.tx.send(Msg::Shutdown);
         if std::thread::current().id() == self.shared.thread_id {

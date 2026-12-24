@@ -1,5 +1,22 @@
 //! Sync native host glue (`docs/impl/decisions/client.md` C-19).
 //!
+//! [`native_host`] enables transfer workers automatically. Pass [`file_source`]
+//! directly to [`fsync_client::Space::put`] to stream a local file. For a
+//! selection, use [`fsync_client::Space::put_many`] and [`save_files`].
+//!
+//! ```no_run
+//! use fsync_client::Space;
+//! use fsync_client_native::{file_source, save_file, FileMode};
+//!
+//! async fn copy(space: &Space) -> Result<(), Box<dyn std::error::Error>> {
+//!     let source = file_source("recording.flac").await?;
+//!     let node = space.put("/Music/recording.flac", source, Default::default()).await?;
+//!     space.flush().await?;
+//!     save_file(node.read(None), "copy.flac", FileMode::CreateNew).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
 //! - [`ReqwestTransport`]: HTTP over reqwest + rustls, never following redirects (C-19.1).
 //! - [`WsConnection`]: the realtime WebSocket over tokio-tungstenite (C-19.2).
 //! - [`FileStore`]: the durable file-backed `LocalStore` with an exclusive lock, an

@@ -1,5 +1,11 @@
 //! Sync portable client core (`docs/impl/decisions/client.md`).
 //!
+//! Write a file with [`Space::put`] or commit a selection atomically with
+//! [`Space::put_many`]. Both return after the local commit. Keep [`Sync::run`]
+//! running to deliver pending changes, or await [`Space::flush`] before
+//! exiting. Stream verified bytes into a [`ByteSink`] with [`Node::read_to`].
+//! For progress and cancellation, wrap a call with [`Sync::transfer`].
+//!
 //! A single-threaded, sans-IO-style engine: the host supplies HTTP and realtime transports,
 //! the local store, the clock and ID tokens ([`Host`], client.md C-2); the core never spawns
 //! tasks and exposes futures. [`Sync::run`] is the background loop (C-15).

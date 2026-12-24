@@ -27,7 +27,7 @@ const RUN_STOP_WAIT: Duration = Duration::from_secs(10);
 #[derive(Parser, Debug)]
 #[command(name = "fsync", version, about = "Sync command-line client")]
 struct Cli {
-    /// Instance origin, e.g. https://sync.example.org.
+    /// Instance origin, for example <https://sync.example.org>.
     #[arg(long, env = "FSYNC_INSTANCE")]
     instance: String,
     /// Local replica directory (default: $XDG_DATA_HOME/fsync or ~/.local/share/fsync).
@@ -42,7 +42,7 @@ struct Cli {
     /// Sign in at the instance's bundled dev issuer as this email.
     #[arg(long, env = "FSYNC_DEV_EMAIL")]
     dev_email: Option<String>,
-    /// Issuer URL for --dev-email (default: <instance>/oidc).
+    /// Issuer URL for --dev-email. Defaults to /oidc on the instance origin.
     #[arg(long)]
     issuer: Option<String>,
     /// Sign in through this trusted OpenID issuer using the system browser.

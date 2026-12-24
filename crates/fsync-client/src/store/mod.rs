@@ -2,7 +2,7 @@
 //! typed access layer over the host's [`LocalStore`](crate::host::LocalStore).
 //!
 //! Every record goes through proto's deterministic codec (encoding.md E-16.1): text keys in
-//! canonical order, written by [`cbor_record!`] and decoded with `MapDecoder::strict`.
+//! canonical order, written by `cbor_record!` and decoded with `MapDecoder::strict`.
 
 pub mod memory;
 
