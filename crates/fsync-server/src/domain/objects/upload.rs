@@ -6,7 +6,7 @@ use crate::auth::session::lookup_session_tx;
 use crate::domain::quota::finish_upload_reservation;
 use crate::http::storage::ObjectPhase;
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 
 pub(crate) struct Upload {
     pub id: [u8; 32],
@@ -173,20 +173,30 @@ pub(crate) async fn upload(
         .uploads
         .measure(ObjectPhase::Prepare, prepare(st, ctx, principal, &items))
         .await?;
-    let puts = plan.iter().zip(items).map(|(item, upload)| async move {
-        if let Some(intent) = item.intent {
-            let bytes = upload.data.ok_or_else(ApiError::unavailable)?;
-            st.blobs.put(BlobKey(intent.object), bytes).await?;
-        }
-        Ok::<_, ApiError>(())
-    });
+    // A group can span a whole small file. Limit active PUTs independently
+    // so a pair of uploads does not crowd out reads. Refill each slot as
+    // it completes, even when an earlier object is slow.
+    let puts = stream::iter(plan.iter().copied().zip(items).enumerate())
+        .map(|(index, (item, upload))| async move {
+            let intent = item.intent?;
+            let Some(bytes) = upload.data else {
+                return Some((index, ApiError::unavailable()));
+            };
+            st.blobs
+                .put(BlobKey(intent.object), bytes)
+                .await
+                .err()
+                .map(|error| (index, error.into()))
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<_>>();
     let mut failure = st
         .uploads
-        .measure(ObjectPhase::Put, join_all(puts))
+        .measure(ObjectPhase::Put, puts)
         .await
         .into_iter()
-        .enumerate()
-        .find_map(|(index, result)| result.err().map(|error| (index, error)));
+        .flatten()
+        .min_by_key(|(index, _)| *index);
     loop {
         let count = failure.as_ref().map_or(plan.len(), |f| f.0);
         if count == 0 {

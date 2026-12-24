@@ -55,6 +55,12 @@ impl BlobStore for Delayed {
                 }
                 // Emulate an ambiguous failure after the object was written.
                 200 => return Err(BlobError::Unavailable("finishing PUT")),
+                201 => {
+                    // Earlier in request order but fails after another
+                    // slot has already finished the last object.
+                    self.control.resume.notified().await;
+                    return Err(BlobError::Unavailable("late PUT failure"));
+                }
                 300 => self.control.resume.notify_one(),
                 _ => {}
             }
@@ -111,6 +117,31 @@ async fn failed_object_keeps_only_the_ordered_prefix_and_reaps_late_writes() {
         let size = h.srv.server().state().blobs.len(key).await.unwrap();
         assert_eq!(size, (len == 100).then_some(100));
     }
+}
+
+#[tokio::test]
+async fn a_slow_first_failure_limits_publication_across_put_windows() {
+    let (h, control) = server().await;
+    let owner = h.create_person("owner@example.org").await;
+    let s = h.session(&owner).await;
+    let space = seed_space(&h, &owner, NS).await;
+    let mut chunks: Vec<_> = (0..20).map(|i| chunk(i, 400)).collect();
+    chunks[3] = chunk(3, 201);
+    chunks[9] = chunk(9, 200);
+    chunks[19] = chunk(19, 300);
+    let bytes: Vec<_> = chunks.iter().map(|(data, _)| data.as_slice()).collect();
+    let v = timeout(Duration::from_secs(5), upload(&h, &s, &space, &bytes))
+        .await
+        .expect("a slow PUT must not block the next window");
+    let prefix: Vec<_> = chunks[..3].iter().map(|(_, id)| hex::encode(id)).collect();
+    assert_eq!(v["staged"], json!(prefix));
+    assert_eq!(v["failed"]["chunk_id"], hex::encode(chunks[3].1));
+    assert_eq!(used(&h, &s).await, 1200);
+    assert_eq!(me_usage(&h, &s).await["account"]["reserved"], 0);
+    assert_eq!(control.written.lock().unwrap().len(), 20);
+    h.advance_secs(86401);
+    h.srv.run_maintenance_once().await;
+    assert_eq!(h.srv.blob_count().await, 3);
 }
 
 #[tokio::test]

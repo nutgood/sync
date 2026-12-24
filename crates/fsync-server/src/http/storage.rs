@@ -385,7 +385,10 @@ async fn store_and_stage(
 
         let mut rest = verified.as_slice();
         while !rest.is_empty() {
-            let group = page(rest, 8);
+            // Share reservation and publication commits across a complete
+            // small-chunk group. The same 16 MiB page, eight-group memory
+            // bound and per-store request semaphore still apply.
+            let group = page(rest, 64);
             let _permit = st
                 .uploads
                 .measure(ObjectPhase::Wait, st.file_batches.acquire())
