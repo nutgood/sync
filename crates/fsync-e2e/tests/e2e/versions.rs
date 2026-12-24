@@ -13,6 +13,75 @@ use crate::util::{capture, data, put, read};
 
 const DAY: Duration = Duration::from_secs(86_400);
 
+#[test]
+fn expired_derivative_is_a_cache_miss_and_its_storage_is_collected() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("preview@example.org");
+        let d = env.account(&alice, "Author", DeviceOpts::default()).await;
+        let s = d.sync.space("files").await.unwrap();
+        let n = put(&s, "/guide", b"first").await;
+        d.flush().await;
+        let version = n.conflicts().await.unwrap()[0].id;
+        let log = s.derivative_stream(n.id(), 1).unwrap();
+        let preview = data("cached-layout", 1_000_000);
+        log.reader()
+            .await
+            .unwrap()
+            .replace_derivative(n.id(), version, 1, &preview)
+            .await
+            .unwrap();
+        d.flush().await;
+        assert_eq!(
+            log.reader()
+                .await
+                .unwrap()
+                .latest(preview.len())
+                .await
+                .unwrap()
+                .unwrap()
+                .data
+                .len(),
+            preview.len()
+        );
+        for text in ["second", "third"] {
+            n.write(
+                PutSource::Bytes(text.as_bytes().to_vec()),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        }
+        d.flush().await;
+        let stored = env.server.blob_count().await;
+        let used = d.sync.usage().await.unwrap().account.used;
+        env.advance(32 * DAY);
+        env.server.run_maintenance_once().await;
+        env.server.run_maintenance_once().await;
+        let cold = env
+            .second_device(&d, "New reader", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        let space = cold.sync.space("files").await.unwrap();
+        let copy = eventually(&[&cold], "guide on new reader", || async {
+            space.node("/guide").await.ok()?
+        })
+        .await;
+        assert_eq!(copy.read_all().await.unwrap(), b"third");
+        let reader = space
+            .derivative_stream(copy.id(), 1)
+            .unwrap()
+            .reader()
+            .await
+            .unwrap();
+        assert!(reader.latest(preview.len()).await.unwrap().is_none());
+        assert!(cold.sync.usage().await.unwrap().account.used + 900_000 < used);
+        env.advance(31 * DAY);
+        env.server.run_maintenance_once().await;
+        env.server.run_maintenance_once().await;
+        assert!(env.server.blob_count().await < stored);
+    });
+}
+
 /// C-20.3 E-17 `concurrent_writes_conflict`: spec 8.2 (concurrent heads, deterministic
 /// winner = higher seq, `resolve` merges into one head with both parents), C-10.5.
 #[test]

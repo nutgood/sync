@@ -379,6 +379,8 @@ impl StreamReader {
     /// Return the last entry in this view, including provisional writes.
     /// Superseded objects are never downloaded. Bound the payload before
     /// fetching a referenced object, even if the author is untrusted.
+    /// A derivative whose source version expired is a cache miss. Durable
+    /// application streams still report their missing objects as errors.
     pub async fn latest(&self, max_bytes: usize) -> Result<Option<Entry>, Error> {
         let mut last = None;
         let mut after = 0;
@@ -388,7 +390,12 @@ impl StreamReader {
         }
         match last {
             Some(e) if e.size() > max_bytes => Err(Error::TxTooLarge),
-            Some(e) => Ok(Some(e.load(&self.space).await?)),
+            Some(e) => match e.load(&self.space).await {
+                Err(Error::VersionGone | Error::NotFound) if self.key.source().is_some() => {
+                    Ok(None)
+                }
+                other => other.map(Some),
+            },
             None => Ok(None),
         }
     }

@@ -204,50 +204,55 @@ fn derivative_indexes_survive_a_checkpoint_and_leave_with_the_source() {
 
 #[test]
 fn rejected_preview_never_blocks_the_next_user_write() {
-    let (server, _sync, space) = setup("cache@example.org");
-    block_on(async {
-        let source = space
-            .put("/source", PutSource::Bytes(vec![1]), Default::default())
-            .await
-            .unwrap();
-        space.flush().await.unwrap();
-        let version = source.conflicts().await.unwrap()[0].id;
-        let cache = space.derivative_stream(source.id(), 0).unwrap();
-        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
-        let only = seen.clone();
-        server.set_intercept(move |req| {
-            if req.url.contains("/derived/") {
-                only.set(true);
-                Some(crate::testing::flows::problem_resp(
-                    fsync_proto::ErrorCode::HeadConflict,
-                ))
-            } else {
-                None
-            }
-        });
-        cache
-            .reader()
-            .await
-            .unwrap()
-            .replace_derivative(source.id(), version, 0, b"discardable")
-            .await
-            .unwrap();
-        let keep = space.mkdir("/user").await.unwrap();
-        space.flush().await.unwrap();
-        assert!(seen.get());
-        assert!(space.pending().await.unwrap().is_empty());
-        assert!(
+    use fsync_proto::ErrorCode;
+    for refusal in [
+        ErrorCode::HeadConflict,
+        ErrorCode::KeyNotHeld,
+        ErrorCode::Other("unsupported_preview".into()),
+    ] {
+        let (server, _sync, space) = setup("cache@example.org");
+        block_on(async {
+            let source = space
+                .put("/source", PutSource::Bytes(vec![1]), Default::default())
+                .await
+                .unwrap();
+            space.flush().await.unwrap();
+            let version = source.conflicts().await.unwrap()[0].id;
+            let cache = space.derivative_stream(source.id(), 0).unwrap();
+            let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+            let only = seen.clone();
+            server.set_intercept(move |req| {
+                if req.url.contains("/derived/") {
+                    only.set(true);
+                    Some(crate::testing::flows::problem_resp(refusal.clone()))
+                } else {
+                    None
+                }
+            });
             cache
                 .reader()
                 .await
                 .unwrap()
-                .latest(32)
+                .replace_derivative(source.id(), version, 0, b"discardable")
                 .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(space.node("/user").await.unwrap().unwrap().id(), keep.id());
-    });
+                .unwrap();
+            let keep = space.mkdir("/user").await.unwrap();
+            space.flush().await.unwrap();
+            assert!(seen.get());
+            assert!(space.pending().await.unwrap().is_empty());
+            assert!(
+                cache
+                    .reader()
+                    .await
+                    .unwrap()
+                    .latest(32)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(space.node("/user").await.unwrap().unwrap().id(), keep.id());
+        });
+    }
 }
 
 #[test]

@@ -956,7 +956,7 @@ async fn flush_locked(
                             ..
                         },
                     ) => return Err(e),
-                    Err(Error::Server { .. }) if cur.derivative.is_some() => {
+                    Err(Error::Server { .. } | Error::Protocol(_)) if cur.derivative.is_some() => {
                         drop(_st);
                         cancel(inner, cell, cur.id).await?;
                         continue;
@@ -1058,16 +1058,13 @@ async fn handle_append_error(
     // Derived objects are disposable. A stale source or unsupported host
     // must not leave a preview blocking the original or later user writes.
     if intent.derivative.is_some()
-        && matches!(
+        && !matches!(
             code,
-            ErrorCode::HeadConflict
-                | ErrorCode::NotFound
-                | ErrorCode::NotWriter
-                | ErrorCode::NotMember
-                | ErrorCode::InvalidRequest
-                | ErrorCode::BatchTooLarge
-                | ErrorCode::MissingChunk
-                | ErrorCode::QuotaExceeded
+            ErrorCode::BadDeviceSeq
+                | ErrorCode::StaleKeyring
+                | ErrorCode::LeaseHeld
+                | ErrorCode::RateLimited
+                | ErrorCode::WrongRegion
         )
     {
         cancel_sent(inner, cell, &intent).await?;

@@ -62,9 +62,14 @@ pub(super) async fn observe(
         (_, Some("/healthz" | "/readyz")) => return next.run(request).await,
         (&Method::PUT, Some("/v1/spaces/{space_id}/chunks")) => &stats.upload,
         (&Method::POST, Some("/v1/spaces/{space_id}/chunks/read")) => &stats.download,
-        (&Method::POST, Some("/v1/spaces/{space_id}/log" | "/v1/spaces/{space_id}/trash/log")) => {
-            &stats.commit
-        }
+        (
+            &Method::POST,
+            Some(
+                "/v1/spaces/{space_id}/log"
+                | "/v1/spaces/{space_id}/trash/log"
+                | "/v1/spaces/{space_id}/derived/{tag}/{version}/{slot}/log",
+            ),
+        ) => &stats.commit,
         _ => &stats.other,
     };
     let head = request.method() == Method::HEAD;

@@ -14,9 +14,9 @@ use fsync_proto::api::{
     AccountCreateRequest, AccountCreateResponse, ChainAppendResponse, Checkpoints, EdgesRequest,
     EdgesResponse, Enrollment, EnrollmentCreateRequest, EnrollmentCreateResponse, HaveRequest,
     HaveResponse, IdTokenRequest, InstanceDocument, InviteAdmin, InvitePublic, InviteSendRequest,
-    KeyringAppendResponse, Lease, LogAppendResponse, MasterBlob, MasterBlobPut, Me, MyInvite,
-    NamespaceInfo, Page, ReadRequest, Reservation, ReservationRequest, ResetResponse,
-    SpaceCreateResponse, SpaceSummary, SpaceUsage, UploadResponse, Usage,
+    KeyringAppendResponse, Lease, MasterBlob, MasterBlobPut, Me, MyInvite, NamespaceInfo, Page,
+    ReadRequest, Reservation, ReservationRequest, ResetResponse, SpaceCreateResponse, SpaceSummary,
+    SpaceUsage, UploadResponse, Usage,
 };
 use fsync_proto::ids::{AccountId, InviteId, ManifestId, SpaceId};
 use fsync_proto::json::b64_encode;
@@ -641,7 +641,7 @@ impl Api {
         base: Option<String>,
         discard: bool,
         derivative: Option<crate::store::Derivative>,
-    ) -> Result<LogAppendResponse, Error> {
+    ) -> Result<(), Error> {
         let action = match (discard, derivative) {
             (false, None) => "log".to_string(),
             (true, None) => "trash/log".to_string(),
@@ -653,12 +653,16 @@ impl Api {
             ),
             _ => return Err(Error::Protocol("invalid append target".into())),
         };
-        self.json_resp(
+        // A 2xx response is a hint to fetch and verify the signed log.
+        // Unused response fields, including a malformed or missing JSON
+        // envelope, cannot establish acceptance or prevent verification.
+        self.send(
             Req::new(Method::Post, format!("/v1/spaces/{}/{action}", s.to_hex()))
                 .cbor(batch)
                 .base(base),
         )
         .await
+        .map(|_| ())
     }
 
     pub(crate) async fn lease(&self, s: &SpaceId, base: Option<String>) -> Result<Lease, Error> {

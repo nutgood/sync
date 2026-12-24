@@ -24,9 +24,9 @@ impl Drive {
         publish: bool,
         transfer: JsValue,
     ) -> Result<Value, Error> {
-        let (slot, limit) = match part {
-            Part::Cover => (0, 192 * 1024),
-            Part::Pdf => (1, 32 * 1024 * 1024),
+        let (slot, name, limit) = match part {
+            Part::Cover => (0, "cover", 192 * 1024),
+            Part::Pdf => (1, "pdf", 32 * 1024 * 1024),
         };
         let miss = Ok(json!(false));
         let space = self.space(space).await?;
@@ -77,12 +77,29 @@ impl Drive {
                 .replace_derivative(node, version, slot, &data)
                 .await?;
         } else {
-            let Some(entry) = reader.latest(version.0.len() + limit).await? else {
-                return miss;
+            let max = version.0.len() + limit;
+            let matches = |entry: &fsync_client::streams::Entry| {
+                entry.account == head.author
+                    && entry.data.len() > version.0.len()
+                    && entry.data.starts_with(&version.0)
             };
-            if entry.account != head.author || !entry.data.starts_with(&version.0) {
-                return miss;
-            }
+            let entry = match reader.latest(max).await?.filter(matches) {
+                Some(entry) => entry,
+                None => {
+                    // Older installations used ordinary encrypted event logs.
+                    // These are read-only fallbacks, with the same signer,
+                    // byte, current-version and sharing-period checks.
+                    let previous = space.stream(&format!("drive.preview.{name}.{node}"), 1)?;
+                    let legacy = previous.reader().await?;
+                    match legacy.latest(max).await {
+                        Ok(Some(entry)) if matches(&entry) => entry,
+                        Ok(_) | Err(Error::VersionGone | Error::NotFound | Error::TxTooLarge) => {
+                            return miss;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
             for chunk in entry.data[version.0.len()..].chunks(256 * 1024) {
                 crate::host::receive(&transfer, chunk).await?;
             }
