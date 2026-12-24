@@ -78,7 +78,12 @@ pub fn applies(method: &Method, path: &str) -> bool {
     if method != Method::POST && method != Method::DELETE {
         return false;
     }
-    if !path.starts_with("/v1/") || path.starts_with("/v1/sessions") {
+    // Filesystem writes have upload receipts and conditional targets. Their
+    // private responses must never be cached in the encrypted-space store.
+    if !path.starts_with("/v1/")
+        || path.starts_with("/v1/sessions")
+        || path.starts_with("/v1/filesystem/")
+    {
         return false;
     }
     !(path.ends_with("/log")

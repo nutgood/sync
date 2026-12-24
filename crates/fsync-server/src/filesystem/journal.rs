@@ -1,0 +1,304 @@
+//! One write-ahead intent spans a local SQLite commit and a filesystem move.
+//! A completed rename is recognized by the physical identity of the staged
+//! file. Never replay a write over whatever a second application put there.
+use std::fs::File;
+
+use fsync_proto::filesystem::{Entry, Kind, Target};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::catalog::Catalog;
+use super::error::{Fault, Result, token, valid_token};
+use super::paths::{self, Stamp};
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) enum Place {
+    Live(u64, String),
+    Work(String),
+    Trash(String),
+}
+impl Place {
+    fn open<'a>(&'a self, db: &Catalog) -> Result<(File, &'a str)> {
+        match self {
+            Self::Live(parent, name) => {
+                paths::name(name)?;
+                Ok((db.directory(*parent)?, name))
+            }
+            Self::Work(key) if valid_token(key) => Ok((db.dirs.work.try_clone()?, key)),
+            Self::Trash(key) if valid_token(key) => Ok((db.dirs.trash.try_clone()?, key)),
+            _ => Err(Fault::State("invalid private name in intent")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct Intent {
+    pub source: Place,
+    pub destination: Place,
+    pub stamp: Stamp,
+    pub old: Option<Target>,
+    // When there is no EXCHANGE support the incumbent is moved to a
+    // separate private name before the exclusive install.
+    pub replace: Option<(Stamp, String)>,
+    pub object: Option<String>,
+    pub upload: Option<String>,
+}
+
+fn at(dir: &File, name: &str) -> Result<Option<Stamp>> {
+    match paths::inspect(dir, name) {
+        Err(Fault::Missing) => Ok(None),
+        other => other,
+    }
+}
+
+impl Intent {
+    pub fn new(source: Place, destination: Place, stamp: Stamp, old: Option<Target>) -> Self {
+        Self {
+            source,
+            destination,
+            stamp,
+            old,
+            replace: None,
+            object: None,
+            upload: None,
+        }
+    }
+    pub fn replacing(&mut self, stamp: Stamp) -> Result<()> {
+        self.replace = Some((stamp, token()?));
+        Ok(())
+    }
+    pub fn prepare(&self, db: &Catalog) -> Result<()> {
+        let body =
+            serde_json::to_string(self).map_err(|_| Fault::State("could not serialize move"))?;
+        db.db.execute("INSERT INTO pending VALUES(1,?)", [body])?;
+        Ok(())
+    }
+    pub fn perform(&self, db: &Catalog, portable: bool) -> Result<()> {
+        let (a, src) = self.source.open(db)?;
+        let (b, dst) = self.destination.open(db)?;
+        if at(&a, src)?.as_ref() != Some(&self.stamp) {
+            return Err(Fault::Conflict);
+        }
+        if let Some((prior, retired)) = &self.replace {
+            if at(&b, dst)?.as_ref() != Some(prior) {
+                return Err(Fault::Conflict);
+            }
+            if !portable && paths::exchange(&a, src, &b, dst)? {
+                return Ok(());
+            }
+            paths::move_exclusive(&b, dst, &db.dirs.work, retired, prior)?;
+            db.dirs.work.sync_all()?;
+            b.sync_all()?;
+            if !at(&db.dirs.work, retired)?.is_some_and(|got| prior.same_after_rename(&got)) {
+                return Err(Fault::Conflict);
+            }
+        }
+        if portable {
+            paths::portable_move(&a, src, &b, dst, &self.stamp)
+        } else {
+            paths::move_exclusive(&a, src, &b, dst, &self.stamp)
+        }
+    }
+
+    pub fn commit(&self, db: &Catalog) -> Result<Entry> {
+        self.prepare(db)?;
+        let result = self.perform(db, false);
+        if let Some(entry) = self.settle(db)? {
+            return Ok(entry);
+        }
+        result?;
+        Err(Fault::Conflict)
+    }
+
+    fn abandon(&self, db: &Catalog) -> Result<Option<Entry>> {
+        db.atomic(|| {
+            if let Some(key) = &self.object {
+                db.discard("object", key)?;
+            }
+            if let Place::Work(key) = &self.source
+                && self.upload.is_none()
+            {
+                db.discard("work", key)?;
+            }
+            db.db.execute("DELETE FROM pending", [])?;
+            Ok(None)
+        })
+    }
+
+    pub fn settle(&self, db: &Catalog) -> Result<Option<Entry>> {
+        db.mounted()?;
+        let (a, src) = self.source.open(db)?;
+        let (b, dst) = self.destination.open(db)?;
+        if let Some((prior, retired)) = &self.replace {
+            paths::finish_link(&b, dst, &db.dirs.work, retired, prior)?;
+        }
+        paths::finish_link(&a, src, &b, dst, &self.stamp)?;
+        let observed = at(&b, dst)?;
+        let swapped = observed
+            .as_ref()
+            .is_some_and(|s| s.identity == self.stamp.identity);
+        let mut drop_old = None;
+        if let Some((prior, retired)) = &self.replace {
+            let parked = at(&db.dirs.work, retired)?;
+            if swapped {
+                let (old, key) = if let Some(file) = parked {
+                    (file, retired.as_str())
+                } else {
+                    (
+                        at(&a, src)?.ok_or(Fault::State("displaced file missing"))?,
+                        src,
+                    )
+                };
+                if !old.same_after_rename(prior) {
+                    // A concurrent writer changed the incumbent during the
+                    // exchange. Put those bytes back, retaining the upload.
+                    if key == src && at(&b, dst)? == observed && paths::exchange(&a, src, &b, dst)?
+                    {
+                        a.sync_all()?;
+                        b.sync_all()?;
+                        return self.abandon(db);
+                    }
+                    return Err(Fault::State("a displaced file changed during publication"));
+                }
+                drop_old = Some(key);
+            } else if let Some(old) = parked {
+                // Revert a half-finished two-step replace on network storage.
+                // If someone has already used the name, retain the displaced
+                // file in Trash. Do not overwrite the outside edit.
+                if let Err(e) = paths::move_exclusive(&db.dirs.work, retired, &b, dst, &old) {
+                    if !matches!(e, Fault::Conflict) {
+                        return Err(e);
+                    }
+                    db.save_displaced(
+                        retired,
+                        &old,
+                        self.old.ok_or(Fault::State("missing displaced target"))?,
+                    )?;
+                }
+                db.dirs.work.sync_all()?;
+                b.sync_all()?;
+            } else if let Some(old) = at(&a, src)?
+                && old.identity != self.stamp.identity
+            {
+                // The new file was moved away after an exchange. The old one
+                // must never be treated as an unfinished upload.
+                return Err(Fault::State("publication interrupted by a second rename"));
+            }
+        }
+
+        a.sync_all()?;
+        b.sync_all()?;
+        if !swapped {
+            return self.abandon(db);
+        }
+        let actual = observed.ok_or(Fault::State("publication lost"))?;
+        let old = self.old.map(|t| db.matching(t)).transpose()?;
+        let changed = !self.stamp.same_after_rename(&actual);
+        if changed && let Some(key) = &self.object {
+            // The destination was edited before we could commit. Archive
+            // the exact bytes from the staged object, then let a scan see
+            // the subsequent external modification.
+            db.dirs.object(key)?;
+        }
+        db.atomic(|| {
+            if let Some(key) = drop_old {
+                db.discard("work", key)?;
+            }
+            let entry = match &self.destination {
+                Place::Work(_) => return Err(Fault::State("invalid move destination")),
+                Place::Trash(key) => {
+                    let item = old.as_ref().ok_or(Fault::State("missing trash target"))?;
+                    db.removed(item, Some(key))?;
+                    db.item(item.entry.node)?.entry
+                }
+                Place::Live(parent, name) => {
+                    let rebuilt = matches!(self.source, Place::Work(_));
+                    let new_version = actual.kind == Kind::File && rebuilt;
+                    let reported = if changed && actual.kind == Kind::File {
+                        &self.stamp
+                    } else {
+                        &actual
+                    };
+                    let item = db.observed(
+                        *parent,
+                        name,
+                        reported,
+                        old.as_ref(),
+                        new_version,
+                        self.object.as_deref(),
+                    )?;
+                    if let Some(old) = &old
+                        && rebuilt
+                    {
+                        if let Some(trash) = &old.trash {
+                            db.discard("trash", trash)?;
+                        }
+                        if actual.kind == Kind::Folder {
+                            db.remap_children(old.entry.node, &paths::dir(&b, dst)?, 0)?;
+                        }
+                    }
+                    item.entry
+                }
+            };
+            if let Some(key) = &self.upload {
+                let receipt = serde_json::to_string(&entry)
+                    .map_err(|_| Fault::State("invalid upload receipt"))?;
+                if db.db.execute(
+                    "UPDATE uploads SET receipt=? WHERE handle=?",
+                    params![receipt, key],
+                )? != 1
+                {
+                    return Err(Fault::State("upload intent missing"));
+                }
+            }
+            db.db.execute("DELETE FROM pending", [])?;
+            Ok(Some(entry))
+        })
+    }
+}
+
+impl Catalog {
+    pub fn recover(&self) -> Result<()> {
+        let row: Option<String> = self
+            .db
+            .prepare_cached("SELECT intent FROM pending WHERE slot=1")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        if let Some(text) = row {
+            let op: Intent =
+                serde_json::from_str(&text).map_err(|_| Fault::State("unreadable pending move"))?;
+            op.settle(self)?;
+        }
+        Ok(())
+    }
+
+    pub fn discard(&self, kind: &str, key: &str) -> Result<()> {
+        if !valid_token(key) {
+            return Err(Fault::State("invalid cleanup key"));
+        }
+        self.db
+            .prepare_cached("INSERT OR IGNORE INTO reclaim VALUES(?,?)")?
+            .execute(params![kind, key])?;
+        Ok(())
+    }
+
+    /// Keep both versions of a race with an external creator during a
+    /// non-atomic replacement. A new trash record lets the owner recover it.
+    fn save_displaced(&self, key: &str, stamp: &Stamp, target: Target) -> Result<()> {
+        let old = self.matching(target)?;
+        let source = paths::regular(&self.dirs.work, key, stamp)?;
+        let object = self.dirs.snapshot(&source, stamp)?;
+        self.atomic(||{
+            let node=self.db.execute("INSERT INTO items(parent,name,folder,identity,stamp,mode,size,modified,revision,version,deleted)
+                VALUES(?,?,0,?,?,?,?,?,0,0,?)",params![old.entry.parent,old.entry.name,stamp.identity,stamp.change,
+                    stamp.mode,stamp.size,stamp.modified,self.clock.now_ms()])?;
+            if node!=1{return Err(Fault::State("could not retain displaced file"));}
+            let node=self.db.last_insert_rowid() as u64;
+            let rev=self.change(node,Some(old.entry.parent),None,false)?;
+            self.db.execute("UPDATE items SET revision=?1,version=?1 WHERE id=?2",params![rev,node])?;
+            self.record(node,rev,&object,stamp)?;
+            self.discard("work",key)?;
+            Ok(())
+        })
+    }
+}

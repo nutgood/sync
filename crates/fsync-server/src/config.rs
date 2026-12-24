@@ -19,6 +19,7 @@ pub const ENV_LISTEN: &str = "FSYNC_LISTEN";
 pub const ENV_PUBLIC_URL: &str = "FSYNC_PUBLIC_URL";
 pub const ENV_DATA_DIR: &str = "FSYNC_DATA_DIR";
 pub const ENV_CLUSTER: &str = "FSYNC_CLUSTER";
+pub const ENV_FILESYSTEM_SPACES: &str = "FSYNC_FILESYSTEM_SPACES_FILE";
 pub const ENV_LOG: &str = "FSYNC_LOG";
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +49,8 @@ pub struct Config {
     /// Discovery `api`; signed into sessions; stored without trailing slash.
     pub public_url: String,
     pub data_dir: PathBuf,
+    /// Explicit mapping for optional server-readable directories.
+    pub filesystem_spaces_file: Option<PathBuf>,
     /// Refuse to start on an unmounted local directory in NFS deployments.
     pub require_nfs: bool,
     pub database: crate::store::DatabaseConfig,
@@ -84,6 +87,7 @@ impl Default for Config {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             public_url: "http://127.0.0.1:8080".into(),
             data_dir: PathBuf::from("./data"),
+            filesystem_spaces_file: None,
             require_nfs: false,
             database: Default::default(),
             foundationdb: Default::default(),
@@ -745,6 +749,9 @@ impl Config {
         self.uploads.apply_env(&env)?;
         self.realtime.apply_env(&env)?;
         self.metrics.apply_env(&env)?;
+        if let Some(v) = env(ENV_FILESYSTEM_SPACES) {
+            self.filesystem_spaces_file = Some(v.into());
+        }
         if let Some(v) = env(ENV_CLUSTER) {
             self.cluster = v.parse().map_err(|_| ConfigError::Env {
                 var: ENV_CLUSTER,
@@ -816,6 +823,26 @@ impl Config {
             return Err(invalid(
                 "FSYNC_REPLICA_NAME must be 1 to 128 letters, digits, dots, underscores or hyphens",
             ));
+        }
+        if let Some(path) = &self.filesystem_spaces_file {
+            if !cfg!(target_os = "linux") {
+                return Err(invalid("Native filesystem spaces require a Linux host"));
+            }
+            if self.cluster {
+                return Err(invalid(
+                    "Native filesystem spaces require a single active Sync process",
+                ));
+            }
+            if !path.is_absolute() {
+                return Err(invalid(
+                    "FSYNC_FILESYSTEM_SPACES_FILE must be an absolute path",
+                ));
+            }
+            if !self.public_url_is_loopback() && !self.public_url.starts_with("https://") {
+                return Err(invalid(
+                    "Native filesystem spaces require an HTTPS public URL or loopback",
+                ));
+            }
         }
         if self.cluster {
             if self.s3.is_none() {

@@ -1,0 +1,459 @@
+//! FD-relative filesystem operations. Absolute paths are used only for the
+//! operator's configured directories. Never follow an entry in the library
+//! out of that tree or across a nested mount, including during a rescan.
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use super::error::{Fault, Result, token, valid_token};
+use fsync_proto::filesystem::{Kind, MAX_SIZE, valid_name};
+use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags};
+use rustix::io::Errno;
+
+const SAFE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_XDEV);
+const FLAGS: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);
+
+/// A physical identity plus an observation of its contents. Birth time
+/// distinguishes reused inode numbers when the filesystem supplies it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Stamp {
+    pub kind: Kind,
+    pub identity: String,
+    pub size: u64,
+    pub modified: i64,
+    pub change: String,
+    pub mode: u32,
+}
+impl Stamp {
+    pub fn inspect(file: &File) -> Result<Option<Self>> {
+        let md = file.metadata()?;
+        let kind = if md.is_dir() {
+            Kind::Folder
+        } else if md.is_file() && md.nlink() == 1 && md.len() <= MAX_SIZE {
+            Kind::File
+        } else {
+            return Ok(None);
+        };
+
+        Ok(Some(Self {
+            kind,
+            identity: identity(file)?,
+            size: if kind == Kind::File { md.len() } else { 0 },
+            modified: md
+                .mtime()
+                .saturating_mul(1000)
+                .saturating_add(md.mtime_nsec() / 1_000_000),
+            change: format!(
+                "{}:{}:{}:{}",
+                md.mtime(),
+                md.mtime_nsec(),
+                md.ctime(),
+                md.ctime_nsec()
+            ),
+            mode: md.mode() & 0o777,
+        }))
+    }
+    pub fn require(file: &File) -> Result<Self> {
+        Self::inspect(file)?.ok_or(Fault::Conflict)
+    }
+}
+
+fn root(path: &Path) -> Result<File> {
+    Ok(fs::openat2(
+        fs::CWD,
+        path,
+        OFlags::DIRECTORY | OFlags::RDONLY | FLAGS,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )?
+    .into())
+}
+
+pub(super) fn lock(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .create(true)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .mode(0o600)
+        .open(path)?;
+    if !file.metadata()?.is_file() || file.metadata()?.nlink() != 1 {
+        return Err(Fault::Bad("invalid lock file"));
+    }
+    file.try_lock()
+        .map_err(|_| Fault::Bad("filesystem space is already locked or locking is unavailable"))?;
+    Ok(file)
+}
+
+pub(super) fn name(value: &str) -> Result<()> {
+    if valid_name(value) {
+        Ok(())
+    } else {
+        Err(Fault::Bad("Expected a single ordinary file name."))
+    }
+}
+
+fn within(parent: &File, path: &str, flags: OFlags) -> Result<File> {
+    name(path)?;
+    Ok(fs::openat2(parent, path, flags | FLAGS, Mode::empty(), SAFE)?.into())
+}
+pub(super) fn dir(parent: &File, path: &str) -> Result<File> {
+    within(parent, path, OFlags::DIRECTORY | OFlags::RDONLY)
+}
+
+/// Get metadata without opening a device, FIFO or socket for I/O.
+pub(super) fn inspect(parent: &File, path: &str) -> Result<Option<Stamp>> {
+    match within(parent, path, OFlags::PATH) {
+        Ok(file) => Stamp::inspect(&file),
+        Err(Fault::Conflict | Fault::Bad(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+pub(super) fn regular(parent: &File, path: &str, expected: &Stamp) -> Result<File> {
+    if expected.kind != Kind::File {
+        return Err(Fault::Conflict);
+    }
+    let file = within(
+        parent,
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+    )?;
+    if Stamp::require(&file)? != *expected {
+        return Err(Fault::Conflict);
+    }
+    Ok(file)
+}
+pub(super) fn exclusive(parent: &File, name: &str) -> Result<File> {
+    Ok(fs::openat2(
+        parent,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | FLAGS,
+        Mode::RUSR | Mode::WUSR,
+        SAFE,
+    )?
+    .into())
+}
+
+pub(super) fn absent(parent: &File, path: &str) -> Result<()> {
+    match within(parent, path, OFlags::PATH) {
+        Err(Fault::Missing) => Ok(()),
+        Ok(_) => Err(Fault::Conflict),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn list(parent: &File) -> Result<(Vec<String>, u64)> {
+    let mut names = Vec::new();
+    let mut skipped = 0;
+    for ent in fs::Dir::read_from(parent)? {
+        let ent = ent?;
+        let Ok(n) = ent.file_name().to_str() else {
+            skipped += 1;
+            continue;
+        };
+        if n == "." || n == ".." {
+            continue;
+        }
+        if !valid_name(n) {
+            skipped += 1;
+            continue;
+        }
+        if names.len() >= 250_000 {
+            return Err(Fault::Bad(
+                "This directory has more than 250,000 entries. Split it into smaller folders.",
+            ));
+        }
+        names.push(n.to_owned());
+    }
+    names.sort();
+    Ok((names, skipped))
+}
+
+pub(super) struct Dirs {
+    pub root: File,
+    pub state: File,
+    pub objects: File,
+    pub work: File,
+    pub trash: File,
+    _lock: File,
+}
+
+impl Dirs {
+    pub fn open(export: &Path, state: &Path) -> Result<Self> {
+        let root = root(export)?;
+        let private = self::root(state)?;
+        let mount = |f: &File| fs::statx(f, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID);
+        if root.metadata()?.dev() != private.metadata()?.dev()
+            || mount(&root)?.stx_mnt_id != mount(&private)?.stx_mnt_id
+        {
+            return Err(Fault::Bad(
+                "root and state must be separate directories on the same mount",
+            ));
+        }
+        let lease = lock(&state.join("writer.lock"))?;
+        let directory = |n: &str| -> Result<File> {
+            match fs::mkdirat(&private, n, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            dir(&private, n)
+        };
+        let objects = directory("objects")?;
+        let work = directory("work")?;
+        let trash = directory("trash")?;
+        private.sync_all()?;
+        Ok(Self {
+            root,
+            state: private,
+            objects,
+            work,
+            trash,
+            _lock: lease,
+        })
+    }
+
+    pub fn check(&self, export: &Path, state: &Path) -> Result<()> {
+        for (handle, path) in [(&self.root, export), (&self.state, state)] {
+            let known = handle.metadata()?;
+            let current = root(path).map_err(|_| Fault::Offline)?.metadata()?;
+            if known.dev() != current.dev() || known.ino() != current.ino() {
+                return Err(Fault::Offline);
+            }
+        }
+        Ok(())
+    }
+
+    /// Private history is always a distinct inode. A hard link to a writable
+    /// original would allow an SMB write to silently rewrite its history.
+    pub fn snapshot(&self, source: &File, expected: &Stamp) -> Result<String> {
+        let id = token()?;
+        let result = (|| -> Result<()> {
+            let out = exclusive(&self.objects, &id)?;
+            copy_exact(source, &out, expected.size)?;
+            if Stamp::require(source)? != *expected {
+                return Err(Fault::Conflict);
+            }
+            out.sync_all()?;
+            self.objects.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = self.remove_object(&id);
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    pub fn object(&self, id: &str) -> Result<File> {
+        if !valid_token(id) {
+            return Err(Fault::State("invalid history key"));
+        }
+        let file = within(&self.objects, id, OFlags::RDONLY | OFlags::NONBLOCK)?;
+        if Stamp::require(&file)?.kind != Kind::File {
+            return Err(Fault::State("invalid history file"));
+        }
+        Ok(file)
+    }
+
+    pub fn remove_object(&self, id: &str) -> Result<()> {
+        if !valid_token(id) {
+            return Err(Fault::State("invalid history key"));
+        }
+        unlink(&self.objects, id)
+    }
+}
+
+pub(super) fn copy_exact(source: &File, output: &File, size: u64) -> Result<()> {
+    if fs::ioctl_ficlone(output, source).is_err() {
+        // File::try_clone shares the cursor, so use positional reads. Never
+        // grow a snapshot indefinitely if an outside app keeps appending.
+        use std::os::unix::fs::FileExt;
+        let mut offset = 0;
+        let mut buf = vec![0; usize::try_from(size.min(1024 * 1024)).unwrap()];
+        while offset < size {
+            let n = (size - offset).min(buf.len() as u64) as usize;
+            source.read_exact_at(&mut buf[..n], offset)?;
+            output.write_all_at(&buf[..n], offset)?;
+            offset += n as u64;
+        }
+    }
+    if output.metadata()?.len() != size {
+        return Err(Fault::Conflict);
+    }
+    Ok(())
+}
+pub(super) fn unlink(parent: &File, path: &str) -> Result<()> {
+    name(path)?;
+    match fs::unlinkat(parent, path, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn write_marker(state: &File, marker: &str) -> Result<()> {
+    let mut file = exclusive(state, "space.id")?;
+    file.write_all(marker.as_bytes())?;
+    file.sync_all()?;
+    state.sync_all()?;
+    Ok(())
+}
+pub(super) fn chmod(file: &File, mode: u32) -> io::Result<()> {
+    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+}
+
+pub(super) fn read_marker(state: &File) -> Result<String> {
+    let file = within(state, "space.id", OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let stamp = Stamp::require(&file)?;
+    if stamp.kind != Kind::File || stamp.size > 512 {
+        return Err(Fault::State("invalid state marker"));
+    }
+    let mut text = String::new();
+    file.take(513).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub(super) fn staged(work: &File, key: &str, write: bool) -> Result<File> {
+    if !valid_token(key) {
+        return Err(Fault::Missing);
+    }
+    let flags = if write { OFlags::RDWR } else { OFlags::RDONLY };
+    let file = within(work, key, flags | OFlags::NONBLOCK)?;
+    if Stamp::require(&file)?.kind != Kind::File {
+        return Err(Fault::State("invalid upload"));
+    }
+    Ok(file)
+}
+
+pub(super) fn create_dir(parent: &File, path: &str) -> Result<File> {
+    name(path)?;
+    fs::mkdirat(parent, path, Mode::RWXU)?;
+    parent.sync_all()?;
+    dir(parent, path)
+}
+
+fn unsupported(e: Errno) -> bool {
+    matches!(e, Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS)
+}
+
+pub(super) fn exchange(a: &File, old: &str, b: &File, new: &str) -> Result<bool> {
+    name(old)?;
+    name(new)?;
+    match fs::renameat_with(a, old, b, new, fs::RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(e) if unsupported(e) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn move_exclusive(a: &File, old: &str, b: &File, new: &str, want: &Stamp) -> Result<()> {
+    name(old)?;
+    name(new)?;
+    match fs::renameat_with(a, old, b, new, fs::RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(e) if unsupported(e) => portable_move(a, old, b, new, want),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Some NFS implementations have neither EXCHANGE nor NOREPLACE. Link and
+/// unlink a regular file, never copy over the destination. For a directory
+/// reserve an empty destination first. POSIX rename refuses to overwrite
+/// a nonempty directory, a file or a symlink with a directory.
+pub(super) fn portable_move(a: &File, old: &str, b: &File, new: &str, want: &Stamp) -> Result<()> {
+    name(old)?;
+    name(new)?;
+    match want.kind {
+        Kind::File => {
+            fs::linkat(a, old, b, new, AtFlags::empty())?;
+            finish_link(a, old, b, new, want)?;
+            if !inspect(b, new)?.is_some_and(|s| s.identity == want.identity) {
+                return Err(Fault::Conflict);
+            }
+        }
+        Kind::Folder => {
+            fs::mkdirat(b, new, Mode::RWXU)?;
+            if let Err(e) = fs::renameat(a, old, b, new) {
+                let _ = fs::unlinkat(b, new, AtFlags::REMOVEDIR);
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A server interruption may have occurred between linkat and unlinkat.
+/// Require the two links to be exactly the intended file.
+pub(super) fn finish_link(a: &File, old: &str, b: &File, new: &str, want: &Stamp) -> Result<()> {
+    if want.kind != Kind::File {
+        return Ok(());
+    }
+    let meta = |p: &File, n: &str| -> Result<Option<File>> {
+        match within(p, n, OFlags::PATH) {
+            Ok(f) if f.metadata()?.is_file() && f.metadata()?.nlink() == 2 => Ok(Some(f)),
+            Ok(_) | Err(Fault::Missing | Fault::Conflict | Fault::Bad(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    if let Some(first) = meta(a, old)?
+        && let Some(second) = meta(b, new)?
+    {
+        let left = first.metadata()?;
+        let right = second.metadata()?;
+        if left.dev() == right.dev()
+            && left.ino() == right.ino()
+            && identity(&first)? == want.identity
+        {
+            b.sync_all()?;
+            fs::unlinkat(a, old, AtFlags::empty())?;
+            a.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn identity(f: &File) -> Result<String> {
+    let birth = fs::statx(f, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)?.stx_btime;
+    Ok(format!(
+        "{}:{}:{}",
+        f.metadata()?.ino(),
+        birth.tv_sec,
+        birth.tv_nsec
+    ))
+}
+
+/// Only descend through validated directory handles in private storage.
+/// Unknown entries are retained for the operator rather than followed.
+pub(super) fn remove_tree(parent: &File, key: &str) -> Result<()> {
+    fn remove(parent: &File, key: &str, depth: u16) -> Result<()> {
+        if depth > 256 {
+            return Err(Fault::State("private tree is too deep"));
+        }
+        match inspect(parent, key) {
+            Err(Fault::Missing) => Ok(()),
+            Err(e) => Err(e),
+            Ok(None) => Err(Fault::State("unexpected entry in private tree")),
+            Ok(Some(stamp)) if stamp.kind == Kind::File => unlink(parent, key),
+            Ok(Some(_)) => {
+                let child = dir(parent, key)?;
+                let (entries, skipped) = list(&child)?;
+                if skipped != 0 {
+                    return Err(Fault::State("unexpected names in private tree"));
+                }
+                for name in entries {
+                    remove(&child, &name, depth + 1)?;
+                }
+                fs::unlinkat(parent, key, AtFlags::REMOVEDIR)?;
+                Ok(())
+            }
+        }
+    }
+    if !valid_token(key) {
+        return Err(Fault::State("invalid private key"));
+    }
+    remove(parent, key, 0)
+}

@@ -63,6 +63,24 @@ pub struct Acct {
 }
 
 impl Acct {
+    pub fn person(email: &str) -> Acct {
+        let dev = Dev::new();
+        let primary = KemKeyPair::generate().unwrap();
+        let master = SigKeyPair::generate().unwrap();
+        let e0 = entry0(&dev, &primary, Some(&master), None);
+        let id = ids::account_id_of_bytes(&e0).0;
+        Acct {
+            id,
+            email: email.into(),
+            dev,
+            primary,
+            master: Some(master),
+            head: ids::chain_entry_hash(&e0).0,
+            entry0: e0,
+            len: 1,
+        }
+    }
+
     pub fn hex(&self) -> String {
         hex::encode(self.id)
     }
@@ -413,33 +431,24 @@ impl H {
 
     /// Creates a person account for `email` (POST /v1/accounts).
     pub async fn create_person(&self, email: &str) -> Acct {
-        let dev = Dev::new();
-        let primary = KemKeyPair::generate().unwrap();
-        let master = SigKeyPair::generate().unwrap();
-        let e0 = entry0(&dev, &primary, Some(&master), None);
+        let acct = Acct::person(email);
+        self.register(&acct).await;
+        acct
+    }
+
+    pub async fn register(&self, acct: &Acct) {
         let r = self
             .post_json(
                 "/v1/accounts",
                 &json!({
-                    "id_token": self.srv.issue_id_token(email),
-                    "entry": b64_encode(&e0),
+                    "id_token": self.srv.issue_id_token(&acct.email),
+                    "entry": b64_encode(&acct.entry0),
                     "master_blob": b64_encode(b"wrapped primary key"),
                 }),
             )
             .await;
         let v = r.ok();
-        let id = ids::account_id_of_bytes(&e0).0;
-        assert_eq!(v["account_id"], hex::encode(id));
-        Acct {
-            id,
-            email: email.into(),
-            dev,
-            primary,
-            master: Some(master),
-            head: ids::chain_entry_hash(&e0).0,
-            entry0: e0,
-            len: 1,
-        }
+        assert_eq!(v["account_id"], acct.hex());
     }
 
     /// `POST /v1/sessions` for (`acct`, `dev`) with an optional ID token. Returns the raw

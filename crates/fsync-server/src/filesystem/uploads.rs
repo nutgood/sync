@@ -1,0 +1,220 @@
+//! Upload handles are device-bound resumable reservations. Progress is durable
+//! only after the corresponding bytes are flushed. A lost Finish response may
+//! be retried without publishing another version.
+use std::os::unix::fs::FileExt;
+
+use fsync_proto::filesystem::{Entry, MAX_SIZE, PART, Reply, Target};
+use rusqlite::{OptionalExtension, params};
+
+use super::catalog::Catalog;
+use super::error::{Fault, Result, token, valid_token};
+use super::paths;
+use crate::clock::DAY;
+
+pub(super) type Principal = [u8; 48];
+
+struct Upload {
+    parent: u64,
+    name: String,
+    size: u64,
+    offset: u64,
+    replace: Option<Target>,
+    receipt: Option<String>,
+}
+
+impl Catalog {
+    fn upload(&self, user: &Principal, key: &str) -> Result<Upload> {
+        if !valid_token(key) {
+            return Err(Fault::Missing);
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT parent,name,size,offset,node,revision,receipt FROM uploads
+            WHERE handle=? AND principal=? AND expires>?",
+        )?;
+        stmt.query_row(params![key, user.as_slice(), self.clock.now_ms()], |r| {
+            let node: Option<u64> = r.get(4)?;
+            let revision: Option<u64> = r.get(5)?;
+            Ok(Upload {
+                parent: r.get(0)?,
+                name: r.get(1)?,
+                size: r.get(2)?,
+                offset: r.get(3)?,
+                replace: node
+                    .zip(revision)
+                    .map(|(node, revision)| Target { node, revision }),
+                receipt: r.get(6)?,
+            })
+        })
+        .optional()?
+        .ok_or(Fault::Missing)
+    }
+    pub fn expire(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM uploads WHERE expires<=?",
+            [self.clock.now_ms()],
+        )?;
+        Ok(())
+    }
+    pub fn begin(
+        &self,
+        user: &Principal,
+        parent: u64,
+        name: String,
+        size: u64,
+        replace: Option<Target>,
+    ) -> Result<Reply> {
+        paths::name(&name)?;
+        if size > MAX_SIZE {
+            return Err(Fault::Bad("File exceeds the maximum supported size."));
+        }
+        if let Some(target) = replace {
+            let (item, _) = self.live(target)?;
+            if item.entry.name != name
+                || item.entry.parent != parent
+                || item.entry.kind != fsync_proto::filesystem::Kind::File
+            {
+                return Err(Fault::Conflict);
+            }
+        } else {
+            self.destination(parent, &name)?;
+        }
+        self.expire()?;
+        let (used, count): (u64, u64) = self.db.query_row(
+            "SELECT coalesce(sum(size),0),count(*) FROM uploads WHERE receipt IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if count >= 256 || used.saturating_add(size) > self.info.max_staged_bytes {
+            return Err(Fault::Full);
+        }
+        let key = token()?;
+        let file = paths::exclusive(&self.dirs.work, &key)?;
+        file.sync_all()?;
+        self.dirs.work.sync_all()?;
+        self.db.execute(
+            "INSERT INTO uploads(handle,principal,parent,name,size,offset,node,revision,expires)
+            VALUES(?,?,?,?,?,0,?,?,?)",
+            params![
+                key,
+                user.as_slice(),
+                parent,
+                name,
+                size,
+                replace.map(|t| t.node),
+                replace.map(|t| t.revision),
+                self.clock.now_ms().saturating_add(DAY)
+            ],
+        )?;
+        Ok(Reply::Upload {
+            upload: key,
+            offset: 0,
+        })
+    }
+
+    pub fn status(&self, user: &Principal, key: String) -> Result<Reply> {
+        let upload = self.upload(user, &key)?;
+        Ok(Reply::Upload {
+            upload: key,
+            offset: upload.offset,
+        })
+    }
+
+    pub fn part(&self, user: &Principal, key: String, offset: u64, bytes: &[u8]) -> Result<Reply> {
+        if bytes.is_empty() || bytes.len() > PART as usize || offset > MAX_SIZE {
+            return Err(Fault::Bad("Invalid upload range."));
+        }
+        let upload = self.upload(user, &key)?;
+        let next = offset + bytes.len() as u64;
+        if upload.receipt.is_some() || offset > upload.offset || next > upload.size {
+            return Err(Fault::Conflict);
+        }
+        let file = paths::staged(&self.dirs.work, &key, true)?;
+        if file.metadata()?.len() < upload.offset {
+            return Err(Fault::State("missing staged data"));
+        }
+        if offset < upload.offset {
+            if next > upload.offset {
+                return Err(Fault::Conflict);
+            }
+            let mut prior = vec![0; bytes.len()];
+            file.read_exact_at(&mut prior, offset)?;
+            if prior != bytes {
+                return Err(Fault::Conflict);
+            }
+            return Ok(Reply::Upload {
+                upload: key,
+                offset: upload.offset,
+            });
+        }
+        file.write_all_at(bytes, offset)?;
+        file.sync_data()?;
+        self.db.execute(
+            "UPDATE uploads SET offset=?, expires=? WHERE handle=?",
+            params![next, self.clock.now_ms().saturating_add(DAY), key],
+        )?;
+        Ok(Reply::Upload {
+            upload: key,
+            offset: next,
+        })
+    }
+
+    pub fn finish(&self, user: &Principal, key: String, copy_as: Option<String>) -> Result<Entry> {
+        let upload = self.upload(user, &key)?;
+        if let Some(json) = &upload.receipt {
+            return serde_json::from_str(json).map_err(|_| Fault::State("invalid upload receipt"));
+        }
+        if upload.offset != upload.size {
+            return Err(Fault::Conflict);
+        }
+        let stage = paths::staged(&self.dirs.work, &key, false)?;
+        if stage.metadata()?.len() != upload.size {
+            return Err(Fault::Conflict);
+        }
+        let (name, replace) = if let Some(name) = copy_as {
+            (name, None)
+        } else {
+            (upload.name, upload.replace)
+        };
+        self.publish(key, upload.parent, name, replace, true)
+    }
+
+    pub fn cancel(&self, user: &Principal, key: &str) -> Result<()> {
+        if self.upload(user, key)?.receipt.is_none() {
+            self.db
+                .execute("DELETE FROM uploads WHERE handle=?", [key])?;
+        }
+        Ok(())
+    }
+
+    pub fn clean(&self, limit: usize) -> Result<usize> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT kind,key FROM reclaim LIMIT ?")?;
+        let deleted = stmt
+            .query_map([limit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if deleted.is_empty() {
+            return Ok(0);
+        }
+        self.atomic(|| {
+            let mut remove = self
+                .db
+                .prepare_cached("DELETE FROM reclaim WHERE kind=? AND key=?")?;
+            for (kind, key) in &deleted {
+                match kind.as_str() {
+                    "work" => paths::remove_tree(&self.dirs.work, key)?,
+                    "trash" => paths::remove_tree(&self.dirs.trash, key)?,
+                    "object" => self.dirs.remove_object(key)?,
+                    _ => return Err(Fault::State("invalid cleanup kind")),
+                }
+                remove.execute(params![kind, key])?;
+            }
+            for dir in [&self.dirs.trash, &self.dirs.objects, &self.dirs.work] {
+                dir.sync_all()?;
+            }
+            Ok(deleted.len())
+        })
+    }
+}

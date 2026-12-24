@@ -20,6 +20,8 @@ pub mod store;
 pub mod auth;
 pub mod domain;
 pub mod error;
+#[cfg(target_os = "linux")]
+mod filesystem;
 pub mod http;
 pub mod hub;
 pub mod idempotency;
@@ -171,7 +173,11 @@ impl Server {
             ))
             .into());
         }
+        #[cfg(target_os = "linux")]
+        let filesystem = filesystem::Service::open(&cfg, deps.clock.clone()).await?;
         let inner = state::AppInner {
+            #[cfg(target_os = "linux")]
+            filesystem,
             // Even a single-process shared store needs admission fencing.
             coordination: cluster::Coordination::new(deps.meta.cluster_store().is_some()),
             rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),

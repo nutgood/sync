@@ -1,0 +1,492 @@
+use super::{
+    config::Settings,
+    error::Fault,
+    paths::{self, Dirs},
+};
+use std::{fs, io::Read, os::unix::fs::symlink};
+
+fn setup() -> (tempfile::TempDir, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    fs::create_dir(d.join("data")).unwrap();
+    fs::create_dir(d.join("photos")).unwrap();
+    let cfg = format!(
+        r#"
+index_directory="{p}/index"
+[[space]]
+id="photos"
+name="Photos"
+root="{p}/photos"
+state="{p}/state"
+owner="{id}"
+"#,
+        p = d.display(),
+        id = "10".repeat(32)
+    );
+    (temp, cfg)
+}
+#[test]
+fn require_real_nonoverlapping_mounts_and_explicit_accounts() {
+    let (t, good) = setup();
+    let d = t.path();
+    let load = |s: &str| {
+        fs::write(d.join("spaces.toml"), s).unwrap();
+        Settings::load(&d.join("spaces.toml"), &d.join("data"))
+    };
+    assert!(load(&good).is_ok());
+    symlink(d.join("photos"), d.join("alias")).unwrap();
+    for bad in [
+        good.replace("/photos", "/alias"),
+        good.replace("/photos", "/absent"),
+        good.replace("/state", "/photos/sub"),
+        good.replace("/index", "/photos"),
+        good.replace("/photos", "/data"),
+        good.replace("/state", "/data"),
+        good.replace("/photos", "/data/../photos"),
+        good.replace("id=\"photos\"", "id=\"..\""),
+        format!("{good}readers=[\"{}\"]", "10".repeat(32)),
+        format!("{good}require_nfs=true"),
+        format!("{good}unknown=true"),
+        format!("{good}max_staged_bytes=0"),
+    ] {
+        assert!(load(&bad).is_err(), "accepted {bad}");
+    }
+    assert!(!d.join("absent").exists());
+}
+#[test]
+fn no_links_or_special_files_and_no_shared_history_inodes() {
+    let (t, _) = setup();
+    let d = t.path();
+    let export = d.join("photos");
+    let state = d.join("state");
+    super::config::private(&state).unwrap();
+    let dirs = Dirs::open(&export, &state).unwrap();
+    assert!(Dirs::open(&export, &state).is_err());
+    fs::write(d.join("unrelated"), "outside").unwrap();
+    fs::hard_link(d.join("unrelated"), export.join("hard")).unwrap();
+    symlink(d, export.join("other")).unwrap();
+    let _local = std::os::unix::net::UnixListener::bind(export.join("socket")).unwrap();
+    for name in ["hard", "other", "socket"] {
+        assert!(paths::inspect(&dirs.root, name).unwrap().is_none());
+        assert!(paths::dir(&dirs.root, name).is_err());
+    }
+    assert!(paths::dir(&dirs.root, "..").is_err());
+    fs::write(export.join("normal"), "before").unwrap();
+    let expected = paths::inspect(&dirs.root, "normal").unwrap().unwrap();
+    let file = paths::regular(&dirs.root, "normal", &expected).unwrap();
+    let key = dirs.snapshot(&file, &expected).unwrap();
+    fs::write(export.join("normal"), "modified").unwrap();
+    let mut contents = String::new();
+    dirs.object(&key)
+        .unwrap()
+        .read_to_string(&mut contents)
+        .unwrap();
+    assert_eq!(contents, "before");
+    assert!(matches!(
+        dirs.snapshot(&file, &expected),
+        Err(Fault::Conflict)
+    ));
+    fs::rename(&export, d.join("old")).unwrap();
+    fs::create_dir(&export).unwrap();
+    assert!(matches!(dirs.check(&export, &state), Err(Fault::Offline)));
+}
+
+use super::catalog::Catalog;
+use crate::clock::ManualClock;
+use fsync_proto::filesystem::Reply;
+use std::sync::Arc;
+
+fn open(d: &std::path::Path, cfg: &str, clock: Arc<ManualClock>) -> Result<Catalog, Fault> {
+    fs::write(d.join("spaces.toml"), cfg)?;
+    let mut settings = Settings::load(&d.join("spaces.toml"), &d.join("data")).unwrap();
+    Catalog::open(
+        &settings.index_directory,
+        Arc::new(settings.space.pop().unwrap()),
+        clock,
+    )
+}
+
+#[test]
+fn capture_external_rename_edits_deletions_and_restart_without_spurious_changes() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let export = d.join("photos");
+    fs::write(export.join("a"), "original").unwrap();
+    fs::create_dir(export.join("folder")).unwrap();
+    let clock = ManualClock::new(100);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let sub = db.scan_children(0).unwrap()[0];
+    let first = db.named(0, "a").unwrap().unwrap().entry;
+    let last = db.cursor().unwrap();
+    assert_ne!(first.version, 0);
+    assert!(first.recoverable);
+    assert_eq!(db.scan(0).unwrap(), 0);
+    assert_eq!(db.cursor().unwrap(), last);
+    fs::rename(export.join("a"), export.join("folder/b")).unwrap();
+    db.scan(sub).unwrap();
+    let moved = db.named(sub, "b").unwrap().unwrap().entry;
+    assert_eq!((moved.node, moved.version), (first.node, first.version));
+    assert!(matches!(db.live(first.target()), Err(Fault::Conflict)));
+    db.scan(0).unwrap();
+    let Reply::Changes {
+        changes,
+        reset: false,
+        ..
+    } = db.changes(last).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((changes[0].from, changes[0].to), (Some(0), Some(sub)));
+    fs::write(export.join("folder/b"), "external change").unwrap();
+    assert!(matches!(db.live(moved.target()), Err(Fault::Conflict)));
+    db.scan(sub).unwrap();
+    let updated = db.item(moved.node).unwrap().entry;
+    assert_ne!(updated.version, moved.version);
+    let mut contents = String::new();
+    db.retained(first.node, first.version)
+        .unwrap()
+        .0
+        .read_to_string(&mut contents)
+        .unwrap();
+    assert_eq!(contents, "original");
+    fs::remove_file(export.join("folder/b")).unwrap();
+    db.scan(sub).unwrap();
+    let deleted = db.item(first.node).unwrap().entry;
+    assert_eq!(deleted.deleted, Some(100));
+    assert!(deleted.recoverable);
+    let final_revision = db.cursor().unwrap();
+    drop(db);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    db.scan(0).unwrap();
+    db.scan(sub).unwrap();
+    assert_eq!(db.item(first.node).unwrap().entry, deleted);
+    assert!(db.cursor().unwrap() >= final_revision);
+    drop(db);
+    assert!(
+        open(
+            d,
+            &cfg.replace(&"10".repeat(32), &"20".repeat(32)),
+            clock.clone()
+        )
+        .is_err()
+    );
+    fs::rename(&export, d.join("original")).unwrap();
+    fs::create_dir(&export).unwrap();
+    assert!(open(d, &cfg, clock).is_err());
+}
+
+#[test]
+fn managed_import_stores_no_private_copies_and_pages_by_id() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &format!("{cfg}history=\"managed\""), ManualClock::new(0)).unwrap();
+    for i in 0..276 {
+        fs::write(d.join(format!("photos/image {i}")), b"picture").unwrap();
+    }
+    db.scan(0).unwrap();
+    let Reply::Page {
+        entries,
+        next: Some(next),
+        ..
+    } = db.page(0, false, 0, 0).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 256);
+    let Reply::Page {
+        entries,
+        next: None,
+        ..
+    } = db.page(0, false, next, 0).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 20);
+    assert_eq!(fs::read_dir(d.join("state/objects")).unwrap().count(), 0);
+    fs::remove_file(d.join("photos/image 0")).unwrap();
+    db.scan(0).unwrap();
+    let Reply::Page { entries, .. } = db.page(0, true, 0, 0).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].recoverable);
+}
+
+use fsync_proto::filesystem::{Entry, Read as RequestRead};
+fn content(db: &Catalog, e: &Entry) -> String {
+    String::from_utf8(
+        db.open_range(RequestRead {
+            target: e.target(),
+            version: None,
+            offset: 0,
+            length: e.size as u32,
+        })
+        .unwrap()
+        .read()
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn folder_moves_history_restore_and_owner_purge() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(10)).unwrap();
+    let folder = db.mkdir(0, "book".into()).unwrap();
+    let nested = db.mkdir(folder.node, "assets".into()).unwrap();
+    assert!(
+        db.relocate(nested.target(), nested.node, "bad".into())
+            .is_err()
+    );
+    fs::write(d.join("photos/book/assets/image"), "stored").unwrap();
+    db.scan(nested.node).unwrap();
+    let inside = db.named(nested.node, "image").unwrap().unwrap().entry;
+    db.scan(0).unwrap();
+    let folder = db.item(folder.node).unwrap().entry;
+    let renamed = db.relocate(folder.target(), 0, "novel".into()).unwrap();
+    assert_eq!(content(&db, &inside), "stored");
+    let deleted = db.delete(renamed.target()).unwrap();
+    assert!(!d.join("photos/novel").exists());
+    assert!(db.directory(nested.node).is_err());
+    assert!(deleted.recoverable);
+    let live = db
+        .restore(deleted.target(), None, None, Some("recovered".into()))
+        .unwrap();
+    assert!(d.join("photos/recovered/assets/image").is_file());
+    assert_eq!(content(&db, &inside), "stored");
+    fs::remove_dir_all(d.join("photos/recovered")).unwrap();
+    db.scan(0).unwrap();
+    let external = db.item(live.node).unwrap().entry;
+    assert!(external.recoverable);
+    let restored = db.restore(external.target(), None, None, None).unwrap();
+    assert_eq!(restored.node, folder.node);
+    assert_eq!(
+        fs::read_to_string(d.join("photos/recovered/assets/image")).unwrap(),
+        "stored"
+    );
+    let removed = db.delete(restored.target()).unwrap();
+    let cursor = db.cursor().unwrap();
+    let another = db.mkdir(0, "new".into()).unwrap();
+    assert!(matches!(db.purge(None, Some(cursor)), Err(Fault::Conflict)));
+    assert!(matches!(
+        db.purge(Some(another.target()), None),
+        Err(Fault::Conflict)
+    ));
+    db.purge(Some(removed.target()), None).unwrap();
+    assert!(db.item(inside.node).is_err());
+    assert!(db.item(another.node).is_ok());
+}
+
+#[test]
+fn cannot_discard_unindexed_or_unsupported_contents() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(0)).unwrap();
+    let folder = db.mkdir(0, "docs".into()).unwrap();
+    symlink(d.join("index"), d.join("photos/docs/external")).unwrap();
+    db.scan(0).unwrap();
+    let current = db.item(folder.node).unwrap().entry;
+    assert!(matches!(db.delete(current.target()), Err(Fault::Bad(_))));
+    assert!(d.join("photos/docs/external").is_symlink());
+}
+
+#[test]
+fn interrupted_moves_are_resolved_after_restart() {
+    use super::journal::{Intent, Place};
+    for step in [
+        "prepared",
+        "exchanged",
+        "portable",
+        "link",
+        "displaced",
+        "raced",
+    ] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let clock = ManualClock::new(10);
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        let path = d.join("photos/a");
+        fs::write(&path, "old").unwrap();
+        db.scan(0).unwrap();
+        let old = db.named(0, "a").unwrap().unwrap();
+        let key = super::error::token().unwrap();
+        let work = d.join("state/work").join(&key);
+        fs::write(&work, "new").unwrap();
+        let stamp = paths::inspect(&db.dirs.work, &key).unwrap().unwrap();
+        let mut op = Intent::new(
+            Place::Work(key.clone()),
+            Place::Live(0, "a".into()),
+            stamp,
+            Some(old.entry.target()),
+        );
+        op.replacing(old.stamp.clone()).unwrap();
+        let retired = d.join("state/work").join(&op.replace.as_ref().unwrap().1);
+        op.prepare(&db).unwrap();
+        match step {
+            "exchanged" | "portable" => op.perform(&db, step == "portable").unwrap(),
+            "link" => {
+                fs::rename(&path, &retired).unwrap();
+                fs::hard_link(&work, &path).unwrap();
+            }
+            "displaced" => fs::rename(&path, &retired).unwrap(),
+            "raced" => {
+                fs::rename(&path, &retired).unwrap();
+                fs::write(&path, "outside").unwrap();
+            }
+            _ => {}
+        }
+        drop(db);
+        let db = open(d, &cfg, clock).unwrap();
+        db.recover().unwrap();
+        db.recover().unwrap();
+        let expected = match step {
+            "prepared" | "displaced" => "old",
+            "raced" => "outside",
+            _ => "new",
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{step}");
+        db.scan(0).unwrap();
+        let current = db.named(0, "a").unwrap().unwrap();
+        assert_eq!(content(&db, &current.entry), expected);
+        if step == "raced" {
+            let Reply::Page { entries, .. } = db.page(0, true, 0, 0).unwrap() else {
+                panic!()
+            };
+            assert_eq!(content(&db, &entries[0]), "old");
+        }
+    }
+}
+
+fn start(db: &Catalog, name: &str, size: u64, replace: Option<&Entry>) -> String {
+    let Reply::Upload { upload, offset: 0 } = db
+        .begin(&[1; 48], 0, name.into(), size, replace.map(Entry::target))
+        .unwrap()
+    else {
+        panic!()
+    };
+    upload
+}
+
+#[test]
+fn resumable_parts_are_durable_conditional_and_device_bound() {
+    let (t, cfg) = setup();
+    let cfg = format!("{cfg}max_staged_bytes=6");
+    let d = t.path();
+    let clock = ManualClock::new(10);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let key = start(&db, "notes", 6, None);
+    let user = &[1; 48];
+    assert!(matches!(
+        db.begin(user, 0, "b".into(), 1, None),
+        Err(Fault::Full)
+    ));
+    assert!(matches!(
+        db.part(&[2; 48], key.clone(), 0, b"foo"),
+        Err(Fault::Missing)
+    ));
+    assert!(matches!(
+        db.part(user, key.clone(), 1, b"foo"),
+        Err(Fault::Conflict)
+    ));
+    db.part(user, key.clone(), 0, b"foo").unwrap();
+    db.part(user, key.clone(), 0, b"foo").unwrap();
+    assert!(matches!(
+        db.part(user, key.clone(), 0, b"bar"),
+        Err(Fault::Conflict)
+    ));
+    assert!(matches!(
+        db.finish(user, key.clone(), None),
+        Err(Fault::Conflict)
+    ));
+    drop(db);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    assert!(matches!(
+        db.status(user, key.clone()).unwrap(),
+        Reply::Upload { offset: 3, .. }
+    ));
+    db.part(user, key.clone(), 3, b"bar").unwrap();
+    let first = db.finish(user, key.clone(), None).unwrap();
+    assert_eq!(first, db.finish(user, key, None).unwrap());
+    let path = d.join("photos/notes");
+    assert_eq!(fs::read(&path).unwrap(), b"foobar");
+    let read = db
+        .open_range(RequestRead {
+            target: first.target(),
+            version: None,
+            offset: 1,
+            length: 3,
+        })
+        .unwrap();
+    let key = start(&db, "notes", 3, Some(&first));
+    db.part(user, key.clone(), 0, b"new").unwrap();
+    fs::write(&path, "external").unwrap();
+    assert!(matches!(read.read(), Err(Fault::Conflict)));
+    assert!(matches!(
+        db.finish(user, key.clone(), None),
+        Err(Fault::Conflict)
+    ));
+    let saved = db.finish(user, key, Some("saved".into())).unwrap();
+    assert_ne!(saved.node, first.node);
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+    assert_eq!(fs::read(d.join("photos/saved")).unwrap(), b"new");
+    let key = start(&db, "cancel", 0, None);
+    db.cancel(user, &key).unwrap();
+    let idle = start(&db, "idle", 6, None);
+    clock.advance(std::time::Duration::from_secs(24 * 60 * 60));
+    assert!(matches!(db.status(user, idle), Err(Fault::Missing)));
+    db.expire().unwrap();
+    db.clean(256).unwrap();
+    assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 0);
+}
+
+#[test]
+fn versions_restore_and_reclaim_in_both_history_modes() {
+    for history in ["managed", "full"] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let db = open(
+            d,
+            &format!("{cfg}history=\"{history}\"\nkeep=1"),
+            ManualClock::new(100),
+        )
+        .unwrap();
+        let path = d.join("photos/notes");
+        fs::write(&path, b"v1").unwrap();
+        db.scan(0).unwrap();
+        let v1 = db.named(0, "notes").unwrap().unwrap().entry;
+        let user = &[1; 48];
+        let key = start(&db, "notes", 2, Some(&v1));
+        db.part(user, key.clone(), 0, b"v2").unwrap();
+        let v2 = db.finish(user, key, None).unwrap();
+        assert_eq!(v1.node, v2.node);
+        assert_eq!(content(&db, &v2), "v2");
+        let Reply::Versions { versions } = db.versions(v2.target()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(versions.len(), if history == "full" { 2 } else { 1 });
+        let v3 = db
+            .restore(v2.target(), Some(v1.version), None, None)
+            .unwrap();
+        assert_eq!(content(&db, &v3), "v1");
+        assert_eq!(v3.node, v2.node);
+        assert!(v3.version > v2.version);
+        assert!(matches!(
+            db.retained(v1.node, v1.version),
+            Err(Fault::Missing)
+        ));
+        let deleted = db.delete(v3.target()).unwrap();
+        let restored = db.restore(deleted.target(), None, None, None).unwrap();
+        assert_eq!(content(&db, &restored), "v1");
+        db.delete(restored.target()).unwrap();
+        db.purge(None, Some(db.cursor().unwrap())).unwrap();
+        db.clean(256).unwrap();
+        for sub in ["objects", "work", "trash"] {
+            assert_eq!(
+                fs::read_dir(d.join("state").join(sub)).unwrap().count(),
+                0,
+                "{history} {sub}"
+            );
+        }
+    }
+}

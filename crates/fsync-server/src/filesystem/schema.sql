@@ -1,0 +1,45 @@
+PRAGMA user_version = 1;
+CREATE TABLE volume (binding TEXT NOT NULL UNIQUE);
+CREATE TABLE items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  parent INTEGER NOT NULL, name TEXT NOT NULL, folder INTEGER NOT NULL,
+  identity TEXT NOT NULL, stamp TEXT NOT NULL, mode INTEGER NOT NULL,
+  size INTEGER NOT NULL, modified INTEGER NOT NULL,
+  revision INTEGER NOT NULL, version INTEGER NOT NULL,
+  deleted INTEGER, trash TEXT, scanned INTEGER NOT NULL DEFAULT 0, backed INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX live_names ON items(parent, name) WHERE deleted IS NULL;
+CREATE INDEX children ON items(parent, id) WHERE deleted IS NULL;
+CREATE INDEX trash_roots ON items(id) WHERE deleted IS NOT NULL;
+CREATE INDEX physical ON items(identity);
+CREATE TABLE versions (
+  node INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL, object TEXT NOT NULL UNIQUE,
+  size INTEGER NOT NULL, modified INTEGER NOT NULL,
+  PRIMARY KEY(node, version)
+) WITHOUT ROWID;
+CREATE TABLE changes (
+  revision INTEGER PRIMARY KEY AUTOINCREMENT,
+  node INTEGER NOT NULL, src INTEGER, dst INTEGER, purged INTEGER NOT NULL
+);
+CREATE TABLE uploads (
+  handle TEXT PRIMARY KEY, principal BLOB NOT NULL,
+  parent INTEGER NOT NULL, name TEXT NOT NULL,
+  size INTEGER NOT NULL, offset INTEGER NOT NULL,
+  node INTEGER, revision INTEGER, expires INTEGER NOT NULL, receipt TEXT
+) WITHOUT ROWID;
+CREATE INDEX upload_expiry ON uploads(expires);
+-- At most one operation can cross the boundary between the local database
+-- and an exported filesystem at a time. Its physical move is replayable.
+CREATE TABLE pending (slot INTEGER PRIMARY KEY CHECK(slot=1), intent TEXT NOT NULL);
+-- Physical cleanup only starts after the transaction has committed.
+CREATE TABLE reclaim (kind TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(kind,key)) WITHOUT ROWID;
+CREATE TRIGGER drop_object AFTER DELETE ON versions BEGIN
+  INSERT OR IGNORE INTO reclaim VALUES ('object',old.object);
+END;
+CREATE TRIGGER drop_stage AFTER DELETE ON uploads WHEN old.receipt IS NULL BEGIN
+  INSERT OR IGNORE INTO reclaim VALUES ('work',old.handle);
+END;
+CREATE TRIGGER drop_trash AFTER DELETE ON items WHEN old.trash IS NOT NULL BEGIN
+  INSERT OR IGNORE INTO reclaim VALUES ('trash',old.trash);
+END;

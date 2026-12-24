@@ -1,0 +1,342 @@
+use std::fs::File;
+
+use fsync_proto::filesystem::{Entry, History, Kind, MAX_SIZE, PART, Read, Target};
+
+use super::catalog::{Catalog, Item};
+use super::error::{Fault, Result, token};
+use super::journal::{Intent, Place};
+use super::paths::{self, Stamp};
+
+pub(super) struct Range {
+    file: File,
+    stamp: Stamp,
+    offset: u64,
+    length: u32,
+}
+impl Range {
+    /// The catalog lock is released after opening the verified inode.
+    /// Concurrent in-place writes cause the whole range to be rejected.
+    pub fn read(self) -> Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; self.length as usize];
+        self.file
+            .read_exact_at(&mut bytes, self.offset)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    Fault::Conflict
+                } else {
+                    e.into()
+                }
+            })?;
+        if Stamp::require(&self.file)? != self.stamp {
+            return Err(Fault::Conflict);
+        }
+        Ok(bytes)
+    }
+}
+
+impl Catalog {
+    pub fn open_range(&self, read: Read) -> Result<Range> {
+        if read.offset > MAX_SIZE || read.length > PART {
+            return Err(Fault::Bad("Invalid read range."));
+        }
+        let e = self.matching(read.target)?.entry;
+        if e.kind != Kind::File {
+            return Err(Fault::Bad("Expected a file."));
+        }
+        let file = if let Some(version) = read.version {
+            self.retained(e.node, version)?.0
+        } else if e.deleted.is_some() {
+            self.retained(e.node, e.version)?.0
+        } else {
+            let (item, dir) = self.live(read.target)?;
+            paths::regular(&dir, &e.name, &item.stamp)?
+        };
+        let stamp = Stamp::require(&file)?;
+        if read.offset + read.length as u64 > stamp.size {
+            return Err(Fault::Bad("Read exceeds the file size."));
+        }
+        Ok(Range {
+            file,
+            stamp,
+            offset: read.offset,
+            length: read.length,
+        })
+    }
+
+    pub fn destination(&self, parent: u64, name: &str) -> Result<File> {
+        paths::name(name)?;
+        let dir = self.directory(parent)?;
+        paths::absent(&dir, name)?;
+        if self.named(parent, name)?.is_some() {
+            return Err(Fault::Conflict);
+        }
+        Ok(dir)
+    }
+
+    pub fn mkdir(&self, parent: u64, name: String) -> Result<Entry> {
+        self.destination(parent, &name)?;
+        let key = token()?;
+        let dir = paths::create_dir(&self.dirs.work, &key)?;
+        let stamp = Stamp::require(&dir)?;
+        Intent::new(Place::Work(key), Place::Live(parent, name), stamp, None).commit(self)
+    }
+
+    pub fn relocate(&self, target: Target, parent: u64, name: String) -> Result<Entry> {
+        let (item, _) = self.live(target)?;
+        if item.entry.parent == parent && item.entry.name == name {
+            return Ok(item.entry);
+        }
+        self.exclude_descendant(parent, target.node)?;
+        self.destination(parent, &name)?;
+        Intent::new(
+            Place::Live(item.entry.parent, item.entry.name),
+            Place::Live(parent, name),
+            item.stamp,
+            Some(target),
+        )
+        .commit(self)
+    }
+
+    /// Take a stable, complete snapshot before moving a subtree to Trash.
+    /// Special files are not managed and may never be discarded by Sync.
+    fn protect_tree(&self, item: &Item, depth: usize) -> Result<()> {
+        if depth > 256 {
+            return Err(Fault::Bad("Directory nesting exceeds 256 levels."));
+        }
+        let node = item.entry.node;
+        if self.scan(node)? != 0 {
+            return Err(Fault::Bad(
+                "This folder contains unsupported entries. Move those entries outside it first.",
+            ));
+        }
+        let dir = self.directory(node)?;
+        let before = Stamp::require(&dir)?;
+        for child in self.children(node)? {
+            if child.entry.kind == Kind::Folder {
+                self.protect_tree(&child, depth + 1)?;
+            } else {
+                self.capture(&child, &dir)?;
+            }
+        }
+        if before != Stamp::require(&dir)? {
+            return Err(Fault::Conflict);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, target: Target) -> Result<Entry> {
+        let (item, dir) = self.live(target)?;
+        if item.entry.kind == Kind::Folder {
+            self.protect_tree(&item, 0)?;
+            if !self.tree_complete(target.node)? {
+                return Err(Fault::Conflict);
+            }
+        } else {
+            self.capture(&item, &dir)?;
+        }
+        let key = token()?;
+        Intent::new(
+            Place::Live(item.entry.parent, item.entry.name),
+            Place::Trash(key),
+            item.stamp,
+            Some(target),
+        )
+        .commit(self)
+    }
+
+    pub fn purge(&self, target: Option<Target>, revision: Option<u64>) -> Result<()> {
+        self.atomic(|| {
+            if let Some(c) = revision
+                && self.cursor()? != c
+            {
+                return Err(Fault::Conflict);
+            }
+            let ids = if let Some(t) = target {
+                if self.matching(t)?.entry.deleted.is_none() {
+                    return Err(Fault::Conflict);
+                }
+                vec![t.node]
+            } else {
+                let mut stmt = self
+                    .db
+                    .prepare("SELECT id FROM items WHERE deleted IS NOT NULL")?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<u64>>>()?
+            };
+            for node in ids {
+                // Other directly deleted items, even below this folder,
+                // remain independently recoverable.
+                self.db.execute(
+                    "WITH RECURSIVE tree(id) AS (VALUES(?1) UNION ALL
+                    SELECT i.id FROM items i JOIN tree t ON i.parent=t.id WHERE i.deleted IS NULL)
+                    DELETE FROM items WHERE id IN (SELECT id FROM tree)",
+                    [node],
+                )?;
+                self.change(node, None, None, true)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A folder deleted by an external tool has no physical Trash entry.
+    /// Rebuild a complete retained tree privately before exposing it.
+    fn materialize(&self, node: u64, dir: &File, depth: usize) -> Result<()> {
+        if depth > 256 {
+            return Err(Fault::State("invalid snapshot depth"));
+        }
+        for child in self.children(node)? {
+            let e = child.entry;
+            if e.kind == Kind::Folder {
+                let out = paths::create_dir(dir, &e.name)?;
+                self.materialize(e.node, &out, depth + 1)?;
+                paths::chmod(&out, child.stamp.mode)?;
+            } else {
+                let (file, size) = self.retained(e.node, e.version)?;
+                let out = paths::exclusive(dir, &e.name)?;
+                paths::copy_exact(&file, &out, size)?;
+                paths::chmod(&out, child.stamp.mode)?;
+                out.sync_all()?;
+            }
+        }
+        dir.sync_all()?;
+        Ok(())
+    }
+    pub fn remap_children(&self, node: u64, dir: &File, depth: usize) -> Result<()> {
+        if depth > 256 {
+            return Err(Fault::State("invalid snapshot depth"));
+        }
+        for item in self.children(node)? {
+            let e = &item.entry;
+            let actual = paths::inspect(dir, &e.name)?.ok_or(Fault::Conflict)?;
+            if actual.kind != e.kind || actual.size != e.size {
+                return Err(Fault::Conflict);
+            }
+            self.observed(node, &e.name, &actual, Some(&item), false, None)?;
+            if e.kind == Kind::Folder {
+                self.remap_children(e.node, &paths::dir(dir, &e.name)?, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore(
+        &self,
+        target: Target,
+        version: Option<u64>,
+        parent: Option<u64>,
+        name: Option<String>,
+    ) -> Result<Entry> {
+        let item = self.matching(target)?;
+        let e = &item.entry;
+        if e.deleted.is_none() {
+            if parent.is_some() || name.is_some() || version.is_none() || e.kind != Kind::File {
+                return Err(Fault::Bad("Choose a retained file version to restore."));
+            }
+            self.live(target)?;
+        }
+        let parent = parent.unwrap_or(e.parent);
+        let name = name.unwrap_or_else(|| e.name.clone());
+        if e.deleted.is_some() {
+            self.exclude_descendant(parent, e.node)?;
+            self.destination(parent, &name)?;
+            if let Some(key) = &item.trash
+                && version.is_none()
+            {
+                let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
+                if stamp.identity != item.stamp.identity {
+                    return Err(Fault::Conflict);
+                }
+                return Intent::new(
+                    Place::Trash(key.clone()),
+                    Place::Live(parent, name),
+                    stamp,
+                    Some(target),
+                )
+                .commit(self);
+            }
+        }
+
+        let key = token()?;
+        let created = (|| {
+            if e.kind == Kind::Folder {
+                if version.is_some() || !e.recoverable || !self.tree_complete(e.node)? {
+                    return Err(Fault::Bad(
+                        "A complete snapshot of this folder is unavailable.",
+                    ));
+                }
+                let folder = paths::create_dir(&self.dirs.work, &key)?;
+                self.materialize(e.node, &folder, 0)?;
+                paths::chmod(&folder, item.stamp.mode)?;
+                return Ok(());
+            }
+            let (source, size) = self.retained(e.node, version.unwrap_or(e.version))?;
+            let output = paths::exclusive(&self.dirs.work, &key)?;
+            paths::copy_exact(&source, &output, size)?;
+            paths::chmod(&output, item.stamp.mode)?;
+            output.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = created {
+            let _ = paths::remove_tree(&self.dirs.work, &key);
+            return Err(err);
+        }
+        self.publish(key, parent, name, Some(target), false)
+    }
+
+    pub fn publish(
+        &self,
+        key: String,
+        parent: u64,
+        name: String,
+        target: Option<Target>,
+        upload: bool,
+    ) -> Result<Entry> {
+        let prior = if let Some(old) = target {
+            let item = self.matching(old)?;
+            if item.entry.deleted.is_none() {
+                if item.entry.parent != parent
+                    || item.entry.name != name
+                    || item.entry.kind != Kind::File
+                {
+                    return Err(Fault::Conflict);
+                }
+                let (item, dir) = self.live(old)?;
+                self.capture(&item, &dir)?;
+                Some(item.stamp)
+            } else if upload {
+                return Err(Fault::Conflict);
+            } else {
+                self.destination(parent, &name)?;
+                None
+            }
+        } else {
+            self.destination(parent, &name)?;
+            None
+        };
+        if let Some(incumbent) = &prior {
+            let file = paths::staged(&self.dirs.work, &key, false)?;
+            paths::chmod(&file, incumbent.mode)?;
+            file.sync_all()?;
+        }
+        let stamp = paths::inspect(&self.dirs.work, &key)?.ok_or(Fault::Conflict)?;
+        self.dirs.work.sync_all()?;
+        let mut intent = Intent::new(
+            Place::Work(key.clone()),
+            Place::Live(parent, name),
+            stamp,
+            target,
+        );
+        if let Some(old) = prior {
+            intent.replacing(old)?;
+        }
+        if upload {
+            intent.upload = Some(key.clone());
+        }
+        if intent.stamp.kind == Kind::File && self.info.history == History::Full {
+            let source = paths::staged(&self.dirs.work, &key, false)?;
+            intent.object = Some(self.dirs.snapshot(&source, &intent.stamp)?);
+        }
+        intent.commit(self)
+    }
+}

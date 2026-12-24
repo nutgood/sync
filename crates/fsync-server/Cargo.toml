@@ -35,7 +35,7 @@ blake3.workspace = true
 lru.workspace = true
 getrandom.workspace = true
 tokio.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["fallible_uint"] }
 ciborium.workspace = true
 serde_bytes.workspace = true
 bytes = { workspace = true, features = ["serde"] }

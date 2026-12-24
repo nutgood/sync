@@ -28,6 +28,8 @@ use crate::workers::{Kicks, Worker};
 
 /// Everything a handler needs.
 pub struct AppInner {
+    #[cfg(target_os = "linux")]
+    pub(crate) filesystem: crate::filesystem::Service,
     pub cfg: Config,
     pub clock: Arc<dyn Clock>,
     pub meta: Arc<dyn MetaStore>,

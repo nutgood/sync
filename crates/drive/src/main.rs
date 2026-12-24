@@ -301,6 +301,8 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     cfg.foundationdb = foundationdb;
     cfg.s3 = s3;
     cfg.cluster = cli.cluster;
+    cfg.filesystem_spaces_file =
+        std::env::var_os(fsync_server::config::ENV_FILESYSTEM_SPACES).map(Into::into);
     cfg.replica_name = cli.replica_name.clone();
     cfg.uploads.apply_env(|k| std::env::var(k).ok())?;
     cfg.realtime.apply_env(|k| std::env::var(k).ok())?;

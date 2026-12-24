@@ -1,0 +1,270 @@
+//! Opt-in, server-readable spaces backed by ordinary directories.
+//! No dependency on the opaque encrypted object store.
+mod catalog;
+mod config;
+mod error;
+mod journal;
+mod operations;
+mod paths;
+mod scan;
+mod uploads;
+
+#[cfg(test)]
+mod tests;
+
+mod routes;
+
+pub(crate) use routes::routes;
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use fsync_proto::ErrorCode;
+use fsync_proto::filesystem::{Access, Action, ROOT, Reply, Space};
+use tokio::sync::Mutex;
+
+use crate::auth::SessionCtx;
+use crate::clock::Clock;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use crate::{Config, ConfigError};
+use catalog::Catalog;
+use config::{Acl, Mapping, Settings};
+use error::Result;
+use uploads::Principal;
+
+#[derive(Default)]
+pub(crate) struct Service {
+    spaces: BTreeMap<String, Mount>,
+}
+
+struct Mount {
+    info: Arc<Mapping>,
+    acl: Acl,
+    catalog: Arc<Mutex<Catalog>>,
+}
+
+impl Service {
+    pub async fn open(
+        cfg: &Config,
+        clock: Arc<dyn Clock>,
+    ) -> std::result::Result<Self, ConfigError> {
+        let Some(file) = cfg.filesystem_spaces_file.clone() else {
+            return Ok(Self::default());
+        };
+        let data = cfg.data_dir.clone();
+        let service = tokio::task::spawn_blocking(move || -> std::result::Result<Self, String> {
+            let settings = Settings::load(&file, &data)?;
+            let mut spaces = BTreeMap::new();
+            for mapping in settings.space {
+                let info = Arc::new(mapping);
+                let acl = info.access()?;
+                let mut db = Catalog::open(&settings.index_directory, info.clone(), clock.clone())
+                    .map_err(|e| format!("filesystem {}: {e}", info.id))?;
+                db.start()
+                    .map_err(|e| format!("filesystem {}: {e}", info.id))?;
+                spaces.insert(
+                    info.id.clone(),
+                    Mount {
+                        info,
+                        acl,
+                        catalog: Arc::new(Mutex::new(db)),
+                    },
+                );
+            }
+            Ok(Self { spaces })
+        })
+        .await
+        .map_err(|_| ConfigError::Invalid("filesystem startup interrupted".into()))?
+        .map_err(ConfigError::Invalid)?;
+        for mount in service.spaces.values() {
+            tokio::spawn(background(
+                Arc::downgrade(&mount.catalog),
+                mount.info.clone(),
+            ));
+        }
+        Ok(service)
+    }
+    pub fn list(&self, account: &[u8; 32]) -> Vec<Space> {
+        self.spaces
+            .values()
+            .filter_map(|mount| {
+                mount
+                    .acl
+                    .get(account)
+                    .map(|role| mount.info.description(*role))
+            })
+            .collect()
+    }
+    fn get(&self, id: &str, session: &SessionCtx) -> ApiResult<(&Mount, Access)> {
+        let mount = self.spaces.get(id).ok_or_else(ApiError::not_found)?;
+        let access = mount
+            .acl
+            .get(&session.account_id)
+            .copied()
+            .ok_or_else(ApiError::not_found)?;
+        Ok((mount, access))
+    }
+}
+
+impl Mount {
+    /// Queue in the async runtime before using a blocking I/O worker. Slow
+    /// operations on one mount cannot exhaust all threads or lock another.
+    async fn run<T: Send + 'static>(
+        &self,
+        state: &AppState,
+        session: &SessionCtx,
+        f: impl FnOnce(&Catalog) -> Result<T> + Send + 'static,
+    ) -> ApiResult<T> {
+        let queued = Instant::now();
+        let db = self.catalog.clone().lock_owned().await;
+        if queued.elapsed() >= Duration::from_millis(100) || state.now_ms() >= session.expires_ms {
+            crate::auth::session::lookup_session(state, session.token_hash).await?;
+        }
+        tokio::task::spawn_blocking(move || {
+            db.mounted()?;
+            db.recover()?;
+            f(&db)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(Into::into)
+    }
+}
+
+fn authorize(access: Access, action: &Action) -> ApiResult<()> {
+    use Action::*;
+    match action {
+        List { .. } | Changes { .. } | Versions { .. } => Ok(()),
+        Purge { .. } | EmptyTrash { .. } if access != Access::Owner => {
+            Err(ApiError::new(ErrorCode::NotAdmin))
+        }
+        _ if access == Access::Reader => Err(ApiError::new(ErrorCode::NotWriter)),
+        _ => Ok(()),
+    }
+}
+
+impl Catalog {
+    fn start(&mut self) -> Result<()> {
+        self.mounted()?;
+        self.recover()?;
+        self.expire()
+    }
+    fn action(&self, user: &Principal, action: Action) -> Result<Reply> {
+        use Action::*;
+        Ok(match action {
+            List {
+                parent,
+                trash,
+                after,
+            } => {
+                let skipped = if !trash && after == 0 {
+                    self.scan(parent)?
+                } else {
+                    if !trash {
+                        self.directory(parent)?;
+                    }
+                    0
+                };
+                self.page(parent, trash, after, skipped)?
+            }
+            Changes { after } => self.changes(after)?,
+            Versions { target } => self.versions(target)?,
+            Mkdir { parent, name } => Reply::Entry {
+                entry: self.mkdir(parent, name)?,
+            },
+            Move {
+                target,
+                parent,
+                name,
+            } => Reply::Entry {
+                entry: self.relocate(target, parent, name)?,
+            },
+            Delete { target } => Reply::Entry {
+                entry: self.delete(target)?,
+            },
+            Restore {
+                target,
+                version,
+                parent,
+                name,
+            } => Reply::Entry {
+                entry: self.restore(target, version, parent, name)?,
+            },
+            Purge { target } => {
+                self.purge(Some(target), None)?;
+                Reply::Done
+            }
+            EmptyTrash { revision } => {
+                self.purge(None, Some(revision))?;
+                Reply::Done
+            }
+            Begin {
+                parent,
+                name,
+                size,
+                replace,
+            } => self.begin(user, parent, name, size, replace)?,
+            UploadStatus { upload } => self.status(user, upload)?,
+            Finish { upload, copy_as } => Reply::Entry {
+                entry: self.finish(user, upload, copy_as)?,
+            },
+            Cancel { upload } => {
+                self.cancel(user, &upload)?;
+                Reply::Done
+            }
+        })
+    }
+}
+
+/// Scan one folder at a time and give interactive requests priority between
+/// folders. Dropping the last Service releases the private locks.
+async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
+    loop {
+        let mut queue = VecDeque::from([ROOT]);
+        let mut seen = HashSet::new();
+        while let Some(parent) = queue.pop_front() {
+            if !seen.insert(parent) {
+                continue;
+            }
+            let Some(db) = weak.upgrade() else { return };
+            let db = db.lock_owned().await;
+            let res = tokio::task::spawn_blocking(move || -> Result<Vec<u64>> {
+                db.mounted()?;
+                db.recover()?;
+                if parent == ROOT {
+                    db.expire()?;
+                }
+                db.scan_children(parent)
+            })
+            .await;
+            match res {
+                Ok(Ok(children)) => queue.extend(children),
+                Ok(Err(error::Fault::Missing | error::Fault::Conflict)) => {}
+                Ok(Err(e)) => tracing::warn!(space=%info.id,error=%e,"filesystem rescan deferred"),
+                Err(_) => tracing::warn!(space=%info.id,"filesystem worker interrupted"),
+            }
+            tokio::task::yield_now().await;
+        }
+        loop {
+            let Some(db) = weak.upgrade() else { return };
+            let db = db.lock_owned().await;
+            let res = tokio::task::spawn_blocking(move || -> Result<usize> {
+                db.mounted()?;
+                db.recover()?;
+                db.clean(128)
+            })
+            .await;
+            match res {
+                Ok(Ok(128)) => {}
+                Ok(Ok(_)) => break,
+                _ => {
+                    tracing::warn!(space=%info.id,"private filesystem cleanup deferred");
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(info.scan_seconds)).await;
+    }
+}
