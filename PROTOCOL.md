@@ -574,7 +574,7 @@ The server enforces retention using only `plain` fields, log positions and commi
 
 ### 8.6 Owner-confirmed trash deletion
 
-An owner can request early removal of retained versions with `POST /v1/spaces/{space_id}/trash/log`. The body, response and replay rules are those of a regular log append. The authenticated device of the owning person MUST sign the batch. Its `seen_seq` and `seen_head` MUST still equal the current log position. A stale decision fails with `head_conflict`. The client MUST obtain a new confirmation after a conflict. Clients MUST NOT fall back to an ordinary log append when this endpoint is unavailable.
+An owner can request early removal of retained versions with `POST /v1/spaces/{space_id}/trash/log`. The body, response and replay rules are those of a regular log append. The authenticated device of the owning person MUST sign the batch. Its `seen_seq` and `seen_head` MUST still equal the current log position. A stale decision fails with `head_conflict`. Before signing again, the client MUST verify the latest tree and expand the remaining selection again. A change to the selected entries, their records or their descendants requires new user confirmation. Unrelated writes do not. Clients MUST NOT fall back to an ordinary log append when this endpoint is unavailable.
 
 The batch names 1 to 64 distinct node tags. Each tag carries one encrypted metadata marker and optionally one tree operation and one tombstone. Each ciphertext MUST be 256 bytes. This bounded deletion is free under section 11.4 even when the daily allowance is exhausted. Ordinary log appends do not get this exemption for markers.
 

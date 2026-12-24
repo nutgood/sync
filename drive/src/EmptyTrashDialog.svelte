@@ -17,10 +17,14 @@
   let shortcuts = $state(0);
   let busy = $state(false);
   let error = $state("");
-  let active = true;
+  const controller = new AbortController();
   const action = $derived(all ? "Empty trash" : files[0].mount ? "Remove from trash" : "Delete forever");
 
   async function preview(){
+    items=0;
+    shortcuts=0;
+    plans=[];
+    error="";
     const groups = new Map<Id,Id[]>();
     for (const file of files) {
       if (!groups.has(file.space)) groups.set(file.space,[]);
@@ -29,16 +33,19 @@
     const ready:Plan[] = [];
     try {
       for (const [space,nodes] of groups) {
-        if (!active) return;
-        const plan = await bridge.call("trashPlan",{space,nodes});
+        if (controller.signal.aborted) return;
+        const plan = await bridge.trashPlan({space,nodes},controller.signal);
+        if (controller.signal.aborted) return;
         items += plan.items;
         shortcuts += plan.shortcuts;
         ready.push({space,nodes,confirmation:plan.confirmation});
       }
       plans = ready;
-    } catch (e) { error = message(e); changed(); }
+    } catch (e) {
+      if (!controller.signal.aborted) { error = message(e); changed(); }
+    }
   }
-  onMount(()=>{ void preview(); return ()=>{ active=false; }; });
+  onMount(()=>{ void preview(); return ()=>controller.abort(); });
 
   async function confirm(){
     if (busy || error || !plans.length) return;
@@ -80,6 +87,7 @@
   {/if}
   <div class="modal-actions">
     <Button disabled={busy} onclick={close}>{error?"Close dialog":"Cancel"}</Button>
+    {#if error && !plans.length}<Button onclick={preview}>Check again</Button>{/if}
     {#if !error}
       <Button class={items ? "danger" : "primary"} disabled={busy || !plans.length} onclick={confirm}>
         {busy?"Removing…":action}

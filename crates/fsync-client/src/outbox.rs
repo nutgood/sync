@@ -188,6 +188,16 @@ impl crate::Sync {
 /// Promotions and manual checkpoints require a settled local queue for the
 /// affected space. Limit repeated attempts on one intent, not the batch size.
 pub(crate) async fn settle(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    settle_pending(inner, cell, false).await
+}
+
+/// Await only a discard at the front of the queue. In particular, a quota
+/// error on a parked upload is not a failure of the deletion that freed space.
+pub(crate) async fn settle_discard(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    settle_pending(inner, cell, true).await
+}
+
+async fn settle_pending(inner: &Inner, cell: &SpaceCell, discard: bool) -> Result<(), Error> {
     let mut backoff = Backoff::new();
     let mut previous = None;
     let mut attempts = 0;
@@ -195,6 +205,9 @@ pub(crate) async fn settle(inner: &Inner, cell: &SpaceCell) -> Result<(), Error>
         let Some(head) = active_intents(inner, &cell.id).await?.into_iter().next() else {
             return Ok(());
         };
+        if discard && head.discard_base_head.is_none() {
+            return Ok(());
+        }
         if previous != Some(head.id) {
             previous = Some(head.id);
             attempts = 0;
@@ -211,6 +224,15 @@ pub(crate) async fn settle(inner: &Inner, cell: &SpaceCell) -> Result<(), Error>
         }
         match result? {
             Flushed::RetryAfter(ms) => inner.host.clock.sleep_ms(ms).await,
+            Flushed::Blocked
+                if discard
+                    && active_intents(inner, &cell.id)
+                        .await?
+                        .iter()
+                        .all(|i| i.discard_base_head.is_none()) =>
+            {
+                return Ok(());
+            }
             Flushed::Blocked => {
                 return Err(Error::InvalidArgument(
                     "a blocked write must be retried or cancelled first".into(),
@@ -362,6 +384,15 @@ fn recovery_only(i: &Intent) -> bool {
 pub(crate) async fn active_intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, Error> {
     let mut rows = intents(inner, s).await?;
     rows.retain(|i| !recovery_only(i));
+    // A validated, head-bound deletion may be queued behind an unrelated
+    // quota-blocked write. Preserve the order of all other intents across
+    // restarts and automatic retries. Never pass a signed batch.
+    if let Some(pos) = rows.iter().position(|i| i.discard_base_head.is_some())
+        && pos > 0
+        && rows[..pos].iter().all(|i| i.signed.is_none())
+    {
+        rows[..=pos].rotate_right(1);
+    }
     Ok(rows)
 }
 
@@ -1100,7 +1131,19 @@ async fn handle_append_error(
             block(inner, &s, intent, code.clone()).await?;
             Ok(Some(Flushed::Blocked))
         }
-        ErrorCode::QuotaExceeded | ErrorCode::BatchTooLarge | ErrorCode::InvalidRequest => {
+        ErrorCode::QuotaExceeded => {
+            // A definitive rejection did not consume this device sequence.
+            // Release it so an owner-confirmed deletion can free space.
+            unsign(inner, cell, intent.id, None).await?;
+            let _guard = cell.state.lock().await;
+            if let Some(current) = load_intent(inner, &s, intent.id).await? {
+                block(inner, &s, current, code.clone()).await?;
+                Ok(Some(Flushed::Blocked))
+            } else {
+                Ok(None)
+            }
+        }
+        ErrorCode::BatchTooLarge | ErrorCode::InvalidRequest => {
             block(inner, &s, intent, code.clone()).await?;
             Ok(Some(Flushed::Blocked))
         }

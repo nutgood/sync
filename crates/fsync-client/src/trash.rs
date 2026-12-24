@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use crate::store::{Intent, IntentState};
+use fsync_crypto::hash::hash;
 use fsync_proto::ids::Head;
 use fsync_tree::{NodeRecord, ROOT, TreeOp, kind};
 
@@ -13,10 +15,42 @@ use crate::{Error, MetaValue, NodeId, NodeInfo, Space, SpaceId, VersionId, objec
 pub(crate) const FIELD: &str = "fsync.trash.discarded";
 const PAGE: usize = 64;
 
+const CHANGED: &str = "Trash changed. Refresh and review the remaining items before deleting them.";
+
 pub(crate) fn changed() -> Error {
-    Error::InvalidArgument(
-        "Trash changed. Refresh and review the remaining items before deleting them.".into(),
-    )
+    Error::InvalidArgument(CHANGED.into())
+}
+
+fn check_queue(queue: &[Intent], selection: Option<&HashSet<NodeId>>) -> Result<(), Error> {
+    let Some(first) = queue.first() else {
+        return Ok(());
+    };
+    // Deletion may pass a definitively refused upload, never an ambiguous
+    // send, another discard, or a pending change to a selected entry.
+    if first.state != IntentState::Blocked
+        || first.blocked.as_deref() != Some("quota_exceeded")
+        || queue
+            .iter()
+            .any(|i| i.signed.is_some() || i.discard_base_head.is_some())
+    {
+        return Err(Error::InvalidArgument(
+            "This drive has pending changes. Finish syncing or check Sync details before emptying Trash.".into(),
+        ));
+    }
+    if let Some(ids) = selection {
+        for op in queue.iter().flat_map(|i| &i.ops) {
+            if op.node_id.is_some_and(|id| ids.contains(&id))
+                || matches!(tree::plain_input(op), Some(fsync_tree::Input::Tree(
+                    TreeOp::Create { parent, .. } | TreeOp::Move { parent, .. })) if ids.contains(&parent))
+            {
+                return Err(Error::InvalidArgument(
+                    "A pending change affects an item in Trash. Retry or cancel that change first."
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn discarded(rec: &NodeRecord) -> bool {
@@ -64,6 +98,8 @@ pub struct TrashPlan {
     space: SpaceId,
     head: Head,
     nodes: Vec<NodeId>,
+    fingerprints: Vec<[u8; 32]>,
+    roots: usize,
     mounts: usize,
 }
 
@@ -76,14 +112,15 @@ impl TrashPlan {
     pub fn shortcuts(&self) -> usize {
         self.mounts
     }
-    /// Stable ID of this selection and its verified log position. A UI can
+    /// Stable ID of the selected entries and their verified contents. A UI can
     /// keep just this value and the root IDs while awaiting confirmation.
     pub fn id(&self) -> [u8; 32] {
         let mut hash = fsync_crypto::hash::Hasher::new("sync trash preview v1");
         hash.update(&self.space.0);
-        hash.update(&self.head.0);
-        for node in &self.nodes {
+        hash.update(&(self.roots as u64).to_be_bytes());
+        for (node, stamp) in self.nodes.iter().zip(&self.fingerprints) {
             hash.update(&node.0);
+            hash.update(stamp);
         }
         hash.finalize()
     }
@@ -98,10 +135,26 @@ impl Space {
             return Err(Error::InvalidArgument("Select a trashed item.".into()));
         }
         let cell = self.check_writable()?;
+        if let Err(e) = outbox::settle(&self.inner, &cell).await {
+            let queue = outbox::active_intents(&self.inner, &self.id).await?;
+            if queue.is_empty() || check_queue(&queue, None).is_err() {
+                return Err(e);
+            }
+        }
+        self.preview_trash(roots).await
+    }
+
+    /// Preview using the verified tree without starting or waiting for uploads.
+    /// A busy caller can retry after sync. Quota-blocked uploads are preserved.
+    pub async fn preview_trash(&self, roots: &[NodeId]) -> Result<TrashPlan, Error> {
+        if roots.is_empty() || roots.contains(&ROOT) {
+            return Err(Error::InvalidArgument("Select a trashed item.".into()));
+        }
+        let cell = self.check_writable()?;
         let inner = &self.inner;
-        self.flush().await?;
+        check_queue(&outbox::active_intents(inner, &self.id).await?, None)?;
         crate::sync_loop::catch_up(inner, &cell).await?;
-        let (snapshot, head) = {
+        let (snapshot, head, queue) = {
             let mut state = cell.state.lock().await;
             let rec = cell.rec();
             if rec.owner != inner.ready_identity()?.account_id() {
@@ -109,14 +162,26 @@ impl Space {
                     "Only the drive owner can empty trash.".into(),
                 ));
             }
-            if !outbox::active_intents(inner, &self.id).await?.is_empty() {
-                return Err(changed());
+            let queue = outbox::active_intents(inner, &self.id).await?;
+            check_queue(&queue, None)?;
+            if !crate::log::ensure_tree(inner, &cell, &mut state).await? {
+                return Err(Error::KeyUnavailable);
             }
-            (tree::prov_locked(inner, &cell, &mut state).await?, rec.head)
+            (
+                state
+                    .tree
+                    .as_ref()
+                    .ok_or(Error::KeyUnavailable)?
+                    .state
+                    .fork(),
+                rec.head,
+                queue,
+            )
         };
         // Breadth first, then reverse for deletion. A partial operation
         // leaves the parent visible in Trash until its contents are handled.
         let mut nodes = roots.to_vec();
+        let mut fingerprints = Vec::new();
         let mut seen = HashSet::new();
         let mut mounts = 0;
         let mut at = 0;
@@ -126,7 +191,6 @@ impl Space {
                 return Err(changed());
             }
             let rec = snapshot
-                .state
                 .record(id)
                 .await
                 .map_err(terr)?
@@ -134,11 +198,12 @@ impl Space {
             let root = at < roots.len();
             if rec.moved_to.is_some()
                 || discarded(&rec)
-                || (root && !rec.deleted && !orphan(&snapshot.state, &rec).await?)
+                || (root && !rec.deleted && !orphan(&snapshot, &rec).await?)
                 || (!root && rec.deleted)
             {
                 return Err(changed());
             }
+            fingerprints.push(hash("sync trash entry v1", &[&rec.encode()]));
             at += 1;
             if rec.mount.is_some() {
                 mounts += 1;
@@ -146,7 +211,6 @@ impl Space {
                 let mut after: Option<(String, NodeId)> = None;
                 loop {
                     let page = snapshot
-                        .state
                         .children(id, after.as_ref().map(|(n, id)| (n.as_str(), *id)), 256)
                         .await
                         .map_err(terr)?;
@@ -158,11 +222,15 @@ impl Space {
                 }
             }
         }
+        check_queue(&queue, Some(&seen))?;
         nodes.reverse();
+        fingerprints.reverse();
         Ok(TrashPlan {
             space: self.id,
             head,
             nodes,
+            fingerprints,
+            roots: roots.len(),
             mounts,
         })
     }
@@ -177,58 +245,115 @@ impl Space {
         }
         let cell = self.check_writable()?;
         let mut head = plan.head;
-        for nodes in plan.nodes.chunks(PAGE) {
-            let receipt = MetaValue::Bytes(objects::new_node_id()?.0.to_vec()).to_bytes();
-            let previous = self
-                .staged("Empty trash".into(), async |inner, cell, stage| {
-                    let rec = cell.rec();
-                    if rec.head != head
-                        || rec.owner != stage.account
-                        || !outbox::active_intents(inner, &cell.id).await?.is_empty()
+        let mut remaining: HashSet<_> = plan.nodes.iter().copied().collect();
+        for (page, nodes) in plan.nodes.chunks(PAGE).enumerate() {
+            let mut retries = 0;
+            loop {
+                let current = cell.rec().head;
+                if current != head {
+                    // Another writer may have changed anything, including
+                    // the children of a folder. Rebuild all uncommitted pages
+                    // and require exactly the same confirmed selection.
+                    let start = page * PAGE;
+                    let roots: Vec<_> = plan.nodes[start..]
+                        .iter()
+                        .rev()
+                        .take(plan.roots)
+                        .copied()
+                        .collect();
+                    let fresh = self.preview_trash(&roots).await?;
+                    if fresh.nodes != plan.nodes[start..]
+                        || fresh.fingerprints != plan.fingerprints[start..]
                     {
                         return Err(changed());
                     }
-                    stage.discard_base_head = Some(head);
-                    for &id in nodes {
-                        let entry = stage.record(id).await?.ok_or_else(changed)?;
-                        if entry.moved_to.is_some() || discarded(&entry) {
-                            return Err(changed());
+                    head = fresh.head;
+                }
+                match self.discard_page(head, nodes, &remaining).await {
+                    Ok(next) => {
+                        // If a second append followed ours, force a new
+                        // selection check before signing the next page.
+                        if let Some(next) = next {
+                            head = next;
                         }
-                        if entry.mount.is_none() && !entry.heads.is_empty() {
-                            let parents = entry
-                                .heads
-                                .iter()
-                                .map(|h| VersionId(h.version_id))
-                                .collect();
-                            stage.tombstone(id, parents).await?;
-                        }
-                        if !entry.deleted {
-                            stage.tree(TreeOp::Delete { node: id }).await?;
-                        }
-                        stage.meta(id, FIELD, Some(receipt.clone())).await?;
+                        break;
                     }
-                    Ok(rec.seq)
-                })
-                .await?;
-            self.flush().await?;
-            // Read from the verified tree, never a provisional deletion.
-            // A background outbox worker may have handled the response.
-            let mut state = cell.state.lock().await;
-            let rec = cell.rec();
-            if rec.seq != previous + 1
-                || !crate::log::ensure_tree(&self.inner, &cell, &mut state).await?
-            {
-                return Err(changed());
-            }
-            let tree = &state.tree.as_ref().ok_or(Error::KeyUnavailable)?.state;
-            for &id in nodes {
-                let entry = tree.record(id).await.map_err(terr)?.ok_or_else(changed)?;
-                if !entry.deleted || entry.meta.get(FIELD) != Some(&receipt) {
-                    return Err(changed());
+                    Err(Error::InvalidArgument(s))
+                        if s == CHANGED && retries < 5 && cell.rec().head != head =>
+                    {
+                        retries += 1;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            head = rec.head;
+            for id in nodes {
+                remaining.remove(id);
+            }
         }
         Ok(())
+    }
+
+    async fn discard_page(
+        &self,
+        head: Head,
+        nodes: &[NodeId],
+        remaining: &HashSet<NodeId>,
+    ) -> Result<Option<Head>, Error> {
+        let cell = self.check_writable()?;
+        let receipt = MetaValue::Bytes(objects::new_node_id()?.0.to_vec()).to_bytes();
+        let previous = self
+            .staged("Empty trash".into(), async |inner, cell, stage| {
+                let rec = cell.rec();
+                if rec.head != head || rec.owner != stage.account {
+                    return Err(changed());
+                }
+                check_queue(
+                    &outbox::active_intents(inner, &cell.id).await?,
+                    Some(remaining),
+                )?;
+                stage.discard_base_head = Some(head);
+                for &id in nodes {
+                    let entry = stage.record(id).await?.ok_or_else(changed)?;
+                    if entry.moved_to.is_some() || discarded(&entry) {
+                        return Err(changed());
+                    }
+                    if entry.mount.is_none() && !entry.heads.is_empty() {
+                        let parents = entry
+                            .heads
+                            .iter()
+                            .map(|h| VersionId(h.version_id))
+                            .collect();
+                        stage.tombstone(id, parents).await?;
+                    }
+                    if !entry.deleted {
+                        stage.tree(TreeOp::Delete { node: id }).await?;
+                    }
+                    stage.meta(id, FIELD, Some(receipt.clone())).await?;
+                    // A full record can refuse an extra metadata field.
+                    // Never request pruning if the local reducer refused it.
+                    let after = stage.record(id).await?.ok_or_else(changed)?;
+                    if !discarded(&after) || after.meta.get(FIELD) != Some(&receipt) {
+                        return Err(changed());
+                    }
+                }
+                Ok(rec.seq)
+            })
+            .await?;
+        outbox::settle_discard(&self.inner, &cell).await?;
+        // Read from the verified tree, never a provisional deletion.
+        // A background outbox worker may have handled the response.
+        let mut state = cell.state.lock().await;
+        let rec = cell.rec();
+        if rec.seq <= previous || !crate::log::ensure_tree(&self.inner, &cell, &mut state).await? {
+            return Err(changed());
+        }
+        let tree = &state.tree.as_ref().ok_or(Error::KeyUnavailable)?.state;
+        for &id in nodes {
+            let entry = tree.record(id).await.map_err(terr)?.ok_or_else(changed)?;
+            if !discarded(&entry) || entry.meta.get(FIELD) != Some(&receipt) {
+                return Err(changed());
+            }
+        }
+        Ok((rec.seq == previous + 1).then_some(rec.head))
     }
 }

@@ -602,7 +602,7 @@ impl Stage {
         // this intent at the next provisional position, so it becomes the layer, unless the
         // layer changed since the stage forked it (only `enqueue`'s own invalidation may
         // have happened); then the next read rebuilds from the outbox.
-        if cell.prov_gen.get() == gen0.wrapping_add(1) {
+        if self.discard_base_head.is_none() && cell.prov_gen.get() == gen0.wrapping_add(1) {
             *cell.prov.borrow_mut() =
                 Some(std::rc::Rc::new(crate::tree::ProvTree { state, next_seq }));
         } else {

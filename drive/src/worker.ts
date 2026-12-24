@@ -432,6 +432,12 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         download.verifiers?.close();
       }
     }
+    case "trashPlan": {
+      if (queued || adding) throw new Error("An upload is in progress. Try again when it finishes.");
+      const cancelled=signal && new Promise<void>(done =>
+        signal.addEventListener("abort",()=>done(),{once:true}));
+      return command(request, undefined, cancelled);
+    }
     case "signOut":
       connections.lockOthers(client);
       return signOut();
@@ -465,7 +471,7 @@ function lane({request, preview}: Packet) {
     case "wait": case "cancelPair": case "signOut": case "renew": case "defer":
     case "usage": case "pending": case "cancel": case "spaces": case "entry": case "offline":
     case "approve": case "decline": case "devices": case "invitations":
-    case "versions": case "checkpoints": case "access": case "sync":
+    case "versions": case "checkpoints": case "access": case "sync": case "trashPlan":
       return;
     default: return "writes";
   }
@@ -510,7 +516,7 @@ connections.listen(ready,(client,data) => {
   if (batch) { queued++; staging(); }
   // A tab can disappear during a stream. Release its read lane even when
   // a picker-backed destination is no longer consuming data.
-  const reading = data.preview || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="readZip" || data.request.op==="getBlob";
+  const reading = data.preview || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="readZip" || data.request.op==="getBlob" || data.request.op==="trashPlan";
   const controller = reading ? new AbortController() : undefined;
   if (controller) previews.set(data.id,controller);
   const run = async () => {

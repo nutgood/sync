@@ -666,6 +666,69 @@ fn trash_late_signed_edits_and_creates_can_be_restored_or_discarded_again() {
 }
 
 #[test]
+fn trash_allows_unrelated_appends_but_requires_review_of_any_selected_change() {
+    let (srv, a, s) = setup("owner@example.org");
+    let parent = block_on(s.mkdir("/old")).unwrap();
+    let child = put(&s, "/old/file", vec![1]);
+    let other = put(&s, "/current", vec![2]);
+    block_on(parent.delete()).unwrap();
+    let plan = block_on(s.plan_trash(&[parent.id()])).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, "owner@example.org");
+    let remote = block_on(b.space("files")).unwrap();
+    let set = |n: &crate::Node, x| {
+        let r = block_on(remote.node_by_id(n.id())).unwrap().unwrap();
+        block_on(r.meta().set("starred", MetaValue::Bool(x))).unwrap();
+        block_on(remote.flush()).unwrap();
+    };
+    set(&other, true);
+    let fresh = block_on(s.preview_trash(&[parent.id()])).unwrap();
+    assert_eq!(fresh.id(), plan.id());
+    set(&child, true);
+    assert!(matches!(
+        block_on(s.discard_trash(plan)),
+        Err(Error::InvalidArgument(_))
+    ));
+    let changed = block_on(s.preview_trash(&[parent.id()])).unwrap();
+    assert_ne!(fresh.id(), changed.id());
+    set(&other, false);
+    // The server now has a different log head. Only the unrelated record
+    // changed, so the client can safely rebuild and sign the same selection.
+    block_on(s.discard_trash(changed)).unwrap();
+    assert!(block_on(child.versions()).unwrap().is_empty());
+    assert_eq!(block_on(other.read_all()).unwrap(), vec![2]);
+}
+
+#[test]
+fn trash_discard_can_free_space_without_dropping_a_quota_blocked_upload() {
+    let (srv, a, s) = setup("owner@example.org");
+    let old = put(&s, "/old", vec![1]);
+    block_on(old.delete()).unwrap();
+    block_on(s.flush()).unwrap();
+    let used = srv.state.borrow().used_bytes;
+    srv.set_quota(Some(used + 1000));
+    let new = put(&s, "/new", data(7, 300_000));
+    // A UI preview never starts a pending upload or waits for it to finish.
+    assert!(matches!(
+        block_on(s.preview_trash(&[old.id()])),
+        Err(Error::InvalidArgument(_))
+    ));
+    block_on(a.flush()).unwrap();
+    let blocked = block_on(s.pending()).unwrap().remove(0);
+    assert_eq!(blocked.blocked, Some(fsync_proto::ErrorCode::QuotaExceeded));
+    let plan = block_on(s.preview_trash(&[old.id()])).unwrap();
+    block_on(s.discard_trash(plan)).unwrap();
+    assert!(block_on(old.versions()).unwrap().is_empty());
+    let pending = block_on(s.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].intent, blocked.intent);
+    assert_eq!(pending[0].blocked, blocked.blocked);
+    srv.set_quota(None);
+    block_on(a.retry_blocked()).unwrap();
+    block_on(s.flush()).unwrap();
+    assert_eq!(block_on(new.read_all()).unwrap(), data(7, 300_000));
+}
+
+#[test]
 fn trash_receipts_in_verified_metadata_require_the_spaces_owner() {
     let (srv, a, s) = setup("owner@example.org");
     let (b, bs) = crate::invites::tests::join(&srv, &a, &s, "writer@example.org");

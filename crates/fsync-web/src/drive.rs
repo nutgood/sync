@@ -173,7 +173,10 @@ impl Drive {
             .map_err(|_| js_sys::Error::new("Invalid drive command."))?;
         let link_poll =
             matches!(command, Command::Sync) && matches!(self.session, Session::Link(_));
-        let preview = matches!(command, Command::Read { .. } | Command::ReadPreview { .. });
+        let preview = matches!(
+            command,
+            Command::Read { .. } | Command::ReadPreview { .. } | Command::TrashPlan { .. }
+        );
         let work = self.dispatch(command, transfer);
         let result = if preview && let Some(cancelled) = cancelled {
             self.host
@@ -988,7 +991,7 @@ impl Drive {
                 }
             }
             TrashPlan { space, nodes } => {
-                let plan = self.space(space).await?.plan_trash(&nodes).await?;
+                let plan = self.space(space).await?.preview_trash(&nodes).await?;
                 return Ok(
                     json!({"confirmation":hex::encode(plan.id()),"items":plan.items(),"shortcuts":plan.shortcuts()}),
                 );
@@ -999,7 +1002,7 @@ impl Drive {
                 confirmation,
             } => {
                 let s = self.space(space).await?;
-                let plan = s.plan_trash(&nodes).await?;
+                let plan = s.preview_trash(&nodes).await?;
                 if confirmation != hex::encode(plan.id()) {
                     return Err(Error::InvalidArgument("Trash changed. Refresh and review the remaining items before deleting them.".into()));
                 }

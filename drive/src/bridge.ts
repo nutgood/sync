@@ -132,6 +132,10 @@ export class Bridge {
     return this.send({request:{...data, op:"readPreview"}, preview:data.part==="cover"?"thumbnails":"previews"},signal);
   }
 
+  trashPlan(data: CallMap["trashPlan"][0], signal: AbortSignal): Promise<CallMap["trashPlan"][1]> {
+    return this.send({request:{...data, op:"trashPlan"}},signal);
+  }
+
   preview(data: CallMap["read"][0], thumb: boolean, signal: AbortSignal): Promise<Blob> {
     return this.send({ request:{ ...data, op:"read" }, preview:thumb ? "thumbnails" : "previews" }, signal);
   }
