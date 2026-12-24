@@ -175,7 +175,10 @@ impl Drive {
             matches!(command, Command::Sync) && matches!(self.session, Session::Link(_));
         let preview = matches!(
             command,
-            Command::Read { .. } | Command::ReadPreview { .. } | Command::TrashPlan { .. }
+            Command::Read { .. }
+                | Command::ReadPreview { .. }
+                | Command::FilesystemRead { .. }
+                | Command::TrashPlan { .. }
         );
         let work = self.dispatch(command, transfer);
         let result = if preview && let Some(cancelled) = cancelled {
@@ -264,6 +267,21 @@ struct SelectedFile {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
+    FilesystemSpaces,
+    Filesystem {
+        library: String,
+        action: fsync_proto::filesystem::Action,
+    },
+    FilesystemRead {
+        library: String,
+        read: fsync_proto::filesystem::Read,
+    },
+    FilesystemPart {
+        library: String,
+        upload: String,
+        offset: u64,
+        length: u32,
+    },
     Sql {
         space: SpaceId,
         action: sql::Action,
@@ -601,6 +619,42 @@ impl Drive {
     async fn dispatch(&self, cmd: Command, transfer: JsValue) -> Result<Value, Error> {
         use Command::*;
         match cmd {
+            FilesystemSpaces => return Ok(json!(self.device()?.filesystem_spaces().await?)),
+            Filesystem { library, action } => {
+                return Ok(json!(
+                    self.device()?.filesystem(&library)?.action(action).await?
+                ));
+            }
+            FilesystemRead { library, read } => {
+                let bytes = self.device()?.filesystem(&library)?.read(read).await?;
+                crate::host::receive(&transfer, &bytes).await?;
+                return Ok(json!(bytes.len()));
+            }
+            FilesystemPart {
+                library,
+                upload,
+                offset,
+                length,
+            } => {
+                use fsync_client::{ByteSource, ScannedSource};
+                let mut part = crate::host::Upload(transfer, 0);
+                if length == 0
+                    || length > fsync_proto::filesystem::PART
+                    || ScannedSource::size_hint(&part) != Some(length as u64)
+                {
+                    return Err(Error::InvalidArgument("Invalid upload length.".into()));
+                }
+                let mut bytes = vec![0; length as usize];
+                if part.read(&mut bytes).await? != bytes.len() {
+                    return Err(Error::InvalidArgument("Incomplete upload part.".into()));
+                }
+                return Ok(json!(
+                    self.device()?
+                        .filesystem(&library)?
+                        .part(&upload, offset, bytes)
+                        .await?
+                ));
+            }
             Sql { space, action } => {
                 return self
                     .databases

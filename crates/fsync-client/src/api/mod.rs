@@ -88,6 +88,17 @@ impl Req {
         Ok(self)
     }
 
+    pub(crate) fn octets(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
+        self.content_type = Some("application/octet-stream");
+        self
+    }
+
+    pub(crate) fn cancellable_read(mut self) -> Self {
+        self.chunk_read = true;
+        self
+    }
+
     pub(crate) fn cbor(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self.content_type = Some(CBOR);
@@ -340,7 +351,7 @@ impl Api {
         }
     }
 
-    async fn json_resp<T: DeserializeOwned>(&self, req: Req) -> Result<T, Error> {
+    pub(crate) async fn json_resp<T: DeserializeOwned>(&self, req: Req) -> Result<T, Error> {
         let r = self.send(req).await?;
         serde_json::from_slice(&r.body).map_err(|e| Error::Protocol(format!("response: {e}")))
     }

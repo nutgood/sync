@@ -24,6 +24,7 @@ mod directory;
 pub mod document;
 mod error;
 mod events;
+pub mod filesystem;
 mod host;
 mod inner;
 mod invites;
