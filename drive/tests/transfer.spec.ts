@@ -384,6 +384,44 @@ test("a failed grouped disk write publishes no partial file and can be retried",
   } finally {await peer.close();}
 });
 
+test("a full browser reclaims cached copies and retries a pending write",async({drive,page})=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"forest");
+  const first=randomBytes(1024*1024);
+  const next=randomBytes(640*1024);
+  await add(page,"First.bin",first,"application/octet-stream");
+  await sync(page);
+  const probe=await page.workers()[0].evaluateHandle(()=>{
+    const state={attempts:0,evictions:0};
+    // Storage estimates include recoverable data. Both the preflight and
+    // the real grouped write must allow space to be reclaimed.
+    if(navigator.storage) Object.defineProperty(navigator.storage,"estimate",{
+      value:async()=>({quota:16*1024*1024,usage:16*1024*1024}),
+    });
+    const put=IDBObjectStore.prototype.put;
+    const remove=IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.put=function(...args:Parameters<typeof put>){
+      if(this.name==="blobs" && String(args[1]).startsWith("2:") && ++state.attempts===1)
+        throw new DOMException("Storage is full","QuotaExceededError");
+      return put.apply(this,args);
+    };
+    IDBObjectStore.prototype.delete=function(...args:Parameters<typeof remove>){
+      if(this.name==="blobs" && String(args[0]).startsWith("1:")) state.evictions++;
+      return remove.apply(this,args);
+    };
+    return state;
+  });
+  await add(page,"Next.bin",next,"application/octet-stream");
+  await sync(page);
+  const stats=await probe.jsonValue();
+  expect(stats.attempts).toBeGreaterThan(1);
+  expect(stats.evictions).toBeGreaterThan(0);
+  for(const [name,contents] of [["First.bin",first],["Next.bin",next]] as const){
+    const saved=await bytes(page,()=>action(page,name,"Download"),30_000);
+    expect(saved.data.equals(contents)).toBe(true);
+  }
+});
+
 test("cache quota failure rolls back data and sizes together without blocking a save",async({drive,page,browser})=>{
   await register(page,drive.setup,"cedar");
   const contents=randomBytes(3*1024*1024);

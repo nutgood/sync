@@ -13,7 +13,7 @@ use fsync_proto::ids::ChunkId;
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 
 use super::{Chunked, chunk_err, streaming};
-use crate::host::{BlobKind, BlobWrite, WriteBatch};
+use crate::host::{BlobKind, BlobWrite, StoreError, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
 use crate::store::JobChunk;
 use crate::{Error, LocalFuture, PutSource};
@@ -405,10 +405,26 @@ async fn store_pending(
             bytes: &c.container,
         })
         .collect();
-    inner
-        .db
-        .commit_blobs(BlobKind::Pending, &values, WriteBatch::default())
-        .await?;
+    // Keep the target relative to the cache size before the write. If both
+    // in-flight groups hit the same quota they can share the eviction.
+    let cached = inner.cache_lru.borrow().total();
+    let commit = || {
+        inner
+            .db
+            .commit_blobs(BlobKind::Pending, &values, WriteBatch::default())
+    };
+    match commit().await {
+        Err(StoreError::QuotaExceeded) if cached != 0 => {
+            // Each group can overshoot its budget by one container. Only
+            // sacrifice recoverable copies. Never drop a pin or a queued
+            // upload, and fail before publication if the retry still fails.
+            let reserve = 2
+                * (PendingWrites::budget(inner) as u64 + fsync_chunk::consts::MAX_CHUNK_CIPHERTEXT);
+            super::cache::evict_to(inner, cached.saturating_sub(reserve)).await?;
+            commit().await?;
+        }
+        other => other?,
+    }
     Ok(group)
 }
 

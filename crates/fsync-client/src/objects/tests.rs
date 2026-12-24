@@ -705,6 +705,45 @@ fn cancelling_an_older_upload_keeps_chunks_in_use_by_a_new_write() {
 }
 
 #[test]
+fn staging_can_reclaim_cache_but_never_pending_or_pinned_data() {
+    use crate::host::{BlobKind, LocalStore};
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(crate::testing::TestIdTokens::new("room@example.org"));
+    let sync = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let queued = put(&space, "/queued", data(41, 128_000));
+    let id = [74; 32];
+    block_on(store.blob_put(BlobKind::Pinned, &id, b"pinned")).unwrap();
+    block_on(super::cache::put(&sync.inner, &id, b"replaceable")).unwrap();
+    assert_ne!(sync.inner.cache_lru.borrow().total(), 0);
+
+    store.pending_groups.borrow_mut().clear();
+    store.fail_pending_group.set(Some(1));
+    let bytes = data(31, 127_000);
+    let file = put(&space, "/new", bytes.clone());
+    assert_eq!(store.pending_groups.borrow().len(), 2);
+    assert_eq!(sync.inner.cache_lru.borrow().total(), 0);
+    assert!(
+        block_on(store.blob_list(BlobKind::Cache))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        block_on(store.blob_get(BlobKind::Pinned, &id))
+            .unwrap()
+            .unwrap(),
+        b"pinned"
+    );
+    assert_eq!(block_on(queued.read_all()).unwrap(), data(41, 128_000));
+    assert_eq!(block_on(file.read_all()).unwrap(), bytes);
+    block_on(sync.flush()).unwrap();
+}
+
+#[test]
 fn regular_inputs_share_durable_groups_and_fail_before_publication() {
     let srv = server();
     let store = crate::testing::CountingStore::default();

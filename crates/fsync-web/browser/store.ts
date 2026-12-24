@@ -428,6 +428,12 @@ export function storage(domain: string, syncOrigin: string,
       });
     }
 
+    async hasCache() {
+      const prefix = cacheKind + ":";
+      const keys = IDBKeyRange.bound(prefix, prefix + "~", false, true);
+      return (await result(this.db.transaction("blobs").objectStore("blobs").getKey(keys))) !== undefined;
+    }
+
     async listBlobs(kind: number) {
       const prefix = kind + ":";
       const keys = await result(this.db.transaction("blobs").objectStore("blobs")

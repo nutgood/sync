@@ -94,8 +94,11 @@ export function installHost(settings: Settings) {
     // Quota preflight is advisory. The durable write still checks errors.
     const size = Array.isArray(source) ? source.reduce((n,file)=>n+file.size,0) : source.size;
     const { usage, quota } = await navigator.storage?.estimate?.().catch(() => undefined) ?? {};
-    if (quota && usage != null && size > quota - usage)
-      throw new Error("There is not enough browser storage to stage this file.");
+    // The estimate includes disposable cached copies. Let the writer
+    // reclaim them on demand before rejecting a transfer that could fit.
+    if (quota && usage != null && size > quota - usage &&
+        (size > quota || !await store().hasCache()))
+      throw new DOMException("There is not enough browser storage to stage this file.", "QuotaExceededError");
     meter.preparing(true);
     try { return await write(); }
     finally { scans.close(); settings.stopScanners(); meter.preparing(false); }

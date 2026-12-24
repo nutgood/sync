@@ -189,8 +189,11 @@ devices may still make concurrent edits. Check `stat().conflict`.
 
 ### Offline storage
 
-The browser has a 128 MiB opportunistic cache. Sequential reads larger
-than the budget bypass it. A later read may need a connection. A pin
+The browser keeps up to 128 MiB of encrypted data in its opportunistic
+cache, or 8 MiB if the worker cannot check storage estimates. Sequential
+reads larger than the budget bypass it. If staging runs out of room,
+Sync can evict cached copies and retry the affected write once. A later
+read may need a connection. A pin
 is an explicit device-local selection with a separate budget. Wait
 for `ready` and check `skipped` when pinning a folder. Nested mounts
 need their own selections. `sync.pins()` lists selections and usage.
@@ -424,6 +427,12 @@ subsequent content comparisons. The SDK writes each file in a selection
 to its own destination. Drive saves a ZIP, which the test unpacks to
 check every file. Use medians of matching trials and keep the link,
 browser, storage profile and deployment constant.
+
+The standalone app saves to the origin private file system (OPFS).
+When OPFS is unavailable the test writes 4 MB blocks to a separate
+IndexedDB database with strict durability. The report records the output
+type. The verifier removes each copy after checking it. Compare runs on
+the same browser with the same destination type.
 
 The `limited` and `narrow` profiles cap uploads at 2 Mbps and downloads
 at 3 Mbps respectively. Allow about 80 minutes on `limited` or 50 minutes

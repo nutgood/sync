@@ -168,7 +168,8 @@ sender. Times for small files are sensitive to browser scheduling and fixed UI c
   and writes them in order. Interrupted downloads abort the destination.
 - File storage stages durable writes in batches. Reads of independent
   ranges can overlap. A single large sequential download no longer
-  displaces smaller entries from the ordinary 128 MiB cache. Explicit
+  displaces smaller entries from the ordinary cache. Its budget is
+  128 MiB, or 8 MiB for workers without storage estimates. Explicit
   offline copies have their own budget.
 
 ## Method

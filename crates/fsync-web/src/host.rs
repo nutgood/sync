@@ -387,7 +387,15 @@ fn stream_window() -> usize {
 pub fn config(origin: &str, namespace: &str, client: &str, label: &str) -> SyncConfig {
     let mut cfg = SyncConfig::new(origin, namespace, client, label);
     cfg.allow_http = origin.starts_with("http://");
-    cfg.policy.cache_limit_bytes = 128 << 20;
+    // Some workers have IndexedDB but no StorageManager. They cannot
+    // preflight a large transfer, and deleting a previous export after
+    // a quota failure may not return space to IndexedDB immediately.
+    // Leave most of that storage for pending writes and explicit pins.
+    let estimates = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
+        .and_then(|nav| js_sys::Reflect::get(&nav, &"storage".into()))
+        .and_then(|storage| js_sys::Reflect::get(&storage, &"estimate".into()))
+        .is_ok_and(|estimate| estimate.is_function());
+    cfg.policy.cache_limit_bytes = if estimates { 128 << 20 } else { 8 << 20 };
     cfg
 }
 

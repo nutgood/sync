@@ -101,7 +101,6 @@ impl Lru {
     }
 
     /// Bytes tracked.
-    #[cfg(test)]
     pub(crate) fn total(&self) -> u64 {
         self.total
     }
@@ -320,7 +319,7 @@ pub(crate) async fn evict(inner: &Inner) -> Result<(), Error> {
     evict_to(inner, inner.config.policy.cache_limit_bytes).await
 }
 
-async fn evict_to(inner: &Inner, limit: u64) -> Result<(), Error> {
+pub(super) async fn evict_to(inner: &Inner, limit: u64) -> Result<(), Error> {
     let _update = inner.cache_writes.updates.lock().await;
     evict_locked(inner, limit).await
 }
