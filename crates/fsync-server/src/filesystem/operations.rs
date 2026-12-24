@@ -269,7 +269,7 @@ impl Catalog {
                 && version.is_none()
             {
                 let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
-                if stamp.identity != item.stamp.identity {
+                if !item.stamp.matches_identity(&stamp) {
                     return Err(Fault::Conflict);
                 }
                 let mut intent = Intent::new(
@@ -340,7 +340,7 @@ impl Catalog {
 
     fn protect_trash(&self, item: &Item, key: &str, new_size: u64) -> Result<ProtectedTrash> {
         let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
-        if stamp.identity != item.stamp.identity || stamp.kind != Kind::File {
+        if !item.stamp.matches_identity(&stamp) || stamp.kind != Kind::File {
             return Err(Fault::Conflict);
         }
         let file = paths::regular(&self.dirs.trash, key, &stamp)?;

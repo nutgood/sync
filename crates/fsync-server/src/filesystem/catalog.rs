@@ -171,7 +171,13 @@ impl Catalog {
             File::open(index)?.sync_all()?;
         }
         let local: String = db.query_row("SELECT binding FROM volume", [], |r| r.get(0))?;
-        if !local.starts_with(&binding) {
+        let unknown = format!(
+            "sync-files-v1\n{}\n{}\n{}\n",
+            info.id,
+            info.owner.to_ascii_lowercase(),
+            root.without_birth()
+        );
+        if !local.starts_with(&binding) && !local.starts_with(&unknown) {
             return Err(Fault::State(
                 "index, owner and export must match the original library",
             ));
@@ -200,6 +206,28 @@ impl Catalog {
             return Err(Fault::State(
                 "the index must be paired with its original state directory",
             ));
+        }
+        // Keep the original on-disk pairing token unchanged. If the NAS
+        // starts reporting birth time, pin it locally from now on. Losing
+        // a known time or reusing a root inode must still fail closed.
+        if local.starts_with(&unknown) {
+            db.execute("CREATE TABLE IF NOT EXISTS learned_root(slot INTEGER PRIMARY KEY CHECK(slot=1),identity TEXT NOT NULL)",[])?;
+            if binding != unknown {
+                db.execute(
+                    "INSERT OR IGNORE INTO learned_root VALUES(1,?)",
+                    [&root.identity],
+                )?;
+            }
+            let learned: Option<String> = db
+                .query_row("SELECT identity FROM learned_root WHERE slot=1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if learned.as_ref().is_some_and(|id| *id != root.identity) {
+                return Err(Fault::State(
+                    "the export root no longer matches the original library",
+                ));
+            }
         }
         db.execute_batch(
             "-- A concurrent save can race a move with an unsupported directory entry.

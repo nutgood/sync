@@ -29,6 +29,26 @@ pub(super) struct Stamp {
     pub mode: u32,
 }
 impl Stamp {
+    /// Some servers start reporting creation times after a filesystem or
+    /// client upgrade. Only accept a gain in precision, never a lost or
+    /// changed timestamp once one was learned.
+    pub fn matches_identity(&self, observed: &Stamp) -> bool {
+        self.kind == observed.kind && self.matches_id(&observed.identity)
+    }
+    pub fn matches_id(&self, observed: &str) -> bool {
+        self.identity == observed
+            || self.identity.strip_suffix(":0:0").is_some_and(|inode| {
+                observed
+                    .split_once(':')
+                    .is_some_and(|(current, _)| current == inode)
+            })
+    }
+    pub fn without_birth(&self) -> String {
+        format!(
+            "{}:0:0",
+            self.identity.split(':').next().unwrap_or_default()
+        )
+    }
     pub fn inspect(file: &File) -> Result<Option<Self>> {
         Self::read(file, AtFlags::empty())
     }
@@ -387,7 +407,7 @@ pub(super) fn portable_move(a: &File, old: &str, b: &File, new: &str, want: &Sta
         Kind::File => {
             fs::linkat(a, old, b, new, AtFlags::empty())?;
             finish_link(a, old, b, new, want)?;
-            if !inspect(b, new)?.is_some_and(|s| s.identity == want.identity) {
+            if !inspect(b, new)?.is_some_and(|s| want.matches_identity(&s)) {
                 return Err(Fault::Conflict);
             }
         }
@@ -422,7 +442,7 @@ pub(super) fn finish_link(a: &File, old: &str, b: &File, new: &str, want: &Stamp
         let right = second.metadata()?;
         if left.dev() == right.dev()
             && left.ino() == right.ino()
-            && identity(&first)? == want.identity
+            && want.matches_id(&identity(&first)?)
         {
             b.sync_all()?;
             drop(first);
@@ -434,8 +454,8 @@ pub(super) fn finish_link(a: &File, old: &str, b: &File, new: &str, want: &Stamp
                 if matches!(e, Errno::ACCESS | Errno::PERM | Errno::ROFS)
                     && let Some(source) = meta(a, old)?
                     && let Some(target) = meta(b, new)?
-                    && identity(&source)? == want.identity
-                    && identity(&target)? == want.identity
+                    && want.matches_id(&identity(&source)?)
+                    && want.matches_id(&identity(&target)?)
                     && source.metadata()?.dev() == target.metadata()?.dev()
                 {
                     drop(source);
@@ -465,7 +485,7 @@ pub(super) fn release_link(dir: &File, key: &str, want: &Stamp) -> Result<()> {
             Err(e) => return Err(e),
         };
         let md = file.metadata()?;
-        if md.is_file() && md.nlink() == 2 && identity(&file)? == want.identity {
+        if md.is_file() && md.nlink() == 2 && want.matches_id(&identity(&file)?) {
             unlink(dir, key)?;
             dir.sync_all()?;
         }

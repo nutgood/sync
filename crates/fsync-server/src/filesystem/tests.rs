@@ -1860,3 +1860,53 @@ fn only_a_partial_first_open_can_resume_without_an_intact_pair() {
         assert!(db.named(0, "still here").unwrap().is_some(), "{phase}");
     }
 }
+
+#[test]
+fn gained_birth_times_keep_pairing_folders_files_and_physical_trash() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(1);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let root = paths::Stamp::require(&db.dirs.root).unwrap();
+    if root.identity == root.without_birth() {
+        return;
+    }
+    let folder = db.mkdir(0, "box".into()).unwrap();
+    fs::write(d.join("photos/box/data"), "today").unwrap();
+    fs::write(d.join("photos/gone"), "yesterday").unwrap();
+    db.scan(folder.node).unwrap();
+    db.scan(0).unwrap();
+    let file = db.named(folder.node, "data").unwrap().unwrap();
+    let gone = db.named(0, "gone").unwrap().unwrap().entry;
+    db.delete(gone.target()).unwrap();
+    let original = paths::read_marker(&db.dirs.state).unwrap();
+    let old = original.replace(&root.identity, &root.without_birth());
+    db.db
+        .execute("UPDATE volume SET binding=?", [&old])
+        .unwrap();
+    fs::write(d.join("state/space.id"), old).unwrap();
+    db.db
+        .execute(
+            "UPDATE items SET identity=substr(identity,1,instr(identity,':'))||'0:0'",
+            [],
+        )
+        .unwrap();
+    drop(db);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    db.scan(0).unwrap();
+    db.scan(folder.node).unwrap();
+    assert_eq!(db.named(0, "box").unwrap().unwrap().entry.node, folder.node);
+    let observed = db.named(folder.node, "data").unwrap().unwrap();
+    assert_eq!(file.entry.target(), observed.entry.target());
+    assert_eq!(file.stamp.identity, observed.stamp.identity);
+    let deleted = db.item(gone.node).unwrap().entry;
+    let restored = db.restore(deleted.target(), None, None, None).unwrap();
+    assert_eq!(content(&db, &restored), "yesterday");
+    drop(db);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    db.db
+        .execute("UPDATE learned_root SET identity='other'", [])
+        .unwrap();
+    drop(db);
+    assert!(open(d, &cfg, clock).is_err());
+}

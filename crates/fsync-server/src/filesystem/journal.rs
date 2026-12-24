@@ -171,7 +171,7 @@ impl Intent {
         let observed = at(&b, dst)?;
         let swapped = observed
             .as_ref()
-            .is_some_and(|s| s.identity == self.stamp.identity);
+            .is_some_and(|s| self.stamp.matches_identity(s));
         let mut drop_old = None;
         if let Some((prior, retired)) = &self.replace {
             let parked = at(&db.dirs.work, retired)?;
@@ -183,7 +183,7 @@ impl Intent {
                 };
                 // Even a symlink or special entry may have been exchanged
                 // with the upload after our last check. Never open it.
-                if !old.as_ref().is_some_and(|old| old.same_after_rename(prior)) {
+                if !old.as_ref().is_some_and(|old| prior.same_after_rename(old)) {
                     // A concurrent writer changed the incumbent during the
                     // exchange. Put those bytes back, retaining the upload.
                     if key == src
@@ -205,7 +205,7 @@ impl Intent {
                 // Revert a half-finished two-step replace on network storage.
                 // If someone has already used the name, retain the displaced
                 // file in Trash. Do not overwrite the outside edit.
-                if !at(&a, src)?.is_some_and(|s| s.identity == self.stamp.identity) {
+                if !at(&a, src)?.is_some_and(|s| self.stamp.matches_identity(&s)) {
                     // The new file was published, then renamed or replaced.
                     return Err(Fault::Conflict);
                 }
@@ -217,7 +217,7 @@ impl Intent {
                 // move without replacing anything an external writer added.
                 paths::put_back(&db.dirs.work, retired, &b, dst)?;
             } else if let Some(old) = at(&a, src)?
-                && old.identity != self.stamp.identity
+                && !self.stamp.matches_identity(&old)
             {
                 // The new file was moved away after an exchange. The old one
                 // must never be treated as an unfinished upload.
@@ -234,7 +234,7 @@ impl Intent {
                 return Err(Fault::Conflict);
             }
             if !matches!(self.source, Place::Live(..))
-                && !at(&a, src)?.is_some_and(|s| s.identity == self.stamp.identity)
+                && !at(&a, src)?.is_some_and(|s| self.stamp.matches_identity(&s))
             {
                 return Err(Fault::Conflict);
             }

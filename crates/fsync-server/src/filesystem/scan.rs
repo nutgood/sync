@@ -15,8 +15,7 @@ const MAX_DEPTH: usize = 256;
 
 impl Stamp {
     pub fn same_after_rename(&self, other: &Stamp) -> bool {
-        self.identity == other.identity
-            && self.kind == other.kind
+        self.matches_identity(other)
             && self.size == other.size
             && self.mode == other.mode
             && self.change.rsplitn(3, ':').last() == other.change.rsplitn(3, ':').last()
@@ -51,7 +50,7 @@ impl Catalog {
         Stamp::require(&parent)?;
         for folder in chain.into_iter().rev() {
             parent = paths::dir(&parent, &folder.entry.name)?;
-            if Stamp::require(&parent)?.identity != folder.stamp.identity {
+            if !folder.stamp.matches_identity(&Stamp::require(&parent)?) {
                 return Err(Fault::Conflict);
             }
         }
@@ -85,7 +84,7 @@ impl Catalog {
         if let Some(observed) = current.as_ref()
             && observed.kind == Kind::Folder
             && item.stamp.kind == Kind::Folder
-            && observed.identity == item.stamp.identity
+            && item.stamp.matches_identity(observed)
         {
             item.stamp = observed.clone();
         }
@@ -136,7 +135,7 @@ impl Catalog {
             // Record post-rename ctime so a later write through an open
             // descriptor cannot be mistaken for the same version.
             let at = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
-            if at.identity != item.stamp.identity {
+            if !item.stamp.matches_identity(&at) {
                 return Err(Fault::Conflict);
             }
             self.db.execute(
@@ -146,7 +145,7 @@ impl Catalog {
                     at.mode,
                     at.size,
                     at.modified,
-                    if at.same_after_rename(&item.stamp) {
+                    if item.stamp.same_after_rename(&at) {
                         e.version
                     } else {
                         revision
@@ -163,9 +162,12 @@ impl Catalog {
     /// inode, kind, size, mtime and mode all match the vacated item.
     fn relocated(&self, stamp: &Stamp, parent: u64) -> Result<Option<Item>> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {FIELDS} FROM items WHERE identity=? AND trash IS NULL ORDER BY id DESC LIMIT 1"
+            "SELECT {FIELDS} FROM items WHERE identity IN (?1,?2) AND trash IS NULL ORDER BY identity=?1 DESC,id DESC LIMIT 1"
         ))?;
-        let Some(found) = stmt.query_row([&stamp.identity], Item::row).optional()? else {
+        let Some(found) = stmt
+            .query_row(params![stamp.identity, stamp.without_birth()], Item::row)
+            .optional()?
+        else {
             return Ok(None);
         };
         let e = &found.entry;
@@ -174,7 +176,7 @@ impl Catalog {
                 > (self.info.scan_seconds as i64 * 2000).max(30_000)
         });
         if e.kind != stamp.kind
-            || (!stamp.reliable_inode() && (stale || !stamp.same_after_rename(&found.stamp)))
+            || (!found.stamp.reliable_inode() && (stale || !found.stamp.same_after_rename(stamp)))
         {
             return Ok(None);
         }
@@ -282,15 +284,20 @@ impl Catalog {
             if slot.stamp == *stamp {
                 return Ok(slot.entry.node);
             }
-            if stamp.kind == Kind::Folder
-                && slot.stamp.kind == Kind::Folder
-                && slot.stamp.identity == stamp.identity
+            if slot.stamp.matches_identity(stamp)
+                && (stamp.kind == Kind::Folder
+                    || (slot.stamp.change == stamp.change
+                        && slot.stamp.size == stamp.size
+                        && slot.stamp.mode == stamp.mode))
             {
-                // Child activity updates directory times. Keep the folder's
-                // conditional handle valid across those changes.
+                // Child activity and learning the creation time do not
+                // create a new content version or invalidate the handle.
                 self.db
-                    .prepare_cached("UPDATE items SET stamp=?,mode=?,modified=? WHERE id=?")?
+                    .prepare_cached(
+                        "UPDATE items SET identity=?,stamp=?,mode=?,modified=? WHERE id=?",
+                    )?
                     .execute(params![
+                        stamp.identity,
                         stamp.change,
                         stamp.mode,
                         stamp.modified,

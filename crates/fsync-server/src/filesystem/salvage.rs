@@ -34,13 +34,13 @@ impl Intent {
         let destination = inspect(&self.destination)?;
         let staged = source
             .as_ref()
-            .is_some_and(|s| s.identity == self.stamp.identity);
+            .is_some_and(|s| self.stamp.matches_identity(s));
         let old = self.old.map(|target| db.item(target.node)).transpose()?;
         let mut rescued = false;
         if let Place::Trash(key) = &self.destination
             && !destination
                 .as_ref()
-                .is_some_and(|s| s.identity == self.stamp.identity)
+                .is_some_and(|s| self.stamp.matches_identity(s))
             && paths::private_exists(&db.dirs.trash, key)?
         {
             let item = old
@@ -80,7 +80,7 @@ impl Intent {
                         .ok_or(Fault::State("missing deletion target"))?;
                     if destination
                         .as_ref()
-                        .is_some_and(|s| s.identity == self.stamp.identity)
+                        .is_some_and(|s| self.stamp.matches_identity(s))
                     {
                         db.removed(item, Some(key))?;
                         committed = Some(db.item(item.entry.node)?.entry);
@@ -254,10 +254,7 @@ impl Catalog {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| Fault::State("invalid displaced metadata"))?;
-        if stamp.kind != Kind::File
-            || before
-                .as_ref()
-                .is_some_and(|s| s.identity != stamp.identity)
+        if stamp.kind != Kind::File || before.as_ref().is_some_and(|s| !s.matches_identity(&stamp))
         {
             return Err(Fault::State("unexpected displaced file"));
         }
