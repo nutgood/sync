@@ -75,10 +75,10 @@ Use the [Sync transfer guide](docs/impl/transfers.md) for browser and Rust appli
 Save files with `space.put`, submit selections together and stream verified reads to a destination.
 The same client handles application blobs, offline edits and SQLite changes.
 
-Run `./drive.sh build-sdk` to produce a static browser module with workers,
-WebAssembly and TypeScript declarations under `crates/fsync-web/dist/`.
-Serve it as-is or use `npm pack ./crates/fsync-web/dist` to install
-`@fsync/browser` locally in a Vite app.
+Run `python3 scripts/package-sdk.py` to build an installable `@fsync/browser`
+package and a static-site ZIP in `dist/sdk/`. Both include the worker scripts,
+WebAssembly, TypeScript declarations and dependency notices. For development,
+`./drive.sh build-sdk` produces the module in `crates/fsync-web/dist/`.
 The [file example](crates/fsync-web/example/files.ts) and
 [SQLite example](crates/fsync-web/example/library.ts) import only the public module.
 The [native example](crates/fsync-e2e/examples/transfers.rs) creates two temporary

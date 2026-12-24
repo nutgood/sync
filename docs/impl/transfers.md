@@ -20,21 +20,26 @@ device can read the new version once it has received the verified log entry.
 
 ## Browser
 
-From the workspace root, build the public ES module and TypeScript declarations.
+### Install the package
+
+From the workspace root, build the SDK with the [browser build tools](../../drive/INSTALL.md),
+Python 3.10 or later and the Rust toolchain's `rust-docs` component.
+The packager reads the license notices from that toolchain and the Cargo
+dependencies. Cargo may download missing crates.
 
 ```sh
-./drive.sh build-sdk
-# For an app without SQLite, use SYNC_WASM_SQLITE=0 ./drive.sh build-sdk
-# For a scalar Wasm build, add SYNC_WASM_SIMD=0
+python3 scripts/package-sdk.py
+(cd dist/sdk && sha256sum -c fsync-browser-0.1.0.sha256)
 ```
 
-For a Vite or Svelte app, pack the directory and install the resulting
-archive in your project. The package has no runtime npm dependencies.
+The command writes an npm archive, a static-site ZIP and a checksum file
+to `dist/sdk/`. Pass `--files-only` to omit SQLite or `--scalar` to build
+without Wasm SIMD. The options can be combined. Each variant has separate
+filenames. Choose one per app. The package has no runtime npm dependencies.
+
+In the application directory, install the archive from its actual location.
 
 ```sh
-mkdir -p dist
-npm pack ./crates/fsync-web/dist --pack-destination dist --offline
-# In the application directory, use the path to the generated archive.
 npm install /path/to/fsync-browser-0.1.0.tgz
 ```
 
@@ -45,11 +50,16 @@ including when the app lives under a path prefix. Keep all four assets
 on the application origin. Use the static option if your bundler cannot
 resolve `new URL(..., import.meta.url)` assets.
 
-For a static site, copy the **whole** `crates/fsync-web/dist/` directory
-to `/sync/` and use the import below. Keep `index.js` revalidatable,
+For a static site, unpack `sync-browser-sdk.zip` at `/sync/` and use
+the import below. Keep `index.js` revalidatable,
 and retain previously referenced assets while old tabs are open.
 Serve `.wasm` as `application/wasm` in either deployment. Use a secure
 context such as HTTPS or a loopback development origin.
+
+For local development, `./drive.sh build-sdk` builds just the module and its
+types under `crates/fsync-web/dist/`. Copy the whole directory. Set
+`SYNC_WASM_SQLITE=0` or `SYNC_WASM_SIMD=0` on that command for a smaller or
+scalar build. The package script uses its own flags.
 
 [Register the application's origin and client ID](../browser-apps.md#add-a-first-party-browser-app)
 on Sync. Use a fixed API origin and allow the application's workers, Wasm,
