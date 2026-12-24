@@ -13,6 +13,7 @@
 <Modal title="Details" onClose={close}>
   <div class="inline"><FileIcon entry={file}/><strong><bdi>{file.name}</bdi></strong></div>
   {#if file.hiddenByParent}<p>This share is inside a folder in Trash. Restore the folder to see it in your drive, or use Manage access to revoke access.</p>{/if}
+  {#if file.discarded && file.mount}<p>This shortcut was removed from Trash. You can still manage access here or restore the shortcut to your drive.</p>{/if}
   {#if space?.unavailable}<p class="notice">{space.unavailable}</p>{/if}
   <dl class="properties">
     <dt>Type</dt><dd>{file.kind === "document" ? "Collaborative document" : file.media || file.kind}</dd>

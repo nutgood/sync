@@ -78,6 +78,9 @@ export async function browse(bridge: Bridge, spaces: Map<Id, Space>, home: Id, l
       const shown = new Set(live.map(e => e.id));
       for (const e of rows) {
         if (shown.has(e.id) || e.moved || e.id === ROOT) continue;
+        // A removed shortcut can still manage access from Shared. Never
+        // traverse a hidden mount or include a discarded entry in Trash.
+        if (e.discarded && loc.view === "trash") continue;
         if (e.mount) {
           const child = spaces.get(e.mount);
           if (child?.root && isAdmin(child)) {

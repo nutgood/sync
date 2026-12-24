@@ -27,6 +27,7 @@ export interface Entry {
   name: string;
   kind: "file" | "folder" | "document" | "mount" | "other";
   deleted: boolean;
+  discarded?: boolean;
   moved: boolean;
   mount: Id | null;
   size: number | null;
@@ -244,6 +245,8 @@ export type CallMap = {
   pin: [Target & { on: boolean }, PinInfo | null];
   offline: [None, Offline];
   trash: [Target & { deleted: boolean; name?: string }, boolean | null];
+  trashPlan: [InSpace & { nodes: Id[] }, { confirmation:string; items:number; shortcuts:number }];
+  discardTrash: [InSpace & { nodes:Id[]; confirmation:string }, void];
   versions: [Target, Version[]];
   restore: [Target & { version: Id }, void];
   shareLink: [Target, ShareURL & { member: Id }];

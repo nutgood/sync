@@ -201,10 +201,34 @@ preview visible. A refused refresh hides the preview and stops polling.
 Resuming requires a successful online access check. Revocation cannot
 recall earlier downloads.
 
+### Empty trash
+
 Moving an item to **Trash** hides it from ordinary browsing. Revoke grants
 separately through **Manage access** or **Share**. **Restore as…** avoids
-replacing a different file of the same name. There is no permanent-delete
-button, and old versions can expire under retention rules.
+replacing a different file of the same name. Old versions can expire
+under retention rules even if an entry remains visible in Trash.
+
+While connected, open **Trash → Empty trash** or choose **Delete forever**
+on one item. Review the count before confirming. The count includes files
+and folders inside a trashed folder. Items trashed separately have their
+own entry. Only the owner can permanently delete an item. Trash in drives
+owned by other people stays untouched.
+
+Shared shortcuts have a separate count. Removing a shortcut from Trash
+leaves its target and permissions intact. Under **Shared**, you can restore
+the shortcut or use **Manage access** to revoke a link.
+
+The [SDK](../../crates/fsync-client/src/trash.rs) checks the confirmed
+selection against the signed log. It processes up to 64 entries at a time,
+children first. After a conflict or interruption, sync and check Trash
+again. Completed pages remain deleted. An unfinished request may still
+complete at its original log position. It cannot overwrite a later restore.
+
+Drive can no longer restore discarded files. Sync releases their retained
+file versions in the same transaction. Duplicate data stays while other
+files reference it. Background cleanup, signed log entries, document
+snapshots, previous downloads and backups have separate lifetimes.
+See [owner-confirmed deletion](../../PROTOCOL.md#86-owner-confirmed-trash-deletion).
 
 ## Limits to test with your workload
 

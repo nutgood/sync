@@ -16,7 +16,7 @@
   const checked = $derived(selected.has(itemKey(f)));
   const folder = $derived(f.kind === "folder");
   const name = $derived(f.name || "Shared item");
-  const sub = $derived(f.deleted ? "In trash" : f.kind === "mount" ? "Unavailable" :
+  const sub = $derived(f.discarded && f.mount ? "Shared only" : f.deleted ? "In trash" : f.kind === "mount" ? "Unavailable" :
     f.kind === "document" ? (grid ? "Collaborative document" : "Document") : folder ? "" : readable(f.size));
 
   function primary(e: MouseEvent) {

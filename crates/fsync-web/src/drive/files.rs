@@ -31,7 +31,7 @@ impl Drive {
             .star_field()
             .is_some_and(|key| n.meta.get(&key) == Some(&MetaValue::Bool(true)));
         json!({"id":n.id, "parent":n.parent, "name":n.name, "kind":kind, "mount":n.mount, "deleted":n.deleted,
-            "moved":n.moved_out, "size":n.size, "modified":n.mtime_ms, "media":n.media_type,
+            "moved":n.moved_out, "discarded":n.discarded(), "size":n.size, "modified":n.mtime_ms, "media":n.media_type,
             "conflict":n.conflict, "starred":starred, "version":n.version})
     }
 

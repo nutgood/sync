@@ -43,6 +43,7 @@
   import SyncDialog from "./SyncDialog.svelte";
   import { syncSummary } from "./transfers";
   import TrashDialog from "./TrashDialog.svelte";
+  import EmptyTrashDialog from "./EmptyTrashDialog.svelte";
   import VersionList from "./VersionList.svelte";
   import ViewsDialog from "./ViewsDialog.svelte";
   import ViewControls from "./ViewControls.svelte";
@@ -60,7 +61,8 @@
     | {kind:"join"; initial?:string}
     | {kind:"machines"; file?:Item}
     | {kind:"preview" | "document" | "versions" | "share" | "rename" | "info"; file:Item}
-    | {kind:"trash" | "move"; files:Item[]};
+    | {kind:"trash" | "move"; files:Item[]}
+    | {kind:"discard"; files:Item[]; all:boolean; other:boolean};
   type Popover = {at:MenuAnchor} & ({kind:"user" | "upload"} | {kind:"file"; file:Item});
   const defaultOrder = {by:"name",reverse:false} as const;
   let {session,onLock,onRenew}: {session:Session; onLock:()=>void; onRenew:()=>void} = $props();
@@ -121,6 +123,10 @@
   const canWrite = $derived(!viewer && view === "drive" && writable(drive.current) && drive.current?.root?.kind === "folder");
   const canEdit = (f:Item) => !viewer && writable(spaces.get(target(f).space));
   const canManage = (f:Item) => !viewer && f.id !== ROOT && writable(spaces.get(f.space));
+  const canDiscard = (f:Item) => f.deleted && !f.discarded && !f.hiddenByParent &&
+    canManage(f) && spaces.get(f.space)?.role === "owner";
+  const eligible = $derived(view==="trash" ? files?.filter(canDiscard) ?? [] : []);
+  const otherTrash = $derived(view==="trash" && !!files?.some(f=>!f.hiddenByParent && !canDiscard(f)));
   const canShare = (f:Item) => !f.homeRoot && canEdit(f) && isAdmin(spaces.get(target(f).space));
   let dialog = $state.raw<Dialog | null>(join ? {kind:"join",initial:join} : null);
   const appSpace = $derived(dialog?.kind==="apps" && dialog.database ? spaces.get(dialog.database.space) : syncSpace);
@@ -342,6 +348,11 @@
       <Option icon={FilePenLine} action={() => show({kind:"rename",file:f})} disabled={!!job}>Restore as…</Option>
     {/if}
     {#if f.mount && canShare(f)}<Option icon={Share2} action={() => show({kind:"share",file:f})}>Manage access</Option>{/if}
+    {#if canDiscard(f)}
+      <hr/><Option icon={Trash2} danger action={()=>show({kind:"discard",files:[f],all:false,other:false})} disabled={!!job}>
+        {f.mount?"Remove from trash":"Delete forever"}
+      </Option>
+    {/if}
     <Option icon={Info} action={() => show({kind:"info",file:f})}>Details</Option>
   {:else}
     {#if f.kind === "folder" || f.kind === "file" || f.kind === "document"}
@@ -446,10 +457,16 @@
               </div>
             {/if}
             {#if view === "shared"}<Button icon={MailOpen} onclick={() => show({kind:"join"})}>Open invitation</Button>{/if}
+            {#if view==="trash" && eligible.length}
+              <Button icon={Trash2} disabled={!!job || drive.paused} onclick={()=>show({kind:"discard",files:eligible,all:true,other:otherTrash})}>Empty trash</Button>
+            {/if}
             {#if viewer && !searching && rootSpace?.root}
               <Button icon={ArrowDownToLine} class="primary" disabled={!!job} onclick={saveFolder}>{rootSpace.root.kind === "folder" ? "Download folder" : "Download"}</Button>
             {/if}
           </div>
+          {#if otherTrash}
+            <p class="notice banner">Only owners can permanently delete items. Trash in another person’s drive will stay there.</p>
+          {/if}
           {#if view === "offline" && drive.offline}
             <OfflineSummary offline={drive.offline} {home} busy={!!job || drive.checking}
               canSave={!!rootSpace?.root} {pin} retry={() => drive.sync()} {spaces}
@@ -596,6 +613,7 @@
     {:else if dialog?.kind === "rename"}<NameDialog {...act} folder={here} file={dialog.file}/>
     {:else if dialog?.kind === "move"}<MoveDialog {...act} files={dialog.files} rootName={spaces.get(dialog.files[0].space)?.root?.name || "Shared folder"}/>
     {:else if dialog?.kind === "trash"}<TrashDialog {...act} files={dialog.files}/>
+    {:else if dialog?.kind === "discard"}<EmptyTrashDialog {...act} files={dialog.files} all={dialog.all} other={dialog.other}/>
     {:else if dialog?.kind === "info"}<Details file={dialog.file} {spaces} {close}/>
     {:else if dialog?.kind === "share"}<ShareDialog {...act} file={dialog.file}/>
     {:else if dialog?.kind === "machines"}<MachineDialog {...act} file={dialog.file}/>

@@ -1,0 +1,125 @@
+import type { Page } from "@playwright/test";
+import { expect, register, test } from "./fixtures";
+import { action, add, button, bytes, dialog, field, heading, newFolder, open, pair, screenshot, sync } from "./actions";
+
+const confirm = (page:Page,name="Empty trash") => dialog(page).getByRole("button",{name,exact:true});
+const details = (page:Page,name:string) => button(page,"Details for "+name);
+
+async function remove(page:Page,name:string){
+  await action(page,name,"Move to trash");
+  await button(page,"Move to trash").click();
+  await expect(open(page,name)).toHaveCount(0);
+}
+
+test("empty trash counts nested files, respects cancel and survives a refresh and a second device",async({drive,page,browser})=>{
+  await register(page,drive.setup,"bay");
+  const other=await browser.newPage();
+  try {
+    await pair(page,other,drive.origin,"bay");
+    await add(page,"Keep.txt","same contents");
+    await newFolder(page,"Survey notes");
+    await open(page,"Survey notes").click();
+    await newFolder(page,"December");
+    await open(page,"December").click();
+    await add(page,"West pier.txt","same contents");
+    await add(page,"Tides.csv","Location,Depth\nEstuary,15","text/csv");
+    await page.getByRole("navigation").getByRole("button",{name:"My drive"}).click();
+    await add(page,"Draft.txt","first draft");
+    await remove(page,"Draft.txt");
+    await remove(page,"Survey notes");
+    await sync(page);
+    await button(page,"Trash").click();
+    await expect(details(page,"Survey notes")).toBeVisible();
+    await button(page,"Empty trash").click();
+    await expect(dialog(page)).toContainText("5 items will be deleted forever");
+    await button(page,"Cancel").click();
+    await expect(details(page,"Draft.txt")).toBeVisible();
+    await action(page,"Draft.txt","Delete forever");
+    await expect(dialog(page)).toContainText("1 item will be deleted forever");
+    await confirm(page,"Delete forever").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(details(page,"Draft.txt")).toHaveCount(0);
+    await expect(details(page,"Survey notes")).toBeVisible();
+    await button(page,"Empty trash").click();
+    await expect(dialog(page)).toContainText("4 items will be deleted forever");
+    await confirm(page).click();
+    await expect(heading(page,"Trash is empty")).toBeVisible();
+    await expect(button(page,"Empty trash")).toHaveCount(0);
+    await page.reload();
+    for (const tab of [page,other]){
+      await expect(open(tab,"Keep.txt")).toBeVisible();
+      await sync(tab);
+      await button(tab,"Trash").click();
+      await expect(heading(tab,"Trash is empty")).toBeVisible();
+      await button(tab,"My drive").click();
+      const result=await bytes(tab,()=>action(tab,"Keep.txt","Download"));
+      expect(result.data.toString()).toBe("same contents");
+    }
+  } finally { await other.close(); }
+});
+
+test("emptying trash keeps a shared space reachable and its link revocable",async({drive,page,browser})=>{
+  await register(page,drive.setup,"harbor");
+  await newFolder(page,"December survey");
+  await open(page,"December survey").click();
+  await add(page,"Private notes.txt","draft report");
+  await add(page,"Readings.csv","Site,Depth\nPier,19","text/csv");
+  await add(page,"Public update.txt","The tide is out.");
+  await action(page,"Public update.txt","Share");
+  await button(page,"Create view-only link").click();
+  const link=await field(page,"View-only link").inputValue();
+  await button(page,"Done").click();
+  await page.getByRole("navigation").getByRole("button",{name:"My drive"}).click();
+  await remove(page,"December survey");
+  await button(page,"Trash").click();
+  await expect(details(page,"Public update.txt")).toBeVisible();
+  await button(page,"Empty trash").click();
+  await expect(dialog(page)).toContainText("3 items will be deleted forever");
+  await expect(dialog(page)).toContainText("1 shared shortcut");
+  await screenshot(page,"trash-confirmation");
+  await page.setViewportSize({width:360,height:760});
+  await expect(confirm(page)).toBeInViewport();
+  await screenshot(page,"trash-confirmation-mobile");
+  await confirm(page).click();
+  await expect(heading(page,"Trash is empty")).toBeVisible();
+  await page.setViewportSize({width:1240,height:850});
+  await button(page,"Shared").click();
+  await expect(details(page,"Public update.txt")).toBeVisible();
+  const viewer=await browser.newPage();
+  try{
+    await viewer.goto(link);
+    await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("The tide is out.");
+    await expect(button(viewer,"Empty trash")).toHaveCount(0);
+    await action(page,"Public update.txt","Manage access");
+    await button(page,"Revoke link").click();
+    await button(page,"Confirm removal").click();
+    await expect(button(page,"Revoke link")).toHaveCount(0);
+    await viewer.goto(link);
+    await expect(heading(viewer,"Link unavailable")).toBeVisible();
+  } finally { await viewer.close(); }
+});
+
+test("an outdated trash confirmation cannot remove a restored file",async({drive,page,browser})=>{
+  await register(page,drive.setup,"inlet");
+  const other=await browser.newPage();
+  try{
+    await pair(page,other,drive.origin,"inlet");
+    await add(page,"Keep.txt","restored copy");
+    await remove(page,"Keep.txt");
+    await sync(page);
+    await button(page,"Trash").click();
+    await button(page,"Empty trash").click();
+    await expect(confirm(page)).toBeEnabled();
+    await sync(other);
+    await button(other,"Trash").click();
+    await action(other,"Keep.txt","Restore");
+    await expect(heading(other,"Trash is empty")).toBeVisible();
+    await sync(other);
+    await confirm(page).click();
+    await expect(dialog(page).getByRole("alert")).toContainText("Trash changed");
+    await button(page,"Close dialog").click();
+    await button(page,"My drive").click();
+    await sync(page);
+    expect((await bytes(page,()=>action(page,"Keep.txt","Download"))).data.toString()).toBe("restored copy");
+  }finally{await other.close();}
+});

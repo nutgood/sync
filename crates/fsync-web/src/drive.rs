@@ -499,6 +499,15 @@ enum Command {
         deleted: bool,
         name: Option<String>,
     },
+    TrashPlan {
+        space: SpaceId,
+        nodes: Vec<NodeId>,
+    },
+    DiscardTrash {
+        space: SpaceId,
+        nodes: Vec<NodeId>,
+        confirmation: String,
+    },
     Versions {
         space: SpaceId,
         node: NodeId,
@@ -977,6 +986,24 @@ impl Drive {
                     };
                     return Ok(json!(relocated));
                 }
+            }
+            TrashPlan { space, nodes } => {
+                let plan = self.space(space).await?.plan_trash(&nodes).await?;
+                return Ok(
+                    json!({"confirmation":hex::encode(plan.id()),"items":plan.items(),"shortcuts":plan.shortcuts()}),
+                );
+            }
+            DiscardTrash {
+                space,
+                nodes,
+                confirmation,
+            } => {
+                let s = self.space(space).await?;
+                let plan = s.plan_trash(&nodes).await?;
+                if confirmation != hex::encode(plan.id()) {
+                    return Err(Error::InvalidArgument("Trash changed. Refresh and review the remaining items before deleting them.".into()));
+                }
+                s.discard_trash(plan).await?;
             }
             Versions { space, node } => return self.versions(space, node).await,
             Restore {
