@@ -40,7 +40,14 @@ impl Catalog {
         if read.offset > MAX_SIZE || read.length > PART {
             return Err(Fault::Bad("Invalid read range."));
         }
-        let e = self.matching(read.target)?.entry;
+        // An immutable version is addressed by node and version. Moving
+        // or renaming it must not invalidate the next range of a download.
+        let e = if read.version.is_some() {
+            self.item(read.target.node)?
+        } else {
+            self.matching(read.target)?
+        }
+        .entry;
         if e.kind != Kind::File {
             return Err(Fault::Bad("Expected a file."));
         }
@@ -251,13 +258,24 @@ impl Catalog {
                 if stamp.identity != item.stamp.identity {
                     return Err(Fault::Conflict);
                 }
-                return Intent::new(
+                let mut intent = Intent::new(
                     Place::Trash(key.clone()),
                     Place::Live(parent, name),
                     stamp,
                     Some(target),
-                )
-                .commit(self);
+                );
+                if e.kind == Kind::File {
+                    // An outside writer can retain a descriptor across the
+                    // move to Trash. Do not reuse a version for new bytes.
+                    let source = paths::regular(&self.dirs.trash, key, &intent.stamp)?;
+                    let (before, size) = self.retained(e.node, e.version)?;
+                    if size != intent.stamp.size
+                        || !paths::same_bytes(&source, &before, &intent.stamp)?
+                    {
+                        intent.object = Some(self.backup(&source, &intent.stamp)?);
+                    }
+                }
+                return intent.commit(self);
             }
         }
 

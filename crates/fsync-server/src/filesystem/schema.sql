@@ -32,6 +32,14 @@ CREATE INDEX upload_expiry ON uploads(expires);
 -- At most one operation can cross the boundary between the local database
 -- and an exported filesystem at a time. Its physical move is replayable.
 CREATE TABLE pending (slot INTEGER PRIMARY KEY CHECK(slot=1), intent TEXT NOT NULL);
+-- A second application can keep the previous inode open after an
+-- atomic save. Check it again before releasing its private name.
+CREATE TABLE displaced (
+  key TEXT PRIMARY KEY, node INTEGER NOT NULL,
+  parent INTEGER NOT NULL, name TEXT NOT NULL, stamp TEXT,
+  due INTEGER NOT NULL, retry INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX displaced_due ON displaced(due);
 -- Physical cleanup only starts after the transaction has committed.
 CREATE TABLE reclaim (kind TEXT NOT NULL, key TEXT NOT NULL, retry INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,key)) WITHOUT ROWID;
 -- Allocate a durable reclamation record before creating a private file.

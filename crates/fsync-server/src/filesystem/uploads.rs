@@ -196,9 +196,11 @@ impl Catalog {
     }
 
     pub fn clean(&self, limit: usize) -> Result<usize> {
+        self.harvest(limit)?;
         let now = self.clock.now_ms();
         let mut stmt=self.db.prepare_cached("SELECT kind,key FROM reclaim WHERE retry<=?
             AND NOT EXISTS(SELECT 1 FROM pending)
+            AND NOT EXISTS(SELECT 1 FROM displaced d WHERE d.key=reclaim.key)
             AND NOT EXISTS(SELECT 1 FROM capturing c WHERE c.key=reclaim.key) ORDER BY retry,key LIMIT ?")?;
         let rows = stmt
             .query_map(params![now, limit], |r| {

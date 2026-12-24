@@ -724,3 +724,286 @@ fn shared_posix_default_acl_survives_staging_and_replacement_when_supported() {
     db.finish(&[1; 48], key, None).unwrap();
     assert_eq!(added, acl(&root.join("image"), "system.posix_acl_access"));
 }
+
+fn trash_files(db: &Catalog) -> Vec<String> {
+    let Reply::Page { entries, .. } = db.page(0, true, 0, 0).unwrap() else {
+        panic!()
+    };
+    let mut contents: Vec<_> = entries
+        .iter()
+        .filter(|e| e.recoverable && e.kind == fsync_proto::filesystem::Kind::File)
+        .map(|e| content(db, e))
+        .collect();
+    contents.sort();
+    contents
+}
+
+#[test]
+fn interrupted_publication_preserves_both_copies_after_a_second_rename() {
+    use super::journal::{Intent, Place};
+    for step in [
+        "renamed",
+        "removed",
+        "changed",
+        "parked",
+        "new",
+        "not_yet_published",
+    ] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let clock = ManualClock::new(10);
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        let folder = db.mkdir(0, "existing".into()).unwrap().node;
+        let parent = d.join("photos/existing");
+        let path = parent.join("a");
+        let old = if step != "new" {
+            fs::write(&path, "first").unwrap();
+            db.scan(folder).unwrap();
+            db.capture_small(folder).unwrap();
+            Some(db.named(folder, "a").unwrap().unwrap())
+        } else {
+            None
+        };
+        let user = &[1; 48];
+        let key = match db
+            .begin(
+                user,
+                folder,
+                "a".into(),
+                6,
+                old.as_ref().map(|o| o.entry.target()),
+                None,
+            )
+            .unwrap()
+        {
+            Reply::Upload { upload, .. } => upload,
+            _ => panic!(),
+        };
+        db.part(user, key.clone(), 0, b"second").unwrap();
+        let stamp = paths::inspect(&db.dirs.work, &key).unwrap().unwrap();
+        let mut op = Intent::new(
+            Place::Work(key.clone()),
+            Place::Live(folder, "a".into()),
+            stamp,
+            old.as_ref().map(|o| o.entry.target()),
+        );
+        if let Some(item) = old {
+            op.replacing(item.stamp).unwrap();
+        }
+        let file = paths::staged(&db.dirs.work, &key, false).unwrap();
+        op.object = Some(db.backup(&file, &op.stamp).unwrap());
+        op.upload = Some(key.clone());
+        op.prepare(&db).unwrap();
+        if step != "not_yet_published" {
+            op.perform(&db, step == "parked").unwrap();
+        }
+        match step {
+            "renamed" | "not_yet_published" => fs::rename(&parent, d.join("photos/moved")).unwrap(),
+            "removed" => fs::remove_dir_all(&parent).unwrap(),
+            "parked" => {
+                fs::write(d.join("state/work").join(&op.replace.unwrap().1), "after").unwrap()
+            }
+            _ => {
+                let tmp = parent.join("tmp");
+                fs::write(&tmp, "third").unwrap();
+                fs::rename(tmp, &path).unwrap();
+            }
+        }
+        drop(db);
+        let db = open(d, &cfg, clock).unwrap();
+        db.recover().unwrap();
+        let cursor = db.cursor().unwrap();
+        db.recover().unwrap();
+        assert_eq!(cursor, db.cursor().unwrap(), "{step}");
+        assert_eq!(
+            db.db
+                .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        let saved = trash_files(&db);
+        if step == "not_yet_published" {
+            assert!(saved.is_empty());
+            assert!(db.status(user, key).is_ok());
+        } else {
+            let first = if step == "parked" { "after" } else { "first" };
+            let expected = if step == "new" {
+                vec!["second"]
+            } else {
+                vec![first, "second"]
+            };
+            assert_eq!(saved, expected, "{step}");
+            assert!(matches!(db.status(user, key), Err(Fault::Missing)));
+        }
+        db.clean(256).unwrap();
+        db.scan(0).unwrap();
+        if step != "removed" {
+            db.scan(folder).unwrap();
+            let live = db.named(folder, "a").unwrap().unwrap().entry;
+            let expected = match step {
+                "changed" | "new" => "third",
+                "not_yet_published" => "first",
+                _ => "second",
+            };
+            assert_eq!(content(&db, &live), expected, "{step}");
+        }
+        db.mkdir(0, "recovered".into()).unwrap();
+    }
+}
+
+#[test]
+fn delete_and_restore_survive_parent_loss_and_late_writes() {
+    use super::journal::{Intent, Place};
+    use std::io::Write;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(100);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let folder = db.mkdir(0, "box".into()).unwrap().node;
+    let dir = d.join("photos/box");
+    let path = dir.join("file");
+    fs::write(&path, "before").unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    db.scan(folder).unwrap();
+    db.capture_small(folder).unwrap();
+    let item = db.named(folder, "file").unwrap().unwrap();
+    let op = Intent::new(
+        Place::Live(folder, "file".into()),
+        Place::Trash(super::error::token().unwrap()),
+        item.stamp,
+        Some(item.entry.target()),
+    );
+    op.prepare(&db).unwrap();
+    op.perform(&db, false).unwrap();
+    fs::remove_dir(dir).unwrap();
+    drop(db);
+    let db = open(d, &cfg, clock).unwrap();
+    db.recover().unwrap();
+    let deleted = db.item(item.entry.node).unwrap();
+    assert!(deleted.trash.is_some());
+    writer.write_all(b" during").unwrap();
+    writer.sync_all().unwrap();
+    let restored = db
+        .restore(deleted.entry.target(), None, Some(0), None)
+        .unwrap();
+    assert_eq!(content(&db, &restored), "before during");
+    assert_ne!(restored.version, item.entry.version);
+    let key = start(&db, "file", 5, Some(&restored));
+    db.part(&[1; 48], key.clone(), 0, b"after").unwrap();
+    let result = db.finish(&[1; 48], key, None).unwrap();
+    assert_eq!(content(&db, &result), "after");
+    for (version, expected) in [
+        (item.entry.version, "before"),
+        (restored.version, "before during"),
+    ] {
+        let (mut f, _) = db.retained(result.node, version).unwrap();
+        let mut text = String::new();
+        f.read_to_string(&mut text).unwrap();
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+fn displaced_edits_are_saved_to_trash_after_a_grace_period() {
+    use std::io::Write;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(100);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    for name in ["changed", "unchanged"] {
+        let path = d.join("photos").join(name);
+        fs::write(&path, "original").unwrap();
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        db.scan(0).unwrap();
+        let entry = db.named(0, name).unwrap().unwrap().entry;
+        let key = start(&db, name, 5, Some(&entry));
+        db.part(&[1; 48], key.clone(), 0, b"after").unwrap();
+        db.finish(&[1; 48], key, None).unwrap();
+        if name == "changed" {
+            writer.write_all(b" + changes").unwrap();
+            writer.sync_all().unwrap();
+        }
+    }
+    db.clean(256).unwrap();
+    assert!(trash_files(&db).is_empty());
+    drop(db);
+    clock.set(60_100);
+    let db = open(d, &cfg, clock).unwrap();
+    db.clean(256).unwrap();
+    db.clean(256).unwrap();
+    assert_eq!(trash_files(&db), ["original + changes"]);
+    assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_to_string(d.join("photos/changed")).unwrap(),
+        "after"
+    );
+}
+
+#[test]
+fn lost_parent_during_link_fallback_leaves_one_public_copy() {
+    use super::journal::{Intent, Place};
+    use std::os::unix::fs::MetadataExt;
+    for deleting in [false, true] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let clock = ManualClock::new(10);
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        let folder = db.mkdir(0, "old".into()).unwrap().node;
+        let live = d.join("photos/old/file");
+        let key = super::error::token().unwrap();
+        let work = d
+            .join(if deleting {
+                "state/trash"
+            } else {
+                "state/work"
+            })
+            .join(&key);
+        let op = if deleting {
+            fs::write(&live, "good").unwrap();
+            db.scan(folder).unwrap();
+            db.capture_small(folder).unwrap();
+            let old = db.named(folder, "file").unwrap().unwrap();
+            Intent::new(
+                Place::Live(folder, "file".into()),
+                Place::Trash(key),
+                old.stamp,
+                Some(old.entry.target()),
+            )
+        } else {
+            fs::write(&work, "good").unwrap();
+            let stamp = paths::inspect(&db.dirs.work, &key).unwrap().unwrap();
+            Intent::new(
+                Place::Work(key),
+                Place::Live(folder, "file".into()),
+                stamp,
+                None,
+            )
+        };
+        op.prepare(&db).unwrap();
+        if deleting {
+            fs::hard_link(&live, &work).unwrap();
+        } else {
+            fs::hard_link(&work, &live).unwrap();
+        }
+        fs::rename(d.join("photos/old"), d.join("photos/new")).unwrap();
+        drop(db);
+        let db = open(d, &cfg, clock).unwrap();
+        db.recover().unwrap();
+        db.clean(256).unwrap();
+        db.scan(0).unwrap();
+        db.scan(folder).unwrap();
+        let file = db.named(folder, "file").unwrap().unwrap().entry;
+        assert_eq!(content(&db, &file), "good");
+        assert_eq!(fs::metadata(d.join("photos/new/file")).unwrap().nlink(), 1);
+        assert!(!work.exists());
+        db.capture_small(folder).unwrap();
+        db.relocate(file.target(), 0, "renamed".into()).unwrap();
+        let read = RequestRead {
+            target: file.target(),
+            version: Some(file.version),
+            offset: 1,
+            length: 2,
+        };
+        assert_eq!(db.open_range(read).unwrap().read().unwrap(), b"oo");
+    }
+}

@@ -410,6 +410,28 @@ pub(super) fn finish_link(a: &File, old: &str, b: &File, new: &str, want: &Stamp
     Ok(())
 }
 
+/// A portable move may leave a second link in a private directory
+/// after a crash. If the public parent moved, keep the surviving public
+/// name and remove only our private alias of the intended inode.
+pub(super) fn release_link(dir: &File, key: &str, want: &Stamp) -> Result<()> {
+    if !valid_token(key) {
+        return Err(Fault::State("invalid move key"));
+    }
+    if want.kind == Kind::File {
+        let file = match within(dir, key, OFlags::PATH) {
+            Ok(f) => f,
+            Err(Fault::Missing) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let md = file.metadata()?;
+        if md.is_file() && md.nlink() == 2 && identity(&file)? == want.identity {
+            unlink(dir, key)?;
+            dir.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 fn identity(f: &File) -> Result<String> {
     let birth = fs::statx(f, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)?.stx_btime;
     Ok(format!(
