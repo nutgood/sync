@@ -32,6 +32,8 @@ accept 'helm.sh/resource-policy: keep'
 accept 'readOnlyRootFilesystem: true'
 reject 'kind: Secret'
 reject 'FSYNC_METRICS'
+reject 'FSYNC_FILESYSTEM_SPACES_FILE'
+reject 'library-files'
 reject 'port: 9091'
 reject 'FSYNC_OIDC_'
 reject 'FSYNC_ADMIN_OIDC'
@@ -161,6 +163,26 @@ invalid -f deploy/helm/gateway.yaml --set admin.oidc.enabled=true --set admin.oi
 invalid -f deploy/helm/gateway.yaml --set 'oidc.syncClientIds[0]=drive'
 invalid -f deploy/helm/gateway.yaml --set oidc.clientSecret=inline
 invalid -f deploy/helm/external.yaml --set database.external.password=inline
+libraries=deploy/helm/filesystem.yaml
+render -f "$libraries" --set web.enabled=true --set image.repository=sync-api
+accept 'name: FSYNC_FILESYSTEM_SPACES_FILE'
+accept 'mountPath: /libraries'
+accept 'mountPath: /var/lib/sync-index'
+accept 'key: "spaces.toml"'
+accept 'claimName: "sync-library-files"'
+accept 'claimName: "sync-library-index"'
+accept 'type: Recreate'
+if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" |
+    grep -Eq 'FSYNC_FILESYSTEM|library-files|library-index|library-config'; then exit 1; fi
+render -f "$libraries" --set maintenance=true
+reject 'FSYNC_FILESYSTEM_SPACES_FILE'
+reject 'library-files'
+invalid --set filesystem.enabled=true
+invalid -f "$libraries" --set filesystem.indexClaim=sync-library-files
+invalid -f "$libraries" --set persistence.existingClaim=sync-library-files
+invalid -f "$libraries" --set filesystem.indexClaim=team-sync-data
+invalid -f "$libraries" --set filesystem.existingSecret=
+invalid -f "$libraries" -f deploy/helm/cluster.yaml
 lab=deploy/helm/homelab.yaml
 render -f "$lab"
 accept 'image: "ghcr.io/nutgood/sync:main"'

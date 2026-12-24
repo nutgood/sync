@@ -188,6 +188,15 @@ persistence:
   annotations: {}
   retain: true
 
+# Optional unencrypted libraries on an API with a single writer.
+# Supply a Secret containing spaces.toml and two distinct existing claims.
+# Use a NAS driver which leaves existing file permissions intact.
+filesystem:
+  enabled: false
+  existingSecret: ""
+  rootClaim: ""
+  indexClaim: ""
+
 service:
   type: ClusterIP
   port: 8080

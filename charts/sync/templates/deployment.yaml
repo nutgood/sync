@@ -143,6 +143,10 @@ spec:
             - --quota
             - {{ $v.quota | quote }}
           env:
+            {{- if $v.filesystem.enabled }}
+            - name: FSYNC_FILESYSTEM_SPACES_FILE
+              value: /run/credentials/libraries/spaces.toml
+            {{- end }}
             {{- if $fdb }}
             {{- include "sync.fdbEnv" . | nindent 12 }}
             {{- end }}
@@ -352,6 +356,15 @@ spec:
             {{- if and (not $v.web.enabled) $v.web.office.existingClaim }}
             {{- include "sync.officeMount" $v.web.office | nindent 12 }}
             {{- end }}
+            {{- if $v.filesystem.enabled }}
+            - name: library-config
+              mountPath: /run/credentials/libraries
+              readOnly: true
+            - name: library-index
+              mountPath: /var/lib/sync-index
+            - name: library-files
+              mountPath: /libraries
+            {{- end }}
             - name: data
               mountPath: /data
             - name: tmp
@@ -407,6 +420,15 @@ spec:
             claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
           {{- end }}
         {{- if not $v.maintenance }}
+        {{- if $v.filesystem.enabled }}
+        {{- include "sync.secretVolume" (dict "name" "library-config" "secret" $v.filesystem.existingSecret "key" "spaces.toml" "file" "spaces.toml") | nindent 8 }}
+        - name: library-index
+          persistentVolumeClaim:
+            claimName: {{ $v.filesystem.indexClaim | quote }}
+        - name: library-files
+          persistentVolumeClaim:
+            claimName: {{ $v.filesystem.rootClaim | quote }}
+        {{- end }}
         {{- if $fdb }}
         {{- include "sync.fdbVolumes" . | nindent 8 }}
         {{- end }}

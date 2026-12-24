@@ -1,0 +1,7 @@
+# One API pod, two dedicated existing claims. The config Secret contains
+# a spaces.toml key. See docs/filesystem.md for permissions and backup.
+filesystem:
+  enabled: true
+  existingSecret: sync-libraries
+  rootClaim: sync-library-files
+  indexClaim: sync-library-index

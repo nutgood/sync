@@ -1,0 +1,24 @@
+# Optional plaintext libraries. Only the API sees the operator's mappings
+# and local catalog. Never bind the entire NAS or a checkout containing keys.
+services:
+  drive:
+    environment:
+      FSYNC_FILESYSTEM_SPACES_FILE: /run/sync/libraries/spaces.toml
+    volumes:
+      - type: bind
+        source: ${SYNC_LIBRARY_CONFIG:?Set SYNC_LIBRARY_CONFIG to an existing spaces.toml file}
+        target: /run/sync/libraries/spaces.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SYNC_LIBRARY_INDEX:?Set SYNC_LIBRARY_INDEX to a persistent local directory}
+        target: /var/lib/sync-index
+        bind:
+          create_host_path: false
+      # The root and its private sibling must be on a single mount.
+      - type: bind
+        source: ${SYNC_LIBRARY_ROOT:?Set SYNC_LIBRARY_ROOT to the existing library parent directory}
+        target: /libraries
+        bind:
+          create_host_path: false

@@ -333,6 +333,17 @@
         "retain": { "type": "boolean" }
       }
     },
+    "filesystem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "existingSecret", "rootClaim", "indexClaim"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "existingSecret": { "$ref": "#/definitions/name" },
+        "rootClaim": { "$ref": "#/definitions/name" },
+        "indexClaim": { "$ref": "#/definitions/name" }
+      }
+    },
     "service": {
       "type": "object",
       "additionalProperties": false,

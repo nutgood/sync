@@ -100,6 +100,20 @@ seccompProfile:
 {{- if eq $office.existingClaim (default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim) -}}
 {{ fail "Use a dedicated read-only Office claim separate from the Sync data volume" }}
 {{- end -}}
+{{- $fs := $v.filesystem -}}
+{{- if $fs.enabled -}}
+{{- if $v.cluster.enabled -}}
+{{ fail "Filesystem libraries require a single API writer" }}
+{{- end -}}
+{{- if not (and $fs.existingSecret $fs.rootClaim $fs.indexClaim) -}}
+{{ fail "Set filesystem.existingSecret, rootClaim and indexClaim for filesystem libraries" }}
+{{- end -}}
+{{- $data := default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim -}}
+{{- $claims := list $fs.rootClaim $fs.indexClaim $data $office.existingClaim -}}
+{{- if ne (len (uniq $claims)) (len $claims) -}}
+{{ fail "Use separate claims for public library files, private local indexes, encrypted storage and Office" }}
+{{- end -}}
+{{- end -}}
 {{- $origins := list (lower $v.publicUrl) -}}
 {{- $clients := list "drive-web" -}}
 {{- if $v.admin.publicUrl -}}

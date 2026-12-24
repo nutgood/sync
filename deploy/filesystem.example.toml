@@ -1,0 +1,25 @@
+# Adjust the account ID and paths before mounting this as spaces.toml.
+# The index must be on persistent local storage with SQLite locking.
+index_directory = "/var/lib/sync-index/catalog"
+
+[[space]]
+id = "photos"
+name = "Photos"
+root = "/libraries/photos"
+state = "/libraries/.sync-photos"
+owner = "REPLACE_WITH_THE_64_CHARACTER_ACCOUNT_ID"
+# editors = ["ANOTHER_ACCOUNT_ID"]
+# readers = ["A_READER_ACCOUNT_ID"]
+history = "managed"
+keep = 5
+scan_seconds = 60
+# Set this when the files are on NFS to reject an absent mount.
+# require_nfs = true
+# trash_days = 30
+# max_history_bytes = 107374182400
+# max_staged_bytes = 34359738368
+# max_user_staged_bytes = 17179869184
+# min_free_bytes = 1073741824
+# gid = 10001
+# file_mode = 0o660
+# dir_mode = 0o770
