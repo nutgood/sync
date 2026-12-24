@@ -145,7 +145,7 @@ impl Catalog {
             available_bytes: self.available()?.min(MAX_SIZE),
             min_free_bytes: self.info.min_free_bytes,
             deferred: number(
-                "SELECT (SELECT count(*) FROM reclaim WHERE retry>0)+(SELECT count(*) FROM displaced WHERE retry>0)",
+                "SELECT (SELECT count(*) FROM reclaim WHERE retry>0)+(SELECT count(*) FROM displaced WHERE retry>0)+(SELECT count(*) FROM quarantine)",
             )?,
         })
     }

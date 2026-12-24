@@ -461,7 +461,7 @@ pub(super) fn release_link(dir: &File, key: &str, want: &Stamp) -> Result<()> {
     if want.kind == Kind::File {
         let file = match within(dir, key, OFlags::PATH) {
             Ok(f) => f,
-            Err(Fault::Missing) => return Ok(()),
+            Err(Fault::Missing | Fault::Bad(_) | Fault::Conflict) => return Ok(()),
             Err(e) => return Err(e),
         };
         let md = file.metadata()?;
@@ -554,4 +554,60 @@ pub(super) fn same_bytes(file: &File, snapshot: &File, stamp: &Stamp) -> Result<
         return Err(Fault::Conflict);
     }
     Ok(true)
+}
+
+/// Check a private name without following a link. The distinction between
+/// an unsupported entry and a missing one matters when reversing a race.
+pub(super) fn private_exists(dir: &File, key: &str) -> Result<bool> {
+    if !valid_token(key) {
+        return Err(Fault::State("invalid private key"));
+    }
+    match fs::statat(dir, key, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Put a concurrently replaced entry back as-is. Never follow a symlink
+/// or open a device for I/O. If a different file already occupies the
+/// public name, do not touch either name.
+pub(super) fn put_back(private: &File, key: &str, dir: &File, original: &str) -> Result<()> {
+    name(original)?;
+    if !valid_token(key) {
+        return Err(Fault::State("invalid private key"));
+    }
+    match fs::renameat_with(private, key, dir, original, fs::RenameFlags::NOREPLACE) {
+        Ok(()) => {}
+        Err(e) if unsupported(e) || e == Errno::EXIST => {
+            let before = fs::statat(private, key, AtFlags::SYMLINK_NOFOLLOW)?;
+            if fs::FileType::from_raw_mode(before.st_mode) == fs::FileType::Directory {
+                if e == Errno::EXIST {
+                    return Err(Fault::Conflict);
+                }
+                let stamp = current(private, key)?.ok_or(Fault::Conflict)?;
+                portable_move(private, key, dir, original, &stamp)?;
+            } else {
+                if e != Errno::EXIST {
+                    match fs::linkat(private, key, dir, original, AtFlags::empty()) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let visible = fs::statat(dir, original, AtFlags::SYMLINK_NOFOLLOW)?;
+                if before.st_dev != visible.st_dev
+                    || before.st_ino != visible.st_ino
+                    || visible.st_nlink < 2
+                {
+                    return Err(Fault::Conflict);
+                }
+                dir.sync_all()?;
+                unlink(private, key)?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    dir.sync_all()?;
+    private.sync_all()?;
+    Ok(())
 }

@@ -221,6 +221,11 @@ impl Intent {
         a.sync_all()?;
         b.sync_all()?;
         if !swapped {
+            // A different inode may have replaced the public name in the
+            // gap between validation and moving it into private Trash.
+            if matches!(self.destination, Place::Trash(_)) {
+                return Err(Fault::Conflict);
+            }
             if !matches!(self.source, Place::Live(..))
                 && !at(&a, src)?.is_some_and(|s| s.identity == self.stamp.identity)
             {

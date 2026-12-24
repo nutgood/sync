@@ -137,7 +137,13 @@ impl Catalog {
             File::open(index)?.sync_all()?;
         }
         db.execute_batch(
-            "CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
+            "-- A concurrent save can race a move with an unsupported directory entry.
+            -- If the public path is occupied, keep it for operator recovery, never GC.
+            CREATE TABLE IF NOT EXISTS quarantine (
+              key TEXT PRIMARY KEY, kind TEXT NOT NULL, parent INTEGER NOT NULL,
+              name TEXT NOT NULL, noticed INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
             key TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, PRIMARY KEY(node,version)) WITHOUT ROWID;",
         )?;
         Ok(Self {

@@ -1633,3 +1633,98 @@ fn permission_errors_roll_back_only_the_created_alias() {
     let db = open(t.path(), &cfg, ManualClock::new(100)).unwrap();
     denied_unlink_does_not_wedge(&db, &t.path().join("photos"), false);
 }
+
+#[test]
+fn delete_racing_an_external_save_restores_or_tracks_the_real_entry() {
+    use super::journal::{Intent, Place};
+    for replacement in ["file", "link", "folder"] {
+        for occupied in [false, true] {
+            let (t, cfg) = setup();
+            let d = t.path();
+            let clock = ManualClock::new(100);
+            let db = open(d, &cfg, clock.clone()).unwrap();
+            let path = d.join("photos/save");
+            fs::write(&path, b"first").unwrap();
+            db.scan(0).unwrap();
+            db.capture_small(0).unwrap();
+            let item = db.named(0, "save").unwrap().unwrap();
+            let key = super::error::token().unwrap();
+            let op = Intent::new(
+                Place::Live(0, "save".into()),
+                Place::Trash(key.clone()),
+                item.stamp,
+                Some(item.entry.target()),
+            );
+            op.prepare(&db).unwrap();
+            let outside = d.join("outside");
+            fs::write(&outside, "untouched").unwrap();
+            let staged = d.join("next");
+            match replacement {
+                "link" => symlink(&outside, &staged).unwrap(),
+                "folder" => {
+                    fs::create_dir(&staged).unwrap();
+                    fs::write(staged.join("data"), "second").unwrap();
+                    fs::remove_file(&path).unwrap();
+                }
+                _ => fs::write(&staged, "second").unwrap(),
+            }
+            fs::rename(staged, &path).unwrap();
+            paths::park(&db.dirs.root, "save", &db.dirs.trash, &key).unwrap();
+            if occupied {
+                fs::write(&path, "third").unwrap();
+            }
+            drop(db);
+            let db = open(d, &cfg, clock).unwrap();
+            db.recover().unwrap();
+            db.recover().unwrap();
+            db.clean(256).unwrap();
+            db.scan(0).unwrap();
+            let hidden = d.join("state/trash").join(&key);
+            let check = |where_: &std::path::Path| match replacement {
+                "link" => assert_eq!(fs::read_link(where_).unwrap(), outside),
+                "folder" => assert_eq!(fs::read_to_string(where_.join("data")).unwrap(), "second"),
+                _ => assert_eq!(fs::read_to_string(where_).unwrap(), "second"),
+            };
+            if occupied {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "third");
+                check(&hidden);
+                if replacement == "link" {
+                    assert!(
+                        db.db
+                            .query_row(
+                                "SELECT kind='trash' FROM quarantine WHERE key=?",
+                                [&key],
+                                |r| r.get::<_, bool>(0)
+                            )
+                            .unwrap()
+                    );
+                } else {
+                    let Reply::Page { entries, .. } = db.page(0, true, 0, (0, vec![])).unwrap()
+                    else {
+                        panic!()
+                    };
+                    let recovery = entries
+                        .iter()
+                        .find(|e| db.item(e.node).unwrap().trash.as_ref() == Some(&key))
+                        .unwrap();
+                    assert_ne!(recovery.node, item.entry.node);
+                    db.restore(recovery.target(), None, Some(0), Some("recovered".into()))
+                        .unwrap();
+                    check(&d.join("photos/recovered"));
+                    assert_eq!(fs::read_to_string(&path).unwrap(), "third");
+                }
+            } else {
+                check(&path);
+                assert!(!hidden.try_exists().unwrap());
+            }
+            assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+            assert_eq!(
+                db.db
+                    .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, u64>(0))
+                    .unwrap(),
+                0
+            );
+            db.mkdir(0, "ok".into()).unwrap();
+        }
+    }
+}

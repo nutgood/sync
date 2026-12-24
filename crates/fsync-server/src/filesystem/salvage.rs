@@ -1,6 +1,6 @@
 //! A rename can succeed and then be superseded before we can commit the
-//! corresponding index update. Resolve that intent without ever writing to
-//! the public tree again. An unavailable mount or database is retryable.
+//! corresponding index update. Never overwrite a public name during
+//! recovery. An unavailable mount or database is retryable.
 use fsync_proto::filesystem::{Entry, Kind, MAX_SIZE};
 use rusqlite::params;
 
@@ -36,6 +36,28 @@ impl Intent {
             .as_ref()
             .is_some_and(|s| s.identity == self.stamp.identity);
         let old = self.old.map(|target| db.item(target.node)).transpose()?;
+        let mut rescued = false;
+        if let Place::Trash(key) = &self.destination
+            && !destination
+                .as_ref()
+                .is_some_and(|s| s.identity == self.stamp.identity)
+            && paths::private_exists(&db.dirs.trash, key)?
+        {
+            let item = old
+                .as_ref()
+                .ok_or(Fault::State("missing deletion target"))?;
+            let result = db
+                .directory(item.entry.parent)
+                .and_then(|dir| paths::put_back(&db.dirs.trash, key, &dir, &item.entry.name));
+            match result {
+                Ok(()) => {}
+                Err(Fault::Conflict | Fault::Missing | Fault::Bad(_) | Fault::Full) => {
+                    rescued = true
+                }
+                Err(e) if e.permission() => rescued = true,
+                Err(e) => return Err(e),
+            }
+        }
         let retired = if let Some((_, key)) = &self.replace {
             inspect(&Place::Work(key.clone()))?.map(|_| key)
         } else {
@@ -49,12 +71,17 @@ impl Intent {
                 Place::Trash(key) => {
                     // The original parent might no longer exist even though
                     // we successfully moved the entire subtree to Trash.
-                    if destination.is_some_and(|s| s.identity == self.stamp.identity) {
-                        let item = old
-                            .as_ref()
-                            .ok_or(Fault::State("missing deletion target"))?;
+                    let item = old
+                        .as_ref()
+                        .ok_or(Fault::State("missing deletion target"))?;
+                    if destination
+                        .as_ref()
+                        .is_some_and(|s| s.identity == self.stamp.identity)
+                    {
                         db.removed(item, Some(key))?;
                         committed = Some(db.item(item.entry.node)?.entry);
+                    } else if rescued {
+                        db.track_raced_trash(&item.entry, key, destination.as_ref())?;
                     }
                 }
                 Place::Live(parent, name) => {
@@ -152,6 +179,37 @@ impl Catalog {
             ],
         )?;
         self.discard(if trash { "trash" } else { "work" }, key)
+    }
+
+    /// An external save won the race and its old pathname is already occupied.
+    /// Give the saved file its own restore target, separate from the old node.
+    fn track_raced_trash(&self, prior: &Entry, key: &str, stamp: Option<&Stamp>) -> Result<()> {
+        let Some(stamp) = stamp else {
+            return self.quarantine(prior, "trash", key);
+        };
+        let node=self.db.prepare_cached("INSERT INTO items(parent,name,folder,identity,stamp,mode,size,modified,revision,version,deleted,trash)
+            VALUES(?,?,?,?,?,?,?,?,0,0,?,?)")?.insert(params![prior.parent,prior.name,stamp.kind==Kind::Folder,stamp.identity,stamp.change,
+            stamp.mode,stamp.size,stamp.modified,self.clock.now_ms(),key])? as u64;
+        if node > MAX_SIZE {
+            return Err(Fault::State("node ID exhausted"));
+        }
+        let revision = self.change(node, Some(prior.parent), None, false)?;
+        self.db.execute(
+            "UPDATE items SET revision=?1,version=CASE WHEN folder THEN 0 ELSE ?1 END WHERE id=?2",
+            params![revision, node],
+        )?;
+        Ok(())
+    }
+
+    /// Never follow an unsupported entry, present it as readable, or
+    /// garbage-collect data we could not safely return to the application.
+    fn quarantine(&self, prior: &Entry, kind: &str, key: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO quarantine(key,kind,parent,name,noticed) VALUES(?,?,?,?,?)",
+            params![key, kind, prior.parent, prior.name, self.clock.now_ms()],
+        )?;
+        tracing::warn!(space=%self.info.id,"external entry retained in private storage for operator recovery");
+        Ok(())
     }
 
     /// The identity must never be matched to a subsequently observed inode.
