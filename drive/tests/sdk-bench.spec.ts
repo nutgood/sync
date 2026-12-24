@@ -8,7 +8,7 @@ import { test } from "./benchmark/devices";
 import { benchmarkStorage } from "./benchmark/host";
 import { openDevices, visible } from "./benchmark/sdk";
 import { fingerprints, verifySaved } from "./benchmark/verify";
-import { profiles, slowDownload, suiteTimeout, transferTimeout, type Profile, type relay } from "./benchmark/link";
+import { profiles, slowDownload, suiteTimeout, transferTimeout, validFileSize, type Profile, type relay } from "./benchmark/link";
 
 const env = process.env;
 const enabled = env.DRIVE_SDK_BENCH === "1";
@@ -19,7 +19,7 @@ const first = Number(env.DRIVE_BENCH_FIRST || 1);
 const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
 if (enabled && (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(first + repeat) ||
     !Number.isSafeInteger(repeat) || repeat < 1 || repeat > 100 ||
-    sizes.some(s => !Number.isSafeInteger(s) || s < 1 || s > 1000))) throw Error("Invalid benchmark settings");
+    !sizes.every(validFileSize))) throw Error("Invalid benchmark settings");
 const trials = Array.from({length: enabled ? repeat : 0}, (_, i) => first + i);
 
 async function transfer(

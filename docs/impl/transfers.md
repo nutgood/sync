@@ -358,6 +358,12 @@ DRIVE_BENCH_NETWORKS=local,remote DRIVE_BENCH_MB=1,10,100,1000 \
 For the bandwidth drop test use `DRIVE_BENCH_SLOWDOWN=1 ./drive.sh bench-sdk`.
 This defaults to fiber, 200 MB and single files only.
 
+The file tests accept whole decimal sizes from 1 to 5,000 MB. Set
+`DRIVE_BENCH_MB=4295` to cross the 4 GiB boundary. Use a disk-backed
+browser with streaming saves and enough free space for the input, sender
+replica, server and receiver. The verifier checks each saved file in
+4 MB blocks. The size limit applies to the benchmark's input generator.
+
 ### Run each client separately
 
 To use a separate storage installation per client or reuse existing test

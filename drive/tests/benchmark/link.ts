@@ -18,6 +18,12 @@ export const profiles = {
 } as const;
 export type Profile = keyof typeof profiles;
 
+// Keep generated inputs bounded, but allow an opt-in transfer past the
+// 32-bit byte offset boundary (4,295 decimal MB). Defaults stop at 1 GB.
+export function validFileSize(mb: number) {
+  return Number.isSafeInteger(mb) && mb >= 1 && mb <= 5_000;
+}
+
 // One timed trial includes both directions. At 2 Mbps a 1 GB upload
 // alone takes at least 4,000 seconds, longer than the usual test budget.
 export function transferTimeout(network: Profile, mb: number) {

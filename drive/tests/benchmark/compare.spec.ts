@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
-import { suiteTimeout, transferTimeout } from "./link";
+import { suiteTimeout, transferTimeout, validFileSize } from "./link";
 
 test("the benchmark allows enough time for both directions on slow links", () => {
+  expect([1, 1000, 4295, 5000].every(validFileSize)).toBe(true);
+  expect([0, 5001, 0.5, NaN, Infinity].some(validFileSize)).toBe(false);
   expect(transferTimeout("local", 1000)).toBe(40 * 60_000);
   expect(transferTimeout("limited", 1000)).toBeGreaterThan(4_400_000);
   expect(transferTimeout("narrow", 1000)).toBeGreaterThan(2_746_667);

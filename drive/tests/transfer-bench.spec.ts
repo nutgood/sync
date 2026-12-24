@@ -9,7 +9,7 @@ import { test } from "./benchmark/devices";
 import { action, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
 import { benchmarkStorage, transferHost } from "./benchmark/host";
-import { profiles, slowDownload, suiteTimeout, transferTimeout, type Profile } from "./benchmark/link";
+import { profiles, slowDownload, suiteTimeout, transferTimeout, validFileSize, type Profile } from "./benchmark/link";
 
 const env = process.env;
 
@@ -63,7 +63,7 @@ for (const network of enabled ? networks : []) {
     const {page,peer,profile}=devices;
     if (!Object.hasOwn(profiles,network) || !Number.isSafeInteger(repeat) || repeat < 1 ||
       !Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(first + repeat) ||
-      sizes.some(s=>!Number.isSafeInteger(s)||s<1||s>1000)) throw new Error("Invalid benchmark selection");
+      !sizes.every(validFileSize)) throw new Error("Invalid benchmark selection");
     if (slowdown && (network!=="fiber" || sizes.some(size=>size<200))) {
       throw new Error("Run the slowdown test on fiber with files of at least 200 MB");
     }
