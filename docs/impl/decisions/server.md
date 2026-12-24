@@ -628,12 +628,13 @@ pub trait BlobStore: Send + Sync + 'static {
 
 - Root `<data_dir>/blobs`. Path of key `k`: `<root>/<hex[0..2]>/<hex[2..4]>/<hex>` with
   `hex = lowercase hex(k)`.
-- `put`: write to `<root>/.tmp/<B64 16 random>` with `tokio::fs`, `sync_all`, create parent
-  dirs, `rename` to the final path, `sync_all` the parent directory. If the final path exists
-  with the same length, delete the temp file and return Ok; a different length is `Io`
-  (corruption, logged).
-- For HTTP uploads the temporary write can overlap the database commit of
-  `blob_delete`. Wait for that commit before renaming anything into place.
+- `put` writes to `<root>/.tmp/<B64 16 random>` with `tokio::fs` and calls `sync_all`.
+  At the same time, prepare the two parent directories and flush new directory
+  entries on Unix. For HTTP uploads, the `blob_delete` journal commit can proceed
+  in parallel too. Wait for all three operations to succeed before `rename`, then
+  `sync_all` the final parent on Unix. A failed attempt may leave empty directories.
+  If the final file already has the same length, discard the temporary file.
+  A different length returns `Io` (corruption, logged).
 - `get_range` opens the file, seeks and reads exactly the requested bytes.
   `delete` removes the file and flushes its parent directory on Unix, even
   when retrying a removal of a file that is already absent.

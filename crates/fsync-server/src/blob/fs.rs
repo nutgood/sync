@@ -212,7 +212,7 @@ impl FsBlobStore {
         let rnd = crate::ids::random_bytes::<16>()
             .map_err(|e| BlobError::Io(std::io::Error::other(e.to_string())))?;
         let tmp_path = self.root.join(TMP_DIR).join(crate::ids::b64_encode(&rnd));
-        let written = async {
+        let write_tmp = async {
             let mut f = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -221,12 +221,15 @@ impl FsBlobStore {
             f.write_all(&data).await?;
             f.flush().await?;
             f.sync_all().await?;
-            // Only .tmp can be left behind before the cleanup row is
-            // durable. Startup removes that directory unconditionally.
+            // Before the cleanup row commits, bytes can exist only in
+            // .tmp. Startup removes that directory unconditionally.
             ready.await
-        }
-        .await;
-        if let Err(e) = written {
+        };
+        // A new fan-out directory and the temporary file can flush at
+        // the same time. Join both on failure too, so no write can race
+        // cleanup. A failed upload may leave empty fan-out directories.
+        let (written, dirs) = tokio::join!(write_tmp, self.ensure_fanout(&key));
+        if let Err(e) = written.and(dirs.map_err(BlobError::from)) {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(e);
         }
@@ -238,8 +241,8 @@ impl FsBlobStore {
         result.map(|_| ())
     }
 
-    /// Moves a fully written temp file into place. `Ok(false)`: an identical object was
-    /// already there (the temp file is left for the caller to remove).
+    /// Moves a synced temp file into the prepared, durable directory.
+    /// `Ok(false)` leaves the duplicate temp file for the caller to remove.
     async fn install(
         &self,
         key: &BlobKey,
@@ -250,7 +253,6 @@ impl FsBlobStore {
         let parent = final_path
             .parent()
             .ok_or_else(|| std::io::Error::other("blob path has no parent"))?;
-        self.ensure_fanout(key).await?;
         // A concurrent put of the same key may have finished meanwhile.
         let installed = match Self::existing_len(final_path).await? {
             Some(have) if have == want => false,
@@ -524,6 +526,35 @@ mod tests {
         ));
         assert_eq!(s.len(k).await.unwrap(), None);
         assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_parent_sync_leaves_no_installed_or_temporary_bytes() {
+        for depth in 0..2 {
+            let (_d, s) = store().await;
+            let k = key(0x42);
+            let failing = if depth == 0 {
+                s.root().to_owned()
+            } else {
+                s.root().join("42")
+            };
+            let data = Bytes::from_static(b"retry");
+            FAIL_SYNC
+                .scope(failing, async {
+                    assert!(s.put(k, data.clone()).await.is_err());
+                    assert_eq!(s.len(k).await.unwrap(), None);
+                    assert_eq!(
+                        std::fs::read_dir(s.root().join(TMP_DIR)).unwrap().count(),
+                        0
+                    );
+                    assert!(!DurableDirs::is_set(&s.durable.level2, 0x42ab));
+                    // The failed flush cannot mark the directory durable.
+                    assert!(s.put(k, data.clone()).await.is_err());
+                })
+                .await;
+            s.put(k, data.clone()).await.unwrap();
+            assert_eq!(std::fs::read(s.path_of(&k)).unwrap(), data);
+        }
     }
 
     #[tokio::test]
