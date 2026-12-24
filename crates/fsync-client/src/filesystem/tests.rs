@@ -1,0 +1,214 @@
+use super::*;
+use crate::api::testing::ScriptedRealtime;
+use crate::host::{Host, HostError, HttpRequest, HttpResponse, Transport, TransportError};
+use crate::inner::Inner;
+use crate::store::memory::MemoryStore;
+use crate::testing::{self, TestClock, yield_now};
+use pollster::block_on;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+const P: u64 = PART as u64;
+const ID: &str = "11111111111111111111111111111111";
+const KEY: &str = "22222222222222222222222222222222";
+const FILE: Target = Target {
+    node: 7,
+    revision: 33,
+};
+
+#[derive(Clone, Default)]
+struct Probe {
+    started: Rc<RefCell<Vec<u64>>>,
+    first_pending: Rc<Cell<usize>>,
+    reply: Option<u64>,
+}
+
+impl Probe {
+    fn open(&self) -> Rc<Inner> {
+        let host = Host::new(
+            self.clone(),
+            MemoryStore::new(),
+            TestClock::new(1_700_000_000_000),
+        );
+        let inner = Inner::new(host, testing::config("t"));
+        *inner.api.discovery.borrow_mut() = Some(Rc::new(testing::fake::discovery_doc()));
+        inner.api.sessions.install_for_test("tok", [5; 32]);
+        inner
+    }
+}
+
+impl Transport for Probe {
+    type Realtime = ScriptedRealtime;
+    async fn connect_realtime(&self, _: &str) -> Result<ScriptedRealtime, TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
+    async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let (offset, mime, data) = match req.method {
+            Method::Post => {
+                assert!(req.url.ends_with("/photos/read"));
+                let read: Read = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!((read.target, read.version), (FILE, Some(6)));
+                assert!(read.length <= PART);
+                (
+                    read.offset,
+                    "application/octet-stream",
+                    vec![(read.offset / P) as u8; read.length as usize],
+                )
+            }
+            Method::Put => {
+                let offset: u64 = req.url.rsplit('/').next().unwrap().parse().unwrap();
+                assert!(
+                    req.url
+                        .ends_with(&format!("/photos/uploads/{ID}/13/{KEY}/{offset}"))
+                );
+                assert!(req.body.iter().all(|b| *b == 42));
+                let ack = Reply::Upload {
+                    upload: ID.into(),
+                    offset: self.reply.unwrap_or(offset + req.body.len() as u64),
+                };
+                (
+                    offset,
+                    "application/json",
+                    serde_json::to_vec(&ack).unwrap(),
+                )
+            }
+            _ => unreachable!(),
+        };
+        self.started.borrow_mut().push(offset);
+        if self.started.borrow().len() == 1 {
+            // Deliver later responses first, without timing assumptions.
+            for _ in 0..3 {
+                yield_now().await;
+            }
+            self.first_pending.set(self.started.borrow().len());
+        }
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), mime.into())],
+            body: data,
+        })
+    }
+}
+
+fn library(inner: &Inner) -> Filesystem<'_> {
+    Filesystem {
+        api: &inner.api,
+        path: "/v1/filesystem/photos".into(),
+    }
+}
+
+#[test]
+fn ranges_overlap_but_deliver_in_order_and_always_validate_empty_reads() {
+    let probe = Probe::default();
+    let inner = probe.open();
+    let lib = library(&inner);
+    let mut out = Vec::new();
+    let size = P * 5 + 3;
+    let got = block_on(lib.read_to(FILE, Some(6), 13..13 + size, &mut out)).unwrap();
+    assert_eq!(probe.first_pending.get(), IN_FLIGHT);
+    assert_eq!(got, size);
+    assert_eq!(out.len() as u64, size);
+    for (i, part) in out.chunks(PART as usize).enumerate() {
+        assert!(part.iter().all(|&b| b == i as u8));
+    }
+    block_on(lib.read_to(FILE, Some(6), 91..91, &mut out)).unwrap();
+    assert_eq!(
+        *probe.started.borrow(),
+        [
+            13,
+            P + 13,
+            2 * P + 13,
+            3 * P + 13,
+            4 * P + 13,
+            5 * P + 13,
+            91
+        ]
+    );
+}
+
+struct Fragmented(u64);
+impl ByteSource for Fragmented {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> crate::LocalFuture<'a, Result<usize, HostError>> {
+        let n = (buf.len() as u64).min(self.0).min(7919) as usize;
+        buf[..n].fill(42);
+        self.0 -= n as u64;
+        Box::pin(std::future::ready(Ok(n)))
+    }
+}
+
+#[test]
+fn replay_checks_every_unconfirmed_part_and_reports_only_verified_positions() {
+    let end = 13 + 6 * P + 1;
+    let probe = Probe {
+        reply: Some(end),
+        ..Default::default()
+    };
+    let inner = probe.open();
+    let lib = library(&inner);
+    let attempt = UploadAttempt {
+        start: 13,
+        id: KEY.into(),
+    };
+    let mut source = Fragmented(end);
+    let mut positions = Vec::new();
+    let through = block_on(
+        lib.write_attempt(ID, 13 + P..end, &mut source, &attempt, |n| {
+            positions.push(n)
+        }),
+    )
+    .unwrap();
+    assert_eq!(through, end);
+    assert_eq!(probe.first_pending.get(), IN_FLIGHT);
+    assert_eq!(source.0, 13 + P);
+    assert_eq!(
+        *probe.started.borrow(),
+        [
+            13 + P,
+            13 + 2 * P,
+            13 + 3 * P,
+            13 + 4 * P,
+            13 + 5 * P,
+            13 + 6 * P
+        ]
+    );
+    assert_eq!(
+        positions,
+        [
+            13 + 2 * P,
+            13 + 3 * P,
+            13 + 4 * P,
+            13 + 5 * P,
+            13 + 6 * P,
+            end
+        ]
+    );
+}
+
+#[test]
+fn incomplete_input_and_unexpected_offsets_do_not_report_success() {
+    let probe = Probe {
+        reply: Some(99),
+        ..Default::default()
+    };
+    let inner = probe.open();
+    let lib = library(&inner);
+    let attempt = UploadAttempt {
+        start: 13,
+        id: KEY.into(),
+    };
+    let write = |len| {
+        block_on(
+            lib.write_attempt(ID, 13..36, &mut Fragmented(len), &attempt, |_| {
+                panic!("invalid acknowledgement")
+            }),
+        )
+    };
+    assert!(matches!(write(22), Err(Error::InvalidArgument(_))));
+    assert!(probe.started.borrow().is_empty());
+    assert!(matches!(write(23), Err(Error::Protocol(_))));
+    assert_eq!(*probe.started.borrow(), [13]);
+}

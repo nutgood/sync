@@ -14,6 +14,17 @@ pub const MAX_SIZE: u64 = (1 << 53) - 1;
 /// The root folder always has node ID zero.
 pub const ROOT: u64 = 0;
 
+/// Identifies one source while its file parts may arrive out of order.
+/// Never reuse an attempt ID with different bytes.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UploadAttempt {
+    /// First byte offset, as verified before starting this stream.
+    pub start: u64,
+    /// 16 random bytes encoded as 32 hex digits, unique to this attempt.
+    pub id: String,
+}
+
 /// Valid configuration name and URL segment for a native space.
 pub fn valid_space(s: &str) -> bool {
     (1..=64).contains(&s.len())

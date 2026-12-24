@@ -7,9 +7,15 @@
 
 pub use fsync_proto::filesystem::*;
 
+use futures::{StreamExt, TryStreamExt, stream};
+use std::ops::Range;
+
 use crate::api::{Api, Req};
 use crate::host::Method;
-use crate::{Error, ProtoErrorCode, Sync};
+use crate::{ByteSink, ByteSource, Error, ProtoErrorCode, Sync};
+
+#[cfg(test)]
+mod tests;
 
 /// Online client for one server-readable directory, scoped to this device.
 pub struct Filesystem<'a> {
@@ -108,22 +114,66 @@ impl Filesystem<'_> {
         Ok(res.body)
     }
 
+    /// Download a half-open range directly into an ordered sink. Requests
+    /// overlap, but at most [`IN_FLIGHT`] parts are retained at a time. Even
+    /// an empty range checks the revision and access with the server.
+    /// Discard the partial output if the file changes or any read fails.
+    pub async fn read_to(
+        &self,
+        target: Target,
+        version: Option<u64>,
+        range: Range<u64>,
+        sink: &mut (impl ByteSink + ?Sized),
+    ) -> Result<u64, Error> {
+        if range.start > range.end || range.end > MAX_SIZE {
+            return Err(Error::InvalidArgument("Invalid file range.".into()));
+        }
+        let total = range.end - range.start;
+        let mut reads = stream::iter(0..total.div_ceil(u64::from(PART)).max(1))
+            .map(|i| {
+                let offset = range.start + i * u64::from(PART);
+                self.read(Read {
+                    target,
+                    version,
+                    offset,
+                    length: (range.end - offset).min(u64::from(PART)) as u32,
+                })
+            })
+            .buffered(IN_FLIGHT);
+        while let Some(bytes) = reads.next().await {
+            let bytes = bytes?;
+            if !bytes.is_empty() {
+                sink.write(&bytes).await?;
+            }
+        }
+        Ok(total)
+    }
+
     /// Send at most [`PART`] consecutive bytes and return the durable offset.
     /// An identical part may be replayed after a lost reply. A different
     /// device cannot use this handle. Query [`Action::UploadStatus`] to resume.
     pub async fn part(&self, upload: &str, offset: u64, bytes: Vec<u8>) -> Result<u64, Error> {
-        if upload.len() != 32
-            || !upload.bytes().all(|b| b.is_ascii_hexdigit())
+        if !valid_token(upload)
             || bytes.is_empty()
             || bytes.len() > PART as usize
             || offset > MAX_SIZE - bytes.len() as u64
         {
             return Err(Error::InvalidArgument("Invalid upload part.".into()));
         }
+        self.put_part(upload, upload, offset, bytes).await
+    }
+
+    async fn put_part(
+        &self,
+        upload: &str,
+        path: &str,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> Result<u64, Error> {
         let end = offset + bytes.len() as u64;
         let req = Req::new(
             Method::Put,
-            format!("{}/uploads/{upload}/{offset}", self.path),
+            format!("{}/uploads/{path}/{offset}", self.path),
         )
         .octets(bytes);
         match self.api.json_resp(req).await? {
@@ -134,4 +184,87 @@ impl Filesystem<'_> {
             _ => Err(Error::Protocol("unexpected library upload response".into())),
         }
     }
+
+    /// Send exactly the bytes of a nonempty half-open file range, starting
+    /// at the source's current position. The server still exposes only a
+    /// contiguous durable prefix. After an interruption, query
+    /// [`Action::UploadStatus`] and verify that prefix before resuming.
+    /// Use [`Self::write_attempt`] for progress and efficient retries.
+    pub async fn write_from(
+        &self,
+        upload: &str,
+        range: Range<u64>,
+        source: &mut (impl ByteSource + ?Sized),
+    ) -> Result<u64, Error> {
+        let attempt = UploadAttempt {
+            start: range.start,
+            id: crate::retry::idempotency_key()?,
+        };
+        self.write_attempt(upload, range, source, &attempt, |_| {})
+            .await
+    }
+
+    /// Resume the same source from the last reported position without
+    /// resending acknowledged parts. Reuse the attempt only for the same
+    /// source, keeping its initial start offset fixed. Advance the source
+    /// and range together. Progress reports absolute durable file positions.
+    pub async fn write_attempt(
+        &self,
+        upload: &str,
+        range: Range<u64>,
+        source: &mut (impl ByteSource + ?Sized),
+        attempt: &UploadAttempt,
+        mut progress: impl FnMut(u64),
+    ) -> Result<u64, Error> {
+        if !valid_token(upload)
+            || !valid_token(&attempt.id)
+            || range.is_empty()
+            || range.end > MAX_SIZE
+            || range.start < attempt.start
+            || !(range.start - attempt.start).is_multiple_of(u64::from(PART))
+        {
+            return Err(Error::InvalidArgument("Invalid upload stream.".into()));
+        }
+        let path = format!("{upload}/{}/{}", attempt.start, attempt.id);
+        let path = path.as_str();
+        let end = range.end;
+        // Reading one source in order avoids concurrent seeks. The transport
+        // can send previous parts while the source fills the next buffer.
+        let writes = stream::try_unfold((source, range.start), |(source, offset)| async move {
+            if offset == end {
+                return Ok::<_, Error>(None);
+            }
+            let len = (end - offset).min(u64::from(PART)) as usize;
+            let mut bytes = vec![0; len];
+            let mut pos = 0;
+            while pos < len {
+                let n = source.read(&mut bytes[pos..]).await?;
+                if n == 0 || n > len - pos {
+                    return Err(Error::InvalidArgument("Incomplete upload part.".into()));
+                }
+                pos += n;
+            }
+            let next = offset + len as u64;
+            let send = async move {
+                let confirmed = self.put_part(upload, path, offset, bytes).await?;
+                if confirmed > end {
+                    return Err(Error::Protocol("unexpected upload offset".into()));
+                }
+                // A replay can report a longer prefix. Verify every intervening
+                // part byte-for-byte before reporting its progress.
+                Ok(next)
+            };
+            Ok(Some((send, (source, next))))
+        })
+        .try_buffered(IN_FLIGHT);
+        futures::pin_mut!(writes);
+        while let Some(position) = writes.try_next().await? {
+            progress(position);
+        }
+        Ok(end)
+    }
+}
+
+fn valid_token(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }

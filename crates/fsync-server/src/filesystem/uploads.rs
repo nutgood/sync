@@ -3,7 +3,7 @@
 //! be retried without publishing another version.
 use std::os::unix::fs::FileExt;
 
-use fsync_proto::filesystem::{Entry, IN_FLIGHT, MAX_SIZE, PART, Reply, Target};
+use fsync_proto::filesystem::{Entry, IN_FLIGHT, MAX_SIZE, PART, Reply, Target, UploadAttempt};
 use rusqlite::{OptionalExtension, params};
 
 use super::catalog::Catalog;
@@ -12,14 +12,6 @@ use super::paths;
 use crate::clock::DAY;
 
 pub(super) type Principal = [u8; 48];
-
-/// The first append at an observed prefix chooses the only stream that
-/// may extend it. A resuming tab starts a new stream at a verified offset.
-#[derive(Clone)]
-pub(super) struct Stream {
-    pub start: u64,
-    pub attempt: String,
-}
 
 pub(super) struct Upload {
     pub(super) parent: u64,
@@ -173,7 +165,7 @@ impl Catalog {
         key: String,
         offset: u64,
         bytes: &[u8],
-        stream: Option<&Stream>,
+        stream: Option<&UploadAttempt>,
     ) -> Result<Option<Reply>> {
         if bytes.is_empty() || bytes.len() > PART as usize || offset > MAX_SIZE {
             return Err(Fault::Bad("Invalid upload range."));
@@ -184,7 +176,7 @@ impl Catalog {
             return Err(Fault::Conflict);
         }
         if let Some(s) = stream {
-            if !valid_token(&s.attempt)
+            if !valid_token(&s.id)
                 || offset < s.start
                 || !(offset - s.start).is_multiple_of(u64::from(PART))
             {
@@ -197,7 +189,7 @@ impl Catalog {
             // one client's early-arriving suffix to the other's bytes.
             if upload.offset > s.start && !self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM upload_streams WHERE handle=? AND start=? AND attempt=?)",
-                params![key,s.start,s.attempt], |r| r.get::<_,bool>(0)
+                params![key,s.start,s.id], |r| r.get::<_,bool>(0)
             )? {
                 return Err(Fault::Conflict);
             }
@@ -239,7 +231,7 @@ impl Catalog {
                 Some(s) if offset == s.start => {
                     self.db.execute(
                         "INSERT OR REPLACE INTO upload_streams(handle,start,attempt) VALUES(?,?,?)",
-                        params![key, s.start, s.attempt],
+                        params![key, s.start, s.id],
                     )?;
                 }
                 None => {

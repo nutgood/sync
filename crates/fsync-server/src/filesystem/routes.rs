@@ -12,11 +12,12 @@ use fsync_proto::ErrorCode;
 use fsync_proto::filesystem::{Access, Action, PART, Read};
 use tokio::sync::Semaphore;
 
-use super::uploads::{Principal, Stream};
+use super::uploads::Principal;
 use crate::auth::{Authed, BodyLimit, SessionCtx};
 use crate::error::{ApiError, ApiResult};
 use crate::http::json;
 use crate::state::AppState;
+use fsync_proto::filesystem::UploadAttempt;
 
 struct Limits {
     all: Semaphore,
@@ -186,7 +187,7 @@ async fn pipelined(
         key,
         offset,
         auth,
-        Some((Stream { start, attempt }, limits)),
+        Some((UploadAttempt { start, id: attempt }, limits)),
     )
     .await
 }
@@ -197,7 +198,7 @@ async fn write_part(
     key: String,
     offset: u64,
     auth: Authed,
-    pipeline: Option<(Stream, Arc<Limits>)>,
+    pipeline: Option<(UploadAttempt, Arc<Limits>)>,
 ) -> ApiResult<Response> {
     let session = auth.session()?;
     let (mount, role) = state.filesystem.get(&id, session)?;
