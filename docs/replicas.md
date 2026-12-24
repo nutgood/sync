@@ -7,10 +7,15 @@ For Kubernetes, start with the [Helm cluster profile](../charts/sync/README.md#r
 | SQLite | Local filesystem | One |
 | PostgreSQL | Local filesystem or [NFS](nfs.md) | One per installation, including on a shared mount |
 | PostgreSQL | [S3-compatible object store](object-storage.md) | One by default, multiple in cluster mode |
+| [FoundationDB](foundationdb.md) | [S3-compatible object store](object-storage.md) | One by default, multiple in cluster mode |
 
-Additional API processes can handle more connections and allow one process to restart while others serve requests. The metadata database still has **one writable primary**. All servers use the same bucket, prefix and installation marker. Only one runs periodic maintenance at a time. Adding API processes does not split a busy space across databases, raise a shared request limit or multiply deletion throughput. Test [your actual load](scale.md) before and after scaling.
+Additional API processes can handle more connections and allow one process to restart while others serve requests. PostgreSQL installations still use **one writable primary**. FoundationDB installations share a distributed database. All servers use the same bucket, prefix and installation marker. Only one runs periodic maintenance at a time. Adding API processes does not split a busy space across databases, raise a shared request limit or multiply deletion throughput. Test [your actual load](scale.md) before and after scaling.
 
 ## Prepare the deployment
+
+For an existing FoundationDB cluster and a new Sync installation, use the [FoundationDB preparation and deployment steps](foundationdb.md). The private spool, shared identity settings and [routing checklist](#route-and-observe-traffic) apply to both databases.
+
+### PostgreSQL
 
 For a single Docker host, the [Compose cluster profile](../deploy/compose/README.md#run-multiple-apis-on-one-host) includes HAProxy, local PostgreSQL and separate scratch storage per replica. For independent nodes use the [Helm profile](../charts/sync/README.md#run-multiple-api-replicas).
 
@@ -52,9 +57,12 @@ Use a distinct label of 1–128 ASCII letters, digits, dots, hyphens or undersco
 - [Collect per-process metrics](monitoring.md) directly from every API to detect loss of admission or leadership, interrupted transfers and pool saturation.
 - Route to ready backends without sticky sessions. Forward WebSocket upgrades and allow long polls. Disable caching of API and callback responses. Preserve authorization and idempotency headers. Keep authentication codes, query strings, cookies, invitation URLs and bearer tokens out of logs. Avoid proxy buffering of large uploads.
 - For the `drive` binary, probe `/healthz` for process liveness and `/readyz` for traffic eligibility. Readiness checks the database and storage identity as well as coordination. Liveness remains available during database recovery. Give a starting instance time to create or check schema and reconnect. Remove it from rotation before stopping it. Allow in-flight work to finish.
-- In [Sync admin](admin.md#check-database-and-disk-capacity), open **API replicas**. Check the number of admitted servers, the worker leader, database and upload queues, conflicts, pool timeouts, sockets, relay progress and dropped presence. Admission and leadership come from PostgreSQL locks. Samples refresh approximately every two seconds, skip busy pools and can age independently. A missing sample alone does not prove a server has stopped.
-- Check the database, bucket and gateway independently. Alert on no leader, repeated coordination loss, growing queue age, lagging standbys, blocked queries, connection exhaustion, persistent storage errors and frequent client reconnects. Track request rates and high-percentile latency for the busiest accounts as well as totals. Monitor individual table and index sizes, WAL, vacuum, transaction and MultiXact age. Large partitions and hot shared rows need particular attention.
-- The admission heartbeat runs every two seconds with an eight-second SQL timeout. Measure end-to-end recovery independently. On a lost session the server stops admitting work, interrupts the old pool, closes affected sockets and attempts to rejoin with a delay of up to ten seconds between attempts. Another connected server can take the maintenance lock when the old session ends. PostgreSQL must detect the broken session and the routing layer must remove unready backends.
+- In [Sync admin](admin.md#check-database-and-disk-capacity), open **API replicas**. Check the number of admitted servers, the worker leader, database and upload queues, conflicts, pool timeouts, sockets, relay progress and dropped presence. PostgreSQL uses session locks for admission and leadership. FoundationDB uses [transactional registrations and heartbeats](foundationdb.md#health-and-coordination). Peer samples can age independently. A missing sample alone does not prove a server has stopped.
+- Check the database, bucket and gateway independently. Alert on no leader, repeated coordination loss, growing queue age, lagging standbys, blocked queries, connection exhaustion, persistent storage errors and frequent client reconnects. Track request rates and high-percentile latency for the busiest accounts as well as totals. On PostgreSQL monitor individual table and index sizes, WAL, vacuum, transaction and MultiXact age. Large partitions and hot shared rows need particular attention.
+
+### PostgreSQL coordination
+
+The admission heartbeat runs every two seconds with an eight-second SQL timeout. Measure end-to-end recovery independently. On a lost session the server stops admitting work, interrupts the old pool, closes affected sockets and attempts to rejoin with a delay of up to ten seconds between attempts. Another connected server can take the maintenance lock when the old session ends. PostgreSQL must detect the broken session and the routing layer must remove unready backends.
 
 A dedicated coordination connection holds a fresh exclusive advisory lock for each admission. Every new pool connection and event reader must see this same lock on the database it reaches. This catches a proxy that keeps a broken session open while routing replacement connections to a promoted standby. Pending pool checkouts cannot carry work across that change. Always [fence the former primary](https://www.postgresql.org/docs/19/warm-standby-failover.html) before promoting a standby. The application cannot arbitrate between two writable database servers.
 
@@ -62,18 +70,18 @@ A dedicated coordination connection holds a fresh exclusive advisory lock for ea
 
 | State | Behavior |
 | --- | --- |
-| Committed metadata, signed history and access changes | Persist in PostgreSQL. Objects are immutable generations. The installation marker must match. An interrupted upload may need a new reservation. |
+| Committed metadata, signed history and access changes | Persist in the metadata database. Objects are immutable generations. The installation marker must match. An interrupted upload may need a new reservation. |
 | Sessions and receipts | A client can reconnect to any replica and prove its session. Use the original idempotency key and identical operation for a supported retry. Resolve ambiguous commits from durable state. Never blindly resubmit a mutation with a fresh key. |
 | Space updates and revocations | A transaction records changes and delivery information together. Each server reads newly committed events, normally every 25 ms with open sockets or 100 ms at idle, with local wakeups. A stalled or interrupted reader closes sockets to force resynchronization from the authoritative log. |
-| Cursors and presence | Best effort. Encrypted LIVE events pass through PostgreSQL notifications and bounded queues. They may drop during bursts. They do not enter the signed log. |
+| Cursors and presence | Best effort. Encrypted LIVE events use PostgreSQL notifications or private API peer connections with FoundationDB. Both transports use bounded queues. They may drop during bursts. They do not enter the signed log. |
 | OIDC challenges and operator tickets | Shared across replicas with the same policy. An OIDC callback is one-use. Start sign-in again after a primary crash or promotion. Operator tickets can survive API restarts. End them explicitly. |
-| Limits | Authentication and sensitive action budgets persist. Short request budgets are shared while the primary is up. Upload spools, concurrency and per-socket limits are local. |
+| Limits | Authentication and sensitive action budgets persist. Short request budgets are shared across APIs. Upload spools, concurrency and per-socket limits are local. |
 
 PostgreSQL [unlogged tables](https://www.postgresql.org/docs/19/sql-createtable.html) hold disposable relay data, transient challenges and tickets, short traffic budgets, guard rows and telemetry. These can clear during a database crash or standby promotion. The API rebuilds guards and reconnects. Replicated protocol state comes from durable tables. A highly available database must enforce the durability and recovery point required by the installation.
 
 ## Rehearse recovery
 
-Start with the [isolated promotion drill](scale.md#test-a-primary-failure-under-load) to check signed writes across a primary crash, including a proxy with silent sockets. Then rehearse the full deployment.
+Use the [FoundationDB failover and paired restore drill](foundationdb.md#back-up-and-recover) for that profile. For PostgreSQL start with the [isolated promotion drill](scale.md#test-a-primary-failure-under-load) to check signed writes across a primary crash, including a proxy with silent sockets. Then rehearse the full deployment.
 
 1. Use an isolated database and disposable bucket. Start two APIs and two private browser profiles. Register and pair a device. Route the second profile to the other instance and verify an upload by downloading and comparing the complete file.
 2. Start sign-in on one backend and finish through another. Change access across servers. Stop the current worker leader, check the other becomes leader and verify client reconnection. Restart the first and check there is still one leader. Test ordinary and operator sign-out across both.

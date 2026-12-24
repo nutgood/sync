@@ -43,8 +43,10 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 
 **Upgrading an existing server** requires a maintenance window for SQLite schema 2 and PostgreSQL schema 4. Stop all API processes and back up the database and corresponding files or objects together before starting the new version. SQLite upgrades on first open. Follow [the PostgreSQL upgrade procedure](docs/postgresql.md) for PostgreSQL. Old binaries cannot maintain the new indexes. To roll back, restore the matching backup before starting the old version.
 
-- [Run multiple Sync API servers](docs/replicas.md) on PostgreSQL and shared object storage with the [Helm cluster profile](charts/sync/README.md#run-multiple-api-replicas).
-- [Size PostgreSQL and test throughput](docs/scale.md) with real uploads, retention and object deletion.
+**Update clients together.** Let pending edits finish and close old tabs. The first permanent deletion or newly published preview by an owner [upgrades that space to tree engine 2](docs/impl/drive.md#upgrading-an-encrypted-space). Older clients and service accounts need an update to continue syncing it.
+
+- [Run multiple Sync API servers](docs/replicas.md) with shared S3 storage. Use the [PostgreSQL cluster profile](charts/sync/README.md#run-multiple-api-replicas) or [FoundationDB for a new distributed installation](docs/foundationdb.md).
+- [Measure metadata and test throughput](docs/scale.md) with real uploads, retention and object deletion.
 - [Monitor Sync with Prometheus](docs/monitoring.md) for transfer rates, interrupted responses, storage pressure and replica health.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
 - [Run Drive separately from the Sync API](docs/browser-apps.md) and register additional browser clients.

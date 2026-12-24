@@ -4,7 +4,7 @@ The default deployment serves Drive, the Sync API and [Sync admin](../../docs/ad
 
 | Component | Default | Alternatives |
 | --- | --- | --- |
-| Database | CloudNativePG with 20 GiB per instance | [External PostgreSQL](#use-an-existing-database) or SQLite |
+| Database | CloudNativePG with 20 GiB per instance | [External PostgreSQL](#use-an-existing-database), SQLite or [FoundationDB with S3](../../docs/foundationdb.md#kubernetes) |
 | Files | 100 GiB ReadWriteOnce PVC | A dedicated `persistence.existingClaim` or [S3](#run-multiple-api-replicas) |
 | Access | ClusterIP and local port forwarding | Gateway API or Ingress with HTTPS |
 | Sign-in | Local accounts by invitation | [OpenID Connect](../../docs/oidc.md), optionally alongside local sign-in |
@@ -76,6 +76,8 @@ For [Office](../../docs/impl/office.md#local-mirror), the default `web.office.mo
 Keep at least two web replicas for rolling updates. The API uses Recreate with a single writer when using a file volume. A PostgreSQL standby or another web replica cannot take over object writes. The [offline backup](#back-up-both-stores) procedure removes the web deployment during maintenance.
 
 ## Run multiple API replicas
+
+For a new installation on an existing FoundationDB cluster, follow the [FoundationDB checklist](../../docs/foundationdb.md#kubernetes) and [example values](../../deploy/helm/foundationdb.yaml). The chart provisions a StatefulSet with a writable coordinator file per API and a private peer port. The database is operated separately. PostgreSQL pool, partition and promotion settings do not apply.
 
 Use the [cluster example](../../deploy/helm/cluster.yaml) with [PostgreSQL and a dedicated S3 prefix](../../docs/replicas.md). The API and the web app have independent replica counts. Keep the API hostname stable and send all requests, including WebSockets, to ready backends. No sticky sessions are required.
 

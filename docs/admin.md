@@ -1,6 +1,6 @@
 # Sync admin
 
-The Drive executable serves a Svelte console at `/admin/` for its Sync instance. It works with both local SQLite and [PostgreSQL 19](postgresql.md). Enable access with [OpenID Connect](#operator-sign-in-with-openid-connect), an administrator key, or both. With neither configured the API is disabled. A user login, a service account and a registration link grant no administrative privileges.
+The Drive executable serves a Svelte console at `/admin/` for its Sync instance. It works with local SQLite, [PostgreSQL 19](postgresql.md) and [FoundationDB](foundationdb.md). Enable access with [OpenID Connect](#operator-sign-in-with-openid-connect), an administrator key, or both. With neither configured the API is disabled. A user login, a service account and a registration link grant no administrative privileges.
 
 ## Enable the console
 
@@ -81,8 +81,9 @@ An account with access to [filesystem libraries](filesystem.md) also has a **Fil
 ![Sync admin connected to a writable PostgreSQL 19 primary using TLS](impl/drive/admin-instance.png)
 
 - **PostgreSQL** shows the connected server version, current database size, the sampled session’s write mode and transport, and open, idle and maximum connections in this Drive process. Writable means the endpoint is a primary and the transaction mode permits writes. The check makes no test write. Restricted statistics can leave size or transport unknown. A proxy between Drive and PostgreSQL can change which connection the database sees.
+- **FoundationDB** shows the native client API version and a sampled database read version. Check storage and redundancy using the database cluster’s own monitoring.
 - **SQLite** shows the loaded library version and logical database size in pages. The WAL, temporary files and filesystem overhead can require additional space.
-- **Server activity** shows live sockets, uptime and the [upload budget](upload-limits.md). PostgreSQL servers also report write attempts, commits, storage errors, lock conflicts, queue waits and pool timeouts. **API replicas** shows the PostgreSQL sessions holding admission locks, with the current maintenance leader. Expand a row for upload, database and realtime details. **Check now** refreshes just this list. Samples from peers are normally published every two seconds. A delayed or missing sample does not prove the peer is down. The maintenance role can move during a failover.
+- **Server activity** shows live sockets, uptime and the [upload budget](upload-limits.md). PostgreSQL and FoundationDB servers also report write attempts, commits, storage errors and conflicts. PostgreSQL reports connection waits and pool timeouts. **API replicas** lists admitted servers and identifies the current maintenance leader. Expand a row for upload, database and realtime details. **Check now** refreshes just this list. Samples from peers are normally published every two seconds. A delayed or missing sample does not prove the peer is down. The maintenance role can move during a failover.
 
 - **File volume** measures the capacity reported by the filesystem and bytes available to the Drive process. Other workloads on the same filesystem can change both figures. Some provisioners report capacity for the entire backing filesystem. Check the PVC limit separately. **Stored across accounts** counts encrypted usage attributed to accounts. Account quotas do not reserve physical disk space.
 

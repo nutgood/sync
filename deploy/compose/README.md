@@ -117,6 +117,8 @@ For one combined API and web server run `sync_objects up --build -d --wait`. For
 
 ### Run multiple APIs on one host
 
+If you already operate a separate FoundationDB cluster, use the [FoundationDB overlay and bootstrap procedure](../../docs/foundationdb.md#docker-compose) for a new installation. It replaces the local database. Keep existing PostgreSQL projects on their current profile.
+
 The cluster profile uses [PostgreSQL and S3](../../docs/replicas.md) with HAProxy on loopback. It spreads requests across ready backends without sticky sessions and supports WebSockets. The host, proxy and database are each a single point of failure. For redundant hosts use a highly available database, object store and load balancer, for example with [Kubernetes](../../charts/sync/README.md#run-multiple-api-replicas).
 
 Use the object storage setup above. This example also puts [Drive on its own origin](../../docs/browser-apps.md). For a combined origin omit `-f deploy/compose/split.yaml` and set only `DRIVE_PUBLIC_URL`. Keep the outside proxy's Host and WebSocket forwarding intact, restrict admin access and configure the same OIDC settings for every replica.
