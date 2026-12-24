@@ -572,6 +572,14 @@ The server enforces retention using only `plain` fields, log positions and commi
 - Moved nodes follow the version policy, not the trash rule.
 - Removing a version deletes its record and, if no other version in any space references its manifest, removes the manifest's edges (section 10.4). Its bytes stop counting against quota at once; the chunks are deleted after the grace period.
 
+### 8.6 Owner-confirmed trash deletion
+
+An owner can request early removal of retained versions with `POST /v1/spaces/{space_id}/trash/log`. The body, response and replay rules are those of a regular log append. The authenticated device of the owning person MUST sign the batch. Its `seen_seq` and `seen_head` MUST still equal the current log position. A stale decision fails with `head_conflict`. The client MUST obtain a new confirmation after a conflict. Clients MUST NOT fall back to an ordinary log append when this endpoint is unavailable.
+
+The batch names 1 to 64 distinct node tags. Each tag carries one encrypted metadata marker and optionally one tree operation and one tombstone. Only a tombstone releases file versions. All remaining heads for that tag after applying the batch MUST be tombstones. A surviving content or moved head rejects the whole transaction. In the same commit, the server removes the targeted version rows and releases their manifest references under section 8.5. Unrelated retained versions keep their normal policy.
+
+Clients expand folders before submitting the request. They stop at mounts. The encrypted directory keeps deletion markers so replicas can converge. This operation does not erase signed history, document snapshots, other copies, local caches or backups. Object reclamation still follows reference counts and garbage collection.
+
 ## 9. Views
 
 A view is a named, versioned, deterministic index over a space's nodes and metadata. Every client can build it locally; any member can publish it as an encrypted Prolly tree so others fetch only the pages they need.

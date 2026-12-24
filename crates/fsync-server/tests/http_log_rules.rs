@@ -253,6 +253,68 @@ async fn version_records_and_manifest_refs() {
     assert_eq!(refs, 1);
 }
 
+#[tokio::test]
+async fn discard_requires_the_owner_and_current_head_and_releases_only_target_versions() {
+    use fsync_proto::op::OpPlain;
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let (b, other) = person(&h, "bob@example.org").await;
+    let mut sp = create(&h, &a, &s, &[(&b, Role::Admin)]).await;
+    let space = sp.id;
+    let path = format!("/v1/spaces/{}/trash/log", sp.hex());
+    let e = sp.cur_epoch();
+    let (m, hash) = manifest(&h, a.id, space).await;
+    let (m2, hash2) = manifest(&h, a.id, space).await;
+    let one = version_op(5, m, hash, vec![], e);
+    let two = version_op(5, m2, hash2, vec![], e);
+    let heads = vec![version_id_of(&one), version_id_of(&two)];
+    let initial = sp.batch(&a, vec![one, two, version_op(6, m, hash, vec![], e)]);
+    append(&h, &s, &mut sp, initial).await.ok();
+    let marker = || op(OpPlain::Meta, [5; 32], e);
+    let ops = || vec![tombstone_op(5, heads.clone(), e), marker()];
+    let admin = sp.batch_with(&b, 1, sp.len(), (sp.seq, sp.head), ops());
+    h.scbor(&other, &path, admin).await.expect(403, "not_admin");
+    let stale = sp.batch_with(&a, 2, sp.len(), (sp.seq, sp.head), ops());
+    let change = sp.batch(&b, vec![tree_op(6, e)]);
+    append(&h, &other, &mut sp, change).await.ok();
+    h.scbor(&s, &path, stale).await.expect(409, "head_conflict");
+    let attempt = |ops| sp.batch_with(&a, 2, sp.len(), (sp.seq, sp.head), ops);
+    h.scbor(&s, &path, attempt(vec![tombstone_op(5, heads.clone(), e)]))
+        .await
+        .expect(400, "invalid_request");
+    h.scbor(
+        &s,
+        &path,
+        attempt(vec![marker(), version_op(5, m, hash, heads.clone(), e)]),
+    )
+    .await
+    .expect(400, "invalid_request");
+    h.scbor(
+        &s,
+        &path,
+        attempt(vec![marker(), tombstone_op(5, vec![heads[0]], e)]),
+    )
+    .await
+    .expect(409, "head_conflict");
+    assert_eq!(count_versions(&h, space).await, 3);
+    let confirmed = attempt(ops());
+    let response = h.scbor(&s, &path, confirmed.clone()).await.ok();
+    assert_eq!(response, h.scbor(&s, &path, confirmed).await.ok());
+    assert_eq!(count_versions(&h, space).await, 1);
+    let refs = read(&h, move |tx| {
+        Ok((
+            tables::space_manifest::T.get(tx, &tables::space_manifest::key(&space, &m))?,
+            tables::space_manifest::T.get(tx, &tables::space_manifest::key(&space, &m2))?,
+        ))
+    })
+    .await;
+    assert_eq!(
+        refs,
+        (1, 0),
+        "an unrelated copy still references the first manifest"
+    );
+}
+
 /// spec 8.5 "versions: none" / server.md S-9.2 step 12: a superseded record is removed as
 /// soon as its successor commits; a tombstoned node loses every record.
 #[tokio::test]

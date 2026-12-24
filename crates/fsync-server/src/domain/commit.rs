@@ -93,7 +93,38 @@ impl CommitEffects {
 /// of a `KeyringAppend` (S-9.3 step 9, SI-50).
 pub enum Pruning<'a> {
     Now,
+    /// Owner-requested deletion of the versions under new tombstones.
+    Discard,
     Deferred(&'a mut BTreeMap<[u8; 16], BTreeSet<[u8; 32]>>),
+}
+
+/// Each target has one sealed marker and at most one tree deletion and
+/// one tombstone. Only the latter can release a manifest reference.
+fn check_discard(batch: &Batch, session: &SessionCtx) -> ApiResult<()> {
+    if session.kind != AccountKind::Person || batch.device_id.0 != session.device_id {
+        return Err(ApiError::new(ErrorCode::NotAdmin));
+    }
+    let mut nodes = BTreeMap::new();
+    if batch.ops.is_empty() || batch.ops.len() > 3 * 64 {
+        return Err(ApiError::invalid("expected 1..=64 trash targets"));
+    }
+    for op in &batch.ops {
+        let bit = match op.kind() {
+            OpKind::Meta => 1u8,
+            OpKind::Tree => 2,
+            OpKind::Tombstone => 4,
+            _ => return Err(ApiError::invalid("unexpected operation in trash batch")),
+        };
+        let seen = nodes.entry(op.node_tag.0).or_insert(0);
+        if *seen & bit != 0 {
+            return Err(ApiError::invalid("duplicate trash operation"));
+        }
+        *seen |= bit;
+    }
+    if nodes.len() > 64 || nodes.values().any(|mask| mask & 1 == 0) {
+        return Err(ApiError::invalid("one marker required per trash target"));
+    }
+    Ok(())
 }
 
 /// A committed (or replayed) batch.
@@ -226,6 +257,10 @@ pub fn commit_batch_tx(
             ApiError::unauthorized().detail("a batch must be signed by the session's account")
         );
     }
+    let discard = matches!(pruning, Pruning::Discard);
+    if discard {
+        check_discard(&batch, session)?;
+    }
     let batch_hash = *blake3::hash(batch_bytes).as_bytes();
     if let Some(prev) = tables::devbatch::T.get(
         tx,
@@ -234,7 +269,8 @@ pub fn commit_batch_tx(
     {
         // Idempotent replay (SI-16): no state change, no event. The space must still be
         // visible to the caller.
-        authorize_space(&state.chains, tx, &caller.principal, space, Need::Read, now)?;
+        let need = if discard { Need::Owner } else { Need::Read };
+        authorize_space(&state.chains, tx, &caller.principal, space, need, now)?;
         return Ok(Committed {
             space,
             seq: prev.seq,
@@ -248,7 +284,7 @@ pub fn commit_batch_tx(
         tx,
         &caller.principal,
         space,
-        Need::Write,
+        if discard { Need::Owner } else { Need::Write },
         now,
     )?;
     let mut head_row = auth
@@ -323,6 +359,12 @@ pub fn commit_batch_tx(
         None
     };
     check_seen(&verified, head_row.seq + 1, |_| seen_head).map_err(map_log_check)?;
+    // Never rebase a destructive decision over a concurrent restore or move.
+    // The head and sequence are part of the signed batch. Replays returned
+    // above before this check, even if the response was lost.
+    if discard && (verified.seen_seq != head_row.seq || verified.seen_head.0 != head_row.head) {
+        return Err(ApiError::new(ErrorCode::HeadConflict).seq(head_row.seq));
+    }
     // Step 11 (S-9.5.4, spec 11.4).
     let owner = auth.space.owner;
     let ns = auth.space.namespace.clone();
@@ -410,12 +452,31 @@ pub fn commit_batch_tx(
             ));
         }
     }
-    if !touched.is_empty() && is_versions_none(&space_retention(state, tx, &auth.space, now)?) {
+    if discard {
+        for node in &touched {
+            let rows = super::retention::node_records(tx, &space, node)?;
+            // Even an otherwise well-formed batch must cover every live
+            // branch. Roll the whole commit back if it missed one.
+            if rows
+                .iter()
+                .any(|r| !r.row.superseded && r.row.kind != "tombstone")
+            {
+                return Err(ApiError::new(ErrorCode::HeadConflict).seq(head_row.seq));
+            }
+            for row in &rows {
+                super::retention::remove_record(tx, &owner, &space, node, row, now)?;
+            }
+            fx.kick_drops |= !rows.is_empty();
+        }
+    } else if !touched.is_empty()
+        && is_versions_none(&space_retention(state, tx, &auth.space, now)?)
+    {
         match pruning {
             Pruning::Now => {
                 fx.kick_drops |= prune_versions_none(tx, &owner, &space, &touched, now)? > 0;
             }
             Pruning::Deferred(d) => d.entry(space).or_default().extend(touched),
+            Pruning::Discard => unreachable!(),
         }
     }
     let new_head: Head = log_head(&Head(head_row.head), batch_bytes);
@@ -521,6 +582,25 @@ pub async fn append(
     space: [u8; 16],
     batch_bytes: Bytes,
 ) -> ApiResult<LogAppendResponse> {
+    append_inner(state, caller, space, batch_bytes, false).await
+}
+
+pub async fn discard(
+    state: &AppState,
+    caller: Caller,
+    space: [u8; 16],
+    batch_bytes: Bytes,
+) -> ApiResult<LogAppendResponse> {
+    append_inner(state, caller, space, batch_bytes, true).await
+}
+
+async fn append_inner(
+    state: &AppState,
+    caller: Caller,
+    space: [u8; 16],
+    batch_bytes: Bytes,
+    discard: bool,
+) -> ApiResult<LogAppendResponse> {
     if batch_bytes.len() > MAX_BATCH_BYTES {
         return Err(ApiError::new(ErrorCode::BatchTooLarge));
     }
@@ -550,7 +630,11 @@ pub async fn append(
                 &batch_bytes,
                 &k,
                 k.len(),
-                Pruning::Now,
+                if discard {
+                    Pruning::Discard
+                } else {
+                    Pruning::Now
+                },
                 &mut fx,
                 now,
             )?;

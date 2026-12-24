@@ -17,6 +17,7 @@ use crate::state::AppState;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/spaces/{space_id}/log", get(read).post(append))
+        .route("/v1/spaces/{space_id}/trash/log", post(discard))
         .route_layer(Extension(BodyLimit::batch()))
         .route("/v1/spaces/{space_id}/lease", post(lease))
         .route("/v1/spaces/{space_id}/checkpoints", get(checkpoints))
@@ -67,6 +68,19 @@ async fn append(
     let space = super::parse_hex::<16>(&space, "space_id")?;
     let body = a.cbor()?.clone();
     Ok(super::json(&commit::append(&st, c, space, body).await?))
+}
+
+/// An owner-confirmed, conditional deletion. Use a distinct endpoint so an
+/// older server cannot silently treat this as an unconditional append.
+async fn discard(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    let c = super::spaces::caller(&a)?;
+    let space = super::parse_hex::<16>(&space, "space_id")?;
+    let body = a.cbor()?.clone();
+    Ok(super::json(&commit::discard(&st, c, space, body).await?))
 }
 
 /// `POST /v1/spaces/{space_id}/lease` (Session, admin): no body.
