@@ -279,9 +279,18 @@ impl FsBlobStore {
     }
 
     async fn delete_impl(&self, key: BlobKey) -> Result<(), BlobError> {
-        match tokio::fs::remove_file(self.path_of(&key)).await {
+        let path = self.path_of(&key);
+        let missing = match tokio::fs::remove_file(&path).await {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        };
+        // The queue entry is removed once we return. A previous attempt
+        // may have unlinked the file without flushing the directory.
+        let parent = path.parent().expect("blob has a fan-out directory");
+        match sync_dir(parent).await {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if missing && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -474,6 +483,24 @@ mod tests {
         let b: Arc<dyn BlobStore> = Arc::new(s);
         b.put(key(10), Bytes::from_static(b"x")).await.unwrap();
         assert_eq!(b.len(key(10)).await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn retry_after_unlink_must_confirm_the_directory_entry() {
+        let (_d, s) = store().await;
+        let k = key(0x42);
+        s.put(k, Bytes::from_static(b"stored")).await.unwrap();
+        let path = s.path_of(&k);
+        let parent = path.parent().unwrap().to_owned();
+        FAIL_SYNC
+            .scope(parent, async {
+                assert!(s.delete(k).await.is_err());
+                assert!(!path.exists());
+                assert!(s.delete(k).await.is_err());
+            })
+            .await;
+        s.delete(k).await.unwrap();
+        s.delete(key(0x43)).await.unwrap();
     }
 
     #[tokio::test]
