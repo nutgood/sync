@@ -70,6 +70,10 @@ Open **Users**, search for a name, email or account ID, then select the account.
 
 To reproduce this view, [pair a native app with Drive](oidc.md#pair-a-rust-client-with-drive) and write at least one file in the app. A client ID identifies a sign-in client. A namespace groups spaces. Several devices can use the same namespace.
 
+### Inspect access to ordinary files
+
+An account with access to [filesystem libraries](filesystem.md) also has a **Filesystem libraries** table. It shows each library and its role. The operator sets grants in the server's mapping file and restarts the API. These libraries store plaintext on the host and have their own usage and retention controls. Their files are outside the encrypted namespace totals.
+
 ### Check database and disk capacity
 
 **Instance** samples the running database and the filesystem containing encrypted files. **Refresh data** takes a new sample. The sample time comes from the server and displays in the browser’s time zone.

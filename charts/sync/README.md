@@ -215,6 +215,10 @@ kubectl -n files create secret generic sync-postgres-ca --from-file=ca.crt=secre
 
 Omit `caSecret` for a publicly trusted certificate. Omit `passwordKey` if the password is already in the URI. For a small installation use `database.mode: sqlite`. The PostgreSQL operator is optional in both modes. Changing the mode does **not** copy existing data. Use the [offline migration procedure](../../docs/postgresql.md) and preserve the volume marker.
 
+## Attach a filesystem library
+
+A single Linux API can also expose ordinary files on a dedicated volume. Follow [the Kubernetes library guide](../../docs/filesystem.md#kubernetes) for the `filesystem` values, Secret, two existing claims and the permission checks **before** attaching existing data. The files and their history are plaintext. Only the API mounts these claims. The catalog must use storage with local SQLite locking. Include the exported directory, private history and index in one coordinated backup.
+
 ## Back up both stores
 
 The [backup helper](../../deploy/helm/storage.sh) works with this chart's CloudNativePG mode and **file storage** and shares the [Compose backup format](../../deploy/compose/README.md). It needs Helm, kubectl, a SHA-256 utility and operator access to the two pods. It streams the dump and file archive to the local machine. Budget time and space for the full dataset. Keep credentials, chart version and private values separately. Pause GitOps reconciliation and any other writers for the entire operation.

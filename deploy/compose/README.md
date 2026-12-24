@@ -160,6 +160,10 @@ Confirm the backup completed and all writers are stopped before changing images.
 
 To roll back, stop the new APIs and restore both pre-upgrade stores to fresh targets. Use the original images **and** configuration, including the original public URLs. For example, older Drive images accept `DRIVE_OFFICE=ask` and reject the current `auto` default. Verify a known download from a fresh browser before switching traffic. Writes made after the snapshot will be absent from the restored installation.
 
+### Attach an existing directory
+
+To let other applications read and write ordinary files on the same server, [configure a filesystem library](../../docs/filesystem.md#docker-compose) and add `-f deploy/compose/filesystem.yaml` to the existing Compose command. The API needs one writer, a dedicated directory for the export and its private sibling, and persistent local storage for the index. These files and retained versions are unencrypted. Include all three directories in the backup.
+
 ## Data and credentials
 
 | Volume | Contents | Mounted by |

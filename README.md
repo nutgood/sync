@@ -6,6 +6,8 @@
 
 [Start Drive](#start-the-demo) · [Build your own client](#build-your-own-client) · [Self-host with PostgreSQL 19](#start-with-docker-and-postgresql-19) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
 
+**Use an existing NAS directory.** A single Linux API can serve [ordinary files in Drive](docs/filesystem.md) alongside encrypted spaces. This is opt-in per library. Files, names, Trash and history in these libraries are readable by the server.
+
 Use test data. This proof of concept has not had a production security audit. A browser trusts the host that delivers its code.
 
 ![My drive with four folders, two photographs, a text file and a budget](docs/impl/drive/library.png)
