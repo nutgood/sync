@@ -4,6 +4,7 @@ mod attributes;
 mod capacity;
 mod capture;
 mod catalog;
+mod checks;
 mod config;
 mod error;
 mod journal;
@@ -295,17 +296,9 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
                 continue;
             }
             let Some(db) = weak.upgrade() else { return };
-            let mut slot = db.lock_owned().await;
-            let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u64>, Vec<u64>)> {
-                let db = slot.get()?;
-                if parent == ROOT {
-                    db.expire()?;
-                }
-                Ok((db.scan_children(parent)?, db.capture_queue(parent, false)?))
-            })
-            .await;
+            let res = checks::background_folder(db, parent).await;
             match res {
-                Ok(Ok((children, files))) => {
+                Ok((children, files)) => {
                     queue.extend(children);
                     for node in files {
                         let Some(catalog) = weak.upgrade() else {
@@ -316,9 +309,8 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
                         }
                     }
                 }
-                Ok(Err(error::Fault::Missing | error::Fault::Conflict)) => {}
-                Ok(Err(e)) => tracing::warn!(space=%info.id,error=%e,"filesystem rescan deferred"),
-                Err(_) => tracing::warn!(space=%info.id,"filesystem worker interrupted"),
+                Err(error::Fault::Missing | error::Fault::Conflict) => {}
+                Err(e) => tracing::warn!(space=%info.id,error=%e,"filesystem rescan deferred"),
             }
             tokio::task::yield_now().await;
         }

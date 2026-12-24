@@ -2082,3 +2082,57 @@ fn foreground_copies_allow_other_operations_and_recheck_the_original() {
         }
     }
 }
+
+#[tokio::test]
+async fn large_metadata_comparisons_are_unlocked_and_guarded_by_the_observed_stamp() {
+    use super::checks::Batch;
+    use std::os::unix::fs::PermissionsExt;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(1)).unwrap();
+    let path = d.join("photos/large");
+    let size = 3 * 1024 * 1024;
+    fs::write(&path, vec![b'a'; size]).unwrap();
+    db.scan(0).unwrap();
+    let original = db.named(0, "large").unwrap().unwrap();
+    let backup = db.prepare_capture(original.entry.node).unwrap().unwrap();
+    let copied = backup.copy();
+    backup.finish(&db, copied).unwrap();
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut checks = Batch::default();
+    db.reconcile_with(0, &mut checks).unwrap();
+    assert!(checks.pending());
+    assert!(db.db.is_autocommit());
+    let mut checks = checks.compare().await.unwrap();
+    db.reconcile_with(0, &mut checks).unwrap();
+    assert!(!checks.pending());
+    let after = db.named(0, "large").unwrap().unwrap().entry;
+    assert_eq!(after.version, original.entry.version);
+    assert_ne!(after.revision, original.entry.revision);
+
+    let dest = d.join("photos/renamed");
+    fs::rename(&path, &dest).unwrap();
+    let mut checks = Batch::default();
+    db.reconcile_with(0, &mut checks).unwrap();
+    assert!(checks.pending());
+    let mut checks = checks.compare().await.unwrap();
+    assert!(db.item(after.node).unwrap().entry.deleted.is_none());
+    db.mkdir(0, "another request".into()).unwrap();
+    // Race an apparently metadata-only change with a real write. From
+    // outside both files still have the same length and modification time.
+    let modified = dest.metadata().unwrap().modified().unwrap();
+    fs::write(&dest, vec![b'b'; size]).unwrap();
+    let file = fs::File::options().write(true).open(&dest).unwrap();
+    file.set_modified(modified).unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+    db.reconcile_with(0, &mut checks).unwrap();
+    assert!(checks.pending());
+    let mut checks = checks.compare().await.unwrap();
+    db.reconcile_with(0, &mut checks).unwrap();
+    assert!(!checks.pending());
+    let current = db.named(0, "renamed").unwrap().unwrap().entry;
+    assert_eq!(current.node, after.node);
+    assert_ne!(current.version, after.version);
+    assert!(db.retained(after.node, after.version).is_ok());
+}

@@ -255,6 +255,14 @@ impl Mount {
         request: Action,
         ticket: Option<Ticket>,
     ) -> ApiResult<Reply> {
+        if let Action::List {
+            parent,
+            trash: false,
+            after: 0,
+        } = request
+        {
+            return self.fresh_page(state, session, parent).await;
+        }
         if !matches!(
             request,
             Action::Delete { .. } | Action::Finish { .. } | Action::Restore { .. }

@@ -277,7 +277,14 @@ impl Catalog {
         Ok(())
     }
 
-    fn observe_slot(&self, parent: u64, dir: &File, name: &str, stamp: &Stamp) -> Result<u64> {
+    fn observe_slot(
+        &self,
+        parent: u64,
+        dir: &File,
+        name: &str,
+        stamp: &Stamp,
+        checks: &mut super::checks::Batch,
+    ) -> Result<u64> {
         let mut current = self.named(parent, name)?;
         if let Some(slot) = &current {
             self.visibility(slot, false)?;
@@ -329,7 +336,7 @@ impl Catalog {
             if old.entry.recoverable {
                 let retained = self.retained(old.entry.node, old.entry.version)?.0;
                 let file = paths::regular(dir, name, stamp)?;
-                changed = !paths::same_bytes(&file, &retained, stamp)?;
+                changed = !checks.equal(old, file, retained, stamp)?;
             } else if moved && old.stamp.same_after_rename(stamp) {
                 changed = false;
             }
@@ -350,6 +357,13 @@ impl Catalog {
     }
 
     pub fn reconcile(&self, parent: u64) -> Result<(u64, Vec<Skipped>)> {
+        self.reconcile_with(parent, &mut super::checks::Batch::inline())
+    }
+    pub fn reconcile_with(
+        &self,
+        parent: u64,
+        checks: &mut super::checks::Batch,
+    ) -> Result<(u64, Vec<Skipped>)> {
         let mut notices = Vec::new();
         let mut notice = |name: &str, reason: SkipReason| {
             if notices.len() < 32 {
@@ -371,7 +385,7 @@ impl Catalog {
                     continue;
                 }
                 let observed = match paths::inspect(&dir, &name) {
-                    Ok(Some(stamp)) => self.observe_slot(parent, &dir, &name, &stamp),
+                    Ok(Some(stamp)) => self.observe_slot(parent, &dir, &name, &stamp, checks),
                     Ok(None) => {
                         self.skip(parent, &name, &mut seen)?;
                         notice(&name, SkipReason::Unsupported);
@@ -403,7 +417,9 @@ impl Catalog {
                 .query_map([parent], |r| r.get::<_, u64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
-                if seen.contains(&id) {
+                // An external rename may be awaiting an unlocked byte
+                // comparison. Do not report its old name as a deletion.
+                if seen.contains(&id) || checks.verifying(id) {
                     continue;
                 }
                 let old = self.item(id)?;
@@ -440,8 +456,12 @@ impl Catalog {
         Ok(skipped)
     }
 
+    #[cfg(test)]
     pub fn scan_children(&self, parent: u64) -> Result<Vec<u64>> {
         self.scan(parent)?;
+        self.indexed_folders(parent)
+    }
+    pub fn indexed_folders(&self, parent: u64) -> Result<Vec<u64>> {
         let mut stmt=self.db.prepare_cached("SELECT id FROM items WHERE parent=? AND folder AND deleted IS NULL AND NOT unsupported")?;
         Ok(stmt
             .query_map([parent], |r| r.get(0))?
