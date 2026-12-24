@@ -139,7 +139,13 @@ async fn publish(
         authorize_upload(&state, tx, &caller, &sc, now)
             .map_err(|error| Failure { index: 0, error })?;
         prefetch_intents(tx, &plan)?;
-        crate::domain::manifests::prefetch_stage(tx, &sc, plan.iter().map(|item| &item.id), now)?;
+        crate::domain::manifests::prefetch_stage(
+            tx,
+            &sc,
+            plan.iter().map(|item| &item.id),
+            now,
+            [],
+        )?;
         for (index, item) in plan.iter().enumerate() {
             item.stage(tx, &sc, now)
                 .map_err(|error| Failure { index, error })?;

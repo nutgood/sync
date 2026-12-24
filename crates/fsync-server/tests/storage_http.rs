@@ -258,11 +258,30 @@ async fn batched_upload_retains_only_the_successful_prefix() {
     assert_eq!(blobs.len(key(b)).await.unwrap(), Some(3));
     assert_eq!(blobs.len(key(c)).await.unwrap(), None);
 
+    // Both failed entries remain discoverable even after a failed put
+    // or an immediate cleanup. The staged prefix is no longer queued.
+    let pending = |id| {
+        r(&h, move |tx| {
+            Ok(tables::blob_delete::T.exists(tx, &tables::blob_delete::key(&id))?)
+        })
+    };
+    assert!(!pending(a).await);
+    assert!(pending(b).await);
+    assert!(pending(c).await);
     blobs.delete(key(b)).await.unwrap();
     let retry = upload(&h, &s, &space, &[&first, &bad, &first, &last]).await;
     assert!(retry.get("failed").is_none());
     assert_eq!(used(&h, &s).await, 600);
     assert_eq!(h.srv.blob_count().await, 3);
+    assert!(!pending(b).await);
+    assert!(!pending(c).await);
+    assert_eq!(
+        fsync_server::workers::storage::run_blob_deletes(h.srv.server().state())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(blobs.len(key(c)).await.unwrap(), Some(300));
 }
 
 /// spec 5.2 / 10.1: the server recomputes every chunk id; a mismatch is `bad_chunk_id`

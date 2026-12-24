@@ -2,6 +2,8 @@
 //! already authenticated chunks, then publish their ownership together.
 //! The existing stripe locks fence the entire write, commit and cleanup.
 use super::*;
+use crate::domain::manifests;
+use crate::store::{Table, tables::blob_delete};
 use fsync_proto::ErrorCode;
 
 async fn publish(
@@ -9,6 +11,7 @@ async fn publish(
     principal: &Principal,
     ctx: &StageCtx,
     items: &[Verified],
+    finish: bool,
 ) -> ApiResult<()> {
     let state = st.clone();
     let caller = principal.clone();
@@ -19,14 +22,25 @@ async fn publish(
         // Check authorization again after the file I/O, in the same snapshot
         // as the reservation and every charge (TOCTOU-1).
         objects::authorize_upload(&state, tx, &caller, &ctx, now)?;
-        crate::domain::manifests::prefetch_stage(
+        let intents = items
+            .iter()
+            .filter(|v| v.at.is_some())
+            .map(|v| (Table::BlobDelete, blob_delete::key(&v.chunk_id)));
+        manifests::prefetch_stage(
             tx,
             &ctx,
             items.iter().map(|item| &item.chunk_id),
             now,
+            intents,
         )?;
         for item in &items {
-            crate::domain::manifests::stage_stored(tx, &ctx, &item.chunk_id, item.len, now, None)?;
+            manifests::stage_stored(tx, &ctx, &item.chunk_id, item.len, now, None)?;
+            if item.at.is_some() {
+                blob_delete::T.delete(tx, &blob_delete::key(&item.chunk_id))?;
+            }
+        }
+        if finish {
+            finish_upload_reservation(tx, &ctx.reservation_id, &ctx.space_id, &ctx.writer)?;
         }
         Ok(())
     })
@@ -41,7 +55,10 @@ async fn clean_unpublished(st: &AppState, rest: &[Verified]) -> ApiResult<()> {
         .filter(|v| v.at.is_some())
         .map(|v| v.chunk_id)
         .collect::<Vec<_>>();
-    let referenced = crate::domain::manifests::fence_file_deletion(st, &ids).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let referenced = manifests::fence_file_deletion(st, &ids).await?;
     for (id, keep) in ids.into_iter().zip(referenced) {
         if !keep {
             st.blobs.delete(BlobKey(id)).await?;
@@ -67,6 +84,21 @@ pub(super) async fn store(
             .map_err(|_| ApiError::unavailable())?;
         let ids = items.iter().map(|v| v.chunk_id).collect::<Vec<_>>();
         let _guards = st.chunk_locks.lock_many(&ids).await;
+        // A crash after rename can leave a file with no ownership record.
+        // Commit one batch of cleanup records before the first put. The
+        // worker waits for the same stripes and rechecks ownership. A
+        // successful publication clears these records atomically.
+        let installs = items
+            .iter()
+            .filter(|v| v.at.is_some())
+            .map(|v| v.chunk_id)
+            .collect::<Vec<_>>();
+        if !installs.is_empty() {
+            run_write(st.meta.clone(), move |tx| {
+                manifests::queue_file_cleanup(tx, &installs)
+            })
+            .await?;
+        }
         let mut writes = Vec::with_capacity(items.len());
         for v in items {
             // Read the whole bounded group before starting any file writes.
@@ -94,14 +126,18 @@ pub(super) async fn store(
         let count = failure.as_ref().map_or(items.len(), |f| f.0);
         if count != 0 {
             let ready = &items[..count];
-            match publish(st, caller, ctx, ready).await {
+            let finish = count == rest.len();
+            match publish(st, caller, ctx, ready, finish).await {
                 Ok(()) => staged.extend(ready.iter().map(|v| ChunkId(v.chunk_id))),
                 // Recover the successful prefix only when the failed batch was
                 // rolled back with a deterministic reservation error. Never
                 // retry an uncertain commit.
                 Err(e) if count > 1 && e.code() == &ErrorCode::ReservationExceeded => {
                     for (i, v) in ready.iter().enumerate() {
-                        if let Err(e) = publish(st, caller, ctx, std::slice::from_ref(v)).await {
+                        let last = finish && i + 1 == ready.len();
+                        if let Err(e) =
+                            publish(st, caller, ctx, std::slice::from_ref(v), last).await
+                        {
                             failure = Some((i, e));
                             break;
                         }

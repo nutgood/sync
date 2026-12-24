@@ -23,6 +23,90 @@ async fn blob_len(h: &H, c: [u8; 32]) -> Option<u64> {
     h.srv.server().state().blobs.len(BlobKey(c)).await.unwrap()
 }
 
+/// Simulate losing the outcome of an install after the rename. Even
+/// without returning a successful put, the file must remain discoverable
+/// by the worker.
+#[tokio::test]
+async fn incomplete_installs_are_recovered_without_a_volume_scan() {
+    use bytes::Bytes;
+    use fsync_server::{
+        BlobError, BlobStore, blob::BoxFut, testing::TestServer, workers::storage::run_blob_deletes,
+    };
+    use std::sync::Arc;
+    use tables::blob_delete;
+    use tokio::sync::Notify;
+    use tokio::time::{Duration, timeout};
+
+    #[derive(Default)]
+    struct Gate {
+        started: Notify,
+        proceed: Notify,
+    }
+    struct Interrupted {
+        inner: Arc<dyn BlobStore>,
+        gate: Arc<Gate>,
+    }
+    impl BlobStore for Interrupted {
+        fn put(&self, k: BlobKey, b: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
+            Box::pin(async move {
+                self.gate.started.notify_one();
+                self.gate.proceed.notified().await;
+                self.inner.put(k, b).await?;
+                Err(BlobError::Unavailable("after install"))
+            })
+        }
+        fn delete(&self, k: BlobKey) -> BoxFut<'_, Result<(), BlobError>> {
+            self.inner.delete(k)
+        }
+        fn len(&self, k: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+            self.inner.len(k)
+        }
+        fn get_range(&self, k: BlobKey, o: u64, n: u64) -> BoxFut<'_, Result<Bytes, BlobError>> {
+            self.inner.get_range(k, o, n)
+        }
+    }
+    let gate = Arc::new(Gate::default());
+    let srv = TestServer::with_blob_layer(Default::default(), |inner| {
+        Arc::new(Interrupted {
+            inner,
+            gate: gate.clone(),
+        })
+    })
+    .await
+    .unwrap();
+    let h = H {
+        srv,
+        http: reqwest::Client::new(),
+    };
+    let (_, s, space) = owner_setup(&h).await;
+    let (data, id) = chunk(5, 100);
+    let pending = || {
+        r(&h, move |tx| {
+            Ok(blob_delete::T.exists(tx, &blob_delete::key(&id))?)
+        })
+    };
+    let rid = reserve(&h, &s, &space, 100).await;
+    let put = put_raw(&h, &s, &space, &rid, upload_body(&[&data]));
+    let (reply, ()) = tokio::join!(put, async {
+        timeout(Duration::from_secs(5), gate.started.notified())
+            .await
+            .unwrap();
+        assert!(
+            pending().await,
+            "install started before its cleanup record committed"
+        );
+        assert_eq!(blob_len(&h, id).await, None);
+        gate.proceed.notify_one();
+    });
+    assert_eq!(reply.status, 503);
+    assert_eq!(used(&h, &s).await, 0);
+    assert_eq!(blob_len(&h, id).await, Some(100));
+    assert!(pending().await);
+    assert_eq!(run_blob_deletes(h.srv.server().state()).await.unwrap(), 1);
+    assert!(!pending().await);
+    assert_eq!(blob_len(&h, id).await, None);
+}
+
 /// Review finding 1 (S-10.6.3 step 5, S-12.2): when the staging transaction fails after
 /// the blob was written (here: a concurrent PUT used the reservation up), the file is
 /// deleted again; no file outlives its metadata, nothing is charged.

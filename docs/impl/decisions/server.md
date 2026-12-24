@@ -433,7 +433,7 @@ Storage and accounting
 | 49 | `space_manifest` | Counter | S, M | retained references in S (10.6 `(space,"manifest",id)`) |
 | 50 | `manifest_space` | Map | O, M, S | `{}` spaces where M is referenced or was registered |
 | 51 | `manifest_drop` | Map | O, M | `{enqueued_ms: Ms, next_index: u32}` GC work queue |
-| 52 | `blob_delete` | Map | C | `{}` physical deletes pending |
+| 52 | `blob_delete` | Map | C | `{}` file installs in progress and physical deletes pending |
 | 53 | `reservation` | Map | reservation_id:str | `ReservationRow` |
 | 54 | `reservation_expiry` | Map | expires_ms:ms, reservation_id:str | `{}` |
 | 55 | `ns_used` | Counter | O, ns:str | bytes used by O in namespace (chunks + log + keyring) |
@@ -2058,9 +2058,10 @@ namespace cap.
    delete temp files and return the failure's code with nothing staged.
 4. At end of body, verify the request MAC (S-7.3 step 4) using the streamed body hash;
    failure → delete temp files, `unauthorized`.
-5. For each verified chunk in order: `BlobStore::put(chunk_id, bytes)` then the staging
-   txn S-9.4.3 (under the stripe lock). A txn failure (e.g. reservation expired meanwhile)
-   becomes the stopping failure.
+5. For file storage, lock each bounded group's stripes and commit cleanup records
+   for the distinct files about to be installed. Run `BlobStore::put` for the group,
+   then stage the successful prefix in request order (S-9.4.3). Remove the matching
+   cleanup records in that transaction. The first failed put or stage ends the prefix.
 6. Response: if at least one chunk staged or no failure: 200 `UploadResponse{staged,
    failed?}`; if nothing staged and a failure occurred: the failure as a Problem with its
    status (API "as the call's status when nothing was staged").
@@ -2330,8 +2331,11 @@ One txn, under the stripe lock: delete `owner_chunk[O,C]`,
 uncharge if it was counted; `blob[C].owners -= 1`; at 0 delete `blob[C]` and insert
 `blob_delete[C]`; kick BlobDeletes.
 
-Order of grace: a chunk is physically deleted only via `blob_delete`, which is only
-inserted when no owner row remains; owner rows of referenced chunks are never deleted.
+A file can also have a `blob_delete` entry during an upload. It is eligible for
+deletion only when `blob[C]` is absent under the stripe and metadata locks. Before
+unlinking, rewrite the entry and await its durable commit. Keep the stripe until
+the filesystem operation finishes and cleanup is acknowledged. Referenced chunks
+retain their owner rows.
 
 ---
 
@@ -3429,10 +3433,11 @@ Supersedes the parts of server-storage-1 it contradicts.
   is still maintained (total of all reservations).
 - **Blob orphans (S-10.6.3 step 5).** Step 5 runs in a detached task (a client
   disconnect cannot stop it between a `BlobStore::put` and its staging transaction).
-  When staging fails after the put, the file is deleted again under the stripe lock
-  unless `blob[C]` exists. A process crash between put and staging can still leave a
-  file without metadata; the daily reconcile of spec 11.2 step 6 (not in M1) would catch
-  it.
+  Before any file put, write `blob_delete[C]` under the stripe lock. The staging
+  transaction clears it together with publication. If staging fails, try immediate
+  cleanup of unowned files. After a crash or an ambiguous result, the worker can
+  find the outstanding records without scanning the volume. It rechecks ownership
+  under the same locks, including after retries that reclaim the file.
 
 ## Implementation note server-review-1 (final review: authorization, DoS bounds, interop)
 

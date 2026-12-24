@@ -290,6 +290,22 @@ fn drop_in_progress() -> ApiError {
 // Staging (S-9.4.3)
 // ---------------------------------------------------------------------------------------
 
+/// A cleanup record is also the crash journal for a file being installed.
+/// The caller holds the chunk stripes until publication or cleanup finishes.
+pub(crate) fn queue_file_cleanup(
+    tx: &mut (impl WriteTx + ?Sized),
+    ids: &[[u8; 32]],
+) -> Result<(), StoreError> {
+    let keys = ids
+        .iter()
+        .map(|id| (Table::BlobDelete, tables::blob_delete::key(id)));
+    tx.prepare_writes(&mut keys.clone())?;
+    for (_, key) in keys {
+        tables::blob_delete::T.put(tx, &key, &Empty {})?;
+    }
+    Ok(())
+}
+
 /// Check file ownership before unlinking. Hold all affected chunk stripes
 /// through this check and the unlink. A timed-out PostgreSQL COMMIT can
 /// still be waiting for a standby after the client returned its stripe.
@@ -315,13 +331,10 @@ pub(crate) async fn fence_file_deletion(
             let keep = tables::blob::T.exists(tx, &tables::blob::key(id))?;
             retained.push(keep);
             if !keep {
-                intents.push((Table::BlobDelete, tables::blob_delete::key(id)));
+                intents.push(*id);
             }
         }
-        tx.prepare_writes(&mut intents.iter().cloned())?;
-        for (_, key) in intents {
-            tables::blob_delete::T.put(tx, &key, &Empty {})?;
-        }
+        queue_file_cleanup(tx, &intents)?;
         Ok(retained)
     })
     .await
@@ -345,7 +358,7 @@ pub fn stage_chunk(
     size: u64,
     now: Ms,
 ) -> Result<bool, ApiError> {
-    prefetch_stage(tx, ctx, std::iter::once(chunk), now)?;
+    prefetch_stage(tx, ctx, std::iter::once(chunk), now, [])?;
     stage_stored(tx, ctx, chunk, size, now, None)
 }
 
@@ -356,6 +369,7 @@ pub(crate) fn prefetch_stage<'a>(
     ctx: &StageCtx,
     chunks: impl Iterator<Item = &'a [u8; 32]>,
     now: Ms,
+    extra_writes: impl IntoIterator<Item = (Table, Vec<u8>)>,
 ) -> Result<(), StoreError> {
     let rk = tables::reservation::key(&ctx.reservation_id);
     let Some(r) = tables::reservation::T.get(tx, &rk)? else {
@@ -388,7 +402,7 @@ pub(crate) fn prefetch_stage<'a>(
             ),
         ]
     });
-    tx.prefetch_for_update(&mut counters.chain(rows))
+    tx.prefetch_for_update(&mut counters.chain(rows).chain(extra_writes))
 }
 
 /// An object key is provided only when publishing a new remote allocation.

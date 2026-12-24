@@ -374,7 +374,12 @@ async fn store_and_stage(
     let mut finished = false;
     let failure = async {
         if !st.blobs.shared() {
-            return files::store(&st, &mut spool, &verified, &sctx, &principal, &mut staged).await;
+            let failed =
+                files::store(&st, &mut spool, &verified, &sctx, &principal, &mut staged).await?;
+            // As for shared storage, only a successful last page finished
+            // the reservation atomically. Empty uploads still need release.
+            finished = !verified.is_empty() && failed.is_none();
+            return Ok::<_, ApiError>(failed);
         }
 
         let mut rest = verified.as_slice();
