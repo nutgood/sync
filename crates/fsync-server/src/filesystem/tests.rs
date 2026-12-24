@@ -1501,6 +1501,52 @@ fn native_nfs_round_trip() {
         );
     }
     denied_unlink_does_not_wedge(&db, &dir, true);
+    if let Some(foreign) = std::env::var_os("FSYNC_TEST_NATIVE_FOREIGN") {
+        use std::os::unix::fs::MetadataExt;
+        let path = dir.join("outside");
+        fs::rename(foreign, &path).unwrap();
+        let md = path.metadata().unwrap();
+        assert_ne!(md.uid(), dir.metadata().unwrap().uid());
+        assert_eq!(md.mode() & 0o777, 0o644);
+        db.scan(0).unwrap();
+        let original = db.named(0, "outside").unwrap().unwrap().entry;
+        let gone = db.delete(original.target()).unwrap();
+        let raw = db.item(gone.node).unwrap().trash.unwrap();
+        // On a client with protected hardlinks a direct portable move
+        // fails. The default refuses to silently change the file owner.
+        let private = nas.path().join("state/trash").join(&raw);
+        let probe = dir.join("link-probe");
+        match fs::hard_link(&private, &probe) {
+            Ok(()) => fs::remove_file(&probe).unwrap(),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+        }
+        match db.restore(gone.target(), None, None, None) {
+            Ok(entry) => {
+                assert_eq!(path.metadata().unwrap().uid(), md.uid());
+                db.delete(entry.target()).unwrap();
+            }
+            Err(Fault::Bad(_)) => {
+                assert!(!path.exists());
+                assert!(private.exists());
+            }
+            Err(e) => panic!("unexpected restore result: {e:?}"),
+        }
+        drop(db);
+        let cfg = format!("{cfg}preserve_owner=false\n");
+        let db = open(d, &cfg, ManualClock::new(121_000)).unwrap();
+        db.recover().unwrap();
+        let gone = db.item(gone.node).unwrap().entry;
+        let restored = db.restore(gone.target(), None, None, None).unwrap();
+        assert_eq!(content(&db, &restored), "outside");
+        let after = path.metadata().unwrap();
+        assert_eq!(after.gid(), md.gid());
+        assert_eq!(after.mode() & 0o777, 0o644);
+        eprintln!(
+            "Read-only external UID {} restored as UID {}",
+            md.uid(),
+            after.uid()
+        );
+    }
 }
 
 #[test]

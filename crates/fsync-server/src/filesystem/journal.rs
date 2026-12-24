@@ -131,6 +131,9 @@ impl Intent {
         if let Some(entry) = self.resolve(db)? {
             return Ok(entry);
         }
+        // Nothing committed. A restore may have a permitted copy path
+        // after the server refused a portable hard link.
+        db.ticket.set(self.ticket.take());
         result?;
         Err(Fault::Conflict)
     }

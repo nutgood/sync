@@ -274,7 +274,7 @@ impl Catalog {
                 }
                 let mut intent = Intent::new(
                     Place::Trash(key.clone()),
-                    Place::Live(parent, name),
+                    Place::Live(parent, name.clone()),
                     stamp,
                     Some(target),
                 );
@@ -299,7 +299,12 @@ impl Catalog {
                         Err(e) => return Err(e),
                     }
                 }
-                return intent.commit(self);
+                return match intent.commit(self) {
+                    Err(e) if item.entry.kind == Kind::File && e.cannot_link() => {
+                        self.restore_copy(target, key, parent, name)
+                    }
+                    other => other,
+                };
             }
         }
 
@@ -336,6 +341,52 @@ impl Catalog {
             return Err(err);
         }
         self.publish(key, parent, name, Some(target), false)
+    }
+
+    // On mounts without rename-over-absent the fallback uses a hard link.
+    // Linux may forbid linking a readable file owned by a different UID.
+    // Keep the original in private Trash until a verified, permission-
+    // preserving copy is fully published and the index commit succeeds.
+    fn restore_copy(
+        &self,
+        target: Target,
+        trash: &str,
+        parent: u64,
+        name: String,
+    ) -> Result<Entry> {
+        let prior = self.matching(target)?;
+        let dir = self.destination(parent, &name)?;
+        let stamp = paths::current(&self.dirs.trash, trash)?.ok_or(Fault::Missing)?;
+        if prior.trash.as_deref() != Some(trash) || !prior.stamp.matches_identity(&stamp) {
+            return Err(Fault::Conflict);
+        }
+        let source = paths::regular(&self.dirs.trash, trash, &stamp)?;
+        self.require_free(stamp.size)?;
+        let key = self.allocate("work")?;
+        let file = paths::exclusive(&self.dirs.work, &key)?;
+        paths::copy_exact(&source, &file, stamp.size)?;
+        file.set_modified(source.metadata()?.modified()?)?;
+        super::attributes::inherit(&self.info, &file, &dir, Some(&source))?;
+        if Stamp::require(&source)? != stamp {
+            return Err(Fault::Conflict);
+        }
+        let mut intent = Intent::new(
+            Place::Work(key.clone()),
+            Place::Live(parent, name),
+            Stamp::require(&file)?,
+            Some(target),
+        );
+        drop(file);
+        self.dirs.work.sync_all()?;
+        if self.info.history == History::Full {
+            intent.object = Some(self.backup(&source, &stamp)?);
+        }
+        intent.protected = Some(ProtectedTrash {
+            stamp,
+            snapshot: None,
+            new_version: false,
+        });
+        intent.commit(self)
     }
 
     fn protect_trash(&self, item: &Item, key: &str, new_size: u64) -> Result<ProtectedTrash> {

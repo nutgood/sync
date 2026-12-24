@@ -22,6 +22,9 @@ pub(super) enum Fault {
 }
 
 impl Fault {
+    pub(super) fn cannot_link(&self) -> bool {
+        matches!(self,Self::Io(e) if matches!(e.kind(),std::io::ErrorKind::PermissionDenied|std::io::ErrorKind::Unsupported))
+    }
     pub(super) fn permission(&self) -> bool {
         use std::io::ErrorKind;
         matches!(self,Self::Io(e) if matches!(e.kind(),ErrorKind::PermissionDenied|ErrorKind::ReadOnlyFilesystem))
