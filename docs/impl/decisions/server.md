@@ -216,7 +216,9 @@ worker scheduling ticks) use `tokio::time`. `DAY = 86_400_000 ms`.
   returns `(T, Vec<Effect>)`; effects (event publication, notifications, mail, blob file
   deletes, connection kills, worker kicks) run after commit, in order. Because closures may
   be retried (S-3.3), they MUST be free of side effects outside `tx`.
-- **Chunk stripe locks.** 256 `tokio::sync::Mutex<()>` indexed by `chunk_id[0]`. Held across
+- **Chunk stripe locks.** File stores allocate 16,384 `tokio::sync::Mutex<()>` locks on
+  first use, indexed by the low 14 bits of the first two bytes in little-endian order.
+  Acquire distinct stripes in ascending order. Hold them across
   "blob file write + transaction" on upload and "transaction + file delete" in GC (S-12.2),
   so a delete can never remove a file a concurrent upload just re-created.
 

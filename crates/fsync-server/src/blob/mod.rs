@@ -80,14 +80,15 @@ pub trait BulkDelete: Send + Sync {
     fn delete_many(&self, keys: Vec<BlobKey>) -> BoxFut<'_, Vec<BlobKey>>;
 }
 
-/// Number of chunk stripe locks (S-2.3).
-pub const STRIPES: usize = 256;
+/// Two 12-chunk uploads with independent uniform IDs have about a 43%
+/// chance of sharing a lock with 256 stripes. 14 bits keep that below
+/// 1% at a fixed memory cost.
+pub const STRIPES: usize = 1 << 14;
 
-/// 256 async mutexes indexed by `chunk_id[0]` (server.md S-2.3). Held across "blob file
-/// write + transaction" on upload and "transaction + file delete" in GC, so a delete can
-/// never remove a file that a concurrent upload just re-created.
+/// Local file locks (server.md S-2.3). Held across upload and publication
+/// or deletion and acknowledgement so cleanup cannot race a replacement.
 pub struct ChunkLocks {
-    stripes: Box<[Mutex<()>]>,
+    stripes: std::sync::OnceLock<Box<[Mutex<()>]>>,
 }
 
 impl Default for ChunkLocks {
@@ -99,18 +100,24 @@ impl Default for ChunkLocks {
 impl ChunkLocks {
     pub fn new() -> Self {
         ChunkLocks {
-            stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+            stripes: std::sync::OnceLock::new(),
         }
+    }
+
+    fn stripes(&self) -> &[Mutex<()>] {
+        // Shared object storage never needs the local lock array.
+        self.stripes
+            .get_or_init(|| (0..STRIPES).map(|_| Mutex::new(())).collect())
     }
 
     /// Stripe index of a chunk.
     pub fn stripe(chunk_id: &[u8; 32]) -> usize {
-        usize::from(chunk_id[0])
+        usize::from(u16::from_le_bytes([chunk_id[0], chunk_id[1]])) % STRIPES
     }
 
     /// Locks the stripe of `chunk_id`.
     pub async fn lock(&self, chunk_id: &[u8; 32]) -> MutexGuard<'_, ()> {
-        self.stripes[Self::stripe(chunk_id)].lock().await
+        self.stripes()[Self::stripe(chunk_id)].lock().await
     }
 
     /// Locks the stripes of several chunks in ascending stripe order (deadlock-free);
@@ -121,7 +128,7 @@ impl ChunkLocks {
         idx.dedup();
         let mut guards = Vec::with_capacity(idx.len());
         for i in idx {
-            guards.push(self.stripes[i].lock().await);
+            guards.push(self.stripes()[i].lock().await);
         }
         guards
     }
@@ -133,18 +140,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// server.md S-2.3: one stripe per first byte; the same stripe excludes, different
-    /// stripes do not.
+    /// Distinct prefixes can progress independently even with the same first byte.
     #[tokio::test]
-    async fn stripe_locks_exclude_per_first_byte() {
+    async fn stripe_locks_exclude_only_matching_stripes() {
         let locks = Arc::new(ChunkLocks::new());
         let mut a = [0u8; 32];
         a[0] = 7;
         let mut b = [9u8; 32];
         b[0] = 7;
-        let mut c = [0u8; 32];
-        c[0] = 8;
+        b[1] = 64;
+        let mut c = a;
+        c[1] = 1;
         assert_eq!(ChunkLocks::stripe(&a), 7);
+        assert_eq!(ChunkLocks::stripe(&b), ChunkLocks::stripe(&a));
+        assert_ne!(ChunkLocks::stripe(&c), ChunkLocks::stripe(&a));
         let g = locks.lock(&a).await;
         // Different stripe: immediately available.
         let _gc = tokio::time::timeout(Duration::from_millis(100), locks.lock(&c))
@@ -168,7 +177,7 @@ mod tests {
     async fn lock_many_dedups_and_orders() {
         let locks = ChunkLocks::new();
         let mut ids = vec![[3u8; 32], [1u8; 32], [3u8; 32]];
-        ids[2][1] = 5;
+        ids[2][2] = 5;
         let g = locks.lock_many(&ids).await;
         assert_eq!(g.len(), 2);
     }
