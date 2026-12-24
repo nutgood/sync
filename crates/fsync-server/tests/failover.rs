@@ -1,6 +1,6 @@
-//! External orchestration lives in scripts/test-postgres-failover.py. Only
-//! that script touches Docker. The test clients retain every acknowledged
-//! batch in memory independently of PostgreSQL and verify it on a fresh API.
+//! Orchestrated by scripts/test-{postgres,foundationdb}-failover.py on
+//! isolated databases. Clients retain every acknowledged batch in memory
+//! independently of the tested store and verify it on a fresh API.
 
 mod common;
 #[path = "failover/files.rs"]
@@ -38,9 +38,11 @@ fn options() -> TestOptions {
     cfg.rate_limit.per_account_burst = 10_000;
     cfg.rate_limit.per_ip_rps = 20_000;
     cfg.rate_limit.per_ip_burst = 20_000;
-    cfg.database.partitions = std::env::var("FSYNC_TEST_DATABASE_PARTITIONS")
-        .ok()
-        .map(|v| v.parse().unwrap());
+    if cfg.database.enabled() {
+        cfg.database.partitions = std::env::var("FSYNC_TEST_DATABASE_PARTITIONS")
+            .ok()
+            .map(|v| v.parse().unwrap());
+    }
     opts
 }
 
@@ -148,9 +150,9 @@ impl History {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "use scripts/test-postgres-failover.py with disposable storage"]
+#[ignore = "use scripts/test-{postgres,foundationdb}-failover.py with disposable storage"]
 async fn promotion_preserves_acknowledged_writes() {
-    timeout(Duration::from_secs(120), drill())
+    timeout(Duration::from_secs(180), drill())
         .await
         .expect("promotion test timed out");
 }
@@ -208,14 +210,39 @@ async fn drill() {
         sleep(Duration::from_millis(10)).await;
     }
     std::fs::write(&ready, b"ready").unwrap();
+    let mut offline_after_log_loss = [false; 2];
+    if std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE").is_some() {
+        // Keep writing across one transaction-log process loss first.
+        // Only the second stage takes the entire database offline.
+        while !root.join("lost-one").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let start = state.acks.load(SeqCst);
+        let mut continued = false;
+        while !root.join("stopping").exists() {
+            for (n, h) in peers.iter().enumerate() {
+                offline_after_log_loss[n] |= !h.srv.server().state().serving();
+            }
+            let count = state.acks.load(SeqCst);
+            if !continued && count >= start + 100 {
+                std::fs::write(root.join("continued"), count.to_string()).unwrap();
+                continued = true;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
     let mut disconnected = [false; 2];
     let mut before = 0;
     let mut first_disconnect = None;
+    let mut moved_at = None;
     let mut at_promotion = [None; 2];
     let mut early = [0usize; 2];
     loop {
         let mut all = true;
         let moved = promoted.exists();
+        if moved {
+            moved_at.get_or_insert_with(Instant::now);
+        }
         for (n, h) in peers.iter().enumerate() {
             let serving = h.srv.server().state().serving();
             if moved && !disconnected[n] {
@@ -237,6 +264,7 @@ async fn drill() {
     }
     // Re-open storage and the paired prefix while both APIs are writing.
     let return_time = first_disconnect.unwrap().elapsed();
+    let since_move = moved_at.unwrap().elapsed();
     let opening = Instant::now();
     let new = H::start_with(options()).await;
     wait_for_api(&new).await;
@@ -271,9 +299,14 @@ async fn drill() {
     let unfenced = early.iter().sum::<usize>();
     let result = json!({"acks_before_readmission":unfenced, "before_readmission_by_api":early,"clients":WRITERS, "acknowledged":after, "before_disconnect":before,
         "both_readmitted_ms":return_time.as_millis(),"new_replica_ms":opening.as_millis(),
+        "after_restart_signal_ms":since_move.as_millis(), "offline_after_log_loss":offline_after_log_loss,
         "verified":histories.iter().map(|h|h.entries.len()).sum::<usize>(),
         "retries_by_status":statuses,"longest_ack_gap_ms":longest.as_millis(),
         "files_checked":WRITERS*2,"api_replicas":3,"worker_leaders":1});
+    assert_eq!(
+        histories.iter().map(|h| h.entries.len()).sum::<usize>(),
+        after
+    );
     println!("{result}");
     std::fs::write(root.join("result.json"), result.to_string()).unwrap();
     assert!(
@@ -284,4 +317,57 @@ async fn drill() {
         unfenced, 0,
         "writes on the new primary before the corresponding API rejoined"
     );
+}
+
+/// Keep credentials and expected bytes only in these clients. The external
+/// controller receives a quiesced database and a matching object prefix.
+#[cfg(feature = "foundationdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "use scripts/test-foundationdb-failover.py"]
+async fn restore_foundationdb_and_objects() {
+    let root = PathBuf::from(std::env::var_os("FSYNC_TEST_FAILOVER_DIR").unwrap());
+    let mut opts = options();
+    opts.start_workers = false;
+    let original = H::start_with(opts.clone()).await;
+    let mut users = Vec::new();
+    for _ in 0..4 {
+        let mut user = User::create(&original).await;
+        user.upload(&original, 524_288, 5).await;
+        user.read(&original).await;
+        user.download(&original).await;
+        users.push(user);
+    }
+    original.srv.shutdown().await;
+    std::fs::write(root.join("quiesced"), b"ready").unwrap();
+    timeout(Duration::from_secs(360), async {
+        while !root.join("restored").exists() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("restore controller timed out");
+    let cfg = opts.config.as_mut().unwrap();
+    cfg.foundationdb.cluster_file =
+        Some(std::env::var_os("FSYNC_TEST_FDB_RESTORE").unwrap().into());
+    let prefix = &mut cfg.s3.as_mut().unwrap().prefix;
+    *prefix = std::env::var("FSYNC_TEST_S3_RESTORE_PREFIX").unwrap();
+    let reopened = H::start_with(opts.clone()).await;
+    let second = H::start_with(opts).await;
+    for mut user in users {
+        user.read(&reopened).await;
+        user.download(&second).await;
+        user.append(&second).await;
+        user.read(&reopened).await;
+        user.upload(&reopened, 262_144, 2).await;
+        user.download(&second).await;
+    }
+    std::fs::write(
+        root.join("restore.json"),
+        json!({
+            "restored_users":4, "restored_files":4, "new_files":4,
+            "verified_payload_bytes":4 * (524_288 * 5 + 262_144 * 2),
+        })
+        .to_string(),
+    )
+    .unwrap();
 }
