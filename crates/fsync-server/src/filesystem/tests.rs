@@ -31,7 +31,8 @@ fn require_real_nonoverlapping_mounts_and_explicit_accounts() {
     let d = t.path();
     let load = |s: &str| {
         fs::write(d.join("spaces.toml"), s).unwrap();
-        Settings::load(&d.join("spaces.toml"), &d.join("data"))
+        let settings = Settings::load(&d.join("spaces.toml"), &d.join("data"))?;
+        settings.space[0].verify_paths()
     };
     assert!(load(&good).is_ok());
     symlink(d.join("photos"), d.join("alias")).unwrap();

@@ -41,10 +41,47 @@ pub(crate) struct Service {
     spaces: BTreeMap<String, Mount>,
 }
 
+// Open each NAS on its own blocking worker. Keep the configured ACL
+// discoverable when the media goes away, but never reuse an old directory
+// handle after an unmount, replacement or stale NFS handle.
+struct Slot {
+    index: std::path::PathBuf,
+    info: Arc<Mapping>,
+    clock: Arc<dyn Clock>,
+    current: Option<Catalog>,
+}
+impl Slot {
+    fn get(&mut self) -> Result<&Catalog> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|db| db.mounted().is_err())
+        {
+            self.current = None;
+        }
+        if self.current.is_none() {
+            let result = (|| {
+                let mut db = Catalog::open(&self.index, self.info.clone(), self.clock.clone())?;
+                db.start()?;
+                Ok::<_, error::Fault>(db)
+            })();
+            match result {
+                Ok(db) => self.current = Some(db),
+                Err(e) => {
+                    tracing::warn!(space=%self.info.id,error=%e,"filesystem library offline");
+                    return Err(error::Fault::Offline);
+                }
+            }
+        }
+        let db = self.current.as_ref().ok_or(error::Fault::Offline)?;
+        db.recover()?;
+        Ok(db)
+    }
+}
 struct Mount {
     info: Arc<Mapping>,
     acl: Acl,
-    catalog: Arc<Mutex<Catalog>>,
+    catalog: Arc<Mutex<Slot>>,
 }
 
 impl Service {
@@ -62,10 +99,12 @@ impl Service {
             for mapping in settings.space {
                 let info = Arc::new(mapping);
                 let acl = info.access()?;
-                let mut db = Catalog::open(&settings.index_directory, info.clone(), clock.clone())
-                    .map_err(|e| format!("filesystem {}: {e}", info.id))?;
-                db.start()
-                    .map_err(|e| format!("filesystem {}: {e}", info.id))?;
+                let db = Slot {
+                    index: settings.index_directory.clone(),
+                    info: info.clone(),
+                    clock: clock.clone(),
+                    current: None,
+                };
                 spaces.insert(
                     info.id.clone(),
                     Mount {
@@ -120,18 +159,17 @@ impl Mount {
         f: impl FnOnce(&Catalog) -> Result<T> + Send + 'static,
     ) -> ApiResult<T> {
         let queued = Instant::now();
-        let db = self.catalog.clone().lock_owned().await;
+        let mut slot =
+            tokio::time::timeout(Duration::from_secs(5), self.catalog.clone().lock_owned())
+                .await
+                .map_err(|_| ApiError::unavailable().retry_after(2))?;
         if queued.elapsed() >= Duration::from_millis(100) || state.now_ms() >= session.expires_ms {
             crate::auth::session::lookup_session(state, session.token_hash).await?;
         }
-        tokio::task::spawn_blocking(move || {
-            db.mounted()?;
-            db.recover()?;
-            f(&db)
-        })
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(Into::into)
+        tokio::task::spawn_blocking(move || f(slot.get()?))
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(Into::into)
     }
 }
 
@@ -223,7 +261,7 @@ impl Catalog {
 
 /// Scan one folder at a time and give interactive requests priority between
 /// folders. Dropping the last Service releases the private locks.
-async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
+async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
     loop {
         let mut queue = VecDeque::from([ROOT]);
         let mut seen = HashSet::new();
@@ -232,10 +270,9 @@ async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
                 continue;
             }
             let Some(db) = weak.upgrade() else { return };
-            let db = db.lock_owned().await;
+            let mut slot = db.lock_owned().await;
             let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u64>, Vec<u64>)> {
-                db.mounted()?;
-                db.recover()?;
+                let db = slot.get()?;
                 if parent == ROOT {
                     db.expire()?;
                 }
@@ -262,10 +299,9 @@ async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
         }
         loop {
             let Some(db) = weak.upgrade() else { return };
-            let db = db.lock_owned().await;
+            let mut slot = db.lock_owned().await;
             let res = tokio::task::spawn_blocking(move || -> Result<usize> {
-                db.mounted()?;
-                db.recover()?;
+                let db = slot.get()?;
                 db.clean(128)
             })
             .await;
@@ -283,15 +319,11 @@ async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
 }
 
 // The slow path owns only file descriptors, never the catalog lock.
-async fn background_capture(catalog: Arc<Mutex<Catalog>>, node: u64) -> Result<()> {
-    let db = catalog.clone().lock_owned().await;
-    let job = tokio::task::spawn_blocking(move || {
-        db.mounted()?;
-        db.recover()?;
-        db.prepare_capture(node)
-    })
-    .await
-    .map_err(|_| error::Fault::Offline)??;
+async fn background_capture(catalog: Arc<Mutex<Slot>>, node: u64) -> Result<()> {
+    let mut slot = catalog.clone().lock_owned().await;
+    let job = tokio::task::spawn_blocking(move || slot.get()?.prepare_capture(node))
+        .await
+        .map_err(|_| error::Fault::Offline)??;
     if let Some(job) = job {
         let (job, copied) = tokio::task::spawn_blocking(move || {
             let result = job.copy();
@@ -299,8 +331,8 @@ async fn background_capture(catalog: Arc<Mutex<Catalog>>, node: u64) -> Result<(
         })
         .await
         .map_err(|_| error::Fault::Offline)?;
-        let db = catalog.lock_owned().await;
-        tokio::task::spawn_blocking(move || job.finish(&db, copied))
+        let mut slot = catalog.lock_owned().await;
+        tokio::task::spawn_blocking(move || job.finish(slot.get()?, copied))
             .await
             .map_err(|_| error::Fault::Offline)??;
     }

@@ -56,7 +56,7 @@ pub fn router(state: AppState) -> Router {
         .merge(realtime::routes());
     #[cfg(target_os = "linux")]
     {
-        r = r.merge(crate::filesystem::routes());
+        r = r.merge(crate::filesystem::routes(&state));
     }
     if state.cfg.oidc.dev_issuer && state.dev_issuer.is_some() {
         r = r.merge(DevIssuer::routes(state.cfg.oidc.dev_test_endpoints));

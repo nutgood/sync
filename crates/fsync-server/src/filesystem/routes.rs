@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
@@ -16,7 +17,20 @@ use crate::error::{ApiError, ApiResult};
 use crate::http::json;
 use crate::state::AppState;
 
-pub(crate) fn routes() -> Router<AppState> {
+struct Limits {
+    all: Semaphore,
+    by_mount: BTreeMap<String, Semaphore>,
+}
+pub(crate) fn routes(state: &AppState) -> Router<AppState> {
+    let limits = Arc::new(Limits {
+        all: Semaphore::new(32),
+        by_mount: state
+            .filesystem
+            .spaces
+            .keys()
+            .map(|id| (id.clone(), Semaphore::new(8)))
+            .collect(),
+    });
     Router::new()
         .route(
             "/v1/filesystem/{id}/uploads/{upload}/{offset}",
@@ -25,20 +39,24 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/filesystem", get(discover))
         .route("/v1/filesystem/{id}", post(action))
         .route("/v1/filesystem/{id}/read", post(read))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::new(Semaphore::new(32)),
-            bounded,
-        ))
+        .route_layer(middleware::from_fn_with_state(limits, bounded))
 }
 
 async fn bounded(
-    State(limit): State<Arc<Semaphore>>,
+    State(limit): State<Arc<Limits>>,
     req: Request,
     next: Next,
 ) -> ApiResult<Response> {
-    let _permit = limit
-        .try_acquire()
-        .map_err(|_| ApiError::unavailable().retry_after(1))?;
+    let busy = |_| ApiError::unavailable().retry_after(1);
+    let _permits = if let Some(id) = req.uri().path().split('/').nth(3) {
+        let mount = limit.by_mount.get(id).ok_or_else(ApiError::not_found)?;
+        Some((
+            mount.try_acquire().map_err(busy)?,
+            limit.all.try_acquire().map_err(busy)?,
+        ))
+    } else {
+        None
+    };
     let mut res = next.run(req).await;
     res.headers_mut().insert(
         header::CACHE_CONTROL,

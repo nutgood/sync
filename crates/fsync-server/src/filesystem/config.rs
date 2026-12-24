@@ -86,6 +86,15 @@ impl Mapping {
         }
         Ok(allowed)
     }
+    pub fn verify_paths(&self) -> Result<(), String> {
+        absolute(&self.root)?;
+        absolute(&self.state)?;
+        if !self.root.is_dir() {
+            return Err("missing filesystem export".into());
+        }
+        crate::store::check_mount(&self.root, true, self.require_nfs).map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn description(&self, access: Access) -> Space {
         Space {
             id: self.id.clone(),
@@ -97,6 +106,19 @@ impl Mapping {
     }
 }
 
+// Only inspect the configuration and the local index on startup. An absent
+// or unresponsive NAS must not hold up encrypted spaces or other libraries.
+fn configured(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("expected an absolute library path without parent segments".into());
+    }
+    Ok(path.to_owned())
+}
 fn absolute(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || path.parent().is_none() {
         return Err("filesystem paths must be absolute and cannot be /".into());
@@ -182,10 +204,9 @@ impl Settings {
                 return Err(format!("{}: invalid file_mode, dir_mode or gid", m.id));
             }
             m.access()?;
-            let root = absolute(&m.root)?;
-            let state = absolute(&m.state)?;
-            if !root.is_dir()
-                || file.starts_with(&root)
+            let root = configured(&m.root)?;
+            let state = configured(&m.state)?;
+            if file.starts_with(&root)
                 || data.starts_with(&root)
                 || root.starts_with(&data)
                 || file.starts_with(&state)
@@ -197,7 +218,7 @@ impl Settings {
                     m.id
                 ));
             }
-            crate::store::check_mount(&root, true, m.require_nfs).map_err(|e| e.to_string())?;
+
             paths.push(root);
             paths.push(state);
         }

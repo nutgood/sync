@@ -148,3 +148,88 @@ editors=["{editor}"]
     assert_eq!(trash["entries"], json!([]));
     assert!(!dir.join("media/story").exists());
 }
+
+#[tokio::test]
+async fn an_absent_or_swapped_export_is_isolated_and_can_rejoin_without_restart() {
+    let owner = Acct::person("librarian@example.org");
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let good = d.join("available");
+    fs::create_dir(&good).unwrap();
+    fs::write(good.join("index.txt"), "online").unwrap();
+    let config = d.join("spaces.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+index_directory="{p}/index"
+[[space]]
+id="photos"
+name="On this host"
+root="{p}/available"
+state="{p}/local-state"
+owner="{owner}"
+[[space]]
+id="remote"
+name="Remote media"
+root="{p}/media"
+state="{p}/remote-state"
+owner="{owner}"
+"#,
+            p = d.display(),
+            owner = owner.hex()
+        ),
+    )
+    .unwrap();
+    let h = H::start_with(TestOptions {
+        config: Some(Config {
+            filesystem_spaces_file: Some(config),
+            ..Config::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    h.register(&owner).await;
+    let user = h.session(&owner).await;
+    let remote = "/v1/filesystem/remote";
+    let list = json!({"op":"list"});
+    h.sjson(&user, Method::POST, remote, &list)
+        .await
+        .expect(503, "unavailable");
+    assert!(!d.join("media").exists());
+    assert!(!d.join("remote-state").exists());
+    assert_eq!(
+        action(&h, &user, list.clone()).await.ok()["entries"][0]["name"],
+        "index.txt"
+    );
+    assert_eq!(h.sget(&user, "/v1/spaces").await.status, 200);
+    fs::create_dir(d.join("media")).unwrap();
+    fs::write(d.join("media/original"), "from NAS").unwrap();
+    let first = h.sjson(&user, Method::POST, remote, &list).await.ok();
+    assert_eq!(first["entries"][0]["name"], "original");
+    fs::rename(d.join("media"), d.join("disconnected")).unwrap();
+    fs::create_dir(d.join("media")).unwrap();
+    fs::write(d.join("media/wrong"), "from wrong disk").unwrap();
+    h.sjson(&user, Method::POST, remote, &list)
+        .await
+        .expect(503, "unavailable");
+    assert_eq!(
+        action(&h, &user, list.clone()).await.ok()["entries"][0]["name"],
+        "index.txt"
+    );
+    fs::rename(d.join("media"), d.join("other")).unwrap();
+    fs::rename(d.join("disconnected"), d.join("media")).unwrap();
+    let restored = h.sjson(&user, Method::POST, remote, &list).await.ok();
+    assert_eq!(restored["entries"][0]["node"], first["entries"][0]["node"]);
+    assert_eq!(restored["revision"], first["revision"]);
+    let bin = h
+        .sjson(
+            &user,
+            Method::POST,
+            remote,
+            &json!({"op":"list","trash":true}),
+        )
+        .await
+        .ok();
+    assert_eq!(bin["entries"], json!([]));
+}

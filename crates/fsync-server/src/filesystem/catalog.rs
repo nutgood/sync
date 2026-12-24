@@ -70,11 +70,15 @@ impl Item {
 
 impl Catalog {
     pub fn open(index: &Path, info: Arc<Mapping>, clock: Arc<dyn Clock>) -> Result<Self> {
-        config::private(&info.state)
-            .map_err(|_| Fault::Bad("expected private state storage with mode 0700"))?;
+        info.verify_paths().map_err(|_| Fault::Offline)?;
         let db_path = index.join(format!("{}.sqlite3", info.id));
         let guard = paths::lock(&index.join(format!("{}.lock", info.id)))?;
         let known = db_path.try_exists()?;
+        if known && !info.state.is_dir() {
+            return Err(Fault::Offline);
+        }
+        config::private(&info.state)
+            .map_err(|_| Fault::Bad("expected private state storage with mode 0700"))?;
         if !known && fs::read_dir(&info.state)?.next().is_some() {
             return Err(Fault::State(
                 "expected an empty private directory for a new index",

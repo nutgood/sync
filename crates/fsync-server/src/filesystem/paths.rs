@@ -227,8 +227,13 @@ impl Dirs {
     pub fn check(&self, export: &Path, state: &Path) -> Result<()> {
         for (handle, path) in [(&self.root, export), (&self.state, state)] {
             let known = handle.metadata()?;
-            let current = root(path).map_err(|_| Fault::Offline)?.metadata()?;
-            if known.dev() != current.dev() || known.ino() != current.ino() {
+            let opened = root(path).map_err(|_| Fault::Offline)?;
+            let current = opened.metadata()?;
+            let mount = |f: &File| fs::statx(f, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID);
+            if known.dev() != current.dev()
+                || known.ino() != current.ino()
+                || mount(handle)?.stx_mnt_id != mount(&opened)?.stx_mnt_id
+            {
                 return Err(Fault::Offline);
             }
         }
