@@ -103,8 +103,14 @@ pub enum Budget {
 // Serialize only identical checks on this process. Cache *denials* until
 // the earliest possible refill, never a positive grant. Eviction is safe:
 // the next caller must still obtain a grant from the primary.
-type Gate = Arc<tokio::sync::Mutex<Option<Instant>>>;
-type Gates = LruCache<[u8; 32], Gate>;
+mod traffic;
+
+#[derive(Default)]
+struct Gate {
+    serial: tokio::sync::Mutex<Option<Instant>>,
+    traffic: Mutex<traffic::Pending>,
+}
+type Gates = LruCache<[u8; 32], Arc<Gate>>;
 
 fn gate_key(buckets: &[([u8; 32], Rate)], cost: f64, budget: Budget) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -147,10 +153,10 @@ impl RateLimiter {
         }
     }
 
-    fn gate(&self, id: [u8; 32]) -> Gate {
+    fn gate(&self, id: [u8; 32]) -> Arc<Gate> {
         let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
         let gates = gates.get_or_insert_with(|| Gates::new(NonZeroUsize::new(16_384).unwrap()));
-        gates.get_or_insert(id, Gate::default).clone()
+        gates.get_or_insert(id, Arc::default).clone()
     }
 
     /// All HTTP and authenticated realtime requests use the deployment's
@@ -325,14 +331,26 @@ impl Requests<'_> {
             .map(|(k, rate)| (*blake3::hash(k.as_bytes()).as_bytes(), *rate))
             .collect();
         let gate = self.local.gate(gate_key(&keys, cost, budget));
-        let mut denied = gate.lock().await;
+        if matches!(budget, Budget::Traffic)
+            && let [bucket] = keys.as_slice()
+            && let Some(backend) = store.cluster_store()
+            && backend.traffic_batch_limit() > 1
+        {
+            return gate
+                .submit(store.clone(), *bucket, cost, backend.traffic_batch_limit())
+                .await;
+        }
+        let mut denied = gate.serial.lock().await;
         let start = Instant::now();
         if let Some(wait) = denied.and_then(|until| until.checked_duration_since(start)) {
             return Err(limited(wait));
         }
         // Count from before the round trip. Network latency may force an
         // extra primary check but can never extend a denial.
-        let wait = shared(store.clone(), move |db| db.charge(&mut keys, cost, budget)).await?;
+        let (_, wait) = shared(store.clone(), move |db| {
+            db.charge(&mut keys, cost, budget, 1)
+        })
+        .await?;
         if wait.is_zero() {
             *denied = None;
             Ok(())
@@ -360,24 +378,38 @@ impl Requests<'_> {
 
 async fn shared<T: Send + 'static>(
     store: Arc<dyn MetaStore>,
-    f: impl FnOnce(&dyn ClusterStore) -> Result<T, StoreError> + Send + 'static,
+    f: impl FnOnce(&dyn ClusterStore) -> Result<T, StoreError> + Clone + Send + 'static,
 ) -> Result<T, ApiError> {
     // No process-local fallback on a database error. Never translate a
     // coordination failure into an incorrect "too many requests" response.
-    let permit = crate::store::admit(store.as_ref(), crate::store::Work::RateLimit).await?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let db = store
-            .cluster_store()
-            .ok_or_else(|| StoreError::Backend("missing cluster coordinator".into()))?;
-        f(db)
-    })
-    .await
-    .map_err(|_| ApiError::unavailable())?
-    .map_err(|err| {
-        tracing::warn!("shared request limit unavailable: {err}");
-        ApiError::unavailable()
-    })
+    let start = Instant::now();
+    let mut retry = 0;
+    loop {
+        let permit = crate::store::admit(store.as_ref(), crate::store::Work::RateLimit).await?;
+        let (db, operation) = (store.clone(), f.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let backend = db
+                .cluster_store()
+                .ok_or_else(|| StoreError::Backend("missing cluster coordinator".into()))?;
+            operation(backend)
+        })
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+        match result {
+            // A confirmed conflict has applied no debit. Release both the
+            // blocking worker and the rate slot before retrying with jitter.
+            Err(StoreError::Conflict) if retry < 32 && start.elapsed() < Duration::from_secs(4) => {
+                tokio::time::sleep(crate::store::write_backoff(retry.min(3))).await;
+                retry += 1;
+            }
+            Err(err) => {
+                tracing::warn!("shared request limit unavailable: {err}");
+                return Err(ApiError::unavailable());
+            }
+            Ok(value) => return Ok(value),
+        }
+    }
 }
 
 #[cfg(test)]

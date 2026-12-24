@@ -55,8 +55,13 @@ impl ClusterStore for PostgresStore {
         buckets: &mut [([u8; 32], Rate)],
         cost: f64,
         budget: Budget,
-    ) -> Result<Duration, StoreError> {
-        self.charge(buckets, cost, budget)
+        requests: usize,
+    ) -> Result<(usize, Duration), StoreError> {
+        if requests != 1 {
+            return Err(StoreError::Aborted);
+        }
+        let wait = self.charge(buckets, cost, budget)?;
+        Ok((usize::from(wait.is_zero()), wait))
     }
     fn sweep_limits(&self) -> Result<u64, StoreError> {
         self.sweep_limits()

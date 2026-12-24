@@ -88,13 +88,17 @@ impl ClusterStore for FoundationStore {
     fn replicas(&self, local: i32) -> Result<Vec<Replica>, StoreError> {
         self.replicas(local)
     }
+    fn traffic_batch_limit(&self) -> usize {
+        128
+    }
     fn charge(
         &self,
         buckets: &mut [([u8; 32], Rate)],
         cost: f64,
         budget: Budget,
-    ) -> Result<Duration, StoreError> {
-        self.charge(buckets, cost, budget)
+        requests: usize,
+    ) -> Result<(usize, Duration), StoreError> {
+        self.charge(buckets, cost, budget, requests)
     }
     fn sweep_limits(&self) -> Result<u64, StoreError> {
         self.sweep_limits()

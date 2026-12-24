@@ -26,12 +26,18 @@ pub trait ClusterStore: Send + Sync {
     fn activity(&self) -> DatabaseActivity;
     fn report(&self, id: i32, body: &str) -> Result<(), StoreError>;
     fn replicas(&self, local: i32) -> Result<Vec<Replica>, StoreError>;
+    /// Only identical traffic requests for a single key may be grouped.
+    fn traffic_batch_limit(&self) -> usize {
+        1
+    }
+    /// Return the committed number of grants and time to retry any remainder.
     fn charge(
         &self,
         buckets: &mut [([u8; 32], Rate)],
         cost: f64,
         budget: Budget,
-    ) -> Result<Duration, StoreError>;
+        requests: usize,
+    ) -> Result<(usize, Duration), StoreError>;
     fn sweep_limits(&self) -> Result<u64, StoreError>;
     /// Concurrent background scans allowed on this backend.
     fn scan_lanes(&self) -> usize;

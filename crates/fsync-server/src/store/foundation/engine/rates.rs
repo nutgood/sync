@@ -81,78 +81,92 @@ impl FoundationStore {
         buckets: &mut [([u8; 32], Rate)],
         cost: f64,
         budget: Budget,
-    ) -> Result<Duration> {
+        requests: usize,
+    ) -> Result<(usize, Duration)> {
+        if !(1..=128).contains(&requests)
+            || buckets.is_empty()
+            || (requests > 1 && (!matches!(budget, Budget::Traffic) || buckets.len() != 1))
+        {
+            return Err(invalid("invalid rate limit batch"));
+        }
         let tag = match budget {
             Budget::Traffic => 0,
             Budget::Protected => 1,
         };
-        self.retry(|tx| {
-            self.fence(tx)?;
-            let wall = crate::clock::system_ms();
-            let version = block_on(tx.get_read_version()).map_err(classify)?;
-            let mut wait = Duration::ZERO;
-            let mut updates = HashMap::new();
-            for (id, rate) in buckets.iter() {
-                if !(rate.per_sec.is_finite()
-                    && rate.per_sec > 0.
-                    && rate.burst.is_finite()
-                    && rate.burst >= cost
-                    && cost.is_finite()
-                    && cost >= 0.)
-                {
-                    return Err(invalid("invalid rate limit"));
-                }
-                let key = self.key(RATE, &[&[tag][..], id].concat());
-                let (previous, mut bucket) = if let Some(entry) = updates.remove(&key) {
-                    entry
-                } else {
-                    match get(tx, &key)? {
-                        None => (
-                            None,
-                            Bucket {
-                                tokens: rate.burst,
-                                wall,
-                                version,
-                                expires: 0,
-                            },
-                        ),
-                        Some(v) => {
-                            let b = Bucket::parse(&v)?;
-                            (Some(b.expires), b)
-                        }
+        let raw = self.begin()?;
+        let tx = &raw;
+        self.fence(tx)?;
+        let mut accepted = requests;
+        let wall = crate::clock::system_ms();
+        let version = block_on(tx.get_read_version()).map_err(classify)?;
+        let mut wait = Duration::ZERO;
+        let mut updates = HashMap::new();
+        for (id, rate) in buckets.iter() {
+            if !(rate.per_sec.is_finite()
+                && rate.per_sec > 0.
+                && rate.burst.is_finite()
+                && rate.burst >= cost
+                && cost.is_finite()
+                && cost >= 0.)
+            {
+                return Err(invalid("invalid rate limit"));
+            }
+            let key = self.key(RATE, &[&[tag][..], id].concat());
+            let (previous, mut bucket) = if let Some(entry) = updates.remove(&key) {
+                entry
+            } else {
+                match get(tx, &key)? {
+                    None => (
+                        None,
+                        Bucket {
+                            tokens: rate.burst,
+                            wall,
+                            version,
+                            expires: 0,
+                        },
+                    ),
+                    Some(v) => {
+                        let b = Bucket::parse(&v)?;
+                        (Some(b.expires), b)
                     }
-                };
-                bucket.refill(*rate, wall, version);
-                let per_ms = rate.per_sec / 1000.;
+                }
+            };
+            bucket.refill(*rate, wall, version);
+            let per_ms = rate.per_sec / 1000.;
+            // Use the same rounding as sequential charges. Partial
+            // grants are possible only on a single traffic bucket.
+            for n in 0..requests {
                 if bucket.tokens < cost {
+                    accepted = accepted.min(n);
                     wait = wait.max(Duration::from_millis(
                         (((cost - bucket.tokens) / per_ms).ceil() as u64).max(1),
                     ));
-                } else {
-                    bucket.tokens -= cost;
+                    break;
                 }
-                let ttl = ((rate.burst / per_ms).ceil() as i64).max(HOUR);
-                bucket.expires = bucket
-                    .wall
-                    .saturating_add(ttl)
-                    .saturating_div(HOUR)
-                    .saturating_add(1)
-                    .saturating_mul(HOUR);
-                updates.insert(key, (previous, bucket));
+                bucket.tokens -= cost;
             }
-            if wait.is_zero() {
-                for (key, (old, bucket)) in updates {
-                    if old != Some(bucket.expires) {
-                        if let Some(old) = old {
-                            tx.clear(&self.expiry_key(&key, old));
-                        }
-                        tx.set(&self.expiry_key(&key, bucket.expires), &[]);
+            let ttl = ((rate.burst / per_ms).ceil() as i64).max(HOUR);
+            bucket.expires = bucket
+                .wall
+                .saturating_add(ttl)
+                .saturating_div(HOUR)
+                .saturating_add(1)
+                .saturating_mul(HOUR);
+            updates.insert(key, (previous, bucket));
+        }
+        if accepted != 0 {
+            for (key, (old, bucket)) in updates {
+                if old != Some(bucket.expires) {
+                    if let Some(old) = old {
+                        tx.clear(&self.expiry_key(&key, old));
                     }
-                    tx.set(&key, &bucket.bytes());
+                    tx.set(&self.expiry_key(&key, bucket.expires), &[]);
                 }
+                tx.set(&key, &bucket.bytes());
             }
-            Ok(wait)
-        })
+        }
+        commit(raw)?;
+        Ok((accepted, wait))
     }
 
     pub(crate) fn sweep_limits(&self) -> Result<u64> {

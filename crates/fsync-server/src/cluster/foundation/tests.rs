@@ -246,3 +246,40 @@ async fn live_foundation_cluster_simultaneous_starts_preserve_active_replicas() 
             .all(|(_, n)| n.serving() && !n.worker_leader())
     );
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE and FSYNC_TEST_S3_*"]
+async fn live_foundation_cluster_parallel_bucket() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = hex::encode(crate::ids::random_bytes::<8>().unwrap());
+    let mut nodes = vec![];
+    let mut tasks = vec![];
+    for i in 0..4 {
+        let h = node(root.path(), &format!("api-{i}"), &prefix, true).await;
+        tasks.push(start(&h).await.unwrap());
+        nodes.push(h);
+    }
+    for i in 0..3 {
+        let mut jobs = tokio::task::JoinSet::new();
+        let rate = Rate::per(1., 3600., 200.);
+        let key = format!("burst:{i}");
+        let start = Instant::now();
+        for j in 0..240 {
+            let key = key.clone();
+            let node = nodes[j % nodes.len()].clone();
+            jobs.spawn(async move { node.limits().request(&key, rate).await });
+        }
+        let (mut granted, mut denied, mut unavailable) = (0, 0, 0);
+        while let Some(result) = jobs.join_next().await {
+            match result.unwrap() {
+                Ok(()) => granted += 1,
+                Err(e) if *e.code() == fsync_proto::ErrorCode::RateLimited => denied += 1,
+                Err(_) => unavailable += 1,
+            }
+        }
+        eprintln!(
+            "4 replicas, 240 requests, 200 tokens in {:?}: {granted} ok, {denied} denied, {unavailable} unavailable",
+            start.elapsed()
+        );
+        assert_eq!((granted, denied, unavailable), (200, 40, 0));
+    }
+}
