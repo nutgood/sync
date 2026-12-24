@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { suiteTimeout, transferTimeout, validFileSize } from "./link";
 
@@ -48,6 +49,8 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
     [row, {...row, trial: 2, received: 999_999}],
     [row, {...row, trial: 2, sent: "1000020"}],
     [row, {...row, trial: 2, count: 1, size: 1_000_000}],
+    [row, {...row, trial: 2, output: "other"}],
+    [{...row, output: "opfs"}, {...row, trial: 2, output: "indexeddb"}],
   ]) expect(compare(control, invalid).status).toBe(1);
 
   const switching = {
@@ -60,4 +63,54 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
     {slowMs: 95_000}, {slowProfile: {...switching.slowProfile, down: 5}},
     {slowedAt: 60_000_000}, {restoredAt: 203_000_000}, {downloadMs: 90_000}, {network: "fiber"},
   ]) expect(compare([switching], [{...switching, ...change}]).status).toBe(1);
+});
+
+test("a local report includes the paired trials and highlights a missed target offline", async ({page}, info) => {
+  const base = {
+    profile: "disk", deployment: "split", backend: "sqlite-files", network: "home",
+    up: 50, down: 250, rtt: 40, localMs: 50, uploadMs: 200, downloadMs: 100,
+    sent: 2_000_000, received: 2_000_000, extra: "unrelated-private-data",
+  };
+  const file = {...base, mb: 1, trial: 1};
+  const selection = {...base, count: 24, size: 64_000, trial: 2};
+  const drive = info.outputPath("drive.jsonl"), sdk = info.outputPath("sdk.jsonl");
+  const html = info.outputPath("comparison.html");
+  const write = (path: string, rows: object[]) => writeFileSync(path, rows.map(r => JSON.stringify(r)).join("\n"));
+  const compare = () => spawnSync(process.execPath,
+    ["tests/benchmark/compare.mjs", drive, sdk, "--html", html], {encoding: "utf8"});
+  write(drive, [file, selection, {...selection, trial: 5}]);
+  write(sdk, [file, selection]);
+  expect(compare().stderr).toContain("Unmatched trial");
+  expect(existsSync(html)).toBe(false);
+  write(sdk, [
+    {...selection, trial: 5, uploadMs: 221, downloadMs: 121, output: "opfs"},
+    {...selection, uploadMs: 219, output: "opfs"},
+    {...file, uploadMs: 150, downloadMs: 80, output: "opfs"},
+  ]);
+  const result = compare();
+  expect(result.stdout, result.stderr).toContain("3/4 medians");
+  expect(result.status).toBe(1);
+  expect(readFileSync(html, "utf8")).not.toContain(base.extra);
+  const external: string[] = [];
+  await page.route(/^https?:/, route => {
+    external.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto(pathToFileURL(html).href);
+  await expect(page.locator(".intro")).toContainText("3 of 4");
+  await expect(page.locator(".network strong")).toHaveText("Home · 24 × 64 kB");
+  await expect(page.locator(".miss")).toContainText("+10.5%");
+  await expect(page.locator(".headline strong")).toHaveText(["220 ms", "111 ms"]);
+  await page.locator("summary").click();
+  await expect(page.locator(".method tbody th")).toHaveText(["Drive 2", "SDK 2", "Drive 5", "SDK 5"]);
+  await expect(page.locator(".method tbody tr").last().locator("td")).toHaveText(["50", "221", "121"]);
+  await page.getByRole("button", {name: "Home · 1 MB"}).click();
+  await expect(page.locator(".headline strong")).toHaveText(["150 ms", "80 ms"]);
+  await expect(page.locator(".method tbody tr")).toHaveCount(2);
+  await page.getByRole("button", {name: "Dark theme"}).click();
+  for (const width of [320, 740, 1280]) {
+    await page.setViewportSize({width, height: 750});
+    expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+  expect(external).toEqual([]);
 });

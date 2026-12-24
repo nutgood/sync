@@ -9,6 +9,7 @@ function group(raw) {
     const shape = r.mb == null ? [r.count, r.size] : [r.mb];
     const ints = [r.trial, r.localMs, r.uploadMs, r.downloadMs, r.sent, r.received, ...shape];
     if (ints.some(v => !Number.isSafeInteger(v) || v < 1) || r.localMs > r.uploadMs ||
+        (r.output !== undefined && !["indexeddb", "opfs"].includes(r.output)) ||
         (r.mb != null && (r.count != null || r.size != null)) ||
         ![r.up, r.down, r.rtt].every(v => Number.isSafeInteger(v) && v >= 0) ||
         ![r.network, r.profile, r.deployment, r.backend].every(v => typeof v === "string" && /^[-\w]+$/.test(v)))
@@ -31,6 +32,8 @@ function group(raw) {
     const label = [r.backend, r.deployment, r.profile, ...link, size].join(" ");
     const runs = groups.get(label) ?? new Map();
     if (runs.has(r.trial)) throw Error("Duplicate trial " + r.trial + " in " + label);
+    if (runs.size && runs.values().next().value.output !== r.output)
+      throw Error("Mixed save destinations in " + label);
     runs.set(r.trial, r);
     groups.set(label, runs);
   }
@@ -43,10 +46,14 @@ function median(runs, field) {
   return (arr[(arr.length - 1) >> 1] + arr[arr.length >> 1]) / 2;
 }
 
-const [, , control, sample] = process.argv;
-if (!control || !sample) throw Error("Usage: node compare.mjs drive.jsonl sdk.jsonl");
+const [, , control, sample, ...options] = process.argv;
+const [flag, output] = options;
+if (!control || !sample || (options.length &&
+    (options.length !== 2 || flag !== "--html" || !output.endsWith(".html"))))
+  throw Error("Usage: node compare.mjs drive.jsonl sdk.jsonl [--html comparison.html]");
 const drive = group(await readFile(control, "utf8"));
 const sdk = group(await readFile(sample, "utf8"));
+const cases = [];
 let passed = 0;
 for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
   const a = drive.get(key);
@@ -54,14 +61,36 @@ for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
   if (!a || !b || a.size !== b.size || [...a.keys()].some(t => !b.has(t)))
     throw Error("Unmatched trial in " + key);
   console.log(key + " · n=" + a.size);
+  const timings = [];
   for (const field of ["uploadMs", "downloadMs"]) {
     const base = median(a, field);
     const actual = median(b, field);
     const ok = actual * 10 <= base * 11;
     if (ok) passed++;
+    timings.push({ok, change: (actual / base - 1) * 100});
     const change = ((actual / base - 1) * 100).toFixed(2);
     console.log(`  ${field} ${base} → ${actual} (${change}%)${ok ? "" : " OVER TARGET"}`);
   }
+  if (output) {
+    // Pass only the checked fields needed for the offline report. Pair in
+    // trial order even if the clients finished in a different order.
+    const ids = [...a.keys()].sort((x, y) => x - y);
+    const samples = field => [a, b].map(runs => ids.map(id => runs.get(id)[field]));
+    const r = b.get(ids[0]);
+    const link = r.slowProfile
+      ? `${r.down} → ${r.slowProfile.down} → ${r.down} Mbps down · ${r.slowMs / 1000} s slowdown`
+      : r.up || r.down || r.rtt ? `${r.up} Mbps up · ${r.down} Mbps down · ${r.rtt} ms RTT` : "Uncapped loopback";
+    cases.push({
+      ids, link, network: r.network, storage: r.backend, deployment: r.deployment, profile: r.profile,
+      files: r.count ?? 1, bytes: r.size ?? r.mb * 1e6, output: r.output, local: samples("localMs"),
+      timings: timings.map((t, i) => ({...t, values: samples(i ? "downloadMs" : "uploadMs")})),
+    });
+  }
 }
 console.log(passed + "/" + drive.size * 2 + " medians within the 10% slowdown limit");
+if (output) {
+  // Keep the plain comparison usable with just Node and the two logs.
+  const { bundle } = await import("../../demo/performance/bundle.mjs");
+  await bundle(output, "comparison", {cases, passed});
+}
 if (passed !== drive.size * 2) process.exitCode = 1;

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowDown, ArrowUp, Equal } from "@lucide/svelte";
-  import { fmt, median } from "./data";
+  import { fmt, median } from "./format";
 
   let {
     title,

@@ -44,4 +44,5 @@ for ((i=1; i<=trials; i++)); do
     done
     rm -rf -- "$DRIVE_BENCH_FILES"
 done
-node tests/benchmark/compare.mjs "$out/drive.jsonl" "$out/sdk.jsonl" | tee "$out/comparison.txt"
+node tests/benchmark/compare.mjs "$out/drive.jsonl" "$out/sdk.jsonl" \
+    --html "$out/comparison.html" | tee "$out/comparison.txt"

@@ -350,9 +350,12 @@ is five trials with 1, 10 and 100 MB files and a selection of 24 small files
 on a simulated gigabit link. Each trial uses the same inputs for both apps.
 They alternate which runs first. Run on a quiet machine for repeatable times.
 The launcher prints a fresh results directory under the Cargo target directory.
-It keeps the two JSON Lines files and `comparison.txt` and removes the generated
-inputs. The command returns a nonzero status on any failed transfer, mismatched
-trial or median above the 10% slowdown limit.
+Open `comparison.html` from that directory for an offline graph of this run.
+Select a transfer to inspect the two medians and expand its individual trials.
+The launcher also keeps both JSON Lines files and `comparison.txt`. It removes
+the generated inputs. A failed transfer, a mismatched trial or a median over
+the 10% slowdown limit returns a nonzero status. A complete comparison still
+produces the graph when a median exceeds the limit.
 
 The default example bundles the installed package with Vite. To measure a
 direct ES module import, run `SYNC_SDK_STATIC=1 ./drive.sh bench-sdk`. This
@@ -410,8 +413,11 @@ node drive/tests/benchmark/compare.mjs "$out/drive.jsonl" "$out/sdk.jsonl"
 ```
 
 The comparison matches storage, deployment, browser profile, link,
-payload and trial number. It fails on missing or duplicate trials, or
-if either SDK median takes over 110% of Drive's time for any case.
+payload and trial number. It rejects missing or duplicate trials and mixed
+output types within a group. It fails if either SDK median takes over 110%
+of Drive's time for any case. The text comparison needs only Node. With
+the Drive build dependencies installed, add `--html "$out/comparison.html"`
+to the same command to build the offline graph from the two logs.
 
 Use absolute paths for a custom `CARGO_TARGET_DIR`. Link profiles are
 defined in [the TCP relay](../../drive/tests/benchmark/link.ts).
