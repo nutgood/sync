@@ -16,6 +16,7 @@ pub mod auth;
 pub mod chain;
 pub mod codec;
 pub mod error;
+pub mod filesystem;
 #[doc(hidden)]
 pub mod fuzz;
 pub mod ids;

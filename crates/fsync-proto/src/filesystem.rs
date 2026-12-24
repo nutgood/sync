@@ -1,0 +1,348 @@
+//! Optional, server-readable filesystem spaces. These have their own typed
+//! endpoints, identifiers and history. They never use the encrypted log,
+//! content keys, authenticated sharing links or encrypted object store.
+//! All calls require a current Sync session over a trusted TLS connection.
+use serde::{Deserialize, Serialize};
+
+/// Largest raw request or response. Larger transfers use consecutive ranges.
+pub const PART: u32 = 4 * 1024 * 1024;
+/// Keep browser offsets and sizes exactly representable.
+pub const MAX_SIZE: u64 = (1 << 53) - 1;
+/// The root folder always has node ID zero.
+pub const ROOT: u64 = 0;
+
+/// Valid configuration name and URL segment for a native space.
+pub fn valid_space(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Names are individual path components. Clients never send an OS path.
+pub fn valid_name(name: &str) -> bool {
+    !matches!(name, "." | "..")
+        && (1..=255).contains(&name.len())
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Effective access to the whole directory, granted by the operator.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// Read current and retained files.
+    Reader,
+    /// Also modify files, move to trash and restore.
+    Editor,
+    /// Also discard items permanently.
+    Owner,
+}
+
+/// Which edits are recoverable.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum History {
+    /// Snapshot each observed version, including externally written files.
+    #[default]
+    Full,
+    /// Snapshot the prior version when replacing or deleting through Sync.
+    Managed,
+}
+
+/// Space discovery. Never includes the host path or membership list.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Space {
+    /// Stable operator-assigned identifier.
+    pub id: String,
+    /// Display label.
+    pub name: String,
+    /// Access for the authenticated account.
+    pub access: Access,
+    /// Revision retention mode.
+    pub history: History,
+    /// Maximum number of prior file versions.
+    pub keep: u32,
+}
+
+/// No special files or symlinks are exposed.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Ordinary regular file.
+    File,
+    /// Ordinary directory.
+    Folder,
+}
+
+/// Conditional target. Re-read on conflict, never blindly retry with a new revision.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    /// Server-issued stable node ID.
+    pub node: u64,
+    /// Last observed mutation of that node.
+    pub revision: u64,
+}
+
+/// An ordinary file or directory. File names and contents are server-readable.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    /// Stable ID of this indexed node.
+    pub node: u64,
+    /// Parent folder ID. Root is 0.
+    pub parent: u64,
+    /// Single file name.
+    pub name: String,
+    /// File or folder.
+    pub kind: Kind,
+    /// Compare-and-swap revision for mutation and read requests.
+    pub revision: u64,
+    /// Most recent content revision, unchanged on rename.
+    pub version: u64,
+    /// Bytes of ordinary data, zero for folders.
+    pub size: u64,
+    /// Filesystem modification time in Unix milliseconds.
+    pub modified: i64,
+    /// Time the item was removed from the live tree, if deleted.
+    pub deleted: Option<i64>,
+    /// Has a retained copy that can be restored after removal.
+    pub recoverable: bool,
+}
+impl Entry {
+    /// Conditional reference to this exact entry.
+    pub fn target(&self) -> Target {
+        Target {
+            node: self.node,
+            revision: self.revision,
+        }
+    }
+}
+
+/// A retained content version. It is independent of renames.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Version {
+    /// Content revision.
+    pub version: u64,
+    /// Version size in bytes.
+    pub size: u64,
+    /// Original modification time.
+    pub modified: i64,
+}
+
+/// A committed mutation. Clients may refresh both affected directories or
+/// re-list from scratch when a change cursor has expired.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    /// Monotonic per-space cursor.
+    pub revision: u64,
+    /// Affected node.
+    pub node: u64,
+    /// Original parent, absent for a create.
+    pub from: Option<u64>,
+    /// Updated parent, absent for a deletion.
+    pub to: Option<u64>,
+    /// The node was removed from Trash permanently.
+    pub purged: bool,
+}
+
+/// A bounded read. A missing version means current contents. All requests
+/// in the same download must refer to the same observed target.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Read {
+    /// Node and revision.
+    pub target: Target,
+    /// Optional retained content version.
+    pub version: Option<u64>,
+    /// Zero-based byte offset.
+    pub offset: u64,
+    /// Exact number of bytes to read, at most [PART].
+    pub length: u32,
+}
+
+/// Authenticated metadata actions. All node numbers are scoped to the
+/// selected space. A conflict leaves the request unapplied or recoverable.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Action {
+    /// Read one page ordered by stable node number.
+    List {
+        /// Folder to scan, ignored for Trash.
+        #[serde(default)]
+        parent: u64,
+        /// List directly deleted entries.
+        #[serde(default)]
+        trash: bool,
+        /// Exclusive node cursor.
+        #[serde(default)]
+        after: u64,
+    },
+    /// Read changes after a cursor. Older cursors may require a re-list.
+    Changes {
+        /// Last processed change.
+        after: u64,
+    },
+    /// Return all retained versions, newest first.
+    Versions {
+        /// Current view of the node.
+        target: Target,
+    },
+    /// Create a new directory exclusively.
+    Mkdir {
+        /// Existing parent node.
+        parent: u64,
+        /// Single component.
+        name: String,
+    },
+    /// Move or rename an existing entry without overwriting another.
+    Move {
+        /// Source at the observed revision.
+        target: Target,
+        /// Destination parent.
+        parent: u64,
+        /// New name.
+        name: String,
+    },
+    /// Remove a file or folder, retaining its observed versions.
+    Delete {
+        /// Observed revision.
+        target: Target,
+    },
+    /// Restore from Trash or copy an old revision over the current file.
+    Restore {
+        /// Observed revision.
+        target: Target,
+        /// Historical content, or the last version for Trash.
+        version: Option<u64>,
+        /// Choose a new parent for a removed item.
+        parent: Option<u64>,
+        /// Choose a new name if the original is taken.
+        name: Option<String>,
+    },
+    /// Permanently discard a removed item, owner only.
+    Purge {
+        /// The exact deleted entry.
+        target: Target,
+    },
+    /// Discard only an unchanged snapshot of Trash, owner only.
+    EmptyTrash {
+        /// Space cursor returned by the Trash listing.
+        revision: u64,
+    },
+    /// Create a private staging file, bound to the issuing account and device.
+    Begin {
+        /// Destination folder.
+        parent: u64,
+        /// File name, never a path.
+        name: String,
+        /// Declared length.
+        size: u64,
+        /// Required for a replacement. Omit for an exclusive create.
+        replace: Option<Target>,
+    },
+    /// Get the byte offset for retrying an interrupted upload.
+    UploadStatus {
+        /// Opaque handle returned by Begin.
+        upload: String,
+    },
+    /// Publish an upload. A rejected conditional replace leaves the upload
+    /// staged so the caller can rescue it by choosing a different file name.
+    Finish {
+        /// Opaque handle returned by Begin.
+        upload: String,
+        /// Optional new name for an exclusive conflict copy.
+        #[serde(rename = "copyAs")]
+        copy_as: Option<String>,
+    },
+    /// Abandon the calling device's unfinished upload.
+    Cancel {
+        /// Opaque handle returned by Begin.
+        upload: String,
+    },
+}
+
+/// Response to an authenticated native metadata action or part upload.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Reply {
+    /// A folder page.
+    Page {
+        /// Space change cursor.
+        revision: u64,
+        /// Visible items.
+        entries: Vec<Entry>,
+        /// Exclusive cursor for the next page.
+        next: Option<u64>,
+        /// Entries skipped because they were not safe, ordinary files.
+        skipped: u64,
+    },
+    /// A page of invalidations in commit order.
+    Changes {
+        /// Latest revision included.
+        revision: u64,
+        /// Read again for the remaining changes.
+        more: bool,
+        /// The requested cursor predates the available history.
+        reset: bool,
+        /// Changes since the previous cursor.
+        changes: Vec<Change>,
+    },
+    /// Available historical bytes.
+    Versions {
+        /// Retained versions.
+        versions: Vec<Version>,
+    },
+    /// Resulting entry.
+    Entry {
+        /// Refreshed metadata.
+        entry: Entry,
+    },
+    /// Handle and next resumable offset.
+    Upload {
+        /// Upload ID. Authority also requires the original session identity.
+        upload: String,
+        /// Persisted prefix length.
+        offset: u64,
+    },
+    /// Completed action with no entry.
+    Done,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordinary_paths_are_not_part_of_the_protocol() {
+        for name in ["", ".", "..", "/a", "a/b", "a\\b", "a\0b", "two\nlines"] {
+            assert!(!valid_name(name));
+        }
+        assert!(valid_name("潮汐 2026.jpg"));
+        assert!(valid_name(".hidden"));
+        assert!(valid_space("photos-2"));
+        for bad in ["-no", "..", "private/file", "%2f", "One", ""] {
+            assert!(!valid_space(bad));
+        }
+    }
+    #[test]
+    fn typed_actions_reject_unknown_mutation_fields() {
+        let create = r#"{"op":"begin","parent":0,"name":"picture.jpg","size":1048576}"#;
+        assert!(matches!(
+            serde_json::from_str::<Action>(create),
+            Ok(Action::Begin { replace: None, .. })
+        ));
+        let typo =
+            r#"{"op":"begin","parent":0,"name":"picture.jpg","size":1048576,"overwrite":true}"#;
+        assert!(serde_json::from_str::<Action>(typo).is_err());
+        let finish = r#"{"op":"finish","upload":"abc","copyAs":"picture (copy).jpg"}"#;
+        assert_eq!(
+            serde_json::from_str::<Action>(finish).unwrap(),
+            Action::Finish {
+                upload: "abc".to_owned(),
+                copy_as: Some("picture (copy).jpg".to_owned())
+            }
+        );
+    }
+}
