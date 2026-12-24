@@ -6,10 +6,12 @@ function group(raw) {
   const groups = new Map();
   for (const line of raw.split(/\r?\n/).filter(Boolean)) {
     const r = JSON.parse(line);
-    const ints = [r.trial, r.localMs, r.uploadMs, r.downloadMs, r.mb ?? r.count, r.mb ?? r.size];
+    const shape = r.mb == null ? [r.count, r.size] : [r.mb];
+    const ints = [r.trial, r.localMs, r.uploadMs, r.downloadMs, r.sent, r.received, ...shape];
     if (ints.some(v => !Number.isSafeInteger(v) || v < 1) || r.localMs > r.uploadMs ||
+        (r.mb != null && (r.count != null || r.size != null)) ||
         ![r.up, r.down, r.rtt].every(v => Number.isSafeInteger(v) && v >= 0) ||
-        !r.network || !r.profile || !r.deployment || !r.backend)
+        ![r.network, r.profile, r.deployment, r.backend].every(v => typeof v === "string" && /^[-\w]+$/.test(v)))
       throw Error("Expected unmodified transfer or selection results");
     const length = r.mb ? r.mb * 1e6 : r.count * r.size;
     if (!(r.sent >= length && r.received >= length)) throw Error("Incomplete transfer");
@@ -46,7 +48,7 @@ for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
     const ok = actual * 10 <= base * 11;
     if (ok) passed++;
     const change = ((actual / base - 1) * 100).toFixed(2);
-    console.log(" ", field, base, "→", actual, "(" + change + "%)", ok ? "" : "OVER TARGET");
+    console.log(`  ${field} ${base} → ${actual} (${change}%)${ok ? "" : " OVER TARGET"}`);
   }
 }
 console.log(passed + "/" + drive.size * 2 + " medians within the 10% slowdown limit");
