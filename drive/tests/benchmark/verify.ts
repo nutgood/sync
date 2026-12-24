@@ -5,6 +5,71 @@ import { expect } from "../fixtures";
 
 const blockSize = 4_000_000;
 
+declare global {
+  interface Window {
+    benchmarkStore?: {
+      open(name: string, expected?: number | null): WritableStream<Uint8Array<ArrayBuffer>>;
+      block(name: string, index: number): Promise<Uint8Array<ArrayBuffer> | undefined>;
+      remove(name: string): Promise<void>;
+    };
+  }
+}
+
+// Some WebKit builds have no StorageManager. Still exercise a real,
+// backpressured destination in the temporary receiver profile. Each
+// benchmark filename is unique within the profile.
+export function prepareOutput(page: Page) {
+  return page.evaluate(async size => {
+    if (typeof navigator.storage?.getDirectory === "function" && typeof FileSystemFileHandle !== "undefined" &&
+        "createWritable" in FileSystemFileHandle.prototype) return "opfs";
+    if (!window.benchmarkStore) {
+      const request = <T>(req: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const opening = indexedDB.open("benchmark-downloads", 1);
+      opening.onupgradeneeded = () => opening.result.createObjectStore("blocks");
+      const db = await request(opening);
+      window.benchmarkStore = {
+        open(name, expected) {
+          let index = 0, used = 0;
+          const buffer = new Uint8Array(Math.max(1, Math.min(size, expected ?? size)));
+          function commit() {
+            return new Promise<void>((resolve, reject) => {
+              const tx = db.transaction("blocks", "readwrite", {durability: "strict"});
+              tx.oncomplete = () => resolve();
+              tx.onabort = () => reject(tx.error ?? Error("Benchmark save aborted"));
+              tx.objectStore("blocks").add(buffer.slice(0, used), [name, index++]);
+              used = 0;
+            });
+          }
+          return new WritableStream({
+            async write(chunk) {
+              let offset = 0;
+              while (offset < chunk.length) {
+                const n = Math.min(buffer.length - used, chunk.length - offset);
+                buffer.set(chunk.subarray(offset, offset + n), used);
+                offset += n;
+                used += n;
+                if (used === buffer.length) await commit();
+              }
+            },
+            async close() { if (used) await commit(); },
+          });
+        },
+        block: (name, index) => request(db.transaction("blocks").objectStore("blocks").get([name, index])),
+        remove: name => new Promise((resolve, reject) => {
+          const tx = db.transaction("blocks", "readwrite");
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error);
+          tx.objectStore("blocks").delete(IDBKeyRange.bound([name, 0], [name, Infinity]));
+        }),
+      };
+    }
+    return "indexeddb";
+  }, blockSize);
+}
+
 export async function fingerprints(path:string, size:number, generate=false) {
   const write = generate && !(await stat(path).catch(() => null));
   const handle = await file(path, write ? "wx" : "r", 0o600);
@@ -24,14 +89,27 @@ export async function fingerprints(path:string, size:number, generate=false) {
 
 export async function verifySaved(page: Page, name: string, expected: string[]) {
   const hashes = await page.evaluate(async ({name,blockSize}) => {
-    const root = await navigator.storage.getDirectory();
-    const stored = await (await root.getFileHandle(name)).getFile();
+    async function* blocks() {
+      if (window.benchmarkStore) {
+        for (let index = 0; ; index++) {
+          const bytes = await window.benchmarkStore.block(name, index);
+          if (!bytes) return;
+          yield bytes;
+        }
+      }
+      const root = await navigator.storage.getDirectory();
+      const stored = await (await root.getFileHandle(name)).getFile();
+      for (let i = 0; i < stored.size; i += blockSize) yield stored.slice(i, i + blockSize).arrayBuffer();
+    }
     const result = [];
-    for (let i=0;i<stored.size;i+=blockSize) {
-      const hash = await crypto.subtle.digest("SHA-256",await stored.slice(i,i+blockSize).arrayBuffer());
+    for await (const bytes of blocks()) {
+      const hash = await crypto.subtle.digest("SHA-256", bytes);
       result.push(Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,"0")).join(""));
     }
-    // Closing the fresh context discards the complete private file system.
+    // Release the export after hashing so prior downloads cannot take
+    // the space needed by later trials. Leave the Sync replica alone.
+    if (window.benchmarkStore) await window.benchmarkStore.remove(name);
+    else await (await navigator.storage.getDirectory()).removeEntry(name);
     return result;
   },{name,blockSize});
   expect(hashes).toEqual(expected);

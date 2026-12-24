@@ -7,7 +7,7 @@ import { expect } from "./fixtures";
 import { test } from "./benchmark/devices";
 import { benchmarkStorage } from "./benchmark/host";
 import { openDevices, visible } from "./benchmark/sdk";
-import { fingerprints, verifySaved } from "./benchmark/verify";
+import { fingerprints, prepareOutput, verifySaved } from "./benchmark/verify";
 import { profiles, slowDownload, suiteTimeout, transferTimeout, validFileSize, type Profile, type relay } from "./benchmark/link";
 
 const env = process.env;
@@ -52,12 +52,17 @@ async function transfer(
   const uploadMs = Math.round(performance.now() - start);
   const sent = link.up.bytes - up;
   expect(sent).toBeGreaterThanOrEqual(total);
+  const output = await prepareOutput(peer);
   const down = link.down.bytes;
   const change = slowdown && mb ? slowDownload(link) : undefined;
   const save = performance.now();
-  const bytes = await peer.evaluate(names => names.length === 1
-    ? window.example.save(names[0])
-    : window.example.saveSelection(names), names).finally(() => change?.stop());
+  const bytes = await peer.evaluate(names => {
+    const app = window.example;
+    const db = window.benchmarkStore;
+    if (!db) return names.length === 1 ? app.save(names[0]) : app.saveSelection(names);
+    if (names.length === 1) return app.space.readTo("/" + names[0], db.open(names[0]));
+    return app.space.readManyTo(names.map(name => ({path: "/" + name, open: info => db.open(name, info.size)})));
+  }, names).finally(() => change?.stop());
   const downloadMs = Math.round(performance.now() - save);
   const received = link.down.bytes - down;
   expect(bytes).toBe(total);
@@ -65,7 +70,7 @@ async function transfer(
   for (const [i, name] of names.entries()) await verifySaved(peer, name, hashes[i]);
 
   const result = JSON.stringify({
-    backend, deployment: "split", profile, network, ...profiles[network],
+    backend, deployment: "split", profile, network, output, ...profiles[network],
     ...(mb ? {mb} : {count, size}), trial, localMs, uploadMs, downloadMs, sentAtLocal, sent, received,
     ...change?.report(),
   });

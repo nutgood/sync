@@ -6,7 +6,7 @@ import { expect } from "./fixtures";
 import { test } from "./benchmark/devices";
 import { profiles, type Profile } from "./benchmark/link";
 import { openDevices } from "./benchmark/sdk";
-import { fingerprints, verifySaved } from "./benchmark/verify";
+import { fingerprints, prepareOutput, verifySaved } from "./benchmark/verify";
 
 const env = process.env;
 const enabled = env.DRIVE_SDK_DATA_BENCH === "1";
@@ -42,8 +42,12 @@ async function saveAttachment(kind: string) {
   const {sync, db, space} = window.example;
   await sync.flush();
   if (!(await db.refresh()).rows) throw Error("Missing attachment");
-  const root = await navigator.storage.getDirectory();
-  const sink = await (await root.getFileHandle("asset", {create: true})).createWritable();
+  const output = async () => {
+    if (window.benchmarkStore) return window.benchmarkStore.open("asset");
+    const root = await navigator.storage.getDirectory();
+    return (await root.getFileHandle("asset", {create: true})).createWritable();
+  };
+  const sink = await output();
   if (kind === "blob") {
     const {rows} = await db.query("SELECT ref FROM parts");
     const id = rows[0][0];
@@ -51,16 +55,17 @@ async function saveAttachment(kind: string) {
     await space.getBlobTo(id, sink);
   } else {
     // Keep each page within the query result budget.
+    const writer = sink.getWriter();
     for (let id = 0; id < db.state.rows; ) {
       const {rows} = await db.query("SELECT data FROM parts WHERE id > ? ORDER BY id LIMIT 2", [id]);
       if (!rows.length) throw Error("Missing attachment data");
       for (const [bytes] of rows) {
         if (!(bytes instanceof Uint8Array)) throw Error("Expected binary data");
-        await sink.write(bytes);
+        await writer.write(bytes);
         id++;
       }
     }
-    await sink.close();
+    await writer.close();
   }
 }
 
@@ -92,6 +97,7 @@ for (const network of enabled ? networks : []) {
             document.body.append(input);
           });
           await page.locator("#attachment").setInputFiles(path);
+          const output = await prepareOutput(peer);
           link.profile(network);
           const up = link.up.bytes, down = link.down.bytes;
           const start = performance.now();
@@ -102,7 +108,7 @@ for (const network of enabled ? networks : []) {
           expect(sent).toBeGreaterThanOrEqual(mb * 1_000_000);
           expect(received).toBeGreaterThanOrEqual(mb * 1_000_000);
           await verifySaved(peer, "asset", expected);
-          const result = JSON.stringify({backend, profile, network, ...profiles[network], mode, mb,
+          const result = JSON.stringify({backend, profile, network, output, ...profiles[network], mode, mb,
             trial, localMs, flushedMs, savedMs, sent, received});
           console.log("ATTACHMENT", result);
           if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT, result + "\n");
