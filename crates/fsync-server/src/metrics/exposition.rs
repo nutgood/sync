@@ -112,6 +112,31 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
             s.declined,
             "Upload admission refusals."
         );
+        metric!(
+            counter,
+            object_upload_groups_total,
+            s.objects.groups,
+            "Object upload groups reaching intent preparation."
+        );
+        family(
+            &mut out,
+            "object_upload_seconds_total",
+            "counter",
+            "Cumulative object upload time per stage. Concurrent operations overlap.",
+        );
+        for (step, micros) in [
+            ("wait", s.objects.wait_us),
+            ("prepare", s.objects.prepare_us),
+            ("put", s.objects.put_us),
+            ("publish", s.objects.publish_us),
+        ] {
+            writeln!(
+                out,
+                "fsync_object_upload_seconds_total{{step=\"{step}\"}} {}",
+                seconds(micros)
+            )
+            .unwrap();
+        }
     }
 
     let rt = state.realtime.activity();

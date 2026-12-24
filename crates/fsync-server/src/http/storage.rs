@@ -5,6 +5,7 @@ mod files;
 mod spool;
 mod upload;
 
+pub(crate) use spool::ObjectPhase;
 pub use spool::{UploadActivity, Uploads};
 pub use upload::{MAX_CHUNK_BYTES, MAX_ITEMS, Step, UploadParser, body_cap};
 
@@ -386,8 +387,8 @@ async fn store_and_stage(
         while !rest.is_empty() {
             let group = page(rest, 8);
             let _permit = st
-                .file_batches
-                .acquire()
+                .uploads
+                .measure(ObjectPhase::Wait, st.file_batches.acquire())
                 .await
                 .map_err(|_| ApiError::unavailable())?;
             let mut items = Vec::with_capacity(group.len());

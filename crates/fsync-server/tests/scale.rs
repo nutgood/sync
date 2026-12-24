@@ -159,6 +159,13 @@ async fn signed_api_load() {
                         })
                         .collect::<Vec<_>>()
                 };
+                let transfers = || {
+                    nodes
+                        .iter()
+                        .map(|h| h.srv.server().state().uploads.activity().objects)
+                        .collect::<Vec<_>>()
+                };
+                let initial = transfers();
                 let before = metrics();
                 let start = Instant::now();
                 let end = start + Duration::from_secs(seconds);
@@ -224,6 +231,7 @@ async fn signed_api_load() {
                 }
                 let summary = json!({
                     "upload_stages":upload_stages,
+                    "objects":{"before":initial,"after":transfers()},
                     "backend":backend,"replicas":replicas,"clients":clients,
                     "pool_per_replica":pool,"requested_partitions":partitions,
                     "trial":trial,"work":label,"n":count,"seconds":duration,

@@ -51,6 +51,7 @@ struct State {
     waiting: usize,
     draining: usize,
     declined: u64,
+    objects: ObjectActivity,
     accounts: HashMap<[u8; 32], Usage>,
 }
 
@@ -65,6 +66,27 @@ pub struct UploadActivity {
     pub waiting: usize,
     pub draining: usize,
     pub declined: u64,
+    pub objects: ObjectActivity,
+}
+
+/// Cumulative wall time for completed steps of shared object uploads.
+/// Durations across concurrent requests overlap. A group is at most one
+/// metadata publication, except for the shorter prefix after a failure.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ObjectActivity {
+    pub groups: u64,
+    pub wait_us: u64,
+    pub prepare_us: u64,
+    pub put_us: u64,
+    pub publish_us: u64,
+}
+
+pub(crate) enum ObjectPhase {
+    Wait,
+    Prepare,
+    Put,
+    Publish,
 }
 
 #[derive(Default)]
@@ -205,7 +227,25 @@ impl Uploads {
             waiting: state.waiting - state.draining,
             draining: state.draining,
             declined: state.declined,
+            objects: state.objects,
         }
+    }
+
+    pub(crate) async fn measure<T>(&self, phase: ObjectPhase, step: impl Future<Output = T>) -> T {
+        let start = Instant::now();
+        let result = step.await;
+        let elapsed = start.elapsed().as_micros() as u64;
+        let stats = &mut self.0.state().objects;
+        match phase {
+            ObjectPhase::Wait => stats.wait_us += elapsed,
+            ObjectPhase::Prepare => {
+                stats.groups += 1;
+                stats.prepare_us += elapsed;
+            }
+            ObjectPhase::Put => stats.put_us += elapsed,
+            ObjectPhase::Publish => stats.publish_us += elapsed,
+        }
+        result
     }
 
     /// Reuse a bounded queue slot for a best-effort discard. A saturated

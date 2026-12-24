@@ -4,6 +4,7 @@
 use super::*;
 use crate::auth::session::lookup_session_tx;
 use crate::domain::quota::finish_upload_reservation;
+use crate::http::storage::ObjectPhase;
 use bytes::Bytes;
 use futures_util::future::join_all;
 
@@ -168,7 +169,10 @@ pub(crate) async fn upload(
     items: Vec<Upload>,
     last: bool,
 ) -> ApiResult<Option<(usize, ApiError)>> {
-    let plan = prepare(st, ctx, principal, &items).await?;
+    let plan = st
+        .uploads
+        .measure(ObjectPhase::Prepare, prepare(st, ctx, principal, &items))
+        .await?;
     let puts = plan.iter().zip(items).map(|(item, upload)| async move {
         if let Some(intent) = item.intent {
             let bytes = upload.data.ok_or_else(ApiError::unavailable)?;
@@ -176,7 +180,9 @@ pub(crate) async fn upload(
         }
         Ok::<_, ApiError>(())
     });
-    let mut failure = join_all(puts)
+    let mut failure = st
+        .uploads
+        .measure(ObjectPhase::Put, join_all(puts))
         .await
         .into_iter()
         .enumerate()
@@ -186,14 +192,19 @@ pub(crate) async fn upload(
         if count == 0 {
             break;
         }
-        match publish(
-            st,
-            ctx,
-            principal,
-            &plan[..count],
-            last && failure.is_none(),
-        )
-        .await
+        match st
+            .uploads
+            .measure(
+                ObjectPhase::Publish,
+                publish(
+                    st,
+                    ctx,
+                    principal,
+                    &plan[..count],
+                    last && failure.is_none(),
+                ),
+            )
+            .await
         {
             Ok(()) => break,
             // Only a callback that aborted before COMMIT can return a
