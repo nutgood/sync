@@ -30,6 +30,7 @@ jobs:
         run: |
           deploy/compose/check.sh
           deploy/helm/check.sh
+          deploy/images/test-pins.sh
       - name: Test storage and transaction boundaries
         run: |
           cargo test --locked -p fsync-server --lib --test store_sqlite \

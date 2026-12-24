@@ -10,15 +10,41 @@ Publication also requires the [PostgreSQL recovery drills](../../scripts/test-po
 | `ghcr.io/nutgood/drive` | 8081 | Static Svelte / WebAssembly app, with the API origin supplied at startup |
 | `ghcr.io/nutgood/sync-host` | 8080 | Combined server for a single origin |
 
-Main builds publish `main`, `latest` and `sha-<40-character-commit>`. Version tags add their own tag. Use the digest from the successful run's **release-manifest** artifact or a release's `images.txt` to pin a deployment. An index digest works for both architectures. Record the matching source revision and all digests for rollback. Verify publisher identity before installation. For example, with [GitHub CLI](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) and the downloaded manifest, run
+Main builds publish `main`, `latest` and `sha-<40-character-commit>`. Version tags add their own tag. An index digest works for both architectures.
+
+## Pin verified images
+
+Choose a trusted full commit SHA and its successful [image run](https://github.com/nutgood/sync/actions/workflows/images.yml). From the matching source checkout, use Bash and an authenticated [GitHub CLI](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) with registry read access. Set `RUN_ID` and `COMMIT` independently of the downloaded file. Keep one directory per release outside the checkout.
 
 ```sh
-while read -r image; do
-  gh attestation verify "oci://$image" --repo nutgood/sync
-done < images.txt
+set -eu
+release="$HOME/sync-releases/${RUN_ID:?set RUN_ID}"
+mkdir -p "$release"
+gh run download "$RUN_ID" -R nutgood/sync -n release-manifest -D "$release"
+deploy/images/pin.sh compose "${COMMIT:?set COMMIT}" "$release/images.txt" > "$release/images.env.new"
+mv "$release/images.env.new" "$release/images.env"
 ```
 
-For [Compose](../compose/README.md), set `SYNC_IMAGE` to the pinned combined image. For [separate origins](../../docs/browser-apps.md), set `SYNC_API_IMAGE` and `DRIVE_WEB_IMAGE` instead. Pull the selected images before starting, then run Compose with `up -d --wait --no-build`. Use [the Helm chart](../../charts/sync/README.md#separate-drive-and-sync) with `image.repository`, `image.digest` and the equivalent `web.image` fields. Keep API, browser and operator origins stable across upgrades.
+[The helper](pin.sh) verifies the manifest and all three image attestations against the repository, workflow and source revision. It prints settings only after every check passes. It does not pull the image layers or change a running deployment. You can also supply a versioned release's `images.txt`.
+
+For [Compose](../compose/README.md), use both environment files on every command. Omit `--env-file .env` when using defaults. Keep any additional `-f` options for your profile. Exported shell variables override env files, so clear stale image settings before checking the resolved images.
+
+```sh
+unset SYNC_IMAGE SYNC_API_IMAGE DRIVE_WEB_IMAGE
+docker compose --env-file .env --env-file "$release/images.env" config --images
+```
+
+The combined stack uses `SYNC_IMAGE`. [Separate origins](../../docs/browser-apps.md) use `SYNC_API_IMAGE` and `DRIVE_WEB_IMAGE`. After the [upgrade checks](../compose/README.md#upgrade-an-existing-deployment), pull the selected images and use `up -d --wait --no-build`.
+
+For [Helm](../../charts/sync/README.md#separate-drive-and-sync), choose `helm-split` for separate origins or `helm-combined` for a single origin. The overlay sets image digests and `web.enabled`. Supply it last on every render and upgrade, together with your normal values.
+
+```sh
+deploy/images/pin.sh helm-split "$COMMIT" "$release/images.txt" > "$release/images.yaml.new" &&
+  mv "$release/images.yaml.new" "$release/images.yaml"
+helm template team charts/sync -f your-values.yaml -f "$release/images.yaml"
+```
+
+Retain the old pins, configuration and matching database and object backup. A schema change can require a [coordinated stop and restore](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment) for rollback. Keep API, browser and operator origins stable.
 
 ## Portable releases
 

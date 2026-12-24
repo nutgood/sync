@@ -42,7 +42,7 @@ for node in $(kind get nodes --name my-cluster); do
 done
 ```
 
-For a remote cluster, use the [published images](../../deploy/images/README.md) or your own registry. Set `image.repository` and `image.tag` or `image.digest` in a private values file and supply `-f your-values.yaml` on install and every upgrade. A digest takes precedence over the tag. Use `imagePullSecrets` for private registries. The default `sync-host:local` refers to your build.
+For a remote cluster, [generate a verified image overlay](../../deploy/images/README.md#pin-verified-images) and supply it after your private values file on install and every upgrade. For your own registry, set `image.repository` and `image.tag` or `image.digest` directly in `your-values.yaml`. A digest takes precedence over the tag. Use `imagePullSecrets` for private registries. The default `sync-host:local` refers to your build.
 
 For the port-forwarded instance, read the operator key privately in another terminal.
 
