@@ -14,3 +14,14 @@ export async function upload(space: Space, files: readonly File[], options?: Tra
 export async function download(space: Space, name: string, handle: FileSystemFileHandle, options?: TransferOptions) {
   return space.readTo("/" + name, await handle.createWritable(), options);
 }
+
+// Use distinct root-level file names and a destination chosen for these
+// files. A successful save replaces a same-named file in that directory.
+export function downloadSelection(
+  space: Space, names: readonly string[], directory: FileSystemDirectoryHandle, options?: TransferOptions,
+) {
+  return space.readManyTo(names.map(name => ({
+    path: "/" + name,
+    open: async () => (await directory.getFileHandle(name, {create: true})).createWritable(),
+  })), options);
+}

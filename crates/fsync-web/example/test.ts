@@ -1,6 +1,6 @@
 // Headless fixture. Nothing in the SDK includes this test entry point.
 import { fromLogin } from "@fsync/browser";
-import { connect, upload, download } from "./files.js";
+import { connect, upload, download, downloadSelection } from "./files.js";
 import { library } from "./library.js";
 import type { Database, Change, Space, Sync, Transfers } from "@fsync/browser";
 
@@ -36,11 +36,7 @@ class Example {
   }
 
   async saveSelection(names: string[]) {
-    const root = await navigator.storage.getDirectory();
-    return this.space.readManyTo(names.map(name => ({
-      path: "/" + name,
-      open: async () => (await root.getFileHandle(name, {create: true})).createWritable(),
-    })));
+    return downloadSelection(this.space, names, await navigator.storage.getDirectory());
   }
 
   async save(name: string) {
