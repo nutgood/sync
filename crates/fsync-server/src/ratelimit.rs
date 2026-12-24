@@ -364,7 +364,9 @@ async fn shared<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     // No process-local fallback on a database error. Never translate a
     // coordination failure into an incorrect "too many requests" response.
+    let permit = crate::store::admit(store.as_ref(), crate::store::Work::RateLimit).await?;
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let db = store
             .cluster_store()
             .ok_or_else(|| StoreError::Backend("missing cluster coordinator".into()))?;

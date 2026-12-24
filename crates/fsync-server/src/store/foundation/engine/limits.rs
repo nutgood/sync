@@ -1,16 +1,17 @@
 //! Bound application work independently of the blocking pool and the
 //! control plane. A backlog of writers always leaves slots for reads.
 use super::*;
+use crate::store::Work;
 use crate::store::retry::Queue;
 use std::hash::{BuildHasher, RandomState};
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
-
-const REQUESTS: usize = 64;
-const WRITES: usize = 48;
+use tokio::sync::{Mutex, Semaphore};
 
 pub(super) struct Limits {
-    requests: Semaphore,
-    writers: Semaphore,
+    reads: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    rates: Arc<Semaphore>,
+    reports: Arc<Semaphore>,
+    workers: Arc<Semaphore>,
     queues: Vec<Queue>,
     hash: RandomState,
 }
@@ -18,8 +19,11 @@ pub(super) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            requests: Semaphore::new(REQUESTS),
-            writers: Semaphore::new(WRITES),
+            reads: Arc::new(Semaphore::new(48)),
+            writes: Arc::new(Semaphore::new(48)),
+            rates: Arc::new(Semaphore::new(32)),
+            workers: Arc::new(Semaphore::new(8)),
+            reports: Arc::new(Semaphore::new(2)),
             queues: (0..4096).map(|_| Arc::new(Mutex::default())).collect(),
             hash: RandomState::new(),
         }
@@ -27,15 +31,14 @@ impl Default for Limits {
 }
 
 impl Limits {
-    pub(super) fn enter(
-        &self,
-        write: bool,
-    ) -> Result<(SemaphorePermit<'_>, Option<SemaphorePermit<'_>>)> {
-        fn acquire(s: &Semaphore) -> Result<SemaphorePermit<'_>> {
-            s.try_acquire().map_err(|_| StoreError::PoolBusy)
+    pub(super) fn slots(&self, work: Work) -> Arc<Semaphore> {
+        match work {
+            Work::Read => self.reads.clone(),
+            Work::Write => self.writes.clone(),
+            Work::RateLimit => self.rates.clone(),
+            Work::Report => self.reports.clone(),
+            Work::Maintenance => self.workers.clone(),
         }
-        let writer = write.then(|| acquire(&self.writers)).transpose()?;
-        Ok((acquire(&self.requests)?, writer))
     }
 
     fn gate(&self, owner: &[u8]) -> Queue {
@@ -64,21 +67,3 @@ impl Tx<'_> {
 }
 
 pub(super) use crate::store::retry::Turn;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn capacity_is_released_and_reads_have_a_reserve() {
-        let limits = Limits::default();
-        let writers: Vec<_> = (0..WRITES).map(|_| limits.enter(true).unwrap()).collect();
-        assert!(matches!(limits.enter(true), Err(StoreError::PoolBusy)));
-        let readers: Vec<_> = (WRITES..REQUESTS)
-            .map(|_| limits.enter(false).unwrap())
-            .collect();
-        assert!(matches!(limits.enter(false), Err(StoreError::PoolBusy)));
-        drop(writers);
-        let _writer = limits.enter(true).unwrap();
-        drop(readers);
-    }
-}

@@ -137,8 +137,6 @@ impl FoundationStore {
         plan: Option<&mut WriteRetry>,
         mut f: impl FnMut(&mut Tx<'_>) -> Result<()>,
     ) -> Result<()> {
-        let write = plan.is_some();
-        let _permits = self.limits.enter(write)?;
         let raw = self.begin()?;
         let admission = self.fence(&raw)?;
         let mut tx = Tx {
@@ -186,6 +184,9 @@ fn retry<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 impl MetaStore for FoundationStore {
+    fn slots(&self, work: crate::store::Work) -> Option<Arc<tokio::sync::Semaphore>> {
+        Some(self.limits.slots(work))
+    }
     fn cluster_store(&self) -> Option<&dyn crate::store::ClusterStore> {
         Some(self)
     }

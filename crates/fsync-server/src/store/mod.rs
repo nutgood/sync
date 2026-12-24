@@ -6,6 +6,9 @@
 //! against it; [`sqlite::SqliteStore`] is the single-node implementation (S-5).
 
 mod activity;
+mod admission;
+pub use admission::Work;
+pub(crate) use admission::{admit, maintenance};
 mod retry;
 pub use crate::cluster::ClusterStore;
 pub use activity::DatabaseActivity;
@@ -508,6 +511,12 @@ pub enum StoreStats {
 
 /// A transactional ordered key-value store (spec 3.1, server.md S-3.1).
 pub trait MetaStore: Send + Sync + 'static {
+    /// Optional async admission queues. Backends with their own connection
+    /// or request queues keep using them.
+    fn slots(&self, _work: Work) -> Option<Arc<tokio::sync::Semaphore>> {
+        None
+    }
+
     /// A local SQLite store can group queued writes behind one durable commit.
     fn sqlite(&self) -> Option<&SqliteStore> {
         None
@@ -628,7 +637,13 @@ where
     E: From<StoreError> + Send + 'static,
     F: FnMut(&mut dyn ReadTx) -> Result<T, E> + Send + 'static,
 {
+    let permit = admit(
+        store.as_ref(),
+        if report { Work::Report } else { Work::Read },
+    )
+    .await?;
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut slot_err: Option<E> = None;
         let mut slot_ok: Option<T> = None;
         let mut callback = |tx: &mut dyn ReadTx| {
@@ -887,7 +902,9 @@ where
     loop {
         let st = Arc::clone(&store);
         let turn = retry.enter().await.map_err(E::from)?;
+        let permit = admit(st.as_ref(), Work::Write).await?;
         let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             #[cfg(not(feature = "foundationdb"))]
             let _turn = turn;
             #[cfg(feature = "foundationdb")]

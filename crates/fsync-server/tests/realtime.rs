@@ -1154,3 +1154,60 @@ async fn failed_backlog_read_after_ack_forces_reconnect() {
     assert!(is_ack(&w.subscribe(9, &sp, 0, sp.len() - 1).await, 9));
     assert_eq!(w.closed_with().await, Some(1001));
 }
+
+/// A keyring change causes a burst of independent membership reads. They
+/// must queue outside the blocking executor, even with no immediate slots.
+#[cfg(feature = "foundationdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires disposable FoundationDB and S3"]
+async fn membership_refresh_queues_without_losing_subscribers() {
+    use fsync_server::store::Work;
+    let (writer, reader) = H::cluster_pair().await;
+    let (a, s) = person(&writer, "owner@example.org").await;
+    let (b, _) = person(&writer, "new-member@example.org").await;
+    let mut space = create(&writer, &a, &s, &[]).await;
+    let mut sockets = Vec::new();
+    for _ in 0..96 {
+        let mut socket = Ws::login(&reader, &s).await;
+        let ack = socket.subscribe(1, &space, 0, space.len() - 1).await;
+        assert!(is_ack(&ack, 1));
+        sockets.push(socket);
+    }
+    let db = &reader.srv.server().state().meta;
+    let reads = db.slots(Work::Read).unwrap();
+    let slots = reads.available_permits();
+    assert!(slots > 0 && slots < sockets.len());
+    let busy = reads.acquire_many_owned(slots as u32).await.unwrap();
+    let add = space.add_member(record(&b, Role::Writer, false), &a, None);
+    writer
+        .scbor(
+            &s,
+            "/v1/keyring",
+            keyring_append(vec![add], vec![], vec![], None),
+        )
+        .await
+        .ok();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for lane in [Work::Maintenance, Work::Write, Work::RateLimit] {
+        assert!(db.slots(lane).unwrap().try_acquire_owned().is_ok());
+    }
+    drop(busy);
+    for socket in &mut sockets {
+        assert!(matches!(socket.recv().await.frame, Frame::Keyring(_)));
+    }
+    let batch = space.batch(&a, vec![tree_op(1, space.cur_epoch())]);
+    writer
+        .scbor(
+            &s,
+            &format!("/v1/spaces/{}/log", space.hex()),
+            batch.clone(),
+        )
+        .await
+        .ok();
+    for socket in &mut sockets {
+        let Frame::Batches(got) = socket.recv().await.frame else {
+            panic!("subscription lost")
+        };
+        assert_eq!(got.records[0].batch.to_cbor(), batch);
+    }
+}

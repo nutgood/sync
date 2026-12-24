@@ -153,6 +153,10 @@ impl Workers {
 
     /// Runs one worker to completion.
     pub async fn run(&self, w: Worker) -> Result<WorkReport, ApiError> {
+        crate::store::maintenance(self.run_pass(w)).await
+    }
+
+    async fn run_pass(&self, w: Worker) -> Result<WorkReport, ApiError> {
         let n = match w {
             Worker::Resets => crate::domain::accounts::run_resets(&self.state).await?,
             Worker::NamespaceRefresh => crate::nsmanifest::run_refresh_worker(&self.state).await?,
