@@ -1,5 +1,25 @@
 import { expect, test } from "@playwright/test";
 import { ChunkPool, type SealInput } from "../../crates/fsync-web/browser/chunk-pool";
+import { Helpers } from "../../crates/fsync-web/browser/helpers";
+
+test("worker startup overlaps compilation and closing the pool discards a late module", async () => {
+  const compiled = new WebAssembly.Module(Uint8Array.of(0,97,115,109,1,0,0,0));
+  let messages = 0;
+  const worker = {onmessage: null as null | (() => Promise<void>), terminate() {}, postMessage() { messages++; }};
+  let finish: ((module: WebAssembly.Module) => void) | undefined;
+  const helpers = new Helpers(() => new Promise(resolve => { finish = resolve; }), () => worker as unknown as Worker);
+  const port = helpers.open();
+  try {
+    expect(finish).toBeDefined();
+    const fallback = new Promise<unknown>(resolve => { port.onmessage = e => resolve(e.data); });
+    const started = worker.onmessage!();
+    helpers.close();
+    finish!(compiled);
+    await started;
+    expect(messages).toBe(0);
+    expect(await fallback).toBeNull();
+  } finally { port.close(); helpers.close(); }
+});
 
 function chunk(n:number):SealInput {
   return [new Uint8Array(32).fill(n),new Uint8Array(19),new Uint8Array([n])];

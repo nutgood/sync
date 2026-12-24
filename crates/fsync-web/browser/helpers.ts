@@ -26,11 +26,14 @@ export class Helpers {
       const helper = this.spawn();
       this.workers.add(helper);
       helper.onerror = event => { event.preventDefault(); fail(); };
+      // Start the first module fetch while the worker loads its script.
+      // The document shares one compilation across all of its helpers.
+      const ready = this.compile().catch(() => null);
       helper.onmessage = async () => {
         helper.onmessage = null;
         try {
-          const module = await this.compile();
-          if (this.workers.has(helper)) helper.postMessage({port,module}, [port]);
+          const module = await ready;
+          if (module && this.workers.has(helper)) helper.postMessage({port,module}, [port]);
           else fail();
         } catch { fail(); }
       };
