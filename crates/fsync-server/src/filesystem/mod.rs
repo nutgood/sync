@@ -257,6 +257,11 @@ impl Catalog {
                 modified,
             } => self.begin(user, parent, name, size, replace, modified)?,
             UploadStatus { upload } => self.status(user, upload)?,
+            UploadChecksums {
+                upload,
+                offset,
+                through,
+            } => self.prefix(user, &upload, offset, through)?.checksums()?,
             Finish { upload, copy_as } => Reply::Entry {
                 entry: self.finish(user, upload, copy_as)?,
             },

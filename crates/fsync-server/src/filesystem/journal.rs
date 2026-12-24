@@ -98,14 +98,16 @@ impl Intent {
             if !portable && paths::exchange(&a, src, &b, dst)? {
                 return Ok(());
             }
-            paths::move_exclusive(&b, dst, &db.dirs.work, retired, prior)?;
+            paths::park(&b, dst, &db.dirs.work, retired)?;
             db.dirs.work.sync_all()?;
             b.sync_all()?;
             if !at(&db.dirs.work, retired)?.is_some_and(|got| prior.same_after_rename(&got)) {
                 return Err(Fault::Conflict);
             }
         }
-        if portable {
+        if matches!(self.destination, Place::Trash(_)) {
+            paths::park(&a, src, &b, dst)
+        } else if portable {
             paths::portable_move(&a, src, &b, dst, &self.stamp)
         } else {
             paths::move_exclusive(&a, src, &b, dst, &self.stamp)

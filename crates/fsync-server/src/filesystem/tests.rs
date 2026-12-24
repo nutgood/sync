@@ -1352,3 +1352,152 @@ fn lost_responses_survive_restarts_without_reapplying_mutations() {
     db.expire().unwrap();
     replay(&db, new_folder, "delete").unwrap();
 }
+
+#[test]
+fn resumption_checksums_cover_each_block_and_the_exact_durable_tail() {
+    use fsync_proto::filesystem::PART;
+    use sha2::{Digest, Sha256};
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(5)).unwrap();
+    let size = u64::from(PART);
+    let key = start(&db, "clip.mp4", size * 2, None);
+    let user = &[1; 48];
+    let bytes = vec![0x6a; size as usize];
+    db.part(user, key.clone(), 0, &bytes).unwrap();
+    db.part(user, key.clone(), size, b"end").unwrap();
+    let through = size + 3;
+    let check = |pos| {
+        db.prefix(user, &key, pos, through)
+            .unwrap()
+            .checksums()
+            .unwrap()
+    };
+    let first = hex::encode(Sha256::digest(&bytes));
+    let last = hex::encode(Sha256::digest(b"end"));
+    assert_eq!(
+        check(0),
+        Reply::Checksums {
+            checksums: vec![first, last.clone()]
+        }
+    );
+    assert_eq!(
+        check(size),
+        Reply::Checksums {
+            checksums: vec![last]
+        }
+    );
+    assert!(matches!(
+        db.prefix(&[2; 48], &key, 0, through),
+        Err(Fault::Missing)
+    ));
+    assert!(matches!(
+        db.prefix(user, &key, 1, through),
+        Err(Fault::Bad(_))
+    ));
+    assert!(matches!(
+        db.prefix(user, &key, 0, size),
+        Err(Fault::Conflict)
+    ));
+    let running = db.prefix(user, &key, 0, through).unwrap();
+    db.part(user, key, through, b"more").unwrap();
+    assert!(matches!(running.checksums(), Err(Fault::Conflict)));
+}
+
+#[test]
+#[ignore = "set FSYNC_TEST_NATIVE_NFS to a disposable NFS directory, then run with --ignored"]
+fn native_nfs_round_trip() {
+    let root = std::env::var_os("FSYNC_TEST_NATIVE_NFS").expect("missing test mount");
+    let nas = tempfile::tempdir_in(root).unwrap();
+    let (t, cfg) = setup();
+    let d = t.path();
+    let base = nas.path().display().to_string();
+    let cfg = cfg
+        .replace(
+            &format!("{}/photos", d.display()),
+            &format!("{base}/photos"),
+        )
+        .replace(&format!("{}/state", d.display()), &format!("{base}/state"));
+    let cfg = format!("{cfg}require_nfs=true\n");
+    let dir = nas.path().join("photos");
+    fs::create_dir(&dir).unwrap();
+    let clock = ManualClock::new(10);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    fs::write(dir.join("photo"), "street").unwrap();
+    db.scan(0).unwrap();
+    let original = db.named(0, "photo").unwrap().unwrap().entry;
+    assert!(original.recoverable);
+    let user = &[1; 48];
+    let key = start(&db, "photo", 6, Some(&original));
+    db.part(user, key.clone(), 0, b"garden").unwrap();
+    let mut reader = fs::File::open(dir.join("photo")).unwrap();
+    let saved = db.finish(user, key, None).unwrap();
+    let mut previous = String::new();
+    reader.read_to_string(&mut previous).unwrap();
+    assert_eq!(previous, "street");
+    drop(reader);
+    assert_eq!(content(&db, &saved), "garden");
+    assert_eq!(fs::read(dir.join("photo")).unwrap(), b"garden");
+    let folder = db.mkdir(0, "trip".into()).unwrap();
+    let moved = db
+        .relocate(saved.target(), folder.node, "print".into())
+        .unwrap();
+    let key = match db
+        .begin(
+            user,
+            folder.node,
+            "print".into(),
+            6,
+            Some(moved.target()),
+            None,
+        )
+        .unwrap()
+    {
+        Reply::Upload { upload, .. } => upload,
+        _ => panic!(),
+    };
+    db.part(user, key.clone(), 0, b"market").unwrap();
+    fs::write(dir.join("stage"), "beach").unwrap();
+    fs::rename(dir.join("stage"), dir.join("trip/print")).unwrap();
+    assert!(matches!(
+        db.finish(user, key.clone(), None),
+        Err(Fault::Conflict)
+    ));
+    db.finish(user, key, Some("copy".into())).unwrap();
+    db.scan(folder.node).unwrap();
+    let other = db.named(folder.node, "print").unwrap().unwrap().entry;
+    assert_eq!(other.node, original.node);
+    assert_eq!(content(&db, &other), "beach");
+    let gone = db.delete(folder.target()).unwrap();
+    drop(db);
+    clock.set(120_000);
+    let db = open(d, &cfg, clock).unwrap();
+    db.recover().unwrap();
+    let back = db.restore(gone.target(), None, None, None).unwrap();
+    db.scan(back.node).unwrap();
+    assert_eq!(fs::read(dir.join("trip/print")).unwrap(), b"beach");
+    assert_eq!(fs::read(dir.join("trip/copy")).unwrap(), b"market");
+    let current = db.item(original.node).unwrap().entry;
+    let earliest = db
+        .restore(current.target(), Some(original.version), None, None)
+        .unwrap();
+    assert_eq!(content(&db, &earliest), "street");
+    let open_read = fs::File::open(dir.join("trip/print")).unwrap();
+    let trashed = db.delete(earliest.target()).unwrap();
+    assert_eq!(open_read.metadata().unwrap().len(), 6);
+    drop(open_read);
+    db.restore(trashed.target(), None, None, None).unwrap();
+    let gone = db.delete(back.target()).unwrap();
+    db.purge(Some(gone.target()), None).unwrap();
+    db.clean(256).unwrap();
+    assert_eq!(db.usage().unwrap().history_bytes, 0);
+    for part in ["objects", "trash", "work"] {
+        assert_eq!(
+            fs::read_dir(nas.path().join("state").join(part))
+                .unwrap()
+                .count(),
+            0,
+            "{part}"
+        );
+    }
+}

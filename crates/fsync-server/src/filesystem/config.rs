@@ -139,6 +139,7 @@ impl Mapping {
             access,
             history: self.history,
             keep: self.keep,
+            trash_days: self.trash_days,
         }
     }
 }

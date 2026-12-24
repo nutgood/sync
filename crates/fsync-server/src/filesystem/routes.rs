@@ -91,6 +91,22 @@ async fn action(
     let request: Action = auth.json()?;
     super::authorize(role, &request)?;
     let user = principal(session);
+    if let Action::UploadChecksums {
+        upload,
+        offset,
+        through,
+    } = request
+    {
+        let prefix = mount
+            .run(&state, session, move |db| {
+                db.prefix(&user, &upload, offset, through)
+            })
+            .await?;
+        let reply = tokio::task::spawn_blocking(move || prefix.checksums())
+            .await
+            .map_err(ApiError::internal)??;
+        return Ok(json(&reply));
+    }
     let ticket = if let Some(value) = headers
         .get(crate::idempotency::HEADER)
         .filter(|_| request.mutates())

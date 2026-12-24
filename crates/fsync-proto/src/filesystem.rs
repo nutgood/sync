@@ -65,6 +65,9 @@ pub struct Space {
     pub history: History,
     /// Maximum number of prior file versions.
     pub keep: u32,
+    /// Configured lifetime of directly deleted items, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_days: Option<u32>,
 }
 
 /// No special files or symlinks are exposed.
@@ -332,6 +335,16 @@ pub enum Action {
         /// Opaque handle returned by Begin.
         upload: String,
     },
+    /// Verify a reselected local file against an unfinished upload. The
+    /// last block ends at the current durable offset, even when not aligned.
+    UploadChecksums {
+        /// Opaque handle returned by Begin.
+        upload: String,
+        /// Start of a block aligned to PART.
+        offset: u64,
+        /// Expected current durable prefix length from Uploads.
+        through: u64,
+    },
     /// Publish an upload. A rejected conditional replace leaves the upload
     /// staged so the caller can rescue it by choosing a different file name.
     Finish {
@@ -357,6 +370,7 @@ impl Action {
                 | Self::Changes { .. }
                 | Self::Versions { .. }
                 | Self::UploadStatus { .. }
+                | Self::UploadChecksums { .. }
                 | Self::Uploads
                 | Self::Usage
         )
@@ -418,6 +432,12 @@ pub enum Reply {
         upload: String,
         /// Persisted prefix length.
         offset: u64,
+    },
+    /// Checksums for validating a durable prefix after a browser restart.
+    Checksums {
+        /// Up to 16 SHA-256 digests in lowercase hex. Each covers a
+        /// consecutive PART-byte block, except for the last short block.
+        checksums: Vec<String>,
     },
     /// Completed action with no entry.
     Done,

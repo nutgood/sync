@@ -210,6 +210,10 @@ impl Catalog {
         if let Some(time) = upload.modified {
             super::attributes::modified(&stage, time)?;
         }
+        // The NFS client parks an unlinked file under a hidden .nfs
+        // alias while any local descriptor remains open. Publication's
+        // link/unlink fallback requires the staged inode to have one name.
+        drop(stage);
         let (name, replace) = if let Some(name) = copy_as {
             (name, None)
         } else {
@@ -262,5 +266,61 @@ impl Catalog {
             for dir in [&self.dirs.trash,&self.dirs.objects,&self.dirs.work]{dir.sync_all()?;}
             Ok(rows.len())
         })
+    }
+}
+
+/// Only a durable, immutable prefix can be checked. Reads and hashing run
+/// outside the library lock and need at most one PART of scratch space.
+pub(super) struct Prefix {
+    file: std::fs::File,
+    stamp: paths::Stamp,
+    offset: u64,
+    through: u64,
+}
+
+impl Catalog {
+    pub(super) fn prefix(
+        &self,
+        user: &Principal,
+        key: &str,
+        offset: u64,
+        through: u64,
+    ) -> Result<Prefix> {
+        let upload = self.upload(user, key)?;
+        if upload.receipt.is_some() || through != upload.offset {
+            return Err(Fault::Conflict);
+        }
+        if !offset.is_multiple_of(u64::from(PART)) || offset >= through {
+            return Err(Fault::Bad("Invalid resume check range."));
+        }
+        let file = paths::staged(&self.dirs.work, key, false)?;
+        let stamp = paths::Stamp::require(&file)?;
+        if stamp.size < through {
+            return Err(Fault::Conflict);
+        }
+        Ok(Prefix {
+            file,
+            stamp,
+            offset,
+            through,
+        })
+    }
+}
+impl Prefix {
+    pub(super) fn checksums(self) -> Result<Reply> {
+        use sha2::{Digest, Sha256};
+        let mut checksums = Vec::new();
+        let mut buffer = vec![0; (self.through - self.offset).min(u64::from(PART)) as usize];
+        let mut pos = self.offset;
+        while pos < self.through && checksums.len() < 16 {
+            let n = (self.through - pos).min(u64::from(PART)) as usize;
+            self.file.read_exact_at(&mut buffer[..n], pos)?;
+            checksums.push(hex::encode(Sha256::digest(&buffer[..n])));
+            pos += n as u64;
+        }
+        if paths::Stamp::require(&self.file)? != self.stamp {
+            return Err(Fault::Conflict);
+        }
+        Ok(Reply::Checksums { checksums })
     }
 }

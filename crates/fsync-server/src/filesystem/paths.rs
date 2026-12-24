@@ -344,6 +344,19 @@ pub(super) fn exchange(a: &File, old: &str, b: &File, new: &str) -> Result<bool>
     }
 }
 
+/// Only the single library writer has access to this destination. Ordinary
+/// rename into a fresh private name works even on an NFS client that would
+/// leave a temporary second link while a reader holds an open descriptor.
+pub(super) fn park(a: &File, old: &str, private: &File, key: &str) -> Result<()> {
+    name(old)?;
+    if !valid_token(key) {
+        return Err(Fault::State("invalid private move key"));
+    }
+    absent(private, key)?;
+    fs::renameat(a, old, private, key)?;
+    Ok(())
+}
+
 pub(super) fn move_exclusive(a: &File, old: &str, b: &File, new: &str, want: &Stamp) -> Result<()> {
     name(old)?;
     name(new)?;
@@ -403,6 +416,8 @@ pub(super) fn finish_link(a: &File, old: &str, b: &File, new: &str, want: &Stamp
             && identity(&first)? == want.identity
         {
             b.sync_all()?;
+            drop(first);
+            drop(second);
             fs::unlinkat(a, old, AtFlags::empty())?;
             a.sync_all()?;
         }
