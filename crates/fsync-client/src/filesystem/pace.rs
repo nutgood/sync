@@ -48,7 +48,9 @@ impl Pace {
             let count = if width == IN_FLIGHT { 4 * width } else { width };
             let next = range.end.min(at + count as u64 * u64::from(PART));
             if let Err(error) = send(at..next, width).await {
-                self.0.set(None);
+                if super::transient(&error) {
+                    self.0.set(None);
+                }
                 return Err(error);
             }
             self.observe(start, host.now_ms(), next - at);

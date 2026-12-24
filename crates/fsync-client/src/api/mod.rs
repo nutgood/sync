@@ -313,23 +313,33 @@ impl Api {
     /// Sends a request that never uses the session (public and ID-token calls, session
     /// opening itself).
     pub(crate) async fn send_public(&self, req: Req) -> Result<HttpResponse, Error> {
-        let base = self.base_of(&req)?;
-        let http = self.build(&req, &base, Self::static_auth(&req.auth));
-        self.exchange(&req, http).await
+        self.without_session(&req).await
+    }
+
+    async fn without_session(&self, req: &Req) -> Result<HttpResponse, Error> {
+        let base = self.base_of(req)?;
+        let http = self.build(req, &base, Self::static_auth(&req.auth));
+        self.exchange(req, http).await
     }
 
     /// Sends a request. On `unauthorized` for a session request, opens a new session and
     /// retries once (C-7.3, C-17.4).
     pub(crate) async fn send(&self, mut req: Req) -> Result<HttpResponse, Error> {
+        self.send_ref(&mut req).await
+    }
+
+    /// Allow an idempotent caller to retain its request across transport
+    /// failures without copying the payload for a retry that may never happen.
+    pub(crate) async fn send_ref(&self, req: &mut Req) -> Result<HttpResponse, Error> {
         if req.auth == Auth::Session
             && let Some(b) = self.link_bearer.borrow().clone()
         {
             req.auth = Auth::Link(b);
         }
         if req.auth != Auth::Session {
-            return self.send_public(req).await;
+            return self.without_session(req).await;
         }
-        let base = self.base_of(&req)?;
+        let base = self.base_of(req)?;
         let target = format!("{}{}", base_path(&base), req.path);
         let mut retried = false;
         loop {
@@ -341,8 +351,8 @@ impl Api {
                 ("fsync-timestamp".to_string(), ts.to_string()),
                 ("fsync-mac".to_string(), b64_encode(&mac)),
             ];
-            let http = self.build(&req, &base, headers);
-            match self.exchange(&req, http).await {
+            let http = self.build(req, &base, headers);
+            match self.exchange(req, http).await {
                 Ok(r) => return Ok(r),
                 Err(Error::Server { code, .. }) if code == ErrorCode::Unauthorized && !retried => {
                     retried = true;

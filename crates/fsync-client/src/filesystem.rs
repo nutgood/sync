@@ -98,6 +98,40 @@ impl Filesystem<'_> {
         }
     }
 
+    /// Retry just this immutable range or replayable part. A sibling that
+    /// already succeeded never has to pass through the network again.
+    async fn transfer(&self, mut req: Req) -> Result<crate::HttpResponse, Error> {
+        let mut backoff = crate::retry::Backoff::new();
+        for _ in 0..2 {
+            let err = match self.api.send_ref(&mut req).await {
+                Ok(response) => return Ok(response),
+                Err(e) if transient(&e) => e,
+                Err(e) => return Err(e),
+            };
+            let delay = err
+                .problem()
+                .and_then(|p| p.retry_after)
+                .map(|s| s.saturating_mul(1000))
+                .unwrap_or_else(|| backoff.next_delay());
+            // Surface long cooldowns instead of retrying before the server permits it.
+            if delay > 10_000 {
+                return Err(err);
+            }
+            let wait = self.api.host.clock.sleep_ms(delay);
+            if req.method == Method::Post
+                && let Some(cancel) = self.api.host.read_cancel()
+            {
+                use futures::future::{Either, select};
+                if let Either::Left(_) = select(cancel, wait).await {
+                    return Err(crate::HostError::Cancelled.into());
+                }
+            } else {
+                wait.await;
+            }
+        }
+        self.api.send(req).await
+    }
+
     /// Read an exact byte range, pinned to a single file revision. Multiple
     /// calls with the same target cannot combine different observed versions.
     pub async fn read(&self, read: Read) -> Result<Vec<u8>, Error> {
@@ -107,7 +141,7 @@ impl Filesystem<'_> {
         let req = Req::new(Method::Post, format!("{}/read", self.path))
             .json(&read)?
             .cancellable_read();
-        let res = self.api.send(req).await?;
+        let res = self.transfer(req).await?;
         if res.body.len() != read.length as usize
             || res.header("content-type") != Some("application/octet-stream")
         {
@@ -186,7 +220,10 @@ impl Filesystem<'_> {
             format!("{}/uploads/{path}/{offset}", self.path),
         )
         .octets(bytes);
-        match self.api.json_resp(req).await? {
+        let response = self.transfer(req).await?;
+        match serde_json::from_slice(&response.body)
+            .map_err(|e| Error::Protocol(format!("response: {e}")))?
+        {
             Reply::Upload {
                 upload: returned,
                 offset: next,
@@ -289,4 +326,12 @@ impl Filesystem<'_> {
 
 fn valid_token(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn transient(e: &Error) -> bool {
+    matches!(e, Error::Offline)
+        || matches!(
+            e.code(),
+            Some(ProtoErrorCode::Unavailable | ProtoErrorCode::RateLimited)
+        )
 }

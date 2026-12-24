@@ -19,6 +19,7 @@ const FILE: Target = Target {
 #[derive(Clone, Default)]
 struct Probe {
     started: Rc<RefCell<Vec<u64>>>,
+    drop_once: Rc<RefCell<Vec<u64>>>,
     first_pending: Rc<Cell<usize>>,
     reply: Option<u64>,
 }
@@ -76,6 +77,15 @@ impl Transport for Probe {
             _ => unreachable!(),
         };
         self.started.borrow_mut().push(offset);
+        let fail = self.drop_once.borrow().iter().position(|v| *v == offset);
+        if let Some(i) = fail {
+            self.drop_once.borrow_mut().remove(i);
+            return Ok(HttpResponse {
+                status: 503,
+                headers: vec![("retry-after".into(), "2".into())],
+                body: Vec::new(),
+            });
+        }
         if self.started.borrow().len() == 2 {
             // After the single probe, deliver later responses first.
             for _ in 0..3 {
@@ -186,6 +196,48 @@ fn replay_checks_every_unconfirmed_part_and_reports_only_verified_positions() {
             end
         ]
     );
+}
+
+#[test]
+fn isolated_drops_retry_one_part_and_honor_server_backoff_in_each_direction() {
+    for upload in [false, true] {
+        let probe = Probe::default();
+        let inner = probe.open();
+        let lib = library(&inner);
+        let failed = [13 + P, 13 + 2 * P, 13 + 4 * P];
+        probe.drop_once.borrow_mut().extend(failed);
+        let before = inner.host.now_ms();
+        let end = 13 + 5 * P;
+        if upload {
+            let attempt = UploadAttempt {
+                start: 13,
+                id: KEY.into(),
+            };
+            block_on(lib.write_attempt(ID, 13..end, &mut Fragmented(end - 13), &attempt, |_| {}))
+                .unwrap();
+        } else {
+            let mut out = Vec::new();
+            block_on(lib.read_to(FILE, Some(6), 13..end, &mut out)).unwrap();
+            assert_eq!(out.len() as u64, end - 13);
+        }
+        // TestClock advances independently for each concurrent retry.
+        assert_eq!(inner.host.now_ms() - before, 6000);
+        let mut actual = probe.started.borrow().clone();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            [
+                13,
+                13 + P,
+                13 + P,
+                13 + 2 * P,
+                13 + 2 * P,
+                13 + 3 * P,
+                13 + 4 * P,
+                13 + 4 * P
+            ]
+        );
+    }
 }
 
 #[test]
