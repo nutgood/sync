@@ -83,7 +83,7 @@
       </div>
     {/if}
     {#if other}<p>Items in other people’s drives will stay in Trash.</p>{/if}
-    {#if items}<p class="retention">Storage updates after cleanup. Backups and other copies may still exist.</p>{/if}
+    {#if items}<p class="retention">Storage updates after cleanup. Backups, previews saved by older versions of Drive and other copies may still exist.</p>{/if}
   {/if}
   <div class="modal-actions">
     <Button disabled={busy} onclick={close}>{error?"Close dialog":"Cancel"}</Button>

@@ -199,6 +199,7 @@ pub(crate) struct Stage {
     pub versions: Vec<(u32, VersionRecord)>,
     pub pending_bytes: u64,
     pub discard_base_head: Option<fsync_proto::ids::Head>,
+    pub derivative: Option<crate::store::Derivative>,
     pub keys: Rc<EpochKeys>,
     pub account: AccountId,
     pub device: DeviceId,
@@ -228,6 +229,7 @@ impl Stage {
             versions: Vec::new(),
             pending_bytes: 0,
             discard_base_head: None,
+            derivative: None,
             keys,
             account: id.account_id(),
             device: id.device_id(),
@@ -567,6 +569,7 @@ impl Stage {
             uploads,
             self.pending_bytes,
             self.discard_base_head,
+            self.derivative,
             |intent| {
                 let mut b = WriteBatch::default();
                 for j in &jobs {

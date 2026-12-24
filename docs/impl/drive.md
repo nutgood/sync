@@ -226,8 +226,10 @@ complete at its original log position. It cannot overwrite a later restore.
 
 Drive can no longer restore discarded files. Sync releases their retained
 file versions in the same transaction. Duplicate data stays while other
-files reference it. Background cleanup, signed log entries, document
-snapshots, previous downloads and backups have separate lifetimes.
+files reference it. New thumbnails, search text and Office PDF previews
+are released with the file version. Signed log entries, document snapshots,
+previews published as independent application objects by older releases,
+previous downloads and backups have separate lifetimes.
 See [owner-confirmed deletion](../../PROTOCOL.md#86-owner-confirmed-trash-deletion).
 
 ## Limits to test with your workload

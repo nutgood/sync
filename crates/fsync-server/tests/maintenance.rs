@@ -302,6 +302,7 @@ fn put_version(
         tx,
         &tables::version::key(s, &node, seq, 0),
         &VersionRow {
+            derivatives: vec![],
             kind: kind.into(),
             version_id,
             parents: vec![],

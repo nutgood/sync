@@ -14,7 +14,7 @@ use fsync_proto::codec::{DecodeError, Decoder, Encode, Encoder};
 use fsync_proto::ids::{AccountId, DeviceId};
 use fsync_proto::op::{OpEnvelope, OpPlain};
 
-use crate::{MetaOp, OpPos, ROOT, TreeError, TreeState, keys};
+use crate::{MetaOp, NodeId, OpPos, ROOT, TreeError, TreeState, keys};
 
 /// Root metadata field reserved for the application event envelope.
 pub const FIELD: &str = "fsync.stream.v1";
@@ -35,6 +35,41 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Reserved, versioned last-value stream for recomputable file data.
+    pub fn derivative(node: NodeId, slot: u32) -> Option<Self> {
+        if slot > 1 {
+            return None;
+        }
+        Self::new(&format!("fsync.derived.{}.{slot}", node.to_hex()), 1)
+    }
+
+    /// The source of a derived stream, before sealing.
+    pub fn source(&self) -> Option<(NodeId, u32)> {
+        let (name, slot) = self.name.strip_prefix("fsync.derived.")?.split_once('.')?;
+        let node = NodeId::from_hex(name)?;
+        let slot = match slot {
+            "0" => 0,
+            "1" => 1,
+            _ => return None,
+        };
+        (Self::derivative(node, slot).as_ref() == Some(self)).then_some((node, slot))
+    }
+
+    /// The encrypted index groups all sharing periods of a derivative
+    /// under its file, so one discard can remove them without old keys.
+    /// The event payload and the sharing-period token remain sealed.
+    pub fn index(&self, token: &[u8; 32]) -> Self {
+        let mut index = Self::sealed(token);
+        if let Some((node, slot)) = self.source() {
+            index.name = format!("d{}{slot}{}", node.to_hex(), index.name);
+        }
+        index
+    }
+
+    fn is_derivative_index(&self) -> bool {
+        self.version == 0 && self.name.len() == 98
+    }
+
     /// A nonzero version names a distinct wire and reducer contract.
     pub fn new(name: &str, version: u32) -> Option<Self> {
         if name.is_empty() || name.len() > 192 || name.contains('\0') || version == 0 {
@@ -67,7 +102,10 @@ impl Stream {
 
     fn stored(name: &str, version: u32) -> Option<Self> {
         if version == 0
-            && name.len() == 64
+            && (name.len() == 64
+                || name.len() == 98
+                    && name.starts_with('d')
+                    && matches!(name.as_bytes()[33], b'0' | b'1'))
             && name
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -282,7 +320,10 @@ impl Header {
 /// collection without disclosing a stream name, descriptor or file key.
 pub(crate) fn manifest(value: &[u8]) -> Option<[u8; 32]> {
     let (h, _, bytes) = Header::decode(value).ok()?;
-    if h.stream.version() != 0 || !h.object {
+    // The source version owns replaceable objects. Keeping them reachable
+    // from checkpoints would defeat retirement and make a missing preview
+    // prevent publication of an otherwise complete checkpoint.
+    if h.stream.version() != 0 || !h.object || h.stream.is_derivative_index() {
         return None;
     }
     let mut d = Decoder::new(bytes);
@@ -300,6 +341,34 @@ pub(crate) fn manifest(value: &[u8]) -> Option<[u8; 32]> {
 pub type Record = (u64, Header, Vec<u8>);
 
 impl<S: PageStore> TreeState<S> {
+    pub(crate) async fn remove_derivatives(
+        &self,
+        node: NodeId,
+        writes: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<(), TreeError> {
+        let prefix = [PREFIX.as_slice(), b"d", node.to_hex().as_bytes()].concat();
+        let mut end = prefix.clone();
+        *end.last_mut().unwrap() += 1;
+        let mut start = Bound::Included(prefix);
+        loop {
+            let rows = self.scan(start, Bound::Excluded(end.clone()), 128).await?;
+            let Some((last, _)) = rows.last() else { break };
+            start = Bound::Excluded(last.clone());
+            let more = rows.len() == 128;
+            for (key, _) in rows {
+                // A regular 64-character token can start with the same
+                // prefix. Only the longer, reserved derivative keys match.
+                if key.len() == PREFIX.len() + 98 + 17 {
+                    writes.insert(key, None);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Complete records *after* the given cursor. Gaps for unrelated writes are normal.
     pub async fn stream_page(
         &self,

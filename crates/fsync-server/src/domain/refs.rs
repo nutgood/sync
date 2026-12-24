@@ -54,6 +54,7 @@ pub fn insert_version(
         tx,
         &tables::version::key(space, &v.node_tag, seq, op),
         &VersionRow {
+            derivatives: vec![],
             kind: v.kind.to_string(),
             version_id: v.version_id,
             parents: v.parents.clone(),

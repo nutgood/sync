@@ -207,6 +207,26 @@ compaction can replace an earlier prefix and a later refresh can release
 the corresponding local containers. Neither log pruning nor compaction
 guarantees erasure of earlier ciphertext.
 
+## Replaceable previews
+
+Use a derivative for data the app can regenerate from a file. A slot is
+local to its file. Slot 0 and slot 1 each hold one replaceable object per
+version. Publishing discloses the association with the opaque source version
+to the host. A missing preview is a cache miss.
+
+```rust
+let preview = space.derivative_stream(node, 0)?;
+let reader = preview.reader().await?;
+reader.replace_derivative(node, version, 0, &encoded).await?;
+```
+
+Include the version ID in the application's payload. When reading with
+`latest(max_bytes)`, check both that ID and the entry's signed author
+against the current file before displaying the result. Retention and
+permanent deletion release these objects with the source version. The
+encrypted index is checkpointed without keeping a second durable reference
+to the object. See [the wire contract](../../PROTOCOL.md#87-replaceable-file-derivatives).
+
 ## Immutable blob catalogue
 
 ```rust

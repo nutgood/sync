@@ -407,7 +407,18 @@ pub(crate) async fn enqueue(
     pending_bytes: u64,
     extra: impl FnOnce(u64) -> WriteBatch,
 ) -> Result<u64, Error> {
-    enqueue_guarded(inner, s, label, ops, uploads, pending_bytes, None, extra).await
+    enqueue_guarded(
+        inner,
+        s,
+        label,
+        ops,
+        uploads,
+        pending_bytes,
+        None,
+        None,
+        extra,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,6 +430,7 @@ pub(crate) async fn enqueue_guarded(
     uploads: Vec<ManifestId>,
     pending_bytes: u64,
     discard_base_head: Option<fsync_proto::ids::Head>,
+    derivative: Option<crate::store::Derivative>,
     extra: impl FnOnce(u64) -> WriteBatch,
 ) -> Result<u64, Error> {
     if ops.is_empty() {
@@ -443,6 +455,7 @@ pub(crate) async fn enqueue_guarded(
         created_ms: inner.now_ms(),
         pending_bytes,
         discard_base_head,
+        derivative,
     };
     put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
     b.extend(extra(id));
@@ -491,6 +504,7 @@ pub(crate) async fn enqueue_many(
             created_ms: inner.now_ms(),
             pending_bytes: 0,
             discard_base_head: None,
+            derivative: None,
         };
         put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
         ids.push(id);
@@ -589,6 +603,10 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
         return Err(crate::trash::changed());
     }
     if crate::streams::stale(cell, &intent)? {
+        if intent.derivative.is_some() {
+            drop(st);
+            return cancel(inner, cell, id).await;
+        }
         return block(
             inner,
             &s,
@@ -868,6 +886,11 @@ pub(crate) async fn flush_space(
                         continue;
                     };
                     if crate::streams::stale(cell, &i)? {
+                        if i.derivative.is_some() {
+                            drop(_st);
+                            cancel(inner, cell, i.id).await?;
+                            continue;
+                        }
                         block(
                             inner,
                             &s,
@@ -897,6 +920,11 @@ pub(crate) async fn flush_space(
                             ..
                         },
                     ) => return Err(e),
+                    Err(Error::Server { .. }) if cur.derivative.is_some() => {
+                        drop(_st);
+                        cancel(inner, cell, cur.id).await?;
+                        continue;
+                    }
                     Err(Error::Server { code, .. }) => {
                         // C-16.4: quota_exceeded, not_writer, missing_chunk after retries...
                         block(inner, &s, cur, code).await?;
@@ -935,6 +963,7 @@ pub(crate) async fn flush_space(
                 signed.bytes.0.clone(),
                 cell.base(),
                 first.discard_base_head.is_some(),
+                first.derivative,
             )
             .await;
         match r {
@@ -990,6 +1019,24 @@ async fn handle_append_error(
         return Err(e);
     };
     inner.set_online(true);
+    // Derived objects are disposable. A stale source or unsupported host
+    // must not leave a preview blocking the original or later user writes.
+    if intent.derivative.is_some()
+        && matches!(
+            code,
+            ErrorCode::HeadConflict
+                | ErrorCode::NotFound
+                | ErrorCode::NotWriter
+                | ErrorCode::NotMember
+                | ErrorCode::InvalidRequest
+                | ErrorCode::BatchTooLarge
+                | ErrorCode::MissingChunk
+                | ErrorCode::QuotaExceeded
+        )
+    {
+        cancel_sent(inner, cell, &intent).await?;
+        return Ok(None);
+    }
     // A rejected deletion has no user data to recover, and must not block
     // future writes or be retried against a newer view of the trash.
     if intent.discard_base_head.is_some()
@@ -1223,6 +1270,7 @@ mod tests {
             created_ms: 5,
             pending_bytes: 7,
             discard_base_head: None,
+            derivative: None,
         };
         let p = PendingWrite::from(&i);
         assert_eq!(p.state, "blocked");
@@ -1248,6 +1296,7 @@ mod tests {
             created_ms: 5,
             pending_bytes: 0,
             discard_base_head: None,
+            derivative: None,
         };
         let mut b = WriteBatch::default();
         put_rec(

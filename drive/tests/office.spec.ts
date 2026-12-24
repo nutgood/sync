@@ -1,7 +1,7 @@
 import { unzipSync } from "fflate";
 import { docx, odf, pptx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
-import { action, add, button, bytes, choose, createLink, field, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
+import { action, add, button, bytes, choose, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
@@ -231,6 +231,18 @@ test("encrypted previews can be searched on a second device and follow replaceme
   await action(second,item,"Version history");
   await expect(button(second,"Restore")).toHaveCount(1);
   await button(second,"Close").click();
+  await action(second,item,"Move to trash");
+  await button(second,"Move to trash").click();
+  await expect(open(second,item)).toHaveCount(0);
+  await sync(second);
+  await button(second,"Trash").click();
+  await button(second,"Empty trash").click();
+  await dialog(second).getByRole("button",{name:"Empty trash",exact:true}).click();
+  await expect(heading(second,"Trash is empty")).toBeVisible();
+  await sync(page);
+  await expect(open(page,item)).toHaveCount(0);
+  await field(page,"Search files and folders").fill("INLETS");
+  await expect(open(page,item)).toHaveCount(0);
   await second.close();
 });
 

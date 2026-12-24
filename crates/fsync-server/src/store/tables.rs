@@ -685,6 +685,16 @@ pub struct VersionRow {
     pub manifest_id: Option<[u8; 32]>,
     pub committed_ms: Ms,
     pub superseded: bool,
+    /// Optional replaceable attachments. Absent on existing installations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derivatives: Vec<DerivativeRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivativeRow {
+    pub slot: u8,
+    #[serde(with = "serde_bytes")]
+    pub manifest_id: [u8; 32],
 }
 
 /// `version_id` value.
@@ -1343,6 +1353,7 @@ mod tests {
         assert_eq!(decode_row::<AccountRow>(Table::Account, &b2).unwrap(), row);
 
         let vr = VersionRow {
+            derivatives: vec![],
             kind: "version".into(),
             version_id: [9; 32],
             parents: vec![[1; 32], [2; 32]],

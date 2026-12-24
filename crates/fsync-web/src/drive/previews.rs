@@ -24,16 +24,13 @@ impl Drive {
         publish: bool,
         transfer: JsValue,
     ) -> Result<Value, Error> {
-        let (name, limit) = match part {
-            Part::Cover => ("cover", 192 * 1024),
-            Part::Pdf => ("pdf", 32 * 1024 * 1024),
+        let (slot, limit) = match part {
+            Part::Cover => (0, 192 * 1024),
+            Part::Pdf => (1, 32 * 1024 * 1024),
         };
         let miss = Ok(json!(false));
         let space = self.space(space).await?;
-        let reader = space
-            .stream(&format!("drive.preview.{name}.{node}"), 1)?
-            .reader()
-            .await?;
+        let reader = space.derivative_stream(node, slot)?.reader().await?;
         // A different writer must not supply a preview for somebody else's
         // version. If a checkpoint lacks attribution, use the original.
         let Some(head) = space
@@ -76,7 +73,9 @@ impl Drive {
             if data.len() == version.0.len() {
                 return miss;
             }
-            reader.replace_object(&data).await?;
+            reader
+                .replace_derivative(node, version, slot, &data)
+                .await?;
         } else {
             let Some(entry) = reader.latest(version.0.len() + limit).await? else {
                 return miss;

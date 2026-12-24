@@ -310,6 +310,14 @@ impl<S: PageStore> TreeState<S> {
         let Some(old) = self.record(op.node).await? else {
             return Ok(Err(NoEffect::UnknownNode));
         };
+        if old.deleted
+            && op
+                .set
+                .get("fsync.trash.discarded")
+                .is_some_and(Option::is_some)
+        {
+            self.remove_derivatives(op.node, w).await?;
+        }
         let mut new = old.clone();
         for (k, v) in op.set {
             match v {

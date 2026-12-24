@@ -680,7 +680,12 @@ impl FakeServer {
                 }
                 Ok(cbor(out))
             }
-            (Method::Post, ["v1", "spaces", s, "log"] | ["v1", "spaces", s, "trash", "log"]) => {
+            (
+                Method::Post,
+                ["v1", "spaces", s, "log"]
+                | ["v1", "spaces", s, "trash", "log"]
+                | ["v1", "spaces", s, "derived", _, _, _, "log"],
+            ) => {
                 let t = self.session(req, &full)?;
                 let s = SpaceId::from_hex(s).ok_or_else(|| problem(ErrorCode::NotFound, "id"))?;
                 if full.ends_with("/trash/log") {

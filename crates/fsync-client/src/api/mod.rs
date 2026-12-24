@@ -640,8 +640,19 @@ impl Api {
         batch: Vec<u8>,
         base: Option<String>,
         discard: bool,
+        derivative: Option<crate::store::Derivative>,
     ) -> Result<LogAppendResponse, Error> {
-        let action = if discard { "trash/log" } else { "log" };
+        let action = match (discard, derivative) {
+            (false, None) => "log".to_string(),
+            (true, None) => "trash/log".to_string(),
+            (false, Some(d)) if d.slot < 2 => format!(
+                "derived/{}/{}/{}/log",
+                d.tag.to_hex(),
+                d.version.to_hex(),
+                d.slot
+            ),
+            _ => return Err(Error::Protocol("invalid append target".into())),
+        };
         self.json_resp(
             Req::new(Method::Post, format!("/v1/spaces/{}/{action}", s.to_hex()))
                 .cbor(batch)

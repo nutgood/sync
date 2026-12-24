@@ -103,6 +103,154 @@ fn checkpoint_keeps_only_sealed_envelopes_and_private_indexes() {
 }
 
 #[test]
+fn derivative_indexes_survive_a_checkpoint_and_leave_with_the_source() {
+    let (server, sync, space) = setup("cache@example.org");
+    block_on(async {
+        let original = space
+            .put("/plan", PutSource::Bytes(vec![1, 2]), Default::default())
+            .await
+            .unwrap();
+        space.flush().await.unwrap();
+        let id = original.id();
+        let version = original.conflicts().await.unwrap()[0].id;
+        let durable = space.stream("project", 1).unwrap();
+        durable
+            .reader()
+            .await
+            .unwrap()
+            .replace_object(b"keep")
+            .await
+            .unwrap();
+        for slot in 0..=1 {
+            let log = space.derivative_stream(id, slot).unwrap();
+            assert!(log.append(b"wrong channel").await.is_err());
+            let reader = log.reader().await.unwrap();
+            reader
+                .replace_derivative(id, version, slot, &[10 + slot as u8])
+                .await
+                .unwrap();
+        }
+        space.flush().await.unwrap();
+        space.checkpoint_now().await.unwrap();
+        // The index is durable but a snapshot of it must not retain an
+        // extra reference to optional cache bytes. The project event does.
+        {
+            use fsync_prolly::LeafEdges;
+            let cell = space.cell().unwrap();
+            let state = cell.state.lock().await;
+            let tree = &state.tree.as_ref().unwrap().state;
+            let mut rows = tree.reader().range(Bound::Unbounded, Bound::Unbounded);
+            let mut objects = 0;
+            let mut retained = Vec::new();
+            while let Some((key, value)) = rows.next().await.unwrap() {
+                if key[0] == 3 {
+                    objects += 1;
+                    fsync_tree::LeafSnapshotEdges.edges(&key, &value, &mut retained);
+                }
+            }
+            assert_eq!((objects, retained.len()), (3, 1));
+        }
+        let b = crate::testing::flows::second_device(&server, &sync, "cache@example.org");
+        let other = b.space("files").await.unwrap();
+        for copy in [&space, &other] {
+            for slot in 0..=1 {
+                let log = copy.derivative_stream(id, slot).unwrap();
+                let latest = log
+                    .reader()
+                    .await
+                    .unwrap()
+                    .latest(16)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(latest.data, vec![10 + slot as u8]);
+            }
+        }
+        original.delete().await.unwrap();
+        let plan = space.plan_trash(&[id]).await.unwrap();
+        space.discard_trash(plan).await.unwrap();
+        space.checkpoint_now().await.unwrap();
+        b.flush().await.unwrap();
+        for copy in [&space, &other] {
+            for slot in 0..=1 {
+                let preview = copy
+                    .derivative_stream(id, slot)
+                    .unwrap()
+                    .reader()
+                    .await
+                    .unwrap();
+                assert!(preview.latest(16).await.unwrap().is_none());
+                assert!(
+                    preview
+                        .replace_derivative(id, version, slot, b"late")
+                        .await
+                        .is_err()
+                );
+            }
+            let kept = copy
+                .stream("project", 1)
+                .unwrap()
+                .reader()
+                .await
+                .unwrap()
+                .latest(16)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.data, b"keep");
+        }
+    });
+}
+
+#[test]
+fn rejected_preview_never_blocks_the_next_user_write() {
+    let (server, _sync, space) = setup("cache@example.org");
+    block_on(async {
+        let source = space
+            .put("/source", PutSource::Bytes(vec![1]), Default::default())
+            .await
+            .unwrap();
+        space.flush().await.unwrap();
+        let version = source.conflicts().await.unwrap()[0].id;
+        let cache = space.derivative_stream(source.id(), 0).unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let only = seen.clone();
+        server.set_intercept(move |req| {
+            if req.url.contains("/derived/") {
+                only.set(true);
+                Some(crate::testing::flows::problem_resp(
+                    fsync_proto::ErrorCode::HeadConflict,
+                ))
+            } else {
+                None
+            }
+        });
+        cache
+            .reader()
+            .await
+            .unwrap()
+            .replace_derivative(source.id(), version, 0, b"discardable")
+            .await
+            .unwrap();
+        let keep = space.mkdir("/user").await.unwrap();
+        space.flush().await.unwrap();
+        assert!(seen.get());
+        assert!(space.pending().await.unwrap().is_empty());
+        assert!(
+            cache
+                .reader()
+                .await
+                .unwrap()
+                .latest(32)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(space.node("/user").await.unwrap().unwrap().id(), keep.id());
+    });
+}
+
+#[test]
 fn forged_private_slots_and_missing_companions_cannot_be_committed() {
     let (_server, sync, space) = setup("checkpoint-malformed@example.org");
     block_on(async {

@@ -86,7 +86,7 @@ pub(crate) fn slot(
             name.name().as_bytes(),
         ],
     );
-    Some(Stream::sealed(&token))
+    Some(name.index(&token))
 }
 pub(crate) struct OfflineEntry {
     pub seq: u64,
@@ -126,6 +126,17 @@ pub struct LogRecord {
 }
 
 impl Space {
+    /// An optional application cache belonging to one file. Slots 0 and 1
+    /// each store a replaceable object with the lifetime of its version.
+    pub fn derivative_stream(&self, node: crate::NodeId, slot: u32) -> Result<EventLog, Error> {
+        let key = Stream::derivative(node, slot)
+            .ok_or_else(|| Error::InvalidArgument("expected derivative slot 0 or 1".into()))?;
+        Ok(EventLog {
+            space: self.clone(),
+            key,
+            guard: None,
+        })
+    }
     /// Access the signed log. Use [Log::append] for application events.
     pub fn log(&self) -> Log {
         Log(self.clone())
@@ -387,7 +398,29 @@ impl StreamReader {
     /// not fetch every attachment. Cover only this reader's verified
     /// prefix and reject writes across a history-free grant.
     pub async fn replace_object(&self, data: &[u8]) -> Result<EntryId, Error> {
-        self.guarded().write(self.verified, data, true).await
+        self.guarded().write(self.verified, data, true, None).await
+    }
+
+    /// Publish a replaceable, disposable application object, such as a
+    /// thumbnail. Slot 0 and slot 1 each retain one manifest per version.
+    /// Only the source author can publish. The server sees which opaque
+    /// source version owns the attachment. Use a separate last-value stream
+    /// per node and slot. Never use a derivative as the only copy of data.
+    pub async fn replace_derivative(
+        &self,
+        node: crate::NodeId,
+        version: crate::VersionId,
+        slot: u32,
+        data: &[u8],
+    ) -> Result<EntryId, Error> {
+        if slot > 1 {
+            return Err(Error::InvalidArgument(
+                "expected derivative slot 0 or 1".into(),
+            ));
+        }
+        self.guarded()
+            .write(self.verified, data, true, Some((node, version, slot)))
+            .await
     }
 
     /// Replay a snapshot followed by all subsequent and concurrent changes.
@@ -490,7 +523,7 @@ impl EventLog {
 
     /// Append locally and schedule the encrypted upload. Empty payloads are valid.
     pub async fn append(&self, data: &[u8]) -> Result<EntryId, Error> {
-        self.write(0, data, false).await
+        self.write(0, data, false, None).await
     }
 
     /// Replace the stream prefix ending at `through` with a complete state.
@@ -503,11 +536,19 @@ impl EventLog {
                 "An empty prefix cannot be compacted".into(),
             ));
         }
-        self.write(through, state, false).await
+        self.write(through, state, false, None).await
     }
 
-    async fn write(&self, through: u64, data: &[u8], force_object: bool) -> Result<EntryId, Error> {
-        if self.key.name() == crate::blobs::NAME {
+    async fn write(
+        &self,
+        through: u64,
+        data: &[u8],
+        force_object: bool,
+        source: Option<(crate::NodeId, crate::VersionId, u32)>,
+    ) -> Result<EntryId, Error> {
+        if self.key.name() == crate::blobs::NAME
+            || self.key.source() != source.map(|(node, _, slot)| (node, slot))
+        {
             return Err(Error::InvalidArgument("Reserved stream".into()));
         }
         if data.len() > MAX_ENTRY_BYTES {
@@ -571,6 +612,22 @@ impl EventLog {
                     check(cell)?;
                     if h.account != stage.account || h.device != stage.device {
                         return Err(Error::NoAccount);
+                    }
+                    if let Some((node, version, slot)) = source {
+                        let entry = stage.record(node).await?.ok_or(Error::NotFound)?;
+                        if entry.deleted
+                            || entry.moved_to.is_some()
+                            || !entry.winner().is_some_and(|h| {
+                                h.kind == fsync_tree::HeadKind::Version && h.version_id == version.0
+                            })
+                        {
+                            return Err(Error::VersionGone);
+                        }
+                        stage.derivative = Some(crate::store::Derivative {
+                            tag: fsync_proto::ids::NodeTag(stage.keys.stk.node_tag(&node.0)),
+                            slot,
+                            version,
+                        });
                     }
                     if let Some(object) = object {
                         crate::blobs::stage_object(

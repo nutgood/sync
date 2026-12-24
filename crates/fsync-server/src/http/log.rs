@@ -18,6 +18,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/spaces/{space_id}/log", get(read).post(append))
         .route("/v1/spaces/{space_id}/trash/log", post(discard))
+        .route(
+            "/v1/spaces/{space_id}/derived/{tag}/{version}/{slot}/log",
+            post(attach),
+        )
         .route_layer(Extension(BodyLimit::batch()))
         .route("/v1/spaces/{space_id}/lease", post(lease))
         .route("/v1/spaces/{space_id}/checkpoints", get(checkpoints))
@@ -81,6 +85,28 @@ async fn discard(
     let space = super::parse_hex::<16>(&space, "space_id")?;
     let body = a.cbor()?.clone();
     Ok(super::json(&commit::discard(&st, c, space, body).await?))
+}
+
+/// Bind a signed out-of-line application event to a live file version.
+async fn attach(
+    State(st): State<AppState>,
+    Path((space, tag, version, slot)): Path<(String, String, String, String)>,
+    a: Authed,
+) -> ApiResult<Response> {
+    let caller = super::spaces::caller(&a)?;
+    let space = super::parse_hex::<16>(&space, "space_id")?;
+    let target = commit::Attachment {
+        tag: super::parse_hex::<32>(&tag, "node_tag")?,
+        source: super::parse_hex::<32>(&version, "version_id")?,
+        slot: match slot.as_str() {
+            "0" => 0,
+            "1" => 1,
+            _ => return Err(ApiError::invalid("expected attachment slot 0 or 1")),
+        },
+    };
+    Ok(super::json(
+        &commit::attach(&st, caller, space, a.cbor()?.clone(), target).await?,
+    ))
 }
 
 /// `POST /v1/spaces/{space_id}/lease` (Session, admin): no body.

@@ -125,6 +125,7 @@ fn vectors() -> Value {
             added_n: 4,
         }),
         "version": row(Table::Version, &VersionRow {
+            derivatives: vec![],
             kind: "tombstone".into(),
             version_id: m,
             parents: vec![c, a],

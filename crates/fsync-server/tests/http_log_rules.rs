@@ -345,6 +345,92 @@ async fn discard_requires_the_owner_and_current_head_and_releases_only_target_ve
     );
 }
 
+#[tokio::test]
+async fn derived_objects_follow_the_source_version_across_replacement_replay_and_discard() {
+    use fsync_proto::op::{OpPlain, SnapshotPlain};
+    let h = H::start().await;
+    let (a, s) = person(&h, "writer@example.org").await;
+    let (b, t) = person(&h, "editor@example.org").await;
+    let mut sp = create(&h, &a, &s, &[(&b, Role::Writer)]).await;
+    let e = sp.cur_epoch();
+    let space = sp.id;
+    let (src, hash) = manifest(&h, a.id, space).await;
+    let (cover, _) = manifest(&h, a.id, space).await;
+    let (pdf, _) = manifest(&h, a.id, space).await;
+    let (new, _) = manifest(&h, a.id, space).await;
+    let first = version_op(5, src, hash, vec![], e);
+    let v = version_id_of(&first);
+    let batch = sp.batch(&a, vec![first, version_op(6, cover, hash, vec![], e)]);
+    append(&h, &s, &mut sp, batch).await.ok();
+    let prefix = format!(
+        "/v1/spaces/{}/derived/{}/{}",
+        sp.hex(),
+        hex::encode([5; 32]),
+        hex::encode(v)
+    );
+    let path = |slot| format!("{prefix}/{slot}/log");
+    let ops = |m| {
+        vec![
+            op(OpPlain::Meta, [7; 32], e),
+            op(
+                OpPlain::Snapshot(SnapshotPlain {
+                    manifest_id: ids::ManifestId(m),
+                    edges_hash: ids::EdgesHash(hash),
+                }),
+                [0; 32],
+                e,
+            ),
+        ]
+    };
+    let counts = || {
+        read(&h, move |tx| {
+            let mut totals = [0; 4];
+            for (i, m) in [src, cover, pdf, new].iter().enumerate() {
+                totals[i] =
+                    tables::space_manifest::T.get(tx, &tables::space_manifest::key(&space, m))?;
+            }
+            Ok(totals)
+        })
+    };
+    let by_editor = sp.batch(&b, ops(pdf));
+    h.scbor(&t, &path(1), by_editor)
+        .await
+        .expect(403, "not_writer");
+    let bad = sp.batch_with(&a, 2, sp.len(), (sp.seq, sp.head), vec![tree_op(5, e)]);
+    h.scbor(&s, &path(0), bad)
+        .await
+        .expect(400, "invalid_request");
+    assert_eq!(counts().await, [1, 1, 0, 0]);
+    let original = sp.batch(&a, ops(cover));
+    h.scbor(&s, &path(0), original.clone()).await.ok();
+    sp.committed(&original);
+    for (slot, m) in [(1, pdf), (0, new)] {
+        let b = sp.batch(&a, ops(m));
+        h.scbor(&s, &path(slot), b.clone()).await.ok();
+        sp.committed(&b);
+    }
+    h.scbor(&s, &path(0), original).await.ok();
+    assert_eq!(counts().await, [1, 1, 1, 1]);
+    let remove = sp.batch(
+        &a,
+        vec![tombstone_op(5, vec![v], e), op(OpPlain::Meta, [5; 32], e)],
+    );
+    h.scbor(
+        &s,
+        &format!("/v1/spaces/{}/trash/log", sp.hex()),
+        remove.clone(),
+    )
+    .await
+    .ok();
+    sp.committed(&remove);
+    assert_eq!(counts().await, [0, 1, 0, 0]);
+    let late = sp.batch(&a, ops(cover));
+    h.scbor(&s, &path(0), late)
+        .await
+        .expect(409, "head_conflict");
+    assert_eq!(counts().await, [0, 1, 0, 0]);
+}
+
 /// spec 8.5 "versions: none" / server.md S-9.2 step 12: a superseded record is removed as
 /// soon as its successor commits; a tombstoned node loses every record.
 #[tokio::test]

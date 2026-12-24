@@ -109,6 +109,9 @@ fn validate_stream_batch(
             return None;
         }
         let catalog = header.stream.name() == crate::blobs::NAME;
+        if header.stream.source().is_some() && (!header.object || header.guard.is_none()) {
+            return None;
+        }
         if catalog && (header.stream.version() != 1 || header.through != 0) {
             return None;
         }

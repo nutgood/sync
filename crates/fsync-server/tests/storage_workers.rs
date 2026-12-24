@@ -215,6 +215,7 @@ async fn seed_versions(h: &H, owner: [u8; 32], space: [u8; 16], node: [u8; 32], 
                 tx,
                 &tables::version::key(&space, &node, *seq, 0),
                 &VersionRow {
+                    derivatives: vec![],
                     kind: kind.to_string(),
                     version_id: vid,
                     parents: vec![],

@@ -584,6 +584,14 @@ Clients expand folders before submitting the request. They stop at mounts. The e
 
 This operation does not erase signed history, document snapshots, other copies, local caches or backups. Object reclamation still follows reference counts and garbage collection.
 
+### 8.7 Replaceable file derivatives
+
+An application can publish up to two regenerable objects per file version. Drive uses slot 0 for a thumbnail with extracted search text and slot 1 for an Office PDF. The signed batch contains a single encrypted application event marker and one space-wide snapshot. Submit it to `POST /v1/spaces/{space_id}/derived/{node_tag}/{version_id}/{slot}/log`. This discloses the slot and the association between two opaque objects. The host cannot read their content. Never put the only copy of user data here.
+
+The server follows the ordinary log checks and replay rules. In the same transaction as a new append, it verifies that the source is a current file version, that its retained log row identifies the same author, and that the slot is 0 or 1. The new snapshot reference replaces the previous reference in this slot. Retention and explicit deletion release both slots with the source version. A superseded, unavailable or removed source causes the attachment to fail without appending. The client drops a definitively refused derivative and continues processing other writes. If the outcome is unknown, it retries the same signed bytes on the same route.
+
+The encrypted application stream is `fsync.derived.{node_id}.{slot}` at version 1. Its sealed index uses `d`, the 32 lowercase hex digits of the node ID, the slot digit and the 64 hex digits of the usual sharing-period token. This grouping lives inside encrypted tree pages. A discard marker removes this node's derivative indexes across sharing periods. Checkpoint leaf edges exclude these optional objects. Readers check the signed author and source version and can regenerate missing previews from the original.
+
 ## 9. Views
 
 A view is a named, versioned, deterministic index over a space's nodes and metadata. Every client can build it locally; any member can publish it as an encrypted Prolly tree so others fetch only the pages they need.

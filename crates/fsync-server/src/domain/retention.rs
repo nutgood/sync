@@ -292,6 +292,9 @@ pub fn remove_record(
     if let Some(m) = &rec.row.manifest_id {
         unref_manifest(tx, owner, space, m, now)?;
     }
+    for attachment in &rec.row.derivatives {
+        unref_manifest(tx, owner, space, &attachment.manifest_id, now)?;
+    }
     Ok(())
 }
 
@@ -660,6 +663,7 @@ mod tests {
             seq,
             op: 0,
             row: VersionRow {
+                derivatives: vec![],
                 kind: kind.into(),
                 version_id: [seq as u8; 32],
                 parents: vec![],

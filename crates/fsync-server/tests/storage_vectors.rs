@@ -26,6 +26,7 @@ fn rec(seq: u64, op: u16, kind: &str, at: i64, superseded: bool) -> NodeRecord {
         seq,
         op,
         row: VersionRow {
+            derivatives: vec![],
             kind: kind.into(),
             version_id: [seq as u8; 32],
             parents: vec![],

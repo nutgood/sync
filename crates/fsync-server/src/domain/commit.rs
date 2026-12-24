@@ -23,7 +23,7 @@ use fsync_proto::plain::server_view;
 
 use crate::auth::{Principal, SessionCtx};
 use crate::clock::Ms;
-use crate::domain::manifests::{check_manifest_ref, ref_manifest};
+use crate::domain::manifests::{check_manifest_ref, ref_manifest, unref_manifest};
 use crate::domain::quota::{BatchQuota, TREE_DELETE_CT_LEN, batch_quota, record_batch_quota};
 use crate::domain::refs::{self, NewVersion};
 use crate::domain::retention::{is_versions_none, prune_node_versions_none, space_retention};
@@ -595,7 +595,7 @@ pub async fn append(
     space: [u8; 16],
     batch_bytes: Bytes,
 ) -> ApiResult<LogAppendResponse> {
-    append_inner(state, caller, space, batch_bytes, false).await
+    append_inner(state, caller, space, batch_bytes, Append::Regular).await
 }
 
 pub async fn discard(
@@ -604,7 +604,89 @@ pub async fn discard(
     space: [u8; 16],
     batch_bytes: Bytes,
 ) -> ApiResult<LogAppendResponse> {
-    append_inner(state, caller, space, batch_bytes, true).await
+    append_inner(state, caller, space, batch_bytes, Append::Discard).await
+}
+
+#[derive(Clone, Copy)]
+enum Append {
+    Regular,
+    Discard,
+    Derived(Attachment),
+}
+
+/// Two replaceable application objects per source version. The host sees
+/// the association and slot number, but never the stream name or payload.
+#[derive(Clone, Copy)]
+pub(crate) struct Attachment {
+    pub tag: [u8; 32],
+    pub source: [u8; 32],
+    pub slot: u8,
+}
+
+impl Attachment {
+    /// The normal commit path already acquired a reference to the snapshot.
+    /// Tie it to this exact version or roll back the entire append. A replay
+    /// must not replace a more recently published attachment.
+    fn bind(
+        self,
+        tx: &mut dyn WriteTx,
+        owner: &[u8; 32],
+        batch: &Batch,
+        now: Ms,
+    ) -> ApiResult<bool> {
+        use fsync_proto::op::OpPlain;
+        let [marker, object] = batch.ops.as_slice() else {
+            return Err(ApiError::invalid("expected one marker and one attachment"));
+        };
+        let OpPlain::Snapshot(snapshot) = &object.plain else {
+            return Err(ApiError::invalid("expected an application snapshot"));
+        };
+        if self.slot > 1 || marker.kind() != OpKind::Meta || !object.node_tag.is_zero() {
+            return Err(ApiError::invalid("invalid derivative slot or attachment"));
+        }
+        let space = &batch.space_id.0;
+        let stale = || ApiError::new(ErrorCode::HeadConflict);
+        let at = tables::version_id::T
+            .get(tx, &tables::version_id::key(space, &self.tag, &self.source))?
+            .ok_or_else(stale)?;
+        let key = tables::version::key(space, &self.tag, at.seq, at.op);
+        let mut version = tables::version::T
+            .get(tx, &key)?
+            .filter(|v| !v.superseded && v.kind == "version" && v.version_id == self.source)
+            .ok_or_else(stale)?;
+        let source = tables::log::T
+            .get(tx, &tables::log::key(space, at.seq))?
+            .ok_or_else(stale)?;
+        if source.account_id != batch.account_id.0 {
+            return Err(ApiError::new(ErrorCode::NotWriter));
+        }
+        let old = version.derivatives.iter().position(|d| d.slot == self.slot);
+        if let Some(i) = old {
+            unref_manifest(
+                tx,
+                owner,
+                space,
+                &version.derivatives.remove(i).manifest_id,
+                now,
+            )?;
+        }
+        version.derivatives.push(tables::DerivativeRow {
+            slot: self.slot,
+            manifest_id: snapshot.manifest_id.0,
+        });
+        tables::version::T.put(tx, &key, &version)?;
+        Ok(old.is_some())
+    }
+}
+
+pub(crate) async fn attach(
+    state: &AppState,
+    caller: Caller,
+    space: [u8; 16],
+    batch_bytes: Bytes,
+    target: Attachment,
+) -> ApiResult<LogAppendResponse> {
+    append_inner(state, caller, space, batch_bytes, Append::Derived(target)).await
 }
 
 async fn append_inner(
@@ -612,7 +694,7 @@ async fn append_inner(
     caller: Caller,
     space: [u8; 16],
     batch_bytes: Bytes,
-    discard: bool,
+    action: Append,
 ) -> ApiResult<LogAppendResponse> {
     if batch_bytes.len() > MAX_BATCH_BYTES {
         return Err(ApiError::new(ErrorCode::BatchTooLarge));
@@ -643,7 +725,7 @@ async fn append_inner(
                 &batch_bytes,
                 &k,
                 k.len(),
-                if discard {
+                if matches!(action, Append::Discard) {
                     Pruning::Discard
                 } else {
                     Pruning::Now
@@ -651,6 +733,11 @@ async fn append_inner(
                 &mut fx,
                 now,
             )?;
+            if !c.replay
+                && let Append::Derived(target) = action
+            {
+                fx.kick_drops |= target.bind(tx, &k.owner().0, &b, now)?;
+            }
             Ok::<_, ApiError>((c, fx.into_effects()))
         })
         .await?;
