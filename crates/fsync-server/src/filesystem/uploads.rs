@@ -13,6 +13,11 @@ use crate::clock::DAY;
 
 pub(super) type Principal = [u8; 48];
 
+pub(super) enum Part {
+    Stored(Reply),
+    Waiting(u64),
+}
+
 pub(super) struct Upload {
     pub(super) parent: u64,
     pub(super) name: String,
@@ -155,8 +160,10 @@ impl Catalog {
 
     #[cfg(test)]
     pub fn part(&self, user: &Principal, key: String, offset: u64, bytes: &[u8]) -> Result<Reply> {
-        self.part_if_ready(user, key, offset, bytes, None)?
-            .ok_or(Fault::Conflict)
+        match self.part_if_ready(user, key, offset, bytes, None)? {
+            Part::Stored(reply) => Ok(reply),
+            Part::Waiting(_) => Err(Fault::Conflict),
+        }
     }
 
     pub(super) fn part_if_ready(
@@ -166,7 +173,7 @@ impl Catalog {
         offset: u64,
         bytes: &[u8],
         stream: Option<&UploadAttempt>,
-    ) -> Result<Option<Reply>> {
+    ) -> Result<Part> {
         if bytes.is_empty() || bytes.len() > PART as usize || offset > MAX_SIZE {
             return Err(Fault::Bad("Invalid upload range."));
         }
@@ -197,7 +204,7 @@ impl Catalog {
                 && offset - upload.offset <= (IN_FLIGHT - 1) as u64 * u64::from(PART)
                 && (offset - upload.offset).is_multiple_of(u64::from(PART))
             {
-                return Ok(None);
+                return Ok(Part::Waiting(upload.offset));
             }
         }
         if offset > upload.offset {
@@ -216,7 +223,7 @@ impl Catalog {
             if prior != bytes {
                 return Err(Fault::Conflict);
             }
-            return Ok(Some(Reply::Upload {
+            return Ok(Part::Stored(Reply::Upload {
                 upload: key,
                 offset: upload.offset,
             }));
@@ -246,7 +253,7 @@ impl Catalog {
             )?;
             Ok(())
         })?;
-        Ok(Some(Reply::Upload {
+        Ok(Part::Stored(Reply::Upload {
             upload: key,
             offset: next,
         }))

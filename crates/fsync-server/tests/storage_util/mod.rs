@@ -290,7 +290,7 @@ pub async fn advance_days(h: &H, days: u64) {
     h.srv.run_maintenance_once().await;
 }
 
-/// A signed `PUT …/chunks` written by hand over TCP: the head and the first `split`
+/// A signed PUT written by hand over TCP: the head and the first `split`
 /// body bytes are sent at once, the rest when `rest` is called. Returns the status.
 pub struct SlowPut {
     sock: tokio::net::TcpStream,
@@ -300,6 +300,16 @@ pub struct SlowPut {
 
 impl SlowPut {
     pub async fn start(h: &H, s: &Sess, target: &str, body: Vec<u8>, split: usize) -> SlowPut {
+        Self::with_content_type(h, s, target, body, split, "application/cbor-seq").await
+    }
+    pub async fn with_content_type(
+        h: &H,
+        s: &Sess,
+        target: &str,
+        body: Vec<u8>,
+        split: usize,
+        content_type: &str,
+    ) -> SlowPut {
         let ts = h.ts();
         let mac = s
             .key
@@ -313,7 +323,7 @@ impl SlowPut {
         let head = format!(
             "PUT {target} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: FSync {}\r\n\
              FSync-Timestamp: {ts}\r\nFSync-Mac: {}\r\n\
-             Content-Type: application/cbor-seq\r\nContent-Length: {}\r\n\
+             Content-Type: {content_type}\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n",
             s.token,
             fsync_proto::json::b64_encode(&mac),

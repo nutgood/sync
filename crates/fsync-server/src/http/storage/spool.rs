@@ -324,7 +324,7 @@ impl Uploads {
 
 /// A request body that fails when it stops making progress. Only time spent
 /// waiting for the client counts, not time spent writing to disk.
-pub(super) struct Upload {
+pub(crate) struct Upload {
     stream: BodyDataStream,
     length: Option<u64>,
     idle: Duration,
@@ -333,7 +333,7 @@ pub(super) struct Upload {
 }
 
 impl Upload {
-    pub(super) fn new(body: Body, cfg: &UploadConfig) -> Self {
+    pub(crate) fn new(body: Body, cfg: &UploadConfig) -> Self {
         let idle = Duration::from_secs(cfg.idle_timeout_secs);
         Upload {
             length: body.size_hint().upper(),
@@ -345,11 +345,11 @@ impl Upload {
     }
 
     /// The declared length, enforced by the HTTP layer. None when chunked.
-    pub(super) fn length(&self) -> Option<u64> {
+    pub(crate) fn length(&self) -> Option<u64> {
         self.length
     }
 
-    pub(super) async fn next(&mut self) -> ApiResult<Option<Bytes>> {
+    pub(crate) async fn next(&mut self) -> ApiResult<Option<Bytes>> {
         let started = Instant::now();
         let frame = tokio::time::timeout(self.left, self.stream.next())
             .await

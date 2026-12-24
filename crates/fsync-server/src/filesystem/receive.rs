@@ -1,0 +1,212 @@
+//! Network admission for server-readable uploads. We buffer a bounded part
+//! per slot. A slow connection must never consume a metadata or read slot.
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, Request, State};
+use axum::http::header;
+use axum::response::Response;
+use axum::routing::put;
+use axum::{Extension, Router};
+use fsync_proto::ErrorCode;
+use fsync_proto::filesystem::{Access, IN_FLIGHT, PART, UploadAttempt};
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
+
+use super::routes::principal;
+use super::transfer::Gates;
+use super::uploads::Part;
+use crate::auth::{authenticate_session_headers, session::lookup_session};
+use crate::error::{ApiError, ApiResult};
+use crate::http::{json, storage::Upload};
+use crate::state::AppState;
+
+// A quarter of slots at every level remain available for missing prefixes.
+// Keep these separate from encrypted object spooling (no scratch files).
+pub(super) struct Slots<const N: usize> {
+    active: Arc<Semaphore>,
+    waiting: Semaphore,
+}
+impl<const N: usize> Default for Slots<N> {
+    fn default() -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(N)),
+            waiting: Semaphore::new(3 * N / 4),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Limits {
+    process: Slots<32>,
+    accounts: Gates<Slots<8>>,
+}
+
+pub(super) struct Progress {
+    wake: Notify,
+    waiting: Semaphore,
+}
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            wake: Notify::new(),
+            waiting: Semaphore::new(IN_FLIGHT - 1),
+        }
+    }
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/filesystem/{id}/uploads/{upload}/{offset}", put(part))
+        .route(
+            "/v1/filesystem/{id}/uploads/{upload}/{start}/{attempt}/{offset}",
+            put(pipelined),
+        )
+        .layer(Extension(Arc::new(Limits::default())))
+}
+
+async fn part(
+    State(state): State<AppState>,
+    Path((id, key, offset)): Path<(String, String, u64)>,
+    Extension(limits): Extension<Arc<Limits>>,
+    req: Request,
+) -> ApiResult<Response> {
+    write_part(state, limits, id, key, offset, None, req).await
+}
+
+async fn pipelined(
+    State(state): State<AppState>,
+    Path((id, key, start, attempt, offset)): Path<(String, String, u64, String, u64)>,
+    Extension(limits): Extension<Arc<Limits>>,
+    req: Request,
+) -> ApiResult<Response> {
+    write_part(
+        state,
+        limits,
+        id,
+        key,
+        offset,
+        Some(UploadAttempt { start, id: attempt }),
+        req,
+    )
+    .await
+}
+
+async fn collect(mut body: Upload) -> ApiResult<Vec<u8>> {
+    let large = || ApiError::invalid("File part exceeds the maximum length.");
+    let max = u64::from(PART);
+    let length = body.length().unwrap_or(max);
+    if length > max {
+        return Err(large());
+    }
+    let mut data = Vec::with_capacity(length as usize);
+    while let Some(bytes) = body.next().await? {
+        if bytes.len() > length as usize - data.len() {
+            return Err(large());
+        }
+        data.extend_from_slice(&bytes);
+    }
+    Ok(data)
+}
+
+async fn write_part(
+    state: AppState,
+    limits: Arc<Limits>,
+    id: String,
+    key: String,
+    offset: u64,
+    stream: Option<UploadAttempt>,
+    req: Request,
+) -> ApiResult<Response> {
+    let (parts, body) = req.into_parts();
+    let pending = authenticate_session_headers(&state, &parts).await?;
+    let (mount, role) = state.filesystem.get(&id, &pending.ctx)?;
+    if role == Access::Reader {
+        return Err(ApiError::new(ErrorCode::NotWriter));
+    }
+    if !parts.headers.get(header::CONTENT_TYPE).is_some_and(|v| {
+        v.as_bytes()
+            .eq_ignore_ascii_case(b"application/octet-stream")
+    }) {
+        return Err(ApiError::invalid("Expected application/octet-stream."));
+    }
+    let account = limits
+        .accounts
+        .get(&hex::encode(pending.ctx.account_id))
+        .await;
+    let busy = |_| ApiError::unavailable().retry_after(1);
+    // Keep the account gate and memory permits alive through a disconnected
+    // client's last blocking write. The catalog can outlive the HTTP future.
+    let slots = Arc::new((
+        account.clone(),
+        account.active.clone().try_acquire_owned().map_err(busy)?,
+        mount
+            .inbound
+            .active
+            .clone()
+            .try_acquire_owned()
+            .map_err(busy)?,
+        limits
+            .process
+            .active
+            .clone()
+            .try_acquire_owned()
+            .map_err(busy)?,
+    ));
+    let started = Instant::now();
+    let bytes = Arc::new(collect(Upload::new(body, &state.cfg.uploads)).await?);
+    let session = pending.finish(&fsync_crypto::session::body_hash(&bytes))?;
+    if started.elapsed() >= Duration::from_millis(100) {
+        lookup_session(&state, session.token_hash).await?;
+    }
+    let user = principal(&session);
+    let progress = mount.progress.get(&key).await;
+    let mut permits = None;
+    let mut prior = None;
+    let mut deadline = Instant::now();
+    loop {
+        // Register before checking the offset. Notify from the blocking
+        // job itself, even if the original connection closes during fsync.
+        let advanced = progress.wake.notified();
+        tokio::pin!(advanced);
+        advanced.as_mut().enable();
+        let notify = progress.clone();
+        let held = slots.clone();
+        let data = bytes.clone();
+        let handle = key.clone();
+        let attempt = stream.clone();
+        let step = mount
+            .run(&state, &session, move |db| {
+                let _held = held;
+                let step = db.part_if_ready(&user, handle, offset, &data, attempt.as_ref())?;
+                if matches!(step, Part::Stored(_)) {
+                    notify.wake.notify_waiters();
+                }
+                Ok(step)
+            })
+            .await?;
+        let current = match step {
+            Part::Stored(reply) => return Ok(json(&reply)),
+            Part::Waiting(current) => current,
+        };
+        // No catalog lock or blocking thread while idle. Duplicate replies
+        // wake us but cannot extend the deadline without durable progress.
+        if permits.is_none() {
+            permits = Some((
+                progress.waiting.try_acquire().map_err(busy)?,
+                account.waiting.try_acquire().map_err(busy)?,
+                mount.inbound.waiting.try_acquire().map_err(busy)?,
+                limits.process.waiting.try_acquire().map_err(busy)?,
+            ));
+        }
+        if prior.is_none_or(|n| current > n) {
+            deadline = Instant::now() + Duration::from_secs(25);
+            prior = Some(current);
+        }
+        if Instant::now() >= deadline || tokio::time::timeout_at(deadline, advanced).await.is_err()
+        {
+            return Err(ApiError::unavailable().retry_after(1));
+        }
+        lookup_session(&state, session.token_hash).await?;
+    }
+}

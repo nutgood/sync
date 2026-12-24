@@ -383,6 +383,48 @@ fn start(db: &Catalog, name: &str, size: u64, replace: Option<&Entry>) -> String
 }
 
 #[test]
+fn upload_attempt_survives_restart_and_rejects_a_late_suffix_after_takeover() {
+    use super::uploads::Part;
+    use fsync_proto::filesystem::{PART, UploadAttempt};
+    let (t, cfg) = setup();
+    let clock = ManualClock::new(10);
+    let user = &[1; 48];
+    let n = u64::from(PART);
+    let db = open(t.path(), &cfg, clock.clone()).unwrap();
+    let handle = start(&db, "series", 2 * n + 1, None);
+    let initial = UploadAttempt {
+        start: 0,
+        id: "01".repeat(16),
+    };
+    let resumed = UploadAttempt {
+        start: n,
+        id: "02".repeat(16),
+    };
+    let bytes = vec![7; PART as usize];
+    let part = |db: &Catalog, offset, data: &[u8], attempt: &UploadAttempt| {
+        db.part_if_ready(user, handle.clone(), offset, data, Some(attempt))
+    };
+    part(&db, 0, &bytes, &initial).unwrap();
+    drop(db);
+    let db = open(t.path(), &cfg, clock).unwrap();
+    assert!(
+        matches!(part(&db,0,&bytes,&initial),Ok(Part::Stored(Reply::Upload{offset,..})) if offset==n)
+    );
+    assert!(matches!(part(&db,2*n,&[9],&initial),Ok(Part::Waiting(pos)) if pos==n));
+    part(&db, n, &bytes, &resumed).unwrap();
+    assert!(matches!(
+        part(&db, 2 * n, &[9], &initial),
+        Err(Fault::Conflict)
+    ));
+    part(&db, 2 * n, &[8], &resumed).unwrap();
+    db.finish(user, handle, None).unwrap();
+    assert_eq!(
+        fs::read(t.path().join("photos/series")).unwrap()[2 * n as usize],
+        8
+    );
+}
+
+#[test]
 fn resumable_parts_are_durable_conditional_and_device_bound() {
     let (t, cfg) = setup();
     let cfg = format!("{cfg}max_staged_bytes=6");

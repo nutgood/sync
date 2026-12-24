@@ -11,6 +11,7 @@ mod journal;
 mod operations;
 mod paths;
 mod receipts;
+mod receive;
 mod salvage;
 mod scan;
 mod transfer;
@@ -90,8 +91,8 @@ struct Mount {
     catalog: Arc<Mutex<Slot>>,
     copies: Arc<tokio::sync::Semaphore>,
     finishes: Arc<transfer::Gates<Mutex<()>>>,
-    progress: Arc<transfer::Gates<tokio::sync::Notify>>,
-    waiting: Arc<tokio::sync::Semaphore>,
+    progress: Arc<transfer::Gates<receive::Progress>>,
+    inbound: Arc<receive::Slots<16>>,
     verifier: Arc<Mutex<()>>,
 }
 
@@ -125,7 +126,7 @@ impl Service {
                         copies: Arc::new(tokio::sync::Semaphore::new(4)),
                         finishes: Arc::default(),
                         progress: Arc::default(),
-                        waiting: Arc::new(tokio::sync::Semaphore::new(4)),
+                        inbound: Arc::default(),
                         verifier: Arc::default(),
                     },
                 );

@@ -2,12 +2,14 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+mod storage_util;
 
 use common::{Acct, H, R, Sess};
 use fsync_server::{Config, testing::TestOptions};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::fs;
+use std::time::Duration;
 
 const ROOT: &str = "/v1/filesystem";
 const SPACE: &str = "/v1/filesystem/photos";
@@ -313,6 +315,137 @@ readers=["{reader}"]
     assert!(file[N..2 * N].iter().all(|v| *v == 5));
     assert_eq!(file[2 * N], 9);
 }
+
+#[tokio::test]
+async fn concurrent_native_uploads_leave_metadata_available_and_return_idle_slots() {
+    let a = Acct::person("one@example.org");
+    let b = Acct::person("two@example.org");
+    let viewer = Acct::person("viewing@example.org");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("media")).unwrap();
+    let config = dir.join("spaces.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+index_directory="{p}/index"
+[[space]]
+id="photos"
+name="Photos"
+root="{p}/media"
+state="{p}/state"
+owner="{a}"
+editors=["{b}"]
+readers=["{viewer}"]
+"#,
+            p = dir.display(),
+            a = a.hex(),
+            b = b.hex(),
+            viewer = viewer.hex()
+        ),
+    )
+    .unwrap();
+    let h = H::start_with(TestOptions {
+        config: Some(Config {
+            uploads: fsync_server::config::UploadConfig {
+                idle_timeout_secs: 2,
+                ..Default::default()
+            },
+            filesystem_spaces_file: Some(config),
+            ..Config::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    for account in [&a, &b, &viewer] {
+        h.register(account).await;
+    }
+    let (a, b, viewer) = (
+        h.session(&a).await,
+        h.session(&b).await,
+        h.session(&viewer).await,
+    );
+    let begin = async |user: &Sess, name: &str| {
+        let r = action(
+            &h,
+            user,
+            json!({"op":"begin","parent":0,"name":name,"size":3*NATIVE_PART+1}),
+        )
+        .await
+        .ok();
+        r["upload"].as_str().unwrap().to_owned()
+    };
+    let first = begin(&a, "first").await;
+    let second = begin(&b, "second").await;
+    let stall = async |user: &Sess, id: &str| {
+        storage_util::SlowPut::with_content_type(
+            &h,
+            user,
+            &format!("{SPACE}/uploads/{id}/0"),
+            vec![5; 1024],
+            1,
+            "application/octet-stream",
+        )
+        .await
+    };
+    // Access decisions should not depend on receiving the remaining bytes.
+    let read_only = stall(&viewer, &first).await;
+    let result = tokio::time::timeout(Duration::from_secs(1), read_only.response())
+        .await
+        .unwrap();
+    assert_eq!(result.0, 403);
+    let mut requests = vec![];
+    for _ in 0..4 {
+        requests.push(stall(&a, &first).await);
+        requests.push(stall(&b, &second).await);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    action(&h, &viewer, json!({"op":"list","parent":0}))
+        .await
+        .ok();
+    action(&h, &a, json!({"op":"uploadStatus","upload":first}))
+        .await
+        .ok();
+    for request in requests {
+        let (code, response) = tokio::time::timeout(Duration::from_secs(4), request.response())
+            .await
+            .unwrap();
+        assert_eq!(code, 503);
+        assert!(response.contains("stalled"));
+    }
+    // Six bodies may arrive before either stream's first part. Keep them
+    // all beyond the old five second deadline, then fill both gaps.
+    let write = async |user: &Sess, id: &str, index: usize| {
+        let offset = index * NATIVE_PART;
+        let url = format!("{SPACE}/uploads/{id}/0/{:032x}/{offset}", 12);
+        let bytes = if index == 3 { 1 } else { NATIVE_PART };
+        let reply = h
+            .sreq(
+                user,
+                Method::PUT,
+                &url,
+                vec![index as u8; bytes],
+                Some("application/octet-stream"),
+            )
+            .await
+            .ok();
+        assert_eq!(reply["offset"], offset + bytes);
+    };
+    let suffix = async |user: &Sess, id: &str| {
+        tokio::join!(write(user, id, 3), write(user, id, 2), write(user, id, 1));
+    };
+    let heads = async {
+        tokio::time::sleep(Duration::from_millis(5400)).await;
+        action(&h, &viewer, json!({"op":"list","parent":0}))
+            .await
+            .ok();
+        tokio::join!(write(&a, &first, 0), write(&b, &second, 0));
+    };
+    tokio::join!(suffix(&a, &first), suffix(&b, &second), heads);
+}
+
+const NATIVE_PART: usize = fsync_proto::filesystem::PART as usize;
 
 #[tokio::test]
 async fn an_absent_or_swapped_export_is_isolated_and_can_rejoin_without_restart() {
