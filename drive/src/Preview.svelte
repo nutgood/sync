@@ -30,7 +30,7 @@
   <Editor {bridge} {folder} {home} {file} {close} {changed} {success} initial={data.text}/>
 {:else}
   <Modal title={file.name} onClose={close} class="preview">
-    <FileContent {data} {file}/>
+    <FileContent {data} {file} {bridge}/>
     {#if canEdit && data.text?.newline === null}<p class="notice">This file has mixed line endings. Download it to edit without changing them.</p>{/if}
     {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
     <div class="preview-footer">

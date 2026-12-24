@@ -2,6 +2,7 @@ import type { Entry, Id } from "./types";
 import { playbackType } from "./playback";
 import { importFormat } from "./office/formats";
 import { syntax } from "./reader/text";
+import { packageType } from "./reader/packed";
 export function readable(bytes: number | null | undefined) {
   return formatBytes(bytes, ["B", "KB", "MB", "GB", "TB", "PB"]);
 }
@@ -46,10 +47,12 @@ export function fileType(item: Pick<Entry, "kind" | "media" | "name">) {
   const format = playbackType(item.name, type);
   if (format) return format.startsWith("video/") ? "video" : "audio";
   if (type === "application/pdf" || /\.pdf$/i.test(item.name)) return "pdf";
-  if (/\.(docx?|odt)$/i.test(item.name)) return "word";
-  if (/\.(pptx?|odp)$/i.test(item.name)) return "slides";
+  const pack=packageType(item);
+  if (/\.(docx?|odt|pages)$/i.test(item.name)) return "word";
+  if (/\.(pptx?|odp)$/i.test(item.name) || pack==="iwork" && /\.key$/i.test(item.name)) return "slides";
   if (type === "text/csv" || type==="text/tab-separated-values" || /\.(csv|tsv|xlsx?|numbers|ods)$/i.test(item.name)) return "sheet";
-  if (/\.(zip|tar|gz|bz2|7z|rar|xz)$/i.test(item.name)) return "archive";
+  if (pack==="epub" || pack==="cbz")return "book";
+  if (pack==="zip" || /\.(tar|gz|bz2|7z|rar|xz)$/i.test(item.name)) return "archive";
   const source=syntax(item);
   if(source) return source;
   if (type.startsWith("text/")) return "text";

@@ -7,9 +7,20 @@
   import TextView from "./reader/TextView.svelte";
   import { separator } from "./csv";
   import Spinner from "./ui/Spinner.svelte";
+  import type { Bridge } from "./bridge";
+  import { target } from "./model";
+  import { packageType } from "./reader/packed";
+  import type { ReadRange } from "./reader/zip";
 
-  let {file,data}: {file:Item; data:Content} = $props();
+  let {file,data,bridge}: {file:Item; data:Content; bridge:Bridge} = $props();
   const type = $derived(fileType(file));
+  const kind = $derived(packageType(file));
+  const read = $derived.by(()=>{
+    const ref={...target(file),version:file.version??undefined};
+    const client=bridge;
+    const source:ReadRange=(start,end,signal)=>client.preview({...ref,range:[start,end]},false,signal);
+    return source;
+  });
   let failed = $state<string>();
 </script>
 
@@ -34,6 +45,16 @@
     <CsvPreview name={file.name} text={data.text.body} delimiter={separator(file)}/>
   {:else if data.text}
     {#key file.id+"/"+file.version}<TextView {file} text={data.text.body}/>{/key}
+  {:else if kind && file.version && file.size && !file.deleted}
+    {#key file.id+"/"+file.version}
+      {#await import("./reader/PackageView.svelte")}
+        <Spinner/>
+      {:then module}
+        <module.default {kind} size={file.size} {read}/>
+      {:catch}
+        <p role="alert">The reader could not load. Reopen this file to try again.</p>
+      {/await}
+    {/key}
   {:else}
     <div class="no-preview">
       <FileIcon entry={file} size={76}/>

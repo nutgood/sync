@@ -7,7 +7,7 @@
   import Markdown from "./Markdown.svelte";
   import { language, formattedJson, parts, syntax } from "./text";
 
-  let {file,text}:{file:Item;text:string}=$props();
+  let {file,text}:{file:Pick<Item,"name"|"media">;text:string}=$props();
   const label=$derived(language(file)??"Plain text");
   const code=$derived(syntax(file)==="code");
   const md=$derived(label==="Markdown");

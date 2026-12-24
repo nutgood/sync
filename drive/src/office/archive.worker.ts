@@ -2,6 +2,7 @@
 // extract a user path to disk or run any package-provided script.
 import { unzipSync, zipSync, strToU8, type Unzipped, type Zippable } from "fflate";
 import { maxFile, formats, type Extension } from "./formats";
+import { crc32 } from "../reader/crc";
 
 const scope=self as unknown as DedicatedWorkerGlobalScope;
 const xml=/^(word\/document|xl\/(workbook|sharedStrings|worksheets\/sheet[0-9]+)|ppt\/(presentation|slides\/slide[0-9]+)|content)\.xml$|^(xl\/_rels\/workbook|ppt\/_rels\/presentation)\.xml\.rels$/;
@@ -15,10 +16,6 @@ let readonly=false;
 
 // Check the actual bytes against the central directory before ever
 // writing a package back. This also catches truncated entries.
-const table=Uint32Array.from({length:256},(_,n)=>{
-  for(let k=0;k<8;k++) n=(n&1)?(n>>>1)^0xedb88320:n>>>1;
-  return n;
-});
 function verify(data:Uint8Array,entries:Unzipped){
   const view=new DataView(data.buffer,data.byteOffset,data.byteLength);
   const u16=(off:number)=>view.getUint16(off,true);
@@ -35,9 +32,7 @@ function verify(data:Uint8Array,entries:Unzipped){
       decoder.decode(data.subarray(start,start+u16(local+26)))!==path) throw Error(unsupported);
     const bytes=entries[path];
     if(bytes.length!==u32(offset+24)) throw Error(unsupported);
-    let crc=-1;
-    for(let i=0;i<bytes.length;i++) crc=(crc>>>8)^table[(crc^bytes[i])&255];
-    if((~crc>>>0)!==u32(offset+16)) throw Error("A file in this document failed its integrity check.");
+    if(crc32(bytes)!==u32(offset+16)) throw Error("A file in this document failed its integrity check.");
     offset+=46+u16(offset+28)+u16(offset+30)+u16(offset+32);
   }
 }

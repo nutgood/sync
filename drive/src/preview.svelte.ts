@@ -9,7 +9,7 @@ import type { Item } from "./types";
 export type TextDocument = { body: string; bom: boolean; newline: string | null };
 export type Content = { text?: TextDocument; url?: string; loading?: boolean; error?: string };
 
-async function readText(blob: Blob) {
+export async function readText(blob: Blob) {
   let text: string;
   try {
     text = new TextDecoder("utf-8", {fatal:true,ignoreBOM:true}).decode(await blob.arrayBuffer());

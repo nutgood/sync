@@ -21,7 +21,7 @@
   {#if supported(file)}
     <Button class="primary" onclick={()=>open(file)}>Open preview</Button>
   {:else}
-    <FileContent data={content()} {file}/>
+    <FileContent data={content()} {file} {bridge}/>
   {/if}
 </section>
 
