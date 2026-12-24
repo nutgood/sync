@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use super::error::{Fault, Result, token, valid_token};
+use super::error::{Fault, Result, valid_token};
 use fsync_proto::filesystem::{Kind, MAX_SIZE, valid_name};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags};
 use rustix::io::Errno;
@@ -228,24 +228,10 @@ impl Dirs {
         Ok(())
     }
 
-    /// Private history is always a distinct inode. A hard link to a writable
-    /// original would allow an SMB write to silently rewrite its history.
+    #[cfg(test)]
     pub fn snapshot(&self, source: &File, expected: &Stamp) -> Result<String> {
-        let id = token()?;
-        let result = (|| -> Result<()> {
-            let out = exclusive(&self.objects, &id)?;
-            copy_exact(source, &out, expected.size)?;
-            if Stamp::require(source)? != *expected {
-                return Err(Fault::Conflict);
-            }
-            out.sync_all()?;
-            self.objects.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = self.remove_object(&id);
-            return Err(e);
-        }
+        let id = super::error::token()?;
+        snapshot(&self.objects, &id, source, expected)?;
         Ok(id)
     }
 
@@ -456,4 +442,45 @@ pub(super) fn remove_tree(parent: &File, key: &str) -> Result<()> {
         return Err(Fault::State("invalid private key"));
     }
     remove(parent, key, 0)
+}
+
+/// A different inode from the original, even on reflink-capable volumes.
+pub(super) fn snapshot(objects: &File, id: &str, source: &File, expected: &Stamp) -> Result<()> {
+    if !valid_token(id) {
+        return Err(Fault::State("invalid history key"));
+    }
+    let out = exclusive(objects, id)?;
+    let result = (|| {
+        copy_exact(source, &out, expected.size)?;
+        if Stamp::require(source)? != *expected {
+            return Err(Fault::Conflict);
+        }
+        out.sync_all()?;
+        objects.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink(objects, id);
+    }
+    result
+}
+
+pub(super) fn same_bytes(file: &File, snapshot: &File, stamp: &Stamp) -> Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut a = vec![0; stamp.size.min(256 * 1024) as usize];
+    let mut b = vec![0; a.len()];
+    let mut pos = 0;
+    while pos < stamp.size {
+        let len = (stamp.size - pos).min(a.len() as u64) as usize;
+        file.read_exact_at(&mut a[..len], pos)?;
+        snapshot.read_exact_at(&mut b[..len], pos)?;
+        if a[..len] != b[..len] {
+            return Ok(false);
+        }
+        pos += len as u64;
+    }
+    if Stamp::require(file)? != *stamp {
+        return Err(Fault::Conflict);
+    }
+    Ok(true)
 }

@@ -7,7 +7,7 @@ use fsync_proto::filesystem::{Entry, MAX_SIZE, PART, Reply, Target};
 use rusqlite::{OptionalExtension, params};
 
 use super::catalog::Catalog;
-use super::error::{Fault, Result, token, valid_token};
+use super::error::{Fault, Result, valid_token};
 use super::paths;
 use crate::clock::DAY;
 
@@ -87,7 +87,7 @@ impl Catalog {
         if count >= 256 || used.saturating_add(size) > self.info.max_staged_bytes {
             return Err(Fault::Full);
         }
-        let key = token()?;
+        let key = self.allocate("work")?;
         let file = paths::exclusive(&self.dirs.work, &key)?;
         file.sync_all()?;
         self.dirs.work.sync_all()?;
@@ -187,34 +187,36 @@ impl Catalog {
     }
 
     pub fn clean(&self, limit: usize) -> Result<usize> {
-        let mut stmt = self
-            .db
-            .prepare_cached("SELECT kind,key FROM reclaim LIMIT ?")?;
-        let deleted = stmt
-            .query_map([limit], |r| {
+        let now = self.clock.now_ms();
+        let mut stmt=self.db.prepare_cached("SELECT kind,key FROM reclaim WHERE retry<=?
+            AND NOT EXISTS(SELECT 1 FROM pending)
+            AND NOT EXISTS(SELECT 1 FROM capturing c WHERE c.key=reclaim.key) ORDER BY retry,key LIMIT ?")?;
+        let rows = stmt
+            .query_map(params![now, limit], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if deleted.is_empty() {
+        if rows.is_empty() {
             return Ok(0);
         }
-        self.atomic(|| {
-            let mut remove = self
-                .db
-                .prepare_cached("DELETE FROM reclaim WHERE kind=? AND key=?")?;
-            for (kind, key) in &deleted {
-                match kind.as_str() {
-                    "work" => paths::remove_tree(&self.dirs.work, key)?,
-                    "trash" => paths::remove_tree(&self.dirs.trash, key)?,
-                    "object" => self.dirs.remove_object(key)?,
-                    _ => return Err(Fault::State("invalid cleanup kind")),
+        self.atomic(||{
+            for (kind,key) in &rows{
+                let result=match kind.as_str(){
+                    "work"=>paths::remove_tree(&self.dirs.work,key),
+                    "trash"=>paths::remove_tree(&self.dirs.trash,key),
+                    "object"=>self.dirs.remove_object(key),
+                    _=>Err(Fault::State("invalid cleanup kind")),
+                };
+                if let Err(e)=result{
+                    tracing::warn!(space=%self.info.id,kind,error=%e,"private item cleanup deferred");
+                    self.db.execute("UPDATE reclaim SET retry=? WHERE kind=? AND key=?",
+                        params![now.saturating_add(60000),kind,key])?;
+                }else{
+                    self.db.execute("DELETE FROM reclaim WHERE kind=? AND key=?",params![kind,key])?;
                 }
-                remove.execute(params![kind, key])?;
             }
-            for dir in [&self.dirs.trash, &self.dirs.objects, &self.dirs.work] {
-                dir.sync_all()?;
-            }
-            Ok(deleted.len())
+            for dir in [&self.dirs.trash,&self.dirs.objects,&self.dirs.work]{dir.sync_all()?;}
+            Ok(rows.len())
         })
     }
 }

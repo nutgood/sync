@@ -1,5 +1,6 @@
 //! Opt-in, server-readable spaces backed by ordinary directories.
 //! No dependency on the opaque encrypted object store.
+mod capture;
 mod catalog;
 mod config;
 mod error;
@@ -230,17 +231,27 @@ async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
             }
             let Some(db) = weak.upgrade() else { return };
             let db = db.lock_owned().await;
-            let res = tokio::task::spawn_blocking(move || -> Result<Vec<u64>> {
+            let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u64>, Vec<u64>)> {
                 db.mounted()?;
                 db.recover()?;
                 if parent == ROOT {
                     db.expire()?;
                 }
-                db.scan_children(parent)
+                Ok((db.scan_children(parent)?, db.capture_queue(parent, false)?))
             })
             .await;
             match res {
-                Ok(Ok(children)) => queue.extend(children),
+                Ok(Ok((children, files))) => {
+                    queue.extend(children);
+                    for node in files {
+                        let Some(catalog) = weak.upgrade() else {
+                            return;
+                        };
+                        if let Err(e) = background_capture(catalog, node).await {
+                            capture::report(&info.id, node, Err(e));
+                        }
+                    }
+                }
                 Ok(Err(error::Fault::Missing | error::Fault::Conflict)) => {}
                 Ok(Err(e)) => tracing::warn!(space=%info.id,error=%e,"filesystem rescan deferred"),
                 Err(_) => tracing::warn!(space=%info.id,"filesystem worker interrupted"),
@@ -267,4 +278,29 @@ async fn background(weak: Weak<Mutex<Catalog>>, info: Arc<Mapping>) {
         }
         tokio::time::sleep(Duration::from_secs(info.scan_seconds)).await;
     }
+}
+
+// The slow path owns only file descriptors, never the catalog lock.
+async fn background_capture(catalog: Arc<Mutex<Catalog>>, node: u64) -> Result<()> {
+    let db = catalog.clone().lock_owned().await;
+    let job = tokio::task::spawn_blocking(move || {
+        db.mounted()?;
+        db.recover()?;
+        db.prepare_capture(node)
+    })
+    .await
+    .map_err(|_| error::Fault::Offline)??;
+    if let Some(job) = job {
+        let (job, copied) = tokio::task::spawn_blocking(move || {
+            let result = job.copy();
+            (job, result)
+        })
+        .await
+        .map_err(|_| error::Fault::Offline)?;
+        let db = catalog.lock_owned().await;
+        tokio::task::spawn_blocking(move || job.finish(&db, copied))
+            .await
+            .map_err(|_| error::Fault::Offline)??;
+    }
+    Ok(())
 }

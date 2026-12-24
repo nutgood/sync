@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 
-use fsync_proto::filesystem::{History, Kind, ROOT, Target};
+use fsync_proto::filesystem::{Kind, ROOT, Target};
 use rusqlite::{OptionalExtension, params};
 
 use super::catalog::{Catalog, FIELDS, Item};
@@ -71,7 +71,7 @@ impl Catalog {
     }
 
     pub fn live(&self, target: Target) -> Result<(Item, File)> {
-        let item = self.matching(target)?;
+        let mut item = self.matching(target)?;
         if item.entry.deleted.is_some() {
             return Err(Fault::Conflict);
         }
@@ -81,6 +81,13 @@ impl Catalog {
             Err(Fault::Missing) => None,
             Err(e) => return Err(e),
         };
+        if let Some(observed) = current.as_ref()
+            && observed.kind == Kind::Folder
+            && item.stamp.kind == Kind::Folder
+            && observed.identity == item.stamp.identity
+        {
+            item.stamp = observed.clone();
+        }
         if current.as_ref() != Some(&item.stamp) {
             return Err(Fault::Conflict);
         }
@@ -101,7 +108,7 @@ impl Catalog {
             "WITH RECURSIVE tree(id) AS (VALUES(?1) UNION ALL
             SELECT i.id FROM items i JOIN tree t ON i.parent=t.id WHERE i.deleted IS NULL)
             SELECT NOT EXISTS(SELECT 1 FROM items i JOIN tree t ON i.id=t.id WHERE
-            (i.folder AND NOT i.scanned) OR (NOT i.folder AND NOT EXISTS
+            i.unsupported OR (i.folder AND NOT i.scanned) OR (NOT i.folder AND NOT EXISTS
             (SELECT 1 FROM versions v WHERE v.node=i.id AND v.version=i.version)))",
             [node],
             |r| r.get(0),
@@ -124,8 +131,8 @@ impl Catalog {
     }
 
     /// File IDs survive renames, even when the old directory was observed
-    /// first. On filesystems without birth times, don't revive tombstones
-    /// from an inode number which the filesystem may have reused.
+    /// first. Without a birth time accept a very recent deletion only when
+    /// inode, kind, size, mtime and mode all match the vacated item.
     fn relocated(&self, stamp: &Stamp, parent: u64) -> Result<Option<Item>> {
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT {FIELDS} FROM items WHERE identity=? AND trash IS NULL ORDER BY id DESC LIMIT 1"
@@ -134,24 +141,26 @@ impl Catalog {
             return Ok(None);
         };
         let e = &found.entry;
+        let stale = e.deleted.is_some_and(|t| {
+            self.clock.now_ms().saturating_sub(t)
+                > (self.info.scan_seconds as i64 * 2000).max(30_000)
+        });
         if e.kind != stamp.kind
-            || (!stamp.reliable_inode()
-                && (e.deleted.is_some() || !stamp.same_after_rename(&found.stamp)))
+            || (!stamp.reliable_inode() && (stale || !stamp.same_after_rename(&found.stamp)))
         {
             return Ok(None);
         }
         if e.deleted.is_none() {
-            // Do not transfer a still-live path or infer a move out of
-            // private trash from a newly arrived inode.
-            let old = match self.directory(e.parent) {
-                Ok(d) => d,
-                Err(Fault::Missing | Fault::Conflict) => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            match paths::inspect(&old, &e.name) {
-                Err(Fault::Missing) => {}
-                Ok(Some(other)) if other.identity != stamp.identity => {}
-                Ok(_) => return Ok(None),
+            // A missing previous parent is normal when an application
+            // moves a file and removes the now-empty directory.
+            match self.directory(e.parent) {
+                Ok(old) => match paths::inspect(&old, &e.name) {
+                    Err(Fault::Missing) => {}
+                    Ok(Some(other)) if other.identity != stamp.identity => {}
+                    Ok(_) => return Ok(None),
+                    Err(e) => return Err(e),
+                },
+                Err(Fault::Missing | Fault::Conflict) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -159,17 +168,6 @@ impl Catalog {
             self.exclude_descendant(parent, e.node)?;
         }
         Ok(Some(found))
-    }
-
-    pub fn capture(&self, item: &Item, parent: &File) -> Result<()> {
-        let e = &item.entry;
-        if e.kind == Kind::Folder || e.recoverable {
-            return Ok(());
-        }
-        let file = paths::regular(parent, &e.name, &item.stamp)?;
-        let key = self.dirs.snapshot(&file, &item.stamp)?;
-        self.record(e.node, e.version, &key, &item.stamp)?;
-        Ok(())
     }
 
     /// Record an observed create, content replacement, rename, or restoration.
@@ -221,7 +219,7 @@ impl Catalog {
                 .version
         };
         self.db.prepare_cached("UPDATE items SET parent=?,name=?,identity=?,stamp=?,mode=?,size=?,modified=?,revision=?,version=?,
-            deleted=NULL,trash=NULL,backed=0 WHERE id=?")?.execute(params![parent,name,stamp.identity,stamp.change,stamp.mode,
+            deleted=NULL,trash=NULL,backed=0,unsupported=0 WHERE id=?")?.execute(params![parent,name,stamp.identity,stamp.change,stamp.mode,
                 stamp.size,stamp.modified,revision,version,id])?;
         if let Some(key) = object {
             self.record(id, version, key, stamp)?;
@@ -232,57 +230,117 @@ impl Catalog {
         self.item(id)
     }
 
+    fn visibility(&self, item: &Item, unsupported: bool) -> Result<()> {
+        let e = &item.entry;
+        if self
+            .db
+            .prepare_cached("UPDATE items SET unsupported=?1 WHERE id=?2 AND unsupported<>?1")?
+            .execute(params![unsupported, e.node])?
+            != 0
+        {
+            let revision = self.change(e.node, Some(e.parent), Some(e.parent), false)?;
+            self.db.execute(
+                "UPDATE items SET revision=? WHERE id=?",
+                params![revision, e.node],
+            )?;
+        }
+        Ok(())
+    }
+
     fn observe_slot(&self, parent: u64, dir: &File, name: &str, stamp: &Stamp) -> Result<u64> {
         let mut current = self.named(parent, name)?;
-        if let Some(slot) = &current
-            && slot.stamp == *stamp
-        {
-            if self.info.history == History::Full {
-                self.capture(slot, dir)?;
+        if let Some(slot) = &current {
+            self.visibility(slot, false)?;
+            if slot.stamp == *stamp {
+                return Ok(slot.entry.node);
             }
-            return Ok(slot.entry.node);
+            if stamp.kind == Kind::Folder
+                && slot.stamp.kind == Kind::Folder
+                && slot.stamp.identity == stamp.identity
+            {
+                // Child activity updates directory times. Keep the folder's
+                // conditional handle valid across those changes.
+                self.db
+                    .prepare_cached("UPDATE items SET stamp=?,mode=?,modified=? WHERE id=?")?
+                    .execute(params![
+                        stamp.change,
+                        stamp.mode,
+                        stamp.modified,
+                        slot.entry.node
+                    ])?;
+                return Ok(slot.entry.node);
+            }
         }
         let mut moved = false;
-        if current
-            .as_ref()
-            .is_none_or(|old| old.stamp.identity != stamp.identity)
+        // Many editors save by renaming a temporary file over the open file.
+        // Preserve the destination's identity and its version chain, even if
+        // the temporary file has already been observed by a previous scan.
+        if let Some(old) = &current
+            && (old.stamp.kind != stamp.kind || stamp.kind == Kind::Folder)
         {
-            let other = self.relocated(stamp, parent)?;
-            if let Some(old) = &current
-                && (other.is_some() || old.stamp.kind != stamp.kind || stamp.kind == Kind::Folder)
-            {
-                self.removed(old, None)?;
-                current = None;
-            }
-            if other.is_some() {
-                moved = true;
-                current = other;
+            self.removed(old, None)?;
+            current = None;
+        }
+        if current.is_none() {
+            current = self.relocated(stamp, parent)?;
+            moved = current.is_some();
+        }
+        let mut changed = stamp.kind == Kind::File;
+        if let Some(old) = &current
+            && changed
+            && old.stamp.size == stamp.size
+            && old.stamp.change.rsplitn(3, ':').last() == stamp.change.rsplitn(3, ':').last()
+        {
+            if old.entry.recoverable {
+                let retained = self.retained(old.entry.node, old.entry.version)?.0;
+                let file = paths::regular(dir, name, stamp)?;
+                changed = !paths::same_bytes(&file, &retained, stamp)?;
+            } else if moved && old.stamp.same_after_rename(stamp) {
+                changed = false;
             }
         }
-        let changed = stamp.kind == Kind::File
-            && !(moved
-                && current
-                    .as_ref()
-                    .is_some_and(|old| old.stamp.same_after_rename(stamp)));
         let item = self.observed(parent, name, stamp, current.as_ref(), changed, None)?;
-        if self.info.history == History::Full {
-            self.capture(&item, dir)?;
-        }
         Ok(item.entry.node)
     }
 
-    pub fn scan(&self, parent: u64) -> Result<u64> {
+    // A name which is currently a hard link, a symlink, a special file or a
+    // nested mount has not been deleted. Hide it and keep its identity and
+    // existing history until it is an ordinary file again.
+    fn skip(&self, parent: u64, name: &str, seen: &mut HashSet<u64>) -> Result<()> {
+        if let Some(old) = self.named(parent, name)? {
+            self.visibility(&old, true)?;
+            seen.insert(old.entry.node);
+        }
+        Ok(())
+    }
+
+    pub fn reconcile(&self, parent: u64) -> Result<u64> {
         let dir = self.directory(parent)?;
         let (names, mut skipped) = paths::list(&dir)?;
         let mut seen = HashSet::with_capacity(names.len());
         self.atomic(|| {
             for name in names {
-                match paths::inspect(&dir, &name) {
-                    Ok(Some(stamp)) => {
-                        seen.insert(self.observe_slot(parent, &dir, &name, &stamp)?);
+                let observed = match paths::inspect(&dir, &name) {
+                    Ok(Some(stamp)) => self.observe_slot(parent, &dir, &name, &stamp),
+                    Ok(None) => {
+                        self.skip(parent, &name, &mut seen)?;
+                        skipped += 1;
+                        continue;
                     }
-                    Ok(None) => skipped += 1,
-                    Err(Fault::Missing) => {}
+                    Err(e) => Err(e),
+                };
+                match observed {
+                    Ok(id) => {
+                        seen.insert(id);
+                    }
+                    Err(Fault::Conflict | Fault::Missing | Fault::Io(_)) => {
+                        // A changing or temporarily inaccessible entry
+                        // should not stop discovery of its siblings.
+                        if let Some(old) = self.named(parent, &name)? {
+                            seen.insert(old.entry.node);
+                        }
+                        skipped += 1;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -298,8 +356,12 @@ impl Catalog {
                 }
                 let old = self.item(id)?;
                 match paths::inspect(&dir, &old.entry.name) {
-                    Err(Fault::Missing) | Ok(None) => self.removed(&old, None)?,
-                    Ok(Some(_)) => return Err(Fault::Conflict),
+                    Err(Fault::Missing) => self.removed(&old, None)?,
+                    Ok(None) => {
+                        self.visibility(&old, true)?;
+                        skipped += 1;
+                    }
+                    Ok(Some(_)) | Err(Fault::Conflict | Fault::Io(_)) => skipped += 1,
                     Err(e) => return Err(e),
                 }
             }
@@ -307,20 +369,23 @@ impl Catalog {
             if parent != ROOT {
                 self.directory(parent)?;
                 self.db.execute(
-                    "UPDATE items SET scanned=? WHERE id=? AND scanned<>?",
-                    params![skipped == 0, parent, skipped == 0],
+                    "UPDATE items SET scanned=?1 WHERE id=?2 AND scanned<>?1",
+                    params![skipped == 0, parent],
                 )?;
             }
             Ok(skipped)
         })
     }
 
-    /// Recursive scans release the catalog between directories.
+    pub fn scan(&self, parent: u64) -> Result<u64> {
+        let skipped = self.reconcile(parent)?;
+        self.capture_small(parent)?;
+        Ok(skipped)
+    }
+
     pub fn scan_children(&self, parent: u64) -> Result<Vec<u64>> {
         self.scan(parent)?;
-        let mut stmt = self
-            .db
-            .prepare_cached("SELECT id FROM items WHERE parent=? AND folder AND deleted IS NULL")?;
+        let mut stmt=self.db.prepare_cached("SELECT id FROM items WHERE parent=? AND folder AND deleted IS NULL AND NOT unsupported")?;
         Ok(stmt
             .query_map([parent], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)

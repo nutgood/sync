@@ -131,6 +131,10 @@ impl Catalog {
             tx.commit()?;
             File::open(index)?.sync_all()?;
         }
+        db.execute_batch(
+            "CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
+            key TEXT NOT NULL UNIQUE, PRIMARY KEY(node,version)) WITHOUT ROWID;",
+        )?;
         Ok(Self {
             db,
             info,
@@ -241,7 +245,7 @@ impl Catalog {
         let predicate = if trash {
             "deleted IS NOT NULL"
         } else {
-            "parent=?3 AND deleted IS NULL"
+            "parent=?3 AND deleted IS NULL AND unsupported=0"
         };
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT {FIELDS} FROM items WHERE id>?1 AND {predicate} ORDER BY id LIMIT ?2"

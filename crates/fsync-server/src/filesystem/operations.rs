@@ -76,7 +76,7 @@ impl Catalog {
 
     pub fn mkdir(&self, parent: u64, name: String) -> Result<Entry> {
         self.destination(parent, &name)?;
-        let key = token()?;
+        let key = self.allocate("work")?;
         let dir = paths::create_dir(&self.dirs.work, &key)?;
         let stamp = Stamp::require(&dir)?;
         Intent::new(Place::Work(key), Place::Live(parent, name), stamp, None).commit(self)
@@ -257,7 +257,7 @@ impl Catalog {
             }
         }
 
-        let key = token()?;
+        let key = self.allocate("work")?;
         let created = (|| {
             if e.kind == Kind::Folder {
                 if version.is_some() || !e.recoverable || !self.tree_complete(e.node)? {
@@ -335,7 +335,7 @@ impl Catalog {
         }
         if intent.stamp.kind == Kind::File && self.info.history == History::Full {
             let source = paths::staged(&self.dirs.work, &key, false)?;
-            intent.object = Some(self.dirs.snapshot(&source, &intent.stamp)?);
+            intent.object = Some(self.backup(&source, &intent.stamp)?);
         }
         intent.commit(self)
     }

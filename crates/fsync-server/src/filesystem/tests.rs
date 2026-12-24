@@ -490,3 +490,133 @@ fn versions_restore_and_reclaim_in_both_history_modes() {
         }
     }
 }
+
+#[test]
+fn changes_to_permissions_do_not_evict_content_and_hard_links_do_not_trash_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &format!("{cfg}keep=1"), ManualClock::new(100)).unwrap();
+    let path = d.join("photos/image");
+    fs::write(&path, "before").unwrap();
+    db.scan(0).unwrap();
+    let first = db.named(0, "image").unwrap().unwrap().entry;
+    fs::write(&path, "second").unwrap();
+    db.scan(0).unwrap();
+    let second = db.item(first.node).unwrap().entry;
+    for i in 0..4 {
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(if i % 2 == 0 { 0o600 } else { 0o640 }),
+        )
+        .unwrap();
+        db.scan(0).unwrap();
+        assert_eq!(db.item(first.node).unwrap().entry.version, second.version);
+        assert!(db.retained(first.node, first.version).is_ok());
+    }
+    let link = d.join("other-name");
+    fs::hard_link(&path, &link).unwrap();
+    assert_eq!(db.scan(0).unwrap(), 1);
+    assert!(db.item(first.node).unwrap().entry.deleted.is_none());
+    let Reply::Page { entries, .. } = db.page(0, false, 0, 0).unwrap() else {
+        panic!()
+    };
+    assert!(entries.is_empty());
+    fs::remove_file(link).unwrap();
+    db.scan(0).unwrap();
+    assert_eq!(db.item(first.node).unwrap().entry.version, second.version);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "latest").unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    db.scan(0).unwrap();
+    assert_ne!(db.item(first.node).unwrap().entry.version, second.version);
+    assert!(db.retained(first.node, second.version).is_ok());
+}
+
+#[test]
+fn editor_rename_over_original_and_moves_out_of_missing_parents_preserve_ids() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(100)).unwrap();
+    let root = d.join("photos");
+    let folder = db.mkdir(0, "folder".into()).unwrap();
+    fs::write(root.join("folder/photo"), b"photo").unwrap();
+    let renamed = db
+        .relocate(folder.target(), 0, "new folder".into())
+        .unwrap();
+    assert_eq!(renamed.node, folder.node);
+    db.scan(renamed.node).unwrap();
+    let file = db.named(folder.node, "photo").unwrap().unwrap().entry;
+    fs::rename(root.join("new folder/photo"), root.join("photo")).unwrap();
+    fs::remove_dir(root.join("new folder")).unwrap();
+    db.scan(0).unwrap();
+    let moved = db.named(0, "photo").unwrap().unwrap().entry;
+    assert_eq!((moved.node, moved.version), (file.node, file.version));
+    fs::write(root.join("temporary"), b"external save").unwrap();
+    db.scan(0).unwrap();
+    fs::rename(root.join("temporary"), root.join("photo")).unwrap();
+    db.scan(0).unwrap();
+    let edited = db.named(0, "photo").unwrap().unwrap().entry;
+    assert_eq!(edited.node, file.node);
+    assert_ne!(edited.version, file.version);
+    assert_eq!(content(&db, &edited), "external save");
+    assert!(db.retained(edited.node, file.version).is_ok());
+}
+
+#[test]
+fn copy_races_and_interrupted_allocations_leave_no_untracked_versions() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(100)).unwrap();
+    let root = d.join("photos");
+    fs::write(root.join("quiet"), "unchanged").unwrap();
+    fs::write(root.join("busy"), "moving").unwrap();
+    fs::create_dir(root.join("next")).unwrap();
+    db.reconcile(0).unwrap();
+    let busy = db.named(0, "busy").unwrap().unwrap().entry;
+    let file = db.prepare_capture(busy.node).unwrap().unwrap();
+    // Other operations may proceed between prepare and finish. The claim
+    // remains protected from cleanup for the duration of this copy.
+    let children = db.scan_children(0).unwrap();
+    assert_eq!(children.len(), 1);
+    assert!(db.named(0, "quiet").unwrap().unwrap().entry.recoverable);
+    db.clean(128).unwrap();
+    fs::write(root.join("busy"), "longer content").unwrap();
+    let copied = file.copy();
+    assert!(matches!(file.finish(&db, copied), Err(Fault::Conflict)));
+    db.reconcile(0).unwrap();
+    let file = db.prepare_capture(busy.node).unwrap().unwrap();
+    file.copy().unwrap();
+    db.clean(128).unwrap();
+    assert_eq!(fs::read_dir(d.join("state/objects")).unwrap().count(), 2);
+    let work = db.allocate("work").unwrap();
+    fs::write(d.join("state/work").join(&work), "not committed").unwrap();
+    drop(file);
+    drop(db);
+    let db = open(d, &cfg, ManualClock::new(150)).unwrap();
+    db.clean(128).unwrap();
+    assert_eq!(fs::read_dir(d.join("state/objects")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 0);
+    db.scan(0).unwrap();
+    assert!(db.item(busy.node).unwrap().entry.recoverable);
+}
+
+#[test]
+fn one_unexpected_private_entry_does_not_block_the_cleanup_queue() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(100)).unwrap();
+    let keep = db.allocate("work").unwrap();
+    let directory = d.join("state/work");
+    symlink(d.join("data"), directory.join(&keep)).unwrap();
+    for _ in 0..6 {
+        let key = db.allocate("work").unwrap();
+        fs::write(directory.join(key), "old").unwrap();
+    }
+    while db.clean(2).unwrap() > 0 {}
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    assert!(directory.join(keep).is_symlink());
+}

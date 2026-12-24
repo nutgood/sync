@@ -277,7 +277,7 @@ impl Catalog {
             return Err(Fault::State("invalid cleanup key"));
         }
         self.db
-            .prepare_cached("INSERT OR IGNORE INTO reclaim VALUES(?,?)")?
+            .prepare_cached("INSERT OR IGNORE INTO reclaim(kind,key) VALUES(?,?)")?
             .execute(params![kind, key])?;
         Ok(())
     }
@@ -287,7 +287,7 @@ impl Catalog {
     fn save_displaced(&self, key: &str, stamp: &Stamp, target: Target) -> Result<()> {
         let old = self.matching(target)?;
         let source = paths::regular(&self.dirs.work, key, stamp)?;
-        let object = self.dirs.snapshot(&source, stamp)?;
+        let object = self.backup(&source, stamp)?;
         self.atomic(||{
             let node=self.db.execute("INSERT INTO items(parent,name,folder,identity,stamp,mode,size,modified,revision,version,deleted)
                 VALUES(?,?,0,?,?,?,?,?,0,0,?)",params![old.entry.parent,old.entry.name,stamp.identity,stamp.change,
