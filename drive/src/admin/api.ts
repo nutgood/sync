@@ -1,5 +1,6 @@
 import { arriving, claim, discard, leave, prepare, type Handoff } from "../reload";
 import { binarySize } from "../common";
+import type { Library } from "../filesystem/types";
 
 export type Section = "overview" | "users" | "services" | "namespaces" | "invitations" | "audit" | "instance";
 export interface User {
@@ -24,7 +25,7 @@ export interface ServiceGrant {
   space:string; namespace:string; role:string; limit:number|null; checkpoint:boolean; inherited:boolean; expires:number|null;
 }
 export interface Detail {
-  user:User; namespaces:Access[]; owner:User|null; services:User[]; devices:Device[]; sessions:Session[]; grants:ServiceGrant[]; at:number;
+  user:User; libraries?:Library[]; namespaces:Access[]; owner:User|null; services:User[]; devices:Device[]; sessions:Session[]; grants:ServiceGrant[]; at:number;
 }
 export interface Invitation { id:string; label:string; created:number; expires:number; bootstrap:boolean }
 export interface Audit { id:string; at:number; actor:string; action:string; account:string|null; detail:string }

@@ -499,6 +499,12 @@ fn inspect(tx: &mut dyn ReadTx, state: &AppState, id: Id) -> DbResult<Option<Val
 pub(super) async fn detail(State(admin): State<Service>, Path(key): Path<String>) -> Reply {
     let id = parse::<32>(&key)?;
     let state = admin.state.clone();
-    let view = run_read(state.meta.clone(), move |tx| inspect(tx, &state, id)).await?;
-    view.map(Json).ok_or(MISSING)
+    let mut view = run_read(state.meta.clone(), move |tx| inspect(tx, &state, id))
+        .await?
+        .ok_or(MISSING)?;
+    let libraries = admin.state.filesystem_spaces(&id);
+    if !libraries.is_empty() {
+        view["libraries"] = json!(libraries);
+    }
+    Ok(Json(view))
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, Ban, Bot, Boxes, ChevronRight, HardDrive, KeyRound, Laptop, LogOut, ShieldCheck, SlidersHorizontal } from "@lucide/svelte";
+  import { ArrowLeft, Ban, Bot, Boxes, ChevronRight, HardDrive, KeyRound, Laptop, LockKeyholeOpen, LogOut, ShieldCheck, SlidersHorizontal } from "@lucide/svelte";
   import { binarySize, short } from "../common";
   import { errorText, percent, status, timestamp, type Change, type Controls, type Detail, type Section } from "./api";
   import Button from "../ui/Button.svelte";
@@ -126,6 +126,27 @@
       <div class="op-footer"><span>Shared spaces count toward their owner’s storage. Names and contents stay encrypted.</span></div>
     {:else}<div class="op-empty">No active namespaces for this account.</div>{/if}
   </section>
+
+  {#if data.libraries?.length}
+    <section class="op-panel">
+      <div class="op-panel-head"><h2><HardDrive size={18}/>Filesystem libraries</h2>
+        <span class="op-flex"><LockKeyholeOpen size={15}/>Unencrypted on server</span>
+      </div>
+      <div class="op-scroll"><table class="op-list" aria-label="Filesystem libraries">
+        <thead><tr><th>Library</th><th>Access</th><th>Version history</th><th>Trash retention</th></tr></thead>
+        <tbody>{#each data.libraries as library (library.id)}
+          <tr>
+            <td>{library.name}<p><code>{library.id}</code></p></td>
+            <td>{({reader:"Reader",editor:"Editor",owner:"Owner"})[library.access]}</td>
+            <td>{library.history==="full"?"All observed changes":"Sync replacements"}
+              <p>{library.keep} prior {library.keep===1?"version":"versions"} per file</p></td>
+            <td>{library.trashDays===undefined?"Until emptied":library.trashDays+(library.trashDays===1?" day":" days")}</td>
+          </tr>
+        {/each}</tbody>
+      </table></div>
+      <div class="op-footer"><span>Access is configured on the host. These files use the host filesystem and are outside the account quota.</span></div>
+    </section>
+  {/if}
 
   {#if !person}
     <section class="op-panel">

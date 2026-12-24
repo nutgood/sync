@@ -316,3 +316,34 @@ test("native documents move from Quick edit into full Writer and back to the sam
     await button(page,"Close file").click();
   }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
 });
+
+test("admin shows configured library access without disclosing mounted paths or file names",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-admin-library-"));
+  try{
+    const key=randomBytes(32).toString("hex");
+    const path=join(base,"operator");
+    await writeFile(path,key+"\n",{mode:0o600});
+    drive.environment.FSYNC_ADMIN_TOKEN_FILE=path;
+    const root=await configure(page,drive,base,"managed");
+    await page.goto(drive.origin+"/admin/");
+    await field(page,"Administrator key").fill(key);
+    await button(page,"Sign in to admin").click();
+    await expect(heading(page,"Overview")).toBeVisible();
+    await page.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
+    const account=page.waitForResponse(r=>/\/admin\/api\/users\/[0-9a-f]{64}$/.test(r.url()));
+    await page.getByRole("link",{name:"Details for freya"}).click();
+    const profile=await (await account).json();
+    expect(profile.libraries).toEqual([{id:"field",name:"Field archive",history:"managed",access:"owner",keep:5}]);
+    expect(JSON.stringify(profile)).not.toContain(root);
+    expect(JSON.stringify(profile)).not.toContain("Sailing notes.md");
+    const grants=page.getByRole("table",{name:"Filesystem libraries"});
+    await expect(grants).toContainText("Field archive");
+    await expect(grants).toContainText("Owner");
+    await expect(grants).toContainText("Sync replacements");
+    await expect(grants).toContainText("Until emptied");
+    await expect(page.getByRole("table",{name:"Account namespaces"})).toContainText("org.fsync.drive");
+    await expect(page.getByText("Unencrypted on server",{exact:true})).toBeVisible();
+    await grants.evaluate(node=>node.scrollIntoView({block:"center"}));
+    await screenshot(page,"native-admin");
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});

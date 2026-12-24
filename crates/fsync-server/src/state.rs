@@ -145,6 +145,20 @@ impl AppState {
         }
     }
 
+    /// Configured library roles for an operator account detail view.
+    /// Uses in-memory configuration only. No mount access or host paths.
+    pub fn filesystem_spaces(&self, account: &[u8; 32]) -> Vec<fsync_proto::filesystem::Space> {
+        #[cfg(target_os = "linux")]
+        {
+            self.filesystem.list(account)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = account;
+            Vec::new()
+        }
+    }
+
     /// Current time (S-2.1).
     pub fn now_ms(&self) -> crate::clock::Ms {
         self.clock.now_ms()
