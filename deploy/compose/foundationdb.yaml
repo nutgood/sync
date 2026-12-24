@@ -1,0 +1,42 @@
+# Add after s3.yaml and, if used, cluster.yaml. Connects to a separate
+# TLS-enabled FoundationDB cluster. This overlay provisions no database.
+services:
+  postgres: !reset null
+  init:
+    command: ["init-foundationdb"]
+    volumes: !override
+      - ./deploy/compose/init.sh:/init.sh:ro
+      - operator:/run/sync/admin
+  drive:
+    env_file: !reset []
+    depends_on: !override
+      init:
+        condition: service_completed_successfully
+    networks: !override [default]
+    volumes: !override
+      - /app/drive-data
+      - operator:/run/sync/admin:ro
+    environment:
+      FSYNC_FDB_CLUSTER_FILE: /app/drive-data/foundationdb/fdb.cluster
+      FSYNC_FDB_PREFIX: ${FSYNC_FDB_PREFIX:?Set a dedicated 16-digit hexadecimal FSYNC_FDB_PREFIX}
+      FDB_TLS_CA_FILE: /run/sync/admin/fdb-ca
+      FDB_TLS_CERTIFICATE_FILE: /run/sync/admin/fdb-cert
+      FDB_TLS_KEY_FILE: /run/sync/admin/fdb-key
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        umask 077
+        sync-fdb-seed /run/sync/admin/fdb-cluster /app/drive-data/foundationdb
+        for file in "$$FDB_TLS_CA_FILE" "$$FDB_TLS_CERTIFICATE_FILE" "$$FDB_TLS_KEY_FILE"; do
+          test -r "$$file" || { echo "Missing FoundationDB TLS file" >&2; exit 1; }
+        done
+        if [ "$${FSYNC_CLUSTER:-}" = true ]; then
+          export FSYNC_REPLICA_NAME="$$HOSTNAME"
+          FSYNC_FDB_LIVE_ADDR=$$(hostname -i | awk '{print $$1}')
+          export FSYNC_FDB_LIVE_ADDR
+        fi
+        exec drive --wait-for-database 240 "$$@"
+      - drive
+    healthcheck:
+      start_period: 250s

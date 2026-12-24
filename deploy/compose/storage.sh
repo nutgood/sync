@@ -41,7 +41,7 @@ objects() {
 # container created with the S3 overlay has only disposable scratch files.
 # Inspect the actual project even when called without its overlay arguments.
 no_files() {
-    fail "This project uses S3. Back up or restore PostgreSQL and the bucket together, as described in docs/object-storage.md."
+    fail "This project uses S3. Back up or restore the metadata database and bucket together. See docs/object-storage.md."
 }
 [ -z "${FSYNC_S3_BUCKET:-}" ] || no_files
 containers=$(stack ps --all --quiet drive)

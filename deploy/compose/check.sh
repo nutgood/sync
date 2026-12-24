@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Ignore the checkout's .env and any existing project or origin settings.
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_URL \
+    FSYNC_FDB_PREFIX \
     SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
     FSYNC_S3_ENDPOINT FSYNC_PUBLIC_URL SYNC_PG_MAX_CONNECTIONS SYNC_PG_LOCKS_PER_TX \
     FSYNC_DATABASE_PARTITIONS SYNC_METRICS_TOKEN_FILE SYNC_PROMETHEUS_PORT
@@ -13,6 +14,7 @@ cat >"$tmp/example" <<'EOF'
 FSYNC_S3_BUCKET=test-ciphertext
 FSYNC_S3_REGION=us-east-1
 FSYNC_S3_PREFIX=test/files
+FSYNC_FDB_PREFIX=0123456789abcdef
 FSYNC_S3_ENDPOINT=https://objects.example.org
 SYNC_API_REPLICAS=3
 SYNC_PG_MAX_CONNECTIONS=145
@@ -50,6 +52,22 @@ check '(.drive.environment.FSYNC_CLUSTER | not) and
     .drive.environment.FSYNC_S3_BUCKET == "test-ciphertext" and
     .drive.environment.FSYNC_S3_SECRET_ACCESS_KEY_FILE == "/run/sync/admin/s3-secret-access-key" and
     any(.drive.volumes[]; .target == "/app/drive-data" and (.source | not))'
+render -f deploy/compose/s3.yaml -f deploy/compose/foundationdb.yaml
+check '(.postgres | not) and (.drive.depends_on | keys == ["init"]) and
+    .init.command == ["init-foundationdb"] and
+    (.drive.environment | keys | all(startswith("FSYNC_DATABASE_") | not)) and
+    .drive.environment.FSYNC_FDB_PREFIX == "0123456789abcdef" and
+    .drive.environment.FDB_TLS_KEY_FILE == "/run/sync/admin/fdb-key" and
+    .drive.environment.FSYNC_S3_BUCKET == "test-ciphertext" and
+    (.drive.networks | keys == ["default"]) and
+    (.drive.environment.FSYNC_CLUSTER | not)'
+render -f deploy/compose/split.yaml -f deploy/compose/s3.yaml -f deploy/compose/cluster.yaml -f deploy/compose/foundationdb.yaml -f deploy/compose/metrics.yaml
+check '(.postgres | not) and .drive.environment.FSYNC_CLUSTER == "true" and
+    .drive.deploy.replicas == 3 and (.drive.ports | not) and
+    (.drive.entrypoint[2] | contains("sync-fdb-seed") and contains("FSYNC_FDB_LIVE_ADDR")) and
+    (.drive.networks | keys == ["default","metrics"]) and
+    (.["drive-web"].environment | keys | all(contains("FDB") | not)) and
+    (.gateway.volumes | all(.source != "operator"))'
 render -f deploy/compose/split.yaml -f deploy/compose/s3.yaml -f deploy/compose/cluster.yaml
 check '(.drive.ports | not) and .drive.deploy.replicas == 3 and
     .drive.environment.FSYNC_CLUSTER == "true" and

@@ -61,6 +61,8 @@ services:
 
   drive:
     <<: *drive
+    # The hosted overlay replaces the entire PostgreSQL connection profile.
+    env_file: [./deploy/compose/postgres.env]
     restart: unless-stopped
     depends_on:
       init:
@@ -75,10 +77,6 @@ services:
       FSYNC_UPLOAD_MAX_CONCURRENT: ${FSYNC_UPLOAD_MAX_CONCURRENT:-}
       FSYNC_UPLOAD_MAX_PER_ACCOUNT: ${FSYNC_UPLOAD_MAX_PER_ACCOUNT:-}
       FSYNC_UPLOAD_IDLE_TIMEOUT_SECS: ${FSYNC_UPLOAD_IDLE_TIMEOUT_SECS:-}
-      FSYNC_DATABASE_URL: postgresql://sync@postgres:5432/sync?sslmode=disable
-      FSYNC_DATABASE_PASSWORD_FILE: /run/sync/app/password
-      FSYNC_DATABASE_POOL_SIZE: ${FSYNC_DATABASE_POOL_SIZE:-12}
-      FSYNC_DATABASE_PARTITIONS:
       FSYNC_ADMIN_TOKEN_FILE: /run/sync/admin/token
       FSYNC_ADMIN_PUBLIC_URL:
       FSYNC_ADMIN_DISABLE_KEY: ${FSYNC_ADMIN_DISABLE_KEY:-false}
