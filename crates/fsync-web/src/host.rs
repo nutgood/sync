@@ -545,7 +545,14 @@ impl ByteSource for Upload {
     }
 }
 
-struct Destination<'a>(&'a JsValue);
+pub(crate) struct Destination<'a>(pub(crate) &'a JsValue);
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn acknowledged(file: &JsValue, position: u64) {
+    // Progress is advisory. Never turn an acknowledged upload into a
+    // failed transfer because its UI has detached.
+    let _ = start("acknowledged", args![file, position as f64]);
+}
 
 impl ByteSink for Destination<'_> {
     fn write<'a>(&'a mut self, data: &'a [u8]) -> LocalFuture<'a, Result<(), HostError>> {

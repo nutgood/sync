@@ -7,12 +7,13 @@ import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { diagnose, expect, inspectWorker, type Instance, register, test } from "./fixtures";
-import { action, button, bytes, choose, dialog, field, heading, open, screenshot } from "./actions";
+import { diagnose, expect, inspectWorker, Instance, register, test } from "./fixtures";
+import { action, button, bytes, choose, dialog, field, heading, newFolder, open, screenshot } from "./actions";
+import { relay } from "./benchmark/link";
 
 test.skip(process.platform!=="linux","Native host libraries require Linux.");
 
-async function configure(page:Page,drive:Instance,base:string,history="full"){
+async function configure(page:Page,drive:Instance,base:string,history="full",backend=drive.origin){
   diagnose(page);
   await register(page,drive.setup,"freya");
   await expect(heading(page,"My drive")).toBeVisible();
@@ -39,6 +40,7 @@ async function configure(page:Page,drive:Instance,base:string,history="full"){
     "",
   ].join("\n"));
   drive.environment.FSYNC_FILESYSTEM_SPACES_FILE=path;
+  drive.origin=backend;
   await drive.start(false);
   await page.reload();
   await button(page,"Field archive").click();
@@ -150,6 +152,40 @@ test("native multipart upload, download, move, replace, restore and permanently 
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("a slow native upload leaves the encrypted drive responsive and cancels without publishing", async({context,page})=>{
+  test.skip(!await page.evaluate(()=>"SharedWorker" in window),"Requires a shared writer");
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  const link=await relay();
+  const server=new Instance([],{DRIVE_PUBLIC_URL:link.origin});
+  try{
+    server.origin=link.backend;
+    await server.start(true);
+    const root=await configure(page,server,base,"managed",link.backend);
+    const second=await context.newPage();
+    await second.goto(link.origin);
+    await expect(heading(second,"My drive")).toBeVisible();
+    const name="Large survey.bin";
+    const file=join(base,name);
+    await writeFile(file,randomBytes(24*1024*1024));
+    const before=link.up.bytes;
+    link.up.mbps=24;
+    await field(page,"Upload library files").setInputFiles(file);
+    await expect.poll(()=>link.up.bytes-before).toBeGreaterThan(750000);
+    await newFolder(second,"While uploading");
+    await expect(open(second,"While uploading")).toBeVisible();
+    await expect(button(page,"Cancel transfer")).toBeVisible();
+    await button(page,"Cancel transfer").click();
+    link.profile("local");
+    await expect(button(page,"Cancel transfer")).toHaveCount(0);
+    await page.reload();
+    await button(page,"Field archive").click();
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+    await expect(page.getByRole("region",{name:"Unfinished uploads"})).toHaveCount(0);
+    await expect(open(page,name)).toHaveCount(0);
+    await expect(stat(join(root,name))).rejects.toMatchObject({code:"ENOENT"});
+  }finally{link.close();await server.cleanup();await rm(base,{recursive:true,force:true});}
+});
+
 test("interrupted native upload verifies the saved prefix before resuming on refresh",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{
@@ -198,7 +234,8 @@ test("interrupted native upload verifies the saved prefix before resuming on ref
     await select(payload);
     await expect(open(page,name)).toBeVisible();
     await expect(pending).toHaveCount(0);
-    expect(offsets).toEqual([0,size,2*size]);
+    // Network arrival order may differ, but every part must be sent exactly once.
+    expect([...offsets].sort((a,b)=>a-b)).toEqual([0,size,2*size]);
     expect((await readFile(join(root,name))).equals(payload)).toBe(true);
     await writeFile(join(root,"~$journal.xlsx"),"temporary");
     await button(page,"My drive").click();

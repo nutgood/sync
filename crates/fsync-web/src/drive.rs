@@ -180,8 +180,18 @@ impl Drive {
                 | Command::FilesystemRead { .. }
                 | Command::TrashPlan { .. }
         );
+        let staging = matches!(command, Command::FilesystemPart { .. });
         let work = self.dispatch(command, transfer);
-        let result = if preview && let Some(cancelled) = cancelled {
+        let result = if staging && let Some(cancelled) = cancelled {
+            // Only uncommitted staging requests are interrupted. A Finish
+            // operation must always settle before Drive acts on its result.
+            let cancel = wasm_bindgen_futures::JsFuture::from(cancelled);
+            futures::pin_mut!(work, cancel);
+            match select(work, cancel).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => return Err(js_sys::Error::new("Upload cancelled.").into()),
+            }
+        } else if preview && let Some(cancelled) = cancelled {
             self.host
                 .with_cancellable_reads(
                     async move {
@@ -279,6 +289,7 @@ enum Command {
     FilesystemPart {
         library: String,
         upload: String,
+        attempt: fsync_proto::filesystem::UploadAttempt,
         offset: u64,
         length: u32,
     },
@@ -618,6 +629,8 @@ impl Drive {
 
     async fn dispatch(&self, cmd: Command, transfer: JsValue) -> Result<Value, Error> {
         use Command::*;
+        use fsync_proto::filesystem::{IN_FLIGHT, PART};
+        const WINDOW: u32 = PART * IN_FLIGHT as u32;
         match cmd {
             FilesystemSpaces => return Ok(json!(self.device()?.filesystem_spaces().await?)),
             Filesystem { library, action } => {
@@ -626,32 +639,49 @@ impl Drive {
                 ));
             }
             FilesystemRead { library, read } => {
-                let bytes = self.device()?.filesystem(&library)?.read(read).await?;
-                crate::host::receive(&transfer, &bytes).await?;
-                return Ok(json!(bytes.len()));
+                if read.length > WINDOW {
+                    return Err(Error::InvalidArgument("Invalid download length.".into()));
+                }
+                let end = read
+                    .offset
+                    .checked_add(u64::from(read.length))
+                    .ok_or_else(|| Error::InvalidArgument("Invalid download offset.".into()))?;
+                let n = self
+                    .device()?
+                    .filesystem(&library)?
+                    .read_to(
+                        read.target,
+                        read.version,
+                        read.offset..end,
+                        &mut crate::host::Destination(&transfer),
+                    )
+                    .await?;
+                return Ok(json!(n));
             }
             FilesystemPart {
                 library,
                 upload,
+                attempt,
                 offset,
                 length,
             } => {
-                use fsync_client::{ByteSource, ScannedSource};
-                let mut part = crate::host::Upload(transfer, 0);
+                use fsync_client::ScannedSource;
+                let mut part = crate::host::Upload(transfer.clone(), 0);
                 if length == 0
-                    || length > fsync_proto::filesystem::PART
+                    || length > 4 * WINDOW
                     || ScannedSource::size_hint(&part) != Some(length as u64)
                 {
                     return Err(Error::InvalidArgument("Invalid upload length.".into()));
                 }
-                let mut bytes = vec![0; length as usize];
-                if part.read(&mut bytes).await? != bytes.len() {
-                    return Err(Error::InvalidArgument("Incomplete upload part.".into()));
-                }
+                let end = offset
+                    .checked_add(u64::from(length))
+                    .ok_or_else(|| Error::InvalidArgument("Invalid upload offset.".into()))?;
                 return Ok(json!(
                     self.device()?
                         .filesystem(&library)?
-                        .part(&upload, offset, bytes)
+                        .write_attempt(&upload, offset..end, &mut part, &attempt, |pos| {
+                            crate::host::acknowledged(&transfer, pos - attempt.start)
+                        })
                         .await?
                 ));
             }

@@ -174,7 +174,7 @@ export type CallMap = {
   filesystemSpaces: [{}, Library[]];
   filesystem: [{library:string;action:NativeAction}, NativeReply];
   filesystemRead: [{library:string;read:NativeRange}, Blob];
-  filesystemPart: [{library:string;upload:string;offset:number;length:number}, number];
+  filesystemPart: [{library:string;upload:string;attempt:{start:number;id:string};offset:number;length:number}, number];
   sql: [InSpace & {action: import("./database/api").Action}, unknown];
   login: [Login, Phase];
   resume: [{handoff:import("./reload").Handoff}, OpenDrive];
@@ -277,4 +277,4 @@ export type Packet = {
   preview?: "thumbnails" | "previews";
 };
 export type WorkerMessage = Packet | { cancelPreview: number } | { detach: true } | { lease:string };
-export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };
+export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id:number; transferred:number } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };

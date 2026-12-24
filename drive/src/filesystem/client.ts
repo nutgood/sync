@@ -4,6 +4,9 @@ import type { Item } from "../types";
 import type { Action, Library, NativeEntry, Page, PendingUpload, Response, Target, Version } from "./types";
 
 const partSize = 4 * 1024 * 1024;
+// Keep a sliding four-part window full across several upload rounds.
+// The SDK reads the Blob incrementally. Downloads must fit in memory.
+const windowSize = 4 * partSize;
 export const target = ({node,revision}:Target):Target=>({node,revision});
 export function conflict(e:unknown) {
   return message(e).includes("head_conflict");
@@ -54,6 +57,7 @@ async function retry<T>(fn:()=>Promise<T>,signal:AbortSignal){
     signal.throwIfAborted();
     try{return await fn();}
     catch(e){
+      signal.throwIfAborted();
       if(i>=2 || !(e instanceof OfflineError || /unavailable|rate_limited/.test(message(e))))throw e;
       await new Promise(resolve=>setTimeout(resolve,350*(i+1)));
     }
@@ -97,7 +101,14 @@ export class LibraryClient {
     const parts:Blob[]=[];
     const send=async(offset:number,length:number)=>{
       const read={target:target(file),version:version?.version,offset,length};
-      const data=await retry(()=>this.bridge.filesystemRead({library:this.library.id,read},signal,!progress),signal);
+      let received=0;
+      const track=progress && ((n:number)=>{
+        if(!signal.aborted && n>received && n<length){
+          received=n;
+          progress(offset+n-start,end-start);
+        }
+      });
+      const data=await retry(()=>this.bridge.filesystemRead({library:this.library.id,read},signal,track),signal);
       signal.throwIfAborted();
       if(data.size!==length)throw Error("This download was interrupted.");
       if(writer)await writer.write(new Uint8Array(await data.arrayBuffer()));
@@ -105,7 +116,7 @@ export class LibraryClient {
       progress?.(offset+length-start,end-start);
     };
     if(start===end)await send(start,0);
-    for(let offset=start;offset<end;offset+=partSize)await send(offset,Math.min(partSize,end-offset));
+    for(let offset=start;offset<end;offset+=windowSize)await send(offset,Math.min(windowSize,end-offset));
     return new Blob(parts);
   }
 
@@ -175,10 +186,19 @@ export class LibraryClient {
     try{
       progress(from,data.size);
       for(let offset=from;offset<data.size;){
-        const chunk=data.slice(offset,offset+partSize);
-        const next=await retry(()=>this.bridge.call("filesystemPart",{
-          library:this.library.id,upload,offset,length:chunk.size,
-        },chunk),signal);
+        const chunk=data.slice(offset,offset+4*windowSize);
+        const attempt={start:offset,id:crypto.randomUUID().replaceAll("-","")};
+        let confirmed=0;
+        const track=(n:number)=>{
+          if(!signal.aborted && n>confirmed && n<chunk.size){
+            confirmed=n;
+            progress(offset+n,data.size);
+          }
+        };
+        const next=await retry(()=>this.bridge.filesystemPart({
+          library:this.library.id,upload,attempt,offset:offset+confirmed,length:chunk.size-confirmed,
+        },chunk.slice(confirmed),signal,track),signal);
+        signal.throwIfAborted();
         if(next!==offset+chunk.size)throw Error("The server confirmed an unexpected upload offset.");
         progress(offset=next,data.size);
       }

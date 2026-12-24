@@ -31,7 +31,7 @@ export class Bridge {
   private latest = new Map<string, DriveEvent>();
   private failure: Error = new WorkerStartError();
   private next = 0;
-  private pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
+  private pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void; progress?:(n:number)=>void }>();
   private listeners = new Set<(event: DriveEvent) => void>();
 
   constructor(options:{session?:string; viewer?:boolean}={}) {
@@ -88,6 +88,7 @@ export class Bridge {
         return;
       }
       const waiter = this.pending.get(data.id);
+      if ("transferred" in data) { waiter?.progress?.(data.transferred); return; }
       if (data.error) waiter?.reject(data.offline ? new OfflineError(data.error) : new Error(data.error));
       else waiter?.resolve(data.value);
     };
@@ -128,8 +129,12 @@ export class Bridge {
     return this.send({request: { ...data, op } as RequestData, blob, stream});
   }
 
-  filesystemRead(data:CallMap["filesystemRead"][0],signal:AbortSignal,preview=true):Promise<Blob>{
-    return this.send({request:{...data,op:"filesystemRead"},preview:preview?"previews":undefined},signal);
+  filesystemRead(data:CallMap["filesystemRead"][0],signal:AbortSignal,progress?:(n:number)=>void):Promise<Blob>{
+    return this.send({request:{...data,op:"filesystemRead"},preview:progress?undefined:"previews"},signal,progress);
+  }
+
+  filesystemPart(data:CallMap["filesystemPart"][0],blob:Blob,signal:AbortSignal,progress:(n:number)=>void):Promise<number>{
+    return this.send({request:{...data,op:"filesystemPart"},blob},signal,progress);
   }
 
   readPreview(data: CallMap["readPreview"][0], signal?: AbortSignal): Promise<Blob|null> {
@@ -144,7 +149,7 @@ export class Bridge {
     return this.send({ request:{ ...data, op:"read" }, preview:thumb ? "thumbnails" : "previews" }, signal);
   }
 
-  private async send<T>(packet: Omit<Packet,"id">, signal?: AbortSignal): Promise<T> {
+  private async send<T>(packet: Omit<Packet,"id">, signal?: AbortSignal, progress?:(n:number)=>void): Promise<T> {
     const worker = this.worker;
     if (!worker) throw this.failure;
     signal?.throwIfAborted();
@@ -153,7 +158,7 @@ export class Bridge {
     signal?.addEventListener("abort",cancel);
     try {
       return await new Promise<T>((resolve, reject) => {
-        this.pending.set(id, { resolve: value => resolve(value as T), reject });
+        this.pending.set(id, { resolve: value => resolve(value as T), reject, progress });
         worker.postMessage({ id, ...packet } satisfies Packet, packet.stream ? [packet.stream] : []);
       });
     } finally {

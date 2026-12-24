@@ -188,6 +188,7 @@ function store() {
   return db;
 }
 
+const uploadProgress=new WeakMap<Blob,(transferred:number)=>void>();
 const { meter, stage: prepareFiles, releaseSlots } = installHost({
   origin, store,
   closing: () => closing,
@@ -196,6 +197,7 @@ const { meter, stage: prepareFiles, releaseSlots } = installHost({
   stopScanners: () => connections.stopScanners(),
   activity: transfers => connections.notify({ transfers }),
   progress: reportProgress,
+  acknowledged: (blob,position) => uploadProgress.get(blob)?.(position),
   sessionIdToken() {
     // Sync can renew an established device using a new signed challenge.
     // Only an explicit signin_required challenge should interrupt an upload.
@@ -231,7 +233,7 @@ async function stage(request: object, source: Blob | File[]) {
   return prepareFiles(source, () => command(request, source));
 }
 
-async function handle(client:Client, { request, blob, stream }: Packet, signal?: AbortSignal) {
+async function handle(client:Client, { id, request, blob, stream }: Packet, signal?: AbortSignal) {
   if (!await ready) throw new Error("Drive could not start.");
   signal?.throwIfAborted();
   if (removed && !["pending","exportPending","drafts","latestDraft","forgetRemoved","signOut"].includes(request.op)) {
@@ -388,9 +390,21 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         return result.value;
       });
     }
+    case "filesystemPart": {
+      if (!blob) throw new Error("Missing file data.");
+      const cancelled=signal && new Promise<void>(done =>
+        signal.addEventListener("abort",()=>done(),{once:true}));
+      uploadProgress.set(blob,transferred=>client.send({id,transferred}));
+      try { return await command(request,blob,cancelled); }
+      finally { uploadProgress.delete(blob); }
+    }
     case "filesystemRead": case "read": case "readPreview": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
+      if (request.op === "filesystemRead") {
+        let received=0;
+        download.progress=n=>client.send({id,transferred:received+=n});
+      }
       if (request.op === "read" && request.downloadSize) {
         download.verifiers = new Verifiers(client,signal);
         const total = request.downloadSize;
@@ -449,6 +463,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
 // while keeping local recovery, downloads and previews independent. Only
 // commands that share a cursor or mutate data need a common queue.
 const lanes = {
+  libraryUploads:Promise.resolve(),
   downloads:Promise.resolve(), exports:Promise.resolve(), previews:Promise.resolve(),
   thumbnails:Promise.resolve(), pages:Promise.resolve(), writes:Promise.resolve(),
   presence:Promise.resolve(), drafts:Promise.resolve(),
@@ -465,6 +480,7 @@ function lane({request, preview}: Packet) {
     case "readZip": return "downloads";
     case "filesystemRead": case "read": case "getBlob": return preview ?? "downloads";
     case "filesystemSpaces": case "filesystem": return;
+    case "filesystemPart": return "libraryUploads";
     case "exportPending": return "exports";
     // Serialize leaves after shows, separately from uploads and durable writes.
     case "docPresence": return "presence";
@@ -518,7 +534,7 @@ connections.listen(ready,(client,data) => {
   // A tab can disappear during a stream. Release its read lane even when
   // a picker-backed destination is no longer consuming data.
   const reading = data.preview || data.request.op==="filesystemRead" || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="readZip" || data.request.op==="getBlob" || data.request.op==="trashPlan";
-  const controller = reading ? new AbortController() : undefined;
+  const controller = reading || data.request.op==="filesystemPart" ? new AbortController() : undefined;
   if (controller) previews.set(data.id,controller);
   const run = async () => {
     try {

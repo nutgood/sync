@@ -28,6 +28,7 @@ type Settings = {
   stopScanners(): void;
   activity(data: Transfers): void;
   progress?(file: Blob, position: number): void;
+  acknowledged?(file: Blob, position: number): void;
 };
 
 export function installHost(settings: Settings) {
@@ -65,6 +66,9 @@ export function installHost(settings: Settings) {
       const chunk = new Uint8Array(await file.slice(start, start + size).arrayBuffer());
       settings.progress?.(file,start+chunk.length);
       return chunk;
+    },
+    acknowledged(file: Blob, position: number) {
+      settings.acknowledged?.(file, position);
     },
     releaseSource(file: Blob) {
       if (scans.release(file)) settings.stopScanners();
