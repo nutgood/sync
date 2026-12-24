@@ -1,13 +1,17 @@
 // Print a self-contained report with selectable text using the same Svelte
 // views as the interactive version. Each page represents a recorded setting.
 import { chromium } from "playwright";
+import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 const args = process.argv.slice(2);
 const driveOnly = args.includes("--drive");
+const sdkOnly = args.includes("--sdk");
+if (driveOnly && sdkOnly) throw new Error("Use --drive or --sdk separately");
 const input = resolve(
-  args.find((arg) => arg !== "--drive") ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
+  args.find((arg) => arg !== "--drive" && arg !== "--sdk") ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
 );
 const output = input.replace(/\.html$/, ".pdf");
 if (input === output) throw new Error("Expected a report ending in .html");
@@ -50,48 +54,76 @@ try {
       window.sheets.append(copy);
     }, title);
   };
-  // Compare both links on the first page using the interactive File sizes charts.
-  await click("File sizes");
-  const link = page.getByLabel("Network profile");
-  await link.selectOption("split-fiber");
-  await capture("Drive · Throughput");
-  await link.selectOption("split-remote");
-  await page.evaluate(() => {
-    const sheet = window.sheets.lastElementChild;
-    const first = sheet.querySelector(".series");
-    const second = document.querySelector(".series").cloneNode(true);
-    const label = (root) => root.querySelector(".network > span").textContent;
-    first.querySelector("h2").textContent = label(sheet);
-    second.querySelector("h2").textContent = label(document);
-    first.after(second);
-    sheet.querySelector("h1").textContent = "Upload and download speeds";
-    sheet.querySelectorAll(".controls, .two, .choices").forEach((el) => el.remove());
-    sheet.querySelectorAll(".selected").forEach((row) => {
-      row.classList.remove("selected");
-      row.removeAttribute("aria-current");
-      row.querySelector("button").removeAttribute("aria-pressed");
+  if (!sdkOnly) {
+    await go("drive");
+    // Compare both links on the first page using the interactive File sizes charts.
+    await click("File sizes");
+    const link = page.getByLabel("Network profile");
+    await link.selectOption("split-fiber");
+    await capture("Drive · Throughput");
+    await link.selectOption("split-remote");
+    await page.evaluate(() => {
+      const sheet = window.sheets.lastElementChild;
+      const first = sheet.querySelector(".series");
+      const second = document.querySelector(".series").cloneNode(true);
+      const label = (root) => root.querySelector(".network > span").textContent;
+      first.querySelector("h2").textContent = label(sheet);
+      second.querySelector("h2").textContent = label(document);
+      first.after(second);
+      sheet.querySelector("h1").textContent = "Upload and download speeds";
+      sheet.querySelectorAll(".controls, .two, .choices").forEach((el) => el.remove());
+      sheet.querySelectorAll(".selected").forEach((row) => {
+        row.classList.remove("selected");
+        row.removeAttribute("aria-current");
+        row.querySelector("button").removeAttribute("aria-pressed");
+      });
+      const notes = sheet.querySelector(".method");
+      notes.firstElementChild.textContent =
+        "Times are medians for the new build. Rates divide file size in decimal megabytes by total elapsed seconds. Each link has its own scale.";
+      notes.querySelector(".feedback").remove();
+      notes.querySelector(".topologies").remove();
     });
-    const notes = sheet.querySelector(".method");
-    notes.firstElementChild.textContent =
-      "Times are medians for the new build. Rates divide file size in decimal megabytes by total elapsed seconds. Each link has its own scale.";
-    notes.querySelector(".feedback").remove();
-    notes.querySelector(".topologies").remove();
-  });
-  await click("Profiles");
+    await click("Profiles");
 
-  // A page per file size, plus the multi-file upload and ZIP download.
-  for (const [name, profile] of [
-    ["1 GB", "split-fiber"],
-    ["100 MB", "local"],
-    ["10 MB", "home"],
-    ["1 MB", "mobile"],
-    ["24 files", "split-remote"],
-  ]) {
-    await click(name);
-    await page.getByLabel("Network profile").selectOption(profile);
-    await capture("Drive · " + name);
+    // A page per file size, plus the multi-file upload and ZIP download.
+    for (const [name, profile] of [
+      ["1 GB", "split-fiber"],
+      ["100 MB", "local"],
+      ["10 MB", "home"],
+      ["1 MB", "mobile"],
+      ["24 files", "split-remote"],
+    ]) {
+      await click(name);
+      await page.getByLabel("Network profile").selectOption(profile);
+      await capture("Drive · " + name);
+    }
   }
   if (!driveOnly) {
+    await go("clients");
+    for (const view of ["Installed", "Static", "Current API", "API builds", "Slow links", "Rust", "SQLite", "Cache", "Batches", "Exports"]) {
+      const browser = ["Installed", "Static", "Current API"].includes(view);
+      await click(view);
+      await click(view === "SQLite" ? "Local" : "Upload");
+      await capture("Sync SDK · " + view + (browser ? " uploads" : ""));
+      await click(view === "SQLite" ? "End to end" : "Download");
+      if (browser) {
+        const example = view === "Current API" ? "Local · 24 files" : "Fiber · S3 · 1 GB";
+        await page.locator('.results [aria-label^="' + example + ',"]').click();
+        await capture("Sync SDK · " + view + " downloads");
+      } else {
+        // Smaller studies fit both comparison tables on a single page.
+        await page.evaluate(() => {
+          const result = document.querySelector(".series").cloneNode(true);
+          const first = window.sheets.lastElementChild.querySelector(".series");
+          first.querySelector(".caption").remove();
+          first.after(result);
+        });
+      }
+    }
+    await click("Destinations");
+    await capture("Sync SDK · Save destinations");
+  }
+  if (!driveOnly && !sdkOnly) {
     await go("transfers");
     // Show all 36 file size and link combinations. The highlighted rows
     // provide one before/after example per size and storage experiment.
@@ -124,21 +156,41 @@ try {
     await capture("Capacity · Planning scenario");
   }
   if (errors.length) throw new Error(errors.join("\n"));
-  await page.evaluate(() => {
+  const expected = await page.evaluate(() => {
     const sheets = window.sheets;
     const count = sheets.childElementCount;
     Array.from(sheets.children).forEach((copy, i) => {
       copy.querySelector("footer span").textContent = i + 1 + " / " + count;
     });
     document.body.replaceChildren(sheets);
+    return count;
   });
-  await page.pdf({
-    path: output,
+  // Chromium converts variable fonts to Type 3 glyphs, which can produce
+  // invalid bounding boxes in PDF readers. Embed static weights for print.
+  const faces = await Promise.all([400, 500, 600, 700].map(async weight => {
+    const path = import.meta.resolve(`@fontsource/inter/files/inter-latin-${weight}-normal.woff2`);
+    const font = await readFile(new URL(path), "base64");
+    return `@font-face{font-family:InterPrint;font-weight:${weight};src:url(data:font/woff2;base64,${font}) format("woff2")}`;
+  }));
+  await page.emulateMedia({ media: "print" });
+  await page.addStyleTag({ content: faces.join("\n") + "\nbody { font-family: InterPrint, sans-serif }" });
+  await page.evaluate(async () => { await document.fonts.ready; });
+  const pdf = await page.pdf({
     preferCSSPageSize: true,
     printBackground: true,
     tagged: true,
     outline: true,
   });
+  // A wrapped label can silently push a single footer onto a new page.
+  // Check the printed result before replacing a previously valid report.
+  const check = getDocument({ data: Uint8Array.from(pdf) });
+  try {
+    const { numPages } = await check.promise;
+    if (numPages !== expected) throw new Error(`Printed ${numPages} pages for ${expected} views`);
+  } finally {
+    await check.destroy();
+  }
+  await writeFile(output, pdf);
   console.log(output);
 } finally {
   await browser.close();

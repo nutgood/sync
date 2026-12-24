@@ -12,8 +12,16 @@ import pushes from "../../../docs/impl/benchmarks/pushes.csv?raw";
 import api from "../../../docs/impl/benchmarks/api.csv?raw";
 import storage from "../../../docs/impl/benchmarks/capacity.csv?raw";
 import chunks from "../../../docs/impl/benchmarks/capacity-chunks.csv?raw";
+import clients from "../../../docs/impl/benchmarks/clients.csv?raw";
+import destinations from "../../../docs/impl/benchmarks/destinations.csv?raw";
+import exportsTable from "../../../docs/impl/benchmarks/exports.csv?raw";
+import servers from "../../../docs/impl/benchmarks/servers.csv?raw";
 
 export const sources = {
+  clients,
+  destinations,
+  exports: exportsTable,
+  servers,
   streaming,
   selections,
   transfers,
@@ -50,6 +58,10 @@ export const transferTables = {
   "object-transfers": rows("object-transfers", 72),
 };
 export type TransferSource = keyof typeof transferTables;
+export const clientSamples = rows("clients", 1654);
+export const destinationSamples = rows("destinations", 96);
+export const exportSamples = rows("exports", 288);
+export const serverSamples = rows("servers", 160);
 export const docSamples = rows("office-saves", 6);
 export const peakSamples = rows("realtime", 6);
 export const pushSamples = rows("pushes", 27);

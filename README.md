@@ -4,7 +4,7 @@
 
 **Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. The host stores the encrypted changes. The clients reconcile them.
 
-[Start Drive](#start-the-demo) · [Self-host with PostgreSQL 19](#start-with-docker-and-postgresql-19) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
+[Start Drive](#start-the-demo) · [Build your own client](#build-your-own-client) · [Self-host with PostgreSQL 19](#start-with-docker-and-postgresql-19) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
 
 Use test data. This proof of concept has not had a production security audit. A browser trusts the host that delivers its code.
 
@@ -83,6 +83,11 @@ The [file example](crates/fsync-web/example/files.ts) and
 [SQLite example](crates/fsync-web/example/library.ts) import only the public module.
 The [native example](crates/fsync-e2e/examples/transfers.rs) creates two temporary
 devices and checks every byte.
+
+Run `./drive.sh bench-sdk` for a paired test and an offline graph on your
+machine. The [recorded client benchmarks](docs/impl/benchmarks/README.md#sync-clients)
+compare the standalone SDK with Drive and show native transfers, browser
+exports and SQLite attachments.
 
 ## Try SQLite sync
 

@@ -93,8 +93,8 @@ a new sign-in. An existing device can open its saved replica offline.
 For a single Sync identity login or OIDC exchange, import `fromLogin`
 from the SDK. Record `const start = Date.now()` before the request.
 Pass `getToken: fromLogin(grant, start)` with the returned
-`{token, lifetime}`. The lifetime is in milliseconds. The callback stops supplying the
-grant before it expires. An enrolled device can renew its session with a
+`{token, lifetime}`. The lifetime is in milliseconds. The callback stops
+supplying the grant before it expires. An enrolled device can renew its session with a
 signed proof while the server's policy allows it. If the server requires
 a new login, the callback returns `null`. Use a custom callback to
 prompt for fresh credentials. Never replay a fixed token indefinitely.
@@ -152,12 +152,26 @@ The destination can be any `WritableStream<Uint8Array>`. Sync waits for
 each write, closes on success and requests an abort on failure. The
 destination owns publication of the result. Use a temporary destination
 if a partial result would be unsafe. `readManyTo` opens destinations only
-when their slot is available. Up to 24 small files can read at once,
-with at most 1.5 MiB of declared file content in that group. Files over
-256 KiB use the full transfer window on their own. Each destination
-closes independently. If a picker fails, the batch is cancelled or the client closes,
+when a slot is available. Each read uses the revision in the metadata
+passed to `open`, even if the file changes while the destination opens.
+For files up to 256 KiB, Sync can start reading while `open` is pending.
+The group is limited to 24 files and 1.5 MiB of declared content.
+Larger files wait for their destination and use the full transfer window
+on their own. Each destination closes independently.
+If a picker fails, the batch is cancelled or the client closes,
 Sync stops the other reads and aborts any destination that opens later.
 Earlier completed files stay in place.
+
+Pass a function that opens each destination on demand. In this example,
+`names` contains distinct files at the root of the space. A completed
+save replaces any same-named file in the chosen directory.
+
+```js
+await space.readManyTo(names.map(name => ({
+  path: "/" + name,
+  open: async () => (await directory.getFileHandle(name, {create: true})).createWritable(),
+})), {signal: controller.signal, onProgress: showSavedBytes});
+```
 
 Choose a destination based on what the user needs. For offline access
 inside your app, `space.pin(path)` keeps a verified copy in Sync. For a
@@ -202,8 +216,8 @@ The browser keeps up to 128 MiB of encrypted data in its opportunistic
 cache, or 8 MiB if the worker cannot check storage estimates. Sequential
 reads larger than the budget bypass it. If staging runs out of room,
 Sync can evict cached copies and retry the affected write once. A later
-read may need a connection. A pin
-is an explicit device-local selection with a separate budget. Wait
+read may need a connection. A pin is an explicit device-local selection
+with a separate budget. Wait
 for `ready` and check `skipped` when pinning a folder. Nested mounts
 need their own selections. `sync.pins()` lists selections and usage.
 `sync.refreshPins()` checks the current tree and refreshes changed
@@ -246,15 +260,50 @@ support, row identity, import, conflict handling and payload limits, see
 For a large independent attachment, use `space.putBlob(name, blob)`.
 Store its returned `id` in a row or document and use
 `space.getBlobTo(id, writable)` to retrieve it. A blob upload and a SQL
-transaction are separate writes. The [stream and blob guide](streams.md)
+transaction are separate writes. A device can refresh the database
+without downloading the attachment. If every device needs the payload
+immediately, check [the attachment measurements](benchmarks/README.md#sqlite-attachments)
+for the cost of the extra write and fetch. The [stream and blob guide](streams.md)
 describes retention and access after sharing.
 
 ## Rust
 
-Supply the native host with the application's ID token provider or use
-`open_native` with a configured device. A short-lived command can save
-and flush directly. Run `sync.run()` on a local executor for a persistent
-application that follows remote changes. The
+In a native app next to a checkout named `sync`, add the two crates to
+the app's `Cargo.toml`. Keep the Sync workspace together so Cargo can
+resolve the crates' internal dependencies.
+
+```toml
+[dependencies]
+fsync-client = { path = "../sync/crates/fsync-client" }
+fsync-client-native = { path = "../sync/crates/fsync-client-native" }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+Run the client inside Tokio. Pass a stable, private storage directory for
+this device and the application's ID token provider. Construct the config
+with `SyncConfig::new(origin, namespace, client_id, label)`. Use the same
+values each time the application opens this replica.
+
+```rust
+use fsync_client::{IdTokenSource, Sync, SyncConfig};
+use fsync_client_native::native_host;
+
+async fn open_device(
+    config: SyncConfig,
+    data_dir: &std::path::Path,
+    tokens: impl IdTokenSource + 'static,
+) -> Result<Sync, Box<dyn std::error::Error>> {
+    let host = native_host(data_dir)?.with_id_tokens(tokens);
+    Ok(Sync::open(config, host).await?)
+}
+```
+
+An existing device can also use `fsync_client_native::open_native` when
+no interactive login is needed. On first use, sign up or request enrollment
+and finish device approval. See [native sign-in](../oidc.md#pair-a-rust-client-with-drive).
+After setup, get the space with `let space = sync.space("Library").await?;`.
+A short-lived command can save and flush directly. For a persistent app,
+run `sync.run()` on a local executor to follow remote changes. The
 [two-device Rust example](../../crates/fsync-e2e/examples/transfers.rs)
 includes setup, multi-file writes and byte verification.
 
@@ -330,6 +379,9 @@ version. Drive handles the conflict UI and assembles ZIP archives. No new server
 From the root of the workspace, use the [build prerequisites](../../drive/INSTALL.md).
 Browser tests start temporary API and application origins and use two
 isolated disk-backed browser profiles. They do not need an existing account.
+The SDK tests build the standalone module and example. To check the
+Drive UI in a fresh checkout, use `./drive.sh build` to generate its
+own worker bindings and run the Svelte checks.
 
 ```sh
 ./drive.sh test-sdk
@@ -388,6 +440,51 @@ The file tests accept whole decimal sizes from 1 to 5,000 MB. Set
 browser with streaming saves and enough free space for the input, sender
 replica, server and receiver. The verifier checks each saved file in
 4 MB blocks. The size limit applies to the benchmark's input generator.
+
+### Compare save destinations
+
+For data that an app will read in blocks, a stream writing to its
+IndexedDB store can avoid opening a handle per file. A file handle
+creates an individual file that the app can open again by name.
+
+To measure that choice, run the standalone app with the same inputs
+and both destinations. This example uses Bash. Each trial opens new
+profiles for the selection and a second pair for the three single files.
+
+```sh
+(
+  set -e
+  out=$(mktemp -d)
+  echo "$out"
+  export DRIVE_BENCH_FILES="$out/input" DRIVE_BENCH_NETWORKS=fiber
+  export DRIVE_SDK_BENCH=1 DRIVE_TRANSFER_BENCH=1 DRIVE_SELECTION_BENCH=1
+  export DRIVE_BENCH_MB=1,10,100 DRIVE_BENCH_REPEAT=1
+  for trial in 1 2 3 4 5 6; do
+    order="opfs indexeddb"
+    if (( trial % 2 == 0 )); then order="indexeddb opfs"; fi
+    for dest in $order; do
+      DRIVE_BENCH_FIRST="$trial" DRIVE_BENCH_OUTPUT="$dest" \
+        DRIVE_BENCH_REPORT="$out/$dest.jsonl" \
+        ./drive.sh test-sdk --grep 'standalone client (files|selection)'
+    done
+  done
+)
+```
+
+The default uses Chromium on disk. To use an installed Firefox build
+through Playwright's WebDriver BiDi support, set `DRIVE_BROWSER=firefox`,
+`DRIVE_BROWSER_CHANNEL=moz-firefox`, `DRIVE_BROWSER_PATH` to the
+Firefox executable and `DRIVE_BENCH_PROFILE=temporary` in the subshell.
+The requested destination must be available. With no `DRIVE_BENCH_OUTPUT`,
+the benchmark uses the origin private file system (OPFS) when available
+and falls back to IndexedDB.
+
+Compare the `withSetupMs` medians for the same browser, profile, link
+and payload. That timer starts before opening an output database.
+`downloadMs` starts after this setup. Both stop when the destinations
+close. The test stores blocks of up to 4 MB with strict durability in
+IndexedDB and deletes the outputs after verification. See the
+[recorded destination study](benchmarks/README.md#browser-save-destinations).
 
 ### Export to the browser download manager
 
@@ -470,11 +567,8 @@ to its own destination. Drive saves a ZIP, which the test unpacks to
 check every file. Use medians of matching trials and keep the link,
 browser, storage profile and deployment constant.
 
-The standalone app saves to the origin private file system (OPFS).
-When OPFS is unavailable the test writes 4 MB blocks to a separate
-IndexedDB database with strict durability. The report records the output
-type. The verifier removes each copy after checking it. Compare runs on
-the same browser with the same destination type.
+The report records which [save destination](#compare-save-destinations)
+the standalone app used. Keep that choice constant between SDK runs.
 
 The `limited` and `narrow` profiles cap uploads at 2 Mbps and downloads
 at 3 Mbps respectively. Allow about 80 minutes on `limited` or 50 minutes

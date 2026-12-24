@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     ArrowLeftRight,
+    Braces,
     HardDrive,
     FileText,
     Radio,
@@ -12,7 +13,11 @@
   } from "@lucide/svelte";
   import mark from "../../src/art/mark.svg?inline";
   import { sources, type Source } from "./data";
+  import { suites } from "./clients";
+  import Choice from "./Choice.svelte";
   import Transfers from "./Transfers.svelte";
+  import Clients from "./Clients.svelte";
+  import Destinations from "./Destinations.svelte";
   import Documents from "./Documents.svelte";
   import Realtime from "./Realtime.svelte";
   import Api from "./Api.svelte";
@@ -21,20 +26,24 @@
 
   const tabs = [
     { name: "Drive", icon: ArrowLeftRight, key: "drive" },
+    { name: "SDK", icon: Braces, key: "clients" },
     { name: "Storage", icon: HardDrive, key: "transfers" },
     { name: "Office", icon: FileText, key: "office" },
     { name: "Realtime", icon: Radio, key: "realtime" },
     { name: "API", icon: Activity, key: "api" },
     { name: "Capacity", icon: Database, key: "capacity" },
   ];
-  const tabName = () => tabs.find((t) => t.key === location.hash.slice(1))?.key ?? "drive";
+  const tabName = () => tabs.find((t) => t.key === (location.hash.slice(1) || document.documentElement.dataset.report))?.key ?? "drive";
   let selection = $state(tabName());
+  let study = $state("browser");
   let dark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   let objects = $state(false);
   let selectionSize = $state(1000);
   let throughput = $state(false);
   let file: Source = $derived.by(() => {
     switch (selection) {
+      case "clients":
+        return study === "destinations" || study === "exports" || study === "servers" ? study : "clients";
       case "drive":
         return selectionSize ? "streaming" : "selections";
       case "office":
@@ -95,6 +104,19 @@
   <main class="shell">
     {#if selection === "drive"}
       <Transfers drive bind:mb={selectionSize} />
+    {:else if selection === "clients"}
+      <header class="intro">
+        <div>
+          <h1>Sync clients</h1>
+          <p>{suites.find(s => s.key === study)?.note}</p>
+        </div>
+        <Choice label="Client study" value={study} options={suites} select={key => (study = key)} />
+      </header>
+      {#if study === "destinations"}
+        <Destinations />
+      {:else}
+        <Clients scope={study} />
+      {/if}
     {:else if selection === "transfers"}
       <Transfers bind:objects />
     {:else if selection === "office"}

@@ -85,6 +85,13 @@ h2 span { color: var(--dim); font-weight: 450 }
 .choices { padding: 4px; gap: 2px; border-radius: 10px; background: color-mix(in srgb,var(--line) 63%,var(--surface)); flex-wrap: wrap; width: fit-content; max-width: 100% }
 .choices button { padding: 6px 14px; min-height: 31px; font-size: 13px; line-height: 1.3; color: var(--secondary); font-weight: 550; border-radius: 7px; white-space: nowrap; flex: 1 }
 .choices button:hover { color: var(--link) }
+@media screen {
+  .choices[aria-label="Client study"] { width: min(100%, 605px); flex-shrink: 0 }
+  .choices[aria-label="Client study"] button { padding-inline: 3px; flex-basis: 15% }
+}
+@media screen and (max-width: 640px) {
+  .choices[aria-label="Client study"] button { flex-basis: 30% }
+}
 .choices button[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: 0 1px 4px #0827591a; font-weight: 640 }
 .network, .check, .volume { gap: 13px; color: var(--dim); font-size: 13px; font-weight: 460 }
 .network { flex-wrap: wrap; row-gap: 7px }
@@ -203,7 +210,7 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   nav { column-gap: 15px }
   .top { gap: 12px }
 }
-@media screen and (max-width: 875px) {
+@media screen and (max-width: 976px) {
   .link-setting { display: none }
   .top { flex-wrap: wrap; gap: 0 }
   .brand { min-height: 58px }
@@ -292,6 +299,11 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   tbody, thead th { font-size: 11px }
   .bar-row { gap: 7px }
   .peaks th, .peaks td, .comparison th, .comparison td { padding-inline: 2px }
+}
+@media screen and (max-width: 410px) {
+  nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 3px }
+  nav a { flex-direction: row; min-height: 44px; padding-bottom: 0; font-size: 12px }
+  nav a svg { display: none }
 }
 @media (pointer: coarse) {
   .theme, .export, .choices button, .series .choices button, .select select, .check, summary, .volume { min-height: 44px }

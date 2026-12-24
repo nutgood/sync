@@ -52,6 +52,12 @@ try {
     assert.deepEqual(await page.locator(".headline strong").allInnerTexts(), values);
   };
   await page.goto(pathToFileURL(input).href);
+  // The portable SDK edition opens on the new report. Both editions
+  // include the same views and source data.
+  if (await page.locator("html").getAttribute("data-report") === "clients") {
+    await page.getByRole("heading", { name: "Sync clients" }).waitFor();
+    await enter("drive");
+  }
   const network = page.getByLabel("Network profile");
   const sizes = ["1 MB", "10 MB", "100 MB", "1 GB"];
   await page.getByRole("heading", { name: "Drive transfers" }).waitFor();
@@ -126,6 +132,118 @@ try {
   assert.equal(await page.getByRole("button", { name: "10 MB", exact: true }).getAttribute("aria-pressed"), "true");
   await checkRows(sizes.length);
   await samples("streaming");
+  await enter("clients");
+  const clients = rawRuns(await samples("clients"));
+  const median = (set, key) => {
+    const sorted = set.map((r) => +r[key]).sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return (sorted[mid] + sorted[sorted.length - 1 - mid]) / 2;
+  };
+  const format = (ms) => {
+    if (ms < 1000) return (ms / 1000 * 1000).toLocaleString("en-US", {maximumFractionDigits: 0}) + " ms";
+    if (ms < 60_000) return (ms / 1000).toLocaleString("en-US", {maximumFractionDigits: 2}) + " s";
+    const seconds = Math.round(ms / 1000);
+    return Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
+  };
+  const links = {
+    local: "Local", fiber: "Fiber", home: "Home", remote: "Distant", mobile: "Mobile",
+    limited: "Slow up", narrow: "Slow down", "fiber-narrow-fiber": "Switch",
+  };
+  const difference = (baseline, elapsed) => {
+    const delta = (elapsed / baseline - 1) * 100;
+    const sign = delta < 0 ? "−" : "+";
+    const value = Math.abs(delta).toLocaleString("en-US", {maximumFractionDigits: 1});
+    return Math.abs(delta) < 0.05 ? "0%" : sign + value + "%";
+  };
+  for (const [key, label] of Object.entries({
+    browser: "Installed", static: "Static", host: "Current API", links: "Slow links", native: "Rust",
+    attachments: "SQLite", reads: "Cache", batches: "Batches", exports: "Exports", servers: "API builds",
+  })) {
+    await click(label);
+    const compareDrive = ["browser", "static", "links", "host", "exports"].includes(key);
+    assert.match(await page.locator("summary").textContent(), /^Method\s+and individual trials$/u);
+    const records = key === "exports" || key === "servers" ? rawRuns(await samples(key)) : clients;
+    const groups = new Map();
+    for (const r of records.filter((row) => row.suite === key)) {
+      const profile = key === "servers" ? {drive: "Drive", sdk: "SDK"}[r.client] :
+        key === "exports" ? {firefox: "Firefox", chromium: "Chromium", webkit: "WebKit"}[r.browser] :
+        r.storage === "postgres-s3" ? "Fiber · S3" : links[r.profile];
+      const workload = +r.files > 1 ? "24 files" : +r.file_bytes === 1e9 ? "1 GB" : +r.file_bytes / 1e6 + " MB";
+      const title = profile + " · " + workload;
+      if (!groups.has(title)) groups.set(title, [[], []]);
+      const i = key === "servers" ? ["3a3f641", "535a83d"].indexOf(r.api) :
+        ["drive", "before", "rows"].includes(r.client) ? 0 : 1;
+      groups.get(title)[i].push(r);
+    }
+    assert.equal(groups.size, {
+      browser: 30, static: 30, host: 30, links: 9, native: 5, attachments: 9, reads: 3, batches: 2, exports: 12, servers: 10,
+    }[key]);
+    const grid = page.locator(".results");
+    assert.equal(await grid.locator("button").count(), groups.size);
+    let within = 0;
+    const measures = key === "attachments"
+      ? [["Local", "local_ms"], ["End to end", "saved_ms"]]
+      : [["Upload", "visible_ms"], ["Download", "download_ms"]];
+    for (const [direction, field] of measures) {
+      await click(direction);
+      for (const [title, [a, b]] of groups) {
+        assert.ok(a.length && b.length);
+        if (key === "exports") assert.equal(a.length, 12);
+        if (key === "servers") {
+          assert.equal(a.length, 8);
+          for (const set of [a, b]) {
+            assert.deepEqual(set.map(r => +r.position).sort(), [1, 1, 2, 2, 3, 3, 4, 4]);
+          }
+        }
+        assert.deepEqual(a.map(r => r.trial), b.map(r => r.trial));
+        const baseline = median(a, field), elapsed = median(b, field);
+        const limit = elapsed * 10 <= 11 * baseline;
+        if (limit) within++;
+        const cell = grid.locator('button[aria-label^="' + title + ', ' + direction + ' "]');
+        const caption = difference(baseline, elapsed);
+        assert.equal(await cell.innerText(), caption, title);
+        assert.equal(await cell.getAttribute("aria-label"), title + ", " + direction + " " + caption);
+        if (compareDrive)
+          assert.equal(await cell.evaluate(el => el.classList.contains("loss")), !limit);
+        await cell.click();
+        assert.equal(await grid.locator('[aria-pressed="true"]').count(), 1);
+        assert.equal(await cell.getAttribute("aria-pressed"), "true");
+        assert.equal(await page.locator(".network strong").textContent(), title);
+        assert.equal(await page.locator(".method tbody tr").count(), 2 * b.length);
+        for (const [i, [, value]] of measures.entries()) {
+          const shown = await page.locator(".pair").nth(i).locator(".bar-row b").allInnerTexts();
+          assert.deepEqual(shown, [format(median(a, value)), format(median(b, value))], title);
+        }
+      }
+    }
+    if (compareDrive)
+      assert.equal(await page.locator(".caption b").innerText(), within + " of " + 2 * groups.size);
+  }
+  await click("Destinations");
+  assert.match(await page.locator("summary").textContent(), /^Method\s+and individual trials$/u);
+  const saves = rawRuns(await samples("destinations"));
+  for (const [files, bytes] of [[24, 64000], [1, 1e6], [1, 10e6], [1, 100e6]]) {
+    await click(files === 24 ? "24 files" : bytes / 1e6 + " MB");
+    const deltas = [];
+    for (const [i, name] of ["firefox", "chromium"].entries()) {
+      const results = ["opfs", "indexeddb"].map(dest => {
+        const rows = saves.filter(r => r.browser === name && +r.files === files &&
+          +r.file_bytes === bytes && r.output === dest);
+        assert.deepEqual(rows.map(r => +r.trial), [1, 2, 3, 4, 5, 6]);
+        assert.ok(rows.every(r => +r.setup_and_save_ms >= +r.download_ms && +r.download_ms > 0));
+        return rows;
+      });
+      const times = results.map(rows => median(rows, "setup_and_save_ms"));
+      const shown = await page.locator(".pair").nth(i).locator(".bar-row b").allInnerTexts();
+      assert.deepEqual(shown, times.map(format));
+      const trials = await page.locator(".method table").nth(i).locator("td").allTextContents();
+      assert.deepEqual(trials, results[0].flatMap((_, j) => results.map(rows => format(+rows[j].setup_and_save_ms))));
+      deltas.push(difference(...times));
+    }
+    assert.deepEqual(await page.locator(".comparison tr.selected td").allInnerTexts(), deltas);
+  }
+  await click("Installed");
+  await samples("clients");
   await enter("transfers");
   await page.getByRole("heading", { name: "File transfers" }).waitFor();
   await figures("12.84 s", "5.78 s");
@@ -202,8 +320,13 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 740, 1024, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "transfers", "office", "realtime", "api", "capacity"]) {
-      await enter(tab);
+    for (const tab of ["drive", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "capacity"]) {
+      await enter(["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      if (tab === "clients") await click("Installed");
+      if (tab === "links") await click("Slow links");
+      if (tab === "destinations") await click("Destinations");
+      if (tab === "exports") await click("Exports");
+      if (tab === "servers") await click("API builds");
       if (tab === "drive" && width < 740) await click("File sizes");
       await page.locator("details").evaluate((details) => (details.open = true));
       const overflow = await page.evaluate(() => {
@@ -227,7 +350,7 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     engine.name(),
-    "verified Drive, link, storage and API choices, charts, CSV data and widths",
+    "verified SDK, Drive, link, storage and API choices, charts, CSV data and widths",
   );
 } finally {
   await browser.close();
