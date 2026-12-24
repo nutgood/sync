@@ -9,6 +9,7 @@ mod error;
 mod journal;
 mod operations;
 mod paths;
+mod receipts;
 mod salvage;
 mod scan;
 mod uploads;

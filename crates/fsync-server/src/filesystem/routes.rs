@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -83,6 +83,7 @@ async fn discover(State(state): State<AppState>, auth: Authed) -> ApiResult<Resp
 async fn action(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     auth: Authed,
 ) -> ApiResult<Response> {
     let session = auth.session()?;
@@ -90,8 +91,24 @@ async fn action(
     let request: Action = auth.json()?;
     super::authorize(role, &request)?;
     let user = principal(session);
+    let ticket = if let Some(value) = headers
+        .get(crate::idempotency::HEADER)
+        .filter(|_| request.mutates())
+    {
+        if !crate::idempotency::valid_key(value.as_bytes()) {
+            return Err(ApiError::invalid(
+                "Idempotency-Key must be 1 to 255 visible ASCII characters",
+            ));
+        }
+        let key = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        let digest =
+            crate::idempotency::req_hash("POST", &format!("/v1/filesystem/{id}"), &auth.body);
+        Some(super::receipts::Ticket::new(&user, key, digest))
+    } else {
+        None
+    };
     let reply = mount
-        .run(&state, session, move |db| db.action(&user, request))
+        .run(&state, session, move |db| db.keyed(&user, request, ticket))
         .await?;
     Ok(json(&reply))
 }

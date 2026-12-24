@@ -23,6 +23,7 @@ pub(super) struct Catalog {
     pub dirs: Dirs,
     pub info: Arc<Mapping>,
     pub clock: Arc<dyn Clock>,
+    pub ticket: std::cell::Cell<Option<super::receipts::Ticket>>,
     _index_lock: File,
 }
 
@@ -144,6 +145,7 @@ impl Catalog {
             info,
             dirs,
             clock,
+            ticket: std::cell::Cell::new(None),
             _index_lock: guard,
         })
     }

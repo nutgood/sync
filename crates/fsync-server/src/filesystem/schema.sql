@@ -72,3 +72,10 @@ CREATE TRIGGER release_copy AFTER DELETE ON versions BEGIN
 END;
 CREATE INDEX uncommitted ON uploads(principal) WHERE receipt IS NULL;
 CREATE INDEX expire_trash ON items(deleted) WHERE deleted IS NOT NULL;
+
+CREATE TABLE receipts (
+  device BLOB NOT NULL, key TEXT NOT NULL, digest BLOB NOT NULL,
+  reply TEXT NOT NULL, expires INTEGER NOT NULL,
+  PRIMARY KEY(device,key)
+) WITHOUT ROWID;
+CREATE INDEX receipt_expiry ON receipts(expires);

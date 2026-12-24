@@ -196,7 +196,7 @@ impl Catalog {
                 )?;
                 self.change(node, None, None, true)?;
             }
-            Ok(())
+            self.remember(&fsync_proto::filesystem::Reply::Done)
         })
     }
 

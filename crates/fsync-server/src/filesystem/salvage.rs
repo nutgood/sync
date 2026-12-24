@@ -101,6 +101,9 @@ impl Intent {
             }
             // A prepared but unused object was allocated on the reclaim
             // queue. Only save_recovery adopts it, in this same transaction.
+            if let (Some(ticket), Some(entry)) = (&self.ticket, &committed) {
+                ticket.entry(db, entry)?;
+            }
             db.db.execute("DELETE FROM pending", [])?;
             Ok(committed)
         })?;

@@ -52,6 +52,10 @@ impl Catalog {
     }
     pub fn expire(&self) -> Result<()> {
         self.db.execute(
+            "DELETE FROM receipts WHERE expires<=?",
+            [self.clock.now_ms()],
+        )?;
+        self.db.execute(
             "DELETE FROM uploads WHERE expires<=?",
             [self.clock.now_ms()],
         )?;
@@ -96,6 +100,7 @@ impl Catalog {
         let file = paths::exclusive(&self.dirs.work, &key)?;
         file.sync_all()?;
         self.dirs.work.sync_all()?;
+        self.atomic(||{
         self.db.execute(
             "INSERT INTO uploads(handle,principal,parent,name,size,offset,node,revision,expires,modified)
             VALUES(?,?,?,?,?,0,?,?,?,?)",
@@ -110,9 +115,9 @@ impl Catalog {
                 self.clock.now_ms().saturating_add(DAY),modified
             ],
         )?;
-        Ok(Reply::Upload {
-            upload: key,
-            offset: 0,
+        let reply=Reply::Upload {upload:key,offset:0};
+        self.remember(&reply)?;
+        Ok(reply)
         })
     }
 
@@ -214,11 +219,13 @@ impl Catalog {
     }
 
     pub fn cancel(&self, user: &Principal, key: &str) -> Result<()> {
-        if self.upload(user, key)?.receipt.is_none() {
-            self.db
-                .execute("DELETE FROM uploads WHERE handle=?", [key])?;
-        }
-        Ok(())
+        self.atomic(|| {
+            if self.upload(user, key)?.receipt.is_none() {
+                self.db
+                    .execute("DELETE FROM uploads WHERE handle=?", [key])?;
+            }
+            self.remember(&Reply::Done)
+        })
     }
 
     pub fn clean(&self, limit: usize) -> Result<usize> {

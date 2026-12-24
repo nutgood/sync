@@ -1260,3 +1260,95 @@ fn exclusions_are_visible_but_never_moved_or_overwritten() {
         );
     }
 }
+
+#[test]
+fn lost_responses_survive_restarts_without_reapplying_mutations() {
+    use super::journal::{Intent, Place};
+    use super::receipts::Ticket;
+    use fsync_proto::filesystem::Action;
+    use std::time::Duration;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(1);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let user = &[1; 48];
+    let replay = |db: &Catalog, action: Action, key: &str| {
+        let digest = crate::idempotency::req_hash(
+            "POST",
+            "/v1/filesystem/photos",
+            &serde_json::to_vec(&action).unwrap(),
+        );
+        db.keyed(user, action, Some(Ticket::new(user, key.into(), digest)))
+    };
+    let begin = Action::Begin {
+        parent: 0,
+        name: "hello".into(),
+        size: 3,
+        modified: None,
+        replace: None,
+    };
+    let Reply::Upload { upload, .. } = replay(&db, begin.clone(), "reserve").unwrap() else {
+        panic!()
+    };
+    assert!(matches!(replay(&db,begin,"reserve"),Ok(Reply::Upload{upload:u,..}) if u==upload));
+    db.part(user, upload.clone(), 0, b"abc").unwrap();
+    let finish = Action::Finish {
+        upload,
+        copy_as: None,
+    };
+    let Reply::Entry { entry } = replay(&db, finish.clone(), "publish").unwrap() else {
+        panic!()
+    };
+    let item = db.item(entry.node).unwrap();
+    let delete = Action::Delete {
+        target: entry.target(),
+    };
+    let mut op = Intent::new(
+        Place::Live(0, entry.name.clone()),
+        Place::Trash(super::error::token().unwrap()),
+        item.stamp,
+        Some(entry.target()),
+    );
+    op.ticket = Some(Ticket::new(
+        user,
+        "delete".into(),
+        crate::idempotency::req_hash(
+            "POST",
+            "/v1/filesystem/photos",
+            &serde_json::to_vec(&delete).unwrap(),
+        ),
+    ));
+    op.prepare(&db).unwrap();
+    op.perform(&db, true).unwrap();
+    drop(db);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    db.recover().unwrap();
+    let after = db.cursor().unwrap();
+    let Reply::Entry { entry: gone } = replay(&db, delete, "delete").unwrap() else {
+        panic!()
+    };
+    assert_eq!(gone.revision, after);
+    assert!(gone.deleted.is_some());
+    assert_eq!(
+        replay(&db, finish, "publish").unwrap(),
+        Reply::Entry { entry }
+    );
+    let purge = Action::Purge {
+        target: gone.target(),
+    };
+    replay(&db, purge.clone(), "purge").unwrap();
+    let cursor = db.cursor().unwrap();
+    replay(&db, purge, "purge").unwrap();
+    assert_eq!(db.cursor().unwrap(), cursor);
+    let new_folder = Action::Mkdir {
+        parent: 0,
+        name: "other".into(),
+    };
+    assert!(matches!(
+        replay(&db, new_folder.clone(), "delete"),
+        Err(Fault::Bad(_))
+    ));
+    clock.advance(Duration::from_secs(86_400));
+    db.expire().unwrap();
+    replay(&db, new_folder, "delete").unwrap();
+}

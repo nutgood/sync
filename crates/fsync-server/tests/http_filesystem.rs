@@ -82,7 +82,31 @@ editors=["{editor}"]
     action(&h, &reader, mk.clone())
         .await
         .expect(403, "not_writer");
-    action(&h, &owner, mk.clone()).await.ok();
+    let with_key = |s, v: &Value| {
+        h.signed_at(
+            s,
+            Method::POST,
+            SPACE,
+            serde_json::to_vec(v).unwrap(),
+            Some("application/json"),
+            h.ts(),
+        )
+        .header("idempotency-key", "request-1")
+    };
+    let original = h.send(with_key(&owner, &mk)).await.ok();
+    assert_eq!(original, h.send(with_key(&owner, &mk)).await.ok());
+    h.send(with_key(
+        &owner,
+        &json!({"op":"mkdir","parent":0,"name":"Unrelated"}),
+    ))
+    .await
+    .expect(400, "invalid_request");
+    h.send(with_key(&editor, &mk))
+        .await
+        .expect(409, "head_conflict");
+    h.send(with_key(&reader, &mk))
+        .await
+        .expect(403, "not_writer");
     action(&h, &editor, mk).await.expect(409, "head_conflict");
     let bytes = b"plain bytes on disk";
     let upload = action(

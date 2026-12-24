@@ -348,6 +348,21 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// Whether to attach a device-scoped idempotency key for safe replay.
+    pub fn mutates(&self) -> bool {
+        !matches!(
+            self,
+            Self::List { .. }
+                | Self::Changes { .. }
+                | Self::Versions { .. }
+                | Self::UploadStatus { .. }
+                | Self::Uploads
+                | Self::Usage
+        )
+    }
+}
+
 /// Response to an authenticated native metadata action or part upload.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]

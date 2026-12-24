@@ -50,6 +50,8 @@ pub(super) struct Intent {
     pub upload: Option<String>,
     #[serde(default)]
     pub revised: bool,
+    #[serde(default)]
+    pub ticket: Option<super::receipts::Ticket>,
 }
 
 pub(super) fn at(dir: &File, name: &str) -> Result<Option<Stamp>> {
@@ -70,6 +72,7 @@ impl Intent {
             object: None,
             upload: None,
             revised: false,
+            ticket: None,
         }
     }
     pub fn replacing(&mut self, stamp: Stamp) -> Result<()> {
@@ -109,7 +112,8 @@ impl Intent {
         }
     }
 
-    pub fn commit(&self, db: &Catalog) -> Result<Entry> {
+    pub fn commit(mut self, db: &Catalog) -> Result<Entry> {
+        self.ticket = db.ticket.take();
         self.prepare(db)?;
         let result = self.perform(db, false);
         if let Some(entry) = self.resolve(db)? {
@@ -273,6 +277,9 @@ impl Intent {
                 {
                     return Err(Fault::State("upload intent missing"));
                 }
+            }
+            if let Some(ticket) = &self.ticket {
+                ticket.entry(db, &entry)?;
             }
             db.db.execute("DELETE FROM pending", [])?;
             Ok(Some(entry))

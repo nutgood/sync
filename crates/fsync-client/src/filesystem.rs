@@ -58,8 +58,36 @@ impl Filesystem<'_> {
     /// conditional publication. Retry a conflicting [`Action::Finish`] with
     /// a fresh name in `copy_as` to keep the staged bytes alongside the edit.
     pub async fn action(&self, action: Action) -> Result<Reply, Error> {
+        if action.mutates() {
+            return self
+                .action_with_key(action, crate::retry::idempotency_key()?)
+                .await;
+        }
         let req = Req::new(Method::Post, &self.path).json(&action)?;
         self.api.json_resp(req).await
+    }
+
+    /// Supply a fresh, persisted key if a mutation may need to resume after
+    /// a process restart. The original device can replay the same request
+    /// for one day. Do not reuse a key for a different request.
+    pub async fn action_with_key(&self, action: Action, key: String) -> Result<Reply, Error> {
+        if !action.mutates()
+            || !(1..=255).contains(&key.len())
+            || !key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::InvalidArgument(
+                "Expected a filesystem mutation and a valid idempotency key.".into(),
+            ));
+        }
+        let req = Req::new(Method::Post, &self.path).json(&action)?.idem(key);
+        match self.api.json_resp(req.clone()).await {
+            Err(Error::Offline) => {
+                let delay = crate::retry::Backoff::new().next_delay();
+                self.api.host.clock.sleep_ms(delay).await;
+                self.api.json_resp(req).await
+            }
+            result => result,
+        }
     }
 
     /// Read an exact byte range, pinned to a single file revision. Multiple

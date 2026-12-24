@@ -78,7 +78,7 @@ pub fn applies(method: &Method, path: &str) -> bool {
     if method != Method::POST && method != Method::DELETE {
         return false;
     }
-    // Filesystem writes have upload receipts and conditional targets. Their
+    // Filesystem writes have device-scoped receipts in each local index. Their
     // private responses must never be cached in the encrypted-space store.
     if !path.starts_with("/v1/")
         || path.starts_with("/v1/sessions")
