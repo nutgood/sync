@@ -12,7 +12,7 @@
   import { packageType } from "./reader/packed";
   import type { ReadRange } from "./reader/zip";
 
-  let {file,data,bridge}: {file:Item; data:Content; bridge:Bridge} = $props();
+  let {file,data,bridge}: {file:Item; data:Content; bridge:Pick<Bridge,"preview">} = $props();
   const type = $derived(fileType(file));
   const kind = $derived(packageType(file));
   const read = $derived.by(()=>{

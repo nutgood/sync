@@ -36,7 +36,7 @@ async function thumbnail(blob: Blob) {
 
 // Decode only passive media and UTF-8 text. Never embed a collaborator's markup.
 // Track identity and revision separately from a refreshed folder snapshot.
-export function preview(client: () => Bridge, get: () => Item, thumb: boolean, enabled: () => boolean = () => true) {
+export function preview(client: () => Pick<Bridge,"preview">, get: () => Item, thumb: boolean, enabled: () => boolean = () => true) {
   let data = $state.raw<Content>({});
   const space = $derived(target(get()).space);
   const node = $derived(target(get()).node);

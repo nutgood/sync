@@ -52,7 +52,7 @@ async function control(signal: AbortSignal) {
 // Keep the previous small-file player. Bound both its total size and its
 // individual reads, and bind every read to the same signed version.
 async function buffered(
-  bridge:Bridge, file:Target & {version:Id}, type:string, size:number, signal:AbortSignal,
+  bridge:Pick<Bridge,"preview">, file:Target & {version:Id}, type:string, size:number, signal:AbortSignal,
 ) {
   const parts:Blob[]=[];
   for (let start=0;start<size;) {
@@ -71,7 +71,7 @@ async function buffered(
 // Every request goes back to the originating tab. The worker receives no
 // account identifiers, file IDs or keys. Closing a viewer cancels its reads.
 export async function playback(
-  bridge: Bridge, file: Target & {version: Id}, type: string, size: number, signal: AbortSignal,
+  bridge: Pick<Bridge,"preview">, file: Target & {version: Id}, type: string, size: number, signal: AbortSignal,
 ) {
   if (!Number.isSafeInteger(size) || size <= 0) throw new Error("This file has no playable content.");
   // Browser type hints are incomplete for MOV and Matroska. Let the

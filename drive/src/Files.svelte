@@ -40,6 +40,7 @@
   import SharedFile from "./SharedFile.svelte";
   import ShareDialog from "./ShareDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
+  import ServerLibrary from "./filesystem/Library.svelte";
   import SyncDialog from "./SyncDialog.svelte";
   import { syncSummary } from "./transfers";
   import TrashDialog from "./TrashDialog.svelte";
@@ -104,6 +105,9 @@
     });
   }
   const loc = $derived(drive.loc);
+  const library=$derived(!viewer?drive.library:undefined);
+  let libraryFilter=$state("");
+  let libraryView=$state.raw<ReturnType<typeof ServerLibrary>>();
   const spaces = $derived(drive.spaces);
   const here = $derived(drive.here);
   const files = $derived(drive.files);
@@ -174,6 +178,7 @@
   });
   $effect(() => {
     void loc;
+    libraryFilter="";
     void drive.query;
     root?.scrollTo(0,0);
     selected = new Set(); last = ""; menu = undefined;
@@ -184,12 +189,14 @@
     if (single || document.querySelector("dialog[open],[role=menu]") || drive.linkError) return;
     if (e.key === "Escape") {
       if (drive.drawer) drive.drawer = false;
+      else if (library) { libraryFilter=""; find?.blur(); }
       else if (selected.size) selected = new Set();
       else { drive.query = ""; find?.blur(); }
       return;
     }
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     if (e.key === "/") { e.preventDefault(); find?.focus(); }
+    if(library)return;
     if (e.key === "Delete" && picked.length && allEditable && !job) show({kind:"trash",files:picked});
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && files?.length && view !== "trash") {
       e.preventDefault(); selected = new Set(files.filter(f => !f.deleted).map(itemKey));
@@ -346,7 +353,7 @@
   }
   function itemMenu(e: MouseEvent, file: Item) { menu = {at:anchor(e),kind:"file",file}; }
   function dragEnter(e: DragEvent) {
-    if (!e.dataTransfer?.types.includes("Files")) return;
+    if (library || !e.dataTransfer?.types.includes("Files")) return;
     e.preventDefault(); drag++;
     if (canWrite && !job && !dialog) dropping = true;
   }
@@ -354,13 +361,13 @@
     e.preventDefault();
     dropping = false; drag = 0;
     const data = e.dataTransfer;
-    if (data && canWrite && !job && !dialog) transfer(() => fromDrop(data));
+    if (data && !library && canWrite && !job && !dialog) transfer(() => fromDrop(data));
   }
 </script>
 
 <svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || ($tabs===1 && (queued || status?.pending))) { e.preventDefault(); e.returnValue = true; }}}
   ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
-  ondragover={e => {e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canWrite && !job && !dialog ? "copy" : "none";}}
+  ondragover={e => {e.preventDefault(); if (!library && e.dataTransfer) e.dataTransfer.dropEffect = canWrite && !job && !dialog ? "copy" : "none";}}
   ondrop={drop}/>
 
 {#snippet fileOptions(f:Item)}
@@ -423,7 +430,14 @@
         {#if viewer}<Brand/>{:else}
           <IconButton class="mobile" label="Open navigation" onclick={() => drive.drawer = true}><Burger size={22}/></IconButton>
         {/if}
-        {#if !single}
+        {#if library}
+          <div class="search">
+            <Search size={19}/>
+            <input type="search" bind:value={libraryFilter} bind:this={find} placeholder="Search this folder"
+              aria-label="Search this folder" spellcheck="false" autocomplete="off"/>
+            {#if libraryFilter}<IconButton label="Clear search" onclick={()=>libraryFilter=""}><X size={16}/></IconButton>{:else}<kbd>/</kbd>{/if}
+          </div>
+        {:else if !single}
           <div class="search">
             <Search size={19}/>
             <input type="search" bind:value={drive.query} bind:this={find} placeholder={viewer ? "Search this folder" : "Search files and folders"}
@@ -432,6 +446,11 @@
           </div>
         {/if}
         <div class="top-right">
+          {#if library}
+            <IconButton label="Refresh library" onclick={()=>drive.paused?onRenew():libraryView?.refresh()}>
+              <RefreshCw size={17}/>
+            </IconButton>
+          {:else}
           {#if viewer}<Privacy/>{:else}
             <button aria-label="Sync details" aria-describedby="sync-status" title={statusMessage}
               class={["sync-state",{red:status?.faults || status?.blocked,offline:status?.online===false}]}
@@ -445,6 +464,7 @@
           <IconButton label="Sync now" disabled={drive.checking} onclick={() => drive.paused ? onRenew() : drive.sync()}>
             <RefreshCw size={17} class={drive.checking ? "spin" : ""}/>
           </IconButton>
+          {/if}
           {#if !viewer}
             <button aria-label={"Account menu for " + username} aria-haspopup="menu" class="user" onclick={e => menu = {kind:"user",at:anchor(e)}}>
               <span class="avatar">{username[0]?.toUpperCase()}</span><ChevronDown size={15}/>
@@ -454,6 +474,12 @@
       </header>
       <div class="scroller" bind:this={root}>
         <main class="drive-body">
+          {#if library && loc.library}
+            {#key library.id}
+              <ServerLibrary bind:this={libraryView} {bridge} {library} location={loc.library} query={libraryFilter}
+                go={l=>drive.go("drive",[],l)} {success} paused={drive.paused} renew={onRenew}/>
+            {/key}
+          {:else}
           {#if !top && !searching}
             <div class="crumbs">
               <button onclick={() => drive.go(loc.view)}>{viewer ? rootSpace?.root?.name || "Shared files" : titles[loc.view]}</button>
@@ -568,6 +594,7 @@
           {:else if view!=="offline" || !drive.offline?.databases.length}
             <Empty {view} first={top && view === "drive" && !viewer} canWrite={canWrite && !job} add={() => picker?.click()}
               samples={() => transfer(samples)} join={() => show({kind:"join"})}/>
+          {/if}
           {/if}
         </main>
       </div>

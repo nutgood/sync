@@ -4,6 +4,7 @@ import { transferTime } from "./transfers";
 import { message, OfflineError } from "./bridge";
 import { browse, type Location, type View, titles } from "./model";
 import type { Session } from "./session";
+import type { Library } from "./filesystem/types";
 import { ROOT, type Folder, type Item, type Offline, type Space, type StagedFile, type SyncStatus, type Usage } from "./types";
 
 // One instance per unlocked session. URLs and history carry only a page index.
@@ -12,6 +13,8 @@ export class DriveState {
   loc = $state.raw<Location>({view:"drive",path:[]});
   query = $state("");
   drawer = $state(false);
+  libraries = $state.raw<Library[]>([]);
+  library = $derived(this.libraries.find(l=>l.id===this.loc.library?.id));
   spaces = $state.raw(new Map<string,Space>());
   entries = $state.raw<Item[]>();
   private workerStatus = $state.raw<SyncStatus | null>(null);
@@ -93,6 +96,7 @@ export class DriveState {
           const map = new Map(data.spaces.map(s => [s.id,s]));
           this.spaces = map;
           this.workerStatus = data.status;
+          if(loc.library)return;
           const offline = !viewer && loc.view === "offline" && !loc.path.length && !all
             ? await bridge.call("offline") : undefined;
           const entries = offline ? offline.items.flatMap(({entry, space}) => {
@@ -126,6 +130,17 @@ export class DriveState {
     });
 
     onMount(() => {
+      let disposed=false,discovery=0;
+      const discover=()=>{
+        if(viewer)return;
+        const request=++discovery;
+        void bridge.call("filesystemSpaces").then(spaces=>{
+          if(disposed || request!==discovery)return;
+          this.libraries=spaces;
+          if(this.loc.library && !this.library)this.go("drive");
+        }).catch(()=>{ /* Older and offline hosts still support local encrypted files. */ });
+      };
+      discover();
       const off = bridge.on(e => {
         switch (e.type) {
           case "changed": case "invitations":
@@ -134,6 +149,7 @@ export class DriveState {
             break;
           case "paused": case "reauth": this.paused = true; break;
           case "resumed":
+            discover();
             this.paused = false;
             this.error = "";
             void this.sync();
@@ -160,7 +176,7 @@ export class DriveState {
         if (!this.linkError && document.visibilityState === "visible") void this.sync();
       };
       const disconnect = () => { this.disconnectedAt = transferTime(); };
-      const reconnect = () => { this.disconnectedAt = undefined; visible(); };
+      const reconnect = () => { this.disconnectedAt = undefined; discover(); visible(); };
       const unsubscribe = bridge.transfers.subscribe(traffic => {
         if (this.disconnectedAt !== undefined && traffic.lastConfirmedStart > this.disconnectedAt)
           this.disconnectedAt = undefined;
@@ -172,6 +188,7 @@ export class DriveState {
       addEventListener("online",reconnect);
       document.addEventListener("visibilitychange",visible);
       return () => {
+        disposed=true;
         off();
         clearTimeout(timer);
         clearInterval(poll);
@@ -194,8 +211,8 @@ export class DriveState {
     return q ? this.entries?.filter(f => normalize(f.name).includes(q) || this.documents.matches(f)) : this.entries;
   });
 
-  go(view: View, path: Folder[] = []) {
-    const current = {view,path};
+  go(view: View, path: Folder[] = [], library?: Location["library"]) {
+    const current = {view,path,library};
     this.pages.splice(++this.index,Infinity,current);
     history.pushState({page:this.index},"","/");
     this.loc = current;

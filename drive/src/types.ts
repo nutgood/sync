@@ -169,7 +169,12 @@ export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
 export type OpenDrive = {
   phase:Extract<Phase,{phase:"ready"}>; display:string; provider?:string; emailUnverified?:boolean;
 };
+import type { Library, Range as NativeRange, Action as NativeAction, Response as NativeReply } from "./filesystem/types";
 export type CallMap = {
+  filesystemSpaces: [{}, Library[]];
+  filesystem: [{library:string;action:NativeAction}, NativeReply];
+  filesystemRead: [{library:string;read:NativeRange}, Blob];
+  filesystemPart: [{library:string;upload:string;offset:number;length:number}, number];
   sql: [InSpace & {action: import("./database/api").Action}, unknown];
   login: [Login, Phase];
   resume: [{handoff:import("./reload").Handoff}, OpenDrive];

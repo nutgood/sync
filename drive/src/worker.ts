@@ -388,7 +388,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         return result.value;
       });
     }
-    case "read": case "readPreview": case "getBlob": case "exportPending": {
+    case "filesystemRead": case "read": case "readPreview": case "getBlob": case "exportPending": {
       const writer = stream?.getWriter();
       const download: Download = { chunks: [], writer, signal };
       if (request.op === "read" && request.downloadSize) {
@@ -463,7 +463,8 @@ function lane({request, preview}: Packet) {
     case "latestDraft": case "stageDraft": case "discardDraft": case "drafts": return "drafts";
     case "readPreview": return preview ?? "previews";
     case "readZip": return "downloads";
-    case "read": case "getBlob": return preview ?? "downloads";
+    case "filesystemRead": case "read": case "getBlob": return preview ?? "downloads";
+    case "filesystemSpaces": case "filesystem": return;
     case "exportPending": return "exports";
     // Serialize leaves after shows, separately from uploads and durable writes.
     case "docPresence": return "presence";
@@ -516,7 +517,7 @@ connections.listen(ready,(client,data) => {
   if (batch) { queued++; staging(); }
   // A tab can disappear during a stream. Release its read lane even when
   // a picker-backed destination is no longer consuming data.
-  const reading = data.preview || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="readZip" || data.request.op==="getBlob" || data.request.op==="trashPlan";
+  const reading = data.preview || data.request.op==="filesystemRead" || data.request.op==="readPreview" || data.request.op==="read" || data.request.op==="readZip" || data.request.op==="getBlob" || data.request.op==="trashPlan";
   const controller = reading ? new AbortController() : undefined;
   if (controller) previews.set(data.id,controller);
   const run = async () => {

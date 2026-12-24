@@ -4,7 +4,7 @@ import type { Bridge } from "./bridge";
 import { ROOT, type CallMap, type Entry, type Folder, type Id, type Item, type Space } from "./types";
 
 export type View = "drive" | "recent" | "starred" | "offline" | "shared" | "trash";
-export type Location = { view: View; path: Folder[] };
+export type Location = { view: View; path: Folder[]; library?:import("./filesystem/types").Location };
 export const titles = { drive: "My drive", recent: "Recent", starred: "Starred", offline: "Offline files", shared: "Shared", trash: "Trash" };
 export const itemKey = (e: Item) => e.space + "/" + e.id;
 export const reference = (e: Item) => ({ space: e.space, node: e.id });

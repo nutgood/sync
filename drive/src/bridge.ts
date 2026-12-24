@@ -128,6 +128,10 @@ export class Bridge {
     return this.send({request: { ...data, op } as RequestData, blob, stream});
   }
 
+  filesystemRead(data:CallMap["filesystemRead"][0],signal:AbortSignal,preview=true):Promise<Blob>{
+    return this.send({request:{...data,op:"filesystemRead"},preview:preview?"previews":undefined},signal);
+  }
+
   readPreview(data: CallMap["readPreview"][0], signal?: AbortSignal): Promise<Blob|null> {
     return this.send({request:{...data, op:"readPreview"}, preview:data.part==="cover"?"thumbnails":"previews"},signal);
   }

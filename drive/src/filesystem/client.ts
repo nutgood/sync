@@ -1,0 +1,173 @@
+import { message, OfflineError, type Bridge } from "../bridge";
+import { saveDownload } from "../content";
+import type { Item } from "../types";
+import type { Action, Library, NativeEntry, Page, Response, Target, Version } from "./types";
+
+const partSize = 4 * 1024 * 1024;
+export const target = ({node,revision}:Target):Target=>({node,revision});
+export function conflict(e:unknown) {
+  return message(e).includes("head_conflict");
+}
+export function reason(e:unknown) {
+  if (conflict(e)) return "The item changed or that name is taken. Refresh the folder before trying again.";
+  const text=message(e);
+  if (text.includes("not_found")) return "This item or folder is no longer available. Go back to the library and refresh.";
+  if (text.includes("not_admin")) return "Only the library owner can permanently delete files.";
+  if (text.includes("not_writer")) return "This library is read-only for your account.";
+  if (text.includes("quota_exceeded")) return "The server is out of space or the upload exceeds the library’s staging limit.";
+  if (text.includes("invalid_request")) return "Check the name and destination. Folders with unsupported items can’t be moved to Trash.";
+  if (text.includes("unavailable") || e instanceof OfflineError) return "Can’t reach this library. Check your connection and try again.";
+  return text;
+}
+
+export function validate(name:string) {
+  if (!name.trim() || name==="." || name===".." || /[\/\\\x00-\x1f\x7f-\x9f]/.test(name) || new TextEncoder().encode(name).length>255) {
+    throw Error("Use a file name up to 255 bytes without slashes or control characters.");
+  }
+  return name;
+}
+
+export function copyName(name:string,others:NativeEntry[]) {
+  const dot=name.lastIndexOf(".");
+  const ext=dot>0?name.slice(dot):"";
+  const stem=dot>0?name.slice(0,dot):name;
+  const used=new Set(others.map(e=>e.name));
+  for (let i=1;;i++){
+    const candidate=stem+" (copy"+(i>1?" "+i:"")+")"+ext;
+    if(!used.has(candidate))return candidate;
+  }
+}
+
+// FileContent and the range readers only need these display attributes.
+// These IDs must never be handed to encrypted-space calls.
+export function display(e:NativeEntry):Item{
+  const ext=e.name.split(".").at(-1)?.toLowerCase()??"";
+  const type=/^(jpe?g|png|gif|webp|avif|bmp)$/.test(ext)?"image/"+(ext==="jpg"?"jpeg":ext):null;
+  return {space:"native",id:String(e.node),parent:String(e.parent),name:e.name,kind:e.kind,version:String(e.version),
+    deleted:false,modified:e.modified,media:type,size:e.kind==="folder"?null:e.size,
+    mount:null,moved:false,conflict:false,starred:false};
+}
+
+type Progress=(done:number,total:number)=>void;
+async function retry<T>(fn:()=>Promise<T>,signal:AbortSignal){
+  for(let i=0;;i++){
+    signal.throwIfAborted();
+    try{return await fn();}
+    catch(e){
+      if(i>=2 || !(e instanceof OfflineError || /unavailable|rate_limited/.test(message(e))))throw e;
+      await new Promise(resolve=>setTimeout(resolve,350*(i+1)));
+    }
+  }
+}
+
+export class LibraryClient {
+  constructor(readonly bridge:Bridge,readonly library:Library){}
+  async request<K extends Response["kind"]>(action:Action,kind:K):Promise<Extract<Response,{kind:K}>>{
+    const result=await this.bridge.call("filesystem",{library:this.library.id,action});
+    if(result.kind!==kind)throw Error("Unexpected response from the library.");
+    return result as Extract<Response,{kind:K}>;
+  }
+
+  async list(parent:number,trash=false,signal?:AbortSignal):Promise<Page>{
+    // Don't mix pages from different snapshots or use the last cursor to
+    // empty a Trash which changed during pagination.
+    for(let attempt=0;attempt<3;attempt++){
+      signal?.throwIfAborted();
+      const page=await this.request({op:"list",parent,trash},"page");
+      let after=0;
+      while(page.next!==null){
+        signal?.throwIfAborted();
+        if(page.next<=after)throw Error("The library returned an invalid page.");
+        after=page.next;
+        const next=await this.request({op:"list",parent,trash,after},"page");
+        if(page.revision!==next.revision)break;
+        page.entries.push(...next.entries);
+        page.next=next.next;
+      }
+      if(page.next===null)return page;
+    }
+    throw Error("This library changed while loading. Refresh to see the latest items.");
+  }
+
+  async read(file:NativeEntry,start:number,end:number,signal:AbortSignal,version?:Version,
+    progress?:Progress,writer?:WritableStreamDefaultWriter<Uint8Array>){
+    const size=version?.size??file.size;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 || end<start || end>size)
+      throw Error("Invalid file range.");
+    const parts:Blob[]=[];
+    const send=async(offset:number,length:number)=>{
+      const read={target:target(file),version:version?.version,offset,length};
+      const data=await retry(()=>this.bridge.filesystemRead({library:this.library.id,read},signal,!progress),signal);
+      signal.throwIfAborted();
+      if(data.size!==length)throw Error("This download was interrupted.");
+      if(writer)await writer.write(new Uint8Array(await data.arrayBuffer()));
+      else parts.push(data);
+      progress?.(offset+length-start,end-start);
+    };
+    if(start===end)await send(start,0);
+    for(let offset=start;offset<end;offset+=partSize)await send(offset,Math.min(partSize,end-offset));
+    return new Blob(parts);
+  }
+
+  preview(file:NativeEntry):Pick<Bridge,"preview">{
+    return {preview:({range},_thumb,signal)=>this.read(file,range?.[0]??0,range?.[1]??file.size,signal)};
+  }
+
+  async download(file:NativeEntry,signal:AbortSignal,progress:Progress,version?:Version){
+    const size=version?.size??file.size;
+    await saveDownload(file.name,size,async stream=>{
+      const writer=stream?.getWriter();
+      try{
+        const data=await this.read(file,0,size,signal,version,progress,writer);
+        await writer?.close();
+        return data;
+      }catch(e){
+        await writer?.abort(e).catch(()=>{});
+        throw e;
+      }finally{writer?.releaseLock();}
+    });
+  }
+
+  async write(parent:number,name:string,data:Blob,replace:NativeEntry|undefined,signal:AbortSignal,progress:Progress,
+    resolve:(name:string)=>Promise<string|undefined>){
+    validate(name);
+    const begin=(name:string,old?:NativeEntry)=>this.request({
+      op:"begin",parent,name,size:data.size,replace:old?target(old):undefined,
+    },"upload");
+    const staged=await begin(name,replace).catch(async err=>{
+      if(!conflict(err))throw err;
+      const copy=await resolve(name);
+      if(!copy)throw new DOMException("Upload cancelled.","AbortError");
+      name=validate(copy);
+      return begin(name);
+    });
+    const {upload}=staged;
+    try{
+      progress(0,data.size);
+      for(let offset=0;offset<data.size;){
+        const chunk=data.slice(offset,offset+partSize);
+        const next=await retry(()=>this.bridge.call("filesystemPart",{
+          library:this.library.id,upload,offset,length:chunk.size,
+        },chunk),signal);
+        if(next!==offset+chunk.size)throw Error("The server confirmed an unexpected upload offset.");
+        progress(offset=next,data.size);
+      }
+      let copyAs:string|undefined;
+      for(;;){
+        signal.throwIfAborted();
+        try{
+          const result=await retry(()=>this.request({op:"finish",upload,copyAs},"entry"),signal);
+          return result.entry;
+        }catch(e){
+          if(!conflict(e))throw e;
+          copyAs=await resolve(copyAs??name);
+          if(!copyAs)throw new DOMException("Upload cancelled.","AbortError");
+          validate(copyAs);
+        }
+      }
+    }catch(e){
+      await this.request({op:"cancel",upload},"done").catch(()=>{});
+      throw e;
+    }
+  }
+}
