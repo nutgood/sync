@@ -85,3 +85,39 @@ tests:
       - eval_time: 7m
         alertname: SyncSpoolPressure
         exp_alerts: []
+  - name: Separate failed writes from contention and ignore quiet replicas
+    interval: 1m
+    input_series:
+      - series: 'fsync_foundationdb_write_errors_total{job="sync",instance="api-a"}'
+        values: '0 1 1 1 1 1 1 1'
+      - series: 'fsync_foundationdb_write_errors_total{job="sync",instance="api-b"}'
+        values: '5 0 0 0 0 0 0 0'
+      - series: 'fsync_foundationdb_write_attempts_total{job="sync",instance="api-a"}'
+        values: '0+600x8'
+      - series: 'fsync_foundationdb_write_conflicts_total{job="sync",instance="api-a"}'
+        values: '0+180x8'
+      - series: 'fsync_foundationdb_write_attempts_total{job="sync",instance="api-b"}'
+        values: '0+1x8'
+      - series: 'fsync_foundationdb_write_conflicts_total{job="sync",instance="api-b"}'
+        values: '0+1x8'
+      - series: 'fsync_foundationdb_write_attempts_total{job="sync",instance="api-c"}'
+        values: '0+600x8'
+      - series: 'fsync_foundationdb_write_conflicts_total{job="sync",instance="api-c"}'
+        values: '0+6x8'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SyncFoundationDBWriteErrors
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: FoundationDB metadata writes failed or were interrupted on api-a }
+      - eval_time: 6m
+        alertname: SyncFoundationDBWriteErrors
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SyncFoundationDBContention
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: SyncFoundationDBContention
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: Over 20% of FoundationDB write attempts on api-a encounter conflicts }

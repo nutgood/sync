@@ -226,6 +226,52 @@ async fn interrupted_before_headers_and_body_errors_do_not_complete_requests() {
 }
 
 #[tokio::test]
+async fn native_transfers_are_distinct_from_encrypted_traffic_and_hide_all_path_fields() {
+    use axum::routing::put;
+    let stats = Arc::new(Traffic::default());
+    let upload = || put(|_: axum::body::Bytes| async { StatusCode::NO_CONTENT });
+    let app = Router::new()
+        .route("/v1/filesystem/{id}/uploads/{upload}/{offset}", upload())
+        .route(
+            "/v1/filesystem/{id}/uploads/{upload}/{start}/{attempt}/{offset}",
+            upload(),
+        )
+        .route("/v1/filesystem/{id}/read", post(|| async { "native file" }))
+        .layer(axum::middleware::from_fn_with_state(
+            stats.clone(),
+            traffic::observe,
+        ));
+    for suffix in ["0", "0/private-attempt/4"] {
+        let request = Request::put(format!(
+            "/v1/filesystem/private-library/uploads/private-upload/{suffix}"
+        ))
+        .body(Body::from("test"))
+        .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let request = Request::post("/v1/filesystem/private-library/read")
+        .body(Body::empty())
+        .unwrap();
+    let output = app.oneshot(request).await.unwrap();
+    assert_eq!(
+        to_bytes(output.into_body(), 32).await.unwrap(),
+        "native file"
+    );
+    let mut report = String::new();
+    exposition::requests(&mut report, &stats);
+    assert!(
+        report.contains("fsync_http_received_bytes_total{operation=\"filesystem_upload\"} 8\n")
+    );
+    assert!(report.contains("fsync_http_sent_bytes_total{operation=\"filesystem_download\"} 11\n"));
+    assert!(report.contains("fsync_http_received_bytes_total{operation=\"upload\"} 0\n"));
+    assert!(report.contains("fsync_http_sent_bytes_total{operation=\"download\"} 0\n"));
+    assert!(!report.contains("private"));
+}
+
+#[tokio::test]
 async fn streaming_counts_until_the_last_frame_and_reports_interruptions() {
     let stats = Arc::new(Traffic::default());
     let app = Router::new()

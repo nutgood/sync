@@ -44,3 +44,20 @@ groups:
           severity: warning
         annotations:
           summary: PostgreSQL pool checkouts timed out on {{ $labels.instance }}
+      - alert: SyncFoundationDBWriteErrors
+        expr: increase(fsync_foundationdb_write_errors_total{job="sync"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: FoundationDB metadata writes failed or were interrupted on {{ $labels.instance }}
+      - alert: SyncFoundationDBContention
+        expr: |
+          (rate(fsync_foundationdb_write_conflicts_total{job="sync"}[5m])
+            > 0.2 * rate(fsync_foundationdb_write_attempts_total{job="sync"}[5m]))
+          and rate(fsync_foundationdb_write_attempts_total{job="sync"}[5m]) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Over 20% of FoundationDB write attempts on {{ $labels.instance }} encounter conflicts

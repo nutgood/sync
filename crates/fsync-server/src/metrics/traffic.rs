@@ -23,15 +23,19 @@ pub(super) const CLASSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other
 pub(super) struct Traffic {
     upload: Arc<Counters>,
     download: Arc<Counters>,
+    filesystem_upload: Arc<Counters>,
+    filesystem_download: Arc<Counters>,
     commit: Arc<Counters>,
     other: Arc<Counters>,
 }
 
 impl Traffic {
-    pub fn groups(&self) -> [(&'static str, &Counters); 4] {
+    pub fn groups(&self) -> [(&'static str, &Counters); 6] {
         [
             ("upload", &self.upload),
             ("download", &self.download),
+            ("filesystem_upload", &self.filesystem_upload),
+            ("filesystem_download", &self.filesystem_download),
             ("commit", &self.commit),
             ("other", &self.other),
         ]
@@ -62,6 +66,14 @@ pub(super) async fn observe(
         (_, Some("/healthz" | "/readyz")) => return next.run(request).await,
         (&Method::PUT, Some("/v1/spaces/{space_id}/chunks")) => &stats.upload,
         (&Method::POST, Some("/v1/spaces/{space_id}/chunks/read")) => &stats.download,
+        (
+            &Method::PUT,
+            Some(
+                "/v1/filesystem/{id}/uploads/{upload}/{offset}"
+                | "/v1/filesystem/{id}/uploads/{upload}/{start}/{attempt}/{offset}",
+            ),
+        ) => &stats.filesystem_upload,
+        (&Method::POST, Some("/v1/filesystem/{id}/read")) => &stats.filesystem_download,
         (
             &Method::POST,
             Some(
