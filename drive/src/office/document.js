@@ -13,6 +13,11 @@ Module.zetajs.then(z=>{
     xlsx:["calc","sheet.SpreadsheetDocument"], ods:["calc","sheet.SpreadsheetDocument"],
     pptx:["impress","presentation.PresentationDocument"], odp:["impress","presentation.PresentationDocument"],
   };
+  const imports={
+    doc:"odt",dot:"odt",dotx:"odt",ott:"odt",rtf:"odt",
+    xls:"ods",xlt:"ods",xltx:"ods",ots:"ods",
+    ppt:"odp",pps:"odp",pot:"odp",ppsx:"odp",potx:"odp",otp:"odp",
+  };
   let doc=null, kind, generation=0, listener, writing=false;
   const close=()=>{
     if(!doc) return;
@@ -47,9 +52,9 @@ Module.zetajs.then(z=>{
     model.addModifyListener(listener);
     model.addDocumentEventListener(listener);
   }
-  function load(ext,hidden,page) {
-    if(!Object.hasOwn(kinds,ext)) throw Error();
-    const [type,service]=kinds[ext];
+  function load(ext,hidden,page,convert=false) {
+    if(!Object.hasOwn(convert?imports:kinds,ext)) throw Error();
+    const [type,service]=kinds[convert?imports[ext]:ext];
     kind=type;
     const model=desktop.loadComponentFromURL("file:///tmp/drive."+ext,"_blank",0,[
       prop("Hidden",hidden),prop("Silent",true),
@@ -85,6 +90,15 @@ Module.zetajs.then(z=>{
   port.onmessage=({data:{id,op,ext,page}})=>{
     try {
       switch(op) {
+        case "convert":
+          // The original is read-only and never becomes the save target.
+          try {
+            load(ext,true,1,true);
+            doc.storeToURL("file:///tmp/import."+imports[ext],[
+              prop("FilterName",kind+"8"),prop("Overwrite",true)
+            ]);
+          } finally {close();}
+          break;
         case "open": load(ext,false,page); break;
         case "render":
           try {load(ext,true,1); pdf();}
@@ -110,7 +124,7 @@ Module.zetajs.then(z=>{
         case "close": close(); break;
         default: throw Error();
       }
-      report({id,op});
+      report({id,op,out:op==="convert"?imports[ext]:undefined});
     } catch {
       if(op==="open") {
         try {close();} catch { /* The loader already disposed the model. */ }

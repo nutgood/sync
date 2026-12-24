@@ -15,10 +15,49 @@ export const maxFile=64*1024*1024;
 // separately from editable archives and fetch only the ranges it requests.
 export const maxPdf=512*1024*1024;
 
+// Import-only documents never pass through the editor's in-place save
+// path. Old binaries and templates are converted in a read-only model.
+export type Destination="odt"|"ods"|"odp";
+export type ImportFormat={
+  ext:string; destination:Destination; package?:Extension; flat?:boolean; restricted?:boolean;
+};
+const imports=new Map<string,ImportFormat>();
+function add(exts:string,destination:Destination,options:Partial<ImportFormat>={}){
+  for(const ext of exts.split(" ")) imports.set(ext,{ext,destination,...options});
+}
+add("doc dot rtf","odt");
+add("xls xlt","ods");
+add("ppt pps pot","odp");
+add("ott","odt",{package:"odt"});
+add("ots","ods",{package:"ods"});
+add("otp","odp",{package:"odp"});
+add("dotx","odt",{package:"docx"});
+add("xltx","ods",{package:"xlsx"});
+add("potx ppsx","odp",{package:"pptx"});
+add("fodt","odt",{flat:true});
+add("fods","ods",{flat:true});
+add("fodp","odp",{flat:true});
+add("docm dotm","odt",{package:"docx",restricted:true});
+add("xlsm xltm","ods",{package:"xlsx",restricted:true});
+add("pptm ppsm potm","odp",{package:"pptx",restricted:true});
+const legacyMedia=new Map([
+  ["application/msword","doc"],["application/vnd.ms-excel","xls"],
+  ["application/vnd.ms-powerpoint","ppt"],["application/rtf","rtf"],["text/rtf","rtf"],
+]);
+export function importFormat(item:{name:string;media?:string|null}){
+  const suffix=item.name.includes(".")?item.name.split(".").at(-1)!.toLowerCase():"";
+  if(suffix && Object.hasOwn(formats,suffix)) return;
+  const type=item.media?.split(";")[0].trim().toLowerCase();
+  // Do not turn a CSV sent as application/vnd.ms-excel into a binary import.
+  const fallback=!suffix || suffix==="bin" ? legacyMedia.get(type??"") : undefined;
+  return imports.get(fallback??suffix);
+}
+
 export function extension(item:{name:string;media?:string|null}):Extension|undefined{
   const suffix=item.name.split(".").at(-1)?.toLowerCase();
   const mime=item.media?.split(";")[0].toLowerCase();
   if(item.name.includes(".") && suffix && Object.hasOwn(formats,suffix)) return suffix as Extension;
+  if(importFormat(item)) return;
   return extensions.find(ext=>formats[ext].mime===mime);
 }
 
@@ -27,5 +66,5 @@ export function isPdf(file:{name:string;media?:string|null}){
 }
 export function supported(file:{kind:string;name:string;size:number|null;media?:string|null;deleted:boolean}){
   if(file.kind!=="file" || file.deleted || !file.size) return false;
-  return extension(file) ? file.size<=maxFile : isPdf(file) && file.size<=maxPdf;
+  return extension(file) || importFormat(file) ? file.size<=maxFile : isPdf(file) && file.size<=maxPdf;
 }

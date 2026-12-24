@@ -26,6 +26,20 @@ If you chose **New document**, you can switch to **create an Office file instead
   <img src="drive/office-mobile-edit-xlsx.png" width="30%" alt="Quick edit of a spreadsheet showing the total formula">
 </p>
 
+## Import older documents and templates
+
+Open the file and choose **Edit a copy**. Pick a name for the new file in **My drive**. The new file has its own permissions and version history. The original stays in its folder, with its existing sharing settings. **Download original** retrieves the exact uploaded bytes.
+
+| Source | Editable copy |
+| --- | --- |
+| DOC, DOT, DOTX, RTF, OTT, FODT | ODT in Writer |
+| XLS, XLT, XLTX, OTS, FODS | ODS in Calc |
+| PPT, PPS, POT, PPSX, POTX, OTP, FODP | ODP in Impress |
+
+Drive converts these on your device. Most require the optional Office suite. Flat OpenDocument files up to 6 MiB can also open in Quick edit without the suite. A public link requires a deliberate click to launch the suite for an import. Viewers can download the original. They cannot create files in the sender’s drive.
+
+Conversions can change layout, formulas, animation and embedded objects. Check the copy before sharing it. DOCM, DOTM, XLSM, XLTM, PPTM, PPSM and POTM are limited to a text preview when readable. Drive does not offer conversion of these macro-enabled packages.
+
 ## Offline edits and recovery
 
 Open a file and let the editor finish starting before disconnecting. **Make available offline** keeps verified file bytes locally. The full editor download is a separate browser cache. Keep the tab open while offline. Starting a new browser session, installing software and reloading Drive can require the host.
@@ -57,7 +71,7 @@ Set `DRIVE_OFFICE` on the service that serves the Drive UI. In a split deploymen
 | `off` | Disable the full editor and the installer on this host. Quick edit and PDF viewing remain available. |
 | Absolute directory | Download on first Office use from a read-only local mirror. The external installer is disabled. |
 
-Sign-in, folder browsing, uploaded-file indexing, PDFs and public links never start a download of the suite. Browsers reporting Data Saver wait for an explicit installation. **Cancel** stops a download and disables automatic downloads for this browser. You can change that preference in **Office settings**. Concurrent tabs share the download through a browser lock. If a component is missing, only missing or invalid components are fetched again.
+Sign-in, folder browsing, uploaded-file indexing, PDFs and opening public links never start an automatic download of the suite. Browsers reporting Data Saver wait for an explicit installation. **Cancel** stops a download and disables automatic downloads for this browser. You can change that preference in **Office settings**. Concurrent tabs share the download through a browser lock. If a component is missing, only missing or invalid components are fetched again.
 
 Allow about 251 MiB of browser cache for the optional engine and additional memory while it runs. The cache contains only public engine files. Every load verifies exact lengths and SHA-256 digests against the [release manifest](../../drive/src/office/engine.json). Installation can serve just the current tab if persistent caching fails. **Remove download** in Office settings removes cached components for this Drive origin across accounts. Already running tabs can continue using their in-memory copy.
 
@@ -107,4 +121,4 @@ PDFs up to 512 MiB can be opened. Above 2 MiB the viewer asks Sync for verified 
 - The Office editor accepts files up to 64 MiB. The package reader checks paths, duplicate names, declared lengths and checksums, and limits unpacked data to 192 MiB and 6,000 entries. It rejects DTDs, XML entity declarations and unsupported packages. Use the original download for password-encrypted files. Files identified as signed, macro-enabled or protected have at most a text preview.
 - Quick edit changes existing text and cell values. It preserves unrelated package parts. The lightweight view approximates pages and omits graphics. Formula cells are read-only and can show cached values before editing. A changed input clears cached results across sheets. Open the full suite to recalculate. Some complex documents require the full editor or a desktop app.
 - Shared PDF derivatives have a 32 MiB limit. The thumbnail and search text together have a 192 KiB limit. Use the original to verify any converted or exported layout.
-- See the [file handler interface](../../drive/src/office/handlers.ts), [preview checks](../../crates/fsync-web/src/drive/previews.rs), [browser tests](../../drive/tests/office.spec.ts) and [isolation tests](../../drive/tests/office-host.spec.ts). Set `DRIVE_TEST_OFFICE_DIR` to a verified mirror to run the optional Chromium installation and offline test. The standard tests use local files and require no vendor download. Set `DRIVE_TEST_OFFICE_CDN=1` to additionally verify the current vendor package in a fresh Chromium profile.
+- See the [file handler interface](../../drive/src/office/handlers.ts), [preview checks](../../crates/fsync-web/src/drive/previews.rs), [browser tests](../../drive/tests/office.spec.ts) and [isolation tests](../../drive/tests/office-host.spec.ts). Set `DRIVE_TEST_OFFICE_DIR` to a verified mirror to run the optional Chromium installation and offline test. The standard tests use local files and require no vendor download. The [import tests](../../drive/tests/imports.spec.ts) can exercise all 18 formats with that mirror and `DRIVE_TEST_SOFFICE` set to a local LibreOffice executable. They generate disposable examples from blank documents in a temporary profile. Set `DRIVE_TEST_OFFICE_CDN=1` to additionally verify the current vendor package in a fresh Chromium profile.

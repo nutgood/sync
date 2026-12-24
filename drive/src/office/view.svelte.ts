@@ -8,7 +8,8 @@ import type { Item } from "../types";
 import type { Basic } from "./basic";
 import { type Cover, readCover, cache, key, saveCover, coverOfPdf } from "./covers";
 import { Editing, reserve, type Recovery } from "./editing.svelte";
-import { extension, formats } from "./formats";
+import { extension, formats, importFormat } from "./formats";
+import { convert, inspectSource } from "./imports";
 import { handlerFor, office, pdf } from "./handlers";
 import type { Pages } from "./pdf";
 import { readDraft } from "./recovery";
@@ -42,7 +43,10 @@ export class View {
   private generation=0;
   private pushed=false;
   ext=$derived(extension(this.file));
-  kind=$derived(this.ext ? formats[this.ext].kind : "pdf");
+  original=$derived(importFormat(this.file));
+  private inspected=false;
+  converted=$state.raw<Blob>();
+  kind=$derived(this.ext ? formats[this.ext].kind : this.original ? formats[this.original.destination].kind : "pdf");
   basicVisible=$derived(!!this.basic?.pages.length && (!this.pdf || !!this.editor && !this.full));
   count=$derived(this.basicVisible?this.basic?.pages.length??1:this.pdf?.count??this.cover?.pages??1);
   current=$derived(this.basicVisible?this.basic?.pages[this.page-1]:undefined);
@@ -79,6 +83,25 @@ export class View {
   private async load(){
     const {bridge,viewer}=this.session;
     const file=this.file;
+    if(this.original){
+      const format=this.original;
+      const source=await this.bytes();
+      const {basic,converted}=await inspectSource(format,source);
+      if(this.signal.aborted){basic?.dispose();return;}
+      this.basic=basic;
+      if(converted) await this.convertOriginal(converted);
+      if(this.basic?.readonly) return;
+      this.inspected=true;
+      if(viewer) {
+        // Leave launching the suite on a public link to the viewer.
+        await this.runtime.inspect().catch(()=>{});
+        return;
+      }
+      await this.runtime.preload();
+      this.signal.throwIfAborted();
+      await this.fullPreview(false).catch(e=>{this.warning=message(e);});
+      return;
+    }
     if(this.handler===pdf){
       await this.showPdf(undefined,false);
       return;
@@ -150,8 +173,17 @@ export class View {
       } catch { /* The PDF is still usable in this tab. */ }
     }
   }
+  private async convertOriginal(flat?:Blob){
+    const format=this.original;
+    if(!format || this.basic?.readonly || this.converted) return;
+    const result=await convert(format,await this.bytes(),this.runtime,this.signal,flat);
+    this.basic?.dispose();
+    this.basic=result.basic;
+    this.converted=result.blob;
+  }
   async fullPreview(explicit:boolean) {
-    if(this.pdf || this.session.viewer || this.editor || this.full) return;
+    if(this.original && !this.inspected) return;
+    if(this.pdf || this.session.viewer && !this.original || this.editor || this.full || this.basic?.readonly) return;
     if(this.rendered) return this.rendered;
     const generation=this.generation;
     this.rendered=(async()=>{
@@ -160,6 +192,13 @@ export class View {
       this.preparing=true;
       await this.runtime.prepare(explicit?"install":"cache");
       this.signal.throwIfAborted();
+      if(this.original){
+        await this.convertOriginal();
+        if(!this.converted) return;
+        const result=await this.runtime.render(this.converted,this.original.destination);
+        if(!this.signal.aborted) await this.showPdf(result,false);
+        return;
+      }
       const basic=await this.parse();
       if(this.editor || this.full || this.signal.aborted || basic.readonly || generation!==this.generation) return;
       const result=await office.export!(this.file,await this.bytes(),basic,this.runtime);
@@ -169,6 +208,7 @@ export class View {
   }
   async publish(){
     const {bridge}=this.session;
+    if(this.original) return;
     if(!this.file.version || this.session.viewer || !this.options.edit || this.pushed) return;
     if(this.handler===pdf){
       const pages=await this.originalPdf();

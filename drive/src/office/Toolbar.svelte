@@ -7,9 +7,9 @@
   import Spinner from "../ui/Spinner.svelte";
   import type { View } from "./view.svelte";
 
-  let {view,status,viewer,canEdit,settings,share,history,close,present}: {
+  let {view,status,viewer,canEdit,settings,share,history,close,present,copy}: {
     view:View;status?:SyncStatus|null;viewer:boolean;canEdit:boolean;settings:()=>void;
-    share?:(()=>void);history?:(()=>void);close:()=>void;present:()=>void;
+    share?:(()=>void);history?:(()=>void);close:()=>void;present:()=>void;copy:()=>void;
   }=$props();
   const editor=$derived(view.editor);
   const kind=$derived(view.kind);
@@ -17,7 +17,7 @@
   const active=$derived(runtime.available && (runtime.cached||runtime.ready));
   const editFull=$derived(active || (!!view.basic && !view.basic.editable && runtime.available));
   const allowed=$derived(!view.draft && !view.basic?.readonly && !view.failure && !!view.ext && canEdit);
-  const canExport=$derived(view.ext && (editor?view.full:!!view.pdf));
+  const canExport=$derived((view.ext||view.original) && (editor?view.full:!!view.pdf));
   const busy=$derived(!!view.working || editor?.saving);
   const Icon=$derived(kind==="presentation"?Presentation:kind==="spreadsheet"?FileSpreadsheet:FileText);
   let menu=$state(false);
@@ -26,7 +26,7 @@
     if(view.working) return view.working;
     if(!editor && view.reading && !view.basic && !view.pdf) return "Opening…";
     if(!editor && view.preparing) return "Preparing full layout…";
-    if(!editor) return view.pdf?"Full layout":view.basic?.readonly?"Read only":"Text preview";
+    if(!editor) return view.pdf?"Full layout":view.basic?.readonly||view.original?"Read only":"Text preview";
     if(editor.stopped) return "Closed";
     if(editor.saving) return "Saving…";
     if(editor.enteringCell) return "Editing cell · Enter to finish";
@@ -67,7 +67,9 @@
       {#if kind==="presentation" && (view.pdf||view.basic?.pages.length)}
         <Button icon={Play} class="present" disabled={busy} onclick={present}>Present</Button>
       {/if}
-      {#if allowed && (editFull||!view.basic||view.basic.editable)}
+      {#if !viewer && view.converted}
+        <Button icon={Pencil} class="primary" disabled={busy} onclick={copy}>Edit a copy</Button>
+      {:else if allowed && (editFull||!view.basic||view.basic.editable)}
         <Button icon={Pencil} class="primary" title={active?"Edit in "+view.app:undefined}
           disabled={busy || view.reading && !view.pdf && !view.basic} onclick={edit}>Edit</Button>
       {/if}
@@ -88,7 +90,7 @@
             {#if allowed && view.basic?.editable}
               <button type="button" disabled={busy} onclick={()=>action(()=>view.edit(false))}><FilePenLine size={16}/>Quick edit</button>
             {/if}
-            {#if !viewer && view.ext}
+            {#if !viewer && (view.ext || view.original)}
               <button type="button" disabled={busy} onclick={()=>action(settings)}><MonitorDown size={16}/>Office settings</button>
             {/if}
           {:else if !editor.stopped}

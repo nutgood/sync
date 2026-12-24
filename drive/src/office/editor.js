@@ -47,6 +47,7 @@ Module.uno_main.then(port=>{
     canvas.inert=true;
     erase(path);
     erase("/tmp/preview.pdf");
+    for(const ext of ["odt","ods","odp"]) erase("/tmp/import."+ext);
     path="";
   };
   const fail=id=>drive.postMessage({id,failed:true});
@@ -55,8 +56,11 @@ Module.uno_main.then(port=>{
     active=data;
     try {
       if(keys.length) await pending.ready;
-      if(data.op==="open"||data.op==="render") {
-        if(!/^(docx|odt|xlsx|ods|pptx|odp)$/.test(data.ext) || path) throw Error();
+      if(data.op==="open"||data.op==="render"||data.op==="convert") {
+        const allowed=data.op==="convert"
+          ? /^(doc|dot|dotx|ott|rtf|xls|xlt|xltx|ots|ppt|pps|pot|ppsx|potx|otp)$/
+          : /^(docx|odt|xlsx|ods|pptx|odp)$/;
+        if(!allowed.test(data.ext) || path) throw Error();
         path="/tmp/drive."+data.ext;
         FS.writeFile(path,new Uint8Array(await data.blob.arrayBuffer()));
       }
@@ -83,18 +87,20 @@ Module.uno_main.then(port=>{
         canvas.inert=false;
         canvas.focus();
       }
-      const file=op==="save" ? path : op==="pdf" || op==="render" ? "/tmp/preview.pdf" : null;
+      if(op==="convert" && !["odt","ods","odp"].includes(data.out)) throw Error();
+      const file=op==="save" ? path : op==="convert" ? "/tmp/import."+data.out
+        : op==="pdf" || op==="render" ? "/tmp/preview.pdf" : null;
       let blob;
       if(file) {
         if(FS.stat(file).size>64*1024*1024) throw Error();
-        blob=new Blob([FS.readFile(file)],{type:op==="save"?"application/octet-stream":"application/pdf"});
+        blob=new Blob([FS.readFile(file)],{type:op==="save"||op==="convert"?"application/octet-stream":"application/pdf"});
       }
       drive.postMessage({id,blob});
     } catch {
       fail(id);
     } finally {
       erase("/tmp/preview.pdf");
-      if(op==="close" || op==="render" || (op==="open" && data.failed)) clean();
+      if(op==="close" || op==="render" || op==="convert" || (op==="open" && data.failed)) clean();
     }
   };
   canvas.addEventListener("wheel",event=>event.preventDefault(),{passive:false});

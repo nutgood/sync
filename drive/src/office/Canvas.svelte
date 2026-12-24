@@ -80,6 +80,10 @@
     <img class="first" src={cover} alt="First page" style:max-width={w+"px"} style:max-height={h+"px"}/>
   {:else if view.failure}
     <div class="unavailable"><b>Preview unavailable</b><p>{view.failure}</p></div>
+  {:else if view.original && !view.reading && !view.preparing}
+    <div class="unavailable"><b>{view.original.ext.toUpperCase()} file</b>
+      <p>Preview this file with Office in your browser or download the original to open it locally.</p>
+    </div>
   {:else if !view.reading && !view.preparing}
     <div class="unavailable"><b>No text preview</b><p>Try the full layout or download the original file.</p></div>
   {:else}

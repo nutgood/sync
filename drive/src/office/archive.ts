@@ -21,7 +21,7 @@ export class Archive {
       this.worker.postMessage(message);
     });
   }
-  open(blob:Blob,ext:Extension){return this.request<PackageParts>({blob,ext});}
+  open(blob:Blob,ext:Extension,template=false){return this.request<PackageParts>({blob,ext,template});}
   save(changes:Record<string,string>){return this.request<Blob>({changes});}
   dispose(){
     this.stopped=true;

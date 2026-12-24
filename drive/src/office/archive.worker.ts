@@ -42,10 +42,10 @@ function verify(data:Uint8Array,entries:Unzipped){
   }
 }
 
-async function open(blob:Blob, ext:Extension) {
+async function open(blob:Blob, ext:Extension,template=false) {
   if(blob.size>maxFile) throw Error(large);
   const raw=new Uint8Array(await blob.arrayBuffer());
-  type=formats[ext].mime;
+  type=formats[ext].mime+(template?"-template":"");
   let bytes=0;
   files=unzipSync(raw,{filter:entry=>{
     const path=entry.name;
@@ -98,7 +98,7 @@ function save(changes:Record<string,string>){
 
 scope.onmessage=async({data})=>{
   try {
-    const value=data.blob ? await open(data.blob,data.ext) : save(data.changes);
+    const value=data.blob ? await open(data.blob,data.ext,data.template) : save(data.changes);
     scope.postMessage({value});
   } catch(err) {
     scope.postMessage({error:err instanceof Error && [large,unsupported,"A file in this document failed its integrity check."].includes(err.message) ? err.message : unsupported});

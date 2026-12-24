@@ -1,7 +1,7 @@
 import type { Item } from "../types";
 import { Basic } from "./basic";
 import { type Cover, coverOfBasic, coverOfPdf } from "./covers";
-import { extension, isPdf } from "./formats";
+import { extension, importFormat, isPdf } from "./formats";
 import type { Pages } from "./pdf";
 import type { Runtime } from "./runtime.svelte";
 
@@ -26,7 +26,7 @@ export interface FileHandler<T extends Preview> {
 }
 
 export const office:FileHandler<Basic>={
-  supports:file=>!!extension(file),
+  supports:file=>!!(extension(file)||importFormat(file)),
   preview:(file,source)=>new Basic(extension(file)!).load(source),
   thumbnail:coverOfBasic,
   async open(file,source,view,{runtime,full,page}){

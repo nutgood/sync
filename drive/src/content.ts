@@ -5,6 +5,7 @@ import plane from "./art/flight.webp";
 import boat from "./art/rowboat.jpg";
 import { fileType, saveBlob } from "./common";
 import { documentBlob, documentName } from "./document";
+import { importFormat } from "./office/formats";
 export async function samples(): Promise<UploadFile[]> {
   const files: UploadFile[] = [];
   const add = (name: string, data: BlobPart, type: string, ...path: string[]) =>
@@ -135,7 +136,7 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
 }
 
 export function canText(item: Item) {
-  return ["text","code","sheet"].includes(fileType(item)) &&
+  return !importFormat(item) && ["text","code","sheet"].includes(fileType(item)) &&
     !/\.(xlsx?|ods|numbers|rtf)$/i.test(item.name) && (item.size ?? Infinity) <= 1024 * 1024;
 }
 

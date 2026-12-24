@@ -3,7 +3,7 @@ import type { Extension } from "./formats";
 import { message } from "../bridge";
 
 export type Notice="input"|"accepted"|"modified"|"save"|"closed";
-type Command="commit"|"open"|"close"|"save"|"pdf"|"render";
+type Command="commit"|"open"|"close"|"save"|"pdf"|"render"|"convert";
 const failed="The Office engine stopped. Your most recent saved copy is still in Drive.";
 const unsupported="The full editor needs WebGL in a worker and support for shared memory. Use the lightweight editor on this browser.";
 const canceled=()=>new DOMException("Cancelled","AbortError");
@@ -206,16 +206,16 @@ export class Runtime {
     }
   }
 
-  private run(op:Command, blob?:Blob, ext?:Extension, page=1){
+  private run(op:Command, blob?:Blob, ext?:string, page=1){
     const job=this.queue.then(async()=>{
       this.life.signal.throwIfAborted();
       if(!this.ready || !this.port) throw Error(failed);
-      if(this.busy===(op==="open"||op==="render")) throw Error("Close the other Office document first.");
+      if(this.busy===(op==="open"||op==="render"||op==="convert")) throw Error("Close the other Office document first.");
       const id=++this.sequence;
       const msg=await this.receive(id,()=>this.port!.postMessage({op,id,blob,ext,page}));
       if(op==="open") this.busy=true;
       if(op==="close") this.busy=false;
-      if((op==="save"||op==="render"||op==="pdf") && (!(msg.blob instanceof Blob) || !msg.blob.size || msg.blob.size>64*1024*1024)) {
+      if((op==="save"||op==="render"||op==="pdf"||op==="convert") && (!(msg.blob instanceof Blob) || !msg.blob.size || msg.blob.size>64*1024*1024)) {
         throw Error("Office didn’t return a usable file.");
       }
       return msg.blob;
@@ -239,6 +239,10 @@ export class Runtime {
   async render(blob:Blob,ext:Extension){
     await this.prepare();
     return (await this.run("render",blob,ext))!;
+  }
+  async convert(blob:Blob,ext:string){
+    await this.prepare();
+    return (await this.run("convert",blob,ext))!;
   }
   async commit(){await this.run("commit");}
   async exportPdf(){return (await this.run("pdf"))!;}

@@ -32,9 +32,9 @@ export class Basic {
   readonly=false;
   limited=false;
   constructor(public ext:Extension){}
-  async load(blob:Blob){
+  async load(blob:Blob,template=false){
     try {
-      const pkg=await this.files.open(blob,this.ext);
+      const pkg=await this.files.open(blob,this.ext,template);
       this.readonly=pkg.readonly;
       this.limited=pkg.limited;
       if(!this.limited) this.read(pkg);

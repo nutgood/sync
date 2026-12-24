@@ -41,7 +41,6 @@ export function blank(format:NewFormat){
 }
 
 function pack(format:NewFormat,content:string){
-  const type=formats[format].mime;
   const title=format==="odp"?slideTitle:"23pt";
   const style='<office:document-styles'+namespace+'><office:styles>'+
     '<style:style style:name="Title" style:family="paragraph"><style:text-properties fo:color="#193760" fo:font-size="'+title+'" fo:font-weight="bold"/></style:style>'+
@@ -49,6 +48,11 @@ function pack(format:NewFormat,content:string){
     (format==="odp"?'fo:page-width="28cm" fo:page-height="15.75cm" style:print-orientation="landscape"':'fo:page-width="21cm" fo:page-height="29.7cm" fo:margin="2cm"')+
     '/></style:page-layout></office:automatic-styles>'+
     '<office:master-styles><style:master-page style:name="Default" style:page-layout-name="Screen"/></office:master-styles></office:document-styles>';
+  return openDocument(format,content,style);
+}
+
+export function openDocument(format:NewFormat,content:string,style:string){
+  const type=formats[format].mime;
   const manifest='<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">'+
     '<manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="'+type+'"/>'+
     '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'+

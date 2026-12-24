@@ -12,6 +12,7 @@
   import Modal from "../ui/Modal.svelte";
   import Canvas from "./Canvas.svelte";
   import Create from "./Create.svelte";
+  import ImportCopy from "./ImportCopy.svelte";
   import type { WriterSource } from "./new";
   import Settings from "./Settings.svelte";
   import Progress from "./Progress.svelte";
@@ -34,6 +35,7 @@
   let create=$state.raw<{folder:Folder;name:string;source?:WriterSource;done?:()=>void}>();
   let presenting=$state(false);
   let discard=$state(false);
+  let importing=$state(false);
   let hideOffer=$state(false);
   let closing=$state(false);
   let generator:View|undefined;
@@ -60,6 +62,7 @@
     }
   }
   function dismiss(){
+    importing=false;
     view?.dispose();
     view=undefined;
     discard=false;
@@ -188,7 +191,7 @@
     {#if view && !presenting}
       {const v=$derived(view)}
       {const edit=$derived(view.editor)}
-      <Toolbar view={v} {status} {viewer} canEdit={canEdit(v.file)} settings={configure}
+      <Toolbar view={v} {status} {viewer} canEdit={canEdit(v.file)} settings={configure} copy={()=>importing=true}
         share={canShare(v.file)?()=>close(share):undefined}
         history={viewer?undefined:()=>close(history)} close={()=>close()} {present}/>
       {#if edit?.error}
@@ -216,6 +219,31 @@
         <div class="band issue" role="alert"><span>{v.warning}</span><IconButton label="Dismiss" onclick={()=>v.warning=""}><X size={17}/></IconButton></div>
       {:else if v.basic?.readonly}
         <div class="band"><span>Protected, signed and macro-enabled files are limited to text preview.</span></div>
+      {:else if v.original && !v.failure && runtime}
+        <div class="band">
+          {#if runtime.phase}
+            <Progress {runtime}/>
+          {:else if v.converted}
+            <span>Converted preview · Your original {v.original.ext.toUpperCase()} file is unchanged.</span>
+          {:else if runtime.issue || runtime.requirement}
+            <span>{runtime.issue || runtime.requirement}</span>
+            {#if !viewer}<button class="link" onclick={configure}>Office settings</button>{/if}
+          {:else if !v.reading && runtime.available}
+            {#if viewer}
+              <span>{runtime.cached?"Office is available on this device.":"Preview with Office in your browser. This downloads the editor from "+(runtime.mode==="local"?"this Drive host":"cdn.zetaoffice.net")+"."}</span>
+              <button class="link" disabled={v.preparing} onclick={()=>v.fullPreview(true).catch(e=>v.warning=message(e))}>
+                {runtime.cached?"Preview with Office":"Get Office and preview"}
+              </button>
+            {:else}
+              <span>Opening this file requires the full editor on this device.</span>
+              <button class="link" onclick={configure}>Get Office</button>
+            {/if}
+          {:else if !v.reading}
+            <span>This browser doesn’t have the Office editor available.</span>
+          {:else}
+            <span>Preparing a read-only preview…</span>
+          {/if}
+        </div>
       {:else if v.ext && !viewer && !v.full && !v.failure && runtime?.phase}
         <div class="band loading">
           <Progress {runtime}/>
@@ -270,7 +298,10 @@
   </div>
 </dialog>
 
-{#if create}
+{#if importing && view?.original && view.converted && !viewer}
+  <ImportCopy {bridge} space={session.home} name={view.file.name} bytes={view.converted}
+    format={view.original.destination} close={()=>importing=false} open={file=>{dismiss();created(file);}}/>
+{:else if create}
   <Create {bridge} {runtime} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>

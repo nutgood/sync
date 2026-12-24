@@ -60,7 +60,7 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 6. **Write together.** Open a new collaborative document in both profiles. Format some text, name a version and edit on each device. [Documents](docs/impl/documents.md) describes merging, restore and plain-text exports.
 7. **Try the other APIs.** Connect a [service account](docs/impl/machines.md#connect-an-automation-client) for automation or try temporary folder access. Use [Developer tools](docs/impl/developer-tools.md) to inspect the signed log, merge edits to a shared mosaic and fetch a blob by its manifest ID.
 
-8. **Edit Office files.** Choose **New Office file** to start a document, spreadsheet or presentation. On narrow screens, open the arrow beside **Upload**. You can also open a DOCX, XLSX or PPTX, change text or values and save it as a new encrypted version. See [Office in Drive](docs/impl/office.md) for full layouts, local recovery and PDF export.
+8. **Edit Office files.** Choose **New Office file** to start a document, spreadsheet or presentation. On narrow screens, open the arrow beside **Upload**. You can also open a DOCX, XLSX or PPTX, change text or values and save it as a new encrypted version. Use **Edit a copy** to import older Word, Excel or PowerPoint files without changing the original. See [Office in Drive](docs/impl/office.md) for full layouts, local recovery and PDF export.
 
 See the [two-browser guide](docs/impl/drive.md) for detailed steps, including what recipients can see after an access change.
 
