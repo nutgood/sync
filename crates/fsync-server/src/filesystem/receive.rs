@@ -10,7 +10,7 @@ use axum::routing::put;
 use axum::{Extension, Router};
 use fsync_proto::ErrorCode;
 use fsync_proto::filesystem::{Access, IN_FLIGHT, PART, UploadAttempt};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::routes::principal;
@@ -25,15 +25,37 @@ use crate::state::AppState;
 // Keep these separate from encrypted object spooling (no scratch files).
 pub(super) struct Slots<const N: usize> {
     active: Arc<Semaphore>,
+    queue: Semaphore,
     waiting: Semaphore,
 }
 impl<const N: usize> Default for Slots<N> {
     fn default() -> Self {
         Self {
             active: Arc::new(Semaphore::new(N)),
+            queue: Semaphore::new(N),
             waiting: Semaphore::new(3 * N / 4),
         }
     }
+}
+
+impl<const N: usize> Slots<N> {
+    /// Allow a short, bounded FIFO queue as the last part of a previous
+    /// transfer is being flushed. Queued requests do not read their bodies.
+    async fn enter(&self) -> ApiResult<OwnedSemaphorePermit> {
+        if let Ok(permit) = self.active.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let _position = self.queue.try_acquire().map_err(|_| busy())?;
+        self.active
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| busy())
+    }
+}
+
+fn busy() -> ApiError {
+    ApiError::unavailable().retry_after(1)
 }
 
 #[derive(Default)]
@@ -134,26 +156,19 @@ async fn write_part(
         .accounts
         .get(&hex::encode(pending.ctx.account_id))
         .await;
-    let busy = |_| ApiError::unavailable().retry_after(1);
+    let started = Instant::now();
     // Keep the account gate and memory permits alive through a disconnected
     // client's last blocking write. The catalog can outlive the HTTP future.
-    let slots = Arc::new((
-        account.clone(),
-        account.active.clone().try_acquire_owned().map_err(busy)?,
-        mount
-            .inbound
-            .active
-            .clone()
-            .try_acquire_owned()
-            .map_err(busy)?,
-        limits
-            .process
-            .active
-            .clone()
-            .try_acquire_owned()
-            .map_err(busy)?,
-    ));
-    let started = Instant::now();
+    let slots = tokio::time::timeout(Duration::from_millis(750), async {
+        Ok::<_, ApiError>(Arc::new((
+            account.clone(),
+            account.enter().await?,
+            mount.inbound.enter().await?,
+            limits.process.enter().await?,
+        )))
+    })
+    .await
+    .map_err(|_| busy())??;
     let bytes = Arc::new(collect(Upload::new(body, &state.cfg.uploads)).await?);
     let session = pending.finish(&fsync_crypto::session::body_hash(&bytes))?;
     if started.elapsed() >= Duration::from_millis(100) {
@@ -192,11 +207,12 @@ async fn write_part(
         // No catalog lock or blocking thread while idle. Duplicate replies
         // wake us but cannot extend the deadline without durable progress.
         if permits.is_none() {
+            let full = |_| busy();
             permits = Some((
-                progress.waiting.try_acquire().map_err(busy)?,
-                account.waiting.try_acquire().map_err(busy)?,
-                mount.inbound.waiting.try_acquire().map_err(busy)?,
-                limits.process.waiting.try_acquire().map_err(busy)?,
+                progress.waiting.try_acquire().map_err(full)?,
+                account.waiting.try_acquire().map_err(full)?,
+                mount.inbound.waiting.try_acquire().map_err(full)?,
+                limits.process.waiting.try_acquire().map_err(full)?,
             ));
         }
         if prior.is_none_or(|n| current > n) {
@@ -209,4 +225,19 @@ async fn write_part(
         }
         lookup_session(&state, session.token_hash).await?;
     }
+}
+
+#[tokio::test]
+async fn inbound_queue_is_bounded_and_yields_a_freed_slot_to_a_waiter() {
+    let slots = Slots::<1>::default();
+    let held = slots.enter().await.unwrap();
+    let mut next = Box::pin(slots.enter());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    assert!(slots.enter().await.is_err());
+    drop(held);
+    assert!(slots.active.clone().try_acquire_owned().is_err());
+    let admitted = next.await.unwrap();
+    assert_eq!(slots.queue.available_permits(), 1);
+    drop(admitted);
+    assert!(slots.enter().await.is_ok());
 }
