@@ -433,6 +433,83 @@ async fn file_errors_do_not_starve_later_pages_or_housekeeping() {
     assert_eq!(count(db, Table::BlobDelete).await, 0);
 }
 
+/// Losing the maintenance lease can cancel this pass after a filesystem
+/// worker has accepted an unlink. A replacement upload must wait for it.
+#[tokio::test]
+async fn cancelling_deletion_keeps_the_file_locked_through_acknowledgement() {
+    use bytes::Bytes;
+    use fsync_server::{
+        BlobError, BlobKey, BlobStore, blob::BoxFut, testing::TestServer,
+        workers::storage::run_blob_deletes,
+    };
+    use futures_util::FutureExt;
+    use tables::{Empty, blob_delete};
+    use tokio::sync::Notify;
+    use tokio::time::{Duration, timeout};
+
+    struct Pause {
+        inner: Arc<dyn BlobStore>,
+        started: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
+    impl BlobStore for Pause {
+        fn delete(&self, key: BlobKey) -> BoxFut<'_, Result<(), BlobError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.resume.notified().await;
+                self.inner.delete(key).await
+            })
+        }
+        fn get_range(&self, k: BlobKey, o: u64, n: u64) -> BoxFut<'_, Result<Bytes, BlobError>> {
+            self.inner.get_range(k, o, n)
+        }
+        fn len(&self, k: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+            self.inner.len(k)
+        }
+        fn put(&self, k: BlobKey, b: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
+            self.inner.put(k, b)
+        }
+    }
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let server = TestServer::with_blob_layer(Default::default(), |inner| {
+        Arc::new(Pause {
+            inner,
+            started: started.clone(),
+            resume: resume.clone(),
+        })
+    })
+    .await
+    .unwrap();
+    let state = server.server().state();
+    let id = BlobKey([8; 32]);
+    let bytes = Bytes::from_static(b"data");
+    state.blobs.put(id, bytes.clone()).await.unwrap();
+    run_write(state.meta.clone(), move |tx| {
+        blob_delete::T.put(tx, &blob_delete::key(&id.0), &Empty {})
+    })
+    .await
+    .unwrap();
+    let task = tokio::spawn({
+        let state = state.clone();
+        async move { run_blob_deletes(&state).await }
+    });
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(state.chunk_locks.lock(&id.0).now_or_never().is_none());
+    resume.notify_one();
+    let _guard = timeout(Duration::from_secs(5), state.chunk_locks.lock(&id.0))
+        .await
+        .unwrap();
+    assert_eq!(state.blobs.len(id).await.unwrap(), None);
+    assert_eq!(count(state.meta.clone(), Table::BlobDelete).await, 0);
+    state.blobs.put(id, bytes.clone()).await.unwrap();
+    assert_eq!(state.blobs.get_range(id, 0, 4).await.unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn undecodable_manifest_does_not_repeat_the_first_page() {
     use tables::*;

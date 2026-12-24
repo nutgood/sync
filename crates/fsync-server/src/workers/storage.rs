@@ -265,9 +265,23 @@ async fn delete_files(
     state: &AppState,
     ids: Vec<[u8; 32]>,
 ) -> Result<(u64, Option<ApiError>), ApiError> {
+    // Losing the coordination session cancels the periodic worker.
+    // A filesystem operation may already be running on a blocking
+    // thread. Keep the stripe guards alive until all unlinks complete,
+    // even if the worker is dropped and a new upload arrives.
+    let state = state.clone();
+    tokio::spawn(async move { delete_locked(&state, ids).await })
+        .await
+        .map_err(|_| ApiError::unavailable())?
+}
+
+async fn delete_locked(
+    state: &AppState,
+    ids: Vec<[u8; 32]>,
+) -> Result<(u64, Option<ApiError>), ApiError> {
     use crate::store::Table;
     let _guards = state.chunk_locks.lock_many(&ids).await;
-    let candidates = crate::domain::manifests::file_references(state, &ids).await?;
+    let candidates = crate::domain::manifests::fence_file_deletion(state, &ids).await?;
     let results = futures_util::future::join_all(ids.iter().copied().zip(candidates).map(
         |(c, revived)| async move {
             if !revived {

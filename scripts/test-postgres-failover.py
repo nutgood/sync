@@ -168,6 +168,23 @@ def provision_s3(tmp, container):
     }
 
 
+def wait_database(node):
+    wait_for(
+        "PostgreSQL starting",
+        lambda: docker(
+            "exec",
+            node,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            check=False,
+            quiet=True,
+        ).endswith("accepting connections"),
+    )
+
+
 def provision(tmp, cleanup, partitions, files):
     network = "sync-drill-" + secrets.token_hex(7)
     docker("network", "create", network)
@@ -210,20 +227,7 @@ def provision(tmp, cleanup, partitions, files):
         "-c",
         f"max_locks_per_transaction={locks}",
     )
-    wait_for(
-        "initial primary",
-        lambda: docker(
-            "exec",
-            primary,
-            "pg_isready",
-            "-h",
-            "127.0.0.1",
-            "-U",
-            "postgres",
-            check=False,
-            quiet=True,
-        ).endswith("accepting connections"),
-    )
+    wait_database(primary)
     subnet = docker(
         "network", "inspect", network, "--format", "{{(index .IPAM.Config 0).Subnet}}"
     )
@@ -247,7 +251,7 @@ def provision(tmp, cleanup, partitions, files):
         POSTGRES,
         "-euc",
         'install -d -m700 -o postgres -g postgres "$PGDATA"\n'
-        'gosu postgres pg_basebackup -D "$PGDATA" -R -X stream -c fast '
+        'test -s "$PGDATA/PG_VERSION" || gosu postgres pg_basebackup -D "$PGDATA" -R -X stream -c fast '
         '-d "host=primary user=postgres application_name=copy1"\n'
         f'exec gosu postgres postgres -D "$PGDATA" -c max_locks_per_transaction={locks}',
     )
@@ -274,36 +278,139 @@ def provision(tmp, cleanup, partitions, files):
         FSYNC_TEST_DATABASE_PARTITIONS=str(partitions),
         **storage,
     )
-    return primary, standby, new, proxy, env, streaming
+    return primary, standby, new, proxy, env, streaming, container
+
+
+def stop_primary(primary, proxy):
+    proxy.target = None
+    docker("kill", "--signal=KILL", primary)
+    if docker("inspect", "-f", "{{.State.Running}}", primary) != "false":
+        raise RuntimeError("former primary still running, refusing to promote")
+
+
+def promote(tmp, standby, new, proxy):
+    docker(
+        "exec",
+        "-u",
+        "postgres",
+        standby,
+        "sh",
+        "-euc",
+        'pg_ctl promote -D "$PGDATA" -t 30 -w',
+    )
+    assert sql(standby, "select pg_is_in_recovery()") == "f"
+    proxy.target = new
+    (tmp / "promoted").touch()
+
+
+def await_client(tmp, clients, stage, seconds=45):
+    def requested():
+        if clients.poll() is not None:
+            raise RuntimeError(f"clients exited before {stage}")
+        return (tmp / stage).exists()
+
+    wait_for(stage, requested, seconds)
+
+
+def client_result(tmp, clients):
+    if clients.wait(timeout=45) != 0:
+        raise RuntimeError("file integrity checks failed")
+    return json.loads((tmp / "result.json").read_text())
+
+
+PENDING = (
+    "select count(*) from pg_stat_activity where datname='drill' "
+    "and wait_event_type='IPC' and wait_event='SyncRep'"
+)
+
+
+def restart_database(node):
+    docker("start", node)
+    wait_database(node)
+    port = docker("port", node, "5432/tcp")
+    assert port.startswith("127.0.0.1:")
+    return int(port.split(":")[1])
+
+
+def restart_before_promotion(tmp, primary, standby, clients, proxy):
+    # Stop rather than pause. Buffered WAL can otherwise reach the standby
+    # when it resumes, even after the first primary has stopped.
+    docker("stop", "-t", "15", standby)
+    (tmp / "paused").touch()
+    wait_for("staged expiry commit", lambda: sql(primary, PENDING) == "1")
+    stop_primary(primary, proxy)
+    await_client(tmp, clients, "interrupted")
+    proxy.target = restart_database(primary)
+    (tmp / "restarted").touch()
+    await_client(tmp, clients, "deleting")
+    wait_for("deletion commit", lambda: sql(primary, PENDING) == "1", 20)
+    (tmp / "waiting").touch()
+    await_client(tmp, clients, "retained")
+    stop_primary(primary, proxy)
+    new = restart_database(standby)
+    promote(tmp, standby, new, proxy)
+    return client_result(tmp, clients)
+
+
+def switch_database(tmp, primary, clients, proxy, container, partitions):
+    # A separate logical copy gives the test two endpoints without ever
+    # promoting an unfenced standby. Only a read stays open on the source.
+    target, port = container(
+        "copy",
+        5432,
+        "pg.env",
+        POSTGRES,
+        "-c",
+        f"max_locks_per_transaction={max(128, 4 * partitions + 32)}",
+    )
+    wait_database(target)
+    sql(target, "create database drill")
+    docker(
+        "exec",
+        target,
+        "bash",
+        "-euc",
+        "set -o pipefail; pg_dump -U postgres -h primary drill "
+        "| psql -qX -U postgres -v ON_ERROR_STOP=1 -d drill",
+    )
+    pooled = "datname='drill' and application_name='fsync-v4'"
+    active = f"select count(*) from pg_stat_activity where {pooled} and state='idle in transaction'"
+    assert sql(primary, active) == "1"
+    proxy.target = port
+    # Recycle only idle connections in this test's own disposable database.
+    # Its coordinator and the checked-out read are still on the old endpoint.
+    sql(
+        primary,
+        f"select pg_terminate_backend(pid) from pg_stat_activity where {pooled} and state='idle'",
+    )
+    (tmp / "switched").touch()
+    await_client(tmp, clients, "probed")
+    coordinator = (
+        "select count(*) from pg_stat_activity where datname='drill' "
+        "and application_name='fsync-coordination'"
+    )
+    wait_for("fresh file server admission", lambda: sql(target, coordinator) == "1", 15)
+    assert sql(primary, coordinator) == "0" and sql(primary, active) == "1"
+    (tmp / "admitted").touch()
+    return client_result(tmp, clients)
 
 
 def stalled_standby(tmp, primary, standby, clients, streaming):
-    def waiting():
-        if clients.poll() is not None:
-            raise RuntimeError("clients exited before timing out")
-        return (tmp / "timed-out").exists()
-
-    pending = (
-        "select count(*) from pg_stat_activity where datname='drill' "
-        "and wait_event_type='IPC' and wait_event='SyncRep'"
-    )
     docker("pause", standby)
     try:
         (tmp / "paused").touch()
-        wait_for("replication wait", lambda: int(sql(primary, pending)) > 0)
+        wait_for("replication wait", lambda: int(sql(primary, PENDING)) > 0)
         print("File written, waiting for the client-side database deadline", flush=True)
-        wait_for("uncertain upload", waiting, 165)
-        count = int(sql(primary, pending))
+        await_client(tmp, clients, "timed-out", 165)
+        count = int(sql(primary, PENDING))
         if count != 1:
             raise RuntimeError(f"expected one stalled commit, got {count}")
     finally:
         docker("unpause", standby)
     wait_for("active standby", lambda: sql(primary, streaming) == "sync")
-    wait_for("all commits", lambda: int(sql(primary, pending)) == 0)
+    wait_for("all commits", lambda: int(sql(primary, PENDING)) == 0)
     (tmp / "resumed").touch()
-    if clients.wait(timeout=45) != 0:
-        raise RuntimeError("file integrity checks failed")
-    result = json.loads((tmp / "result.json").read_text())
+    result = client_result(tmp, clients)
     result.update(pending_commits=count)
     return result
 
@@ -315,9 +422,18 @@ def run(args):
         contextlib.ExitStack() as cleanup,
     ):
         tmp = Path(directory)
-        primary, standby, new, proxy, env, streaming = provision(
-            tmp, cleanup, args.partitions, args.files
+        files = args.files or args.files_restart or args.files_switch
+        primary, standby, new, proxy, env, streaming, container = provision(
+            tmp, cleanup, args.partitions, files
         )
+        if args.files_restart:
+            case = "files::restart_before_promotion_keeps_file"
+        elif args.files_switch:
+            case = "files::old_checkout_cannot_rejoin_after_switch"
+        elif args.files:
+            case = "files::pending_commit_keeps_file"
+        else:
+            case = "promotion_preserves_acknowledged_writes"
         print("Starting signed clients on the synchronous pair", flush=True)
         clients = subprocess.Popen(
             [
@@ -325,47 +441,28 @@ def run(args):
                 "--ignored",
                 "--nocapture",
                 "--exact",
-                "files::pending_commit_keeps_file"
-                if args.files
-                else "promotion_preserves_acknowledged_writes",
+                case,
             ],
             env=env,
         )
         try:
-
-            def writing():
-                if clients.poll() is not None:
-                    raise RuntimeError("clients exited before the fault")
-                return (tmp / "writing").exists()
-
-            wait_for("client traffic", writing)
+            await_client(tmp, clients, "writing", 60)
             assert sql(primary, streaming) == "sync"
-            if args.files:
+            if args.files_restart:
+                result = restart_before_promotion(tmp, primary, standby, clients, proxy)
+            elif args.files_switch:
+                result = switch_database(
+                    tmp, primary, clients, proxy, container, args.partitions
+                )
+            elif args.files:
                 result = stalled_standby(tmp, primary, standby, clients, streaming)
-                result.update(partitions=args.partitions)
             else:
                 started = time.monotonic()
                 if args.stall:
                     proxy.stalled = True
                     time.sleep(0.2)
-                proxy.target = None
-                docker("kill", "--signal=KILL", primary)
-                if docker("inspect", "-f", "{{.State.Running}}", primary) != "false":
-                    raise RuntimeError(
-                        "former primary still running, refusing to promote"
-                    )
-                docker(
-                    "exec",
-                    "-u",
-                    "postgres",
-                    standby,
-                    "sh",
-                    "-euc",
-                    'pg_ctl promote -D "$PGDATA" -t 30 -w',
-                )
-                assert sql(standby, "select pg_is_in_recovery()") == "f"
-                proxy.target = new
-                (tmp / "promoted").touch()
+                stop_primary(primary, proxy)
+                promote(tmp, standby, new, proxy)
                 promoted = round((time.monotonic() - started) * 1000)
                 print(
                     f"Standby promoted in {promoted} ms including fencing", flush=True
@@ -374,9 +471,8 @@ def run(args):
                     raise RuntimeError("signed client checks failed")
                 result = json.loads((tmp / "result.json").read_text())
                 assert result["verified"] == result["acknowledged"]
-                result.update(
-                    promotion_ms=promoted, stall=args.stall, partitions=args.partitions
-                )
+                result.update(promotion_ms=promoted, stall=args.stall)
+            result.update(partitions=args.partitions, case=case)
             if args.output:
                 with args.output.open("x") as f:
                     print(json.dumps(result), file=f)
@@ -394,6 +490,16 @@ if __name__ == "__main__":
         "--files",
         action="store_true",
         help="hold a file-backed upload in synchronous commit past its I/O deadline",
+    )
+    mode.add_argument(
+        "--files-restart",
+        action="store_true",
+        help="recover an unreplicated staged expiry before promoting the standby",
+    )
+    mode.add_argument(
+        "--files-switch",
+        action="store_true",
+        help="route a file server to a restored copy with an old read checked out",
     )
     mode.add_argument(
         "--stall",

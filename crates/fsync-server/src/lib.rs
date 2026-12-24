@@ -171,7 +171,10 @@ impl Server {
             .into());
         }
         let inner = state::AppInner {
-            coordination: cluster::Coordination::new(cfg.database.enabled() && deps.blobs.shared()),
+            // A file volume has a local writer lock, but its PostgreSQL
+            // pool can still cross a promotion. Pin every serving pool to
+            // a single admission session, including single-process stores.
+            coordination: cluster::Coordination::new(deps.meta.postgres().is_some()),
             rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),
             metering: Arc::new(nsmanifest::MeteringKeys::from_config(&cfg.metering)),
             uploads: http::storage::Uploads::new(&cfg.uploads),

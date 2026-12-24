@@ -295,18 +295,34 @@ fn drop_in_progress() -> ApiError {
 /// still be waiting for a standby after the client returned its stripe.
 /// An ordinary MVCC snapshot can miss that publish. Take the protocol
 /// locks, including for absent rows, and leave the files alone on conflict.
-pub(crate) async fn file_references(state: &AppState, ids: &[[u8; 32]]) -> ApiResult<Vec<bool>> {
+///
+/// PostgreSQL guard rows are unlogged. Even a successful locking read
+/// can see a deletion that survived a primary restart but never reached
+/// the standby. Upsert the durable deletion intent in the same transaction.
+/// The resulting WAL write must finish under the database's synchronous
+/// commit policy before we can unlink. This includes an existing intent.
+pub(crate) async fn fence_file_deletion(
+    state: &AppState,
+    ids: &[[u8; 32]],
+) -> ApiResult<Vec<bool>> {
     debug_assert!(!state.blobs.shared());
     let ids = ids.to_vec();
     crate::store::run_write(state.meta.clone(), move |tx| {
         tx.prefetch(&mut ids.iter().map(|id| (Table::Blob, tables::blob::key(id))))?;
-        ids.iter()
-            .map(|id| {
-                tables::blob::T
-                    .exists(tx, &tables::blob::key(id))
-                    .map_err(ApiError::from)
-            })
-            .collect()
+        let mut retained = Vec::with_capacity(ids.len());
+        let mut intents = Vec::new();
+        for id in &ids {
+            let keep = tables::blob::T.exists(tx, &tables::blob::key(id))?;
+            retained.push(keep);
+            if !keep {
+                intents.push((Table::BlobDelete, tables::blob_delete::key(id)));
+            }
+        }
+        tx.prepare_writes(&mut intents.iter().cloned())?;
+        for (_, key) in intents {
+            tables::blob_delete::T.put(tx, &key, &Empty {})?;
+        }
+        Ok(retained)
     })
     .await
 }

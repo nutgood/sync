@@ -179,9 +179,15 @@ Eight signed HTTP clients alternate between two independently admitted servers. 
 
 ```sh
 python3 scripts/test-postgres-failover.py --files --output files.json
+python3 scripts/test-postgres-failover.py --files-restart --output restart.json
+python3 scripts/test-postgres-failover.py --files-switch --output switch.json
 ```
 
-This variant needs no object service or Python packages. It pauses its own synchronous standby **after** a real file write and **before** publishing the chunk. The script checks for an [IPC SyncRep wait](https://www.postgresql.org/docs/19/monitoring-stats.html) on PostgreSQL. It holds the standby past the 65-second driver deadline and runs the delete worker with a previous deletion of that same chunk queued. The upload must report temporary unavailability and the 50,000-byte file must remain in place. The test issues another 32 signed reservation requests across two probe intervals. They must return 503 with only the original transaction waiting for replication. After replication resumes the test checks the chunk inventory, registers a manifest and compares the downloaded bytes. It exercises the file backend on the local disk. Rehearse storage and network outages separately on an isolated copy of your own NFS setup.
+These tests use temporary PostgreSQL containers and local files. They need no object service or extra Python packages. Each test checks the chunk inventory, registers a manifest and compares all 50,000 downloaded bytes. Repeat with `--partitions 256` for the largest metadata layout. Rehearse storage and network outages separately on an isolated copy of your own NFS setup.
+
+- `--files` pauses the synchronous standby between a file write and publication. It confirms an [IPC SyncRep wait](https://www.postgresql.org/docs/19/monitoring-stats.html), waits past the 65-second driver deadline and runs cleanup with an earlier deletion of the same chunk queued. The upload must report temporary unavailability and the file must remain in place. Another 32 signed requests must return 503 with only the original transaction waiting for replication.
+- `--files-restart` replicates a staged upload, stops the standby and interrupts expiry while the primary is waiting for replication. After a primary restart, the expiry is visible only on the primary. Cleanup must keep the file while the new deletion record awaits replication. The test stops the primary, promotes the standby and reads back the upload.
+- `--files-switch` holds a read open on the original database and routes fresh connections to a separate logical copy. The server must regain admission, discard the old read and keep a republished file through cleanup. Only disposable databases participate. Never operate two writable primaries during a real failover.
 
 ## Decide whether to expand
 

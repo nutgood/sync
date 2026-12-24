@@ -1,6 +1,6 @@
-//! Coordination for shared object stores. A dedicated PostgreSQL session
-//! both gates admission and owns the maintenance lease. File installations
-//! continue to use the host's data directory lock, without an extra client.
+//! A dedicated PostgreSQL session gates every serving pool and owns the
+//! maintenance lease. File installations also require an exclusive data
+//! directory lock. Only shared object stores allow concurrent API replicas.
 //!
 //! Two-int advisory keys in this database use 65109, then 1 for migrations,
 //! 2 for the deployment mode, and 3 for periodic workers. Advisory locks

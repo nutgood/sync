@@ -26,11 +26,15 @@ Omit the CA setting for certificates issued by a public CA. In another terminal 
 | `FSYNC_DATABASE_PASSWORD_FILE` | Optional separate password. Supplying the password twice is an error. |
 | `FSYNC_DATABASE_CA_FILE` | PEM trust roots for a private CA. The hostname must match the certificate. |
 | `FSYNC_DATABASE_PARTITIONS` | Optional fixed count per metadata table. Default 1 on an empty database. See [sizing](#size-the-metadata-tables). |
-| `FSYNC_DATABASE_POOL_SIZE` | Maximum connections per process, 1–128, default 12. Leave spare capacity for operator commands and maintenance. |
+| `FSYNC_DATABASE_POOL_SIZE` | Pooled connections per API process, 1–128, default 12. Add one dedicated session per process and a second in cluster mode. Leave spare capacity for reconnects, maintenance and operators. |
 
 The default requires TLS with server identity verification. The Rust connector also verifies both chain and host for `sslmode=require`. Use `sslmode=disable` only on a trusted isolated network or local socket. A CA file and disabled TLS are incompatible. Changing a connection secret requires a process restart.
 
 Drive requires a writable database endpoint. For a newly provisioned primary you can pass `--wait-for-database 240` to allow up to four minutes for the initial connection. The driver checks that new connections accept writes, including replacements after a failover. Existing in-flight requests can still fail during an outage. Monitor readiness with `drive healthcheck --connect 127.0.0.1:8080`.
+
+**Fence the old primary before promoting a standby.** Prevent it from accepting database writes even through existing connections. Every PostgreSQL API, including a single process with local or NFS files, keeps an admission session on the primary. When it loses that session or a replacement connection reaches a different primary, the API discards the old pool and must regain admission. An application cannot ensure that only one database is writable.
+
+For failover without loss of acknowledged data, require synchronous replication to durable storage and promote only a standby known to contain every acknowledged commit. Maintain that requirement during recovery, including after a restart. With asynchronous replication or a policy that falls back to local commits, a promoted database can still reference files already removed from storage. Restore a matched backup if the database and volume have diverged.
 
 For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file`, `pool_size` and `partitions`. Startup creates the schema inside a transaction protected by an advisory lock. Durable protocol records use `fsync_kv` and `fsync_counter`, with the same value encodings as the SQLite store. `fsync_schema` records the storage and coordination version. Use a direct connection to the writable primary. Session-level admission and worker locks and the LIVE listener require session affinity.
 
@@ -96,7 +100,9 @@ WHERE datname = current_database() AND wait_event_type = 'IPC'
 ORDER BY age DESC;
 ```
 
-Alert on sustained waits and check standby health, disk space and WAL delivery. Restore the configured replication quorum. Avoid repeated application restarts during the outage. Check readiness, new writes and a known download after recovery. A timeout can surface as HTTP 503. Reconcile an ambiguous mutation using its original operation identity. File cleanup and deletion take the same protocol locks as publishing, so an unresolved commit defers deletion of the affected file. Try the [isolated standby drill](scale.md#check-file-safety-when-replication-stalls) before relying on this behavior.
+Alert on sustained waits and check standby health, disk space and WAL delivery. Restore the configured replication quorum. Avoid repeated application restarts during the outage. Check readiness, new writes and a known download after recovery. A timeout can surface as HTTP 503. Reconcile an ambiguous mutation using its original operation identity.
+
+Before removing a file, Sync locks the ownership record used by uploads and checks for references. If none remain, it writes a durable deletion record, even when one already exists. This forces the database to apply its synchronous commit policy before the unlink. A pending publication or a locally recovered deletion that never reached the standby must not cause early removal. Run the [file recovery drills](scale.md#check-file-safety-when-replication-stalls) on a disposable installation.
 
 ## Move an existing Drive from SQLite
 

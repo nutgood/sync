@@ -41,7 +41,7 @@ async fn clean_unpublished(st: &AppState, rest: &[Verified]) -> ApiResult<()> {
         .filter(|v| v.at.is_some())
         .map(|v| v.chunk_id)
         .collect::<Vec<_>>();
-    let referenced = crate::domain::manifests::file_references(st, &ids).await?;
+    let referenced = crate::domain::manifests::fence_file_deletion(st, &ids).await?;
     for (id, keep) in ids.into_iter().zip(referenced) {
         if !keep {
             st.blobs.delete(BlobKey(id)).await?;
