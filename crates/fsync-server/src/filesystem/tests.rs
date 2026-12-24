@@ -425,6 +425,49 @@ fn upload_attempt_survives_restart_and_rejects_a_late_suffix_after_takeover() {
 }
 
 #[test]
+fn resized_parts_only_append_matching_bytes_from_the_active_attempt() {
+    use super::uploads::Part;
+    use fsync_proto::filesystem::UploadAttempt;
+    let (t, cfg) = setup();
+    let db = open(t.path(), &cfg, ManualClock::new(10)).unwrap();
+    let user = &[1; 48];
+    let handle = start(&db, "resized", 14, None);
+    let a = UploadAttempt {
+        start: 0,
+        id: "01".repeat(16),
+    };
+    let b = UploadAttempt {
+        start: 7,
+        id: "02".repeat(16),
+    };
+    let part = |offset, data: &[u8], attempt: &UploadAttempt| {
+        db.part_if_ready(user, handle.clone(), offset, data, Some(attempt))
+    };
+    assert!(matches!(part(4, b"efg", &a), Ok(Part::Waiting(0))));
+    part(0, b"abcd", &a).unwrap();
+    assert!(matches!(part(2, b"cXefg", &a), Err(Fault::Conflict)));
+    assert!(matches!(
+        db.part(user, handle.clone(), 2, b"cdefg"),
+        Err(Fault::Conflict)
+    ));
+    assert!(matches!(
+        part(2, b"cdefg", &a),
+        Ok(Part::Stored(Reply::Upload { offset: 7, .. }))
+    ));
+    part(4, b"efg", &a).unwrap();
+    part(7, b"hi", &b).unwrap();
+    assert!(matches!(part(4, b"efghij", &a), Err(Fault::Conflict)));
+    assert!(matches!(part(9, b"jk", &a), Err(Fault::Conflict)));
+    part(7, b"hijkl", &b).unwrap();
+    part(11, b"lmn", &b).unwrap();
+    db.finish(user, handle, None).unwrap();
+    assert_eq!(
+        fs::read(t.path().join("photos/resized")).unwrap(),
+        b"abcdefghijklmn"
+    );
+}
+
+#[test]
 fn resumable_parts_are_durable_conditional_and_device_bound() {
     let (t, cfg) = setup();
     let cfg = format!("{cfg}max_staged_bytes=6");

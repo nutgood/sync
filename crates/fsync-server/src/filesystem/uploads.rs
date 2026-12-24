@@ -183,10 +183,7 @@ impl Catalog {
             return Err(Fault::Conflict);
         }
         if let Some(s) = stream {
-            if !valid_token(&s.id)
-                || offset < s.start
-                || !(offset - s.start).is_multiple_of(u64::from(PART))
-            {
+            if !valid_token(&s.id) || offset < s.start {
                 return Err(Fault::Bad("Invalid upload stream."));
             }
             if s.start > upload.offset {
@@ -202,7 +199,6 @@ impl Catalog {
             }
             if offset > upload.offset
                 && offset - upload.offset <= (IN_FLIGHT - 1) as u64 * u64::from(PART)
-                && (offset - upload.offset).is_multiple_of(u64::from(PART))
             {
                 return Ok(Part::Waiting(upload.offset));
             }
@@ -214,24 +210,31 @@ impl Catalog {
         if file.metadata()?.len() < upload.offset {
             return Err(Fault::State("missing staged data"));
         }
-        if offset < upload.offset {
-            if next > upload.offset {
+        // A reconnect can change the part size. A retry from the same
+        // stream must match every previously accepted byte. It can only
+        // append the unconfirmed suffix, never rewrite the durable prefix.
+        let overlap = (upload.offset - offset).min(bytes.len() as u64) as usize;
+        if overlap > 0 {
+            if next > upload.offset && stream.is_none() {
                 return Err(Fault::Conflict);
             }
-            let mut prior = vec![0; bytes.len()];
+            let mut prior = vec![0; overlap];
             file.read_exact_at(&mut prior, offset)?;
-            if prior != bytes {
+            if prior != bytes[..overlap] {
                 return Err(Fault::Conflict);
             }
+        }
+        if overlap == bytes.len() {
             return Ok(Part::Stored(Reply::Upload {
                 upload: key,
                 offset: upload.offset,
             }));
         }
+        let suffix = &bytes[overlap..];
         if self.info.min_free_bytes > 0 {
-            self.require_free(bytes.len() as u64)?;
+            self.require_free(suffix.len() as u64)?;
         }
-        file.write_all_at(bytes, offset)?;
+        file.write_all_at(suffix, upload.offset)?;
         file.sync_data()?;
         self.atomic(|| {
             match stream {
