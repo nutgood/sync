@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 
-use fsync_proto::filesystem::{Kind, ROOT, Target};
+use fsync_proto::filesystem::{Kind, ROOT, SkipReason, Skipped, Target};
 use rusqlite::{OptionalExtension, params};
 
 use super::catalog::{Catalog, FIELDS, Item};
@@ -341,16 +341,32 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn reconcile(&self, parent: u64) -> Result<u64> {
+    pub fn reconcile(&self, parent: u64) -> Result<(u64, Vec<Skipped>)> {
+        let mut notices = Vec::new();
+        let mut notice = |name: &str, reason: SkipReason| {
+            if notices.len() < 32 {
+                notices.push(Skipped {
+                    name: name.to_owned(),
+                    reason,
+                });
+            }
+        };
         let dir = self.directory(parent)?;
         let (names, mut skipped) = paths::list(&dir)?;
         let mut seen = HashSet::with_capacity(names.len());
         self.atomic(|| {
             for name in names {
+                if self.info.ignored(&name) {
+                    self.skip(parent, &name, &mut seen)?;
+                    notice(&name, SkipReason::Ignored);
+                    skipped += 1;
+                    continue;
+                }
                 let observed = match paths::inspect(&dir, &name) {
                     Ok(Some(stamp)) => self.observe_slot(parent, &dir, &name, &stamp),
                     Ok(None) => {
                         self.skip(parent, &name, &mut seen)?;
+                        notice(&name, SkipReason::Unsupported);
                         skipped += 1;
                         continue;
                     }
@@ -361,6 +377,7 @@ impl Catalog {
                         seen.insert(id);
                     }
                     Err(Fault::Conflict | Fault::Missing | Fault::Io(_)) => {
+                        notice(&name, SkipReason::Unavailable);
                         // A changing or temporarily inaccessible entry
                         // should not stop discovery of its siblings.
                         if let Some(old) = self.named(parent, &name)? {
@@ -386,9 +403,13 @@ impl Catalog {
                     Err(Fault::Missing) => self.removed(&old, None)?,
                     Ok(None) => {
                         self.visibility(&old, true)?;
+                        notice(&old.entry.name, SkipReason::Unsupported);
                         skipped += 1;
                     }
-                    Ok(Some(_)) | Err(Fault::Conflict | Fault::Io(_)) => skipped += 1,
+                    Ok(Some(_)) | Err(Fault::Conflict | Fault::Io(_)) => {
+                        notice(&old.entry.name, SkipReason::Unavailable);
+                        skipped += 1
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -400,12 +421,13 @@ impl Catalog {
                     params![skipped == 0, parent],
                 )?;
             }
-            Ok(skipped)
-        })
+            Ok(())
+        })?;
+        Ok((skipped, notices))
     }
 
     pub fn scan(&self, parent: u64) -> Result<u64> {
-        let skipped = self.reconcile(parent)?;
+        let (skipped, _) = self.reconcile(parent)?;
         self.capture_small(parent)?;
         Ok(skipped)
     }

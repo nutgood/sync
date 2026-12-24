@@ -59,3 +59,16 @@ END;
 CREATE TRIGGER drop_trash AFTER DELETE ON items WHEN old.trash IS NOT NULL BEGIN
   INSERT OR IGNORE INTO reclaim(kind,key) VALUES ('trash',old.trash);
 END;
+
+-- Charge logical bytes, including reflinked copies. Physical free space is
+-- measured separately. Keep admission O(1) as the number of versions grows.
+CREATE TABLE history_usage(id INTEGER PRIMARY KEY CHECK(id=1), total INTEGER NOT NULL CHECK(total>=0));
+INSERT INTO history_usage VALUES(1,0);
+CREATE TRIGGER charge_copy AFTER INSERT ON versions BEGIN
+  UPDATE history_usage SET total=total+new.size WHERE id=1;
+END;
+CREATE TRIGGER release_copy AFTER DELETE ON versions BEGIN
+  UPDATE history_usage SET total=total-old.size WHERE id=1;
+END;
+CREATE INDEX uncommitted ON uploads(principal) WHERE receipt IS NULL;
+CREATE INDEX expire_trash ON items(deleted) WHERE deleted IS NOT NULL;

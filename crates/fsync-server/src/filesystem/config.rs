@@ -35,6 +35,16 @@ pub(super) struct Mapping {
     #[serde(default = "defaults::stage")]
     pub max_staged_bytes: u64,
     #[serde(default)]
+    pub max_user_staged_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_history_bytes: Option<u64>,
+    #[serde(default = "defaults::reserve")]
+    pub min_free_bytes: u64,
+    #[serde(default)]
+    pub trash_days: Option<u32>,
+    #[serde(default = "defaults::ignore")]
+    pub ignore: Vec<String>,
+    #[serde(default)]
     pub require_nfs: bool,
     #[serde(default)]
     pub file_mode: Option<u32>,
@@ -55,6 +65,21 @@ mod defaults {
     }
     pub fn scan() -> u64 {
         60
+    }
+    pub fn reserve() -> u64 {
+        64 * 1024 * 1024
+    }
+    pub fn ignore() -> Vec<String> {
+        [
+            ".nfs*",
+            ".snapshot",
+            "@eaDir",
+            "~$*",
+            ".~lock.*#",
+            ".DS_Store",
+        ]
+        .map(String::from)
+        .into()
     }
     pub fn stage() -> u64 {
         256 * 1024 * 1024 * 1024
@@ -86,6 +111,18 @@ impl Mapping {
         }
         Ok(allowed)
     }
+    pub fn ignored(&self, name: &str) -> bool {
+        self.ignore.iter().any(|pattern| {
+            if let Some((prefix, suffix)) = pattern.split_once('*') {
+                name.len() >= prefix.len() + suffix.len()
+                    && name.starts_with(prefix)
+                    && name.ends_with(suffix)
+            } else {
+                name == pattern
+            }
+        })
+    }
+
     pub fn verify_paths(&self) -> Result<(), String> {
         absolute(&self.root)?;
         absolute(&self.state)?;
@@ -192,6 +229,25 @@ impl Settings {
             {
                 return Err(format!(
                     "{}: expected keep 1–100, scan_seconds 5–86400 and a positive max_staged_bytes",
+                    m.id
+                ));
+            }
+            let max = fsync_proto::filesystem::MAX_SIZE;
+            if m.max_user_staged_bytes
+                .is_some_and(|n| n == 0 || n > m.max_staged_bytes)
+                || m.max_history_bytes.is_some_and(|n| n == 0 || n > max)
+                || m.min_free_bytes > max
+                || m.trash_days.is_some_and(|n| !(1..=36500).contains(&n))
+            {
+                return Err(format!("{}: invalid storage limits or trash_days", m.id));
+            }
+            if m.ignore.len() > 128
+                || m.ignore
+                    .iter()
+                    .any(|s| !valid_name(s) || s == "*" || s.matches('*').count() > 1)
+            {
+                return Err(format!(
+                    "{}: expected up to 128 ignored names with at most one * each",
                     m.id
                 ));
             }

@@ -1,6 +1,7 @@
 //! Opt-in, server-readable spaces backed by ordinary directories.
 //! No dependency on the opaque encrypted object store.
 mod attributes;
+mod capacity;
 mod capture;
 mod catalog;
 mod config;
@@ -178,7 +179,7 @@ fn authorize(access: Access, action: &Action) -> ApiResult<()> {
     use Action::*;
     match action {
         List { .. } | Changes { .. } | Versions { .. } => Ok(()),
-        Purge { .. } | EmptyTrash { .. } if access != Access::Owner => {
+        Usage | Purge { .. } | EmptyTrash { .. } if access != Access::Owner => {
             Err(ApiError::new(ErrorCode::NotAdmin))
         }
         _ if access == Access::Reader => Err(ApiError::new(ErrorCode::NotWriter)),
@@ -195,20 +196,26 @@ impl Catalog {
     fn action(&self, user: &Principal, action: Action) -> Result<Reply> {
         use Action::*;
         Ok(match action {
+            Usage => Reply::Usage {
+                usage: self.usage()?,
+            },
+            Uploads => self.uploads(user)?,
             List {
                 parent,
                 trash,
                 after,
             } => {
-                let skipped = if !trash && after == 0 {
-                    self.scan(parent)?
+                let scan = if !trash && after == 0 {
+                    let result = self.reconcile(parent)?;
+                    self.capture_small(parent)?;
+                    result
                 } else {
                     if !trash {
                         self.directory(parent)?;
                     }
-                    0
+                    (0, vec![])
                 };
-                self.page(parent, trash, after, skipped)?
+                self.page(parent, trash, after, scan)?
             }
             Changes { after } => self.changes(after)?,
             Versions { target } => self.versions(target)?,
@@ -303,7 +310,8 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
             let mut slot = db.lock_owned().await;
             let res = tokio::task::spawn_blocking(move || -> Result<usize> {
                 let db = slot.get()?;
-                db.clean(128)
+                let expired = db.expire_trash(128)?;
+                Ok(db.clean(128)?.max(expired))
             })
             .await;
             match res {

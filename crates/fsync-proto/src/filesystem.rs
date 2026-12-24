@@ -165,11 +165,91 @@ pub struct Read {
     pub length: u32,
 }
 
+/// Storage accounting for the owner. Sizes describe logical bytes. Available
+/// capacity also depends on the mount, snapshots and other applications.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    /// Number of indexed files in the live tree.
+    pub files: u64,
+    /// Bytes of indexed files in the live tree.
+    pub bytes: u64,
+    /// Number of directly deleted items.
+    pub trash_items: u64,
+    /// File bytes held by physical Trash roots, including their children.
+    pub trash_bytes: u64,
+    /// Remove Trash after this many days. None disables automatic purging.
+    pub trash_days: Option<u32>,
+    /// Retained copies, including the current version in full mode.
+    pub history_bytes: u64,
+    /// Configured logical quota for version copies.
+    pub max_history_bytes: Option<u64>,
+    /// Current files awaiting a full-history snapshot.
+    pub pending_files: u64,
+    /// Bytes reserved for unfinished uploads.
+    pub staged_bytes: u64,
+    /// Reservation ceiling shared by the space.
+    pub max_staged_bytes: u64,
+    /// Bytes currently available on the backing filesystem.
+    pub available_bytes: u64,
+    /// Headroom reserved for other users of the filesystem.
+    pub min_free_bytes: u64,
+    /// Private entries awaiting a retry of recovery or cleanup.
+    pub deferred: u64,
+}
+
+/// Unfinished upload owned by the requesting device.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUpload {
+    /// Device-bound handle.
+    pub upload: String,
+    /// Original destination.
+    pub parent: u64,
+    /// Original file name.
+    pub name: String,
+    /// Reserved total bytes.
+    pub size: u64,
+    /// Durably received prefix length.
+    pub offset: u64,
+    /// Reservation expiry as Unix milliseconds.
+    pub expires: i64,
+    /// Conditional replacement, if requested.
+    pub replace: Option<Target>,
+    /// Requested modification time, if supplied.
+    pub modified: Option<i64>,
+}
+
+/// A sample of entries omitted by a directory scan.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Skipped {
+    /// One path component, never the configured host path.
+    pub name: String,
+    /// Why this name was skipped.
+    pub reason: SkipReason,
+}
+
+/// Classification for a skipped entry.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum SkipReason {
+    /// Excluded by the operator's ignore patterns.
+    Ignored,
+    /// Symlink, special file, hard link, nested mount or oversize file.
+    Unsupported,
+    /// Busy, changed during enumeration, or could not be read.
+    Unavailable,
+}
+
 /// Authenticated metadata actions. All node numbers are scoped to the
 /// selected space. A conflict leaves the request unapplied or recoverable.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
+    /// Request storage and retention information. Owner only.
+    Usage,
+    /// List incomplete upload reservations for this device.
+    Uploads,
     /// Read one page ordered by stable node number.
     List {
         /// Folder to scan, ignored for Trash.
@@ -272,6 +352,16 @@ pub enum Action {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Reply {
+    /// Storage statistics visible to the owner.
+    Usage {
+        /// Usage and limits for this space.
+        usage: Usage,
+    },
+    /// Resumable uploads for the calling device.
+    Uploads {
+        /// Active uploads, soonest expiry first.
+        uploads: Vec<PendingUpload>,
+    },
     /// A folder page.
     Page {
         /// Space change cursor.
@@ -282,6 +372,9 @@ pub enum Reply {
         next: Option<u64>,
         /// Entries skipped because they were not safe, ordinary files.
         skipped: u64,
+        /// At most 32 supported names skipped on the first page.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notices: Vec<Skipped>,
     },
     /// A page of invalidations in commit order.
     Changes {

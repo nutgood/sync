@@ -81,6 +81,11 @@ impl Catalog {
 
     pub fn destination(&self, parent: u64, name: &str) -> Result<File> {
         paths::name(name)?;
+        if self.info.ignored(name) {
+            return Err(Fault::Bad(
+                "This name is excluded by the library's ignore rules.",
+            ));
+        }
         let dir = self.directory(parent)?;
         paths::absent(&dir, name)?;
         if self.named(parent, name)?.is_some() {
@@ -211,6 +216,7 @@ impl Catalog {
                 out.sync_all()?;
             } else {
                 let (file, size) = self.retained(e.node, e.version)?;
+                self.require_free(size)?;
                 let out = paths::exclusive(dir, &e.name)?;
                 paths::copy_exact(&file, &out, size)?;
                 super::attributes::inherit(&self.info, &out, dir, None)?;
@@ -313,6 +319,7 @@ impl Catalog {
                 return Ok(());
             }
             let (source, size) = self.retained(e.node, version.unwrap_or(e.version))?;
+            self.require_free(size)?;
             let output = paths::exclusive(&self.dirs.work, &key)?;
             paths::copy_exact(&source, &output, size)?;
             let modified: i64 = self.db.query_row(

@@ -137,7 +137,7 @@ impl Catalog {
         }
         db.execute_batch(
             "CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
-            key TEXT NOT NULL UNIQUE, PRIMARY KEY(node,version)) WITHOUT ROWID;",
+            key TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, PRIMARY KEY(node,version)) WITHOUT ROWID;",
         )?;
         Ok(Self {
             db,
@@ -242,7 +242,13 @@ impl Catalog {
             more: revision < end,
         })
     }
-    pub fn page(&self, parent: u64, trash: bool, after: u64, skipped: u64) -> Result<Reply> {
+    pub fn page(
+        &self,
+        parent: u64,
+        trash: bool,
+        after: u64,
+        (skipped, notices): (u64, Vec<fsync_proto::filesystem::Skipped>),
+    ) -> Result<Reply> {
         if after > MAX_SIZE || parent > MAX_SIZE {
             return Err(Fault::Bad("Invalid folder or cursor."));
         }
@@ -275,6 +281,7 @@ impl Catalog {
             entries,
             next,
             skipped,
+            notices,
         })
     }
     pub fn versions(&self, target: Target) -> Result<Reply> {

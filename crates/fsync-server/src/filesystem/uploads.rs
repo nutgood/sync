@@ -73,7 +73,7 @@ impl Catalog {
         if size > MAX_SIZE {
             return Err(Fault::Bad("File exceeds the maximum supported size."));
         }
-        if let Some(target) = replace {
+        let prior = if let Some(target) = replace {
             let (item, _) = self.live(target)?;
             if item.entry.name != name
                 || item.entry.parent != parent
@@ -81,18 +81,17 @@ impl Catalog {
             {
                 return Err(Fault::Conflict);
             }
+            if item.entry.recoverable {
+                0
+            } else {
+                item.entry.size
+            }
         } else {
             self.destination(parent, &name)?;
-        }
+            0
+        };
         self.expire()?;
-        let (used, count): (u64, u64) = self.db.query_row(
-            "SELECT coalesce(sum(size),0),count(*) FROM uploads WHERE receipt IS NULL",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if count >= 256 || used.saturating_add(size) > self.info.max_staged_bytes {
-            return Err(Fault::Full);
-        }
+        self.reserve_upload(user, size, prior)?;
         let key = self.allocate("work")?;
         let file = paths::exclusive(&self.dirs.work, &key)?;
         file.sync_all()?;
@@ -117,6 +116,30 @@ impl Catalog {
         })
     }
 
+    pub fn uploads(&self, user: &Principal) -> Result<Reply> {
+        use fsync_proto::filesystem::PendingUpload;
+        let mut stmt=self.db.prepare_cached("SELECT handle,parent,name,size,offset,expires,node,revision,modified
+            FROM uploads WHERE principal=? AND receipt IS NULL AND expires>? ORDER BY expires,handle LIMIT 64")?;
+        let uploads = stmt
+            .query_map(params![user.as_slice(), self.clock.now_ms()], |r| {
+                let node: Option<u64> = r.get(6)?;
+                let revision: Option<u64> = r.get(7)?;
+                Ok(PendingUpload {
+                    upload: r.get(0)?,
+                    parent: r.get(1)?,
+                    name: r.get(2)?,
+                    size: r.get(3)?,
+                    offset: r.get(4)?,
+                    expires: r.get(5)?,
+                    replace: node
+                        .zip(revision)
+                        .map(|(node, revision)| Target { node, revision }),
+                    modified: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Reply::Uploads { uploads })
+    }
     pub fn status(&self, user: &Principal, key: String) -> Result<Reply> {
         let upload = self.upload(user, &key)?;
         Ok(Reply::Upload {
@@ -151,6 +174,9 @@ impl Catalog {
                 upload: key,
                 offset: upload.offset,
             });
+        }
+        if self.info.min_free_bytes > 0 {
+            self.require_free(bytes.len() as u64)?;
         }
         file.write_all_at(bytes, offset)?;
         file.sync_data()?;

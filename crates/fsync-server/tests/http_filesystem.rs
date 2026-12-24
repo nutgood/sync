@@ -93,6 +93,24 @@ editors=["{editor}"]
     .await
     .ok()["upload"]
         .clone();
+    for user in [&reader, &editor] {
+        action(&h, user, json!({"op":"usage"}))
+            .await
+            .expect(403, "not_admin");
+    }
+    action(&h, &reader, json!({"op":"uploads"}))
+        .await
+        .expect(403, "not_writer");
+    let u = action(&h, &owner, json!({"op":"usage"})).await.ok()["usage"].clone();
+    assert_eq!(u["stagedBytes"], bytes.len());
+    assert!(u.get("root").is_none());
+    assert_eq!(
+        action(&h, &owner, json!({"op":"uploads"})).await.ok()["uploads"],
+        json!([])
+    );
+    let active = action(&h, &editor, json!({"op":"uploads"})).await.ok()["uploads"].clone();
+    assert_eq!(active[0]["name"], "story");
+    assert_eq!(active[0]["upload"], upload);
     let url = format!("{SPACE}/uploads/{}/0", upload.as_str().unwrap());
     let part = |s| {
         h.sreq(
@@ -111,6 +129,14 @@ editors=["{editor}"]
         .await
         .ok()["entry"]
         .clone();
+    let u = action(&h, &owner, json!({"op":"usage"})).await.ok()["usage"].clone();
+    assert_eq!(u["stagedBytes"], 0);
+    assert_eq!(u["historyBytes"], bytes.len());
+    assert_eq!(u["bytes"], bytes.len());
+    assert_eq!(
+        action(&h, &editor, json!({"op":"uploads"})).await.ok()["uploads"],
+        json!([])
+    );
     let target = json!({"node":entry["node"],"revision":entry["revision"]});
     assert_eq!(fs::read(dir.join("media/story")).unwrap(), bytes);
     let url = format!("{SPACE}/read");

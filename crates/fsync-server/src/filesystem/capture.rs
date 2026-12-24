@@ -53,6 +53,7 @@ impl Catalog {
     }
 
     pub fn backup(&self, source: &File, stamp: &Stamp) -> Result<String> {
+        self.reserve_copy(stamp.size)?;
         let key = self.allocate("object")?;
         paths::snapshot(&self.dirs.objects, &key, source, stamp)?;
         Ok(key)
@@ -88,13 +89,14 @@ impl Catalog {
         if active {
             return Ok(None);
         }
+        self.reserve_copy(e.size)?;
         let dir = self.directory(e.parent)?;
         let file = paths::regular(&dir, &e.name, &item.stamp)?;
         let objects = self.dirs.objects.try_clone()?;
         let key = self.allocate("object")?;
         self.db.execute(
-            "INSERT INTO capturing VALUES(?,?,?)",
-            params![node, e.version, key],
+            "INSERT INTO capturing VALUES(?,?,?,?)",
+            params![node, e.version, key, e.size],
         )?;
         Ok(Some(Capture {
             file,

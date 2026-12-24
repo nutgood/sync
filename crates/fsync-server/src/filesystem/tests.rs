@@ -195,7 +195,7 @@ fn managed_import_stores_no_private_copies_and_pages_by_id() {
         entries,
         next: Some(next),
         ..
-    } = db.page(0, false, 0, 0).unwrap()
+    } = db.page(0, false, 0, (0, vec![])).unwrap()
     else {
         panic!()
     };
@@ -204,7 +204,7 @@ fn managed_import_stores_no_private_copies_and_pages_by_id() {
         entries,
         next: None,
         ..
-    } = db.page(0, false, next, 0).unwrap()
+    } = db.page(0, false, next, (0, vec![])).unwrap()
     else {
         panic!()
     };
@@ -212,7 +212,7 @@ fn managed_import_stores_no_private_copies_and_pages_by_id() {
     assert_eq!(fs::read_dir(d.join("state/objects")).unwrap().count(), 0);
     fs::remove_file(d.join("photos/image 0")).unwrap();
     db.scan(0).unwrap();
-    let Reply::Page { entries, .. } = db.page(0, true, 0, 0).unwrap() else {
+    let Reply::Page { entries, .. } = db.page(0, true, 0, (0, vec![])).unwrap() else {
         panic!()
     };
     assert_eq!(entries.len(), 1);
@@ -357,7 +357,7 @@ fn interrupted_moves_are_resolved_after_restart() {
         let current = db.named(0, "a").unwrap().unwrap();
         assert_eq!(content(&db, &current.entry), expected);
         if step == "raced" {
-            let Reply::Page { entries, .. } = db.page(0, true, 0, 0).unwrap() else {
+            let Reply::Page { entries, .. } = db.page(0, true, 0, (0, vec![])).unwrap() else {
                 panic!()
             };
             assert_eq!(content(&db, &entries[0]), "old");
@@ -532,7 +532,7 @@ fn changes_to_permissions_do_not_evict_content_and_hard_links_do_not_trash_files
     fs::hard_link(&path, &link).unwrap();
     assert_eq!(db.scan(0).unwrap(), 1);
     assert!(db.item(first.node).unwrap().entry.deleted.is_none());
-    let Reply::Page { entries, .. } = db.page(0, false, 0, 0).unwrap() else {
+    let Reply::Page { entries, .. } = db.page(0, false, 0, (0, vec![])).unwrap() else {
         panic!()
     };
     assert!(entries.is_empty());
@@ -732,7 +732,7 @@ fn shared_posix_default_acl_survives_staging_and_replacement_when_supported() {
 }
 
 fn trash_files(db: &Catalog) -> Vec<String> {
-    let Reply::Page { entries, .. } = db.page(0, true, 0, 0).unwrap() else {
+    let Reply::Page { entries, .. } = db.page(0, true, 0, (0, vec![])).unwrap() else {
         panic!()
     };
     let mut contents: Vec<_> = entries
@@ -1060,4 +1060,203 @@ fn managed_trash_never_copies_the_data_to_move_or_restore_it() {
         ino
     );
     assert_eq!(fs::read_dir(d.join("state/objects")).unwrap().count(), 0);
+}
+
+#[test]
+fn account_budgets_device_resumption_and_free_space_reserve() {
+    use fsync_proto::filesystem::MAX_SIZE;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(1);
+    let cfg = format!("{cfg}max_staged_bytes=30\nmax_user_staged_bytes=20\n");
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let mut other_device = [1; 48];
+    other_device[35] = 2;
+    let key = start(&db, "user-one", 16, None);
+    db.part(&[1; 48], key.clone(), 0, b"partial").unwrap();
+    let Reply::Uploads { uploads } = db.uploads(&[1; 48]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(uploads[0].offset, 7);
+    assert_eq!(uploads[0].upload, key);
+    assert!(
+        matches!(db.uploads(&other_device).unwrap(),Reply::Uploads{uploads} if uploads.is_empty())
+    );
+    let begin = |user: &[u8; 48], size| db.begin(user, 0, "another".into(), size, None, None);
+    assert!(matches!(begin(&other_device, 5), Err(Fault::Full)));
+    begin(&[2; 48], 14).unwrap();
+    assert!(matches!(begin(&[3; 48], 1), Err(Fault::Full)));
+    assert_eq!(db.usage().unwrap().staged_bytes, 30);
+    db.cancel(&[1; 48], &key).unwrap();
+    assert_eq!(db.usage().unwrap().staged_bytes, 14);
+    drop(db);
+    let cfg = format!("{cfg}min_free_bytes={MAX_SIZE}");
+    let db = open(d, &cfg, clock).unwrap();
+    assert!(matches!(
+        db.begin(&[1; 48], 0, "test".into(), 1, None, None),
+        Err(Fault::Full)
+    ));
+    fs::write(d.join("photos/sample"), "in place").unwrap();
+    db.scan(0).unwrap();
+    let u = db.usage().unwrap();
+    assert_eq!(
+        (u.files, u.bytes, u.history_bytes, u.pending_files),
+        (1, 8, 0, 1)
+    );
+}
+
+#[test]
+fn history_quota_accounts_for_pending_copies_and_releases_after_purge() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let cfg = format!("{cfg}max_history_bytes=10\n");
+    let db = open(d, &cfg, ManualClock::new(11)).unwrap();
+    for name in ["one", "two"] {
+        fs::write(d.join("photos").join(name), "sample").unwrap();
+    }
+    db.reconcile(0).unwrap();
+    let one = db.named(0, "one").unwrap().unwrap().entry;
+    let two = db.named(0, "two").unwrap().unwrap().entry;
+    let first = db.prepare_capture(one.node).unwrap().unwrap();
+    assert!(matches!(db.prepare_capture(two.node), Err(Fault::Full)));
+    let result = first.copy();
+    first.finish(&db, result).unwrap();
+    db.scan(0).unwrap();
+    assert_eq!(db.usage().unwrap().pending_files, 1);
+    let gone = db.delete(one.target()).unwrap();
+    let u = db.usage().unwrap();
+    assert_eq!(
+        (
+            u.files,
+            u.bytes,
+            u.trash_items,
+            u.trash_bytes,
+            u.history_bytes
+        ),
+        (1, 6, 1, 6, 6)
+    );
+    assert!(matches!(
+        db.begin(&[1; 48], 0, "new".into(), 5, None, None),
+        Err(Fault::Full)
+    ));
+    db.purge(Some(gone.target()), None).unwrap();
+    assert_eq!(db.usage().unwrap().history_bytes, 0);
+    db.scan(0).unwrap();
+    assert_eq!(db.usage().unwrap().pending_files, 0);
+    assert_eq!(db.usage().unwrap().history_bytes, 6);
+}
+
+#[test]
+fn expiry_is_opt_in_and_independent_for_nested_deletions() {
+    use crate::clock::DAY;
+    for enabled in [false, true] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let clock = ManualClock::new(0);
+        let cfg = if enabled {
+            format!("{cfg}trash_days=2")
+        } else {
+            cfg
+        };
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        let dir = db.mkdir(0, "d".into()).unwrap();
+        for name in ["a", "b"] {
+            fs::write(d.join("photos/d").join(name), "1234").unwrap();
+        }
+        db.scan(dir.node).unwrap();
+        let file = db.named(dir.node, "a").unwrap().unwrap().entry;
+        db.delete(file.target()).unwrap();
+        clock.set(DAY);
+        db.delete(dir.target()).unwrap();
+        let usage = db.usage().unwrap();
+        assert_eq!(
+            (
+                usage.trash_items,
+                usage.trash_bytes,
+                usage.files,
+                usage.history_bytes
+            ),
+            (2, 8, 0, 8)
+        );
+        clock.set(2 * DAY - 1);
+        assert_eq!(db.expire_trash(10).unwrap(), 0);
+        clock.set(2 * DAY);
+        assert_eq!(db.expire_trash(10).unwrap(), usize::from(enabled));
+        if enabled {
+            let u = db.usage().unwrap();
+            assert_eq!((u.trash_bytes, u.history_bytes, u.trash_items), (4, 4, 1));
+        }
+        clock.set(1000 * DAY);
+        assert_eq!(db.expire_trash(10).unwrap(), usize::from(enabled));
+        db.clean(128).unwrap();
+        assert_eq!(db.usage().unwrap().trash_items, if enabled { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn exclusions_are_visible_but_never_moved_or_overwritten() {
+    use fsync_proto::filesystem::{Action, SkipReason};
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(1)).unwrap();
+    let folder = db.mkdir(0, "test".into()).unwrap();
+    let dir = d.join("photos/test");
+    for name in [
+        ".DS_Store",
+        ".nfs0123",
+        "~$book.xlsx",
+        ".~lock.budget.ods#",
+        "book.xlsx",
+    ] {
+        fs::write(dir.join(name), "item").unwrap();
+    }
+    symlink("book.xlsx", dir.join("alias")).unwrap();
+    let Reply::Page {
+        skipped,
+        notices,
+        entries,
+        ..
+    } = db
+        .action(
+            &[1; 48],
+            Action::List {
+                parent: folder.node,
+                trash: false,
+                after: 0,
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(skipped, 5);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.reason == SkipReason::Ignored)
+            .count(),
+        4
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.name == "alias" && n.reason == SkipReason::Unsupported)
+    );
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(db.delete(folder.target()), Err(Fault::Bad(_))));
+    assert!(matches!(db.mkdir(0, "@eaDir".into()), Err(Fault::Bad(_))));
+    assert_eq!(fs::read(dir.join(".DS_Store")).unwrap(), b"item");
+    for rule in [
+        "ignore=['*']",
+        "ignore=['**temp']",
+        "max_history_bytes=0",
+        "max_user_staged_bytes=0",
+        "trash_days=0",
+    ] {
+        fs::write(d.join("spaces.toml"), format!("{cfg}{rule}")).unwrap();
+        assert!(
+            Settings::load(&d.join("spaces.toml"), &d.join("data")).is_err(),
+            "{rule}"
+        );
+    }
 }
