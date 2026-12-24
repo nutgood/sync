@@ -235,6 +235,11 @@ esac
 
 check_rust
 case "${1:-}" in
+    build-web)
+        [[ $# == 1 ]] || die 'Usage: drive.sh build-web'
+        build_web
+        exit 0
+        ;;
     bundle)
         [[ $# == 1 ]] || die 'Usage: drive.sh bundle'
         build_bundle

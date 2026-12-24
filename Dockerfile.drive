@@ -12,11 +12,20 @@ COPY crates crates
 COPY drive drive
 ARG CARGO_BUILD_JOBS
 
-FROM source AS build
+FROM source AS assets
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     --mount=type=cache,target=/root/.npm \
-    ./drive.sh bundle && cp target/drive-bundle/drive /src/drive-bin
+    ./drive.sh build-web
+
+# Portable exports keep the default Cargo features. Only server images
+# include the native FoundationDB driver.
+FROM assets AS build
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    DRIVE_EMBED_WEB=/src/drive/dist cargo rustc --locked --release \
+      -p drive --bin drive -- -C strip=symbols \
+    && cp target/release/drive /src/drive-bin
 
 # Export this stage with --target binary --output type=local,dest=... .
 FROM scratch AS binary
@@ -65,17 +74,34 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM arm64-binary AS arm64-sync-binaries
 COPY --from=arm64-clients --chmod=0755 /src/fsync /src/fsync-service /
 
+FROM rust:1.100-bookworm AS fdb-client
+ARG TARGETARCH
+COPY deploy/images/fdb-client.sh /install.sh
+RUN sh /install.sh "$TARGETARCH" /client
+
+FROM source AS native
+COPY --from=fdb-client /client/libfdb_c.so /usr/lib/libfdb_c.so
+ENV FDB_CLIENT_LIB_PATH=/usr/lib
+
+FROM native AS combined-build
+COPY --from=assets /src/drive/dist /src/drive/dist
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    DRIVE_EMBED_WEB=/src/drive/dist cargo rustc --locked --release \
+      -p drive --bin drive --features foundationdb -- -C strip=symbols \
+    && cp target/release/drive /src/drive-bin
+
 # The API image has only the operator UI. No browser SDK, WASM or Drive assets.
-FROM source AS api-build
+FROM native AS api-build
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     --mount=type=cache,target=/root/.npm \
-    cargo rustc --locked --release -p drive --bin drive -- -C strip=symbols \
+    cargo rustc --locked --release -p drive --bin drive --features foundationdb -- -C strip=symbols \
     && cp target/release/drive /src/sync-api \
     && cd drive && npm ci --include=dev --no-audit --no-fund && npm run build:admin
 
 # The static app has no API binary, database driver, secrets or operator UI.
-FROM build AS web-build
+FROM assets AS web-build
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo rustc --locked --release -p drive-web --bin drive-web -- -C strip=symbols \
@@ -96,10 +122,12 @@ CMD ["--listen", "0.0.0.0:8081", "--web", "/app/public"]
 
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 10001 -g 10001 /app/drive-data /run/sync/admin \
     && install -d -m 0711 -o 10001 -g 10001 /run/sync/app /run/sync/postgres
+COPY --from=fdb-client /client/libfdb_c.so /usr/lib/libfdb_c.so
+COPY --from=fdb-client /client/LICENSE /usr/share/doc/foundationdb/LICENSE
 COPY LICENSE.md /app/LICENSE.md
 USER 10001:10001
 EXPOSE 8080
@@ -114,5 +142,5 @@ ENV FSYNC_API_ONLY=true FSYNC_WEB_DIR=/app/admin FSYNC_PUBLIC_URL=http://127.0.0
 
 # Default for Compose and existing installations.
 FROM runtime AS combined
-COPY --from=binary /drive /usr/local/bin/drive
+COPY --from=combined-build --chmod=0755 /src/drive-bin /usr/local/bin/drive
 ENV DRIVE_PUBLIC_URL=http://127.0.0.1:8080

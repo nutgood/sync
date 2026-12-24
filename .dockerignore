@@ -3,6 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !drive.sh
+!deploy/images/fdb-client.sh
 !crates/**
 crates/**/target/
 crates/**/drive-data/
