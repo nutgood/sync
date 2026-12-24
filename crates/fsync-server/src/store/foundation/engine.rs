@@ -158,8 +158,8 @@ impl FoundationStore {
             return Err(e);
         }
         result?;
-        if write {
-            tx.parts.finish(self, &tx.raw)?;
+        if let Some(plan) = tx.plan {
+            tx.parts.finish(self, &tx.raw, plan)?;
             self.recheck(&admission)?;
             commit(tx.raw)?;
             if let Some(a) = admission {
@@ -208,7 +208,14 @@ impl MetaStore for FoundationStore {
     }
 
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
-        retry(|| self.write_attempt(&mut WriteRetry::default(), f))
+        let mut staged = HashMap::new();
+        retry(|| {
+            let mut plan = WriteRetry::default();
+            std::mem::swap(&mut plan.staged, &mut staged);
+            let result = self.write_attempt(&mut plan, f);
+            staged = plan.staged;
+            result
+        })
     }
 
     fn write_attempt(&self, plan: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {

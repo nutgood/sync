@@ -3,7 +3,7 @@ use crate::ratelimit::{Budget, Rate};
 use crate::store::{MetaStore, Signal, WriteRetry};
 use membership::Admission;
 
-fn open() -> Result<FoundationStore> {
+pub(super) fn open() -> Result<FoundationStore> {
     FoundationStore::open(&FoundationConfig {
         cluster_file: Some(
             std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE")

@@ -32,7 +32,7 @@ pub(super) fn length(value: &[u8]) -> Result<usize> {
         Some((&INLINE, rest)) => Ok(rest.len()),
         Some((&EXTERNAL, rest)) if rest.len() == 20 => {
             let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-            (PART..=MAX_VALUE_BYTES)
+            (1..=MAX_VALUE_BYTES)
                 .contains(&len)
                 .then_some(len)
                 .ok_or_else(corrupt)
@@ -48,31 +48,115 @@ fn owner(mut key: Vec<u8>) -> Vec<u8> {
     key
 }
 
+// Inline bytes for nontrivial values are budgeted across the entire
+// transaction. A valid KeyringAppend may contain 4,096 entries or 256
+// log batches, individually small but well above the native write limit.
+const INLINE_BUDGET: usize = 1_500_000;
+const TINY: usize = 512;
+const STAGE_BYTES: usize = PART * GROUP;
+
+struct Blob {
+    generation: Id,
+    bytes: Vec<u8>,
+    digest: blake3::Hash,
+    ticket: Option<i64>,
+}
+
 #[derive(Default)]
 pub(super) struct Pending {
-    blobs: HashMap<Vec<u8>, (Id, Vec<u8>)>,
+    inline: usize,
+    loaded_bytes: usize,
+    loaded: HashMap<Id, Vec<u8>>,
+    blobs: HashMap<Vec<u8>, Blob>,
     points: HashSet<Vec<u8>>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Pending {
-    pub(super) fn encode(&mut self, key: &[u8], bytes: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn encode(
+        &mut self,
+        key: &[u8],
+        bytes: &[u8],
+        plan: &WriteRetry,
+    ) -> Result<Vec<u8>> {
         if bytes.len() > MAX_VALUE_BYTES {
-            return Err(invalid("metadata value exceeds 40 MiB"));
+            return Err(StoreError::TooLarge);
         }
-        if bytes.len() < PART {
+        if bytes.len() < PART
+            && (bytes.len() <= TINY || self.inline.saturating_add(bytes.len()) <= INLINE_BUDGET)
+        {
+            self.inline = self.inline.saturating_add(bytes.len());
             return Ok([&[INLINE], bytes].concat());
         }
-        let generation =
-            crate::ids::random_bytes::<16>().map_err(|_| invalid("generation unavailable"))?;
-        self.blobs
-            .insert(key.to_vec(), (generation, bytes.to_vec()));
+        let digest = blake3::Hasher::new()
+            .update(&(key.len() as u32).to_be_bytes())
+            .update(key)
+            .update(bytes)
+            .finalize();
+        // Include the logical key in the digest. Two equal values at
+        // different keys must always have independent lifetimes.
+        let (generation, ticket) = match plan.staged.get(&digest) {
+            Some(&(generation, version)) => (generation, Some(version)),
+            None => (
+                crate::ids::random_bytes::<16>().map_err(|_| invalid("generation unavailable"))?,
+                None,
+            ),
+        };
+        self.blobs.insert(
+            key.to_vec(),
+            Blob {
+                generation,
+                bytes: bytes.to_vec(),
+                digest,
+                ticket,
+            },
+        );
         Ok([
             &[EXTERNAL][..],
             &(bytes.len() as u32).to_be_bytes(),
             &generation,
         ]
         .concat())
+    }
+    // Bounded fan-out for pages of sub-PART external entries. Avoid a
+    // separate database round trip per entry. Never fetch an entire large
+    // body merely because its index was prefetched.
+    pub(super) fn prefetch<'a>(
+        &mut self,
+        store: &FoundationStore,
+        tx: &Transaction,
+        heads: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Result<()> {
+        let mut pending = Vec::new();
+        for (key, head) in heads {
+            if head.first() != Some(&EXTERNAL) || self.blobs.contains_key(key) {
+                continue;
+            }
+            let n = length(head)?;
+            if n > PART || self.loaded_bytes + n > MAX_VALUE_BYTES {
+                continue;
+            }
+            let generation = *id(&head[5..])?;
+            if self.loaded.contains_key(&generation) {
+                continue;
+            }
+            self.loaded_bytes += n;
+            pending.push((generation, n));
+        }
+        for group in pending.chunks(128) {
+            let reads = group
+                .iter()
+                .map(|(generation, _)| tx.get(&store.part(generation, 0), false))
+                .collect::<Vec<_>>();
+            for (&(generation, size), read) in group.iter().zip(reads) {
+                let bytes = block_on(read).map_err(classify)?.ok_or_else(corrupt)?;
+                if bytes.len() != size {
+                    return Err(corrupt());
+                }
+                self.loaded.insert(generation, bytes.to_vec());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn decode(
@@ -87,28 +171,39 @@ impl Pending {
             return Ok(head[1..].to_vec());
         }
         let generation = id(&head[5..])?;
-        if let Some((current, body)) = self.blobs.get(key) {
+        if let Some(Blob {
+            generation: current,
+            bytes: body,
+            ..
+        }) = self.blobs.get(key)
+        {
             if current != generation || body.len() != size {
                 return Err(corrupt());
             }
             return Ok(body.clone());
         }
-        let prefix = store.key(BODY, generation);
-        let (lo, hi) = prefix_range(&prefix);
-        let mut data = Vec::with_capacity(size);
-        walk(tx, lo, hi, size.div_ceil(PART) + 1, false, |key, bytes| {
-            let i = (data.len() / PART) as u16;
-            if key[prefix.len()..] != i.to_be_bytes()
-                || bytes.len() != PART.min(size - data.len())
-                || bytes.is_empty()
-            {
+        if let Some(bytes) = self.loaded.get(generation) {
+            if bytes.len() != size {
                 return Err(corrupt());
             }
-            data.extend_from_slice(bytes);
-            Ok(true)
-        })?;
-        if data.len() != size {
-            return Err(corrupt());
+            return Ok(bytes.clone());
+        }
+        // The immutable head specifies the exact number of body keys.
+        // Read a wave of known keys at once instead of paging sequentially
+        // through a range in iterator mode.
+        let mut data = Vec::with_capacity(size);
+        let count = size.div_ceil(PART);
+        for start in (0..count).step_by(GROUP) {
+            let reads = (start..count.min(start + GROUP))
+                .map(|i| tx.get(&store.part(generation, i), false))
+                .collect::<Vec<_>>();
+            for read in reads {
+                let bytes = block_on(read).map_err(classify)?.ok_or_else(corrupt)?;
+                if bytes.len() != PART.min(size - data.len()) {
+                    return Err(corrupt());
+                }
+                data.extend_from_slice(&bytes);
+            }
         }
         Ok(data)
     }
@@ -127,7 +222,12 @@ impl Pending {
         self.ranges.push((lo.to_vec(), hi.to_vec()));
     }
 
-    pub(super) fn finish(self, store: &FoundationStore, tx: &Transaction) -> Result<()> {
+    pub(super) fn finish(
+        self,
+        store: &FoundationStore,
+        tx: &Transaction,
+        plan: &mut WriteRetry,
+    ) -> Result<()> {
         if self.blobs.is_empty() && self.points.is_empty() && self.ranges.is_empty() {
             return Ok(());
         }
@@ -181,26 +281,62 @@ impl Pending {
         if self.blobs.is_empty() {
             return Ok(());
         }
-        let mut budget = 8_000_000usize
-            .saturating_sub(block_on(tx.get_approximate_size()).map_err(classify)? as usize);
-        for (key, (generation, bytes)) in self.blobs {
+        // Account for all reverse-index and ticket mutations before using
+        // remaining headroom for bodies in the same native transaction.
+        for (key, blob) in &self.blobs {
             if active.insert(key[ROOT_LEN]) {
                 tx.set(&store.key(SPILLS, &[key[ROOT_LEN]]), &[]);
             }
-            tx.set(&owner(key), &generation);
-            let size = bytes.len() + bytes.len().div_ceil(PART) * 128;
+            tx.set(&owner(key.clone()), &blob.generation);
+        }
+        let mut budget = 8_000_000usize
+            .saturating_sub(block_on(tx.get_approximate_size()).map_err(classify)? as usize)
+            .saturating_sub(self.blobs.len() * 256);
+        let mut stage = Vec::new();
+        let mut existing = Vec::new();
+        for blob in self.blobs.into_values() {
+            if let Some(version) = blob.ticket {
+                existing.push((blob.digest, store.ticket(version, &blob.generation)));
+                continue;
+            }
+            let size = blob.bytes.len() + blob.bytes.len().div_ceil(PART) * 128;
             if size <= budget {
-                store.parts(tx, &generation, 0, &bytes);
+                store.parts(tx, &blob.generation, 0, &blob.bytes);
                 budget -= size;
             } else {
-                store.stage(tx, &generation, &bytes)?;
+                stage.push(blob);
             }
         }
-        Ok(())
+        // An expired generation must never be published. Reading its
+        // ticket also conflicts with reclamation after this read version.
+        let mut expired = false;
+        for group in existing.chunks(512) {
+            let reads = group
+                .iter()
+                .map(|(_, k)| tx.get(k, false))
+                .collect::<Vec<_>>();
+            for ((digest, k), read) in group.iter().zip(reads) {
+                if block_on(read).map_err(classify)?.is_some() {
+                    tx.clear(k);
+                } else {
+                    plan.staged.remove(digest);
+                    expired = true;
+                }
+            }
+        }
+        if expired {
+            return Err(StoreError::Conflict);
+        }
+        store.stage_all(tx, &stage, plan)
     }
 }
 
 impl FoundationStore {
+    fn part(&self, generation: &Id, index: usize) -> Vec<u8> {
+        let mut key = self.key(BODY, generation);
+        key.extend_from_slice(&(index as u16).to_be_bytes());
+        key
+    }
     fn parts(&self, tx: &Transaction, generation: &Id, start: usize, data: &[u8]) {
         let mut key = self.key(BODY, generation);
         for (i, part) in data.chunks(PART).enumerate() {
@@ -215,16 +351,75 @@ impl FoundationStore {
         tx.clear_range(&lo, &hi);
     }
 
-    // The large body cannot fit in one native transaction. It is invisible
-    // until the original transaction publishes its head AND clears the
-    // orphan ticket. The parent reads a guard inside the generation prefix,
-    // never written by staging. A concurrent reaper clearing that prefix
-    // conflicts with publication. Neither time nor a cleanup delay is a lock.
+    fn ticket(&self, version: i64, generation: &Id) -> Vec<u8> {
+        self.key(ORPHAN, &[&version.to_be_bytes()[..], generation].concat())
+    }
+
+    // Each staged body is invisible until the original transaction publishes
+    // the head and clears its ticket. Protect the empty generation prefix
+    // key from a concurrent reaper's range clear. Staging only writes keys
+    // strictly below that prefix, so it cannot conflict with the parent.
+    fn protect(&self, parent: &Transaction, generation: &Id) -> Result<()> {
+        let key = self.key(BODY, generation);
+        let mut end = key.clone();
+        end.push(0);
+        parent
+            .add_conflict_range(&key, &end, foundationdb::options::ConflictRangeType::Read)
+            .map_err(classify)
+    }
+
+    fn stage_all(
+        &self,
+        parent: &Transaction,
+        mut blobs: &[Blob],
+        plan: &mut WriteRetry,
+    ) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let version = block_on(parent.get_read_version()).map_err(classify)?;
+        while let Some(first) = blobs.first() {
+            let count = if first.bytes.len() > STAGE_BYTES {
+                self.stage(parent, &first.generation, &first.bytes)?;
+                1
+            } else {
+                // Pack multiple values in one transport transaction. The
+                // 512-row cap also bounds the number of ticket mutations.
+                let mut left = STAGE_BYTES;
+                let mut n = 0;
+                for b in blobs.iter().take(512) {
+                    if b.bytes.len() > left {
+                        break;
+                    }
+                    self.protect(parent, &b.generation)?;
+                    left -= b.bytes.len();
+                    n += 1;
+                }
+                self.retry(|tx| {
+                    for b in &blobs[..n] {
+                        tx.set(&self.ticket(version, &b.generation), &[]);
+                        self.parts(tx, &b.generation, 0, &b.bytes);
+                    }
+                    Ok(())
+                })?;
+                for b in &blobs[..n] {
+                    parent.clear(&self.ticket(version, &b.generation));
+                }
+                n
+            };
+            for b in &blobs[..count] {
+                plan.staged.insert(b.digest, (b.generation, version));
+            }
+            blobs = &blobs[count..];
+        }
+        Ok(())
+    }
+
     fn stage(&self, parent: &Transaction, generation: &Id, data: &[u8]) -> Result<()> {
         let version = block_on(parent.get_read_version()).map_err(classify)?;
-        let ticket = self.key(ORPHAN, &[&version.to_be_bytes()[..], generation].concat());
-        get(parent, &self.key(BODY, generation))?;
-        for (i, group) in data.chunks(PART * GROUP).enumerate() {
+        let ticket = self.ticket(version, generation);
+        self.protect(parent, generation)?;
+        for (i, group) in data.chunks(STAGE_BYTES).enumerate() {
             self.retry(|tx| {
                 if i == 0 {
                     tx.set(&ticket, &[]);
@@ -303,5 +498,53 @@ mod tests {
         assert_eq!(store.retry(|tx| store.reap_parts(tx, i64::MAX))?, 0);
         assert_eq!(bodies()?, 2);
         Ok(())
+    }
+    #[test]
+    #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+    fn retry_reuses_only_live_tickets_for_the_same_key_and_bytes() -> Result<()> {
+        let store = super::super::tests::open()?;
+        let data = vec![4u8; 9 * 1024 * 1024];
+        let mut plan = WriteRetry::default();
+        let change = store.key(Table::Host.id(), b"interference");
+        let attempt = |plan: &mut WriteRetry, conflict: bool| {
+            store.write_attempt(plan, &mut |tx| {
+                tx.get(Table::Host, b"interference")?;
+                tx.put(Table::Log, b"value", &data)?;
+                if conflict {
+                    store.retry(|other| {
+                        other.set(&change, &[INLINE]);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+        };
+        assert!(matches!(
+            attempt(&mut plan, true),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(plan.staged.len(), 1);
+        let first = plan.staged.clone();
+        assert!(matches!(
+            attempt(&mut plan, true),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(first, plan.staged);
+        assert_eq!(store.retry(|tx| store.reap_parts(tx, i64::MAX))?, 1);
+        assert!(matches!(
+            attempt(&mut plan, false),
+            Err(StoreError::Conflict)
+        ));
+        assert!(plan.staged.is_empty());
+        attempt(&mut plan, false)?;
+        assert_ne!(first, plan.staged);
+        assert_eq!(store.retry(|tx| store.reap_parts(tx, i64::MAX))?, 0);
+        store.read(&mut |tx| {
+            assert_eq!(
+                tx.get(Table::Log, b"value")?.as_deref(),
+                Some(data.as_slice())
+            );
+            Ok(())
+        })
     }
 }

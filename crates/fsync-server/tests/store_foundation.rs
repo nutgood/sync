@@ -290,3 +290,64 @@ fn grouped_writes_conflict_with_point_readers_but_leave_other_spaces_independent
         tx.put(MAP, &key(7, 20), b"successful")
     })
 }
+
+/// Request envelopes can hold many individually small log or keyring rows.
+/// Exercise blind overwrites, scans, a capped page, prefetch and cleanup.
+#[test]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+fn aggregate_payloads_fit_one_logical_commit() -> Result<(), StoreError> {
+    for (count, size) in [(256u32, 80_000usize), (4096, 8_000)] {
+        let cfg = config();
+        let db = FoundationStore::open(&cfg)?;
+        let key = |i: u32| [&[33u8; 32][..], &i.to_be_bytes()].concat();
+        let body = |i: u32, pass: u8| vec![(i % 251) as u8 ^ pass; size];
+        for pass in [0, 1] {
+            let started = std::time::Instant::now();
+            db.write(&mut |tx| {
+                for i in 0..count {
+                    tx.put(MAP, &key(i), &body(i, pass))?;
+                }
+                assert_eq!(tx.get(MAP, &key(count - 1))?, Some(body(count - 1, pass)));
+                Ok(())
+            })?;
+            let elapsed = started.elapsed();
+            let peer = FoundationStore::open(&cfg)?;
+            let reading = std::time::Instant::now();
+            peer.read(&mut |tx| {
+                let page = tx.scan_capped(
+                    MAP,
+                    KeyRange::all(),
+                    count as usize,
+                    Dir::Desc,
+                    size * 2 + 1,
+                )?;
+                assert_eq!(page.len(), 2);
+                assert_eq!(page[0].1, body(count - 1, pass));
+                let page = tx.scan(MAP, KeyRange::all(), count as usize, Dir::Asc)?;
+                assert_eq!(page.len(), count as usize);
+                for (i, (k, v)) in (0..count).zip(page) {
+                    assert_eq!(k, key(i));
+                    assert_eq!(v, body(i, pass));
+                }
+                Ok(())
+            })?;
+            println!(
+                "{count} x {size}, pass {pass}, commit {elapsed:?}, read {:?}",
+                reading.elapsed()
+            );
+            peer.read(&mut |tx| {
+                tx.prefetch(&mut (0..count).map(|i| (MAP, key(i))))?;
+                for i in 0..count {
+                    assert_eq!(tx.get(MAP, &key(i))?, Some(body(i, pass)));
+                }
+                Ok(())
+            })?;
+        }
+        db.write(&mut |tx| tx.delete_range(MAP, KeyRange::all()))?;
+        db.read(&mut |tx| {
+            assert!(tx.scan(MAP, KeyRange::all(), 1, Dir::Asc)?.is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

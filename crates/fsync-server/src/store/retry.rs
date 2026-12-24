@@ -29,6 +29,10 @@ const LOCK_BUDGET: Duration = Duration::from_secs(4);
 /// Database transactions still enforce all cross-replica invariants.
 #[derive(Default)]
 pub struct WriteRetry {
+    // A successful staging transaction can outlive a rejected publication.
+    // Only the original request can reuse it, with a fresh ticket check.
+    #[cfg(feature = "foundationdb")]
+    pub(super) staged: std::collections::HashMap<blake3::Hash, ([u8; 16], i64)>,
     pub(super) needed: BTreeMap<i64, bool>,
     local: Option<Queue>,
     pub(super) local_wait: Duration,

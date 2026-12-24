@@ -81,6 +81,13 @@ impl Tx<'_> {
                 let v = block_on(read).map_err(classify)?;
                 self.cache.insert(k.clone(), v.map(|v| v.to_vec()));
             }
+            self.parts.prefetch(
+                self.store,
+                &self.raw,
+                pending
+                    .iter()
+                    .filter_map(|k| self.cache.get(k)?.as_deref().map(|v| (k.as_slice(), v))),
+            )?;
         }
         Ok(())
     }
@@ -117,7 +124,7 @@ impl Tx<'_> {
     }
 
     fn page(
-        &self,
+        &mut self,
         table: Table,
         r: KeyRange<'_>,
         limit: usize,
@@ -135,13 +142,23 @@ impl Tx<'_> {
                 return Ok(false);
             }
             left = left.saturating_sub(size);
-            out.push((
-                k[TABLE_START..].to_vec(),
-                self.parts.decode(self.store, &self.raw, k, head)?,
-            ));
+            out.push((k.to_vec(), head.to_vec()));
             Ok(true)
         })?;
-        Ok(out)
+        self.parts.prefetch(
+            self.store,
+            &self.raw,
+            out.iter()
+                .map(|(key, head)| (key.as_slice(), head.as_slice())),
+        )?;
+        out.into_iter()
+            .map(|(key, head)| {
+                Ok((
+                    key[TABLE_START..].to_vec(),
+                    self.parts.decode(self.store, &self.raw, &key, &head)?,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -263,7 +280,9 @@ impl WriteTx for Tx<'_> {
             require_kind(t, TableKind::Map)?;
             let k = tx.key(t, key)?;
             tx.parts.replace(&k, tx.cache.get(&k));
-            let head = tx.parts.encode(&k, value)?;
+            let head = tx
+                .parts
+                .encode(&k, value, tx.plan.as_deref().expect("write plan"))?;
             tx.before_point_write(&k)?;
             tx.raw.set(&k, &head);
             tx.cache.insert(k, Some(head));
