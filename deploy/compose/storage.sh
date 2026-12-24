@@ -58,11 +58,28 @@ case "$1" in
             *) fail "SYNC_BACKUP_KEEP_STOPPED must be true or false." ;;
         esac
         [ -n "$running" ] || fail "Start Drive before backing up this project."
+        case "$running" in
+            *[[:space:]]*) fail "A file backup requires exactly one running Drive container." ;;
+        esac
         mkdir -m 700 "$archive" || fail "Use a new backup directory."
         db pg_isready -q -d sync || fail "PostgreSQL is unavailable."
         resume() {
+            # Run at most once, including when a start or health check fails.
+            trap - EXIT
             echo "Restarting Drive." >&2
-            stack start --wait --wait-timeout 120 drive
+            # Older Compose releases lack 'start --wait'. Resume only the
+            # original container, keeping its image, mounts and environment.
+            docker start "$running" >/dev/null || fail "Could not restart Drive."
+            deadline=$(($(date +%s) + 120))
+            while [ "$(date +%s)" -lt "$deadline" ]; do
+                state=$(docker inspect -f '{{.State.Status}} {{with .State.Health}}{{.Status}}{{end}}' "$running")
+                case "$state" in
+                    "running healthy") return 0 ;;
+                    "running starting"|restarting*) sleep 1 ;;
+                    *) fail "Drive did not recover after backup ($state). Check its logs." ;;
+                esac
+            done
+            fail "Drive did not become healthy within 120 seconds after backup."
         }
         if [ "${SYNC_BACKUP_KEEP_STOPPED:-false}" = true ]; then
             echo "Leaving the API stopped after the backup, including on failure." >&2

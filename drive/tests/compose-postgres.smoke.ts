@@ -67,7 +67,10 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
     expect(await admin(operator)).toBe(401);
     const current=key(source);
     expect(await admin(current)).toBe(200);
+    const original=compose(source,"ps","--quiet","drive");
     storage(source,"backup");
+    expect(compose(source,"ps","--quiet","drive")).toBe(original);
+    expect(run(source,"docker",["inspect","-f","{{.State.Health.Status}}",original])).toBe("healthy");
     expect((await request.get(origin+"/readyz")).status()).toBe(200);
     expect(()=>storage(source,"restore")).toThrow(/running/);
     compose(source,"stop");
