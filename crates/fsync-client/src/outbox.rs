@@ -387,9 +387,14 @@ pub(crate) async fn active_intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Int
     // A validated, head-bound deletion may be queued behind an unrelated
     // quota-blocked write. Preserve the order of all other intents across
     // restarts and automatic retries. Never pass a signed batch.
-    if let Some(pos) = rows.iter().position(|i| i.discard_base_head.is_some())
+    // A delete that passed a refused upload can still be in flight when
+    // retry_blocked runs or the process restarts. Replay its assigned device
+    // sequence first, even after the old quota error has been cleared.
+    if let Some(pos) = rows
+        .iter()
+        .position(|i| i.signed.is_some())
+        .or_else(|| rows.iter().position(|i| i.discard_base_head.is_some()))
         && pos > 0
-        && rows[..pos].iter().all(|i| i.signed.is_none())
     {
         rows[..=pos].rotate_right(1);
     }
@@ -836,13 +841,44 @@ pub(crate) async fn flush_space(
     cell: &SpaceCell,
     backoff: &mut Backoff,
 ) -> Result<Flushed, Error> {
+    let _worker = cell.outbox.lock().await;
+    flush_locked(inner, cell, backoff, None).await
+}
+
+/// Sync only already requested, independent moves into Trash. A preview
+/// never starts a parked upload, even if an automatic retry races this call.
+pub(crate) async fn sync_trash_deletes(
+    inner: &Inner,
+    cell: &SpaceCell,
+    roots: &std::collections::HashSet<crate::NodeId>,
+) -> Result<(), Error> {
+    let Some(_worker) = cell.outbox.try_lock() else {
+        return Ok(());
+    };
+    match flush_locked(inner, cell, &mut Backoff::new(), Some(roots)).await? {
+        Flushed::Empty | Flushed::Blocked => Ok(()),
+        Flushed::RetryAfter(_) | Flushed::Waiting => Err(Error::Offline),
+    }
+}
+
+// C-16.3: the caller holds the space's outbox lock.
+async fn flush_locked(
+    inner: &Inner,
+    cell: &SpaceCell,
+    backoff: &mut Backoff,
+    trash: Option<&std::collections::HashSet<crate::NodeId>>,
+) -> Result<Flushed, Error> {
     let s = cell.id;
     let mut retries = Retries::default();
-    // C-16.3: one worker per space at a time.
-    let _worker = cell.outbox.lock().await;
     loop {
         cell.check_not_faulted()?;
-        let list = active_intents(inner, &s).await?;
+        let mut list = active_intents(inner, &s).await?;
+        if let Some(roots) = trash {
+            let Some(index) = crate::trash::next_delete(inner, cell, &list, roots).await? else {
+                return Ok(Flushed::Empty);
+            };
+            list.swap(0, index);
+        }
         let Some(first) = list.into_iter().next() else {
             return Ok(Flushed::Empty);
         };

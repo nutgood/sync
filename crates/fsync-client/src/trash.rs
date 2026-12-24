@@ -40,8 +40,7 @@ fn check_queue(queue: &[Intent], selection: Option<&HashSet<NodeId>>) -> Result<
     if let Some(ids) = selection {
         for op in queue.iter().flat_map(|i| &i.ops) {
             if op.node_id.is_some_and(|id| ids.contains(&id))
-                || matches!(tree::plain_input(op), Some(fsync_tree::Input::Tree(
-                    TreeOp::Create { parent, .. } | TreeOp::Move { parent, .. })) if ids.contains(&parent))
+                || destination(op).is_some_and(|parent| ids.contains(&parent))
             {
                 return Err(Error::InvalidArgument(
                     "A pending change affects an item in Trash. Retry or cancel that change first."
@@ -51,6 +50,114 @@ fn check_queue(queue: &[Intent], selection: Option<&HashSet<NodeId>>) -> Result<
         }
     }
     Ok(())
+}
+
+fn destination(op: &crate::store::PlainOp) -> Option<NodeId> {
+    match tree::plain_input(op) {
+        Some(fsync_tree::Input::Tree(
+            TreeOp::Create { parent, .. } | TreeOp::Move { parent, .. },
+        )) => Some(parent),
+        Some(fsync_tree::Input::Mount(m)) => Some(m.parent),
+        _ => None,
+    }
+}
+
+// Recognize the exact version tombstone + tree delete shape emitted by
+// versions::delete. Never split a transaction, move data, or pass a signed
+// operation to make space. A node without heads has only the tree delete.
+fn deletion(intent: &Intent) -> Option<NodeId> {
+    if !intent.uploads.is_empty()
+        || intent.derivative.is_some()
+        || intent.discard_base_head.is_some()
+    {
+        return None;
+    }
+    let (last, prefix) = intent.ops.split_last()?;
+    let fsync_tree::Input::Tree(TreeOp::Delete { node }) = tree::plain_input(last)? else {
+        return None;
+    };
+    match prefix {
+        [] => Some(node),
+        [op] if matches!(tree::plain_input(op), Some(fsync_tree::Input::Version(v))
+          if v.node==node && v.kind==fsync_tree::HeadKind::Tombstone) =>
+        {
+            Some(node)
+        }
+        _ => None,
+    }
+}
+
+/// Only owner-confirmed Trash selections can pass a quota failure. Consult
+/// the verified tree, not the optimistic overlay that already hides them.
+pub(crate) async fn next_delete(
+    inner: &crate::inner::Inner,
+    cell: &crate::inner::SpaceCell,
+    rows: &[Intent],
+    roots: &HashSet<NodeId>,
+) -> Result<Option<usize>, Error> {
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    // Continue a send made in this loop, even if quota retry just ran.
+    if first.state == IntentState::Sent
+        && first.signed.is_some()
+        && deletion(first).is_some_and(|n| roots.contains(&n))
+    {
+        return Ok(Some(0));
+    }
+    check_queue(rows, None)?;
+    let Some((index, node)) = rows.iter().enumerate().skip(1).find_map(|(idx, i)| {
+        if i.state != IntentState::Ready {
+            return None;
+        }
+        deletion(i).filter(|n| roots.contains(n)).map(|n| (idx, n))
+    }) else {
+        return Ok(None);
+    };
+    let snapshot = {
+        let mut state = cell.state.lock().await;
+        if cell.rec().owner != inner.ready_identity()?.account_id()
+            || !crate::log::ensure_tree(inner, cell, &mut state).await?
+        {
+            return Ok(None);
+        }
+        state
+            .tree
+            .as_ref()
+            .ok_or(Error::KeyUnavailable)?
+            .state
+            .fork()
+    };
+    let Some(ancestors) = snapshot.ancestors(node).await.map_err(terr)? else {
+        return Ok(None);
+    };
+    let mut touched = HashSet::new();
+    for prior in &rows[..index] {
+        if prior.state == IntentState::Blocked && prior.blocked.as_deref() != Some("quota_exceeded")
+        {
+            return Ok(None);
+        }
+        for op in &prior.ops {
+            if op.node_id.is_some_and(|id| ancestors.contains(&id)) {
+                return Ok(None);
+            }
+            touched.extend(op.node_id);
+            touched.extend(destination(op));
+        }
+    }
+    // A queued child may no longer be visible in the optimistic overlay.
+    for id in touched {
+        if id == node
+            || snapshot
+                .ancestors(id)
+                .await
+                .map_err(terr)?
+                .is_some_and(|parents| parents.contains(&node))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(index))
 }
 
 pub(crate) fn discarded(rec: &NodeRecord) -> bool {
@@ -152,7 +259,12 @@ impl Space {
         }
         let cell = self.check_writable()?;
         let inner = &self.inner;
-        check_queue(&outbox::active_intents(inner, &self.id).await?, None)?;
+        let selected = roots.iter().copied().collect::<HashSet<_>>();
+        let pending = outbox::active_intents(inner, &self.id).await?;
+        check_queue(&pending, None)?;
+        if !pending.is_empty() {
+            outbox::sync_trash_deletes(inner, &cell, &selected).await?;
+        }
         crate::sync_loop::catch_up(inner, &cell).await?;
         let (snapshot, head, queue) = {
             let mut state = cell.state.lock().await;
@@ -163,7 +275,7 @@ impl Space {
                 ));
             }
             let queue = outbox::active_intents(inner, &self.id).await?;
-            check_queue(&queue, None)?;
+            check_queue(&queue, Some(&selected))?;
             if !crate::log::ensure_tree(inner, &cell, &mut state).await? {
                 return Err(Error::KeyUnavailable);
             }

@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
-import { expect, register, test } from "./fixtures";
+import { randomBytes } from "node:crypto";
+import { expect, Instance, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, field, heading, newFolder, open, pair, screenshot, sync } from "./actions";
 
 const confirm = (page:Page,name="Empty trash") => dialog(page).getByRole("button",{name,exact:true});
@@ -10,6 +11,31 @@ async function remove(page:Page,name:string){
   await button(page,"Move to trash").click();
   await expect(open(page,name)).toHaveCount(0);
 }
+
+test("an owner can free space after an upload has already been blocked by quota",async({page})=>{
+  const host=new Instance(["--quota","5MiB"]);
+  try{
+    await host.start();
+    await register(page,host.setup);
+    const contents=randomBytes(3*1024*1024);
+    await add(page,"Old.bin",randomBytes(contents.length),"application/octet-stream");
+    await sync(page);
+    await add(page,"New.bin",contents,"application/octet-stream");
+    await button(page,"Sync details").click();
+    await expect(dialog(page)).toContainText("storage is full");
+    await button(page,"Close").click();
+    await remove(page,"Old.bin");
+    await button(page,"Trash").click();
+    await button(page,"Empty trash").click();
+    await expect(dialog(page)).toContainText("1 item will be deleted forever");
+    await confirm(page).click();
+    await expect(heading(page,"Trash is empty")).toBeVisible();
+    await button(page,"My drive").click();
+    await expect(open(page,"New.bin")).toBeVisible();
+    const copy=await bytes(page,()=>action(page,"New.bin","Download"));
+    expect(copy.data.equals(contents)).toBe(true);
+  }finally{await host.cleanup();}
+});
 
 test("empty trash counts nested files, respects cancel and survives a refresh and a second device",async({drive,page,browser})=>{
   await register(page,drive.setup,"bay");

@@ -729,6 +729,51 @@ fn trash_discard_can_free_space_without_dropping_a_quota_blocked_upload() {
 }
 
 #[test]
+fn trash_can_sync_a_delete_made_after_an_unrelated_upload_hit_quota() {
+    let (srv, a, s) = setup("owner@example.org");
+    let old = put(&s, "/old", data(1, 400_000));
+    block_on(a.flush()).unwrap();
+    let used = srv.state.borrow().used_bytes;
+    srv.set_quota(Some(used + 10_000));
+    let new = put(&s, "/new", data(7, 300_000));
+    block_on(a.flush()).unwrap();
+    let blocked = block_on(s.pending()).unwrap().remove(0);
+    assert_eq!(blocked.blocked, Some(fsync_proto::ErrorCode::QuotaExceeded));
+
+    block_on(old.delete()).unwrap();
+    let plan = block_on(s.preview_trash(&[old.id()])).unwrap();
+    block_on(s.discard_trash(plan)).unwrap();
+    assert!(block_on(old.versions()).unwrap().is_empty());
+    let pending = block_on(s.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].intent, blocked.intent);
+    assert_eq!(pending[0].blocked, blocked.blocked);
+    // Retention and object GC may have their own schedule.
+    srv.set_quota(None);
+    block_on(a.retry_blocked()).unwrap();
+    block_on(s.flush()).unwrap();
+    assert_eq!(block_on(new.read_all()).unwrap(), data(7, 300_000));
+}
+
+#[test]
+fn quota_deletion_cannot_pass_a_pending_create_in_the_selected_folder() {
+    let (srv, a, s) = setup("owner@example.org");
+    let folder = block_on(s.mkdir("/folder")).unwrap();
+    block_on(a.flush()).unwrap();
+    let used = srv.state.borrow().used_bytes;
+    srv.set_quota(Some(used + 1));
+    put(&s, "/folder/new", data(7, 300_000));
+    block_on(a.flush()).unwrap();
+    block_on(folder.delete()).unwrap();
+    let error = block_on(s.preview_trash(&[folder.id()])).err().unwrap();
+    assert!(
+        matches!(error,Error::InvalidArgument(ref msg) if msg.contains("pending change")),
+        "{error:?}"
+    );
+    assert_eq!(block_on(s.pending()).unwrap().len(), 2);
+}
+
+#[test]
 fn trash_receipts_in_verified_metadata_require_the_spaces_owner() {
     let (srv, a, s) = setup("owner@example.org");
     let (b, bs) = crate::invites::tests::join(&srv, &a, &s, "writer@example.org");
