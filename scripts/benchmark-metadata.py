@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Measure PostgreSQL heap, TOAST and primary index bytes in a scratch schema.
+"""Measure PostgreSQL or FoundationDB metadata on disposable storage.
 
 Rows have the widths observed in Drive on S3 and PostgreSQL 19 for a two-device
 account uploading 1, 10, 100 and 1,000 MB files. The values below are synthetic
 opaque bytes. They are NOT valid protocol records. No bucket access is required.
-Run on an isolated database with psycopg 3. See docs/scale.md.
+PostgreSQL uses a scratch schema and psycopg 3. FoundationDB starts fresh
+processes on loopback. See docs/scale.md.
 """
 import argparse
 import json
@@ -12,8 +13,6 @@ import os
 from pathlib import Path
 import secrets
 import time
-
-import psycopg
 
 # Stable table numbers in store/mod.rs and key order in store/tables.rs.
 # (tag, key expression, bytea width). Zero width identifies a bigint counter.
@@ -146,8 +145,114 @@ def measure(db, shape, units, args):
                 bytes_per_unit=round(total / units, 3), tables=tables)
 
 
+def foundation_binary():
+    import subprocess
+    from drill_support import ROOT
+
+    built = subprocess.check_output([
+        "cargo", "test", "--locked", "-p", "fsync-server", "--features", "foundationdb",
+        "--lib", "--no-run", "--message-format=json-render-diagnostics",
+    ], text=True, cwd=ROOT)
+    return next(o["executable"] for o in map(json.loads, built.splitlines()) if o.get("executable"))
+
+
+def storage_sample(cluster):
+    import subprocess
+    from drill_support import wait_for
+
+    # Check durability at the storage server, separately from client commit.
+    target = int(cluster.cli("getversion", timeout=30))
+    sample = {}
+
+    def inspect():
+        try:
+            current = cluster.status()["cluster"]
+            roles = [r for p in current["processes"].values() for r in p["roles"]
+                     if r["role"] == "storage"]
+        except (KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return False
+        if len(roles) != 1 or roles[0].get("durable_version", -1) < target:
+            time.sleep(0.4)
+            return False
+        storage = roles[0]
+        sample.update(
+            id=storage["id"],
+            server=current["processes"][next(iter(current["processes"]))]["version"],
+            engine=current["configuration"]["storage_engine"],
+            used=storage["kvstore_used_bytes"],
+            sampled=storage["stored_bytes"],
+            allocated=sum(p.stat().st_blocks * 512 for p in (cluster.root / "0/data").glob("storage-*")
+                          if p.is_file()),
+        )
+        return True
+
+    # With millions of random inserts the storage process may still be
+    # applying several minutes of transactions from the log. Never count
+    # an undrained queue as a smaller storage footprint.
+    wait_for("durable storage version", inspect, seconds=900)
+    return sample
+
+
+def foundation(binary, shape, units, args):
+    import contextlib
+    import subprocess
+    import tempfile
+    from fdb_support import Cluster
+
+    # Keep complete synthetic units together, below the inline map and
+    # transaction budgets. Sizing should not reflect artificial spill records.
+    payload = sum(max(8, size) for _, _, size in SHAPES[shape])
+    batch = min(args.batch, 1_250_000 // payload, 8192 // len(SHAPES[shape]))
+    plan = dict(
+        seed=args.seed, units=units, rows=SHAPES[shape], batch=batch,
+        owners=units if shape == "account" else args.owners,
+        fanout=args.fanout if shape == "leaf" else 1,
+    )
+    with tempfile.TemporaryDirectory(prefix="sync-size-") as tmp, contextlib.ExitStack() as stack:
+        # One empty cluster per sample. Never attach to supplied coordinates.
+        root = Path(tmp)
+        # This process also owns the commit log, storage queue and proxies.
+        # A 4 GiB ceiling can be exhausted by the large retained-log sample.
+        cluster = Cluster(root / "node", stack, 1, cache_mib=args.cache_mib, memory_mib=8192)
+        before = storage_sample(cluster)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FSYNC_", "FDB_"))}
+        env.update(FSYNC_TEST_FDB_SAMPLE=json.dumps(plan), FSYNC_TEST_FDB_CLUSTER_FILE=str(cluster.file))
+        start = time.monotonic()
+        result = subprocess.run(
+            [binary, "--ignored", "--exact", "store::foundation::engine::footprint::measure_metadata",
+             "--nocapture"], text=True, stdout=subprocess.PIPE, env=env, cwd=root,
+        )
+        if result.returncode:
+            raise RuntimeError(f"FoundationDB sample failed: {result.stdout[-1600:]}")
+        rows, = [json.loads(line.removeprefix("FOOTPRINT ")) for line in result.stdout.splitlines()
+                 if line.startswith("FOOTPRINT ")]
+        after = storage_sample(cluster)
+        if before["id"] != after["id"] or before["engine"] != after["engine"]:
+            raise RuntimeError("storage server changed during measurement")
+        n = sum(t["rows"] for t in rows.values())
+        if n != units * len(SHAPES[shape]):
+            raise ValueError(f"{shape}: unexpected row count {n}")
+        encoded = sum(t["keys"] + t["values"] for t in rows.values())
+        used = after["used"] - before["used"]
+        return dict(shape=shape, units=units, batch=batch, seconds=round(time.monotonic() - start, 3),
+                    server=after["server"], engine=after["engine"], rows=n, tables=rows,
+                    encoded=encoded, encoded_per_unit=round(encoded / units, 3),
+                    storage_before=before, storage_after=after,
+                    growth=used, growth_per_unit=round(used / units, 3))
+
+
+def record(report, out, result):
+    report["samples"].append(result)
+    print(json.dumps(result), flush=True)
+    out.seek(0)
+    out.truncate()
+    out.write(json.dumps(report, indent=2) + "\n")
+    out.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=["postgres", "foundationdb"], default="postgres")
     parser.add_argument("--output", type=Path, required=True, help="New JSON file")
     parser.add_argument("--chunks", type=int, default=100_000)
     parser.add_argument("--files", type=int, default=10_000)
@@ -155,6 +260,8 @@ def main():
     parser.add_argument("--owners", type=int, default=1000)
     parser.add_argument("--fanout", type=int, default=776, help="Data chunks per manifest")
     parser.add_argument("--batch", type=int, default=4096)
+    parser.add_argument("--cache-mib", type=int, default=1024,
+                        help="Cache MiB for the isolated FoundationDB storage process")
     parser.add_argument("--seed", default="drive-sample-1")
     args = parser.parse_args()
     counts = dict(leaf=args.chunks, file=args.files, log=args.files, account=args.accounts)
@@ -162,9 +269,21 @@ def main():
         parser.error("Nonnegative counts and at least one sample are required")
     if min(args.owners, args.fanout, args.batch) < 1 or args.fanout >= 2**31:
         parser.error("Owners, fanout and batch must be positive. Use fanout < 2^31")
+    if not 64 <= args.cache_mib <= 2048:
+        parser.error("Use a storage cache between 64 and 2048 MiB")
+    report = {"config": {k: v for k, v in vars(args).items() if k != "output"}, "samples": []}
+    if args.backend == "foundationdb":
+        binary = foundation_binary()
+        with args.output.open("x") as out:
+            for shape, units in counts.items():
+                if units:
+                    record(report, out, foundation(binary, shape, units, args))
+        return
+
+    import psycopg
+
     dsn = Path(os.environ["FSYNC_TEST_DATABASE_URL_FILE"]).read_text().strip()
     schema = "syncsize_" + secrets.token_hex(8)
-    report = {"config": {k: v for k, v in vars(args).items() if k != "output"}, "samples": []}
     with psycopg.connect(dsn, autocommit=True) as db, args.output.open("x") as out:
         report["server"], report["block_size"] = db.execute(
             "SELECT current_setting('server_version'), current_setting('block_size')::integer"
@@ -178,13 +297,7 @@ def main():
                            f" {value} NOT NULL, PRIMARY KEY(t,k))")
             for shape, units in counts.items():
                 if units:
-                    result = measure(db, shape, units, args)
-                    report["samples"].append(result)
-                    print(json.dumps(result), flush=True)
-                    out.seek(0)
-                    out.truncate()
-                    out.write(json.dumps(report, indent=2) + "\n")
-                    out.flush()
+                    record(report, out, measure(db, shape, units, args))
         finally:
             db.execute(f"DROP SCHEMA {schema} CASCADE")
 

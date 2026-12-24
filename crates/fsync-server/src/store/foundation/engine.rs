@@ -398,4 +398,6 @@ mod errors {
 }
 
 #[cfg(test)]
+mod footprint;
+#[cfg(test)]
 mod tests;

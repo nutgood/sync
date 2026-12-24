@@ -10,6 +10,7 @@ For each file-size class, multiply the number of retained files by its measured 
 
 - History, staging, temporary reservations, idempotency replies, retention and deletion queues.
 - PostgreSQL indexes, growth between vacuums, WAL, maintenance space, standby copies and backups. Check [per-relation limits and partition skew](postgresql.md#size-the-metadata-tables).
+- FoundationDB storage replication, recovery space, transaction logs, queues, operational free space and independent backups. Track the busiest storage processes separately from aggregate capacity.
 - Ciphertext, padding, manifest objects, old generations awaiting collection, bucket version retention, replication or parity and off-site copies.
 - Restore bandwidth and the space and time to restore into an isolated destination. Rehearse recovery of matching database and storage snapshots.
 
@@ -41,6 +42,20 @@ Set a count to zero to skip that sample. Change `--fanout` to the observed numbe
 
 For a separate comparison of PostgreSQL commit, notification and snapshot costs, install `pgbench` 17 or newer and run `$HOME/.cache/sync-bench/bin/python scripts/benchmark-postgres.py --clients 1 8 32 --seconds 5 --trials 3 --output commits.json`. The harness uses synthetic transactions on its own test tables. WAL and synchronous standby settings affect the result.
 
+## Measure FoundationDB space
+
+Use the same row shapes as the PostgreSQL test above. Install `fdbcli`, `fdbserver` and the [native client](foundationdb.md#before-starting) for the same release. The command builds the Rust adapter, creates a fresh single-process database on loopback for **each shape** and removes the isolated directories as it exits. It does not need database or bucket credentials. Reserve at least 8 GiB of memory for the process plus room for the test binary and temporary files.
+
+```sh
+python3 scripts/benchmark-metadata.py --backend foundationdb --cache-mib 2048 \
+  --chunks 1000000 --files 500000 --accounts 25000 --owners 1000 \
+  --fanout 776 --seed drive-sample-1 --output fdb-1-776.json
+```
+
+The harness uses deterministic keys, distinct synthetic values of the measured widths and the production key and value encoders. Each batch fences retries with its first row. A final scan checks the number of records and key and value bytes per table. The sampler waits for the storage server’s durable version to reach the readback point before recording its `kvstore_used_bytes`. Compare `encoded`, `storage_after.used` and `growth` separately. An empty store already occupies space, so subtracting its size can undercount page use. Filesystem allocation is reported separately. Process logs, database replication, backups, real-world growth and the bucket are outside this measure.
+
+For shorter tests lower the counts. Keep samples large enough to dominate fixed storage overhead. To reproduce the locality series, repeat with `--fanout` 1, 2, 6 and 78, setting `--files 0 --accounts 0` on those runs. Repeat for `drive-sample-2` and `drive-sample-3` with fresh output paths. Never use the elapsed times as a database throughput comparison. They include client-side generation, different write paths and validation.
+
 ## Measure API operations
 
 The [local file storage comparison](impl/benchmarks/file-storage/README.md)
@@ -59,13 +74,15 @@ The benchmark authenticates each client and checks signed commits, log freshness
 
 | Variable | Default and meaning |
 | --- | --- |
-| `FSYNC_BENCH_STORE` | `sqlite` with local files, `postgres` with local files, `s3` with PostgreSQL or `cluster` with PostgreSQL and S3. |
-| `FSYNC_BENCH_REPLICAS` | 1. Only cluster mode allows more, up to 32. |
+| `FSYNC_BENCH_STORE` | `sqlite` with local files, `postgres` with local files, `s3` or `cluster` with PostgreSQL and S3, `foundationdb` or `foundationdb-cluster` with FoundationDB and S3. |
+| `FSYNC_BENCH_REPLICAS` | 1. Only `cluster` and `foundationdb-cluster` allow more, up to 32. |
 | `FSYNC_BENCH_CLIENTS` | `1,8,32` simultaneous users in successive runs. |
 | `FSYNC_BENCH_SECONDS`, `FSYNC_BENCH_TRIALS` | Five seconds per workload and three trials. Latency includes outstanding requests that finish after the time window. |
-| `FSYNC_BENCH_WORK` | `append,read,upload,download`. Use a subset to focus a test. |
+| `FSYNC_BENCH_WORK` | `append,read,upload,download`. Use a subset to focus a test, or `mixed` for alternating upload and download clients with at least two users. The mixed test reports the directions separately. |
 | `FSYNC_BENCH_BYTES`, `FSYNC_BENCH_CHUNKS` | 262144 bytes in one data chunk. Each upload also has a 512-byte manifest, a reservation, edge registration and a signed commit. |
 | `FSYNC_BENCH_POOL`, `FSYNC_BENCH_PARTITIONS` | 12 database connections per instance and automatic layout detection. Set a partition count for an empty PostgreSQL database. |
+
+For FoundationDB, export `FSYNC_TEST_FDB_CLUSTER_FILE` pointing to a disposable cluster and set `FSYNC_TEST_FDB_PREFIX` to a fresh 16-digit hex prefix for every run. In the example below use `FSYNC_BENCH_STORE=foundationdb-cluster`, omit the PostgreSQL variables and add `--features foundationdb` to `cargo test`. Keep the test bucket settings and unique object prefix. Discard the database and objects together after each run.
 
 Use `FSYNC_TEST_DATABASE_URL_FILE` and, if needed, `FSYNC_TEST_DATABASE_CA_FILE` for PostgreSQL. Add a disposable bucket, private key files or workload identity, region and unique prefix via the [object storage settings](object-storage.md#checks), replacing `FSYNC_S3_` with `FSYNC_TEST_S3_`. With the test credentials exported, run two instances together.
 

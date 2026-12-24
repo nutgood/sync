@@ -28,11 +28,13 @@ def local_addresses(count):
 
 
 class Cluster:
-    def __init__(self, directory, cleanup, count):
+    def __init__(self, directory, cleanup, count, *, cache_mib=256, memory_mib=4096):
         self.root = directory
         self.root.mkdir()
         self.cleanup = cleanup
         self.hosts = local_addresses(count)
+        self.cache_mib = cache_mib
+        self.memory_mib = memory_mib
         self.file = self.root / "test.cluster"
         quorum = ",".join(self.hosts[:3])
         self.file.write_text(f"syncdrill:{secrets.token_hex(10)}@{quorum}\n")
@@ -88,7 +90,8 @@ class Cluster:
                 "fdbserver", "-C", self.file, "-d", data, "-L", root, "-p", address,
                 "--locality-zoneid", f"zone{index}",
                 "--locality-machineid", f"machine{index}",
-                "--logsize", "10MiB", "-m", "4GiB", "--cache-memory", "256MiB",
+                "--logsize", "10MiB", "-m", f"{self.memory_mib}MiB",
+                "--cache-memory", f"{self.cache_mib}MiB",
             ]
             process = subprocess.Popen(command, cwd=root, stdout=sys.stderr)
             self.processes[address] = process
