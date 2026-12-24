@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const P: u64 = PART as u64;
+const Q: u64 = pace::PROBE;
 const ID: &str = "11111111111111111111111111111111";
 const KEY: &str = "22222222222222222222222222222222";
 const FILE: Target = Target {
@@ -114,12 +115,13 @@ fn ranges_overlap_but_deliver_in_order_and_always_validate_empty_reads() {
     let inner = probe.open();
     let lib = library(&inner);
     let mut out = Vec::new();
-    let size = P * 5 + 3;
+    let size = Q + P * 4 + 3;
     let got = block_on(lib.read_to(FILE, Some(6), 13..13 + size, &mut out)).unwrap();
     assert_eq!(probe.first_pending.get(), IN_FLIGHT);
     assert_eq!(got, size);
     assert_eq!(out.len() as u64, size);
-    for (i, part) in out.chunks(PART as usize).enumerate() {
+    assert!(out[..Q as usize].iter().all(|&b| b == 0));
+    for (i, part) in out[Q as usize..].chunks(PART as usize).enumerate() {
         assert!(part.iter().all(|&b| b == i as u8));
     }
     block_on(lib.read_to(FILE, Some(6), 91..91, &mut out)).unwrap();
@@ -127,11 +129,11 @@ fn ranges_overlap_but_deliver_in_order_and_always_validate_empty_reads() {
         *probe.started.borrow(),
         [
             13,
-            P + 13,
-            2 * P + 13,
-            3 * P + 13,
-            4 * P + 13,
-            5 * P + 13,
+            Q + 13,
+            Q + P + 13,
+            Q + 2 * P + 13,
+            Q + 3 * P + 13,
+            Q + 4 * P + 13,
             91
         ]
     );
@@ -152,7 +154,7 @@ impl ByteSource for Fragmented {
 
 #[test]
 fn replay_checks_every_unconfirmed_part_and_reports_only_verified_positions() {
-    let end = 13 + 6 * P + 1;
+    let end = 13 + Q + 5 * P + 1;
     let probe = Probe {
         reply: Some(end),
         ..Default::default()
@@ -178,21 +180,21 @@ fn replay_checks_every_unconfirmed_part_and_reports_only_verified_positions() {
         *probe.started.borrow(),
         [
             13 + P,
-            13 + 2 * P,
-            13 + 3 * P,
-            13 + 4 * P,
-            13 + 5 * P,
-            13 + 6 * P
+            13 + Q + P,
+            13 + Q + 2 * P,
+            13 + Q + 3 * P,
+            13 + Q + 4 * P,
+            13 + Q + 5 * P
         ]
     );
     assert_eq!(
         positions,
         [
-            13 + 2 * P,
-            13 + 3 * P,
-            13 + 4 * P,
-            13 + 5 * P,
-            13 + 6 * P,
+            13 + Q + P,
+            13 + Q + 2 * P,
+            13 + Q + 3 * P,
+            13 + Q + 4 * P,
+            13 + Q + 5 * P,
             end
         ]
     );
@@ -204,10 +206,11 @@ fn isolated_drops_retry_one_part_and_honor_server_backoff_in_each_direction() {
         let probe = Probe::default();
         let inner = probe.open();
         let lib = library(&inner);
-        let failed = [13 + P, 13 + 2 * P, 13 + 4 * P];
+        let start = 13 + Q;
+        let failed = [start, start + P, start + 3 * P];
         probe.drop_once.borrow_mut().extend(failed);
         let before = inner.host.now_ms();
-        let end = 13 + 5 * P;
+        let end = start + 4 * P;
         if upload {
             let attempt = UploadAttempt {
                 start: 13,
@@ -228,13 +231,13 @@ fn isolated_drops_retry_one_part_and_honor_server_backoff_in_each_direction() {
             actual,
             [
                 13,
-                13 + P,
-                13 + P,
-                13 + 2 * P,
-                13 + 2 * P,
-                13 + 3 * P,
-                13 + 4 * P,
-                13 + 4 * P
+                start,
+                start,
+                start + P,
+                start + P,
+                start + 2 * P,
+                start + 3 * P,
+                start + 3 * P
             ]
         );
     }

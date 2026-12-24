@@ -168,16 +168,16 @@ impl Filesystem<'_> {
         self.api
             .file_rates
             .download
-            .stream(&self.api.host, range, async |range, width| {
+            .stream(&self.api.host, range, async |range, width, part| {
                 let total = range.end - range.start;
-                let mut reads = stream::iter(0..total.div_ceil(u64::from(PART)).max(1))
+                let mut reads = stream::iter(0..total.div_ceil(part).max(1))
                     .map(|i| {
-                        let offset = range.start + i * u64::from(PART);
+                        let offset = range.start + i * part;
                         self.read(Read {
                             target,
                             version,
                             offset,
-                            length: (range.end - offset).min(u64::from(PART)) as u32,
+                            length: (range.end - offset).min(part) as u32,
                         })
                     })
                     .buffered(width);
@@ -268,7 +268,6 @@ impl Filesystem<'_> {
             || range.is_empty()
             || range.end > MAX_SIZE
             || range.start < attempt.start
-            || !(range.start - attempt.start).is_multiple_of(u64::from(PART))
         {
             return Err(Error::InvalidArgument("Invalid upload stream.".into()));
         }
@@ -278,7 +277,7 @@ impl Filesystem<'_> {
         self.api
             .file_rates
             .upload
-            .stream(&self.api.host, range, async |range, width| {
+            .stream(&self.api.host, range, async |range, width, part| {
                 // Reading one source in order avoids concurrent seeks. The transport
                 // can send previous parts while the source fills the next buffer.
                 let writes = stream::try_unfold(
@@ -287,7 +286,7 @@ impl Filesystem<'_> {
                         if offset == range.end {
                             return Ok::<_, Error>(None);
                         }
-                        let len = (range.end - offset).min(u64::from(PART)) as usize;
+                        let len = (range.end - offset).min(part) as usize;
                         let mut bytes = vec![0; len];
                         let mut pos = 0;
                         while pos < len {
