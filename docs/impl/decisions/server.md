@@ -556,6 +556,13 @@ binary's is a `StartError`.
   `BEGIN IMMEDIATE`, calls `f`, then `COMMIT` (or `ROLLBACK` on `Err`). A single writer
   makes every write transaction serializable. `SQLITE_BUSY`/`SQLITE_LOCKED` map to
   `Conflict`.
+- **Group commit.** Asynchronous writers waiting for this connection can share a
+  durable commit. The first caller collects up to 32 queued closures without a
+  timer. Each runs in order with its own savepoint and statement error state.
+  A rejected closure rolls back to its savepoint. A failed savepoint operation or
+  outer commit invalidates the entire group. No caller sees a result before the
+  group finishes, and other connections see only committed data. The direct
+  `write()` method still runs one closure per transaction.
 - **Readers:** a pool of 4 connections (`Mutex<Vec<Connection>>` + `std::sync::Condvar`).
   `read()` runs `BEGIN` (deferred), the closure, `COMMIT`: one WAL snapshot, so reads are
   serializable with respect to committed writes.

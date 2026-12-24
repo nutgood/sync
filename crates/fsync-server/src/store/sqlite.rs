@@ -7,6 +7,8 @@
 //!   `COMMIT`, i.e. one WAL snapshot (S-5.4).
 //! - `SQLITE_BUSY` / `SQLITE_LOCKED` map to [`StoreError::Conflict`].
 
+mod group;
+
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -51,6 +53,7 @@ pub struct SqliteStore {
     path: PathBuf,
     opts: SqliteOptions,
     writer: Mutex<Connection>,
+    pending: group::Queue,
     readers: Mutex<Vec<Connection>>,
     reader_available: Condvar,
 }
@@ -185,6 +188,7 @@ impl SqliteStore {
             path,
             opts,
             writer: Mutex::new(writer),
+            pending: group::Queue::default(),
             readers: Mutex::new(readers),
             reader_available: Condvar::new(),
         })
@@ -234,25 +238,38 @@ impl SqliteStore {
         }
         conn.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
         let mut guard = TxGuard { conn, open: true };
+        Self::invoke(conn, f)?;
+        conn.execute_batch("COMMIT").map_err(map_err)?;
+        guard.open = false;
+        Ok(())
+    }
+
+    fn invoke(conn: &Connection, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
         let mut tx = SqlTx::new(conn);
-        let r = f(&mut tx);
-        match (r, tx.outcome()) {
+        let result = f(&mut tx);
+        match (result, tx.outcome()) {
             // A statement hit BUSY/LOCKED: the whole transaction is retryable, whatever
             // the closure made of that error (it usually turned it into a domain error
             // and returned `Aborted`).
             (_, Some(StoreError::Conflict)) => Err(StoreError::Conflict),
-            (Ok(()), None) => {
-                let c = conn.execute_batch("COMMIT").map_err(map_err);
-                if c.is_ok() {
-                    guard.open = false;
-                }
-                // On a failed COMMIT the guard rolls back.
-                c
-            }
+            (Ok(()), None) => Ok(()),
             // An operation failed but the closure swallowed the error: never commit a
             // transaction whose statements did not all apply.
             (Ok(()), Some(e)) => Err(e),
             (Err(e), _) => Err(e),
+        }
+    }
+
+    fn write_locked(&self, conn: &Connection, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
+        let mut attempt = 0;
+        loop {
+            match self.write_once(conn, f) {
+                Err(StoreError::Conflict) if attempt < self.opts.write_retries => {
+                    attempt += 1;
+                    std::thread::sleep(super::write_backoff(attempt));
+                }
+                r => return r,
+            }
         }
     }
 }
@@ -286,6 +303,10 @@ impl Drop for TxGuard<'_> {
 }
 
 impl MetaStore for SqliteStore {
+    fn sqlite(&self) -> Option<&SqliteStore> {
+        Some(self)
+    }
+
     fn stats(&self) -> Result<Option<super::StoreStats>, StoreError> {
         let lease = self.take_reader();
         let conn = lease
@@ -333,17 +354,7 @@ impl MetaStore for SqliteStore {
     }
 
     fn write(&self, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
-        let conn = self.lock_writer();
-        let mut attempt = 0;
-        loop {
-            match self.write_once(&conn, f) {
-                Err(StoreError::Conflict) if attempt < self.opts.write_retries => {
-                    attempt += 1;
-                    std::thread::sleep(super::write_backoff(attempt));
-                }
-                r => return r,
-            }
-        }
+        self.write_locked(&self.lock_writer(), f)
     }
 }
 

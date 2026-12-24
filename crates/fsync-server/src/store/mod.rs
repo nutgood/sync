@@ -481,6 +481,11 @@ pub enum StoreStats {
 
 /// A transactional ordered key-value store (spec 3.1, server.md S-3.1).
 pub trait MetaStore: Send + Sync + 'static {
+    /// A local SQLite store can group queued writes behind one durable commit.
+    fn sqlite(&self) -> Option<&SqliteStore> {
+        None
+    }
+
     /// Shared coordination needs the same PostgreSQL pool as the protocol store.
     /// Hosts without this capability cannot opt in to clustering.
     fn postgres(&self) -> Option<&PostgresStore> {
@@ -737,6 +742,52 @@ enum WriteOutcome<T, E> {
     Conflict,
 }
 
+// Keep the callback and its typed result together until the backend has
+// either committed or rolled back. Only a conflict returns it for replay.
+struct WriteCall<T, E, F> {
+    f: F,
+    ok: Option<T>,
+    err: Option<E>,
+}
+
+impl<T, E, F> WriteCall<T, E, F>
+where
+    E: From<StoreError>,
+    F: FnMut(&mut dyn WriteTx) -> Result<T, E>,
+{
+    fn apply(&mut self, tx: &mut dyn WriteTx) -> Result<(), StoreError> {
+        self.ok = None;
+        self.err = None;
+        let mut spy = ConflictSpy {
+            inner: tx,
+            conflict: false,
+        };
+        let out = (self.f)(&mut spy);
+        if spy.conflict {
+            // Retry whatever the caller made of a statement-level conflict.
+            return Err(StoreError::Conflict);
+        }
+        match out {
+            Ok(v) => {
+                self.ok = Some(v);
+                Ok(())
+            }
+            Err(e) => {
+                self.err = Some(e);
+                Err(StoreError::Aborted)
+            }
+        }
+    }
+
+    fn outcome(self, r: Result<(), StoreError>) -> (F, WriteOutcome<T, E>) {
+        let out = match r {
+            Err(StoreError::Conflict) => WriteOutcome::Conflict,
+            r => WriteOutcome::Done(finish(r, self.ok, self.err)),
+        };
+        (self.f, out)
+    }
+}
+
 /// Runs `f` in one write transaction on a blocking thread (server.md S-3.3). A domain
 /// error from `f` rolls the transaction back and is returned as is. When the store
 /// reports `Conflict` the whole call is retried up to [`WRITE_RETRIES`] times with
@@ -771,34 +822,16 @@ where
         let turn = retry.enter().await.map_err(E::from)?;
         let res = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            let mut slot_err: Option<E> = None;
-            let mut slot_ok: Option<T> = None;
-            let r = st.write_attempt(&mut retry, &mut |tx| {
-                slot_err = None;
-                slot_ok = None;
-                let mut spy = ConflictSpy {
-                    inner: tx,
-                    conflict: false,
-                };
-                let out = f(&mut spy);
-                if spy.conflict {
-                    // Roll back and retry the whole call (S-3.3), whatever `f` made of it.
-                    return Err(StoreError::Conflict);
-                }
-                match out {
-                    Ok(v) => {
-                        slot_ok = Some(v);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        slot_err = Some(e);
-                        Err(StoreError::Aborted)
-                    }
-                }
-            });
-            let out = match r {
-                Err(StoreError::Conflict) => WriteOutcome::Conflict,
-                r => WriteOutcome::Done(finish(r, slot_ok, slot_err)),
+            let mut call = WriteCall {
+                f,
+                ok: None,
+                err: None,
+            };
+            let (f, out) = if let Some(db) = st.sqlite() {
+                db.submit(call)
+            } else {
+                let result = st.write_attempt(&mut retry, &mut |tx| call.apply(tx));
+                call.outcome(result)
             };
             (f, out, retry)
         })
