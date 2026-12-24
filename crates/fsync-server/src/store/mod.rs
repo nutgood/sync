@@ -534,6 +534,11 @@ pub trait MetaStore: Send + Sync + 'static {
     /// Only use the result after commit. Keep all callbacks free of side
     /// effects, including on a successful attempt.
     fn read(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError>;
+    /// Read a monitoring report. Backends may renew the snapshot between
+    /// reads. Never use this for authorization, mutations or protocol data.
+    fn read_report(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError> {
+        self.read(f)
+    }
     /// One serializable read-write transaction. Commits iff `f` returns Ok and every
     /// operation in the transaction succeeded. If any operation returned `Conflict`, the
     /// transaction does not commit and `write` returns `Conflict` whatever `f` returned
@@ -597,7 +602,27 @@ fn join_error(e: tokio::task::JoinError) -> StoreError {
 
 /// Runs `f` on a blocking thread (server.md S-3.3). PostgreSQL may retry a
 /// conflicting snapshot. A domain error ends the transaction and is returned as is.
-pub async fn run_read<T, E, F>(store: Arc<dyn MetaStore>, mut f: F) -> Result<T, E>
+pub async fn run_read<T, E, F>(store: Arc<dyn MetaStore>, f: F) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<StoreError> + Send + 'static,
+    F: FnMut(&mut dyn ReadTx) -> Result<T, E> + Send + 'static,
+{
+    read_on_worker(store, false, f).await
+}
+
+/// Best-effort monitoring across a large directory. Unlike `run_read`, the
+/// rows may span several snapshots. Restricted to read-only operator reports.
+pub async fn run_report<T, E, F>(store: Arc<dyn MetaStore>, f: F) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<StoreError> + Send + 'static,
+    F: FnMut(&mut dyn ReadTx) -> Result<T, E> + Send + 'static,
+{
+    read_on_worker(store, true, f).await
+}
+
+async fn read_on_worker<T, E, F>(store: Arc<dyn MetaStore>, report: bool, mut f: F) -> Result<T, E>
 where
     T: Send + 'static,
     E: From<StoreError> + Send + 'static,
@@ -606,7 +631,7 @@ where
     let res = tokio::task::spawn_blocking(move || {
         let mut slot_err: Option<E> = None;
         let mut slot_ok: Option<T> = None;
-        let r = store.read(&mut |tx| {
+        let mut callback = |tx: &mut dyn ReadTx| {
             slot_err = None;
             slot_ok = None;
             let mut spy = ConflictSpy {
@@ -627,7 +652,12 @@ where
                     Err(StoreError::Aborted)
                 }
             }
-        });
+        };
+        let r = if report {
+            store.read_report(&mut callback)
+        } else {
+            store.read(&mut callback)
+        };
         finish(r, slot_ok, slot_err)
     })
     .await;

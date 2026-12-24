@@ -117,3 +117,31 @@ fn token_buckets_are_atomic_across_classes_and_failures() -> Result<()> {
     assert_eq!(store.sweep_limits()?, 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+fn only_reports_advance_past_their_original_snapshot() -> Result<()> {
+    let db = open()?;
+    let change = |i| db.write(&mut |tx| tx.put(Table::Log, b"row", &[i]));
+    change(1)?;
+    db.read(&mut |tx| {
+        assert_eq!(tx.get(Table::Log, b"row")?, Some(vec![1]));
+        change(2)?;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let page = tx.scan(
+            Table::Log,
+            crate::store::KeyRange::all(),
+            1,
+            crate::store::Dir::Asc,
+        )?;
+        assert_eq!(page[0].1, [1]);
+        Ok(())
+    })?;
+    db.read_report(&mut |tx| {
+        assert_eq!(tx.get(Table::Log, b"row")?, Some(vec![2]));
+        change(3)?;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(tx.get(Table::Log, b"row")?, Some(vec![3]));
+        Ok(())
+    })
+}

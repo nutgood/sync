@@ -146,6 +146,7 @@ impl FoundationStore {
             plan,
             turn: None,
             raw,
+            report_since: None,
             live: Vec::new(),
             next_event: 0,
             cache: HashMap::new(),
@@ -207,6 +208,15 @@ impl MetaStore for FoundationStore {
         })
     }
 
+    fn read_report(&self, f: &mut ReadFn<'_>) -> Result<()> {
+        retry(|| {
+            self.execute(None, |tx| {
+                tx.report_since = Some(Instant::now());
+                f(tx)
+            })
+        })
+    }
+
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
         let mut staged = HashMap::new();
         retry(|| {
@@ -231,6 +241,7 @@ struct Tx<'a> {
     plan: Option<&'a mut WriteRetry>,
     turn: Option<limits::Turn>,
     raw: Transaction,
+    report_since: Option<Instant>,
     live: Vec<bytes::Bytes>,
     next_event: u32,
     cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
@@ -244,7 +255,30 @@ impl Tx<'_> {
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
-        f(self).inspect_err(|e| self.error = Some(e.clone()))
+        self.renew_report()
+            .and_then(|()| f(self))
+            .inspect_err(|e| self.error = Some(e.clone()))
+    }
+
+    // Only the read_report entry point opts in. A point operation or page
+    // always reads a single version. Keep the exclusive key cursor between
+    // pages, but drop all caches tied to an earlier snapshot.
+    fn renew_report(&mut self) -> Result<()> {
+        let Some(start) = self.report_since else {
+            return Ok(());
+        };
+        if start.elapsed() < std::time::Duration::from_secs(1) && self.cache.len() < 32_768 {
+            return Ok(());
+        }
+        debug_assert!(self.plan.is_none());
+        let raw = self.store.begin()?;
+        self.store.fence(&raw)?;
+        self.raw = raw;
+        self.cache.clear();
+        self.bulk.clear();
+        self.parts = parts::Pending::default();
+        self.report_since = Some(Instant::now());
+        Ok(())
     }
 
     fn key(&self, table: Table, key: &[u8]) -> Result<Vec<u8>> {

@@ -62,6 +62,15 @@ impl MetaStore for Spy {
             })
         })
     }
+    fn read_report(&self, f: &mut ReadFn<'_>) -> DbResult<()> {
+        self.db.read_report(&mut |tx| {
+            f(&mut SpyTx {
+                tx,
+                log: &self.log,
+                chains: Default::default(),
+            })
+        })
+    }
     fn write(&self, f: &mut WriteFn<'_>) -> DbResult<()> {
         self.db.write(f)
     }
@@ -161,6 +170,10 @@ struct Host {
 
 impl Host {
     async fn new(database: DatabaseConfig) -> Self {
+        Self::with_store(database, None).await
+    }
+
+    async fn with_store(database: DatabaseConfig, store: Option<Arc<dyn MetaStore>>) -> Self {
         use fsync_proto::json::b64_encode;
         let dir = tempfile::tempdir().unwrap();
         // Replicas have to agree on who can waive metering.
@@ -176,7 +189,9 @@ impl Host {
             public_key: b64_encode(issuer.public_key().as_bytes()),
         }];
         let mut deps = ServerDeps::from_config(&cfg).await.unwrap();
-        if database.enabled() {
+        if let Some(meta) = store {
+            deps.meta = meta;
+        } else if database.enabled() {
             // Several replicas and test runs share this database without
             // its paired volume. The directory never reads an object.
             let options = database.clone();
@@ -924,11 +939,28 @@ async fn measure<T>(host: &Host, label: &str, work: impl Future<Output = T>) -> 
 
 /// One service per ten people, three spaces and one shared space each.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "benchmark. Uses SQLite, or an empty PostgreSQL database in FSYNC_TEST_DATABASE_URL_FILE"]
+#[ignore = "benchmark. Uses SQLite or a disposable PostgreSQL or FoundationDB instance"]
 async fn benchmark_large_directory() {
     let people: usize =
         std::env::var("FSYNC_BENCH_ACCOUNTS").map_or(10_000, |v| v.parse().unwrap());
-    let host = if std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").is_some() {
+    #[cfg(feature = "foundationdb")]
+    let hosted = std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE").map(|file| {
+        tokio::task::spawn_blocking(move || {
+            use fsync_server::store::{FoundationConfig, FoundationStore};
+            let config = FoundationConfig {
+                cluster_file: Some(file.into()),
+                prefix: Some(hex::encode(&fsync_crypto::rng::random32().unwrap()[..8])),
+                ..Default::default()
+            };
+            Arc::new(FoundationStore::open(&config).unwrap()) as Arc<dyn MetaStore>
+        })
+    });
+    #[cfg(not(feature = "foundationdb"))]
+    let hosted = None::<tokio::task::JoinHandle<Arc<dyn MetaStore>>>;
+    let fdb = hosted.is_some();
+    let host = if let Some(store) = hosted {
+        Host::with_store(DatabaseConfig::default(), Some(store.await.unwrap())).await
+    } else if std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").is_some() {
         Host::postgres(4).await
     } else {
         Host::new(DatabaseConfig::default()).await
@@ -961,7 +993,9 @@ async fn benchmark_large_directory() {
         })
         .await;
     }
-    let backend = if host.admin.state.cfg.database.enabled() {
+    let backend = if fdb {
+        "FoundationDB"
+    } else if host.admin.state.cfg.database.enabled() {
         "PostgreSQL"
     } else {
         "SQLite"
@@ -972,8 +1006,10 @@ async fn benchmark_large_directory() {
     // Fill connection and allocator caches before measuring.
     h.detail(user).await.unwrap();
     measure(h, "one account", h.detail(user)).await.unwrap();
-    measure(h, "summary", h.summary(true)).await;
-    measure(h, "list, first page", h.list(all("person", "", "", ""))).await;
+    let overview = measure(h, "summary", h.summary(true)).await;
+    let users = measure(h, "list, first page", h.list(all("person", "", "", ""))).await;
+    assert_eq!(overview["totals"]["people"], people);
+    assert_eq!(users["total"], people);
     let mut page = all("person", "", "", "");
     page.offset = 100;
     measure(h, "list, second page", h.list(page)).await;
@@ -991,6 +1027,11 @@ async fn benchmark_large_directory() {
         h.list(all("person", "", "", "none")),
     )
     .await;
+    if fdb {
+        // The old all-in-memory single snapshot is not a valid baseline
+        // for a directory beyond the native transaction lifetime.
+        return;
+    }
     let (users, _) = measure(
         h,
         "previous snapshot, any request",

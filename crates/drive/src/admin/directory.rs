@@ -4,7 +4,8 @@
 //!
 //! One account is read directly through its indexes. Totals and filters
 //! have to visit every account. These scans stream in bounded memory and run
-//! one at a time. Only their small results are cached. Do not retain master
+//! one at a time. On FoundationDB they may cross snapshots. Only their
+//! small results are cached. Do not retain master
 //! blobs, chain snapshots, session secrets or other private rows.
 mod accounts;
 mod scan;
@@ -26,7 +27,7 @@ use fsync_server::{
     auth::session,
     domain::usage,
     store::{
-        Dir, KeyRange, Table, run_read,
+        Dir, KeyRange, Table, run_read, run_report,
         tables::{self as t, AccountKind, AccountStatus},
     },
 };
@@ -137,7 +138,7 @@ impl Cache {
             let generation = shared.generation.load(Ordering::SeqCst);
             let started = Instant::now();
             let db = state.meta.clone();
-            let value = Arc::new(run_read(db, move |tx| scan::overview(tx, &state)).await?);
+            let value = Arc::new(run_report(db, move |tx| scan::overview(tx, &state)).await?);
             *lock(&shared.overview) = Some(Entry {
                 generation,
                 started,
@@ -166,7 +167,7 @@ impl Cache {
             let (state, filter) = (state.clone(), filter.clone());
             let (flight, abandoned) = (flight.clone(), abandon.0.clone());
             // The blocking callback holds the flight until it has stopped.
-            run_read(state.meta.clone(), move |tx| {
+            run_report(state.meta.clone(), move |tx| {
                 let _flight = &flight;
                 scan::select(tx, &state, &filter, &abandoned, scan::SELECTION)
             })
