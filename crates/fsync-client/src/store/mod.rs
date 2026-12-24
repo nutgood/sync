@@ -20,19 +20,23 @@ use crate::host::{BlobKind, BlobWrite, DynStore, StoreError, TableId, WriteBatch
 /// Implements `KEYS`, `Encode` and strict `Decode` for a record whose fields are all
 /// required text keys, listed in canonical key order (C-5.2).
 macro_rules! cbor_record {
-    ($t:ident { $($f:ident : $key:literal),* $(,)? }) => {
+    ($t:ident { $($f:ident : $key:literal),* $(,)? $(; $tail:ident : $tail_key:literal)? }) => {
         impl $t {
             /// Map keys in canonical order.
             #[allow(dead_code)]
-            pub const KEYS: &'static [&'static str] = &[$($key),*];
+            pub const KEYS: &'static [&'static str] = &[$($key),* $(, $tail_key)?];
         }
         impl fsync_proto::codec::Encode for $t {
             fn encode(&self, e: &mut fsync_proto::codec::Encoder) {
-                e.map(Self::KEYS.len());
+                e.map(Self::KEYS.len() $(- usize::from(self.$tail.is_none()))?);
                 $(
                     e.text($key);
                     fsync_proto::codec::Encode::encode(&self.$f, e);
                 )*
+                $(if let Some(value) = &self.$tail {
+                    e.text($tail_key);
+                    fsync_proto::codec::Encode::encode(value,e);
+                })?
             }
         }
         impl fsync_proto::codec::Decode for $t {
@@ -41,8 +45,9 @@ macro_rules! cbor_record {
             ) -> Result<Self, fsync_proto::codec::DecodeError> {
                 let mut m = fsync_proto::codec::MapDecoder::strict(d)?;
                 $( let $f = m.req($key)?; )*
+                $( let $tail = m.opt($tail_key)?; )?
                 m.finish()?;
-                Ok($t { $($f),* })
+                Ok($t { $($f),* $(, $tail)? })
             }
         }
     };
@@ -934,6 +939,9 @@ pub struct Intent {
     pub created_ms: u64,
     /// Ciphertext bytes still to upload.
     pub pending_bytes: u64,
+    /// An explicit trash decision. Never sign for another head or deliver
+    /// through the ordinary append route, including after a local restart.
+    pub discard_base_head: Option<Head>,
 }
 cbor_record!(Intent {
     id: "id",
@@ -945,7 +953,8 @@ cbor_record!(Intent {
     uploads: "uploads",
     attempts: "attempts",
     created_ms: "created_ms",
-    pending_bytes: "pending_bytes",
+    pending_bytes: "pending_bytes";
+    discard_base_head: "discard_base_head"
 });
 
 /// A version retained by an explicit pin or its parent folder.
@@ -1405,6 +1414,7 @@ mod tests {
             attempts: 0,
             created_ms: 1,
             pending_bytes: 0,
+            discard_base_head: Some(Head([8; 32])),
         });
         roundtrip(&UploadJob {
             edges: vec![ChunkId([1; 32])],

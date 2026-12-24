@@ -222,6 +222,11 @@ pub(crate) async fn settle(inner: &Inner, cell: &SpaceCell) -> Result<(), Error>
 }
 
 fn needs_validation(intent: &Intent) -> bool {
+    // A discard plan already checked every node at its exact log head.
+    // Do not run the live-parent check on descendants of trashed folders.
+    if intent.discard_base_head.is_some() {
+        return false;
+    }
     crate::streams::guarded_intent(intent)
         || intent.ops.iter().any(|op| {
             matches!(op.kind.as_str(), "tree" | "version" | "doc")
@@ -266,6 +271,14 @@ async fn destinations_live(
             Input::Version(v) if op.kind == "version" => Some(v.node),
             // Trash recovery may immediately move a restored orphan to the root.
             Input::Tree(TreeOp::Restore { node }) => {
+                if tree
+                    .record(*node)
+                    .await
+                    .map_err(terr)?
+                    .is_some_and(|r| r.mount.is_none() && crate::trash::discarded(&r))
+                {
+                    return Ok(false);
+                }
                 restored.insert(*node);
                 None
             }
@@ -348,6 +361,20 @@ pub(crate) async fn enqueue(
     pending_bytes: u64,
     extra: impl FnOnce(u64) -> WriteBatch,
 ) -> Result<u64, Error> {
+    enqueue_guarded(inner, s, label, ops, uploads, pending_bytes, None, extra).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_guarded(
+    inner: &Inner,
+    s: &SpaceId,
+    label: String,
+    ops: Vec<PlainOp>,
+    uploads: Vec<ManifestId>,
+    pending_bytes: u64,
+    discard_base_head: Option<fsync_proto::ids::Head>,
+    extra: impl FnOnce(u64) -> WriteBatch,
+) -> Result<u64, Error> {
     if ops.is_empty() {
         return Err(Error::InvalidArgument(
             "an intent needs at least one op".into(),
@@ -369,6 +396,7 @@ pub(crate) async fn enqueue(
         attempts: 0,
         created_ms: inner.now_ms(),
         pending_bytes,
+        discard_base_head,
     };
     put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
     b.extend(extra(id));
@@ -416,6 +444,7 @@ pub(crate) async fn enqueue_many(
             attempts: 0,
             created_ms: inner.now_ms(),
             pending_bytes: 0,
+            discard_base_head: None,
         };
         put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
         ids.push(id);
@@ -504,6 +533,14 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
     };
     if intent.signed.is_some() || recovery_only(&intent) {
         return Ok(());
+    }
+    if intent
+        .discard_base_head
+        .is_some_and(|head| head != cell.rec().head)
+    {
+        drop(st);
+        cancel(inner, cell, id).await?;
+        return Err(crate::trash::changed());
     }
     if crate::streams::stale(cell, &intent)? {
         return block(
@@ -843,7 +880,12 @@ pub(crate) async fn flush_space(
         };
         let r = inner
             .api
-            .log_append(&s, signed.bytes.0.clone(), cell.base())
+            .log_append(
+                &s,
+                signed.bytes.0.clone(),
+                cell.base(),
+                first.discard_base_head.is_some(),
+            )
             .await;
         match r {
             Ok(_) => {
@@ -898,6 +940,28 @@ async fn handle_append_error(
         return Err(e);
     };
     inner.set_online(true);
+    // A rejected deletion has no user data to recover, and must not block
+    // future writes or be retried against a newer view of the trash.
+    if intent.discard_base_head.is_some()
+        && matches!(
+            code,
+            ErrorCode::HeadConflict
+                | ErrorCode::NotFound
+                | ErrorCode::NotAdmin
+                | ErrorCode::NotMember
+                | ErrorCode::NotWriter
+                | ErrorCode::InvalidRequest
+                | ErrorCode::BatchTooLarge
+                | ErrorCode::QuotaExceeded
+        )
+    {
+        cancel_sent(inner, cell, &intent).await?;
+        if *code == ErrorCode::HeadConflict {
+            crate::sync_loop::catch_up(inner, cell).await?;
+            return Err(crate::trash::changed());
+        }
+        return Err(e);
+    }
     match code {
         ErrorCode::StaleKeyring => {
             retries.stale += 1;
@@ -1096,6 +1160,7 @@ mod tests {
             attempts: 0,
             created_ms: 5,
             pending_bytes: 7,
+            discard_base_head: None,
         };
         let p = PendingWrite::from(&i);
         assert_eq!(p.state, "blocked");
@@ -1120,6 +1185,7 @@ mod tests {
             attempts: 0,
             created_ms: 5,
             pending_bytes: 0,
+            discard_base_head: None,
         };
         let mut b = WriteBatch::default();
         put_rec(

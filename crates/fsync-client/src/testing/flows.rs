@@ -830,6 +830,72 @@ fn problem_resp(code: fsync_proto::ErrorCode) -> crate::host::HttpResponse {
     }
 }
 
+#[test]
+fn trash_retry_after_restart_uses_the_same_signed_page_and_never_falls_back() {
+    let srv = server();
+    let store = MemoryStore::new();
+    let user = "survey@example.org";
+    let a = open(&srv, &store, user, "laptop");
+    signed_up(&a);
+    let s = block_on(a.create_space("files")).unwrap();
+    let file = block_on(s.mkdir("/test")).unwrap();
+    let node = file.id();
+    block_on(file.delete()).unwrap();
+    let plan = block_on(s.plan_trash(&[node])).unwrap();
+    let once = std::rc::Rc::new(core::cell::Cell::new(true));
+    let bad = once.clone();
+    srv.set_tamper(move |req, resp| {
+        if req.url.ends_with("/trash/log") && bad.replace(false) {
+            assert_eq!(resp.status, 200);
+            *resp = problem_resp(fsync_proto::ErrorCode::Unavailable);
+        }
+    });
+    let before = srv.log_len(&s.id());
+    assert!(block_on(s.discard_trash(plan)).is_err());
+    assert!(!once.get());
+    assert_eq!(srv.log_len(&s.id()), before + 1);
+    drop((file, s, a));
+    srv.set_intercept(|req| {
+        if req.method == crate::host::Method::Post && req.url.ends_with("/log") {
+            assert!(req.url.ends_with("/trash/log"));
+        }
+        None
+    });
+    let a = open(&srv, &store, user, "laptop");
+    let s = block_on(a.space("files")).unwrap();
+    block_on(s.flush()).unwrap();
+    assert_eq!(srv.log_len(&s.id()), before + 1);
+    assert!(block_on(s.pending()).unwrap().is_empty());
+    assert!(
+        block_on(block_on(s.directory()).unwrap().entry(node))
+            .unwrap()
+            .discarded()
+    );
+}
+
+#[test]
+fn unsupported_trash_endpoint_leaves_the_item_restorable() {
+    let srv = server();
+    let a = open(&srv, &MemoryStore::new(), "survey@example.org", "laptop");
+    signed_up(&a);
+    let s = block_on(a.create_space("files")).unwrap();
+    let file = block_on(s.mkdir("/test")).unwrap();
+    block_on(file.delete()).unwrap();
+    let plan = block_on(s.plan_trash(&[file.id()])).unwrap();
+    let before = srv.log_len(&s.id());
+    srv.set_intercept(|req| {
+        req.url
+            .ends_with("/trash/log")
+            .then(|| problem_resp(fsync_proto::ErrorCode::NotFound))
+    });
+    assert!(block_on(s.discard_trash(plan)).is_err());
+    assert_eq!(srv.log_len(&s.id()), before);
+    assert!(block_on(s.pending()).unwrap().is_empty());
+    block_on(file.restore_from_trash()).unwrap();
+    block_on(s.flush()).unwrap();
+    assert!(block_on(s.node("/test")).unwrap().is_some());
+}
+
 /// C-16.4: `quota_exceeded` blocks the intent (event, status), `retry_blocked` resumes.
 #[test]
 fn quota_blocks_and_retry() {

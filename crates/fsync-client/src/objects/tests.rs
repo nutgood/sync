@@ -540,6 +540,81 @@ fn versions_restore_delete_undelete() {
     ));
 }
 
+#[test]
+fn trash_plan_walks_live_descendants_in_pages_and_preserves_other_trash() {
+    let (srv, a, s) = setup("owner@example.org");
+    let parent = block_on(s.mkdir("/fieldwork")).unwrap();
+    let separately = put(&s, "/fieldwork/old", vec![1]);
+    let file = put(&s, "/fieldwork/data", vec![2]);
+    let version = block_on(file.conflicts()).unwrap()[0].id;
+    let mut tx = s.tx();
+    for i in 0..260 {
+        block_on(tx.mkdir(&format!("/fieldwork/set-{i}"))).unwrap();
+    }
+    block_on(tx.commit()).unwrap();
+    block_on(separately.delete()).unwrap();
+    block_on(parent.delete()).unwrap();
+    let plan = block_on(s.plan_trash(&[parent.id()])).unwrap();
+    assert_eq!((plan.items(), plan.shortcuts()), (262, 0));
+    let before = srv.log_len(&s.id());
+    block_on(s.discard_trash(plan)).unwrap();
+    assert_eq!(srv.log_len(&s.id()) - before, 5);
+    for id in [parent.id(), file.id()] {
+        let entry = block_on(block_on(s.directory()).unwrap().entry(id)).unwrap();
+        assert!(entry.discarded());
+        assert!(block_on(s.plan_trash(&[id])).is_err());
+    }
+    assert!(matches!(
+        block_on(file.restore_from_trash()),
+        Err(Error::VersionGone)
+    ));
+    assert!(matches!(
+        block_on(file.restore(version)),
+        Err(Error::VersionGone)
+    ));
+    assert!(matches!(
+        block_on(file.at(version)),
+        Err(Error::VersionGone)
+    ));
+    assert!(block_on(file.versions()).unwrap().is_empty());
+    assert!(block_on(separately.restore_from_trash()).unwrap());
+    block_on(s.flush()).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, "owner@example.org");
+    let replica = block_on(b.space("files")).unwrap();
+    let d = block_on(replica.directory()).unwrap();
+    assert!(block_on(d.entry(parent.id())).unwrap().discarded());
+    assert!(block_on(d.entry(file.id())).unwrap().discarded());
+    assert!(!block_on(d.entry(separately.id())).unwrap().deleted);
+}
+
+#[test]
+fn trash_discard_cannot_rebase_over_another_devices_restore() {
+    let (srv, a, s) = setup("owner@example.org");
+    let file = put(&s, "/draft", vec![1, 2]);
+    assert!(block_on(s.plan_trash(&[file.id()])).is_err());
+    assert!(block_on(s.plan_trash(&[fsync_tree::ROOT])).is_err());
+    block_on(file.delete()).unwrap();
+    block_on(s.flush()).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, "owner@example.org");
+    let other = block_on(b.space("files")).unwrap();
+    let plan = block_on(s.plan_trash(&[file.id()])).unwrap();
+    let remote = block_on(other.node_by_id(file.id())).unwrap().unwrap();
+    block_on(remote.restore_from_trash()).unwrap();
+    block_on(other.flush()).unwrap();
+    let before = srv.log_len(&s.id());
+    assert!(matches!(
+        block_on(s.discard_trash(plan)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(srv.log_len(&s.id()), before);
+    assert!(block_on(s.pending()).unwrap().is_empty());
+    assert_eq!(block_on(file.read_all()).unwrap(), vec![1, 2]);
+    // The rejected page must not consume a device sequence or block the outbox.
+    block_on(file.delete()).unwrap();
+    block_on(s.flush()).unwrap();
+    assert_eq!(srv.log_len(&s.id()), before + 1);
+}
+
 /// spec 8.2 / C-10.5: concurrent writes from two devices leave two heads; the winner is the
 /// later position; `resolve` merges them; a `Conflict` event is emitted.
 #[test]

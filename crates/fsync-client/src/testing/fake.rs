@@ -680,9 +680,24 @@ impl FakeServer {
                 }
                 Ok(cbor(out))
             }
-            (Method::Post, ["v1", "spaces", s, "log"]) => {
+            (Method::Post, ["v1", "spaces", s, "log"] | ["v1", "spaces", s, "trash", "log"]) => {
                 let t = self.session(req, &full)?;
                 let s = SpaceId::from_hex(s).ok_or_else(|| problem(ErrorCode::NotFound, "id"))?;
+                if full.ends_with("/trash/log") {
+                    let state = self.state.borrow();
+                    let sp = state
+                        .spaces
+                        .get(&s)
+                        .ok_or_else(|| problem(ErrorCode::NotFound, "space"))?;
+                    if t.account != sp.keyring.owner() {
+                        return Err(problem(ErrorCode::NotAdmin, "owner"));
+                    }
+                    let batch: fsync_proto::log::Batch = from_slice(&req.body)
+                        .map_err(|_| problem(ErrorCode::InvalidRequest, "batch"))?;
+                    if batch.seen_head != sp.head() && !sp.log.iter().any(|(_, b)| b == &req.body) {
+                        return Err(problem(ErrorCode::HeadConflict, "changed"));
+                    }
+                }
                 self.log_append(&t, &s, &req.body)
             }
             (Method::Post, ["v1", "keyring"]) => {

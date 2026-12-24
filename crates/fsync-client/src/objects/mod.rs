@@ -198,6 +198,7 @@ pub(crate) struct Stage {
     /// `(op index, record)` of local versions (C-10.1 step 6).
     pub versions: Vec<(u32, VersionRecord)>,
     pub pending_bytes: u64,
+    pub discard_base_head: Option<fsync_proto::ids::Head>,
     pub keys: Rc<EpochKeys>,
     pub account: AccountId,
     pub device: DeviceId,
@@ -226,6 +227,7 @@ impl Stage {
             holds: Vec::new(),
             versions: Vec::new(),
             pending_bytes: 0,
+            discard_base_head: None,
             keys,
             account: id.account_id(),
             device: id.device_id(),
@@ -557,13 +559,14 @@ impl Stage {
         let state = self.state;
         let next_seq = self.seq + 1;
         let gen0 = self.prov_gen;
-        let id = crate::outbox::enqueue(
+        let id = crate::outbox::enqueue_guarded(
             inner,
             &s,
             label,
             self.ops,
             uploads,
             self.pending_bytes,
+            self.discard_base_head,
             |intent| {
                 let mut b = WriteBatch::default();
                 for j in &jobs {

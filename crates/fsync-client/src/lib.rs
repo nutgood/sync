@@ -43,6 +43,7 @@ pub mod store;
 pub mod streams;
 mod sync_loop;
 mod transfer;
+mod trash;
 mod tree;
 mod versions;
 pub mod views;
@@ -86,6 +87,7 @@ pub use outbox::PendingWrite;
 pub use pins::{PinInfo, PinState, PinStatus, StreamPin};
 pub use store::memory::MemoryStore;
 pub use transfer::{Transfer, TransferPhase, TransferProgress};
+pub use trash::TrashPlan;
 
 use crate::inner::{Inner, SpaceCell};
 use crate::store::{put_rec, space_name_key, table};

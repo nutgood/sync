@@ -639,9 +639,11 @@ impl Api {
         s: &SpaceId,
         batch: Vec<u8>,
         base: Option<String>,
+        discard: bool,
     ) -> Result<LogAppendResponse, Error> {
+        let action = if discard { "trash/log" } else { "log" };
         self.json_resp(
-            Req::new(Method::Post, format!("/v1/spaces/{}/log", s.to_hex()))
+            Req::new(Method::Post, format!("/v1/spaces/{}/{action}", s.to_hex()))
                 .cbor(batch)
                 .base(base),
         )

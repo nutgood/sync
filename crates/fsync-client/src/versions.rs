@@ -232,6 +232,9 @@ pub(crate) async fn at(
         && r.version_id == id
     {
         let current = state.record(node).await.map_err(terr)?;
+        if current.as_ref().is_some_and(crate::trash::discarded) {
+            return Err(Error::VersionGone);
+        }
         let heads = current.as_ref().map_or(&[][..], |r| r.heads.as_slice());
         return Ok(info_of(&r, heads));
     }
@@ -256,6 +259,9 @@ pub(crate) async fn versions(
     node: NodeId,
 ) -> Result<Vec<VersionInfo>, Error> {
     let current = state.record(node).await.map_err(terr)?;
+    if current.as_ref().is_some_and(crate::trash::discarded) {
+        return Ok(Vec::new());
+    }
     let heads = current.as_ref().map_or(&[][..], |r| r.heads.as_slice());
     let mut recs = records_of(inner, s, &node).await?;
     recs.sort_by_key(|r| core::cmp::Reverse((r.0, r.1)));
@@ -306,6 +312,9 @@ pub(crate) async fn restore(
     v: VersionId,
 ) -> Result<VersionId, Error> {
     let rec = stage.record(node).await?.ok_or(Error::NotFound)?;
+    if crate::trash::discarded(&rec) {
+        return Err(Error::VersionGone);
+    }
     let m = material(inner, &stage.space, &stage.state, node, v).await?;
     stage.version_op(node, head_ids(&rec), &m).await
 }
@@ -339,6 +348,7 @@ pub(crate) async fn delete(stage: &mut Stage, node: NodeId) -> Result<(), Error>
     if rec.deleted {
         return Err(Error::InvalidArgument("already deleted".into()));
     }
+    crate::trash::clear_marker(stage, node, &rec).await?;
     let heads = head_ids(&rec);
     if !heads.is_empty() {
         stage.tombstone(node, heads).await?;
@@ -364,6 +374,9 @@ pub(crate) async fn restore_from_trash(
     if !rec.deleted {
         return Err(Error::InvalidArgument("not deleted".into()));
     }
+    if rec.mount.is_none() && crate::trash::discarded(&rec) {
+        return Err(Error::VersionGone);
+    }
     if rec.moved_to.is_some() || node == ROOT {
         return Err(Error::InvalidArgument(
             "cannot restore a moved item or space root".into(),
@@ -377,6 +390,7 @@ pub(crate) async fn restore_from_trash(
     let destination = if relocated { ROOT } else { parent };
     crate::directory::check_target(stage, destination, name, None).await?;
 
+    crate::trash::clear_marker(stage, node, &rec).await?;
     stage.tree(TreeOp::Restore { node }).await?;
     if relocated {
         stage
