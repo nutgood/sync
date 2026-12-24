@@ -93,6 +93,10 @@ instances on the same host. Each instance has a pool of twelve.
 
 ## Sync clients
 
+For a separate comparison of signed uploads and encrypted browser transfers
+on SQLite and PostgreSQL 19, see the [local file storage study](file-storage/README.md).
+Its CSVs are independent of the SDK report.
+
 The **SDK** report uses [clients.csv](clients.csv), the
 [destination study](destinations.csv), [browser exports](exports.csv)
 and [API builds](servers.csv).

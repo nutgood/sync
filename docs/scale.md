@@ -43,6 +43,10 @@ For a separate comparison of PostgreSQL commit, notification and snapshot costs,
 
 ## Measure API operations
 
+The [local file storage comparison](impl/benchmarks/file-storage/README.md)
+shows how concurrency changes server throughput and how those gains compare
+with time to transfer a file between two browsers.
+
 Start with a loopback SQLite run. The report file must be new.
 
 ```sh
@@ -190,6 +194,8 @@ These tests use temporary PostgreSQL containers and local files. They need no ob
 - `--files-switch` holds a read open on the original database and routes fresh connections to a separate logical copy. The server must regain admission, discard the old read and keep a republished file through cleanup. Only disposable databases participate. Never operate two writable primaries during a real failover.
 
 ## Decide whether to expand
+
+Use the [Prometheus queries](monitoring.md#read-the-measurements) during the same workload on every replica. Compare server response time with the separate browser measurements. A single file can involve several chunk requests and a log commit.
 
 Repeat with a long-lived database at the anticipated key distribution and with the slowest storage tier. Track first-byte and complete transfer times, p95 and p99 request latency, throughput, retries, quota and spool rejections, session revocations, maintenance age, database and object errors, WAL and standby lag. Check the busiest account separately. An extra API server cannot fix a saturated database, disk or bucket.
 
