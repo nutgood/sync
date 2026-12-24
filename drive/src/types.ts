@@ -275,6 +275,7 @@ export type RequestData = {
 export type Packet = {
   id: number; request: RequestData; blob?: Blob; stream?: WritableStream;
   preview?: "thumbnails" | "previews";
+  libraryEdit?: boolean;
 };
 export type WorkerMessage = Packet | { cancelPreview: number } | { detach: true } | { lease:string };
 export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id:number; transferred:number } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };

@@ -135,7 +135,7 @@ export class LibraryClient {
   }
 
   async write(parent:number,name:string,data:Blob,replace:NativeEntry|undefined,signal:AbortSignal,progress:Progress,
-    resolve?:(name:string)=>Promise<string|undefined>){
+    purpose:"upload"|"edit",resolve?:(name:string)=>Promise<string|undefined>){
     validate(name);
     const begin=(name:string,old?:NativeEntry)=>this.request({
       op:"begin",parent,name,size:data.size,modified:data instanceof File?data.lastModified:undefined,replace:old?target(old):undefined,
@@ -147,7 +147,7 @@ export class LibraryClient {
       name=validate(copy);
       return begin(name);
     });
-    return this.continueWrite(staged.upload,name,data,0,signal,progress,resolve,true);
+    return this.continueWrite(staged.upload,name,data,0,signal,progress,resolve,purpose);
   }
 
   async resume(item:PendingUpload,data:File,signal:AbortSignal,check:Progress,progress:Progress,
@@ -177,11 +177,11 @@ export class LibraryClient {
         check(offset=end,through);
       }
     }
-    return this.continueWrite(upload,name,data,through,signal,progress,resolve,false);
+    return this.continueWrite(upload,name,data,through,signal,progress,resolve,"resume");
   }
 
   private async continueWrite(upload:string,name:string,data:Blob,from:number,signal:AbortSignal,progress:Progress,
-    resolve:((name:string)=>Promise<string|undefined>)|undefined,fresh:boolean){
+    resolve:((name:string)=>Promise<string|undefined>)|undefined,purpose:"resume"|"upload"|"edit"){
     try{
       progress(from,data.size);
       for(let offset=from;offset<data.size;){
@@ -194,7 +194,7 @@ export class LibraryClient {
         // this whole window would retransmit up to 64 MiB of good data.
         const next=await this.bridge.filesystemPart({
           library:this.library.id,upload,attempt,offset,length:chunk.size,
-        },chunk,signal,track);
+        },chunk,signal,track,purpose==="edit");
         signal.throwIfAborted();
         if(next!==offset+chunk.size)throw Error("The server confirmed an unexpected upload offset.");
         progress(offset=next,data.size);
@@ -220,7 +220,7 @@ export class LibraryClient {
     }catch(e){
       // A failed connection must leave durable progress available on
       // this device. A rejected resume must not erase another tab's work.
-      if(fresh && ((e as Error)?.name==="AbortError" || !(data instanceof File))){
+      if(purpose==="edit" || (purpose==="upload" && (e as Error)?.name==="AbortError")){
         await this.request({op:"cancel",upload},"done").catch(()=>{});
       }
       throw e;

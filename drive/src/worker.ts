@@ -471,7 +471,7 @@ async function handle(client:Client, { id, request, blob, stream }: Packet, sign
 // while keeping local recovery, downloads and previews independent. Only
 // commands that share a cursor or mutate data need a common queue.
 const lanes = {
-  libraryUploads:Promise.resolve(),libraryEdits:Promise.resolve(),
+  libraryUploads:Promise.resolve(),libraryEdits:Promise.resolve(),libraryStreams:Promise.resolve(),
   downloads:Promise.resolve(), exports:Promise.resolve(), previews:Promise.resolve(),
   thumbnails:Promise.resolve(), pages:Promise.resolve(), writes:Promise.resolve(),
   presence:Promise.resolve(), drafts:Promise.resolve(),
@@ -481,14 +481,17 @@ function enqueue<T>(lane:keyof typeof lanes,run:()=>Promise<T>){
   lanes[lane]=job.then(()=>{},()=>{});
   return job;
 }
-function lane({request, preview}: Packet) {
+function lane({request, preview, stream, libraryEdit}: Packet) {
   switch (request.op) {
     case "latestDraft": case "stageDraft": case "discardDraft": case "drafts": return "drafts";
     case "readPreview": return preview ?? "previews";
     case "readZip": return "downloads";
-    case "filesystemRead": case "read": case "getBlob": return preview ?? "downloads";
+    // A streaming save can last hours. Keep short downloads and ZIP
+    // exports available to other tabs, even when the destination stalls.
+    case "filesystemRead": return stream ? "libraryStreams" : preview ?? "downloads";
+    case "read": case "getBlob": return preview ?? "downloads";
     case "filesystemSpaces": case "filesystem": return;
-    case "filesystemPart": return request.length<=4*1024*1024 ? "libraryEdits" : "libraryUploads";
+    case "filesystemPart": return libraryEdit || request.length<=4*1024*1024 ? "libraryEdits" : "libraryUploads";
     case "exportPending": return "exports";
     // Serialize leaves after shows, separately from uploads and durable writes.
     case "docPresence": return "presence";

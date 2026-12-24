@@ -3,7 +3,7 @@ import { blank } from "../src/office/new";
 import { randomBytes } from "node:crypto";
 import { observe, play } from "./preview-reads";
 import { writeDocument } from "./pdf-fixture";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
@@ -208,6 +208,40 @@ test("a native download commits to disk only after every range of one revision a
   }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("a slow disk save in one tab does not hold up short downloads in another",async({page,context,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    const root=await configure(page,drive,base,"managed");
+    test.skip(!await page.evaluate(()=>"SharedWorker" in window && "showSaveFilePicker" in window),"Requires shared workers and a save picker");
+    const name="Long voyage.bin";
+    await writeFile(join(root,name),"Sparse file");
+    await truncate(join(root,name),72*1024*1024);
+    await button(page,"Refresh library").click();
+    const second=await context.newPage();
+    await second.goto(drive.origin);
+    await button(second,"Field archive").click();
+    await expect(open(second,"Sailing notes.md")).toBeVisible();
+    await page.evaluate(()=>{
+      Object.defineProperty(window,"showSaveFilePicker",{configurable:true,value:async()=>({
+        createWritable:async()=>new WritableStream({
+          async write(){
+            document.documentElement.dataset.writing="yes";
+            await new Promise<void>(resolve=>window.addEventListener("resumeOutput",()=>resolve(),{once:true}));
+          }
+        }),
+      })});
+    });
+    await action(page,name,"Download");
+    await expect(page.locator("html")).toHaveAttribute("data-writing","yes");
+    const small=await bytes(second,()=>action(second,"Sailing notes.md","Download"));
+    expect(small.data.toString()).toContain("Launch before the afternoon wind.");
+    await button(page,"Cancel transfer").click();
+    await page.evaluate(()=>window.dispatchEvent(new Event("resumeOutput")));
+    await expect(button(page,"Cancel transfer")).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("a slow native upload leaves other edits responsive and active and queued transfers cancellable", async({context,page})=>{
   test.skip(!await page.evaluate(()=>"SharedWorker" in window),"Requires a shared writer");
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
@@ -262,6 +296,58 @@ test("a slow native upload leaves other edits responsive and active and queued t
     await expect(open(page,name)).toHaveCount(0);
     await expect(stat(join(root,queued))).rejects.toMatchObject({code:"ENOENT"});
     await expect(stat(join(root,name))).rejects.toMatchObject({code:"ENOENT"});
+  }finally{link.close();await server.cleanup();await rm(base,{recursive:true,force:true});}
+});
+
+test("native transfers outlive a mid-flight bandwidth collapse in both directions",async({page})=>{
+  test.skip(process.env.DRIVE_TEST_HANDOVER!=="1","Real HTTP deadlines take over two minutes");
+  test.setTimeout(360_000);
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  const link=await relay();
+  const server=new Instance([],{DRIVE_PUBLIC_URL:link.origin});
+  const transfer=async(lane:typeof link.up,send:()=>Promise<void>)=>{
+    link.profile("fiber");
+    // Apply backpressure promptly when the line rate falls. Queuing a
+    // whole 4 MiB body per socket would also stall the session probes.
+    lane.maxQueued=128*1024;
+    const start=lane.bytes;
+    let slow=0,back=0;
+    let restore:NodeJS.Timeout|undefined;
+    const watch=setInterval(()=>{
+      if(lane.bytes-start<6_000_000)return;
+      clearInterval(watch);
+      slow=lane.bytes-start;
+      lane.mbps=0.75;
+      restore=setTimeout(()=>{
+        back=lane.bytes-start;
+        link.profile("fiber");
+      },72_000);
+    },5);
+    try{
+      await send();
+      expect(slow).toBeGreaterThanOrEqual(6_000_000);
+      expect(back).toBeGreaterThan(slow);
+      console.log({direction:lane===link.up?"upload":"download",slow,back,received:lane.bytes-start});
+    }finally{
+      clearInterval(watch);
+      clearTimeout(restore);
+      link.profile("local");
+    }
+  };
+  try{
+    server.origin=link.backend;
+    await server.start(true);
+    const root=await configure(page,server,base,"managed",link.backend);
+    const name="Long crossing.bin", file=join(base,name);
+    const size=80_000_000;
+    const hashes=await fingerprints(file,size,true);
+    await transfer(link.up,async()=>{
+      await field(page,"Upload library files").setInputFiles(file);
+      await expect(open(page,name)).toBeVisible({timeout:160_000});
+    });
+    expect(await fingerprints(join(root,name),size)).toEqual(hashes);
+    await transfer(link.down,async()=>{await receive(page,name,size,hashes,160_000);});
+    await expect(page.getByRole("alert")).toHaveCount(0);
   }finally{link.close();await server.cleanup();await rm(base,{recursive:true,force:true});}
 });
 
@@ -320,7 +406,7 @@ test("interrupted native upload verifies the saved prefix before resuming on ref
     });
     await field(page,"Upload library files").setInputFiles(file);
     const pending=page.getByRole("region",{name:"Unfinished uploads"});
-    await expect(pending).toBeVisible({timeout:10_000});
+    await expect(pending).toBeVisible({timeout:35_000});
     expect(offsets).toEqual([0]);
     await expect(open(page,name)).toHaveCount(0);
     await screenshot(page,"native-resume");

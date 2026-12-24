@@ -130,7 +130,7 @@ export class Browser {
     if(!this.writable)throw Error("Choose a writable server folder first.");
     const progress=this.meter("Uploading",name);
     progress(0,data.size);
-    const file=await this.run(signal=>this.api.write(old?.parent??this.parent,name,data,old,signal,progress,this.resolve));
+    const file=await this.run(signal=>this.api.write(old?.parent??this.parent,name,data,old,signal,progress,"edit",this.resolve));
     this.success(file.name===name?"Saved to "+this.library().name:"Saved as "+file.name);
     void this.refresh();
     return file;
@@ -176,7 +176,7 @@ export class Browser {
             parent=id;
           }
           signal.throwIfAborted();
-          await api.write(parent,replace?.name??file.name,file,replace,signal,progress,this.resolve);
+          await api.write(parent,replace?.name??file.name,file,replace,signal,progress,"upload",this.resolve);
           complete++;
         }
       });

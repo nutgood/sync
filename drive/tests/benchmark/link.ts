@@ -43,6 +43,7 @@ export function suiteTimeout(network: Profile, sizes: number[], repeat: number) 
 class Lane {
   bytes = 0;
   next = 0;
+  maxQueued = 4 * 1024 * 1024;
   constructor(public mbps = 0, public delay = 0) {}
 
   attach(source:Socket, target:Socket) {
@@ -67,7 +68,7 @@ class Lane {
           break;
         }
       }
-      if (!drain && pending < 4 * 1024 * 1024) source.resume();
+      if (!drain && pending < this.maxQueued) source.resume();
       if (source.readableEnded && !queue.length) target.end();
     };
     source.on("data", (data:Buffer) => {
@@ -75,7 +76,7 @@ class Lane {
       this.next = Math.max(performance.now(), this.next) + ms;
       queue.push({ at:this.next + this.delay, data });
       pending += data.length;
-      if (pending >= 4 * 1024 * 1024 || drain) source.pause();
+      if (pending >= this.maxQueued || drain) source.pause();
       if (!timer && !drain) flush();
     });
     source.on("end", () => { if (!queue.length) target.end(); });

@@ -134,8 +134,8 @@ export class Bridge {
     return this.send({request:{...data,op:"filesystemRead"},stream,preview:progress?undefined:"previews"},signal,progress);
   }
 
-  filesystemPart(data:CallMap["filesystemPart"][0],blob:Blob,signal:AbortSignal,progress:(n:number)=>void):Promise<number>{
-    return this.send({request:{...data,op:"filesystemPart"},blob},signal,progress);
+  filesystemPart(data:CallMap["filesystemPart"][0],blob:Blob,signal:AbortSignal,progress:(n:number)=>void,libraryEdit:boolean):Promise<number>{
+    return this.send({request:{...data,op:"filesystemPart"},blob,libraryEdit},signal,progress);
   }
 
   readPreview(data: CallMap["readPreview"][0], signal?: AbortSignal): Promise<Blob|null> {

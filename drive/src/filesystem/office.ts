@@ -37,7 +37,7 @@ export class ServerDocuments {
     if(!this.writable)throw Error("This library is not writable right now.");
     const parent=prior?.parent??Number(this.folder.node);
     try{
-      const file=await this.api.write(parent,name,data,prior,new AbortController().signal,()=>{});
+      const file=await this.api.write(parent,name,data,prior,new AbortController().signal,()=>{},"edit");
       return this.item(file);
     }catch(e){
       if(conflict(e)){
