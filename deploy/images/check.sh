@@ -39,6 +39,23 @@ check() {
 api=127.0.0.1:8080
 app=127.0.0.1:8081
 admin=localhost:8080
+# Test private cluster-file rotation as the runtime UID on read-only images.
+docker run --rm "${common[@]}" "${data[@]}" --entrypoint sh \
+    "${SYNC_API_IMAGE:-sync-ci/sync:local}" -ec '
+    cd /app/drive-data
+    test -r /usr/share/doc/foundationdb/LICENSE
+    printf "%s\n" "test:abcd@127.0.0.1:4500:tls" >seed
+    sync-fdb-seed seed client
+    sed -i s/4500/4501/ client/fdb.cluster
+    sync-fdb-seed seed client
+    grep -q 4501 client/fdb.cluster
+    sed -i s/4500/4502/ seed
+    sync-fdb-seed seed client
+    grep -q 4502 client/fdb.cluster
+    echo "test:abcd@127.0.0.1:4500:tls,127.0.0.1:4501" >seed
+    if sync-fdb-seed seed client 2>/dev/null; then exit 1; fi
+    grep -q 4502 client/fdb.cluster
+'
 start "${SYNC_API_IMAGE:-sync-ci/sync:local}" 8080 "${data[@]}" \
     -e "DRIVE_PUBLIC_URL=http://$app" -e "FSYNC_ADMIN_PUBLIC_URL=http://$admin"
 check "$api" /.well-known/fsync.json 200

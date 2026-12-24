@@ -85,8 +85,14 @@ impl FoundationConfig {
             self.prefix = Some(v);
         }
         if let Some(v) = env("FSYNC_FDB_LIVE_ADDR") {
+            // A bare pod IP (including IPv6) from the Kubernetes downward API.
+            // Native deployments can specify an explicit socket address.
             self.live_addr = Some(
                 v.parse()
+                    .or_else(|_| {
+                        v.parse::<std::net::IpAddr>()
+                            .map(|ip| SocketAddr::new(ip, 7447))
+                    })
                     .map_err(|_| invalid("invalid FSYNC_FDB_LIVE_ADDR"))?,
             );
         }
@@ -149,6 +155,15 @@ mod tests {
         assert_eq!(c.validate().is_ok(), cfg!(feature = "foundationdb"));
         assert!(!format!("{c:?}").contains("private"));
         assert!(!format!("{c:?}").contains("0123456789abcdef"));
+        for (value, expected) in [
+            ("10.1.2.3", "10.1.2.3:7447"),
+            ("fd00::1", "[fd00::1]:7447"),
+            ("[fd00::2]:2750", "[fd00::2]:2750"),
+        ] {
+            let configured = c.apply_env(|k| (k == "FSYNC_FDB_LIVE_ADDR").then(|| value.into()));
+            assert_eq!(configured.is_ok(), cfg!(feature = "foundationdb"));
+            assert_eq!(c.live_addr, Some(expected.parse().unwrap()));
+        }
         c.live_addr = Some("0.0.0.0:0".parse().unwrap());
         assert!(c.validate().is_err());
         c.live_addr = None;

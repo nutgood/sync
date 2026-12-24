@@ -128,6 +128,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && install -d -m 0711 -o 10001 -g 10001 /run/sync/app /run/sync/postgres
 COPY --from=fdb-client /client/libfdb_c.so /usr/lib/libfdb_c.so
 COPY --from=fdb-client /client/LICENSE /usr/share/doc/foundationdb/LICENSE
+COPY --chmod=0755 deploy/images/fdb-seed.sh /usr/local/bin/sync-fdb-seed
 COPY LICENSE.md /app/LICENSE.md
 USER 10001:10001
 EXPOSE 8080
