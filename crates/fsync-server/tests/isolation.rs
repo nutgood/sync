@@ -1,4 +1,4 @@
-//! Real PostgreSQL transaction latency under unrelated writes. See docs/scale.md.
+//! Database transaction latency under unrelated writes. See docs/scale.md.
 //! Uses the same domain functions as the API. No object traffic or HTTP.
 use fsync_proto::{
     api::EdgesRequest,
@@ -29,6 +29,20 @@ fn id() -> [u8; 32] {
 }
 
 fn open() -> Db {
+    #[cfg(feature = "foundationdb")]
+    if let Some(path) = std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE") {
+        use fsync_server::store::{FoundationConfig, FoundationStore};
+        return Arc::new(
+            FoundationStore::open(&FoundationConfig {
+                cluster_file: Some(path.into()),
+                prefix: Some(
+                    std::env::var("FSYNC_TEST_FDB_PREFIX").expect("disposable FDB prefix"),
+                ),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
     Arc::new(
         PostgresStore::open(&DatabaseConfig {
             url_file: Some(
@@ -215,7 +229,8 @@ async fn manifest(
             .unwrap();
             stats.committed.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Err(_)) | Err(_) => {
+        other => {
+            eprintln!("manifest registration failed: {other:?}");
             stats.failures.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -240,8 +255,11 @@ async fn probes(other: Db, done: Arc<AtomicBool>) -> Vec<u64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a disposable PostgreSQL database and fresh JSONL output"]
+#[ignore = "requires a disposable database and fresh JSONL output"]
 async fn tenant_isolation() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let mut output = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -333,7 +351,7 @@ async fn tenant_isolation() {
 /// in different spaces. No owner, chunk, space or manifest is shared between
 /// clients. Each group uses an independent connection pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a dedicated PostgreSQL database and fresh JSONL output"]
+#[ignore = "requires a dedicated database and fresh JSONL output"]
 async fn concurrent_manifest_reuse() {
     let read = |var: &str, default| -> usize {
         std::env::var(var).map_or(default, |s| s.parse().unwrap())

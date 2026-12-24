@@ -12,12 +12,16 @@ workspace = true
 [features]
 # Exposes `fsync_server::testing` (server.md S-16). Off by default.
 testing = ["dep:tempfile"]
+# Native hosted servers only. The default server and portable clients need no libfdb_c.
+foundationdb = ["dep:foundationdb", "dep:pollster"]
 
 [[bin]]
 name = "fsync-server"
 path = "src/main.rs"
 
 [dependencies]
+foundationdb = { version = "0.12.0", default-features = false, features = ["fdb-7_4", "embedded-fdb-include"], optional = true }
+pollster = { workspace = true, optional = true }
 fsync-proto.workspace = true
 fsync-crypto.workspace = true
 serde.workspace = true

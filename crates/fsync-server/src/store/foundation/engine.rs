@@ -1,0 +1,269 @@
+//! Native FoundationDB transactions, run by the same blocking executor as
+//! SQLite and PostgreSQL. No process-local state is the source of truth.
+
+mod parts;
+mod rows;
+use super::{FoundationConfig, invalid};
+use crate::store::{
+    MetaStore, ReadFn, Rows, StoreError, StoreStats, Table, WriteFn, WriteRetry, write_backoff,
+};
+use foundationdb::{Database, FdbError, RangeOption, Transaction, options::TransactionOption};
+use pollster::block_on;
+use std::collections::HashMap;
+
+type Result<T> = std::result::Result<T, StoreError>;
+const FORMAT: &[u8] = b"fsync/fdb/1";
+const SCHEMA: u8 = 0;
+const ROOT_LEN: usize = 11;
+const TABLE_START: usize = ROOT_LEN + 1;
+
+// The C client's automatic idempotency handles ambiguous outcomes while it
+// can. Never give a possibly committed transaction to the outer retry loop.
+fn classify(error: FdbError) -> StoreError {
+    if error.is_maybe_committed() || error.code() == 1031 {
+        StoreError::Interrupted
+    } else if error.is_retryable_not_committed() {
+        StoreError::Conflict
+    } else {
+        StoreError::Backend(format!("FoundationDB error {}", error.code()))
+    }
+}
+
+fn commit(tx: Transaction) -> Result<()> {
+    if tracing::enabled!(tracing::Level::TRACE) {
+        tracing::trace!(
+            bytes = block_on(tx.get_approximate_size()).unwrap_or(-1),
+            "FoundationDB transaction size"
+        );
+    }
+    block_on(tx.commit())
+        .map(|_| ())
+        .inspect_err(|e| tracing::debug!(code = e.code(), "FoundationDB commit failed"))
+        .map_err(|e| classify(e.into()))
+}
+
+/// Each installation gets a fixed-width prefix. Byte 0 is the format,
+/// 1..=127 are protocol tables and higher tags are private to this backend.
+pub struct FoundationStore {
+    db: Database,
+    root: [u8; ROOT_LEN],
+}
+
+impl FoundationStore {
+    /// Open on a blocking thread. libfdb_c starts its single network thread
+    /// lazily and the Rust binding owns its process-wide shutdown.
+    pub fn open(cfg: &FoundationConfig) -> Result<Self> {
+        cfg.validate()?;
+        let path = cfg
+            .cluster_file
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| p.to_str())
+            .ok_or_else(|| invalid("FoundationDB cluster file is unavailable"))?;
+        let mut root = [0; ROOT_LEN];
+        root[..3].copy_from_slice(b"\x02sy");
+        root[3..].copy_from_slice(&cfg.namespace()?);
+        let store = Self {
+            db: Database::from_path(path).map_err(classify)?,
+            root,
+        };
+        store.retry(|tx| {
+            let key = store.key(SCHEMA, &[]);
+            match get(tx, &key)?.as_deref() {
+                Some(FORMAT) => {}
+                Some(_) => return Err(invalid("unsupported FoundationDB metadata format")),
+                None => {
+                    let (lo, hi) = prefix_range(&store.root);
+                    if !range(tx, lo, hi, 1, false)?.is_empty() {
+                        return Err(invalid("unmarked FoundationDB subspace is not empty"));
+                    }
+                    tx.set(&key, FORMAT);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(store)
+    }
+
+    fn key(&self, tag: u8, suffix: &[u8]) -> Vec<u8> {
+        [&self.root[..], &[tag], suffix].concat()
+    }
+
+    fn begin(&self) -> Result<Transaction> {
+        let tx = self.db.create_trx().map_err(classify)?;
+        tx.set_option(TransactionOption::Timeout(4500))
+            .map_err(classify)?;
+        tx.set_option(TransactionOption::AutomaticIdempotency)
+            .map_err(classify)?;
+        Ok(tx)
+    }
+
+    fn retry<T>(&self, mut f: impl FnMut(&Transaction) -> Result<T>) -> Result<T> {
+        retry(|| {
+            let tx = self.begin()?;
+            let v = f(&tx)?;
+            commit(tx)?;
+            Ok(v)
+        })
+    }
+
+    fn execute(&self, write: bool, mut f: impl FnMut(&mut Tx<'_>) -> Result<()>) -> Result<()> {
+        let mut tx = Tx {
+            store: self,
+            raw: self.begin()?,
+            cache: HashMap::new(),
+            bulk: HashMap::new(),
+            parts: parts::Pending::default(),
+            error: None,
+        };
+        let result = f(&mut tx);
+        if let Some(e) = tx.error {
+            return Err(e);
+        }
+        result?;
+        if write {
+            tx.parts.finish(self, &tx.raw)?;
+            commit(tx.raw)?;
+        }
+        Ok(())
+    }
+}
+
+fn retry<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    for n in 0..4 {
+        match attempt() {
+            Err(StoreError::Conflict) => std::thread::sleep(write_backoff(n)),
+            other => return other,
+        }
+    }
+    attempt()
+}
+
+impl MetaStore for FoundationStore {
+    fn stats(&self) -> Result<Option<StoreStats>> {
+        Ok(Some(StoreStats::FoundationDb {
+            api_version: 740,
+            read_version: block_on(self.begin()?.get_read_version()).map_err(classify)?,
+        }))
+    }
+
+    fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
+        retry(|| self.execute(false, |tx| f(tx)))
+    }
+
+    fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
+        retry(|| self.execute(true, |tx| f(tx)))
+    }
+
+    fn write_attempt(&self, _: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
+        self.execute(true, |tx| f(tx))
+    }
+}
+
+struct Tx<'a> {
+    store: &'a FoundationStore,
+    raw: Transaction,
+    cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    bulk: HashMap<Vec<u8>, bool>,
+    parts: parts::Pending,
+    error: Option<StoreError>,
+}
+
+impl Tx<'_> {
+    fn checked<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        f(self).inspect_err(|e| self.error = Some(e.clone()))
+    }
+
+    fn key(&self, table: Table, key: &[u8]) -> Result<Vec<u8>> {
+        // Leave room for an inclusive upper bound encoded as key || 0.
+        if key.len() >= 10_000 - TABLE_START {
+            return Err(invalid("metadata key exceeds FoundationDB key limit"));
+        }
+        Ok(self.store.key(table.id(), key))
+    }
+}
+
+fn get(tx: &Transaction, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    block_on(tx.get(key, false))
+        .map(|v| v.map(|v| v.to_vec()))
+        .map_err(classify)
+}
+
+fn prefix_range(prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut end = Vec::new();
+    crate::store::prefix_successor(prefix, &mut end);
+    debug_assert!(!end.is_empty());
+    (prefix.to_vec(), end)
+}
+
+/// libfdb_c can return a short page with more=true even with a row limit.
+fn walk(
+    tx: &Transaction,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: usize,
+    reverse: bool,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if lo >= hi {
+        return Ok(());
+    }
+    let mut opt = RangeOption {
+        limit: Some(limit),
+        reverse,
+        target_bytes: 512 * 1024,
+        ..RangeOption::from((lo, hi))
+    };
+    let mut iteration = 1;
+    loop {
+        let batch = block_on(tx.get_range(&opt, iteration, false)).map_err(classify)?;
+        for row in batch.iter() {
+            if !visit(row.key(), row.value())? {
+                return Ok(());
+            }
+        }
+        let Some(next) = opt.next_range(&batch) else {
+            return Ok(());
+        };
+        opt = next;
+        iteration += 1;
+    }
+}
+
+fn range(tx: &Transaction, lo: Vec<u8>, hi: Vec<u8>, limit: usize, reverse: bool) -> Result<Rows> {
+    let mut rows = Vec::new();
+    walk(tx, lo, hi, limit, reverse, |k, v| {
+        rows.push((k.to_vec(), v.to_vec()));
+        Ok(true)
+    })?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_uncertainty_never_replays_a_callback() {
+        for code in [1021, 1031] {
+            let mut tries = 0;
+            let result = retry::<()>(|| {
+                tries += 1;
+                Err(classify(FdbError::from_code(code)))
+            });
+            assert!(matches!(result, Err(StoreError::Interrupted)));
+            assert_eq!(tries, 1);
+        }
+        assert!(matches!(
+            classify(FdbError::from_code(1020)),
+            StoreError::Conflict
+        ));
+        assert!(matches!(
+            classify(FdbError::from_code(2101)),
+            StoreError::Backend(_)
+        ));
+    }
+}

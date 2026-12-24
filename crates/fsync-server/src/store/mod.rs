@@ -6,6 +6,7 @@
 //! against it; [`sqlite::SqliteStore`] is the single-node implementation (S-5).
 
 pub(crate) mod deadlines;
+pub mod foundation;
 pub mod keys;
 pub mod postgres;
 pub mod sqlite;
@@ -17,6 +18,9 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use foundation::FoundationConfig;
+#[cfg(feature = "foundationdb")]
+pub use foundation::FoundationStore;
 pub use keys::{K, KeyReader};
 pub use postgres::{DatabaseConfig, PostgresStore, WriteRetry};
 pub use sqlite::{SqliteOptions, SqliteStore};
@@ -461,6 +465,10 @@ pub type WriteFn<'a> = dyn FnMut(&mut dyn WriteTx) -> Result<(), StoreError> + '
     rename_all_fields = "camelCase"
 )]
 pub enum StoreStats {
+    FoundationDb {
+        api_version: i32,
+        read_version: i64,
+    },
     Sqlite {
         version: &'static str,
         /// Logical main database size, including pages currently in the WAL.

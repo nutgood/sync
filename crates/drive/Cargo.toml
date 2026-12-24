@@ -9,6 +9,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+foundationdb = ["fsync-server/foundationdb"]
+
 [dependencies]
 drive-web = { path = "../drive-web" }
 fsync-server.workspace = true
