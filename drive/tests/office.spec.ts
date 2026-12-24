@@ -520,7 +520,9 @@ test("optional full editor renders, exports, saves offline and reuses verified b
     await host.stop();
     try {
       await page.keyboard.type("Revised ");
-      await expect(page.locator("dialog[open] .meta")).toContainText("Draft saved on this device");
+      // Autosave may already have promoted the encrypted draft into the
+      // offline outbox. The download below checks the resulting file.
+      await expect(page.locator("dialog[open] .meta")).toContainText(/Draft saved on this device|Saved locally/);
       await button(page,"Save").click();
       await expect(page.getByText("Saved locally",{exact:true})).toBeVisible();
     } finally {await host.start(false);}
