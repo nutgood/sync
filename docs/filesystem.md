@@ -117,6 +117,18 @@ Discover grants with `Sync::filesystem_spaces()` and open a library with `Sync::
 | `GET /v1/filesystem` | List the caller's libraries |
 | `POST /v1/filesystem/{id}` | List, changes, versions, conditional updates, upload reservations and retention |
 | `POST /v1/filesystem/{id}/read` | Read a version or range up to 4 MiB |
-| `PUT /v1/filesystem/{id}/uploads/{upload}/{offset}` | Append the next raw part up to 4 MiB |
+| `PUT /v1/filesystem/{id}/uploads/{upload}/{offset}` | Append a serial part up to 4 MiB |
+| `PUT /v1/filesystem/{id}/uploads/{upload}/{start}/{attempt}/{offset}` | Send parts of one upload attempt concurrently, up to 4 MiB each |
 
-Use a stable idempotency key when retrying a mutation whose response was lost. Resume from the server's offset on the same device and verify the staged prefix before appending. A new name on `Finish` can keep a conflicting upload. Do not put these bytes in the encrypted-space outbox or rely on the host to keep the contents private.
+Use `read_to` with a pinned revision and an ordered byte sink for a download. The range is half-open. Discard partial output if the revision changes, permission is lost or the transfer is canceled. Drive streams large downloads to the browser's save picker where available and commits the destination only after the complete byte count arrives.
+
+For uploads, reserve the file with `Begin`, stream it with `write_from` and publish with `Finish`. Use `write_attempt` for progress and retries across calls. The SDK adapts to each direction's measured speed, keeps up to four ranges in flight and retries transient failures per part. Leave request buffering off in front of the API. Slow or stalled bodies are subject to Sync's upload timeouts. Install the matching API before upgrading Drive or the SDK.
+
+When implementing the HTTP client directly, follow these rules.
+
+1. Read `UploadStatus` on the original device before resuming. A listing may already be stale. Verify all bytes through the returned offset using `UploadChecksums`, which reports SHA-256 sums over consecutive 4 MiB blocks and the last partial block. Stop on a mismatch.
+2. Set `start` to that verified position and generate a fresh random 16-byte `attempt` in hex. Keep both fixed when retrying parts of the same source. `offset` is an absolute file position. A different device cannot use the upload handle.
+3. Keep at most four parts outstanding. The server waits for missing earlier bytes and only acknowledges a contiguous, flushed prefix. It compares overlapping bytes on retries, even if a part changed size. A new attempt can take over only at the current offset. A competing attempt must recheck the prefix.
+4. Use a stable idempotency key when retrying a mutation whose response was lost. A dropped `Finish` reply can follow a successful save. Recover the receipt before reporting the result. Use a new name on `Finish` to keep a conflicting upload.
+
+Do not put these bytes in the encrypted-space outbox or rely on the host to keep the contents private.
