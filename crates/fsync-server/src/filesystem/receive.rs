@@ -1,6 +1,6 @@
 //! Network admission for server-readable uploads. We buffer a bounded part
 //! per slot. A slow connection must never consume a metadata or read slot.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::extract::{Path, Request, State};
@@ -9,7 +9,7 @@ use axum::response::Response;
 use axum::routing::put;
 use axum::{Extension, Router};
 use fsync_proto::ErrorCode;
-use fsync_proto::filesystem::{Access, IN_FLIGHT, PART, UploadAttempt};
+use fsync_proto::filesystem::{Access, IN_FLIGHT, PART, Reply, UploadAttempt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -64,16 +64,71 @@ struct Limits {
     accounts: Gates<Slots<8>>,
 }
 
+struct Verified {
+    session: [u8; 32],
+    offset: u64,
+    stream: Option<UploadAttempt>,
+    bytes: Vec<u8>,
+    confirmed: OnceLock<u64>,
+    // Outlive a disconnected client while a neighboring request writes this body.
+    _held: (
+        Arc<Slots<8>>,
+        OwnedSemaphorePermit,
+        OwnedSemaphorePermit,
+        OwnedSemaphorePermit,
+    ),
+}
+
 pub(super) struct Progress {
+    queue: std::sync::Mutex<Vec<Weak<Verified>>>,
     wake: Notify,
     waiting: Semaphore,
 }
 impl Default for Progress {
     fn default() -> Self {
         Self {
+            queue: Default::default(),
             wake: Notify::new(),
             waiting: Semaphore::new(IN_FLIGHT - 1),
         }
+    }
+}
+
+impl Progress {
+    // This registry belongs to one mount and upload handle. Store only weak
+    // references so cancelled requests release memory and admission slots.
+    fn register(&self, item: &Arc<Verified>) {
+        if item.stream.is_some() {
+            let mut queue = self.queue.lock().unwrap();
+            queue.retain(|p| p.strong_count() != 0);
+            queue.push(Arc::downgrade(item));
+        }
+    }
+
+    fn following(&self, head: &Verified) -> Vec<Arc<Verified>> {
+        let mut batch = Vec::new();
+        if head.stream.is_none() || head.bytes.is_empty() {
+            return batch;
+        }
+        let queue = self.queue.lock().unwrap();
+        let mut next = head.offset.checked_add(head.bytes.len() as u64);
+        while let Some(at) = next {
+            if batch.len() == IN_FLIGHT - 1 {
+                break;
+            }
+            let Some(part) = queue.iter().filter_map(Weak::upgrade).find(|p| {
+                p.offset == at
+                    && p.session == head.session
+                    && p.stream == head.stream
+                    && p.confirmed.get().is_none()
+                    && !p.bytes.is_empty()
+            }) else {
+                break;
+            };
+            next = at.checked_add(part.bytes.len() as u64);
+            batch.push(part);
+        }
+        batch
     }
 }
 
@@ -160,22 +215,31 @@ async fn write_part(
     // Keep the account gate and memory permits alive through a disconnected
     // client's last blocking write. The catalog can outlive the HTTP future.
     let slots = tokio::time::timeout(Duration::from_millis(750), async {
-        Ok::<_, ApiError>(Arc::new((
+        Ok::<_, ApiError>((
             account.clone(),
             account.enter().await?,
             mount.inbound.enter().await?,
             limits.process.enter().await?,
-        )))
+        ))
     })
     .await
     .map_err(|_| busy())??;
-    let bytes = Arc::new(collect(Upload::new(body, &state.cfg.uploads)).await?);
+    let bytes = collect(Upload::new(body, &state.cfg.uploads)).await?;
     let session = pending.finish(&fsync_crypto::session::body_hash(&bytes))?;
     if started.elapsed() >= Duration::from_millis(100) {
         lookup_session(&state, session.token_hash).await?;
     }
     let user = principal(&session);
     let progress = mount.progress.get(&key).await;
+    let request = Arc::new(Verified {
+        session: session.token_hash,
+        offset,
+        stream,
+        bytes,
+        confirmed: OnceLock::new(),
+        _held: slots,
+    });
+    progress.register(&request);
     let mut permits = None;
     let mut prior = None;
     let mut deadline = Instant::now();
@@ -186,22 +250,45 @@ async fn write_part(
         tokio::pin!(advanced);
         advanced.as_mut().enable();
         let notify = progress.clone();
-        let held = slots.clone();
-        let data = bytes.clone();
+        let item = request.clone();
         let handle = key.clone();
-        let attempt = stream.clone();
         let step = mount
             .run(&state, &session, move |db| {
-                let _held = held;
-                let step = db.part_if_ready(&user, handle, offset, &data, attempt.as_ref())?;
-                if matches!(step, Part::Stored(_)) {
+                if let Some(&offset) = item.confirmed.get() {
+                    return Ok(Part::Stored(
+                        Reply::Upload {
+                            upload: handle,
+                            offset,
+                        },
+                        0,
+                    ));
+                }
+                // Authentication, session renewal and admission all precede
+                // this point. The catalog lock serializes overlapping batches.
+                let group = notify.following(&item);
+                let tails = group
+                    .iter()
+                    .map(|p| (p.offset, p.bytes.as_slice()))
+                    .collect::<Vec<_>>();
+                let step = db.part_if_ready(
+                    &user,
+                    handle,
+                    offset,
+                    &item.bytes,
+                    item.stream.as_ref(),
+                    &tails,
+                )?;
+                if let Part::Stored(_, count) = step {
+                    for part in &group[..count] {
+                        let _ = part.confirmed.set(part.offset + part.bytes.len() as u64);
+                    }
                     notify.wake.notify_waiters();
                 }
                 Ok(step)
             })
             .await?;
         let current = match step {
-            Part::Stored(reply) => return Ok(json(&reply)),
+            Part::Stored(reply, _) => return Ok(json(&reply)),
             Part::Waiting(current) => current,
         };
         // No catalog lock or blocking thread while idle. Duplicate replies
@@ -240,4 +327,50 @@ async fn inbound_queue_is_bounded_and_yields_a_freed_slot_to_a_waiter() {
     assert_eq!(slots.queue.available_permits(), 1);
     drop(admitted);
     assert!(slots.enter().await.is_ok());
+}
+
+#[tokio::test]
+async fn grouping_requires_the_same_authorization_and_stream_without_gaps() {
+    let progress = Progress::default();
+    let account = Arc::new(Slots::<8>::default());
+    let mount = Slots::<16>::default();
+    let limits = Slots::<32>::default();
+    let enqueue = async |session, offset, id: &str| {
+        let part = Arc::new(Verified {
+            session: [session; 32],
+            offset,
+            stream: Some(UploadAttempt {
+                start: 0,
+                id: id.repeat(16),
+            }),
+            bytes: vec![0; 2],
+            confirmed: OnceLock::new(),
+            _held: (
+                account.clone(),
+                account.enter().await.unwrap(),
+                mount.enter().await.unwrap(),
+                limits.enter().await.unwrap(),
+            ),
+        });
+        progress.register(&part);
+        part
+    };
+    let head = enqueue(1, 0, "ab").await;
+    let _other_session = enqueue(2, 2, "ab").await;
+    let _other_attempt = enqueue(1, 2, "cd").await;
+    let later = enqueue(1, 4, "ab").await;
+    assert!(progress.following(&head).is_empty());
+    let next = enqueue(1, 2, "ab").await;
+    let group = progress.following(&head);
+    assert_eq!(group.len(), 2);
+    assert!(Arc::ptr_eq(&group[0], &next) && Arc::ptr_eq(&group[1], &later));
+    drop(next);
+    // Disconnects retain the slots of in-flight writes only until the
+    // owning blocking operation releases its group.
+    assert_eq!(account.active.available_permits(), 3);
+    drop(group);
+    assert_eq!(account.active.available_permits(), 4);
+    assert!(progress.following(&head).is_empty());
+    let max = enqueue(1, u64::MAX, "ab").await;
+    assert!(progress.following(&max).is_empty());
 }

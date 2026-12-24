@@ -14,7 +14,9 @@ use crate::clock::DAY;
 pub(super) type Principal = [u8; 48];
 
 pub(super) enum Part {
-    Stored(Reply),
+    /// A durable reply for this request and the number of adjacent
+    /// verified requests that shared both flushes with it.
+    Stored(Reply, usize),
     Waiting(u64),
 }
 
@@ -160,8 +162,8 @@ impl Catalog {
 
     #[cfg(test)]
     pub fn part(&self, user: &Principal, key: String, offset: u64, bytes: &[u8]) -> Result<Reply> {
-        match self.part_if_ready(user, key, offset, bytes, None)? {
-            Part::Stored(reply) => Ok(reply),
+        match self.part_if_ready(user, key, offset, bytes, None, &[])? {
+            Part::Stored(reply, _) => Ok(reply),
             Part::Waiting(_) => Err(Fault::Conflict),
         }
     }
@@ -173,6 +175,7 @@ impl Catalog {
         offset: u64,
         bytes: &[u8],
         stream: Option<&UploadAttempt>,
+        following: &[(u64, &[u8])],
     ) -> Result<Part> {
         if bytes.is_empty() || bytes.len() > PART as usize || offset > MAX_SIZE {
             return Err(Fault::Bad("Invalid upload range."));
@@ -225,16 +228,42 @@ impl Catalog {
             }
         }
         if overlap == bytes.len() {
-            return Ok(Part::Stored(Reply::Upload {
-                upload: key,
-                offset: upload.offset,
-            }));
+            return Ok(Part::Stored(
+                Reply::Upload {
+                    upload: key,
+                    offset: upload.offset,
+                },
+                0,
+            ));
         }
-        let suffix = &bytes[overlap..];
+
+        // On a fast link the next few signed PUTs can already be queued
+        // behind this catalog lock. Append only a contiguous prefix from
+        // the active stream. Never let a malformed tail invalidate the head.
+        let mut through = next;
+        let mut count = 0;
+        if stream.is_some() && overlap == 0 {
+            for &(at, tail) in following.iter().take(IN_FLIGHT - 1) {
+                if at != through
+                    || tail.is_empty()
+                    || tail.len() > PART as usize
+                    || tail.len() as u64 > upload.size - through
+                {
+                    break;
+                }
+                through += tail.len() as u64;
+                count += 1;
+            }
+        }
         if self.info.min_free_bytes > 0 {
-            self.require_free(suffix.len() as u64)?;
+            self.require_free(through - upload.offset)?;
         }
-        file.write_all_at(suffix, upload.offset)?;
+        file.write_all_at(&bytes[overlap..], upload.offset)?;
+        for &(at, tail) in &following[..count] {
+            file.write_all_at(tail, at)?;
+        }
+        // A failure before the SQLite commit leaves every unreported byte
+        // outside the durable prefix. A retry overwrites that tail in place.
         file.sync_data()?;
         self.atomic(|| {
             match stream {
@@ -252,14 +281,17 @@ impl Catalog {
             }
             self.db.execute(
                 "UPDATE uploads SET offset=?, expires=? WHERE handle=?",
-                params![next, self.clock.now_ms().saturating_add(DAY), key],
+                params![through, self.clock.now_ms().saturating_add(DAY), key],
             )?;
             Ok(())
         })?;
-        Ok(Part::Stored(Reply::Upload {
-            upload: key,
-            offset: next,
-        }))
+        Ok(Part::Stored(
+            Reply::Upload {
+                upload: key,
+                offset: next,
+            },
+            count,
+        ))
     }
 
     #[cfg(test)]

@@ -402,13 +402,13 @@ fn upload_attempt_survives_restart_and_rejects_a_late_suffix_after_takeover() {
     };
     let bytes = vec![7; PART as usize];
     let part = |db: &Catalog, offset, data: &[u8], attempt: &UploadAttempt| {
-        db.part_if_ready(user, handle.clone(), offset, data, Some(attempt))
+        db.part_if_ready(user, handle.clone(), offset, data, Some(attempt), &[])
     };
     part(&db, 0, &bytes, &initial).unwrap();
     drop(db);
     let db = open(t.path(), &cfg, clock).unwrap();
     assert!(
-        matches!(part(&db,0,&bytes,&initial),Ok(Part::Stored(Reply::Upload{offset,..})) if offset==n)
+        matches!(part(&db,0,&bytes,&initial),Ok(Part::Stored(Reply::Upload{offset,..},0)) if offset==n)
     );
     assert!(matches!(part(&db,2*n,&[9],&initial),Ok(Part::Waiting(pos)) if pos==n));
     part(&db, n, &bytes, &resumed).unwrap();
@@ -441,7 +441,7 @@ fn resized_parts_only_append_matching_bytes_from_the_active_attempt() {
         id: "02".repeat(16),
     };
     let part = |offset, data: &[u8], attempt: &UploadAttempt| {
-        db.part_if_ready(user, handle.clone(), offset, data, Some(attempt))
+        db.part_if_ready(user, handle.clone(), offset, data, Some(attempt), &[])
     };
     assert!(matches!(part(4, b"efg", &a), Ok(Part::Waiting(0))));
     part(0, b"abcd", &a).unwrap();
@@ -452,7 +452,7 @@ fn resized_parts_only_append_matching_bytes_from_the_active_attempt() {
     ));
     assert!(matches!(
         part(2, b"cdefg", &a),
-        Ok(Part::Stored(Reply::Upload { offset: 7, .. }))
+        Ok(Part::Stored(Reply::Upload { offset: 7, .. }, 0))
     ));
     part(4, b"efg", &a).unwrap();
     part(7, b"hi", &b).unwrap();
@@ -2421,4 +2421,64 @@ fn restored_folder_replay_does_not_assign_old_versions_to_external_edits() {
         .unwrap();
     assert_eq!(saved, "third");
     assert_eq!(fs::read_to_string(&same).unwrap(), "first");
+}
+
+#[test]
+fn grouped_parts_commit_only_the_contiguous_window_and_survive_reopen() {
+    use super::uploads::Part;
+    use fsync_proto::filesystem::UploadAttempt;
+    let (t, cfg) = setup();
+    let owner = &[1; 48];
+    let db = open(t.path(), &cfg, ManualClock::new(10)).unwrap();
+    let id = start(&db, "group", 10, None);
+    let stream = UploadAttempt {
+        start: 0,
+        id: "ac".repeat(16),
+    };
+    let step = |db: &Catalog, at, part: &[u8], tails: &[(u64, &[u8])]| {
+        db.part_if_ready(owner, id.clone(), at, part, Some(&stream), tails)
+    };
+    // Interrupt after the file flush and before the catalog commit. A
+    // retry can safely replace the whole unacknowledged suffix.
+    db.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_group BEFORE UPDATE OF offset ON uploads
+        BEGIN SELECT RAISE(ABORT,'simulated catalog failure'); END;",
+        )
+        .unwrap();
+    assert!(step(&db, 0, b"X", &[(1, b"Y"), (2, b"Z")]).is_err());
+    assert_eq!(db.upload(owner, &id).unwrap().offset, 0);
+    drop(db);
+    let db = open(t.path(), &cfg, ManualClock::new(20)).unwrap();
+    assert!(matches!(
+        step(&db, 0, b"a", &[(1, b"b"), (2, b"c"), (3, b"d"), (4, b"e")]),
+        Ok(Part::Stored(Reply::Upload { offset: 1, .. }, 3))
+    ));
+    assert_eq!(db.upload(owner, &id).unwrap().offset, 4);
+    // Replaying a committed prefix may not acknowledge any followers.
+    assert!(matches!(
+        step(&db, 0, b"a", &[(1, b"z")]),
+        Ok(Part::Stored(_, 0))
+    ));
+    assert!(matches!(
+        step(&db, 4, b"e", &[(5, b"f"), (7, b"h")]),
+        Ok(Part::Stored(_, 1))
+    ));
+    assert_eq!(db.upload(owner, &id).unwrap().offset, 6);
+    assert!(matches!(
+        step(&db, 6, b"g", &[(7, b"h"), (8, b"ijk")]),
+        Ok(Part::Stored(_, 1))
+    ));
+    drop(db);
+    let db = open(t.path(), &cfg, ManualClock::new(30)).unwrap();
+    assert_eq!(db.upload(owner, &id).unwrap().offset, 8);
+    assert!(matches!(
+        step(&db, 8, b"i", &[(9, b"j")]),
+        Ok(Part::Stored(_, 1))
+    ));
+    db.finish(owner, id, None).unwrap();
+    assert_eq!(
+        fs::read(t.path().join("photos/group")).unwrap(),
+        b"abcdefghij"
+    );
 }
