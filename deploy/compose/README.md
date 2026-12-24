@@ -1,6 +1,6 @@
 # Self-host with Docker Compose
 
-This stack runs one Drive process, PostgreSQL 19 and the [Sync admin console](../../docs/admin.md). The browser client and the protocol API come from the same executable. The first build needs Docker with BuildKit, a recent Compose implementation and network access. The host does not need Rust or Node.js.
+The default stack runs one Drive process, PostgreSQL 19 and the [Sync admin console](../../docs/admin.md). The browser client and the protocol API come from the same executable. The [object storage profile](#use-object-storage) also supports separate origins and [multiple APIs](#run-multiple-apis-on-one-host). The first build needs Docker with BuildKit, a recent Compose implementation and network access. The host does not need Rust or Node.js.
 
 ## Start
 
@@ -87,6 +87,71 @@ Run [the API and Drive on separate origins](../../docs/browser-apps.md) with `-f
 
 The [Office guide](../../docs/impl/office.md#local-mirror) shows how to prepare a verified local mirror. Set `DRIVE_OFFICE_DIR` to its absolute path and add `-f deploy/compose/office.yaml` for the combined host or `-f deploy/compose/office-split.yaml` after the split profile. Without a mirror, `DRIVE_OFFICE=auto` (the default) downloads the suite directly in the browser on first Office use. Choose `DRIVE_OFFICE=ask` to wait for explicit installation. Use `DRIVE_OFFICE=off` to keep only built-in viewing and Quick edit.
 
+### Use object storage
+
+Use a current Docker Compose plugin with `!override` and `!reset` support. Start with a new project, a fresh database and a dedicated empty bucket prefix. Check [object storage requirements](../../docs/object-storage.md), including TLS, consistency and deletion policy. An overlay cannot move data from a file volume. Keep the NFS and S3 profiles separate.
+
+Set these non-secret values in the private deployment's `.env` file. Omit the endpoint for the default regional AWS service.
+
+```dotenv
+COMPOSE_PROJECT_NAME=team-sync
+FSYNC_S3_BUCKET=sync-ciphertext
+FSYNC_S3_REGION=us-east-1
+FSYNC_S3_PREFIX=team/files
+FSYNC_S3_ENDPOINT=https://objects.example.org
+```
+
+Import the keys from private files. For temporary credentials also import `s3-session-token` and set `FSYNC_S3_SESSION_TOKEN_FILE=/run/sync/admin/s3-session-token`. To trust a private CA, import `s3-ca` and set `FSYNC_S3_CA_FILE=/run/sync/admin/s3-ca`. Recreate the API containers after rotation.
+
+```sh
+sync_objects() {
+    docker compose -f compose.yaml -f deploy/compose/s3.yaml "$@"
+}
+sync_objects run --rm --no-deps -T init s3-access-key-id < /private/access-key-id
+sync_objects run --rm --no-deps -T init s3-secret-access-key < /private/secret-access-key
+```
+
+For one combined API and web server run `sync_objects up --build -d --wait`. For multiple replicas continue below before starting the server. Use the same Compose files and project name for every subsequent command. Each API gets private temporary storage. Only the bucket and PostgreSQL hold user data. Keep the credential volumes safe and check free space for each replica's [upload spool](../../docs/upload-limits.md).
+
+### Run multiple APIs on one host
+
+The cluster profile uses [PostgreSQL and S3](../../docs/replicas.md) with HAProxy on loopback. It spreads requests across ready backends without sticky sessions and supports WebSockets. The host, proxy and database are each a single point of failure. For redundant hosts use a highly available database, object store and load balancer, for example with [Kubernetes](../../charts/sync/README.md#run-multiple-api-replicas).
+
+Use the object storage setup above. This example also puts [Drive on its own origin](../../docs/browser-apps.md). For a combined origin omit `-f deploy/compose/split.yaml` and set only `DRIVE_PUBLIC_URL`. Keep the outside proxy's Host and WebSocket forwarding intact, restrict admin access and configure the same OIDC settings for every replica.
+
+```dotenv
+FSYNC_PUBLIC_URL=https://sync.example.org
+DRIVE_PUBLIC_URL=https://drive.example.org
+SYNC_API_REPLICAS=3
+FSYNC_DATABASE_POOL_SIZE=12
+SYNC_PG_MAX_CONNECTIONS=100
+```
+
+```sh
+sync_cluster() {
+    docker compose -f compose.yaml -f deploy/compose/split.yaml \
+        -f deploy/compose/s3.yaml -f deploy/compose/cluster.yaml "$@"
+}
+sync_cluster config --quiet
+SYNC_API_REPLICAS=1 sync_cluster up --build -d --wait
+sync_cluster up -d --wait
+sync_cluster ps
+```
+
+The API listens on host loopback port 8080 and Drive on 8081 by default. Change `SYNC_API_REPLICAS` and rerun `sync_cluster up -d --wait` to resize the server pool and gateway together. Check **API replicas** in Sync admin for a single maintenance leader. Do not scale just the `drive` service. For prebuilt [pinned images](../images/README.md) set `SYNC_API_IMAGE` and `DRIVE_WEB_IMAGE` and use `--no-build` in place of `--build`.
+
+Budget the pool size plus two dedicated connections per clustered API, or plus one for a single server. Leave additional connections for operators, restarts and backups. For a new large database, `FSYNC_DATABASE_PARTITIONS` can pin the layout. Set `SYNC_PG_LOCKS_PER_TX` to at least `4 × partitions + 32` for a partitioned database. Read [the sizing guidance](../../docs/postgresql.md#size-the-metadata-tables) before provisioning. The default is a single partition.
+
+### Upgrade an existing deployment
+
+For the [schema 4 upgrade](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment) or a change of API mode, plan an outage. Drain traffic, stop every API and prevent old containers from restarting. Take a [matched backup](#back-up-and-restore) before the upgrade. For files and NFS the following command stops the running API and leaves it stopped, including on a backup error.
+
+```sh
+SYNC_BACKUP_KEEP_STOPPED=true ./deploy/compose/storage.sh backup /private/pre-upgrade
+```
+
+Confirm the backup completed before changing images. Start one API with the new build and check readiness, a known download and a new upload before adding replicas. Restore both stores together to roll back to an incompatible schema.
+
 ## Data and credentials
 
 | Volume | Contents | Mounted by |
@@ -110,6 +175,8 @@ docker compose exec -T drive cat /run/sync/admin/token
 Changing a database password file by itself does not change the PostgreSQL role. Keep all five volumes when replacing containers. The [official image](https://github.com/docker-library/docs/blob/master/postgres/README.md) runs database initialization scripts on an empty volume only.
 
 ## Back up and restore
+
+The script below is for files and NFS. It compares the volume marker with the database before dumping and after restoring. For S3, stop **all** APIs and protect the [database and bucket together](../../docs/object-storage.md). Record the database recovery point and matching object versions. Test restoring to an isolated destination before accepting uploads.
 
 A matching build of the [CloudNativePG chart](../../charts/sync/README.md#back-up-both-stores) uses the same archive format. Keep the original public URL and stop writers on the source before moving between deployments. Supply the operator key and OIDC configuration separately.
 

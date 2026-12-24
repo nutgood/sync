@@ -34,7 +34,7 @@ case "${1:-init}" in
         mv "$operator/token.new" "$operator/token"
         echo "Restart Drive to apply the new administrator key."
         ;;
-    oidc-secret|oidc-ca|admin-oidc-secret|admin-oidc-ca)
+    oidc-secret|oidc-ca|admin-oidc-secret|admin-oidc-ca|s3-access-key-id|s3-secret-access-key|s3-session-token|s3-ca)
         # Accept via stdin. Neither the shell arguments nor Compose need the value.
         cat > "$operator/$1.new"
         if [ ! -s "$operator/$1.new" ]; then
@@ -45,7 +45,7 @@ case "${1:-init}" in
         mv "$operator/$1.new" "$operator/$1"
         ;;
     *)
-        echo "Use init, rotate-admin, oidc-secret, oidc-ca, admin-oidc-secret or admin-oidc-ca." >&2
+        echo "Use init, rotate-admin, oidc-secret, oidc-ca, admin-oidc-secret, admin-oidc-ca, s3-access-key-id, s3-secret-access-key, s3-session-token or s3-ca." >&2
         exit 2
         ;;
 esac

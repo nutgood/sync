@@ -1,0 +1,22 @@
+# Combine with compose.yaml. A private volume per API holds scratch files only.
+# With this overlay neither durable store lives on the application volume.
+services:
+  drive:
+    labels:
+      org.nutgood.sync.storage: s3
+    environment:
+      FSYNC_S3_BUCKET: ${FSYNC_S3_BUCKET:?Set FSYNC_S3_BUCKET}
+      FSYNC_S3_REGION: ${FSYNC_S3_REGION:?Set FSYNC_S3_REGION}
+      FSYNC_S3_PREFIX: ${FSYNC_S3_PREFIX:?Set a dedicated FSYNC_S3_PREFIX}
+      FSYNC_S3_ENDPOINT:
+      FSYNC_S3_AUTH: files
+      FSYNC_S3_ACCESS_KEY_ID_FILE: /run/sync/admin/s3-access-key-id
+      FSYNC_S3_SECRET_ACCESS_KEY_FILE: /run/sync/admin/s3-secret-access-key
+      FSYNC_S3_SESSION_TOKEN_FILE:
+      FSYNC_S3_CA_FILE:
+      FSYNC_S3_MAX_REQUESTS:
+      FSYNC_S3_BULK_DELETE:
+    volumes: !override
+      - /app/drive-data
+      - operator:/run/sync/admin:ro
+      - db-client:/run/sync/app:ro

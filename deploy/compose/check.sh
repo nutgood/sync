@@ -1,0 +1,62 @@
+#!/bin/sh
+# Render disposable examples only. This check never creates containers.
+set -eu
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# Ignore the checkout's .env and any existing project or origin settings.
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_URL \
+    SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
+    FSYNC_S3_ENDPOINT FSYNC_PUBLIC_URL SYNC_PG_MAX_CONNECTIONS SYNC_PG_LOCKS_PER_TX \
+    FSYNC_DATABASE_PARTITIONS
+cat >"$tmp/example" <<'EOF'
+FSYNC_S3_BUCKET=test-ciphertext
+FSYNC_S3_REGION=us-east-1
+FSYNC_S3_PREFIX=test/files
+FSYNC_S3_ENDPOINT=https://objects.example.org
+SYNC_API_REPLICAS=3
+SYNC_PG_MAX_CONNECTIONS=145
+SYNC_PG_LOCKS_PER_TX=1056
+FSYNC_DATABASE_PARTITIONS=256
+DRIVE_PUBLIC_URL=https://drive.example.org
+FSYNC_PUBLIC_URL=https://sync.example.org
+SYNC_NFS_VOLUME=example-files
+EOF
+render() {
+    docker compose --project-name sync-check --env-file "$tmp/example" \
+        -f compose.yaml "$@" config --format json >"$tmp/config"
+}
+check() {
+    jq -e ".services | $1" "$tmp/config" >/dev/null || {
+        echo "Unexpected Compose configuration for $1" >&2
+        exit 1
+    }
+}
+render
+check '(.postgres.ports | not) and (.postgres.networks | keys == ["database"]) and
+    (.postgres.command | index("max_connections=145") and index("max_locks_per_transaction=1056")) and
+    .drive.environment.FSYNC_DATABASE_PARTITIONS == "256" and
+    .drive.ports[0].host_ip == "127.0.0.1" and
+    any(.drive.volumes[]; .source == "objects" and .target == "/app/drive-data")'
+render -f deploy/compose/split.yaml -f deploy/compose/nfs.yaml
+check '.drive.environment.FSYNC_REQUIRE_NFS == "true" and
+    .drive.environment.FSYNC_API_ONLY == "true" and
+    any(.drive.volumes[]; .source == "objects" and .volume.nocopy) and
+    (.["drive-web"].volumes | not)'
+render -f deploy/compose/s3.yaml
+check '(.drive.environment.FSYNC_CLUSTER | not) and
+    .drive.environment.FSYNC_S3_BUCKET == "test-ciphertext" and
+    .drive.environment.FSYNC_S3_SECRET_ACCESS_KEY_FILE == "/run/sync/admin/s3-secret-access-key" and
+    any(.drive.volumes[]; .target == "/app/drive-data" and (.source | not))'
+render -f deploy/compose/split.yaml -f deploy/compose/s3.yaml -f deploy/compose/cluster.yaml
+check '(.drive.ports | not) and .drive.deploy.replicas == 3 and
+    .drive.environment.FSYNC_CLUSTER == "true" and
+    .drive.environment.FSYNC_S3_ENDPOINT == "https://objects.example.org" and
+    .gateway.environment.SYNC_API_REPLICAS == "3" and
+    .gateway.ports[0].host_ip == "127.0.0.1" and
+    (.gateway.networks | has("database") | not) and
+    (.["drive-web"].networks | has("database") | not) and
+    (.["drive-web"].environment | keys | all(startswith("FSYNC_S3_") | not)) and
+    (.["drive-web"].volumes | not) and
+    all(.drive.volumes[]; .target == "/app/drive-data" or .read_only)'
+echo "Sync Compose render checks passed."
