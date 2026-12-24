@@ -7,15 +7,18 @@ import type { Page } from "@playwright/test";
 import { expect, register } from "./fixtures";
 import { test } from "./benchmark/devices";
 import { action, field, pair } from "./actions";
-import { benchmarkSave } from "./benchmark/save";
+import { benchmarkSave, outputMode } from "./benchmark/save";
 import { benchmarkStorage, transferHost } from "./benchmark/host";
 import { profiles, slowDownload, suiteTimeout, transferTimeout, validFileSize, type Profile } from "./benchmark/link";
 
 const env = process.env;
 
-// Replace only the OS save dialog. The browser writes to a real OPFS file.
-// Hash after stopping the timer, in bounded blocks even at 1 GB.
+// Exercise the download manager on both sides when requested. Otherwise
+// replace only the OS save dialog and stream to a real OPFS file.
 async function receive(page:Page, name:string, size:number, expected:string[], timeout:number) {
+  if (downloadManager) await page.evaluate(() => {
+    Object.defineProperty(window, "showSaveFilePicker", {configurable: true, value: undefined});
+  });
   const streaming = size > 64 * 1024 * 1024 && await page.evaluate(() =>
     typeof Reflect.get(window,"showSaveFilePicker") === "function");
   if (streaming) await page.evaluate(() => {
@@ -56,6 +59,7 @@ const enabled = env.DRIVE_TRANSFER_BENCH === "1";
 const slowdown = env.DRIVE_BENCH_SLOWDOWN === "1";
 const networks = (env.DRIVE_BENCH_NETWORKS || "local,fiber,home,remote,mobile").split(",") as Profile[];
 const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
+const downloadManager = enabled && outputMode(env.DRIVE_BENCH_OUTPUT, sizes) === "download";
 const repeat = Number(env.DRIVE_BENCH_REPEAT || 1);
 const first = Number(env.DRIVE_BENCH_FIRST || 1);
 for (const network of enabled ? networks : []) {
@@ -128,7 +132,7 @@ for (const network of enabled ? networks : []) {
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const result = JSON.stringify({
-          backend,deployment,profile,network,...profiles[network],
+          backend,deployment,profile,network,...profiles[network],output: downloadManager ? "download" : undefined,
           mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received,
           ...change?.report(),
         });

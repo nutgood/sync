@@ -159,6 +159,15 @@ closes independently. If a picker fails, the batch is cancelled or the client cl
 Sync stops the other reads and aborts any destination that opens later.
 Earlier completed files stay in place.
 
+Choose a destination based on what the user needs. For offline access
+inside your app, `space.pin(path)` keeps a verified copy in Sync. For a
+small export to the browser download manager, the [export example](../../crates/fsync-web/example/exports/browser-download.ts)
+uses `space.read` for a single file and `space.readManyTo` for a ZIP.
+It needs `fflate` for the archive. It buffers the output in memory and
+returns once the browser receives the download request. Keep using
+streams for large files. A separate export contains plaintext and
+can outlive the replica.
+
 `space.read(path, {range: [start, end]})` returns a Blob in memory.
 The end is exclusive. Prefer `readTo` for a whole large file. For an
 existing version, pass `{version}`. To guard an edit with the version
@@ -379,6 +388,33 @@ The file tests accept whole decimal sizes from 1 to 5,000 MB. Set
 browser with streaming saves and enough free space for the input, sender
 replica, server and receiver. The verifier checks each saved file in
 4 MB blocks. The size limit applies to the benchmark's input generator.
+
+### Export to the browser download manager
+
+Private storage and the user's Downloads folder serve different purposes.
+For small user-initiated exports, the [browser example](../../crates/fsync-web/example/exports/browser-download.ts)
+reads one file as a Blob or builds one ZIP from a selection. Pass distinct
+file names at the space root. The example uses `fflate` for ZIP files.
+The SDK itself has no ZIP dependency.
+
+```sh
+DRIVE_BENCH_OUTPUT=download ./drive.sh bench-sdk
+```
+
+This runs both clients through the browser download manager. The fixture
+makes the native save picker unavailable in Drive to exercise its fallback.
+It waits for the browser to finish writing and checks each file, including
+every ZIP entry. An application cannot rely on that test automation signal.
+The example returns after requesting the download. The browser still
+controls the prompt, destination and whether the user saves the file.
+
+This example assembles the whole output in memory. It accepts one file
+up to 128 MiB or up to 256 files totaling at most 8 MiB for an archive.
+Choose smaller limits on memory-constrained devices. Use `space.readTo`
+or `space.readManyTo` with writable streams for large transfers.
+To measure the example in a single-client run, set `DRIVE_BENCH_OUTPUT`
+to `download` on both the build and the benchmark. For the single-file
+test, set `DRIVE_BENCH_MB` to sizes within the limit.
 
 ### Run each client separately
 

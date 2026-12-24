@@ -1,9 +1,21 @@
 import { createHash, randomBytes } from "node:crypto";
-import { open as file, stat } from "node:fs/promises";
+import { open as file, readFile, stat } from "node:fs/promises";
+import { basename } from "node:path";
+import { unzipSync } from "fflate";
 import type { Page } from "@playwright/test";
 import { expect } from "../fixtures";
 
 const blockSize = 4_000_000;
+
+export async function verifyArchive(path: string, inputs: string[], size: number) {
+  const contents = unzipSync(await readFile(path));
+  expect(Object.keys(contents).sort()).toEqual(inputs.map(input => basename(input)).sort());
+  for (const file of inputs) {
+    const expected = await readFile(file);
+    expect(expected.length).toBe(size);
+    expect(expected.equals(contents[basename(file)])).toBe(true);
+  }
+}
 
 declare global {
   interface Window {

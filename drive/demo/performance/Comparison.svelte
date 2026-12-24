@@ -7,7 +7,7 @@
   type Timing = {values: number[][]; change: number; ok: boolean};
   type Case = {
     ids: number[]; network: string; link: string; storage: string; deployment: string; profile: string;
-    files: number; bytes: number; output?: "opfs" | "indexeddb"; local: number[][]; timings: Timing[];
+    files: number; bytes: number; output?: "opfs" | "indexeddb" | "download"; local: number[][]; timings: Timing[];
   };
   let {cases, passed}: {cases: Case[]; passed: number} = $props();
   const labels = ["Drive", "SDK"];
@@ -29,6 +29,7 @@
   let selected = $derived(cases.find(c => c.timings.some(t => !t.ok)) ??
     cases.reduce((a, b) => a.files * a.bytes >= b.files * b.bytes ? a : b));
   const destination = $derived(selected.output === "opfs" ? "OPFS" :
+    selected.output === "download" ? "Browser download" :
     selected.output === "indexeddb" ? "IndexedDB" : "");
 </script>
 
@@ -108,7 +109,12 @@
       <div class="method">
         <p>
           Upload includes the local save and ends when the receiving device lists the files.
-          Download includes saving. For selections, Drive saves a ZIP and the SDK saves separate files.
+          Download includes saving.
+          {#if selected.output === "download"}
+            Both apps export selections as ZIP files through the browser download manager.
+          {:else}
+            For selections, Drive saves a ZIP and the SDK saves separate files.
+          {/if}
           The 10% check uses unrounded times for each direction. All trial times below are in milliseconds.
         </p>
         <table aria-label="Trial times">

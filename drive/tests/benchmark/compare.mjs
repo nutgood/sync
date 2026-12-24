@@ -9,7 +9,7 @@ function group(raw) {
     const shape = r.mb == null ? [r.count, r.size] : [r.mb];
     const ints = [r.trial, r.localMs, r.uploadMs, r.downloadMs, r.sent, r.received, ...shape];
     if (ints.some(v => !Number.isSafeInteger(v) || v < 1) || r.localMs > r.uploadMs ||
-        (r.output !== undefined && !["indexeddb", "opfs"].includes(r.output)) ||
+        (r.output !== undefined && !["indexeddb", "opfs", "download"].includes(r.output)) ||
         (r.mb != null && (r.count != null || r.size != null)) ||
         ![r.up, r.down, r.rtt].every(v => Number.isSafeInteger(v) && v >= 0) ||
         ![r.network, r.profile, r.deployment, r.backend].every(v => typeof v === "string" && /^[-\w]+$/.test(v)))
@@ -60,6 +60,8 @@ for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
   const b = sdk.get(key);
   if (!a || !b || a.size !== b.size || [...a.keys()].some(t => !b.has(t)))
     throw Error("Unmatched trial in " + key);
+  if ((a.values().next().value.output === "download") !== (b.values().next().value.output === "download"))
+    throw Error("Run both apps with the browser download manager in " + key);
   console.log(key + " · n=" + a.size);
   const timings = [];
   for (const field of ["uploadMs", "downloadMs"]) {

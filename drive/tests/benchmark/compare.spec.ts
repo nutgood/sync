@@ -3,6 +3,16 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { suiteTimeout, transferTimeout, validFileSize } from "./link";
+import { outputMode } from "./save";
+
+test("browser exports stay within the example's in-memory limit", () => {
+  expect(outputMode(undefined, [1000])).toBeUndefined();
+  expect(outputMode("opfs", [1000])).toBe("opfs");
+  expect(outputMode("indexeddb", [1000])).toBe("indexeddb");
+  expect(outputMode("download", [1, 10, 100, 134])).toBe("download");
+  expect(() => outputMode("download", [1, 135])).toThrow("128 MiB");
+  expect(() => outputMode("unknown", [])).toThrow("DRIVE_BENCH_OUTPUT");
+});
 
 test("the benchmark allows enough time for both directions on slow links", () => {
   expect([1, 1000, 4295, 5000].every(validFileSize)).toBe(true);
@@ -41,6 +51,9 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
   expect(miss.status).toBe(1);
   expect(miss.stdout).toContain("downloadMs 100 → 110.5");
   expect(miss.stdout).toContain("1/2 medians");
+  const exports = control.map(r => ({...r, output: "download"}));
+  expect(compare(exports, exports).status).toBe(0);
+  expect(compare(control, exports).stderr).toContain("browser download manager");
 
   for (const invalid of [
     [], [row], [row, row], [row, {...row, trial: 3}],

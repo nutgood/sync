@@ -9,7 +9,15 @@ cp "$source_dir"/{index.html,*.ts,tsconfig.json} "$app/"
 cd -- "$app"
 printf '%s\n' '{"private":true,"type":"module"}' > package.json
 archive=$(npm pack --offline --ignore-scripts --silent "$source_dir/../dist")
-npm install --offline --ignore-scripts --no-audit --no-fund "./$archive"
+deps=("./$archive")
+if [[ ${DRIVE_BENCH_OUTPUT:-} == download ]]; then
+    # Only the application that exports ZIP files needs an archive library.
+    # This version is already cached by the workspace's npm ci.
+    deps+=(fflate@0.8.4)
+    cp -R "$source_dir/exports" .
+    sed 's|src="./test.ts"|src="./exports/download-test.ts"|' "$source_dir/index.html" >index.html
+fi
+npm install --offline --ignore-scripts --no-audit --no-fund "${deps[@]}"
 tsc -p tsconfig.json
 if [[ ${SYNC_SDK_STATIC:-0} == 1 ]]; then
     cp "$source_dir/static.config.mjs" vite.config.mjs
