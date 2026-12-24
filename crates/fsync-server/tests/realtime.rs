@@ -992,17 +992,17 @@ async fn resume_across_position_pages() {
 }
 
 #[tokio::test]
-#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+#[ignore = "requires a disposable PostgreSQL or FoundationDB database and S3"]
 async fn resume_maximum_message_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
     resume_spaces(&writer, &reader, 1_000).await;
 }
 
-/// Two independent PostgreSQL pools, listeners, hubs and object clients.
+/// Two independent database clients, listeners, hubs and object clients.
 /// Only the first node issues test identities. The second must authenticate
 /// sessions, relay LIVE and enforce revocations using shared state alone.
 #[tokio::test]
-#[ignore = "requires dedicated FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
+#[ignore = "requires a disposable PostgreSQL or FoundationDB database and S3"]
 async fn live_cluster_realtime_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
     let (a, s) = person(&writer, "owner@example.org").await;

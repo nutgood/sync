@@ -171,7 +171,7 @@ async fn session_revocation_during_put_prevents_publication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires dedicated PostgreSQL and S3 test storage"]
+#[ignore = "requires a disposable PostgreSQL or FoundationDB database and S3"]
 async fn replicas_race_duplicate_groups_and_preserve_one_mapping() {
     let (a, b) = H::cluster_pair().await;
     let owner = a.create_person("owner@example.org").await;

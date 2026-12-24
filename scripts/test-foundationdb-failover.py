@@ -13,136 +13,20 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+from fdb_support import Cluster, local_addresses, stop
 from drill_support import (
+    ROOT,
     await_client,
     containers,
     provision_s3,
     test_binary,
-    wait_for,
 )
-
-
-def stop(process):
-    if process.poll() is None:
-        process.kill()
-    process.wait(timeout=15)
-
-
-def local_addresses(count):
-    with contextlib.ExitStack() as stack:
-        items = []
-        for _ in range(count):
-            sock = stack.enter_context(socket.socket())
-            sock.bind(("127.0.0.1", 0))
-            items.append(f"127.0.0.1:{sock.getsockname()[1]}")
-        return items
-
-
-class Cluster:
-    def __init__(self, directory, cleanup, count):
-        self.root = directory
-        self.root.mkdir()
-        self.cleanup = cleanup
-        self.hosts = local_addresses(count)
-        self.file = self.root / "test.cluster"
-        quorum = ",".join(self.hosts[:3])
-        self.file.write_text(f"syncdrill:{secrets.token_hex(10)}@{quorum}\n")
-        self.processes = {}
-        self.start()
-        redundancy = "triple" if count >= 7 else "single"
-        self.cli(f"configure new {redundancy} ssd", timeout=45)
-        self.wait_healthy()
-
-    def cli(self, command, timeout=8):
-        output = subprocess.check_output(
-            ["fdbcli", "-C", self.file, "--timeout", str(timeout), "--exec", command],
-            text=True,
-            cwd=self.root,
-            timeout=timeout + 5,
-        )
-        if "ERROR:" in output:
-            raise RuntimeError(output)
-        return output.strip()
-
-    def status(self):
-        return json.loads(self.cli("status json"))
-
-    def wait_healthy(self):
-        def ready():
-            for proc in self.processes.values():
-                if proc.poll() is not None:
-                    raise RuntimeError("private fdbserver exited")
-            try:
-                state = self.status()
-                cluster = state["cluster"]
-                data = cluster["data"]["state"]
-                minimum = 3 if len(self.hosts) >= 7 else 1
-                return (
-                    state["client"]["database_status"]["available"]
-                    and data["healthy"]
-                    and data["min_replicas_remaining"] >= minimum
-                    and cluster["recovery_state"]["name"] == "fully_recovered"
-                )
-            except (KeyError, ValueError, subprocess.SubprocessError):
-                return False
-
-        wait_for("healthy local cluster", ready, seconds=180)
-
-    def start(self):
-        for index, address in enumerate(self.hosts):
-            if address in self.processes and self.processes[address].poll() is None:
-                continue
-            root = self.root / str(index)
-            data = root / "data"
-            data.mkdir(parents=True, exist_ok=True)
-            command = [
-                "fdbserver", "-C", self.file, "-d", data, "-L", root, "-p", address,
-                "--locality-zoneid", f"zone{index}",
-                "--locality-machineid", f"machine{index}",
-                "--logsize", "10MiB", "-m", "4GiB", "--cache-memory", "256MiB",
-            ]
-            process = subprocess.Popen(command, cwd=root)
-            self.processes[address] = process
-            self.cleanup.callback(stop, process)
-
-    def lose_log(self):
-        candidates = self.status()["cluster"]["processes"].values()
-        # Prefer a non-coordinator, but placement can put all logs on
-        # coordinators. Lose both log and storage files, including the ID.
-        victim = min(
-            (p for p in candidates
-             if {"log", "storage"}.issubset(r["role"] for r in p["roles"])),
-            key=lambda p: p["address"] in self.hosts[:3],
-        )
-        address = victim["address"]
-        stop(self.processes[address])
-        directory = self.root / str(self.hosts.index(address)) / "data"
-        directory.rename(directory.with_name("lost"))
-        return address, victim["locality"]["processid"]
-
-    def crash(self):
-        for process in self.processes.values():
-            process.kill()
-        for process in self.processes.values():
-            process.wait(timeout=15)
-
-    def agent(self):
-        executable = shutil.which("backup_agent")
-        if not executable:
-            # Some packages install this mode of fdbbackup with a post-install link.
-            executable = self.root / "backup_agent"
-            executable.symlink_to(shutil.which("fdbbackup"))
-        proc = subprocess.Popen([executable, "-C", self.file], cwd=self.root)
-        self.cleanup.callback(stop, proc)
-        return proc
 
 
 def clients(binary, env, case, cleanup):
@@ -299,8 +183,70 @@ def restore(root, source, binary, env, cleanup):
     return result
 
 
+def build_checks(release):
+    suites = {
+        "fsync_server": [],
+        "store_foundation": [],
+        "storage_shared": ["replicas_race_duplicate_groups_and_preserve_one_mapping"],
+        "realtime": [
+            "resume_maximum_message_across_replicas",
+            "live_cluster_realtime_across_replicas",
+            "membership_refresh_queues_without_losing_subscribers",
+        ],
+    }
+    cmd = ["cargo", "test", "--locked", "-p", "fsync-server", "--features", "foundationdb"]
+    if release:
+        cmd.append("--release")
+    for suite in suites:
+        cmd.extend(["--lib"] if suite == "fsync_server" else ["--test", suite])
+    built = subprocess.check_output(
+        [*cmd, "--no-run", "--message-format=json-render-diagnostics"], text=True, cwd=ROOT,
+    )
+    binaries = {
+        obj["target"]["name"]: obj["executable"] for obj in map(json.loads, built.splitlines())
+        if obj.get("executable")
+    }
+    checks = []
+    for suite, names in suites.items():
+        binary = binaries[suite]
+        available = subprocess.check_output([binary, "--ignored", "--list"], text=True)
+        cases = [line.removesuffix(": test") for line in available.splitlines() if line.endswith(": test")]
+        if suite == "fsync_server":
+            # Skip other databases and the explicitly sized benchmark.
+            cases = [
+                case for case in cases
+                if case == "blob::s3::tests::live_foundationdb_and_s3" or (
+                    case.startswith(("cluster::foundation::tests::", "store::foundation::engine::"))
+                    and "::footprint::" not in case
+                )
+            ]
+        if not cases or not set(names).issubset(cases):
+            raise RuntimeError(f"missing conformance tests in {suite}")
+        # The store suite creates a unique subspace in each test. Each API
+        # case below needs its own independent metadata and object prefixes.
+        checks.append((binary, names or cases))
+    return checks
+
+
+def conformance(checks, env, root):
+    count = 0
+    for binary, names in checks:
+        for name in names:
+            scoped = dict(
+                env, FSYNC_TEST_FDB_PREFIX=secrets.token_hex(8),
+                FSYNC_TEST_S3_PREFIX=f"check/{secrets.token_hex(12)}",
+            )
+            subprocess.run(
+                [binary, "--ignored", "--exact", name],
+                check=True, timeout=180, cwd=root, env=scoped,
+            )
+            count += 1
+    return count
+
+
 def run(args):
     binary = args.test_bin or test_binary("--features", "foundationdb")
+    checks = build_checks(args.test_bin is None) if args.conformance else []
     with (
         tempfile.TemporaryDirectory(prefix="sync-fdb-") as directory,
         contextlib.ExitStack() as cleanup,
@@ -324,6 +270,8 @@ def run(args):
             result["failover"] = failover(root, cluster, binary, env, cleanup)
         if not args.failover_only:
             result["restore"] = restore(root, cluster, binary, env, cleanup)
+        if checks:
+            result["conformance_tests"] = conformance(checks, env, root)
         if args.output:
             with args.output.open("x") as out:
                 print(json.dumps(result), file=out)
@@ -335,6 +283,10 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--failover-only", action="store_true")
     modes.add_argument("--restore-only", action="store_true")
+    parser.add_argument(
+        "--conformance", action="store_true",
+        help="also run store ordering, multipart, quota, concurrent upload and realtime tests",
+    )
     parser.add_argument("--test-bin", type=Path, help="compiled failover integration test")
     parser.add_argument("--output", type=Path, help="new JSON result file")
     run(parser.parse_args())

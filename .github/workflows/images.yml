@@ -33,7 +33,7 @@ jobs:
           deploy/images/test-pins.sh
       - name: Test storage and transaction boundaries
         run: |
-          cargo test --locked -p fsync-server --lib --test store_sqlite \
+          cargo test --locked -p fsync-server --lib --test store_sqlite --test http_filesystem \
             --test storage_http --test storage_hardening --test garbage_collection \
             --test storage_workers --test storage_e2e --test storage_shared
       - name: Verify file recovery with PostgreSQL 19
@@ -45,6 +45,45 @@ jobs:
           for mode in files-restart files-switch files; do
             python3 scripts/test-postgres-failover.py "--$mode" --test-bin "$binary"
           done
+
+  foundationdb:
+    name: FoundationDB conformance and recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Extract verified client and server tools without starting a system service
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          install_fdb_package() {
+            local deb="foundationdb-${1}_7.4.8-1_amd64.deb"
+            curl --proto '=https' -fsSL --retry 4 --max-time 240 \
+              "https://github.com/apple/foundationdb/releases/download/7.4.8/$deb" -o "$deb"
+            printf '%s  %s\n' "$2" "$deb" | sha256sum --check -
+            dpkg-deb -x "$deb" fdb
+          }
+          install_fdb_package clients 4a97efef549c583c3938266cfa71a17199421be5747c2cf0a4cca65b8e64fb63
+          install_fdb_package server e1c64367d14094687db668471171b971f018d087e1f9a7415afbac29bf0698bb
+          printf '%s\n' "$PWD/fdb/usr/bin" "$PWD/fdb/usr/sbin" >> "$GITHUB_PATH"
+          for var in LIBRARY_PATH LD_LIBRARY_PATH FDB_CLIENT_LIB_PATH; do
+            echo "$var=$PWD/fdb/usr/lib" >> "$GITHUB_ENV"
+          done
+          python3 -m venv drill
+          drill/bin/python -m pip install boto3==1.45.7
+      - name: Verify signed writes, log loss, paired backup, restore and replica behavior
+        shell: bash
+        run: |
+          binary=$(cargo test --locked -p fsync-server --features foundationdb \
+            --test failover --no-run --message-format=json-render-diagnostics |
+            jq -ers '.[] | select(.target.name == "failover" and .executable != null) | .executable')
+          "$RUNNER_TEMP/drill/bin/python" scripts/test-foundationdb-failover.py \
+            --test-bin "$binary" --conformance
 
   build:
     name: Build and test Linux ${{ matrix.arch }}
@@ -95,7 +134,7 @@ jobs:
 
   publish:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [build, storage]
+    needs: [build, storage, foundationdb]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
