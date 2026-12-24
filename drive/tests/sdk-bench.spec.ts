@@ -8,10 +8,9 @@ import { test } from "./benchmark/devices";
 import { benchmarkStorage } from "./benchmark/host";
 import { openDevices, visible } from "./benchmark/sdk";
 import { fingerprints, verifySaved } from "./benchmark/verify";
-import { profiles, slowDownload, type Profile, type relay } from "./benchmark/link";
+import { profiles, slowDownload, suiteTimeout, transferTimeout, type Profile, type relay } from "./benchmark/link";
 
 const env = process.env;
-const timeout = 40 * 60_000;
 const enabled = env.DRIVE_SDK_BENCH === "1";
 const slowdown = env.DRIVE_BENCH_SLOWDOWN === "1";
 const networks = (env.DRIVE_BENCH_NETWORKS || "fiber").split(",") as Profile[];
@@ -49,7 +48,7 @@ async function transfer(
   const localMs = Math.round(performance.now() - start);
   const sentAtLocal = link.up.bytes - up;
   expect(prepared).toBe(total);
-  await visible(peer, names, timeout);
+  await visible(peer, names, mb ? transferTimeout(network, mb) : 10 * 60_000);
   const uploadMs = Math.round(performance.now() - start);
   const sent = link.up.bytes - up;
   expect(sent).toBeGreaterThanOrEqual(total);
@@ -84,7 +83,7 @@ for (const network of enabled ? networks : []) {
   for (const batch of scenarios) {
     const title = batch ? "selection " + batch : "files";
     test("standalone client " + title + " over " + network, async ({devices}, info) => {
-      test.setTimeout(batch ? 10 * 60_000 : timeout * sizes.length * repeat);
+      test.setTimeout(batch ? 10 * 60_000 : suiteTimeout(network, sizes, repeat));
       const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
       await mkdir(directory, {recursive: true});
       const {page, peer, profile} = devices;

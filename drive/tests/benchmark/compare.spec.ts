@@ -1,6 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+import { suiteTimeout, transferTimeout } from "./link";
+
+test("the benchmark allows enough time for both directions on slow links", () => {
+  expect(transferTimeout("local", 1000)).toBe(40 * 60_000);
+  expect(transferTimeout("limited", 1000)).toBeGreaterThan(4_400_000);
+  expect(transferTimeout("narrow", 1000)).toBeGreaterThan(2_746_667);
+  expect(suiteTimeout("limited", [100, 1000], 3)).toBe(
+    3 * (transferTimeout("limited", 100) + transferTimeout("limited", 1000)),
+  );
+  expect(suiteTimeout("limited", Array(100).fill(1000), 100)).toBe(2_147_483_647);
+});
 
 test("the SDK comparison pairs whole trials and checks each unrounded median separately", ({}, info) => {
   const row = {

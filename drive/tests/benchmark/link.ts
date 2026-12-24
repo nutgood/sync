@@ -11,12 +11,26 @@ export const profiles = {
   home: { up: 50, down: 250, rtt: 40 },
   remote: { up: 200, down: 200, rtt: 150 },
   mobile: { up: 10, down: 40, rtt: 90 },
-  // Opt in with a smaller file to exercise the first-request budget.
+  // Exercise the first-request budget and long uploads.
   limited: { up: 2, down: 20, rtt: 80 },
   // Verify that the download window fits the transport deadline.
   narrow: { up: 100, down: 3, rtt: 100 },
 } as const;
 export type Profile = keyof typeof profiles;
+
+// One timed trial includes both directions. At 2 Mbps a 1 GB upload
+// alone takes at least 4,000 seconds, longer than the usual test budget.
+export function transferTimeout(network: Profile, mb: number) {
+  const {up, down} = profiles[network];
+  const wireMs = 8_000 * mb * ((up ? 1 / up : 0) + (down ? 1 / down : 0));
+  return Math.max(40 * 60_000, Math.ceil(wireMs * 1.5) + 60_000);
+}
+
+export function suiteTimeout(network: Profile, sizes: number[], repeat: number) {
+  const ms = sizes.reduce((sum, mb) => sum + transferTimeout(network, mb), 0);
+  // Larger timer delays can wrap to 1 ms in Node.
+  return Math.min(2_147_483_647, ms * repeat);
+}
 
 class Lane {
   bytes = 0;

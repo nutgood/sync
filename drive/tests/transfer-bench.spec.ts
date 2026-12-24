@@ -9,14 +9,13 @@ import { test } from "./benchmark/devices";
 import { action, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
 import { benchmarkStorage, transferHost } from "./benchmark/host";
-import { profiles, slowDownload, type Profile } from "./benchmark/link";
+import { profiles, slowDownload, suiteTimeout, transferTimeout, type Profile } from "./benchmark/link";
 
 const env = process.env;
-const timeout = 40 * 60 * 1000;
 
 // Replace only the OS save dialog. The browser writes to a real OPFS file.
 // Hash after stopping the timer, in bounded blocks even at 1 GB.
-async function receive(page:Page, name:string, size:number, expected:string[]) {
+async function receive(page:Page, name:string, size:number, expected:string[], timeout:number) {
   const streaming = size > 64 * 1024 * 1024 && await page.evaluate(() =>
     typeof Reflect.get(window,"showSaveFilePicker") === "function");
   if (streaming) await page.evaluate(() => {
@@ -68,7 +67,7 @@ for (const network of enabled ? networks : []) {
     if (slowdown && (network!=="fiber" || sizes.some(size=>size<200))) {
       throw new Error("Run the slowdown test on fiber with files of at least 200 MB");
     }
-    test.setTimeout(timeout * sizes.length * repeat);
+    test.setTimeout(suiteTimeout(network, sizes, repeat));
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
     await mkdir(directory,{recursive:true});
     const { link, app, setup, backend, deployment, cleanup } = await transferHost(benchmarkStorage(networks.length));
@@ -77,6 +76,7 @@ for (const network of enabled ? networks : []) {
       await pair(page,peer,app,"river");
       link.profile(network);
       for (let trial=first; trial<first+repeat; trial++) for (const mb of sizes) {
+        const timeout = transferTimeout(network, mb);
         const size = mb*1_000_000;
         const name = "bench-" + mb + "-" + trial + ".bin";
         const path = join(directory,name);
@@ -118,7 +118,7 @@ for (const network of enabled ? networks : []) {
         console.log("Visible",network,mb,"MB",localMs,uploadMs);
         const down = link.down.bytes;
         const change = slowdown ? slowDownload(link) : undefined;
-        const downloadMs = Math.round(await receive(peer,name,size,hashes).catch(error=>{
+        const downloadMs = Math.round(await receive(peer,name,size,hashes,timeout).catch(error=>{
           // The runner normally defers failure details until all profiles
           // finish, which may be over an hour later. Never log credentials.
           console.error("Save check failed",network,mb,trial,"bytes received",link.down.bytes-down,
