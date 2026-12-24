@@ -9,7 +9,7 @@ use std::sync::Arc;
 use fsync_proto::filesystem::{ROOT, Reply};
 use tokio::sync::Mutex;
 
-use super::catalog::Item;
+use super::catalog::{Catalog, Item};
 use super::error::{Fault, Result};
 use super::paths::{self, Stamp};
 use super::{Mount, Slot};
@@ -100,6 +100,15 @@ impl Batch {
     }
 }
 
+impl Catalog {
+    pub(super) fn first_page(&self, parent: u64) -> Result<(Reply, Batch)> {
+        let mut batch = Batch::default();
+        let scan = self.reconcile_with(parent, &mut batch)?;
+        self.capture_small(parent)?;
+        Ok((self.page(parent, false, 0, scan)?, batch))
+    }
+}
+
 impl Mount {
     pub(super) async fn fresh_page(
         &self,
@@ -107,25 +116,48 @@ impl Mount {
         session: &SessionCtx,
         parent: u64,
     ) -> ApiResult<Reply> {
-        let mut batch = Batch::default();
-        loop {
-            let (page, next) = self
-                .run(state, session, move |db| {
-                    let scan = db.reconcile_with(parent, &mut batch)?;
-                    if batch.pending() {
-                        return Ok((None, batch));
-                    }
-                    db.capture_small(parent)?;
-                    Ok((Some(db.page(parent, false, 0, scan)?), batch))
-                })
-                .await?;
-            if let Some(reply) = page {
-                return Ok(reply);
-            }
-            batch = next.compare().await?;
-            crate::auth::session::lookup_session(state, session.token_hash).await?;
+        // Keep the last indexed rows while ambiguous files are busy. Never
+        // make a listing wait for a byte-by-byte check of an entire movie.
+        let (page, batch) = self
+            .run(state, session, move |db| db.first_page(parent))
+            .await?;
+        if batch.pending()
+            && let Ok(guard) = self.verifier.clone().try_lock_owned()
+        {
+            // At most one expedited verification per library. The periodic
+            // scanner handles any work left over after a burst of requests.
+            let catalog = Arc::downgrade(&self.catalog);
+            let info = self.info.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(e) = verify_folder(catalog, parent, batch).await {
+                    tracing::debug!(space=%info.id,parent,error=%e,"folder verification deferred");
+                }
+            });
         }
+        Ok(page)
     }
+}
+
+pub(super) async fn verify_folder(
+    catalog: std::sync::Weak<Mutex<Slot>>,
+    parent: u64,
+    mut batch: Batch,
+) -> Result<()> {
+    while batch.pending() {
+        batch = batch.compare().await?;
+        let Some(db) = catalog.upgrade() else {
+            return Ok(());
+        };
+        let mut slot = db.lock_owned().await;
+        batch = tokio::task::spawn_blocking(move || -> Result<_> {
+            slot.get()?.reconcile_with(parent, &mut batch)?;
+            Ok(batch)
+        })
+        .await
+        .map_err(|_| Fault::Offline)??;
+    }
+    Ok(())
 }
 
 pub(super) async fn background_folder(

@@ -2180,8 +2180,20 @@ async fn large_metadata_comparisons_are_unlocked_and_guarded_by_the_observed_sta
     backup.finish(&db, copied).unwrap();
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    let mut checks = Batch::default();
-    db.reconcile_with(0, &mut checks).unwrap();
+    let (page, checks) = db.first_page(0).unwrap();
+    let Reply::Page {
+        entries,
+        skipped,
+        notices,
+        ..
+    } = page
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].version, original.entry.version);
+    assert_eq!(skipped, 1);
+    assert_eq!(notices[0].name, "large");
     assert!(checks.pending());
     assert!(db.db.is_autocommit());
     let mut checks = checks.compare().await.unwrap();
@@ -2208,9 +2220,17 @@ async fn large_metadata_comparisons_are_unlocked_and_guarded_by_the_observed_sta
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
     db.reconcile_with(0, &mut checks).unwrap();
     assert!(checks.pending());
-    let mut checks = checks.compare().await.unwrap();
-    db.reconcile_with(0, &mut checks).unwrap();
-    assert!(!checks.pending());
+    let slot = std::sync::Arc::new(tokio::sync::Mutex::new(super::Slot {
+        index: d.join("index"),
+        info: db.info.clone(),
+        clock: db.clock.clone(),
+        current: Some(db),
+    }));
+    super::checks::verify_folder(std::sync::Arc::downgrade(&slot), 0, checks)
+        .await
+        .unwrap();
+    let mut lock = slot.lock().await;
+    let db = lock.get().unwrap();
     let current = db.named(0, "renamed").unwrap().unwrap().entry;
     assert_eq!(current.node, after.node);
     assert_ne!(current.version, after.version);
