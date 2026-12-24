@@ -2471,6 +2471,11 @@ per_account_burst = 200
 per_ip_rps = 10
 per_ip_burst = 50
 
+[metrics]
+# Both must be set to enable the independent monitoring listener.
+# listen = "127.0.0.1:9091"
+# token_file = "/run/secrets/sync-metrics"
+
 [workers]
 enabled = true
 
@@ -2482,7 +2487,8 @@ enabled = true
 to the values shown. Environment overrides (applied after the file): `FSYNC_LISTEN`,
 `FSYNC_PUBLIC_URL`, `FSYNC_DATA_DIR`, `FSYNC_LOG` (tracing env-filter,
 default `info`). Config path: `--config <path>` or `FSYNC_CONFIG`; absent → all
-defaults. Validation at start: `public_url` parses as http(s) URL without query/fragment
+defaults. The [metrics listener](../../monitoring.md) also accepts `FSYNC_METRICS_LISTEN`
+and `FSYNC_METRICS_TOKEN_FILE`. Validation at start: `public_url` parses as http(s) URL without query/fragment
 and is stored without trailing `/`; plan quotas parse (S-9.12.2 grammar); metering keys
 decode.
 

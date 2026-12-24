@@ -68,6 +68,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub uploads: UploadConfig,
     pub realtime: RealtimeConfig,
+    pub metrics: MetricsConfig,
     pub workers: WorkersConfig,
     pub truncation: TruncationConfig,
     /// `FSYNC_LOG` (tracing env-filter); environment only, not in the file.
@@ -95,6 +96,7 @@ impl Default for Config {
             rate_limit: RateLimitConfig::default(),
             uploads: UploadConfig::default(),
             realtime: RealtimeConfig::default(),
+            metrics: MetricsConfig::default(),
             workers: WorkersConfig::default(),
             truncation: TruncationConfig::default(),
             log_filter: "info".into(),
@@ -535,6 +537,40 @@ impl RealtimeConfig {
     }
 }
 
+/// Optional private Prometheus listener. The public router never serves metrics.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    pub listen: Option<SocketAddr>,
+    pub token_file: Option<PathBuf>,
+}
+
+impl MetricsConfig {
+    pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        const LISTEN: &str = "FSYNC_METRICS_LISTEN";
+        if let Some(addr) = env(LISTEN) {
+            self.listen = Some(addr.parse().map_err(|_| ConfigError::Env {
+                var: LISTEN,
+                msg: "expected IP:port".into(),
+            })?);
+        }
+        if let Some(path) = env("FSYNC_METRICS_TOKEN_FILE") {
+            self.token_file = Some(path.into());
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        match (self.listen, &self.token_file) {
+            (None, None) => Ok(()),
+            (Some(addr), Some(file)) if addr.port() != 0 && !file.as_os_str().is_empty() => Ok(()),
+            _ => Err(invalid(
+                "metrics requires a listen address with a nonzero port and a token_file",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkersConfig {
@@ -702,6 +738,7 @@ impl Config {
             .map_err(|e| invalid(e.to_string()))?;
         self.uploads.apply_env(&env)?;
         self.realtime.apply_env(&env)?;
+        self.metrics.apply_env(&env)?;
         if let Some(v) = env(ENV_CLUSTER) {
             self.cluster = v.parse().map_err(|_| ConfigError::Env {
                 var: ENV_CLUSTER,
@@ -847,6 +884,7 @@ impl Config {
 
         self.uploads.validate()?;
         self.realtime.validate()?;
+        self.metrics.validate()?;
 
         // Rate limits.
         let r = &self.rate_limit;

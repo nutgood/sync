@@ -24,6 +24,7 @@ pub mod http;
 pub mod hub;
 pub mod idempotency;
 pub mod mail;
+mod metrics;
 pub mod nsmanifest;
 pub mod oidc_dev;
 pub mod ratelimit;
@@ -235,6 +236,7 @@ impl Server {
         listener: tokio::net::TcpListener,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
+        let metrics = metrics::Listener::bind(&self.state.cfg.metrics).await?;
         let _tasks = cluster::start(&self.state).await?;
         let app = if self.state.coordination.required {
             app.layer(axum::middleware::from_fn_with_state(
@@ -259,15 +261,27 @@ impl Server {
                 tracing::warn!(%error, "could not limit unsent TCP data");
             }
         });
-        axum::serve(
+        let app = match &metrics {
+            Some(m) => m.track(app),
+            None => app,
+        };
+        let http = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             shutdown.await;
             state.coordination.stop();
-        })
-        .await
+        });
+        if let Some(m) = metrics {
+            // Dropping the private listener also stops its active scrapes.
+            tokio::select! {
+                result = http.into_future() => result,
+                () = m.run(self.state) => unreachable!(),
+            }
+        } else {
+            http.await
+        }
     }
 }
 
