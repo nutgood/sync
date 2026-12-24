@@ -1,4 +1,5 @@
 // Headless fixture. Nothing in the SDK includes this test entry point.
+import { fromLogin } from "@fsync/browser";
 import { connect, upload, download } from "./files";
 import { library } from "./library";
 import type { Database, Change, Space, Sync, Transfers } from "@fsync/browser";
@@ -18,10 +19,10 @@ class Example {
   sent?: Promise<void>;
   prepared = 0;
 
-  async open(account: string, token: string | null, label: string) {
+  async open(account: string, grant: {token: string; lifetime: number} | null, label: string, startedAt = Date.now()) {
     const origin = document.querySelector<HTMLMetaElement>('meta[name="sync-api"]')!.content;
     this.sync = await connect({
-      origin, account, label, getToken: () => token,
+      origin, account, label, getToken: fromLogin(grant, startedAt),
       onEvent: event => this.events.push(event),
       onActivity: activity => { this.activity = activity; },
       onError: error => { this.error = error; },

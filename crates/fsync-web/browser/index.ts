@@ -6,6 +6,7 @@ import type { DatabasePin } from "./sqlite-types.js";
 import { smallFileLimit, smallReadBudget, smallReadWindow } from "./selection.js";
 import type { Action, Result, Receipt, Status, WriteId } from "./wire.js";
 
+export { fromLogin } from "./login.js";
 export type { Database, SqlParameter, SqlQuery, SqlValue } from "./sqlite.js";
 export type { Schema, Descriptor, Snapshot, Rule, Merge } from "./sqlite-types.js";
 export type { WatchOptions } from "./watch.js";

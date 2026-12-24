@@ -35,6 +35,13 @@ if (state.phase === "ready") {
 ```
 
 The app supplies the signed-in account, session, file and output handle.
+For a single Sync login or OIDC exchange, record `const start = Date.now()`
+before the request. Import `fromLogin` and set
+`getToken: fromLogin(grant, start)` with the returned token and lifetime.
+This stops sending an expired grant during a long transfer. If your
+app provides its own callback, return `null` when no valid grant is
+available. A request with `fresh` requires a new interactive sign-in.
+
 On first use, handle recovery setup or approve this device from another
 client before opening a space. Never log recovery or sign-in material.
 Keep the account, namespace, client ID and origin stable across reloads.

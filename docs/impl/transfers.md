@@ -89,6 +89,16 @@ The app supplies the user, [sign-in grant](../browser-apps.md#add-a-first-party-
 and UI callbacks. Use a stable account identifier. `getToken` returns a
 token for this account or `null` if none is available. `fresh` requests
 a new sign-in. An existing device can open its saved replica offline.
+
+For a single Sync identity login or OIDC exchange, import `fromLogin`
+from the SDK. Record `const start = Date.now()` before the request.
+Pass `getToken: fromLogin(grant, start)` with the returned
+`{token, lifetime}`. The lifetime is in milliseconds. The callback stops supplying the
+grant before it expires. An enrolled device can renew its session with a
+signed proof while the server's policy allows it. If the server requires
+a new login, the callback returns `null`. Use a custom callback to
+prompt for fresh credentials. Never replay a fixed token indefinitely.
+
 Keep the same origin, account, client ID and namespace across reloads.
 An optional `password` protects the local device and must be supplied on
 each open. Automatic protection lets supported tabs share a worker.

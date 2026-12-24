@@ -13,6 +13,7 @@ export async function openDevices(page: Page, peer: Page, storage?: StorageTarge
     await tab.goto(host.app);
     return tab.evaluate(async ({origin, credential, invite, label}) => {
       const username = "sample";
+      const startedAt = Date.now();
       const login = await fetch(origin + "/v1/identity/login", {
         method: "POST", credentials: "omit", redirect: "error", referrerPolicy: "same-origin",
         headers: {"content-type": "application/json"},
@@ -20,7 +21,7 @@ export async function openDevices(page: Page, peer: Page, storage?: StorageTarge
       });
       if (!login.ok) throw new Error("Example sign in failed (" + login.status + ")");
       const app = window.example;
-      const phase = await app.open(username, (await login.json()).token, label);
+      const phase = await app.open(username, await login.json(), label, startedAt);
       if (phase.phase === "backup") {
         if (!invite) throw new Error("Unexpected recovery prompt");
         const words = phase.text.split("-");
