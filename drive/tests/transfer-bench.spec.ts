@@ -1,59 +1,18 @@
 // An opt-in end-to-end benchmark. Run with one Playwright worker.
 // Never send a synthetic load to an existing Sync account or host.
-import { fingerprints, verifySaved } from "./benchmark/verify";
+import { receive } from "./benchmark/download";
+import { fingerprints } from "./benchmark/verify";
 import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, register } from "./fixtures";
 import { test } from "./benchmark/devices";
-import { action, field, pair } from "./actions";
-import { benchmarkSave, outputMode } from "./benchmark/save";
+import { field, pair } from "./actions";
+import { outputMode } from "./benchmark/save";
 import { benchmarkStorage, transferHost } from "./benchmark/host";
 import { profiles, slowDownload, suiteTimeout, transferTimeout, validFileSize, type Profile } from "./benchmark/link";
 
 const env = process.env;
-
-// Exercise the download manager on both sides when requested. Otherwise
-// replace only the OS save dialog and stream to a real OPFS file.
-async function receive(page:Page, name:string, size:number, expected:string[], timeout:number) {
-  if (downloadManager) await page.evaluate(() => {
-    Object.defineProperty(window, "showSaveFilePicker", {configurable: true, value: undefined});
-  });
-  const streaming = size > 64 * 1024 * 1024 && await page.evaluate(() =>
-    typeof Reflect.get(window,"showSaveFilePicker") === "function");
-  if (streaming) await page.evaluate(() => {
-    Object.defineProperty(window,"showSaveFilePicker",{configurable:true,value:async ({suggestedName}:{suggestedName:string}) =>
-      (await navigator.storage.getDirectory()).getFileHandle(suggestedName,{create:true})});
-  });
-  // Position the file before starting the menu-to-disk timer. A long run
-  // eventually needs to scroll the list to reveal the next file.
-  await page.getByRole("button",{name:"More actions for " + name,exact:true}).scrollIntoViewIfNeeded();
-  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-  const start = performance.now();
-  if (!streaming) {
-    const d = await benchmarkSave(page,()=>action(page,name,"Download"),timeout);
-    const path = await d.path();
-    const ms = performance.now() - start;
-    expect(await fingerprints(path,size)).toEqual(expected);
-    await d.delete();
-    return ms;
-  }
-  await action(page,name,"Download");
-  await page.evaluate(async ({name,size}) => {
-    const dir = await navigator.storage.getDirectory();
-    for (;;) {
-      const handle = await dir.getFileHandle(name).catch(() => null);
-      if (handle && (await handle.getFile()).size === size) break;
-      const error=document.querySelector(".notice.error");
-      if (error) throw new Error("Save failed. "+error.textContent?.trim().slice(0,240));
-      await new Promise(resolve=>setTimeout(resolve,30));
-    }
-  },{name,size});
-  const ms = performance.now() - start;
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await verifySaved(page, name, expected);
-  return ms;
-}
 
 const enabled = env.DRIVE_TRANSFER_BENCH === "1";
 const slowdown = env.DRIVE_BENCH_SLOWDOWN === "1";
@@ -122,7 +81,7 @@ for (const network of enabled ? networks : []) {
         console.log("Visible",network,mb,"MB",localMs,uploadMs);
         const down = link.down.bytes;
         const change = slowdown ? slowDownload(link) : undefined;
-        const downloadMs = Math.round(await receive(peer,name,size,hashes,timeout).catch(error=>{
+        const downloadMs = Math.round(await receive(peer,name,size,hashes,timeout,downloadManager).catch(error=>{
           // The runner normally defers failure details until all profiles
           // finish, which may be over an hour later. Never log credentials.
           console.error("Save check failed",network,mb,trial,"bytes received",link.down.bytes-down,
