@@ -242,23 +242,25 @@ impl Copies {
 /// A disconnected HTTP request may still be publishing. Its retry must
 /// see the committed receipt instead of opening the stage a second time.
 #[derive(Default)]
-pub(super) struct Finishes {
-    gates: Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+pub(super) struct Gates<T> {
+    gates: Mutex<std::collections::HashMap<String, std::sync::Weak<T>>>,
 }
-impl Finishes {
+impl<T: Default> Gates<T> {
+    pub(super) async fn get(&self, upload: &str) -> Arc<T> {
+        let mut gates = self.gates.lock().await;
+        gates.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(existing) = gates.get(upload).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let gate = Arc::new(T::default());
+            gates.insert(upload.to_owned(), Arc::downgrade(&gate));
+            gate
+        }
+    }
+}
+impl Gates<Mutex<()>> {
     pub(super) async fn acquire(&self, upload: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = {
-            let mut gates = self.gates.lock().await;
-            gates.retain(|_, entry| entry.strong_count() > 0);
-            if let Some(existing) = gates.get(upload).and_then(std::sync::Weak::upgrade) {
-                existing
-            } else {
-                let gate = Arc::new(Mutex::new(()));
-                gates.insert(upload.to_owned(), Arc::downgrade(&gate));
-                gate
-            }
-        };
-        gate.lock_owned().await
+        self.get(upload).await.lock_owned().await
     }
 }
 

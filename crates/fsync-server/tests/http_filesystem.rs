@@ -209,6 +209,112 @@ editors=["{editor}"]
 }
 
 #[tokio::test]
+async fn pipelined_parts_wait_for_durable_prefix_and_cannot_splice_two_resumes() {
+    const N: usize = fsync_proto::filesystem::PART as usize;
+    let owner = Acct::person("photo@example.org");
+    let reader = Acct::person("view@example.org");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("media")).unwrap();
+    let config = dir.join("spaces.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+index_directory="{p}/index"
+[[space]]
+id="photos"
+name="Photos"
+root="{p}/media"
+state="{p}/state"
+owner="{owner}"
+readers=["{reader}"]
+"#,
+            p = dir.display(),
+            owner = owner.hex(),
+            reader = reader.hex()
+        ),
+    )
+    .unwrap();
+    let h = H::start_with(TestOptions {
+        config: Some(Config {
+            filesystem_spaces_file: Some(config),
+            ..Config::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    h.register(&owner).await;
+    h.register(&reader).await;
+    let owner = h.session(&owner).await;
+    let reader = h.session(&reader).await;
+    let other = h.create_person("absent@example.org").await;
+    let other = h.session(&other).await;
+    let handle = action(
+        &h,
+        &owner,
+        json!({"op":"begin","parent":0,"name":"album","size":2*N+1}),
+    )
+    .await
+    .ok()["upload"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let url = |base: usize, attempt: u8, offset: usize| {
+        format!("{SPACE}/uploads/{handle}/{base}/{attempt:032x}/{offset}")
+    };
+    let send = async |who: &Sess, path: String, body: Vec<u8>| {
+        h.sreq(
+            who,
+            Method::PUT,
+            &path,
+            body,
+            Some("application/octet-stream"),
+        )
+        .await
+    };
+    send(&reader, url(0, 1, N * 2), vec![4])
+        .await
+        .expect(403, "not_writer");
+    send(&other, url(0, 1, N * 2), vec![4])
+        .await
+        .expect(404, "not_found");
+    let late = send(&owner, url(0, 1, N * 2), vec![9]);
+    let racing = send(&owner, url(0, 2, N * 2), vec![7]);
+    let middle = send(&owner, url(0, 1, N), vec![5; N]);
+    let head = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let before = action(&h, &owner, json!({"op":"uploadStatus","upload":handle}))
+            .await
+            .ok();
+        assert_eq!(before["offset"], 0);
+        assert!(!dir.join("media/album").exists());
+        send(&owner, url(0, 1, 0), vec![4; N]).await
+    };
+    let (late, racing, middle, head) = tokio::join!(late, racing, middle, head);
+    assert_eq!(head.ok()["offset"], N);
+    assert_eq!(middle.ok()["offset"], 2 * N);
+    racing.expect(409, "head_conflict");
+    assert_eq!(late.ok()["offset"], 2 * N + 1);
+    // Replaying a lost first reply verifies the original bytes.
+    assert_eq!(
+        send(&owner, url(0, 1, 0), vec![4; N]).await.ok()["offset"],
+        2 * N + 1
+    );
+    send(&owner, url(0, 1, 0), vec![8; N])
+        .await
+        .expect(409, "head_conflict");
+    action(&h, &owner, json!({"op":"finish","upload":handle}))
+        .await
+        .ok();
+    let file = fs::read(dir.join("media/album")).unwrap();
+    assert_eq!(file.len(), 2 * N + 1);
+    assert!(file[..N].iter().all(|v| *v == 4));
+    assert!(file[N..2 * N].iter().all(|v| *v == 5));
+    assert_eq!(file[2 * N], 9);
+}
+
+#[tokio::test]
 async fn an_absent_or_swapped_export_is_isolated_and_can_rejoin_without_restart() {
     let owner = Acct::person("librarian@example.org");
     let temp = tempfile::tempdir().unwrap();

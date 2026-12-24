@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -11,7 +12,7 @@ use fsync_proto::ErrorCode;
 use fsync_proto::filesystem::{Access, Action, PART, Read};
 use tokio::sync::Semaphore;
 
-use super::uploads::Principal;
+use super::uploads::{Principal, Stream};
 use crate::auth::{Authed, BodyLimit, SessionCtx};
 use crate::error::{ApiError, ApiResult};
 use crate::http::json;
@@ -19,11 +20,13 @@ use crate::state::AppState;
 
 struct Limits {
     all: Semaphore,
+    waiting: Semaphore,
     by_mount: BTreeMap<String, Semaphore>,
 }
 pub(crate) fn routes(state: &AppState) -> Router<AppState> {
     let limits = Arc::new(Limits {
         all: Semaphore::new(32),
+        waiting: Semaphore::new(16),
         by_mount: state
             .filesystem
             .spaces
@@ -35,6 +38,13 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route(
             "/v1/filesystem/{id}/uploads/{upload}/{offset}",
             put(part).layer(Extension(BodyLimit::new(PART as usize))),
+        )
+        .route(
+            "/v1/filesystem/{id}/uploads/{upload}/{start}/{attempt}/{offset}",
+            put(pipelined).layer((
+                Extension(BodyLimit::new(PART as usize)),
+                Extension(limits.clone()),
+            )),
         )
         .route("/v1/filesystem", get(discover))
         .route("/v1/filesystem/{id}", post(action))
@@ -161,6 +171,34 @@ async fn part(
     Path((id, key, offset)): Path<(String, String, u64)>,
     auth: Authed,
 ) -> ApiResult<Response> {
+    write_part(state, id, key, offset, auth, None).await
+}
+
+async fn pipelined(
+    State(state): State<AppState>,
+    Path((id, key, start, attempt, offset)): Path<(String, String, u64, String, u64)>,
+    Extension(limits): Extension<Arc<Limits>>,
+    auth: Authed,
+) -> ApiResult<Response> {
+    write_part(
+        state,
+        id,
+        key,
+        offset,
+        auth,
+        Some((Stream { start, attempt }, limits)),
+    )
+    .await
+}
+
+async fn write_part(
+    state: AppState,
+    id: String,
+    key: String,
+    offset: u64,
+    auth: Authed,
+    pipeline: Option<(Stream, Arc<Limits>)>,
+) -> ApiResult<Response> {
     let session = auth.session()?;
     let (mount, role) = state.filesystem.get(&id, session)?;
     if role == Access::Reader {
@@ -173,12 +211,47 @@ async fn part(
     {
         return Err(ApiError::invalid("Expected application/octet-stream."));
     }
-    let data = auth.body.clone();
     let user = principal(session);
-    let reply = mount
-        .run(&state, session, move |db| {
-            db.part(&user, key, offset, &data)
-        })
-        .await?;
-    Ok(json(&reply))
+    let progress = mount.progress.get(&key).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut permits = None;
+    loop {
+        // Register before checking the offset. Notify from the blocking
+        // job itself, even when the connection closes during fsync.
+        let advanced = progress.notified();
+        tokio::pin!(advanced);
+        advanced.as_mut().enable();
+        let wake = progress.clone();
+        let data = auth.body.clone();
+        let handle = key.clone();
+        let stream = pipeline.as_ref().map(|(s, _)| s.clone());
+        let reply = mount
+            .run(&state, session, move |db| {
+                let reply = db.part_if_ready(&user, handle, offset, &data, stream.as_ref())?;
+                if reply.is_some() {
+                    wake.notify_waiters();
+                }
+                Ok(reply)
+            })
+            .await?;
+        if let Some(reply) = reply {
+            return Ok(json(&reply));
+        }
+        // Always leave capacity for the missing prefix, metadata and
+        // unrelated clients. No catalog lock or blocking thread while idle.
+        let busy = |_| ApiError::unavailable().retry_after(1);
+        if permits.is_none() {
+            let (_, limits) = pipeline.as_ref().ok_or(super::error::Fault::Conflict)?;
+            permits = Some((
+                mount.waiting.try_acquire().map_err(busy)?,
+                limits.waiting.try_acquire().map_err(busy)?,
+            ));
+        }
+        if tokio::time::Instant::now() >= deadline
+            || tokio::time::timeout_at(deadline, advanced).await.is_err()
+        {
+            return Err(ApiError::unavailable().retry_after(1));
+        }
+        crate::auth::session::lookup_session(&state, session.token_hash).await?;
+    }
 }

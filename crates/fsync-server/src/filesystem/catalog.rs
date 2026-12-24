@@ -238,6 +238,10 @@ impl Catalog {
               name TEXT NOT NULL, noticed INTEGER NOT NULL
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS draining(node INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS upload_streams(
+              handle TEXT PRIMARY KEY REFERENCES uploads(handle) ON DELETE CASCADE,
+              start INTEGER NOT NULL, attempt TEXT NOT NULL
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS pending_children (
               node INTEGER PRIMARY KEY, stamp TEXT NOT NULL,
               slot INTEGER NOT NULL DEFAULT 1 REFERENCES pending(slot) ON DELETE CASCADE

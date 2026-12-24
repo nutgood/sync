@@ -89,7 +89,9 @@ struct Mount {
     acl: Acl,
     catalog: Arc<Mutex<Slot>>,
     copies: Arc<tokio::sync::Semaphore>,
-    finishes: Arc<transfer::Finishes>,
+    finishes: Arc<transfer::Gates<Mutex<()>>>,
+    progress: Arc<transfer::Gates<tokio::sync::Notify>>,
+    waiting: Arc<tokio::sync::Semaphore>,
     verifier: Arc<Mutex<()>>,
 }
 
@@ -122,6 +124,8 @@ impl Service {
                         catalog: Arc::new(Mutex::new(db)),
                         copies: Arc::new(tokio::sync::Semaphore::new(4)),
                         finishes: Arc::default(),
+                        progress: Arc::default(),
+                        waiting: Arc::new(tokio::sync::Semaphore::new(4)),
                         verifier: Arc::default(),
                     },
                 );

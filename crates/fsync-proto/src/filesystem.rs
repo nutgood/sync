@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 /// Largest raw request or response. Larger transfers use consecutive ranges.
 pub const PART: u32 = 4 * 1024 * 1024;
+/// Maximum number of concurrent ranges per SDK transfer. A pipelined
+/// upload may wait for up to this many parts (including its own).
+pub const IN_FLIGHT: usize = 4;
 /// Keep browser offsets and sizes exactly representable.
 pub const MAX_SIZE: u64 = (1 << 53) - 1;
 /// The root folder always has node ID zero.

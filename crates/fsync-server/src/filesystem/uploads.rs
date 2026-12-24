@@ -3,7 +3,7 @@
 //! be retried without publishing another version.
 use std::os::unix::fs::FileExt;
 
-use fsync_proto::filesystem::{Entry, MAX_SIZE, PART, Reply, Target};
+use fsync_proto::filesystem::{Entry, IN_FLIGHT, MAX_SIZE, PART, Reply, Target};
 use rusqlite::{OptionalExtension, params};
 
 use super::catalog::Catalog;
@@ -12,6 +12,14 @@ use super::paths;
 use crate::clock::DAY;
 
 pub(super) type Principal = [u8; 48];
+
+/// The first append at an observed prefix chooses the only stream that
+/// may extend it. A resuming tab starts a new stream at a verified offset.
+#[derive(Clone)]
+pub(super) struct Stream {
+    pub start: u64,
+    pub attempt: String,
+}
 
 pub(super) struct Upload {
     pub(super) parent: u64,
@@ -153,13 +161,54 @@ impl Catalog {
         })
     }
 
+    #[cfg(test)]
     pub fn part(&self, user: &Principal, key: String, offset: u64, bytes: &[u8]) -> Result<Reply> {
+        self.part_if_ready(user, key, offset, bytes, None)?
+            .ok_or(Fault::Conflict)
+    }
+
+    pub(super) fn part_if_ready(
+        &self,
+        user: &Principal,
+        key: String,
+        offset: u64,
+        bytes: &[u8],
+        stream: Option<&Stream>,
+    ) -> Result<Option<Reply>> {
         if bytes.is_empty() || bytes.len() > PART as usize || offset > MAX_SIZE {
             return Err(Fault::Bad("Invalid upload range."));
         }
         let upload = self.upload(user, &key)?;
         let next = offset + bytes.len() as u64;
-        if upload.receipt.is_some() || offset > upload.offset || next > upload.size {
+        if upload.receipt.is_some() || next > upload.size {
+            return Err(Fault::Conflict);
+        }
+        if let Some(s) = stream {
+            if !valid_token(&s.attempt)
+                || offset < s.start
+                || !(offset - s.start).is_multiple_of(u64::from(PART))
+            {
+                return Err(Fault::Bad("Invalid upload stream."));
+            }
+            if s.start > upload.offset {
+                return Err(Fault::Conflict);
+            }
+            // Two clients may have verified the same prefix. Never attach
+            // one client's early-arriving suffix to the other's bytes.
+            if upload.offset > s.start && !self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM upload_streams WHERE handle=? AND start=? AND attempt=?)",
+                params![key,s.start,s.attempt], |r| r.get::<_,bool>(0)
+            )? {
+                return Err(Fault::Conflict);
+            }
+            if offset > upload.offset
+                && offset - upload.offset <= (IN_FLIGHT - 1) as u64 * u64::from(PART)
+                && (offset - upload.offset).is_multiple_of(u64::from(PART))
+            {
+                return Ok(None);
+            }
+        }
+        if offset > upload.offset {
             return Err(Fault::Conflict);
         }
         let file = paths::staged(&self.dirs.work, &key, true)?;
@@ -175,24 +224,40 @@ impl Catalog {
             if prior != bytes {
                 return Err(Fault::Conflict);
             }
-            return Ok(Reply::Upload {
+            return Ok(Some(Reply::Upload {
                 upload: key,
                 offset: upload.offset,
-            });
+            }));
         }
         if self.info.min_free_bytes > 0 {
             self.require_free(bytes.len() as u64)?;
         }
         file.write_all_at(bytes, offset)?;
         file.sync_data()?;
-        self.db.execute(
-            "UPDATE uploads SET offset=?, expires=? WHERE handle=?",
-            params![next, self.clock.now_ms().saturating_add(DAY), key],
-        )?;
-        Ok(Reply::Upload {
+        self.atomic(|| {
+            match stream {
+                Some(s) if offset == s.start => {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO upload_streams(handle,start,attempt) VALUES(?,?,?)",
+                        params![key, s.start, s.attempt],
+                    )?;
+                }
+                None => {
+                    self.db
+                        .execute("DELETE FROM upload_streams WHERE handle=?", [&key])?;
+                }
+                _ => {}
+            }
+            self.db.execute(
+                "UPDATE uploads SET offset=?, expires=? WHERE handle=?",
+                params![next, self.clock.now_ms().saturating_add(DAY), key],
+            )?;
+            Ok(())
+        })?;
+        Ok(Some(Reply::Upload {
             upload: key,
             offset: next,
-        })
+        }))
     }
 
     #[cfg(test)]
