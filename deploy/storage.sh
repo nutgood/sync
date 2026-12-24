@@ -10,8 +10,20 @@ checksums() {
 }
 command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || fail "Install sha256sum or shasum"
 
+# File installations pair their volume with Table::Host (66), storage/volume.
+# Match the same 32 bytes as the server. A marker from a different volume
+# can be well formed even when the wrong mount was supplied for maintenance.
+check_volume_pair() {
+    expected=$(db psql -XAtq -v ON_ERROR_STOP=1 -d sync -c \
+        "SELECT encode(sha256(v),'hex') FROM fsync_kv
+         WHERE t = 66 AND k = convert_to('storage/volume','UTF8') AND octet_length(v) = 32")
+    actual=$(objects sha256sum postgres-volume) || fail "Missing PostgreSQL volume marker."
+    [ -n "$expected" ] && [ "${actual%% *}" = "$expected" ] || \
+        fail "PostgreSQL and the object volume do not match. Check the database and volume before continuing."
+}
+
 dump_pair() {
-    objects test -s postgres-volume || fail "Missing PostgreSQL volume marker."
+    check_volume_pair
     # Recreate the unlogged tables empty. Old tickets, replica events and
     # physical lock rows do not belong to the recovered installation.
     db pg_dump --format=custom --no-acl --no-owner --no-unlogged-table-data \
@@ -45,4 +57,5 @@ restore_pair() {
     objects tar --no-same-owner --keep-old-files -xf - < "$1/objects.tar"
     objects test -s postgres-volume || fail "Missing PostgreSQL volume marker."
     db pg_restore --no-owner --no-acl --single-transaction --exit-on-error --role=sync -d sync < "$1/metadata.dump"
+    check_volume_pair
 }

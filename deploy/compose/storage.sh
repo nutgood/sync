@@ -37,10 +37,26 @@ objects() {
 }
 # shellcheck source=deploy/storage.sh
 . "$root/deploy/storage.sh"
+# This helper pairs a PostgreSQL dump with a persistent file volume. A
+# container created with the S3 overlay has only disposable scratch files.
+# Inspect the actual project even when called without its overlay arguments.
+no_files() {
+    fail "This project uses S3. Back up or restore PostgreSQL and the bucket together, as described in docs/object-storage.md."
+}
+[ -z "${FSYNC_S3_BUCKET:-}" ] || no_files
+containers=$(stack ps --all --quiet drive)
+for id in $containers; do
+    storage=$(docker inspect -f '{{index .Config.Labels "org.nutgood.sync.storage"}}' "$id")
+    [ "$storage" != s3 ] || no_files
+done
 running=$(stack ps --status running -q drive)
 
 case "$1" in
     backup)
+        case "${SYNC_BACKUP_KEEP_STOPPED:-false}" in
+            true|false) ;;
+            *) fail "SYNC_BACKUP_KEEP_STOPPED must be true or false." ;;
+        esac
         [ -n "$running" ] || fail "Start Drive before backing up this project."
         mkdir -m 700 "$archive" || fail "Use a new backup directory."
         db pg_isready -q -d sync || fail "PostgreSQL is unavailable."
@@ -48,12 +64,16 @@ case "$1" in
             echo "Restarting Drive." >&2
             stack start --wait --wait-timeout 120 drive
         }
-        trap resume EXIT
+        if [ "${SYNC_BACKUP_KEEP_STOPPED:-false}" = true ]; then
+            echo "Leaving the API stopped after the backup, including on failure." >&2
+        else
+            trap resume EXIT
+        fi
         trap 'exit 1' HUP INT TERM
         stack stop --timeout 60 drive
         [ -z "$(stack ps --status running -q drive)" ] || fail "Drive is still running."
         dump_pair "$archive"
-        resume
+        if [ "${SYNC_BACKUP_KEEP_STOPPED:-false}" != true ]; then resume; fi
         trap - EXIT HUP INT TERM
         finish_pair "$archive"
         echo "Backup complete. Store the directory and your deployment settings privately."

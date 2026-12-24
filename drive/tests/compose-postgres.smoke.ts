@@ -19,13 +19,13 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
   const source="sync-smoke-"+randomUUID();
   const target=source+"-restore";
   const image=source+":test";
-  function run(project:string,program:string,args:string[]) {
+  function run(project:string,program:string,args:string[],extra:Record<string,string>={}) {
     // Never inherit an existing deployment's Compose configuration or secrets.
     const base=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^(FSYNC_|SYNC_|DRIVE_|COMPOSE_)/.test(key)));
     return execFileSync(program,args,{
       encoding:"utf8",cwd:root,maxBuffer:16*1024*1024,stdio:["ignore","pipe","pipe"],
       env:{...base,DRIVE_PUBLIC_URL:origin,DRIVE_PORT:port,COMPOSE_DISABLE_ENV_FILE:"1",
-        COMPOSE_PROJECT_NAME:project,SYNC_IMAGE:image},
+        COMPOSE_PROJECT_NAME:project,SYNC_IMAGE:image,...extra},
     }).trim();
   }
   const compose=(project:string,...args:string[])=>run(project,"docker",["compose","--project-name",project,"-f",resolve(root,"compose.yaml"),...args]);
@@ -86,6 +86,15 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
     const result=await bytes(fresh,()=>action(fresh,name,"Download"));
     expect(result.data.equals(data)).toBe(true);
     await fresh.close();
+
+    // This disposable target has finished the restore check. A different
+    // well-formed marker must keep the backup incomplete and the API offline.
+    compose(target,"exec","-T","drive","sh","-ec","head -c 32 /dev/zero > /app/drive-data/postgres-volume");
+    const wrong=join(temp,"wrong-volume");
+    expect(()=>run(target,"sh",["deploy/compose/storage.sh","backup",wrong],
+      {SYNC_BACKUP_KEEP_STOPPED:"true"})).toThrow(/do not match/);
+    expect(compose(target,"ps","--status","running","--quiet","drive")).toBe("");
+    expect(()=>run(target,"sh",["deploy/compose/storage.sh","restore",wrong])).toThrow(/Incomplete backup/);
 
     appendFileSync(join(archive,"metadata.dump"),"invalid");
     expect(()=>storage(source,"restore")).toThrow(/checksum mismatch/);
