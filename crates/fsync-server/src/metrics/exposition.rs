@@ -205,6 +205,12 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
         );
         metric!(
             counter,
+            foundationdb_reclaimed_generations_total,
+            db.reclaimed_generations,
+            "Unpublished metadata generations reclaimed by maintenance."
+        );
+        metric!(
+            counter,
             foundationdb_write_seconds_total,
             seconds(db.write_us),
             "Time spent on metadata write attempts."

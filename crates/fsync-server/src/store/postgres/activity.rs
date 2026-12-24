@@ -96,6 +96,7 @@ impl PostgresStore {
             checkouts: t.checkouts.load(Relaxed),
             timeouts: t.timeouts.load(Relaxed),
             table_writes: t.escalations.load(Relaxed),
+            reclaimed_generations: 0,
             conflicts_by_table,
             open: state.connections,
             idle: state.idle_connections,

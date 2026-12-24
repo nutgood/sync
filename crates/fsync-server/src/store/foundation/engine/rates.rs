@@ -32,6 +32,12 @@ impl Bucket {
             expires: i64::from_be_bytes(*d),
         })
     }
+    // Reclamation restores a full burst. Require the same two independent
+    // clocks as refill, including when a different replica runs the sweep.
+    fn expired(&self, wall: i64, version: i64) -> bool {
+        wall >= self.expires
+            && version.saturating_sub(self.version) / 1000 >= self.expires.saturating_sub(self.wall)
+    }
     fn bytes(&self) -> Vec<u8> {
         [
             self.tokens.to_le_bytes(),
@@ -143,17 +149,49 @@ impl FoundationStore {
             let now = crate::clock::system_ms();
             let expiry = self.key(EXPIRY, &now.to_be_bytes());
             let rows = range(tx, self.key(EXPIRY, &[]), expiry, PAGE, false)?;
-            // Every debit updates the expiry index in the same transaction.
-            // A concurrent extension conflicts with our range read.
+            let version = block_on(tx.get_read_version()).map_err(classify)?;
+            let mut reads = Vec::with_capacity(rows.len());
             for (index, _) in &rows {
                 let suffix = index
                     .get(TABLE_START + 8..)
                     .filter(|v| v.len() == 33)
                     .ok_or_else(|| invalid("invalid rate expiry"))?;
-                tx.clear(&self.key(RATE, suffix));
-                tx.clear(index);
+                let key = self.key(RATE, suffix);
+                reads.push((index, tx.get(&key, false), key));
             }
-            Ok(rows.len() as u64)
+            let mut removed = 0;
+            for (index, read, key) in reads {
+                if let Some(body) = block_on(read).map_err(classify)? {
+                    let bucket = Bucket::parse(&body)?;
+                    if self.expiry_key(&key, bucket.expires) == *index {
+                        if !bucket.expired(now, version) {
+                            continue;
+                        }
+                        tx.clear(&key);
+                    }
+                }
+                tx.clear(index);
+                removed += 1;
+            }
+            Ok(removed)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neither_clock_alone_can_restore_a_burst() {
+        let b = Bucket {
+            tokens: 0.,
+            wall: 100,
+            version: 1000,
+            expires: 200,
+        };
+        assert!(!b.expired(200, 1000));
+        assert!(!b.expired(100, 101_000));
+        assert!(b.expired(200, 101_000));
     }
 }

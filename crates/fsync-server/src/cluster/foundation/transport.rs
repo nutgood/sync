@@ -148,7 +148,7 @@ async fn receive(
     state: &AppState,
     stream: TcpStream,
     tls: TlsAcceptor,
-    peers: watch::Receiver<Arc<Vec<Peer>>>,
+    mut peers: watch::Receiver<Arc<Vec<Peer>>>,
     input: mpsc::Sender<Pending>,
 ) -> io::Result<()> {
     let mut stream = timeout(SECOND * 3, tls.accept(stream))
@@ -168,7 +168,13 @@ async fn receive(
         .ok_or_else(|| failed(()))?
         .id;
     loop {
-        let len = stream.read_u32().await? as usize;
+        // Revoke idle sockets too. wait_for completes only on retirement,
+        // so changes to unrelated peers cannot discard a partial length.
+        let len = tokio::select! {
+            biased;
+            _ = peers.wait_for(|set| !set.iter().any(|p| p.id == id && p.certificate == cert.as_ref())) => return Err(failed(())),
+            result = stream.read_u32() => result? as usize,
+        };
         if !(28..=MAX_FRAME).contains(&len) {
             return Err(failed(()));
         }

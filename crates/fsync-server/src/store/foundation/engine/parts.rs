@@ -443,11 +443,16 @@ impl FoundationStore {
     /// Reclaim one bounded page of unpublished bodies. The grace interval is
     /// in database versions. Correctness is protected by conflicts, even
     /// across a large jump of the cluster version.
-    pub fn cleanup_orphans(&self) -> Result<usize> {
-        self.retry(|tx| {
+    pub(super) fn cleanup_orphans(&self) -> Result<usize> {
+        let count = self.retry(|tx| {
+            self.fence(tx)?;
             let version = block_on(tx.get_read_version()).map_err(classify)?;
             self.reap_parts(tx, (version - 60_000_000).max(0))
-        })
+        })?;
+        self.shared
+            .reclaimed
+            .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(count)
     }
 
     fn reap_parts(&self, tx: &Transaction, before: i64) -> Result<usize> {

@@ -92,6 +92,7 @@ pub(super) struct Shared {
     failures: AtomicU64,
     interruptions: AtomicU64,
     micros: AtomicU64,
+    pub(super) reclaimed: AtomicU64,
 }
 
 impl Shared {
@@ -152,6 +153,7 @@ impl FoundationStore {
             failures: s.failures.load(Relaxed),
             timeouts: s.interruptions.load(Relaxed),
             write_us: s.micros.load(Relaxed),
+            reclaimed_generations: s.reclaimed.load(Relaxed),
             ..Default::default()
         }
     }
@@ -175,11 +177,21 @@ impl FoundationStore {
         if Instant::now() >= until {
             return Err(StoreError::Interrupted);
         }
-        *self
+        let mut state = self
             .shared
             .binding
             .write()
-            .map_err(|_| StoreError::Interrupted)? = Binding::Active(admission.clone(), until);
+            .map_err(|_| StoreError::Interrupted)?;
+        match &*state {
+            Binding::Initial => {}
+            Binding::Offline(previous) if *previous != Some(admission.member.nonce) => {}
+            Binding::Active(previous, old_until)
+                if Arc::ptr_eq(previous, admission) && Instant::now() < *old_until => {}
+            // Never revive a session after a stalled executor, even when
+            // the heartbeat itself eventually succeeded in the database.
+            _ => return Err(StoreError::Interrupted),
+        }
+        *state = Binding::Active(admission.clone(), until);
         Ok(())
     }
 
@@ -259,7 +271,11 @@ impl FoundationStore {
         {
             Binding::Offline(id) if joining => *id,
             Binding::Initial if joining => None,
-            Binding::Active(bound, _) if !joining && a.member.nonce == bound.member.nonce => None,
+            Binding::Active(bound, until)
+                if !joining && Instant::now() < *until && a.member.nonce == bound.member.nonce =>
+            {
+                None
+            }
             _ => return Err(StoreError::Interrupted),
         };
         self.retry(|tx| {
@@ -376,5 +392,37 @@ impl FoundationStore {
             });
         }
         Ok(replicas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_tables_leave_room_for_replica_keys_and_owner_indexes() {
+        for t in Table::ALL {
+            assert!((1..0x50).contains(&t.id()), "{}", t.name());
+            assert!(t.id() | 0x80 < MEMBER);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+    fn elapsed_local_lease_requires_a_new_session() -> Result<()> {
+        let store = super::super::tests::open()?;
+        let a = Admission::new(None)?;
+        store.pulse(&a, true, true)?;
+        *store.shared.binding.write().unwrap() = Binding::Active(a.clone(), Instant::now());
+        assert!(store.current().is_err());
+        assert!(store.pulse(&a, false, true).is_err());
+        assert!(store.bind(&a, Instant::now()).is_err());
+        store.offline();
+        assert!(store.bind(&a, Instant::now()).is_err());
+        let b = Admission::new(None)?;
+        assert!(store.pulse(&b, true, true)?.leader);
+        store.bind(&b, Instant::now())?;
+        assert_eq!(store.current()?.id(), b.id());
+        Ok(())
     }
 }

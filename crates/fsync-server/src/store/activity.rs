@@ -16,6 +16,7 @@ pub struct DatabaseActivity {
     pub checkouts: u64,
     pub timeouts: u64,
     pub table_writes: u64,
+    pub reclaimed_generations: u64,
     pub conflicts_by_table: BTreeMap<String, u64>,
     pub open: u32,
     pub idle: u32,
