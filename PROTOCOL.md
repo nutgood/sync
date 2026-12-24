@@ -576,7 +576,9 @@ The server enforces retention using only `plain` fields, log positions and commi
 
 An owner can request early removal of retained versions with `POST /v1/spaces/{space_id}/trash/log`. The body, response and replay rules are those of a regular log append. The authenticated device of the owning person MUST sign the batch. Its `seen_seq` and `seen_head` MUST still equal the current log position. A stale decision fails with `head_conflict`. The client MUST obtain a new confirmation after a conflict. Clients MUST NOT fall back to an ordinary log append when this endpoint is unavailable.
 
-The batch names 1 to 64 distinct node tags. Each tag carries one encrypted metadata marker and optionally one tree operation and one tombstone. Only a tombstone releases file versions. All remaining heads for that tag after applying the batch MUST be tombstones. A surviving content or moved head rejects the whole transaction. In the same commit, the server removes the targeted version rows and releases their manifest references under section 8.5. Unrelated retained versions keep their normal policy.
+The batch names 1 to 64 distinct node tags. Each tag carries one encrypted metadata marker and optionally one tree operation and one tombstone. Each ciphertext MUST be 256 bytes. This bounded deletion is free under section 11.4 even when the daily allowance is exhausted. Ordinary log appends do not get this exemption for markers.
+
+All remaining heads for every targeted tag after applying the batch MUST be tombstones. A surviving content or moved head rejects the whole transaction, including when the request omitted the tombstone for that tag. In the same commit, the server removes the targeted version rows and releases their manifest references under section 8.5. Unrelated retained versions keep their normal policy.
 
 Clients expand folders before submitting the request. They stop at mounts. The encrypted directory keeps deletion markers so replicas can converge. This operation does not erase signed history, document snapshots, other copies, local caches or backups. Object reclamation still follows reference counts and garbage collection.
 

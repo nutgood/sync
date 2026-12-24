@@ -279,6 +279,20 @@ async fn discard_requires_the_owner_and_current_head_and_releases_only_target_ve
     append(&h, &other, &mut sp, change).await.ok();
     h.scbor(&s, &path, stale).await.expect(409, "head_conflict");
     let attempt = |ops| sp.batch_with(&a, 2, sp.len(), (sp.seq, sp.head), ops);
+    for omitted in [vec![marker()], vec![marker(), tree_op(5, e)]] {
+        h.scbor(&s, &path, attempt(omitted))
+            .await
+            .expect(409, "head_conflict");
+    }
+    let mut big = marker();
+    big.ct = CBytes(vec![0x42; 512]);
+    h.scbor(
+        &s,
+        &path,
+        attempt(vec![big, tombstone_op(5, heads.clone(), e)]),
+    )
+    .await
+    .expect(400, "invalid_request");
     h.scbor(&s, &path, attempt(vec![tombstone_op(5, heads.clone(), e)]))
         .await
         .expect(400, "invalid_request");
@@ -297,6 +311,22 @@ async fn discard_requires_the_owner_and_current_head_and_releases_only_target_ve
     .await
     .expect(409, "head_conflict");
     assert_eq!(count_versions(&h, space).await, 3);
+    // An ordinary small write is blocked even before this discard.
+    h.srv.set_account_quota(a.id, 1).await;
+    let day = (h.now_ms() / 86_400_000) as u32;
+    fsync_server::run_write(h.srv.server().state().meta.clone(), move |tx| {
+        tables::overquota_day::T.add(tx, &tables::overquota_day::key(&space, day), 1 << 20)?;
+        Ok::<_, fsync_server::ApiError>(())
+    })
+    .await
+    .unwrap();
+    h.scbor(
+        &s,
+        &format!("/v1/spaces/{}/log", sp.hex()),
+        attempt(vec![marker()]),
+    )
+    .await
+    .expect(403, "quota_exceeded");
     let confirmed = attempt(ops());
     let response = h.scbor(&s, &path, confirmed.clone()).await.ok();
     assert_eq!(response, h.scbor(&s, &path, confirmed).await.ok());

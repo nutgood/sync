@@ -24,7 +24,7 @@ use fsync_proto::plain::server_view;
 use crate::auth::{Principal, SessionCtx};
 use crate::clock::Ms;
 use crate::domain::manifests::{check_manifest_ref, ref_manifest};
-use crate::domain::quota::{batch_quota, record_batch_quota};
+use crate::domain::quota::{BatchQuota, TREE_DELETE_CT_LEN, batch_quota, record_batch_quota};
 use crate::domain::refs::{self, NewVersion};
 use crate::domain::retention::{is_versions_none, prune_node_versions_none, space_retention};
 use crate::domain::state::{Need, authorize_space};
@@ -99,7 +99,8 @@ pub enum Pruning<'a> {
 }
 
 /// Each target has one sealed marker and at most one tree deletion and
-/// one tombstone. Only the latter can release a manifest reference.
+/// one tombstone. The encrypted bodies fit in the smallest padding bucket
+/// (parents are outside the ciphertext). Never grant free oversized writes.
 fn check_discard(batch: &Batch, session: &SessionCtx) -> ApiResult<()> {
     if session.kind != AccountKind::Person || batch.device_id.0 != session.device_id {
         return Err(ApiError::new(ErrorCode::NotAdmin));
@@ -109,6 +110,9 @@ fn check_discard(batch: &Batch, session: &SessionCtx) -> ApiResult<()> {
         return Err(ApiError::invalid("expected 1..=64 trash targets"));
     }
     for op in &batch.ops {
+        if op.ct.0.len() != TREE_DELETE_CT_LEN {
+            return Err(ApiError::invalid("unexpected trash operation size"));
+        }
         let bit = match op.kind() {
             OpKind::Meta => 1u8,
             OpKind::Tree => 2,
@@ -368,16 +372,22 @@ pub fn commit_batch_tx(
     // Step 11 (S-9.5.4, spec 11.4).
     let owner = auth.space.owner;
     let ns = auth.space.namespace.clone();
-    let quota = batch_quota(
-        state,
-        tx,
-        &space,
-        &auth.space,
-        &session.account_id,
-        &verified,
-        batch_bytes.len(),
-        now,
-    )?;
+    // Version removal must remain possible with zero allowance. Only this
+    // owner-only, size-checked endpoint exempts the accompanying markers.
+    let quota = if discard {
+        BatchQuota::Free
+    } else {
+        batch_quota(
+            state,
+            tx,
+            &space,
+            &auth.space,
+            &session.account_id,
+            &verified,
+            batch_bytes.len(),
+            now,
+        )?
+    };
     // Steps 12-13.
     let seq = head_row.seq + 1;
     let mut touched: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -453,6 +463,9 @@ pub fn commit_batch_tx(
         }
     }
     if discard {
+        // A marker-only target can also be backed by versions. Include it
+        // in the live-head check and release any already tombstoned history.
+        touched.extend(verified.ops.iter().map(|op| op.node_tag.0));
         for node in &touched {
             let rows = super::retention::node_records(tx, &space, node)?;
             // Even an otherwise well-formed batch must cover every live
