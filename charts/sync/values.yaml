@@ -126,6 +126,8 @@ database:
   # cnpg provisions a Cluster using an installed CloudNativePG operator.
   # external uses an existing PostgreSQL Secret. sqlite uses the object PVC.
   mode: cnpg
+  # Add a dedicated admission session per API and a second in cluster mode.
+  # The CNPG check also budgets for terminating replicas and 10 spare slots.
   poolSize: 12
   # 0 detects the existing layout and creates one partition for a new install.
   # A positive power of two pins the count. Only fresh stores can choose it.

@@ -16,10 +16,11 @@
 {{- if and (eq $db.mode "sqlite") (or $s.enabled (gt (int $db.partitions) 0)) -}}
 {{ fail "S3 and database.partitions require PostgreSQL" }}
 {{- end -}}
-{{- if and $c.enabled (eq $db.mode "cnpg") -}}
+{{- if eq $db.mode "cnpg" -}}
 {{- $params := $db.cnpg.parameters | default dict -}}
-{{- $copies := mul (int $c.replicas) (ternary 2 1 $c.rollingUpdate) -}}
-{{- $minimum := add 10 (mul $copies (add $db.poolSize 2)) -}}
+{{- $copies := mul (int $c.replicas) (ternary 2 1 (and $c.enabled $c.rollingUpdate)) -}}
+{{- $sessions := ternary 2 1 $c.enabled -}}
+{{- $minimum := add 10 (mul $copies (add $db.poolSize $sessions)) -}}
 {{- if lt (int (default "100" $params.max_connections)) $minimum -}}
 {{ fail (printf "Set database.cnpg.parameters.max_connections to at least %d as a string, including terminating replicas and 10 spare connections, or reduce poolSize" $minimum) }}
 {{- end -}}

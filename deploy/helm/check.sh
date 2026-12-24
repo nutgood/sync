@@ -126,6 +126,12 @@ invalid --set database.mode=postgresql
 invalid --set database.mode=external
 invalid --set database.poolSize=0
 invalid --set database.poolSize=129
+invalid --set database.poolSize=90
+invalid --set-string database.cnpg.parameters.max_connections=22
+render --set-string database.cnpg.parameters.max_connections=23
+accept 'max_connections: "23"'
+render --set database.poolSize=128 --set-string database.cnpg.parameters.max_connections=139
+accept 'max_connections: "139"'
 invalid --set database.cnpg.scheduledBackup.method=volumeSnapshot
 invalid --set publicUrl=http://drive.example.org
 invalid --set publicUrl=https://drive.example.org/share
@@ -266,6 +272,12 @@ render -f "$cluster" --set cluster.replicas=5 --set-string database.cnpg.paramet
     --set-string database.cnpg.parameters.max_locks_per_transaction=2000 --set database.partitions=128
 accept 'max_locks_per_transaction: "2000"'
 accept 'max_connections: "160"'
+invalid -f "$cluster" --set-string database.cnpg.parameters.max_connections=93
+render -f "$cluster" --set-string database.cnpg.parameters.max_connections=94
+accept 'max_connections: "94"'
+render -f "$cluster" --set cluster.rollingUpdate=false --set-string database.cnpg.parameters.max_connections=52
+accept 'max_connections: "52"'
+invalid -f "$cluster" --set cluster.rollingUpdate=false --set-string database.cnpg.parameters.max_connections=51
 invalid --set cluster.enabled=true
 invalid --set cluster.replicas=2
 invalid --set s3.existingSecret=oops
