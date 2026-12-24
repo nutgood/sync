@@ -45,7 +45,7 @@ impl Tx<'_> {
             let mut pending = Vec::new();
             for (t, k) in keys.by_ref().take(4096) {
                 if updating && t == Table::AcctReserved {
-                    self.reserve(&k)?;
+                    self.counter_update(t, &k)?;
                 }
                 let key = self.key(t, &k)?;
                 if !self.cache.contains_key(&key) {
@@ -316,9 +316,7 @@ impl WriteTx for Tx<'_> {
     }
     fn add(&mut self, t: Table, key: &[u8], delta: i64) -> Result<()> {
         self.checked(|tx| {
-            if t == Table::AcctReserved {
-                tx.reserve(key)?;
-            }
+            tx.counter_update(t, key)?;
             // Native ADD wraps on overflow. A normal read conflict on this
             // key makes checked arithmetic and zero deletion atomic as well.
             let n = tx

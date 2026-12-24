@@ -162,6 +162,7 @@ impl FoundationStore {
             store: self,
             plan,
             turn: None,
+            counter_gate: None,
             raw,
             report_since: None,
             live: Vec::new(),
@@ -176,6 +177,9 @@ impl FoundationStore {
             return Err(e);
         }
         result?;
+        if let Some(gate) = tx.counter_gate.take() {
+            tx.claim(gate)?;
+        }
         if let Some(plan) = tx.plan {
             tx.parts.finish(self, &tx.raw, plan)?;
             self.recheck(&admission)?;
@@ -260,6 +264,7 @@ struct Tx<'a> {
     store: &'a FoundationStore,
     plan: Option<&'a mut WriteRetry>,
     turn: Option<limits::Turn>,
+    counter_gate: Option<crate::store::retry::Queue>,
     raw: Transaction,
     report_since: Option<Instant>,
     live: Vec<bytes::Bytes>,

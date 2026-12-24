@@ -41,25 +41,39 @@ impl Limits {
         }
     }
 
-    fn gate(&self, owner: &[u8]) -> Queue {
-        let i = self.hash.hash_one(owner) as usize % self.queues.len();
+    fn gate(&self, table: Table, key: &[u8]) -> Queue {
+        let i = self.hash.hash_one((table.id(), key)) as usize % self.queues.len();
         self.queues[i].clone()
     }
 }
 
 impl Tx<'_> {
-    /// A reservation update is a checked read/modify/write on shared quota.
-    /// Never wait inside an open transaction. If busy, hand the queue to
-    /// run_write so this request gets a fresh read version on its turn.
-    /// Take at most one local gate, even for multi-owner transactions.
-    pub(super) fn reserve(&mut self, key: &[u8]) -> Result<()> {
+    /// Quota is shared across an owner's independent files. Give that key
+    /// priority even when a transaction touches individual counters first.
+    /// Otherwise serialize commit attempts on the first checked addition.
+    pub(super) fn counter_update(&mut self, table: Table, key: &[u8]) -> Result<()> {
+        if self.plan.as_ref().is_none_or(|p| p.queued()) {
+            return Ok(());
+        }
+        if table == Table::AcctReserved {
+            self.counter_gate = None;
+            self.claim(self.store.limits.gate(table, key))?;
+        } else if self.counter_gate.is_none() {
+            self.counter_gate = Some(self.store.limits.gate(table, key));
+        }
+        Ok(())
+    }
+
+    /// Never wait inside an open transaction. If busy, give run_write a
+    /// single queue for this callback. A retry gets a new read version
+    /// after reaching the front. FoundationDB still validates every commit.
+    pub(super) fn claim(&mut self, gate: Queue) -> Result<()> {
         let Some(plan) = &mut self.plan else {
             return Ok(());
         };
         if self.turn.is_some() || plan.queued() {
             return Ok(());
         }
-        let gate = self.store.limits.gate(key);
         plan.queue(gate.clone());
         self.turn = Some(gate.try_lock_owned().map_err(|_| StoreError::Conflict)?);
         Ok(())

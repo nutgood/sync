@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// If two replicas always start in the same commit window, the faster one
 /// can win every time. After a short run of local wins offer its peer one
-/// window. Only contended quota writes use this. The wait happens before
+/// window. Only contended counter writes use this. The wait happens before
 /// opening a transaction, without occupying a blocking thread.
 #[derive(Default)]
 pub(super) struct Schedule {

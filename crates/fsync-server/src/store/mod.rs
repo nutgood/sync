@@ -871,7 +871,7 @@ where
 /// Runs `f` in one write transaction on a blocking thread (server.md S-3.3). A domain
 /// error from `f` rolls the transaction back and is returned as is. When the store
 /// reports `Conflict` the default is [`WRITE_RETRIES`] retries. A queued
-/// FoundationDB quota update instead uses up to 32 retries in its 4s budget.
+/// FoundationDB counter update instead uses up to 32 retries in its 4s budget.
 /// Ordinary conflicts use jittered exponential backoff before returning
 /// `E::from(StoreError::Conflict)` (the
 /// HTTP layer maps it to 503). `f` may therefore run more than once and MUST NOT have
