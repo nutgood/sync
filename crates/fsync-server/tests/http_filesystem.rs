@@ -108,7 +108,10 @@ editors=["{editor}"]
         .await
         .expect(403, "not_writer");
     action(&h, &editor, mk).await.expect(409, "head_conflict");
-    let bytes = b"plain bytes on disk";
+    // Use the detached history-copy path, including the session
+    // recheck between the copy and its conditional publication.
+    let mut bytes = b"plain bytes on disk".to_vec();
+    bytes.resize(1024 * 1024 + 73, b' ');
     let upload = action(
         &h,
         &editor,

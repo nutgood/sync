@@ -11,6 +11,8 @@ pub(super) enum Fault {
     Conflict,
     #[error("insufficient storage")]
     Full,
+    #[error("too many active filesystem copies")]
+    Busy,
     #[error("the filesystem is not ready")]
     Offline,
     #[error("index: {0}")]
@@ -66,6 +68,7 @@ impl From<Fault> for ApiError {
             {
                 Self::new(ErrorCode::QuotaExceeded)
             }
+            Fault::Busy => Self::unavailable().retry_after(1),
             Fault::Offline => Self::new(ErrorCode::Unavailable),
             Fault::Db(_) | Fault::State(_) => Self::internal(e),
             Fault::Io(ref io)

@@ -1982,3 +1982,103 @@ fn nfs_acl_inheritance_is_detected_and_malformed_entries_are_refused() {
         assert!(nfs_inherits(&bad, dir).is_err());
     }
 }
+
+#[test]
+fn foreground_copies_allow_other_operations_and_recheck_the_original() {
+    use super::transfer::Copies;
+    use fsync_proto::filesystem::Action;
+    let user = &[1; 48];
+    let bytes = vec![b'b'; 1024 * 1024 + 41];
+    for case in ["conflict", "cancel", "restart", "success", "managed"] {
+        let (t, cfg) = setup();
+        let cfg = if case == "managed" {
+            cfg.replace("full", "managed")
+        } else {
+            cfg
+        };
+        let d = t.path();
+        let path = d.join("photos/example");
+        let clock = ManualClock::new(50);
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        let original = vec![b'a'; bytes.len()];
+        fs::write(&path, &original).unwrap();
+        db.scan(0).unwrap();
+        let entry = db.named(0, "example").unwrap().unwrap().entry;
+        let upload = start(&db, "example", bytes.len() as u64, Some(&entry));
+        db.part(user, upload.clone(), 0, &bytes).unwrap();
+        let request = Action::Finish {
+            upload: upload.clone(),
+            copy_as: None,
+        };
+        let mut copies = Copies::plan(&db, user, &request).unwrap().unwrap();
+        let expected = if case == "managed" { 1 } else { 2 };
+        assert_eq!(db.copying().unwrap(), bytes.len() as u64 * expected);
+        // The copying thread owns only files, no catalog or mutex guard.
+        let worker = std::thread::spawn(move || {
+            copies.run().unwrap();
+            copies
+        });
+        db.mkdir(0, "other".into()).unwrap();
+        let small = start(&db, "other.txt", 2, None);
+        db.part(user, small.clone(), 0, b"ok").unwrap();
+        let file = db.finish(user, small, None).unwrap();
+        assert_eq!(content(&db, &file), "ok");
+        let copies = worker.join().unwrap();
+        db.clean(256).unwrap();
+        if case == "restart" {
+            drop(db);
+            let db = open(d, &cfg, clock).unwrap();
+            db.clean(256).unwrap();
+            assert!(matches!(copies.release(&db), Err(Fault::Conflict)));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(db.copying().unwrap(), 0);
+            continue;
+        }
+        if case == "conflict" {
+            fs::write(&path, "written outside").unwrap();
+        }
+        if case == "cancel" {
+            db.cancel(user, &upload).unwrap();
+        }
+        let ready = copies.release(&db).unwrap();
+        assert_eq!(db.copying().unwrap(), 0);
+        let result = db.keyed_ready(user, request, None, ready);
+        match case {
+            "cancel" => {
+                assert!(matches!(result, Err(Fault::Missing)));
+                assert_eq!(db.usage().unwrap().history_bytes, 2);
+                assert_eq!(fs::read(&path).unwrap(), original);
+            }
+            "conflict" => {
+                assert!(matches!(result, Err(Fault::Conflict)));
+                assert_eq!(fs::read(&path).unwrap(), b"written outside");
+            }
+            _ => {
+                let Reply::Entry { entry: next } = result.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                let restore = Action::Restore {
+                    target: next.target(),
+                    version: Some(entry.version),
+                    parent: None,
+                    name: None,
+                };
+                let mut copies = Copies::plan(&db, user, &restore).unwrap().unwrap();
+                copies.run().unwrap();
+                db.clean(256).unwrap();
+                assert_eq!(db.working().unwrap(), bytes.len() as u64);
+                let ready = copies.release(&db).unwrap();
+                let Reply::Entry { entry: restored } =
+                    db.keyed_ready(user, restore, None, ready).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(fs::read(&path).unwrap(), original);
+                assert_eq!(db.working().unwrap(), 0);
+                assert_ne!(restored.version, entry.version);
+                assert!(db.retained(restored.node, next.version).is_ok());
+            }
+        }
+    }
+}

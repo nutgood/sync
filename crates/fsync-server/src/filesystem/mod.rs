@@ -12,6 +12,7 @@ mod paths;
 mod receipts;
 mod salvage;
 mod scan;
+mod transfer;
 mod uploads;
 
 #[cfg(test)]
@@ -81,10 +82,12 @@ impl Slot {
         Ok(db)
     }
 }
+#[derive(Clone)]
 struct Mount {
     info: Arc<Mapping>,
     acl: Acl,
     catalog: Arc<Mutex<Slot>>,
+    copies: Arc<tokio::sync::Semaphore>,
 }
 
 impl Service {
@@ -114,6 +117,7 @@ impl Service {
                         info,
                         acl,
                         catalog: Arc::new(Mutex::new(db)),
+                        copies: Arc::new(tokio::sync::Semaphore::new(4)),
                     },
                 );
             }
@@ -194,7 +198,14 @@ impl Catalog {
         self.recover()?;
         self.expire()
     }
+    #[cfg(test)]
     fn action(&self, user: &Principal, action: Action) -> Result<Reply> {
+        self.apply(user, action, transfer::Ready::default())
+    }
+    fn apply(&self, user: &Principal, action: Action, mut ready: transfer::Ready) -> Result<Reply> {
+        if !matches!(action, Action::Finish { .. }) {
+            ready.protect(self)?;
+        }
         use Action::*;
         Ok(match action {
             Usage => Reply::Usage {
@@ -239,7 +250,7 @@ impl Catalog {
                 parent,
                 name,
             } => Reply::Entry {
-                entry: self.restore(target, version, parent, name)?,
+                entry: self.restore_prepared(target, version, parent, name, ready)?,
             },
             Purge { target } => {
                 self.purge(Some(target), None)?;
@@ -263,7 +274,7 @@ impl Catalog {
                 through,
             } => self.prefix(user, &upload, offset, through)?.checksums()?,
             Finish { upload, copy_as } => Reply::Entry {
-                entry: self.finish(user, upload, copy_as)?,
+                entry: self.finish_prepared(user, upload, copy_as, ready)?,
             },
             Cancel { upload } => {
                 self.cancel(user, &upload)?;

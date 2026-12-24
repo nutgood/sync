@@ -13,18 +13,18 @@ use crate::clock::DAY;
 
 pub(super) type Principal = [u8; 48];
 
-struct Upload {
-    parent: u64,
-    name: String,
-    size: u64,
-    offset: u64,
-    replace: Option<Target>,
-    receipt: Option<String>,
-    modified: Option<i64>,
+pub(super) struct Upload {
+    pub(super) parent: u64,
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) offset: u64,
+    pub(super) replace: Option<Target>,
+    pub(super) receipt: Option<String>,
+    pub(super) modified: Option<i64>,
 }
 
 impl Catalog {
-    fn upload(&self, user: &Principal, key: &str) -> Result<Upload> {
+    pub(super) fn upload(&self, user: &Principal, key: &str) -> Result<Upload> {
         if !valid_token(key) {
             return Err(Fault::Missing);
         }
@@ -195,7 +195,17 @@ impl Catalog {
         })
     }
 
+    #[cfg(test)]
     pub fn finish(&self, user: &Principal, key: String, copy_as: Option<String>) -> Result<Entry> {
+        self.finish_prepared(user, key, copy_as, super::transfer::Ready::default())
+    }
+    pub fn finish_prepared(
+        &self,
+        user: &Principal,
+        key: String,
+        copy_as: Option<String>,
+        mut ready: super::transfer::Ready,
+    ) -> Result<Entry> {
         let upload = self.upload(user, &key)?;
         if let Some(json) = &upload.receipt {
             return serde_json::from_str(json).map_err(|_| Fault::State("invalid upload receipt"));
@@ -207,6 +217,15 @@ impl Catalog {
         if stage.metadata()?.len() != upload.size {
             return Err(Fault::Conflict);
         }
+        ready.protect(self)?;
+        let copied = if let Some((expected, object)) = ready.incoming {
+            if paths::Stamp::require(&stage)? != expected {
+                return Err(Fault::Conflict);
+            }
+            Some(object)
+        } else {
+            None
+        };
         if let Some(time) = upload.modified {
             super::attributes::modified(&stage, time)?;
         }
@@ -219,7 +238,7 @@ impl Catalog {
         } else {
             (upload.name, upload.replace)
         };
-        self.publish(key, upload.parent, name, replace, true)
+        self.publish(key, upload.parent, name, replace, true, copied)
     }
 
     pub fn cancel(&self, user: &Principal, key: &str) -> Result<()> {
@@ -239,6 +258,7 @@ impl Catalog {
             AND NOT EXISTS(SELECT 1 FROM pending)
             AND NOT EXISTS(SELECT 1 FROM displaced d WHERE d.key=reclaim.key)
             AND NOT EXISTS(SELECT 1 FROM quarantine q WHERE q.key=reclaim.key)
+            AND NOT EXISTS(SELECT 1 FROM transferring t WHERE t.key=reclaim.key)
             AND NOT EXISTS(SELECT 1 FROM capturing c WHERE c.key=reclaim.key) ORDER BY retry,key LIMIT ?")?;
         let rows = stmt
             .query_map(params![now, limit], |r| {

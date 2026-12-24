@@ -24,7 +24,7 @@ impl Ticket {
             digest,
         }
     }
-    fn replay(&self, db: &Catalog) -> Result<Option<Reply>> {
+    pub(super) fn replay(&self, db: &Catalog) -> Result<Option<Reply>> {
         let row: Option<(Vec<u8>, String)> = db
             .db
             .prepare_cached(
@@ -79,15 +79,24 @@ impl Catalog {
         request: Action,
         ticket: Option<Ticket>,
     ) -> Result<Reply> {
+        self.keyed_ready(user, request, ticket, super::transfer::Ready::default())
+    }
+    pub(super) fn keyed_ready(
+        &self,
+        user: &Principal,
+        request: Action,
+        ticket: Option<Ticket>,
+        ready: super::transfer::Ready,
+    ) -> Result<Reply> {
         let Some(ticket) = ticket else {
-            return self.action(user, request);
+            return self.apply(user, request, ready);
         };
         if let Some(prior) = ticket.replay(self)? {
             return Ok(prior);
         }
         let _active = Active(self);
         self.ticket.set(Some(ticket));
-        let result = self.action(user, request)?;
+        let result = self.apply(user, request, ready)?;
         // No-op successes such as moving a file to itself bypass both
         // the rename journal and the simple mutation transactions.
         self.remember(&result)?;

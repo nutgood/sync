@@ -124,7 +124,7 @@ async fn action(
         None
     };
     let reply = mount
-        .run(&state, session, move |db| db.keyed(&user, request, ticket))
+        .dispatch(&state, session, user, request, ticket)
         .await?;
     Ok(json(&reply))
 }

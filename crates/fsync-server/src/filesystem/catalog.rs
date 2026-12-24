@@ -236,6 +236,7 @@ impl Catalog {
               key TEXT PRIMARY KEY, kind TEXT NOT NULL, parent INTEGER NOT NULL,
               name TEXT NOT NULL, noticed INTEGER NOT NULL
             ) WITHOUT ROWID;
+            CREATE TEMP TABLE transferring(key TEXT PRIMARY KEY,history INTEGER NOT NULL,size INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
             key TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, PRIMARY KEY(node,version)) WITHOUT ROWID;",
         )?;

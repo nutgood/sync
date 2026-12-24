@@ -1,0 +1,342 @@
+//! Split interactive copies into planning, private I/O and publication.
+//! A reservation lives only on the original catalog connection. Its durable
+//! reclaim record survives a process exit. The final action still checks
+//! the device, receipt, upload, revisions and inode stamps from scratch.
+use std::fs::File;
+use std::sync::Arc;
+
+use fsync_proto::filesystem::{Action, History, Kind, Reply, Target};
+use rusqlite::params;
+use tokio::sync::Mutex;
+
+use super::catalog::Catalog;
+use super::error::{Fault, Result};
+use super::paths::{self, Stamp};
+use super::receipts::Ticket;
+use super::uploads::Principal;
+use super::{Mount, Slot};
+use crate::auth::SessionCtx;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+// Keep the small-file path to a single scheduling turn.
+const LARGE: u64 = 1024 * 1024;
+
+struct Copy {
+    from: File,
+    stamp: Stamp,
+    to: File,
+    key: String,
+    history: bool,
+}
+
+struct Original {
+    target: Target,
+    stamp: Stamp,
+    object: String,
+}
+
+#[derive(Default)]
+pub(super) struct Ready {
+    original: Option<Original>,
+    pub incoming: Option<(Stamp, String)>,
+    pub restored: Option<(String, Stamp)>,
+}
+
+impl Ready {
+    pub(super) fn protect(&mut self, db: &Catalog) -> Result<()> {
+        if let Some(old) = self.original.take() {
+            let (item, _) = db.live(old.target)?;
+            if item.stamp != old.stamp {
+                return Err(Fault::Conflict);
+            }
+            if !item.entry.recoverable {
+                db.record(item.entry.node, item.entry.version, &old.object, &old.stamp)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Copies {
+    jobs: Vec<Copy>,
+    ready: Ready,
+}
+
+impl Copies {
+    fn add(
+        &mut self,
+        db: &Catalog,
+        source: &File,
+        expected: &Stamp,
+        history: bool,
+    ) -> Result<String> {
+        let (kind, to) = if history {
+            ("object", &db.dirs.objects)
+        } else {
+            ("work", &db.dirs.work)
+        };
+        let key = db.allocate(kind)?;
+        self.jobs.push(Copy {
+            from: source.try_clone()?,
+            stamp: expected.clone(),
+            to: to.try_clone()?,
+            key: key.clone(),
+            history,
+        });
+        Ok(key)
+    }
+
+    fn protect(&mut self, db: &Catalog, target: Target) -> Result<()> {
+        let item = db.matching(target)?;
+        if item.entry.deleted.is_some()
+            || item.entry.kind != Kind::File
+            || item.entry.recoverable
+            || item.stamp.size < LARGE
+        {
+            return Ok(());
+        }
+        let (item, dir) = db.live(target)?;
+        let from = paths::regular(&dir, &item.entry.name, &item.stamp)?;
+        let object = self.add(db, &from, &item.stamp, true)?;
+        self.ready.original = Some(Original {
+            target,
+            stamp: item.stamp,
+            object,
+        });
+        Ok(())
+    }
+
+    fn reserve(&self, db: &Catalog) -> Result<()> {
+        let mut work = 0u64;
+        let mut history = 0u64;
+        for j in &self.jobs {
+            if j.history {
+                history = history.saturating_add(j.stamp.size);
+            } else {
+                work = work.saturating_add(j.stamp.size);
+            }
+        }
+        if history > 0 {
+            db.reserve_copy(history)?;
+        }
+        db.require_free(
+            work.saturating_add(history)
+                .saturating_add(db.copying()?)
+                .saturating_add(db.working()?),
+        )?;
+        db.atomic(|| {
+            for j in &self.jobs {
+                db.db.execute(
+                    "INSERT INTO transferring(key,history,size) VALUES(?,?,?)",
+                    params![j.key, j.history, j.stamp.size],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn plan(db: &Catalog, user: &Principal, request: &Action) -> Result<Option<Self>> {
+        let mut copies = Self::default();
+        let full = db.info.history == History::Full;
+        match request {
+            Action::Finish { upload, copy_as } => {
+                let pending = db.upload(user, upload)?;
+                if pending.receipt.is_some() {
+                    return Ok(None);
+                }
+                if pending.offset != pending.size {
+                    return Err(Fault::Conflict);
+                }
+                if let Some(old) = pending.replace.filter(|_| copy_as.is_none()) {
+                    copies.protect(db, old)?;
+                } else {
+                    db.destination(pending.parent, copy_as.as_ref().unwrap_or(&pending.name))?;
+                }
+                if full && pending.size >= LARGE {
+                    let file = paths::staged(&db.dirs.work, upload, false)?;
+                    let stamp = Stamp::require(&file)?;
+                    if pending.size != stamp.size {
+                        return Err(Fault::Conflict);
+                    }
+                    let object = copies.add(db, &file, &stamp, true)?;
+                    copies.ready.incoming = Some((stamp, object));
+                }
+            }
+            Action::Delete { target } if full => copies.protect(db, *target)?,
+            Action::Restore {
+                target,
+                version,
+                parent,
+                name,
+            } => {
+                let item = db.matching(*target)?;
+                let e = &item.entry;
+                if e.kind != Kind::File {
+                    return Ok(None);
+                }
+                if e.deleted.is_none() {
+                    if version.is_none() || parent.is_some() || name.is_some() {
+                        return Ok(None);
+                    }
+                    copies.protect(db, *target)?;
+                } else {
+                    db.destination(parent.unwrap_or(e.parent), name.as_ref().unwrap_or(&e.name))?;
+                }
+                if item.trash.is_none() || version.is_some() {
+                    let (source, size) = db.retained(e.node, version.unwrap_or(e.version))?;
+                    if size >= LARGE {
+                        let stamp = Stamp::require(&source)?;
+                        let work = copies.add(db, &source, &stamp, false)?;
+                        copies.ready.restored = Some((work, stamp.clone()));
+                        if full {
+                            let object = copies.add(db, &source, &stamp, true)?;
+                            copies.ready.incoming = Some((stamp, object));
+                        }
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+        if copies.jobs.is_empty() {
+            return Ok(None);
+        }
+        copies.reserve(db)?;
+        Ok(Some(copies))
+    }
+
+    pub(super) fn run(&mut self) -> Result<()> {
+        for job in &self.jobs {
+            paths::snapshot(&job.to, &job.key, &job.from, &job.stamp)?;
+        }
+        Ok(())
+    }
+
+    /// Reopening the mount discards every temporary reservation. Do not
+    /// adopt an orphan which the new connection could already have cleaned.
+    pub(super) fn release(self, db: &Catalog) -> Result<Ready> {
+        db.atomic(|| {
+            for job in self.jobs {
+                if db
+                    .db
+                    .execute("DELETE FROM transferring WHERE key=?", [job.key])?
+                    != 1
+                {
+                    return Err(Fault::Conflict);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(self.ready)
+    }
+}
+
+struct Pending {
+    // Unlike the HTTP permit, this limit survives a disconnected client.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    copies: Copies,
+    user: Principal,
+    request: Action,
+    ticket: Option<Ticket>,
+}
+
+enum Step {
+    Done(Reply),
+    Pending(Box<Pending>),
+}
+
+impl Mount {
+    pub(super) async fn dispatch(
+        &self,
+        state: &AppState,
+        session: &SessionCtx,
+        user: Principal,
+        request: Action,
+        ticket: Option<Ticket>,
+    ) -> ApiResult<Reply> {
+        if !matches!(
+            request,
+            Action::Delete { .. } | Action::Finish { .. } | Action::Restore { .. }
+        ) {
+            return self
+                .run(state, session, move |db| db.keyed(&user, request, ticket))
+                .await;
+        }
+        // The task owns the entire reservation lifetime. Even if an HTTP
+        // client disconnects mid-copy it releases all temporary pins.
+        let state = state.clone();
+        let session = session.clone();
+        let mount = self.clone();
+        let permits = self.copies.clone();
+        tokio::spawn(async move {
+            let step = mount
+                .run(&state, &session, move |db| {
+                    if let Some(t) = ticket.as_ref()
+                        && let Some(reply) = t.replay(db)?
+                    {
+                        return Ok(Step::Done(reply));
+                    }
+                    match Copies::plan(db, &user, &request)? {
+                        None => Ok(Step::Done(db.keyed(&user, request, ticket)?)),
+                        Some(copies) => {
+                            let Ok(permit) = permits.try_acquire_owned() else {
+                                copies.release(db)?;
+                                return Err(Fault::Busy);
+                            };
+                            Ok(Step::Pending(Box::new(Pending {
+                                _permit: permit,
+                                copies,
+                                user,
+                                request,
+                                ticket,
+                            })))
+                        }
+                    }
+                })
+                .await?;
+            match step {
+                Step::Done(reply) => Ok(reply),
+                Step::Pending(pending) => pending.complete(&state, &session, mount.catalog).await,
+            }
+        })
+        .await
+        .map_err(ApiError::internal)?
+    }
+}
+
+impl Pending {
+    async fn complete(
+        mut self,
+        state: &AppState,
+        session: &SessionCtx,
+        catalog: Arc<Mutex<Slot>>,
+    ) -> ApiResult<Reply> {
+        let (pending, result) = tokio::task::spawn_blocking(move || {
+            let result = self.copies.run();
+            (self, result)
+        })
+        .await
+        .map_err(ApiError::internal)?;
+        let mut slot = catalog.lock_owned().await;
+        let active = crate::auth::session::lookup_session(state, session.token_hash).await;
+        tokio::task::spawn_blocking(move || {
+            let db = match slot.get() {
+                Ok(db) => db,
+                Err(error) => {
+                    if let Some(db) = slot.current.as_ref() {
+                        let _ = pending.copies.release(db);
+                    }
+                    return Err(error.into());
+                }
+            };
+            let ready = pending.copies.release(db)?;
+            active?;
+            result?;
+            db.keyed_ready(&pending.user, pending.request, pending.ticket, ready)
+                .map_err(Into::into)
+        })
+        .await
+        .map_err(ApiError::internal)?
+    }
+}

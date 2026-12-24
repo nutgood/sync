@@ -245,12 +245,29 @@ impl Catalog {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn restore(
         &self,
         target: Target,
         version: Option<u64>,
         parent: Option<u64>,
         name: Option<String>,
+    ) -> Result<Entry> {
+        self.restore_prepared(
+            target,
+            version,
+            parent,
+            name,
+            super::transfer::Ready::default(),
+        )
+    }
+    pub fn restore_prepared(
+        &self,
+        target: Target,
+        version: Option<u64>,
+        parent: Option<u64>,
+        name: Option<String>,
+        ready: super::transfer::Ready,
     ) -> Result<Entry> {
         let item = self.matching(target)?;
         let e = &item.entry;
@@ -308,7 +325,10 @@ impl Catalog {
             }
         }
 
-        let key = self.allocate("work")?;
+        let key = match &ready.restored {
+            Some((work, _)) => work.clone(),
+            None => self.allocate("work")?,
+        };
         let created = (|| {
             if e.kind == Kind::Folder {
                 if version.is_some() || !e.recoverable || !self.tree_complete(e.node)? {
@@ -324,9 +344,21 @@ impl Catalog {
                 return Ok(());
             }
             let (source, size) = self.retained(e.node, version.unwrap_or(e.version))?;
-            self.require_free(size)?;
-            let output = paths::exclusive(&self.dirs.work, &key)?;
-            paths::copy_exact(&source, &output, size)?;
+            let output = if let Some((_, expected)) = &ready.restored {
+                if Stamp::require(&source)? != *expected {
+                    return Err(Fault::Conflict);
+                }
+                let output = paths::staged(&self.dirs.work, &key, true)?;
+                if output.metadata()?.len() != size {
+                    return Err(Fault::Conflict);
+                }
+                output
+            } else {
+                self.require_free(size)?;
+                let output = paths::exclusive(&self.dirs.work, &key)?;
+                paths::copy_exact(&source, &output, size)?;
+                output
+            };
             let modified: i64 = self.db.query_row(
                 "SELECT modified FROM versions WHERE node=? AND version=?",
                 rusqlite::params![e.node, version.unwrap_or(e.version)],
@@ -340,7 +372,14 @@ impl Catalog {
             let _ = paths::remove_tree(&self.dirs.work, &key);
             return Err(err);
         }
-        self.publish(key, parent, name, Some(target), false)
+        self.publish(
+            key,
+            parent,
+            name,
+            Some(target),
+            false,
+            ready.incoming.map(|(_, key)| key),
+        )
     }
 
     // On mounts without rename-over-absent the fallback uses a hard link.
@@ -430,6 +469,7 @@ impl Catalog {
         name: String,
         target: Option<Target>,
         upload: bool,
+        copied: Option<String>,
     ) -> Result<Entry> {
         let prior = if let Some(old) = target {
             let item = self.matching(old)?;
@@ -481,7 +521,9 @@ impl Catalog {
         if upload {
             intent.upload = Some(key.clone());
         }
-        if intent.stamp.kind == Kind::File && self.info.history == History::Full {
+        if let Some(object) = copied {
+            intent.object = Some(object);
+        } else if intent.stamp.kind == Kind::File && self.info.history == History::Full {
             let source = paths::staged(&self.dirs.work, &key, false)?;
             intent.object = Some(self.backup(&source, &intent.stamp)?);
         }

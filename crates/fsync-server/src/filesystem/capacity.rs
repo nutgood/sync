@@ -22,10 +22,18 @@ impl Catalog {
             })?)
     }
 
-    fn copying(&self) -> Result<u64> {
+    pub(super) fn working(&self) -> Result<u64> {
+        Ok(self.db.query_row(
+            "SELECT coalesce(sum(size),0) FROM transferring WHERE NOT history",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(super) fn copying(&self) -> Result<u64> {
         Ok(self
             .db
-            .query_row("SELECT coalesce(sum(size),0) FROM capturing", [], |r| {
+            .query_row("SELECT (SELECT coalesce(sum(size),0) FROM capturing)+(SELECT coalesce(sum(size),0) FROM transferring WHERE history)", [], |r| {
                 r.get(0)
             })?)
     }
@@ -48,7 +56,7 @@ impl Catalog {
     pub(super) fn reserve_copy(&self, size: u64) -> Result<()> {
         let required = size.saturating_add(self.copying()?);
         self.check_history(required)?;
-        self.require_free(required)
+        self.require_free(required.saturating_add(self.working()?))
     }
 
     pub(super) fn reserve_upload(&self, user: &Principal, size: u64, prior: u64) -> Result<()> {
@@ -82,7 +90,8 @@ impl Catalog {
         self.require_free(
             left.saturating_add(size)
                 .saturating_add(history)
-                .saturating_add(copying),
+                .saturating_add(copying)
+                .saturating_add(self.working()?),
         )
     }
 
