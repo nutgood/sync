@@ -55,10 +55,15 @@
       <div><h3>Contention</h3>
       <dl>
         <div><dt>Conflicts</dt><dd>{count(pg.conflicts)}</dd></div>
+        {#if pg.capacity}
         <div><dt>Queued retries</dt><dd>{count(pg.retries)}</dd></div>
         <div><dt>Mean retry wait</dt><dd>{mean(pg.waitUs,pg.retries)}</dd></div>
         <div><dt>Table locks</dt><dd>{count(pg.tableWrites)}</dd></div>
+        {:else}
+        <div><dt>Interrupted</dt><dd>{count(pg.timeouts)}</dd></div>
+        {/if}
       </dl></div>
+      {#if pg.capacity}
       <div><h3>Connection pool</h3>
       <dl>
         <div><dt>Open / limit</dt><dd>{pg.open} / {pg.capacity}</dd></div>
@@ -66,6 +71,7 @@
         <div><dt>Mean checkout</dt><dd>{mean(pg.poolUs,pg.checkouts)}</dd></div>
         <div><dt>Timeouts</dt><dd>{count(pg.timeouts)}</dd></div>
       </dl></div>
+      {/if}
     {/if}
     {#if cluster}
       <div><h3>Realtime</h3>
@@ -97,7 +103,7 @@
         {/each}
       </div>
     {/if}
-    <p>Totals and averages cover this process’s uptime. {#if a.database}Mean retry wait includes queued attempts only. {/if}Scratch space shows bytes reserved by uploads.</p>
+    <p>Totals and averages cover this process’s uptime. {#if a.database?.capacity}Mean retry wait includes queued attempts only. {/if}Scratch space shows bytes reserved by uploads.</p>
   </div>
 {/snippet}
 
@@ -137,7 +143,7 @@
           <span class="role">{node.leader?"API + workers":"API"}</span>
           <span class="stat"><small>Uptime</small>{a?duration(a.uptimeSecs):"—"}</span>
           <span class="stat"><small>Live sockets</small>{a?count(a.connections):"—"}</span>
-          <span class="stat pool">{#if a?.database}<small>Pool in use</small>{count(a.database.open-a.database.idle)} / {a.database.capacity}{:else}<small>Uploads</small>{a?.uploads?count(a.uploads.active):"—"}{/if}</span>
+          <span class="stat pool">{#if a?.database?.capacity}<small>Pool in use</small>{count(a.database.open-a.database.idle)} / {a.database.capacity}{:else}<small>Uploads</small>{a?.uploads?count(a.uploads.active):"—"}{/if}</span>
           {#if cluster}
             <span class={["op-status",{good:!!fresh(node),warn:!fresh(node)}]}>
               {node.ageMs===null||!a?"Awaiting data":!fresh(node)?"Delayed":node.ageMs<1000?"Current":duration(Math.floor(node.ageMs/1000))+" ago"}

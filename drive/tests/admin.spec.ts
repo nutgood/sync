@@ -69,7 +69,7 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     expect(storage.headers()["cache-control"]).toBe("no-store");
     const sample:StorageSample=await storage.json();
     expect(sample.database?.kind).toBe("sqlite");
-    expect(sample.database?.bytes).toBeGreaterThan(0);
+    expect(sample.database?.kind==="sqlite" && sample.database.bytes).toBeGreaterThan(0);
     expect(sample.volume?.available).toBeGreaterThan(0);
     expect(sample.volume!.total).toBeGreaterThanOrEqual(sample.volume!.available);
     expect(JSON.stringify(sample).includes(drive.data)).toBe(false);

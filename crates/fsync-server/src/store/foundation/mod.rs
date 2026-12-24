@@ -38,6 +38,39 @@ impl FoundationConfig {
         self.cluster_file.is_some()
     }
 
+    /// Read-only cold-start probe. Never initializes an application prefix.
+    pub async fn wait_for_cluster(&self, wait: std::time::Duration) -> Result<(), StoreError> {
+        self.validate()?;
+        #[cfg(feature = "foundationdb")]
+        {
+            let path = self
+                .cluster_file
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .ok_or_else(|| invalid("missing FoundationDB cluster file"))?;
+            tokio::time::timeout(wait, async {
+                loop {
+                    if let Ok(db) = foundationdb::Database::from_path(path)
+                        && let Ok(tx) = db.create_trx()
+                        && tx.get_read_version().await.is_ok()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .map_err(|_| invalid("timed out waiting for FoundationDB"))
+        }
+        #[cfg(not(feature = "foundationdb"))]
+        {
+            let _ = wait;
+            Err(invalid(
+                "this server was built without the foundationdb feature",
+            ))
+        }
+    }
+
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), StoreError> {
         if let Some(v) = env("FSYNC_FDB_CLUSTER_FILE") {
             self.cluster_file = Some(v.into());

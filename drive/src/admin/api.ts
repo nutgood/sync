@@ -70,6 +70,7 @@ export interface StorageSample {
   cleanup:{next:number|null}|null;
   database:
     | {kind:"sqlite"; version:string; bytes:number}
+    | {kind:"foundationdb"; apiVersion:number; readVersion:number}
     | {kind:"postgres"; version:string; bytes:number|null; writable:boolean; tls:string|null;
         poolOpen:number; poolIdle:number}
     | null;

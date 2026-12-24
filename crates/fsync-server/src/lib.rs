@@ -309,19 +309,18 @@ pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreErro
 async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || -> Result<Arc<dyn MetaStore>, StoreError> {
-        cfg.database.validate()?;
+        cfg.validate_metadata()?;
         store::check_mount(&cfg.data_dir, cfg.database.enabled(), cfg.require_nfs)?;
         if cfg.require_nfs {
             store::check_mount(&cfg.blobs_dir(), true, true)?;
         }
         if let Some(s3) = &cfg.s3 {
             s3.validate()?;
-            if !cfg.database.enabled() || cfg.require_nfs {
-                return Err(StoreError::Backend(
-                    "S3 requires PostgreSQL and a separate scratch directory".into(),
-                ));
-            }
             store::volume::check_scratch(&cfg)?;
+            #[cfg(feature = "foundationdb")]
+            if cfg.foundationdb.enabled() {
+                return Ok(Arc::new(store::FoundationStore::open(&cfg.foundationdb)?));
+            }
             return Ok(Arc::new(PostgresStore::open(&cfg.database)?));
         }
         if cfg

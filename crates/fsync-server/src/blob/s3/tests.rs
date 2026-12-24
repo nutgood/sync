@@ -266,25 +266,51 @@ fn scratch_directory_cannot_import_a_file_backend() {
 #[tokio::test]
 #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE and FSYNC_TEST_S3_*"]
 async fn live_postgres_and_s3() {
-    let mut s3 = None;
-    S3Config::apply_env(&mut s3, |name| {
-        let suffix = name.strip_prefix("FSYNC_S3_")?;
-        std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
-    })
-    .unwrap();
     let db = DatabaseConfig {
         url_file: Some(PathBuf::from(
             std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").unwrap(),
         )),
         ..Default::default()
     };
-    let temp = tempfile::tempdir().unwrap();
-    let cfg = Config {
+    shared_storage(Config {
         database: db,
-        s3: Some(s3.expect("set FSYNC_TEST_S3_BUCKET and credentials")),
-        data_dir: temp.path().join("a"),
         ..Default::default()
-    };
+    })
+    .await;
+}
+
+#[cfg(feature = "foundationdb")]
+#[tokio::test]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE and FSYNC_TEST_S3_*"]
+async fn live_foundationdb_and_s3() {
+    let mut cfg = Config::default();
+    cfg.foundationdb.cluster_file = Some(
+        std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE")
+            .unwrap()
+            .into(),
+    );
+    cfg.foundationdb.prefix = Some(hex::encode(crate::ids::random_bytes::<8>().unwrap()));
+    cfg.foundationdb
+        .wait_for_cluster(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(cfg.validate().is_err());
+    cfg.database.url = Some("host=localhost".into());
+    assert!(cfg.validate_metadata().is_err());
+    cfg.database = DatabaseConfig::default();
+    shared_storage(cfg).await;
+}
+
+async fn shared_storage(mut cfg: Config) {
+    S3Config::apply_env(&mut cfg.s3, |name| {
+        let suffix = name.strip_prefix("FSYNC_S3_")?;
+        std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
+    })
+    .unwrap();
+    assert!(cfg.s3.is_some(), "set FSYNC_TEST_S3_BUCKET and credentials");
+    let temp = tempfile::tempdir().unwrap();
+    cfg.data_dir = temp.path().join("a");
+    cfg.validate().unwrap();
     let (_, store) = crate::open_backends(&cfg).await.unwrap();
     check_operations(store.as_ref()).await;
     let mut second = cfg.clone();

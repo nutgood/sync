@@ -52,13 +52,21 @@
     </div>
     {#if db}
       <div class="measure">
-        <div class="op-number">{host.backend} {db.version}</div>
-        <p>{db.bytes===null?"Size unavailable":binarySize(db.bytes)+(db.kind==="sqlite"?" in database pages":" on disk")}</p>
+        {#if db.kind==="foundationdb"}
+          <div class="op-number">{host.backend}</div>
+          <p>Distributed metadata store</p>
+        {:else}
+          <div class="op-number">{host.backend} {db.version}</div>
+          <p>{db.bytes===null?"Size unavailable":binarySize(db.bytes)+(db.kind==="sqlite"?" in database pages":" on disk")}</p>
+        {/if}
       </div>
       <dl class="op-details">
         {#if db.kind==="postgres"}
           <div><dt>Database transport</dt><dd>{db.tls==="off"?"No TLS":db.tls??"Unknown"}</dd></div>
           <div><dt>Connection pool</dt><dd>{db.poolOpen} open · {db.poolIdle} idle · {host.pool} max</dd></div>
+        {:else if db.kind==="foundationdb"}
+          <div><dt>Client API</dt><dd>{db.apiVersion}</dd></div>
+          <div><dt>Read version</dt><dd>{db.readVersion}</dd></div>
         {:else}
           <div><dt>Connection</dt><dd>Local file</dd></div>
           <div><dt>Journal</dt><dd>Write-ahead log</dd></div>

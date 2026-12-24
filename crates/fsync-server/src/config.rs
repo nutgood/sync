@@ -51,10 +51,12 @@ pub struct Config {
     /// Refuse to start on an unmounted local directory in NFS deployments.
     pub require_nfs: bool,
     pub database: crate::store::DatabaseConfig,
+    /// Optional hosted metadata. Cannot be combined with a PostgreSQL URL.
+    pub foundationdb: crate::store::FoundationConfig,
     /// Shared immutable objects. None retains the local file store.
     pub s3: Option<crate::blob::S3Config>,
     /// Share login, operator, rate limit and realtime state across API replicas.
-    /// Requires PostgreSQL, immutable shared objects and a configured issuer.
+    /// Requires shared metadata, immutable shared objects and a configured issuer.
     pub cluster: bool,
     /// Optional process label for authenticated operator diagnostics.
     pub replica_name: Option<String>,
@@ -84,6 +86,7 @@ impl Default for Config {
             data_dir: PathBuf::from("./data"),
             require_nfs: false,
             database: Default::default(),
+            foundationdb: Default::default(),
             s3: None,
             cluster: false,
             replica_name: None,
@@ -736,6 +739,9 @@ impl Config {
         self.database
             .apply_env(&env)
             .map_err(|e| invalid(e.to_string()))?;
+        self.foundationdb
+            .apply_env(&env)
+            .map_err(|e| invalid(e.to_string()))?;
         self.uploads.apply_env(&env)?;
         self.realtime.apply_env(&env)?;
         self.metrics.apply_env(&env)?;
@@ -754,11 +760,51 @@ impl Config {
         Ok(())
     }
 
+    pub fn metadata_backend(&self) -> &'static str {
+        if self.foundationdb.enabled() {
+            "FoundationDB"
+        } else if self.database.enabled() {
+            "PostgreSQL"
+        } else {
+            "SQLite"
+        }
+    }
+
+    /// Checked again by operator commands that only open storage.
+    pub(crate) fn validate_metadata(&self) -> Result<(), crate::StoreError> {
+        use crate::StoreError::Backend;
+        self.database.validate()?;
+        self.foundationdb.validate()?;
+        if self.foundationdb.enabled() {
+            if self.database.enabled() {
+                return Err(Backend("configure only one metadata database".into()));
+            }
+            if self.s3.is_none() || self.require_nfs {
+                return Err(Backend(
+                    "FoundationDB requires S3 with private local scratch space".into(),
+                ));
+            }
+            if self.cluster && self.foundationdb.live_addr.is_none() {
+                return Err(Backend(
+                    "a FoundationDB cluster requires a private FSYNC_FDB_LIVE_ADDR per replica"
+                        .into(),
+                ));
+            }
+        }
+        if self.s3.is_some()
+            && (self.require_nfs || !(self.database.enabled() || self.foundationdb.enabled()))
+        {
+            return Err(Backend(
+                "S3 requires PostgreSQL or FoundationDB with local scratch space".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Start-time validation and normalization (S-15.1).
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         self.public_url = normalize_public_url(&self.public_url)?;
-        self.database
-            .validate()
+        self.validate_metadata()
             .map_err(|e| invalid(e.to_string()))?;
         if let Some(name) = &self.replica_name
             && (name.is_empty()
@@ -772,8 +818,10 @@ impl Config {
             ));
         }
         if self.cluster {
-            if !self.database.enabled() || self.s3.is_none() || self.require_nfs {
-                return Err(invalid("FSYNC_CLUSTER requires PostgreSQL and S3 storage"));
+            if self.s3.is_none() {
+                return Err(invalid(
+                    "FSYNC_CLUSTER requires PostgreSQL and S3 or FoundationDB and S3",
+                ));
             }
             if self.oidc.dev_issuer || self.oidc.dev_test_endpoints {
                 return Err(invalid(
@@ -782,11 +830,6 @@ impl Config {
             }
         }
         if let Some(s3) = &self.s3 {
-            if !self.database.enabled() || self.require_nfs {
-                return Err(invalid(
-                    "S3 requires PostgreSQL and separate local scratch space without NFS",
-                ));
-            }
             s3.validate().map_err(|e| invalid(e.to_string()))?;
         }
         if self.data_dir.as_os_str().is_empty() {

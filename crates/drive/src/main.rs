@@ -51,7 +51,7 @@ struct Cli {
     /// Drive UI origin, including the port. Use HTTPS behind a reverse proxy.
     #[arg(long, global = true, env = "DRIVE_PUBLIC_URL")]
     url: Option<String>,
-    /// Coordinate multiple API processes with PostgreSQL and S3.
+    /// Coordinate multiple API processes with shared metadata and S3.
     #[arg(long, env = "FSYNC_CLUSTER")]
     cluster: bool,
     /// Short process label on the private admin instance page.
@@ -75,7 +75,7 @@ struct Cli {
     /// Disable key sign-in even if the deployment supplies an operator key.
     #[arg(long, env = "FSYNC_ADMIN_DISABLE_KEY")]
     disable_admin_key: bool,
-    /// Retry initial PostgreSQL connections for this many seconds during a cold start.
+    /// Retry initial database connections for this many seconds during a cold start.
     #[arg(long, default_value_t = 0)]
     wait_for_database: u32,
     /// Never print an initial setup link. Issue links using the invite command.
@@ -215,14 +215,24 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     }
     let mut database = fsync_server::store::DatabaseConfig::default();
     database.apply_env(|k| std::env::var(k).ok())?;
+    let mut foundationdb = fsync_server::store::FoundationConfig::default();
+    foundationdb.apply_env(|k| std::env::var(k).ok())?;
+    if foundationdb.enabled()
+        && (database.enabled() || matches!(cli.command, Some(Command::MigratePostgres)))
+    {
+        return Err("choose one metadata backend before starting Drive".into());
+    }
     let mut s3 = None;
     fsync_server::blob::S3Config::apply_env(&mut s3, |k| std::env::var(k).ok())?;
     fsync_server::store::check_mount(&cli.data, database.enabled(), cli.require_nfs)?;
     create_data(&cli.data)?;
     if cli.wait_for_database > 0 {
-        database
-            .wait_for_primary(std::time::Duration::from_secs(cli.wait_for_database.into()))
-            .await?;
+        let wait = std::time::Duration::from_secs(cli.wait_for_database.into());
+        if foundationdb.enabled() {
+            foundationdb.wait_for_cluster(wait).await?;
+        } else {
+            database.wait_for_primary(wait).await?;
+        }
     }
     if let Some(Command::MigratePostgres) = cli.command {
         let lock = fs::File::create(cli.data.join("drive.lock"))?;
@@ -245,6 +255,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             data_dir: cli.data.clone(),
             require_nfs: cli.require_nfs,
             database,
+            foundationdb,
             s3,
             ..Config::default()
         })
@@ -287,6 +298,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     let mut cfg = config(&cli, listener.local_addr()?)?;
     cfg.database = database;
+    cfg.foundationdb = foundationdb;
     cfg.s3 = s3;
     cfg.cluster = cli.cluster;
     cfg.replica_name = cli.replica_name.clone();

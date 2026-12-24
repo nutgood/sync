@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 const MARKER: &str = "sync-volume";
 const TAG: &[u8] = b"s3-v1:";
 const PENDING: &[u8] = b"s3-pending:";
-const MISMATCH: &str = "PostgreSQL and the S3 prefix do not match. Restore the paired bucket and database or check the storage settings.";
+const MISMATCH: &str = "Metadata and the S3 prefix do not match. Restore the paired bucket and database or check the storage settings.";
 
 pub(crate) struct S3BlobStore {
     objects: Arc<dyn ObjectStore>,
