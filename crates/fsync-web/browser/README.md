@@ -49,7 +49,9 @@ Keep the account, namespace, client ID and origin stable across reloads.
 `put` completes at the durable local save. `flush` additionally waits for
 the space's writes on the server. Keep the client open for background
 sync and call `await sync.close()` when finished. For a selection, use
-`putMany` and `readManyTo`. A download closes its writable stream on success.
+`putMany` and `readManyTo`. For small files Sync can fetch the revision
+passed to `open` while the destination opens. A download closes its
+writable stream on success and requests an abort on failure.
 
 See `docs/impl/transfers.md` in the Sync source tree for enrollment,
 progress, offline use, immutable blobs, SQLite and native apps.

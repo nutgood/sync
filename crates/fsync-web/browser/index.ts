@@ -74,7 +74,8 @@ export type FileReadOptions = ReadOptions & {version?: string};
 type Destination = WritableStream<Uint8Array<ArrayBuffer>>;
 export type Output = {
   path: string;
-  /** Called only when this file has a download slot. */
+  /** Called when the file has a slot. Small reads can start while this
+   * opens. The destination receives the revision described by info. */
   open(info: Metadata): Destination | Promise<Destination>;
 };
 
@@ -85,7 +86,7 @@ function receipt(result: Result<unknown>): Receipt {
 
 // An application-provided picker can stay open after a batch is cancelled.
 // Reject promptly, then discard any writable it eventually returns.
-async function openOutput(output: Output, info: Metadata, signal: AbortSignal) {
+function openOutput(output: Output, info: Metadata, signal: AbortSignal) {
   signal.throwIfAborted();
   const opening = output.open(info);
   if (!("then" in opening)) return opening;
@@ -105,22 +106,28 @@ async function openOutput(output: Output, info: Metadata, signal: AbortSignal) {
 }
 
 async function stream(
-  invoke: Invoke, action: Action, destination: Destination, options: ReadOptions,
+  invoke: Invoke, action: Action, destination: Destination | Promise<Destination>, options: ReadOptions,
 ) {
   const {range, signal, onProgress} = options;
-  const writer = destination.getWriter();
+  // Lock a supplied stream immediately. A small-file picker can resolve
+  // during the read. The worker waits for each write acknowledgement.
+  const ready = "then" in destination
+    ? destination.then(sink => sink.getWriter())
+    : Promise.resolve(destination.getWriter());
   const {port1, port2} = new MessageChannel();
   let written = 0;
   let cause: {error: unknown} | undefined;
   port1.onmessage = async ({data}: MessageEvent<Uint8Array<ArrayBuffer>>) => {
     try {
       const size = data.byteLength;
+      const writer = await ready;
+      signal?.throwIfAborted();
       await writer.write(data);
       written += size;
       if (!signal?.aborted) onProgress?.(written);
       port1.postMessage(true);
     } catch (error) {
-      cause = {error};
+      cause ??= {error};
       port1.postMessage(false);
     }
   };
@@ -130,20 +137,25 @@ async function stream(
     if (range && (range.length !== 2 || !Number.isSafeInteger(range[0]) ||
       !Number.isSafeInteger(range[1]) || range[0] < 0 || range[1] < range[0]))
       throw new RangeError("Expected [start, end) byte offsets.");
-    const result = await invoke<number>({...action, range}, {signal}, undefined, port2);
+    // A picker failure must also stop a stalled read, even for empty files.
+    const [result, writer] = await Promise.all([
+      invoke<number>({...action, range}, {signal}, undefined, port2), ready,
+    ]);
     if (result.value !== written) throw new Error("Incomplete Sync download.");
     await writer.close();
     return written;
   } catch (error) {
-    const reason = cause ? cause.error : error;
-    // A destination may be stuck in write(). Do not make cancellation
-    // depend on that application's abort handler resolving.
-    void writer.abort(reason).catch(() => {});
-    throw reason;
+    cause ??= {error};
+    throw cause.error;
   } finally {
     port1.close();
     port2.close();
-    writer.releaseLock();
+    // A picker or write may still be pending. Never make cancellation
+    // wait for the application, even when its abort handler is async.
+    void ready.then(writer => {
+      if (cause) void writer.abort(cause.error).catch(() => {});
+      writer.releaseLock();
+    }, () => {});
   }
 }
 
@@ -204,17 +216,17 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
         failed ??= {reason};
         batch.abort(reason);
       };
-      // A pending destination picker has no worker request to cancel.
+      // A picker can outlive the worker request, including for empty files.
       const abort = () => stop(lifetime.aborted ? lifetime.reason : options.signal?.reason);
       lifetime.throwIfAborted();
       options.signal?.throwIfAborted();
       lifetime.addEventListener("abort", abort, {once: true});
       options.signal?.addEventListener("abort", abort, {once: true});
       const check = () => batch.signal.throwIfAborted();
-      const one = async (output: Output, info: Metadata, version: string) => {
+      const one = async (path: string, version: string, destination: Destination | Promise<Destination>) => {
         let prior = 0;
-        await readTo(output.path, await openOutput(output, info, batch.signal), {
-          version, signal: batch.signal,
+        await stream(invoke, {op: "read", space, path, version}, destination, {
+          signal: batch.signal,
           onProgress: n => {
             bytes += n - prior;
             prior = n;
@@ -222,29 +234,36 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
           },
         });
       };
-      try {
-        for (const output of outputs) {
-          if (active.size >= smallReadWindow) await Promise.race(active);
+      const schedule = async (output: Output, info: Metadata | null) => {
+        check();
+        if (!info?.version) throw new DOMException("File not found", "NotFoundError");
+        const size = info.size;
+        if (size === null || size > smallFileLimit) {
+          await Promise.all(active);
           check();
-          const info = await stat(output.path);
-          if (!info?.version) throw new DOMException("File not found", "NotFoundError");
-          if (info.size === null || info.size > smallFileLimit) {
-            await Promise.all(active);
-            check();
-            await one(output, info, info.version);
-          } else {
-            const size = info.size;
-            while (reserved + size > smallReadBudget) await Promise.race(active);
-            check();
-            reserved += size;
-            const done = one(output, info, info.version)
-              .catch(stop)
-              .finally(() => {
-                reserved -= size;
-                active.delete(done);
-              });
-            active.add(done);
-          }
+          await one(output.path, info.version, await openOutput(output, info, batch.signal));
+          return;
+        }
+        while (active.size >= smallReadWindow || reserved + size > smallReadBudget)
+          await Promise.race(active);
+        check();
+        reserved += size;
+        const done = one(output.path, info.version, openOutput(output, info, batch.signal))
+          .catch(stop)
+          .finally(() => {
+            reserved -= size;
+            active.delete(done);
+          });
+        active.add(done);
+      };
+      try {
+        // Look ahead by one window of local metadata. Bind every read to
+        // its observed revision so a replacement cannot exceed the budget.
+        for (let i = 0; i < outputs.length; i += smallReadWindow) {
+          check();
+          const group = outputs.slice(i, i + smallReadWindow);
+          const details = await Promise.all(group.map(output => stat(output.path)));
+          for (const [j, output] of group.entries()) await schedule(output, details[j]);
         }
       } catch (error) {
         stop(error);

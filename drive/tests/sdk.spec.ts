@@ -200,6 +200,80 @@ test("invalid ranges and closing with an open picker release the destination", a
   } finally { await cleanup(); }
 });
 
+test("small reads overlap picker startup and save the revision selected before opening", async ({devices}) => {
+  const {page, peer} = devices;
+  const {link, cleanup} = await openDevices(page, peer);
+  try {
+    const expected = await page.evaluate(async () => {
+      const bytes = crypto.getRandomValues(new Uint8Array(64_000));
+      await window.example.space.put("/sample", new Blob([bytes]));
+      return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+    });
+    await visible(peer, ["sample"], 15_000);
+    const start = link.down.bytes;
+    // An implementation that waits for the picker before starting the
+    // network read cannot satisfy this gate. No wall-clock race is needed.
+    await peer.exposeFunction("waitForTransfer", async () => {
+      await expect.poll(() => link.down.bytes - start, {timeout: 10_000}).toBeGreaterThanOrEqual(64_000);
+    });
+    const result = await peer.evaluate(async () => {
+      const {space} = window.example;
+      const chunks: BlobPart[] = [];
+      const progress: number[] = [];
+      let early = false;
+      const saved = await space.readManyTo([{
+        path: "/sample",
+        async open(info) {
+          await (window as typeof window & {waitForTransfer(): Promise<void>}).waitForTransfer();
+          early = progress.length !== 0;
+          if (!info.version) throw Error("Selection has no revision");
+          await space.put("/sample", new Blob([new Uint8Array(320_000)]), {expectedVersion: info.version});
+          return new WritableStream<Uint8Array<ArrayBuffer>>({write(data) { chunks.push(data); }});
+        },
+      }], {onProgress: total => progress.push(total)});
+      const hash = await crypto.subtle.digest("SHA-256", await new Blob(chunks).arrayBuffer());
+      return {early, saved, total: progress.at(-1), hash: Array.from(new Uint8Array(hash)),
+        current: (await space.stat("/sample"))?.size};
+    });
+    expect(result).toEqual({early: false, saved: 64_000, total: 64_000, hash: expected, current: 320_000});
+  } finally { await cleanup(); }
+});
+
+test("a failed small save releases its writer and any pending empty-file picker", async ({devices}) => {
+  const {page, peer} = devices;
+  const {cleanup} = await openDevices(page, peer);
+  try {
+    const result = await page.evaluate(async () => {
+      const {space} = window.example;
+      await space.putMany([{path: "/empty", file: new Blob()}, {path: "/file", file: new Blob(["data"])}]);
+      const outcomes = [];
+      for (const phase of ["open", "write", "close"]) {
+        const failure = new Error(phase);
+        let late!: (writer: WritableStream) => void;
+        const picker = new Promise<WritableStream>(resolve => { late = resolve; });
+        const sink = new WritableStream({
+          write() { if (phase === "write") throw failure; },
+          close() { if (phase === "close") throw failure; },
+        });
+        const original = await space.readManyTo([
+          {path: "/empty", open: () => picker},
+          {path: "/file", async open() {
+            if (phase === "open") throw failure;
+            return sink;
+          }},
+        ]).then(() => false, error => error === failure);
+        const aborted = await new Promise<boolean>(resolve => late(new WritableStream({
+          abort(reason) { resolve(reason === failure); },
+          close() { resolve(false); },
+        })));
+        outcomes.push(original && aborted && !sink.locked);
+      }
+      return {outcomes, text: await (await space.read("/file")).text()};
+    });
+    expect(result).toEqual({outcomes: [true, true, true], text: "data"});
+  } finally { await cleanup(); }
+});
+
 test("small download slots bound both open destinations and their declared bytes", async ({devices}) => {
   const {page, peer} = devices;
   const {cleanup} = await openDevices(page, peer);
