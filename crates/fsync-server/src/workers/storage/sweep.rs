@@ -180,9 +180,10 @@ pub(super) async fn sweep_chunks(state: &AppState, which: ChunkIndex) -> Result<
         ChunkIndex::Deleted => GC_GRACE_MS,
     };
     let now = state.now_ms();
-    let lanes = state.meta.postgres().map_or(1, |_| {
-        (state.cfg.database.pool_size as usize / 3).clamp(1, LANES)
-    });
+    let lanes = state
+        .meta
+        .cluster_store()
+        .map_or(1, |db| db.scan_lanes().clamp(1, LANES));
     // Deadlines with the same timestamp are ordered by owner. A large
     // deletion can otherwise fill an entire page with a single owner.
     let window = if lanes > 1 { WINDOW } else { BATCH };

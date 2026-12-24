@@ -1,6 +1,6 @@
 //! Per-process diagnostics. Counters never participate in admission, retries
 //! or leader election. No transaction keys, account ids or SQL are recorded.
-use super::{Locks, PostgresStore, StoreError, Table};
+use super::{DatabaseActivity, Locks, PostgresStore, StoreError, Table};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -70,28 +70,6 @@ impl Totals {
         };
         counter.fetch_add(1, Relaxed);
     }
-}
-
-/// Totals since this API process started. A rejected domain operation can
-/// abort a transaction intentionally and does not count as a database error.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct DatabaseActivity {
-    pub attempts: u64,
-    pub commits: u64,
-    pub failures: u64,
-    pub conflicts: u64,
-    pub retries: u64,
-    pub wait_us: u64,
-    pub write_us: u64,
-    pub pool_us: u64,
-    pub checkouts: u64,
-    pub timeouts: u64,
-    pub table_writes: u64,
-    pub conflicts_by_table: BTreeMap<String, u64>,
-    pub open: u32,
-    pub idle: u32,
-    pub capacity: u32,
 }
 
 impl PostgresStore {

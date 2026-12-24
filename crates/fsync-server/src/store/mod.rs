@@ -5,6 +5,9 @@
 //! named [`Table`]s, some of which are counter tables. All protocol logic is written once
 //! against it; [`sqlite::SqliteStore`] is the single-node implementation (S-5).
 
+mod activity;
+pub use crate::cluster::ClusterStore;
+pub use activity::DatabaseActivity;
 pub(crate) mod deadlines;
 pub mod foundation;
 pub mod keys;
@@ -407,7 +410,7 @@ pub trait ReadTx {
     ) -> Result<CounterRows, StoreError>;
 }
 
-/// Transaction-ordered effects for the PostgreSQL relay. Ephemeral messages
+/// Transaction-ordered effects for the active cluster relay. Ephemeral messages
 /// may only travel via the notification channel, never in a database row.
 pub enum Signal<'a> {
     Ordered(&'a [Vec<u8>]),
@@ -494,8 +497,13 @@ pub trait MetaStore: Send + Sync + 'static {
         None
     }
 
-    /// Shared coordination needs the same PostgreSQL pool as the protocol store.
-    /// Hosts without this capability cannot opt in to clustering.
+    /// Shared deployments must use the same transactional authority for
+    /// admission, effects, operator samples and request limits.
+    fn cluster_store(&self) -> Option<&dyn ClusterStore> {
+        self.postgres().map(|db| db as &dyn ClusterStore)
+    }
+
+    /// PostgreSQL-specific administrative access.
     fn postgres(&self) -> Option<&PostgresStore> {
         None
     }

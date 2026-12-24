@@ -4,12 +4,12 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use crate::{AppState, StoreError, store::postgres::DatabaseActivity};
+use crate::{AppState, StoreError, store::DatabaseActivity};
 
 #[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Replica {
-    /// PostgreSQL session id. Zero denotes a standalone process.
+    /// Per-admission replica id. Zero denotes a standalone process.
     pub id: i32,
     pub local: bool,
     pub leader: bool,
@@ -44,7 +44,7 @@ impl AppState {
             relay_records: c.relay_records.load(Relaxed),
             relay_gap_ms: c.relay_gap_ms.load(Relaxed),
             live_dropped: c.live_dropped.load(Relaxed),
-            database: self.meta.postgres().map(|db| db.activity()),
+            database: self.meta.cluster_store().map(|db| db.activity()),
             uploads: Some(self.uploads.activity()),
         }
     }
@@ -53,11 +53,11 @@ impl AppState {
     /// connection. Call on a blocking thread and never on the probe path.
     pub fn replicas(&self) -> Result<Vec<Replica>, StoreError> {
         if self.cfg.cluster {
-            let pg = self
+            let shared = self
                 .meta
-                .postgres()
+                .cluster_store()
                 .ok_or_else(|| StoreError::Backend("missing cluster database".into()))?;
-            let mut nodes = pg.replicas(self.coordination.publisher())?;
+            let mut nodes = shared.replicas(self.coordination.publisher())?;
             if let Some(node) = nodes.iter_mut().find(|r| r.local) {
                 node.sample = Some(self.activity());
                 node.age_ms = Some(0);
@@ -89,10 +89,10 @@ pub(super) async fn publish(state: AppState) {
         let sample = state.activity();
         let meta = state.meta.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Some(pg) = meta.postgres()
+            if let Some(shared) = meta.cluster_store()
                 && let Ok(body) = serde_json::to_string(&sample)
             {
-                let _ = pg.report(pid, &body);
+                let _ = shared.report(pid, &body);
             }
         })
         .await;

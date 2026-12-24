@@ -9,15 +9,13 @@ use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use fsync_crypto::{aead, secret::AeadKey};
-use tokio_postgres::Client;
-use zeroize::Zeroizing;
 
-use super::{Coordination, disconnected};
+use super::Coordination;
 use crate::hub::{ConnId, SpaceEvent};
 use crate::store::Signal;
-use crate::{AppState, StoreError, Table, WriteTx, ids};
+use crate::{AppState, StoreError, WriteTx, ids};
 
-const SCOPE: &[u8] = b"fsync/cluster/live/v1";
+pub(super) const SCOPE: &[u8] = b"fsync/cluster/live/v1";
 // 4 ASCII bytes precede each base64url fragment. Even the largest LIVE
 // frame fits in 13 consecutive notifications from one transaction.
 const PART: usize = 7400;
@@ -27,26 +25,12 @@ const MAX_PARTS: usize = 13;
 pub(super) struct Channel(RwLock<Option<Arc<AeadKey>>>);
 
 impl Channel {
-    pub(super) async fn join(&self, client: &Client) -> io::Result<()> {
-        let t = i16::from(Table::Transient.id());
-        let candidate = Zeroizing::new(ids::random_bytes::<32>().map_err(disconnected)?);
-        client
-            .execute(
-                "INSERT INTO fsync_transient(t,k,v) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
-                &[&t, &SCOPE, &&candidate[..]],
-            )
-            .await
-            .map_err(disconnected)?;
-        let row = client
-            .query_one(
-                "SELECT v FROM fsync_transient WHERE t=$1 AND k=$2",
-                &[&t, &SCOPE],
-            )
-            .await
-            .map_err(disconnected)?;
-        let key =
-            AeadKey::from_slice(row.try_get(0).map_err(disconnected)?).map_err(disconnected)?;
-        *self.0.write().map_err(disconnected)? = Some(Arc::new(key));
+    pub(super) fn install(&self, bytes: &[u8]) -> io::Result<()> {
+        let key = AeadKey::from_slice(bytes).map_err(|_| io::Error::other("invalid relay key"))?;
+        *self
+            .0
+            .write()
+            .map_err(|_| io::Error::other("relay lock unavailable"))? = Some(Arc::new(key));
         Ok(())
     }
 

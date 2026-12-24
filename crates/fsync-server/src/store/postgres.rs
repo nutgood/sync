@@ -3,7 +3,7 @@
 //! The driver is synchronous, like the transaction callbacks. Call it from
 //! the blocking pool via run_read/run_write, never from an async executor.
 mod activity;
-pub use activity::DatabaseActivity;
+pub use super::DatabaseActivity;
 mod batch;
 mod layout;
 mod limits;
@@ -409,6 +409,10 @@ impl PostgresStore {
             epoch,
             target,
         })
+    }
+
+    pub(crate) fn scan_lanes(&self) -> usize {
+        (self.pool.as_ref().expect("live pool").max_size() as usize / 3).max(1)
     }
 
     pub(crate) fn target(&self) -> (PgConfig, MakeRustlsConnect) {

@@ -165,17 +165,15 @@ impl Server {
         } else {
             None
         };
-        if cfg.cluster && (deps.meta.postgres().is_none() || !deps.blobs.shared()) {
+        if cfg.cluster && (deps.meta.cluster_store().is_none() || !deps.blobs.shared()) {
             return Err(StorageOpenError::Store(StoreError::Backend(
-                "cluster requires a PostgreSQL pool and shared objects".into(),
+                "cluster requires shared coordination and shared objects".into(),
             ))
             .into());
         }
         let inner = state::AppInner {
-            // A file volume has a local writer lock, but its PostgreSQL
-            // pool can still cross a promotion. Pin every serving pool to
-            // a single admission session, including single-process stores.
-            coordination: cluster::Coordination::new(deps.meta.postgres().is_some()),
+            // Even a single-process shared store needs admission fencing.
+            coordination: cluster::Coordination::new(deps.meta.cluster_store().is_some()),
             rate: ratelimit::RateLimiter::new(&cfg.rate_limit, deps.clock.clone()),
             metering: Arc::new(nsmanifest::MeteringKeys::from_config(&cfg.metering)),
             uploads: http::storage::Uploads::new(&cfg.uploads),

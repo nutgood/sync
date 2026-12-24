@@ -1,9 +1,9 @@
-//! Per-process or PostgreSQL-backed token buckets (server.md S-7.12).
+//! Per-process or cluster-wide token buckets (server.md S-7.12).
 //!
 //! Buckets are keyed by principal: the account for Session calls (`a:<hex>`), the link
 //! token hash for Link calls (`l:<hex>`), the client IP otherwise (`p:<ip>`), plus the
 //! per-call buckets of the S-7.12 table. Local time comes from the server [`Clock`],
-//! cluster time from the PostgreSQL primary. Exceeding a bucket is `rate_limited` with
+//! cluster time from the active coordinator. Exceeding a bucket is `rate_limited` with
 //! `retry_after = ceil(seconds until one token)`.
 
 use lru::LruCache;
@@ -18,7 +18,7 @@ use crate::clock::{Clock, Ms};
 use crate::config::RateLimitConfig;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::{MetaStore, PostgresStore, StoreError};
+use crate::store::{ClusterStore, MetaStore, StoreError};
 
 /// A refill rate and a burst size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,7 +95,7 @@ impl Bucket {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Budget {
+pub enum Budget {
     Protected,
     Traffic,
 }
@@ -332,7 +332,7 @@ impl Requests<'_> {
         }
         // Count from before the round trip. Network latency may force an
         // extra primary check but can never extend a denial.
-        let wait = shared(store.clone(), move |pg| pg.charge(&mut keys, cost, budget)).await?;
+        let wait = shared(store.clone(), move |db| db.charge(&mut keys, cost, budget)).await?;
         if wait.is_zero() {
             *denied = None;
             Ok(())
@@ -349,7 +349,7 @@ impl Requests<'_> {
         };
         let mut total = 0;
         loop {
-            let n = shared(store.clone(), PostgresStore::sweep_limits).await?;
+            let n = shared(store.clone(), |db| db.sweep_limits()).await?;
             total += n;
             if n == 0 {
                 return Ok(total);
@@ -360,15 +360,15 @@ impl Requests<'_> {
 
 async fn shared<T: Send + 'static>(
     store: Arc<dyn MetaStore>,
-    f: impl FnOnce(&PostgresStore) -> Result<T, StoreError> + Send + 'static,
+    f: impl FnOnce(&dyn ClusterStore) -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, ApiError> {
     // No process-local fallback on a database error. Never translate a
     // coordination failure into an incorrect "too many requests" response.
     tokio::task::spawn_blocking(move || {
-        let pg = store.postgres().ok_or_else(|| {
-            StoreError::Backend("cluster coordination requires a PostgreSQL pool".into())
-        })?;
-        f(pg)
+        let db = store
+            .cluster_store()
+            .ok_or_else(|| StoreError::Backend("missing cluster coordinator".into()))?;
+        f(db)
     })
     .await
     .map_err(|_| ApiError::unavailable())?

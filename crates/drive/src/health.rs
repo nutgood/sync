@@ -34,8 +34,8 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
             let _permit = permit;
             if state
                 .meta
-                .postgres()
-                .is_some_and(|pg| pg.check_replication().is_err())
+                .cluster_store()
+                .is_some_and(|db| db.check_replication().is_err())
             {
                 return false;
             }
