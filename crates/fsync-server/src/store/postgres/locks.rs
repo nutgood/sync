@@ -25,11 +25,11 @@
 //! to an exclusive table lock, even for a very large fan-out. All writers must follow
 //! the protocol, including maintenance and imports.
 
+use super::WriteRetry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 
 use super::{KeyRange, Query, Result, StoreError, Table, Transaction};
 
@@ -74,63 +74,20 @@ fn physical(key: i64) -> i32 {
     offset + (hash % (SLOTS / 2) as u32) as i32 + 1
 }
 
-// All retries share one queueing budget, including time in the local queue.
-const LOCK_BUDGET: Duration = Duration::from_secs(4);
-
-/// Hints carried across retries of exactly one callback. Only failed
-/// lock acquisitions add a hint. Never reuse them for another request.
-#[derive(Default)]
-pub struct WriteRetry {
-    needed: BTreeMap<i64, bool>,
-    local: Option<Arc<Mutex<()>>>,
-    pub(super) local_wait: Duration,
-    until: Option<Instant>,
-}
-
-impl WriteRetry {
-    pub(super) fn remaining(&self) -> Result<Duration> {
-        self.until.map_or(Ok(LOCK_BUDGET), |until| {
-            until
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or(StoreError::Conflict)
-        })
-    }
-
-    pub(in crate::store) async fn enter(&mut self) -> Result<Option<OwnedMutexGuard<()>>> {
-        let Some(lock) = self.local.clone() else {
-            return Ok(None);
-        };
-        let start = Instant::now();
-        let guard = tokio::time::timeout(self.remaining()?, lock.lock_owned())
-            .await
-            .map_err(|_| StoreError::Conflict)?;
-        self.local_wait = start.elapsed();
-        Ok(Some(guard))
-    }
-
-    pub(super) fn contended(&self) -> bool {
-        !self.needed.is_empty()
-    }
-}
-
 /// Queue contending requests before checkout so a single owner cannot
 /// consume every connection waiting for the same database lock. Collisions
 /// affect only requests already retrying, never the uncontended path.
-pub(super) struct Queues(Vec<Arc<Mutex<()>>>);
+pub(super) struct Queues(Vec<crate::store::retry::Queue>);
 
 impl Queues {
     pub fn new() -> Self {
-        Self((0..1024).map(|_| Arc::new(Mutex::new(()))).collect())
+        Self((0..1024).map(|_| Arc::new(Mutex::default())).collect())
     }
     pub fn record(&self, retry: &mut WriteRetry, locks: &Locks) {
         let Some(&(key, _)) = locks.conflicts.first() else {
             return;
         };
         // The intent lock must precede all prefix locks in this table.
-        retry
-            .until
-            .get_or_insert_with(|| Instant::now() + LOCK_BUDGET);
         // Learn every unavailable row in a page, even if the first
         // callback consumed its error. Never retry one missing row at a time.
         for &(id, write) in &locks.conflicts {
@@ -139,7 +96,7 @@ impl Queues {
             *retry.needed.entry(id).or_default() |= write;
         }
         let index = ((key ^ (key >> 32)) as usize) % self.0.len();
-        retry.local = Some(self.0[index].clone());
+        retry.queue(self.0[index].clone());
     }
 }
 

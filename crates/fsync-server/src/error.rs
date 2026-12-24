@@ -209,6 +209,7 @@ impl From<ErrorCode> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
+            StoreError::TooLarge => ApiError::new(ErrorCode::BatchTooLarge),
             StoreError::Conflict
             | StoreError::PoolBusy
             | StoreError::Interrupted

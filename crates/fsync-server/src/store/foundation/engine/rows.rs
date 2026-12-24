@@ -34,12 +34,19 @@ impl Tx<'_> {
         Ok((bound(r.start, false)?, bound(r.end, true)?))
     }
 
-    fn fetch(&mut self, keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>) -> Result<()> {
+    fn fetch(
+        &mut self,
+        updating: bool,
+        keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
+    ) -> Result<()> {
         // Initiate a bounded wave before waiting for the first result.
         let mut keys = keys.peekable();
         while keys.peek().is_some() {
             let mut pending = Vec::new();
             for (t, k) in keys.by_ref().take(4096) {
+                if updating && t == Table::AcctReserved {
+                    self.reserve(&k)?;
+                }
                 let key = self.key(t, &k)?;
                 if !self.cache.contains_key(&key) {
                     pending.push(key);
@@ -53,7 +60,13 @@ impl Tx<'_> {
             // narrower, bounded to a single table and account or space.
             // Negative lookups are inside the same conflict range.
             for group in pending.chunk_by(|a, b| a.len() >= GROUP && b.starts_with(&a[..GROUP])) {
-                let covered = group.len() >= 128;
+                // Ordinary chunk publication modifies these two indexes.
+                // Keep their exact key predicates even in a maximum-size
+                // manifest, so unrelated uploads do not restart the slice.
+                let id = group[0][ROOT_LEN];
+                let covered = group.len() >= 128
+                    && id != Table::OwnerChunk.id()
+                    && id != Table::SpaceChunk.id();
                 if covered {
                     self.bulk.entry(group[0][..GROUP].to_vec()).or_default();
                     let mut end = group.last().unwrap().clone();
@@ -134,7 +147,7 @@ impl Tx<'_> {
 
 impl ReadTx for Tx<'_> {
     fn prefetch(&mut self, keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>) -> Result<()> {
-        self.checked(|tx| tx.fetch(keys))
+        self.checked(|tx| tx.fetch(false, keys))
     }
     fn get(&mut self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.checked(|tx| {
@@ -231,6 +244,11 @@ impl ReadTx for Tx<'_> {
 }
 
 impl WriteTx for Tx<'_> {
+    fn maintenance_page(&self, requested: usize) -> usize {
+        // Releasing the final reference changes at least eight indexes,
+        // including quota, per edge. Leave room for nested manifests.
+        requested.min(1_000)
+    }
     fn broadcast(&mut self, signal: crate::store::Signal<'_>) -> Result<()> {
         self.checked(|tx| tx.signal(signal))
     }
@@ -238,7 +256,7 @@ impl WriteTx for Tx<'_> {
         &mut self,
         keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
     ) -> Result<()> {
-        self.prefetch(keys)
+        self.checked(|tx| tx.fetch(true, keys))
     }
     fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
         self.checked(|tx| {
@@ -279,6 +297,9 @@ impl WriteTx for Tx<'_> {
     }
     fn add(&mut self, t: Table, key: &[u8], delta: i64) -> Result<()> {
         self.checked(|tx| {
+            if t == Table::AcctReserved {
+                tx.reserve(key)?;
+            }
             // Native ADD wraps on overflow. A normal read conflict on this
             // key makes checked arithmetic and zero deletion atomic as well.
             let n = tx

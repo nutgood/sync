@@ -1,6 +1,7 @@
 //! Native FoundationDB transactions, run by the same blocking executor as
 //! SQLite and PostgreSQL. No process-local state is the source of truth.
 
+mod limits;
 pub(crate) mod membership;
 mod parts;
 mod rates;
@@ -26,6 +27,8 @@ const TABLE_START: usize = ROOT_LEN + 1;
 fn classify(error: FdbError) -> StoreError {
     if error.is_maybe_committed() || error.code() == 1031 {
         StoreError::Interrupted
+    } else if error.code() == 2101 {
+        StoreError::TooLarge
     } else if error.is_retryable_not_committed() {
         StoreError::Conflict
     } else {
@@ -53,6 +56,7 @@ pub struct FoundationStore {
     db: Arc<Database>,
     root: [u8; ROOT_LEN],
     shared: Arc<membership::Shared>,
+    limits: Arc<limits::Limits>,
 }
 
 impl FoundationStore {
@@ -73,6 +77,7 @@ impl FoundationStore {
             db: Arc::new(Database::from_path(path).map_err(classify)?),
             root,
             shared: Arc::default(),
+            limits: Arc::default(),
         };
         store.retry(|tx| {
             let key = store.key(SCHEMA, &[]);
@@ -127,11 +132,19 @@ impl FoundationStore {
         })
     }
 
-    fn execute(&self, write: bool, mut f: impl FnMut(&mut Tx<'_>) -> Result<()>) -> Result<()> {
+    fn execute(
+        &self,
+        plan: Option<&mut WriteRetry>,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let write = plan.is_some();
+        let _permits = self.limits.enter(write)?;
         let raw = self.begin()?;
         let admission = self.fence(&raw)?;
         let mut tx = Tx {
             store: self,
+            plan,
+            turn: None,
             raw,
             live: Vec::new(),
             next_event: 0,
@@ -183,16 +196,24 @@ impl MetaStore for FoundationStore {
     }
 
     fn read(&self, f: &mut ReadFn<'_>) -> Result<()> {
-        retry(|| self.execute(false, |tx| f(tx)))
+        let mut retried = false;
+        retry(|| {
+            loop {
+                match self.execute(None, |tx| f(tx)) {
+                    Err(StoreError::Interrupted) if !retried => retried = true,
+                    result => return result,
+                }
+            }
+        })
     }
 
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
         retry(|| self.write_attempt(&mut WriteRetry::default(), f))
     }
 
-    fn write_attempt(&self, _: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
+    fn write_attempt(&self, plan: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
         let start = Instant::now();
-        let result = self.execute(true, |tx| f(tx));
+        let result = self.execute(Some(plan), |tx| f(tx));
         self.shared.record(start.elapsed(), &result);
         result
     }
@@ -200,6 +221,8 @@ impl MetaStore for FoundationStore {
 
 struct Tx<'a> {
     store: &'a FoundationStore,
+    plan: Option<&'a mut WriteRetry>,
+    turn: Option<limits::Turn>,
     raw: Transaction,
     live: Vec<bytes::Bytes>,
     next_event: u32,
@@ -288,7 +311,7 @@ mod errors {
 
     #[test]
     fn commit_uncertainty_never_replays_a_callback() {
-        for code in [1021, 1031] {
+        for code in [1021, 1031, 1039] {
             let mut tries = 0;
             let result = retry::<()>(|| {
                 tries += 1;
@@ -303,7 +326,7 @@ mod errors {
         ));
         assert!(matches!(
             classify(FdbError::from_code(2101)),
-            StoreError::Backend(_)
+            StoreError::TooLarge
         ));
     }
 }

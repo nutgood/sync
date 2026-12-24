@@ -1,0 +1,112 @@
+use super::StoreError;
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+/// If two replicas always start in the same commit window, the faster one
+/// can win every time. After a short run of local wins offer its peer one
+/// window. Only contended quota writes use this. The wait happens before
+/// opening a transaction, without occupying a blocking thread.
+#[derive(Default)]
+pub(super) struct Schedule {
+    #[cfg(feature = "foundationdb")]
+    wins: u8,
+    #[cfg(feature = "foundationdb")]
+    resume: Option<Instant>,
+}
+
+pub(super) type Queue = Arc<Mutex<Schedule>>;
+pub(super) type Turn = OwnedMutexGuard<Schedule>;
+
+// All retries share one queueing budget, including time in the local queue.
+const LOCK_BUDGET: Duration = Duration::from_secs(4);
+
+/// Hints carried across retries of exactly one callback. Never reuse them
+/// for another request. These process-local queues reduce contention only.
+/// Database transactions still enforce all cross-replica invariants.
+#[derive(Default)]
+pub struct WriteRetry {
+    pub(super) needed: BTreeMap<i64, bool>,
+    local: Option<Queue>,
+    pub(super) local_wait: Duration,
+    until: Option<Instant>,
+}
+
+impl WriteRetry {
+    pub(super) fn queue(&mut self, gate: Queue) {
+        self.until
+            .get_or_insert_with(|| Instant::now() + LOCK_BUDGET);
+        self.local = Some(gate);
+    }
+
+    #[cfg(feature = "foundationdb")]
+    pub(super) fn queued(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// A local FIFO queue can have one active writer per replica.
+    /// A counter can therefore conflict several times even with perfect
+    /// local scheduling. Use the queue's wall-clock budget, with small
+    /// jitter between turns. Never expand a caller's explicit zero budget.
+    pub(super) fn delay(&self, attempt: u32, retries: u32) -> Option<Duration> {
+        #[cfg(feature = "foundationdb")]
+        if self.queued() && !self.contended() && retries == super::WRITE_RETRIES {
+            let left = self.remaining().ok()?;
+            return (attempt < 32).then(|| super::write_backoff(attempt.min(3)).min(left));
+        }
+        (attempt < retries).then(|| super::write_backoff(attempt))
+    }
+
+    pub(super) fn remaining(&self) -> Result<Duration, StoreError> {
+        self.until.map_or(Ok(LOCK_BUDGET), |until| {
+            until
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(StoreError::Conflict)
+        })
+    }
+
+    pub(super) async fn enter(&mut self) -> Result<Option<Turn>, StoreError> {
+        let Some(lock) = self.local.clone() else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let guard = tokio::time::timeout(self.remaining()?, lock.lock_owned())
+            .await
+            .map_err(|_| StoreError::Conflict)?;
+        #[cfg(feature = "foundationdb")]
+        if let Some(resume) = guard.resume {
+            tokio::time::sleep_until(resume.into()).await;
+            self.remaining()?;
+        }
+        self.local_wait = start.elapsed();
+        Ok(Some(guard))
+    }
+
+    #[cfg(feature = "foundationdb")]
+    pub(super) fn completed(&self, turn: Option<Turn>, elapsed: Duration, ok: bool) {
+        let Some(mut gate) = turn else { return };
+        if self.contended() {
+            return;
+        }
+        gate.resume = None;
+        if !ok {
+            gate.wins = 0;
+            return;
+        }
+        gate.wins += 1;
+        if gate.wins >= 4 {
+            gate.wins = 0;
+            gate.resume = Some(
+                Instant::now() + elapsed.clamp(Duration::from_millis(1), Duration::from_millis(25)),
+            );
+        }
+    }
+
+    pub(super) fn contended(&self) -> bool {
+        !self.needed.is_empty()
+    }
+}

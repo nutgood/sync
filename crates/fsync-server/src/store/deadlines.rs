@@ -133,14 +133,20 @@ impl Pass {
                             count += n;
                             consecutive = 0;
                         }
-                        Err(StoreError::Corrupt { .. } | StoreError::Conflict)
-                            if keys.len() > 1 =>
-                        {
+                        Err(
+                            StoreError::Corrupt { .. }
+                            | StoreError::TooLarge
+                            | StoreError::Conflict,
+                        ) if keys.len() > 1 => {
                             // Isolate one bad item. Do not retry the offending
                             // row once per level of a binary split on conflict.
                             pending.extend(keys.rchunks(1));
                         }
-                        Err(error @ (StoreError::Corrupt { .. } | StoreError::Conflict)) => {
+                        Err(
+                            error @ (StoreError::Corrupt { .. }
+                            | StoreError::TooLarge
+                            | StoreError::Conflict),
+                        ) => {
                             if matches!(error, StoreError::Conflict) {
                                 consecutive += 1;
                                 if consecutive >= 8 {

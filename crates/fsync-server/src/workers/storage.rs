@@ -178,7 +178,11 @@ pub async fn run_manifest_drops(state: &AppState) -> Result<u64, ApiError> {
                             break;
                         }
                     }
-                    Err(e @ (crate::StoreError::Corrupt { .. } | crate::StoreError::Conflict)) => {
+                    Err(
+                        e @ (crate::StoreError::Corrupt { .. }
+                        | crate::StoreError::TooLarge
+                        | crate::StoreError::Conflict),
+                    ) => {
                         failure.get_or_insert_with(|| ApiError::from(e));
                         break;
                     }

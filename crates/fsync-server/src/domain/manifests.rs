@@ -1225,12 +1225,8 @@ pub fn drop_manifest_step(
         k
     };
     let mut buf = Vec::new();
-    let rows = tables::medge::T.scan(
-        tx,
-        KeyRange::prefix(&prefix, &mut buf),
-        DROP_BATCH,
-        Dir::Asc,
-    )?;
+    let batch = tx.maintenance_page(DROP_BATCH);
+    let rows = tables::medge::T.scan(tx, KeyRange::prefix(&prefix, &mut buf), batch, Dir::Asc)?;
     tx.prefetch(&mut rows.iter().flat_map(|(_, c)| {
         [
             (Table::OwnerChunk, tables::owner_chunk::key(owner, c)),
@@ -1250,7 +1246,7 @@ pub fn drop_manifest_step(
         d.next_index = idx.saturating_add(1);
         removed += 1;
     }
-    if rows.len() == DROP_BATCH {
+    if rows.len() == batch {
         tables::manifest_drop::T.put(tx, &dk, &d)?;
         return Ok(DropStep::Progress(removed));
     }

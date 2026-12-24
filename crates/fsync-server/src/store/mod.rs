@@ -6,6 +6,7 @@
 //! against it; [`sqlite::SqliteStore`] is the single-node implementation (S-5).
 
 mod activity;
+mod retry;
 pub use crate::cluster::ClusterStore;
 pub use activity::DatabaseActivity;
 pub(crate) mod deadlines;
@@ -25,7 +26,8 @@ pub use foundation::FoundationConfig;
 #[cfg(feature = "foundationdb")]
 pub use foundation::FoundationStore;
 pub use keys::{K, KeyReader};
-pub use postgres::{DatabaseConfig, PostgresStore, WriteRetry};
+pub use postgres::{DatabaseConfig, PostgresStore};
+pub use retry::WriteRetry;
 pub use sqlite::{SqliteOptions, SqliteStore};
 
 /// Kind of a table (server.md S-3.2).
@@ -280,6 +282,9 @@ pub enum StoreError {
     /// Surface as temporary unavailability without multiplying the wait.
     #[error("database pool is busy")]
     PoolBusy,
+    /// The logical write exceeds the backend's atomic transaction limit.
+    #[error("transaction too large")]
+    TooLarge,
     /// A lost connection can leave the commit outcome unknown. Report
     /// temporary unavailability, but never replay the transaction here.
     #[error("database operation interrupted")]
@@ -424,6 +429,12 @@ pub enum Signal<'a> {
 
 /// Write operations of one transaction.
 pub trait WriteTx: ReadTx {
+    /// Clamp the page of an already resumable worker to a safe number of
+    /// multi-index changes. User requests remain one atomic transaction.
+    fn maintenance_page(&self, requested: usize) -> usize {
+        requested
+    }
+
     /// Hint that these point reads will be followed by writes. The same
     /// data must be returned if the backend chooses to ignore the hint.
     fn prefetch_for_update(
@@ -722,6 +733,9 @@ impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
 }
 
 impl<X: WriteTx + ?Sized> WriteTx for ConflictSpy<'_, X> {
+    fn maintenance_page(&self, requested: usize) -> usize {
+        self.inner.maintenance_page(requested)
+    }
     fn prepare_writes(
         &mut self,
         keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,
@@ -811,8 +825,10 @@ where
 
 /// Runs `f` in one write transaction on a blocking thread (server.md S-3.3). A domain
 /// error from `f` rolls the transaction back and is returned as is. When the store
-/// reports `Conflict` the whole call is retried up to [`WRITE_RETRIES`] times with
-/// jittered exponential backoff, then `E::from(StoreError::Conflict)` is returned (the
+/// reports `Conflict` the default is [`WRITE_RETRIES`] retries. A queued
+/// FoundationDB quota update instead uses up to 32 retries in its 4s budget.
+/// Ordinary conflicts use jittered exponential backoff before returning
+/// `E::from(StoreError::Conflict)` (the
 /// HTTP layer maps it to 503). `f` may therefore run more than once and MUST NOT have
 /// side effects outside the transaction.
 pub async fn run_write<T, E, F>(store: Arc<dyn MetaStore>, f: F) -> Result<T, E>
@@ -842,7 +858,10 @@ where
         let st = Arc::clone(&store);
         let turn = retry.enter().await.map_err(E::from)?;
         let res = tokio::task::spawn_blocking(move || {
+            #[cfg(not(feature = "foundationdb"))]
             let _turn = turn;
+            #[cfg(feature = "foundationdb")]
+            let start = std::time::Instant::now();
             let mut call = WriteCall {
                 f,
                 ok: None,
@@ -854,18 +873,24 @@ where
                 let result = st.write_attempt(&mut retry, &mut |tx| call.apply(tx));
                 call.outcome(result)
             };
+            #[cfg(feature = "foundationdb")]
+            retry.completed(
+                turn,
+                start.elapsed(),
+                matches!(out, WriteOutcome::Done(Ok(_))),
+            );
             (f, out, retry)
         })
         .await;
         match res {
             Ok((_, WriteOutcome::Done(r), _)) => return r,
             Ok((back, WriteOutcome::Conflict, plan)) => {
-                if attempt >= retries {
+                let Some(delay) = plan.delay(attempt, retries) else {
                     return Err(E::from(StoreError::Conflict));
-                }
+                };
                 f = back;
                 retry = plan;
-                tokio::time::sleep(write_backoff(attempt)).await;
+                tokio::time::sleep(delay).await;
                 attempt += 1;
             }
             Err(e) => return Err(E::from(join_error(e))),

@@ -155,16 +155,18 @@ async fn lane(
                         state.kicks.kick(Worker::BlobDeletes);
                     }
                 }
-                Err(StoreError::Corrupt { .. }) if group.len() > 1 => {
+                Err(StoreError::TooLarge | StoreError::Corrupt { .. }) if group.len() > 1 => {
                     // One undecodable row should not strand its neighbors.
                     let (a, b) = group.split_at(group.len() / 2);
                     pending.extend([b, a]);
                 }
                 // Leave the original keys due. Do not hammer a busy owner
                 // by restarting the pass or splitting every lock conflict.
-                Err(error @ (StoreError::Corrupt { .. } | StoreError::Conflict)) => {
-                    progress.skip(error, group.len())
-                }
+                Err(
+                    error @ (StoreError::Corrupt { .. }
+                    | StoreError::TooLarge
+                    | StoreError::Conflict),
+                ) => progress.skip(error, group.len()),
                 Err(e) => return Err(e),
             }
         }

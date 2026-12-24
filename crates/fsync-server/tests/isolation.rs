@@ -98,11 +98,16 @@ async fn reservations(db: Db, owner: [u8; 32], space: [u8; 16]) -> Vec<StageCtx>
     .unwrap()
 }
 
-async fn hot_owner(db: Db, stats: Arc<Stats>, contexts: Vec<StageCtx>) {
+async fn hot_owner(db: Db, second: Option<Db>, stats: Arc<Stats>, contexts: Vec<StageCtx>) {
     let until = Instant::now() + Duration::from_secs(5);
     let mut jobs = Vec::new();
-    for ctx in contexts {
-        let db = db.clone();
+    for (i, ctx) in contexts.into_iter().enumerate() {
+        let db = if i % 2 == 0 {
+            &db
+        } else {
+            second.as_ref().unwrap_or(&db)
+        }
+        .clone();
         let stats = stats.clone();
         jobs.push(tokio::spawn(async move {
             while Instant::now() < until {
@@ -275,11 +280,15 @@ async fn tenant_isolation() {
     let cases =
         std::env::var("FSYNC_BENCH_CASES").unwrap_or_else(|_| "hot_owner,manifest,reuse".into());
     for workload in cases.split(',') {
-        assert!(matches!(workload, "hot_owner" | "manifest" | "reuse"));
+        assert!(matches!(
+            workload,
+            "hot_owner" | "two_pools" | "manifest" | "reuse"
+        ));
+        let hot = matches!(workload, "hot_owner" | "two_pools");
         let owner = id();
         let space = id()[..16].try_into().unwrap();
         let chunks = (0..5000).map(|_| ChunkId(id())).collect::<Vec<_>>();
-        let contexts = if workload == "hot_owner" {
+        let contexts = if hot {
             reservations(db.clone(), owner, space).await
         } else {
             seed(
@@ -299,8 +308,14 @@ async fn tenant_isolation() {
             .collect::<Vec<_>>();
         tokio::time::sleep(Duration::from_millis(150)).await;
         let start = Instant::now();
-        if workload == "hot_owner" {
-            hot_owner(db.clone(), stats.clone(), contexts).await;
+        if hot {
+            hot_owner(
+                db.clone(),
+                (workload == "two_pools").then(|| other.clone()),
+                stats.clone(),
+                contexts,
+            )
+            .await;
         } else {
             manifest(
                 db.clone(),
@@ -322,7 +337,7 @@ async fn tenant_isolation() {
         let ms = |p: usize| times[((times.len() - 1) * p).div_ceil(100)] as f64 / 1000.;
         let committed = stats.committed.load(Ordering::Relaxed);
         let failures = stats.failures.load(Ordering::Relaxed);
-        if workload == "hot_owner" {
+        if hot {
             let used = run_read(other.clone(), move |tx| {
                 ns_used::T.get(tx, &ns_used::key(&owner, "test"))
             })
@@ -408,4 +423,119 @@ async fn concurrent_manifest_reuse() {
     println!("{result}");
     writeln!(output, "{result}").unwrap();
     assert_eq!(committed, clients, "{result}");
+}
+
+/// A maximum-size slice must coexist with unrelated staged chunks in the
+/// *same* account and space. Exercise every last-reference transition too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires two pools on one disposable database"]
+async fn busy_owner_manifest_lifecycle() {
+    use fsync_server::domain::manifests::{DropStep, drop_manifest_step, enqueue_drop};
+    let (db, other) = tokio::task::spawn_blocking(|| (open(), open()))
+        .await
+        .unwrap();
+    let owner = id();
+    let space = id()[..16].try_into().unwrap();
+    let m = id();
+    let chunks = (0..5000).map(|_| ChunkId(id())).collect::<Vec<_>>();
+    seed(db.clone(), owner, space, chunks.clone(), false).await;
+    let mut contexts = reservations(other.clone(), owner, space).await;
+    let ctx = contexts.pop().unwrap();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = stopping.clone();
+    let uploaded = Arc::new(AtomicUsize::default());
+    let finished = uploaded.clone();
+    let uploads = tokio::spawn(async move {
+        while !stop.load(Ordering::Acquire) {
+            let c = id();
+            let ctx = ctx.clone();
+            assert!(
+                run_write(other.clone(), move |tx| stage_chunk(
+                    tx, &ctx, &c, 1024, 1_000_000
+                ))
+                .await
+                .unwrap()
+            );
+            finished.fetch_add(1, Ordering::Release);
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while uploaded.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let req = EdgesRequest {
+        offset: 0,
+        r#final: false,
+        edges_hash: Some(edges_hash(&chunks)),
+        chunk_ids: chunks.clone(),
+    };
+    let start = Instant::now();
+    let before = uploaded.load(Ordering::Acquire);
+    let registered = run_write(db.clone(), move |tx| {
+        register_edges_tx(tx, &owner, &space, &m, &req, &owner, 2_000_000)
+    })
+    .await;
+    let during = uploaded.load(Ordering::Acquire) - before;
+    stopping.store(true, Ordering::Release);
+    uploads.await.unwrap();
+    println!(
+        "registered 5000 edges during {during} uploads in {:?}",
+        start.elapsed()
+    );
+    assert_eq!(registered.unwrap().unwrap().received, 5000);
+    assert!(during > 0);
+    assert!(
+        run_write(db.clone(), move |tx| enqueue_drop(
+            tx, &owner, &m, 3_000_000
+        ))
+        .await
+        .unwrap()
+    );
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        assert!(pages <= 5001);
+        match run_write(db.clone(), move |tx| {
+            drop_manifest_step(tx, &owner, &m, 4_000_000)
+        })
+        .await
+        .unwrap()
+        {
+            DropStep::Done => break,
+            DropStep::Progress(n) if n > 0 => {}
+            other => panic!("drop did not progress: {other:?}"),
+        }
+    }
+    println!("released 5000 final references in {pages} transactions");
+    run_read::<_, StoreError, _>(db, move |tx| {
+        assert!(!manifest_drop::T.exists(tx, &manifest_drop::key(&owner, &m))?);
+        assert!(!mstate::T.exists(tx, &mstate::key(&owner, &m))?);
+        tx.prefetch(&mut chunks.iter().flat_map(|c| {
+            [
+                (Table::OwnerChunk, owner_chunk::key(&owner, &c.0)),
+                (Table::ChunkRef, chunk_ref::key(&owner, &c.0)),
+                (
+                    Table::OwnerChunkDel,
+                    owner_chunk_del::key(4_000_000, &owner, &c.0),
+                ),
+            ]
+        }))?;
+        for c in &chunks {
+            assert_eq!(chunk_ref::T.get(tx, &chunk_ref::key(&owner, &c.0))?, 0);
+            assert_eq!(
+                owner_chunk::T
+                    .get(tx, &owner_chunk::key(&owner, &c.0))?
+                    .unwrap()
+                    .del_ms,
+                Some(4_000_000)
+            );
+            assert!(owner_chunk_del::T.exists(tx, &owner_chunk_del::key(4_000_000, &owner, &c.0))?);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
 }

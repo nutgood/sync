@@ -8,7 +8,7 @@ mod batch;
 mod layout;
 mod limits;
 mod locks;
-pub use locks::WriteRetry;
+pub use super::WriteRetry;
 use locks::{Access, Locks};
 mod pool;
 mod relay;
