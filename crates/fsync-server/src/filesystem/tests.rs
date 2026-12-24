@@ -1501,3 +1501,80 @@ fn native_nfs_round_trip() {
         );
     }
 }
+
+#[test]
+fn older_version_restore_preserves_the_latest_physical_trash_contents() {
+    use std::io::Write;
+    for (mode, edited, limited) in [
+        ("full", false, false),
+        ("managed", false, false),
+        ("full", true, false),
+        ("managed", true, false),
+        ("managed", false, true),
+        ("full", true, true),
+    ] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let clock = ManualClock::new(10);
+        let mut cfg = cfg.replace("full", mode);
+        if limited {
+            // 'first' + 'latest' + 'latest!' fit, but the subsequent
+            // full-mode snapshot does not. Managed has only 'first'.
+            cfg.push_str(if mode == "full" {
+                "max_history_bytes=18"
+            } else {
+                "max_history_bytes=5"
+            });
+        }
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        fs::write(d.join("photos/a"), "first").unwrap();
+        db.scan(0).unwrap();
+        let first = db.named(0, "a").unwrap().unwrap().entry;
+        let key = start(&db, "a", 6, Some(&first));
+        db.part(&[1; 48], key.clone(), 0, b"latest").unwrap();
+        let latest = db.finish(&[1; 48], key, None).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(d.join("photos/a"))
+            .unwrap();
+        let gone = db.delete(latest.target()).unwrap();
+        if edited {
+            file.write_all(b"!").unwrap();
+            file.sync_all().unwrap();
+        }
+        let expected = if edited { "latest!" } else { "latest" };
+        let result = db.restore(gone.target(), Some(first.version), None, None);
+        if limited {
+            assert!(matches!(result, Err(Fault::Full)), "{mode}: {result:?}");
+            db.clean(256).unwrap();
+            assert!(!d.join("photos/a").exists());
+            let key = db.matching(gone.target()).unwrap().trash.unwrap();
+            assert_eq!(
+                fs::read_to_string(d.join("state/trash").join(key)).unwrap(),
+                expected
+            );
+            continue;
+        }
+        let live = result.unwrap();
+        assert_eq!(content(&db, &live), "first");
+        if edited {
+            file.write_all(b" later").unwrap();
+            file.sync_all().unwrap();
+        }
+        drop(db);
+        clock.set(100_000);
+        let db = open(d, &cfg, clock).unwrap();
+        db.clean(256).unwrap();
+        let Reply::Versions { versions } = db.versions(live.target()).unwrap() else {
+            panic!()
+        };
+        let prior = versions.iter().find(|v| v.version != live.version).unwrap();
+        let restored = db
+            .restore(live.target(), Some(prior.version), None, None)
+            .unwrap();
+        assert_eq!(content(&db, &restored), expected, "{mode} {edited}");
+        if edited {
+            assert_eq!(trash_files(&db), ["latest! later"]);
+        }
+    }
+}

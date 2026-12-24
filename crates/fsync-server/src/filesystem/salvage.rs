@@ -65,7 +65,7 @@ impl Intent {
                         let prior = old
                             .as_ref()
                             .ok_or(Fault::State("missing displaced target"))?;
-                        db.watch_displaced(key, &prior.entry, None)?;
+                        db.watch_displaced(key, &prior.entry, None, false)?;
                     }
                     if !staged {
                         if let Some(key) = &self.object {
@@ -80,7 +80,7 @@ impl Intent {
                                     let prior = old
                                         .as_ref()
                                         .ok_or(Fault::State("missing displaced target"))?;
-                                    db.watch_displaced(key, &prior.entry, None)?;
+                                    db.watch_displaced(key, &prior.entry, None, false)?;
                                 }
                                 db.discard("work", key)?;
                             }
@@ -113,6 +113,7 @@ impl Intent {
 }
 
 struct Displaced {
+    trash: bool,
     key: String,
     parent: u64,
     name: String,
@@ -127,6 +128,7 @@ impl Catalog {
         key: &str,
         prior: &Entry,
         stamp: Option<&Stamp>,
+        trash: bool,
     ) -> Result<()> {
         let due = if stamp.is_some() {
             self.clock.now_ms().saturating_add(GRACE_MS)
@@ -138,10 +140,18 @@ impl Catalog {
             .transpose()
             .map_err(|_| Fault::State("invalid displaced metadata"))?;
         self.db.execute(
-            "INSERT INTO displaced(key,node,parent,name,stamp,due) VALUES (?,?,?,?,?,?)",
-            params![key, prior.node, prior.parent, prior.name, before, due],
+            "INSERT INTO displaced(key,node,parent,name,stamp,due,trash) VALUES (?,?,?,?,?,?,?)",
+            params![
+                key,
+                prior.node,
+                prior.parent,
+                prior.name,
+                before,
+                due,
+                trash
+            ],
         )?;
-        self.discard("work", key)
+        self.discard(if trash { "trash" } else { "work" }, key)
     }
 
     /// The identity must never be matched to a subsequently observed inode.
@@ -162,7 +172,12 @@ impl Catalog {
     }
 
     fn harvest_one(&self, row: &Displaced) -> Result<()> {
-        let stamp = at(&self.dirs.work, &row.key)?.ok_or(Fault::Conflict)?;
+        let dir = if row.trash {
+            &self.dirs.trash
+        } else {
+            &self.dirs.work
+        };
+        let stamp = at(dir, &row.key)?.ok_or(Fault::Conflict)?;
         let before: Option<Stamp> = row
             .before
             .as_deref()
@@ -177,7 +192,7 @@ impl Catalog {
             return Err(Fault::State("unexpected displaced file"));
         }
         let backup = if before.as_ref() != Some(&stamp) {
-            let file = paths::regular(&self.dirs.work, &row.key, &stamp)?;
+            let file = paths::regular(dir, &row.key, &stamp)?;
             Some(self.backup(&file, &stamp)?)
         } else {
             None
@@ -197,7 +212,7 @@ impl Catalog {
     pub(super) fn harvest(&self, limit: usize) -> Result<()> {
         let now = self.clock.now_ms();
         let mut stmt = self.db.prepare_cached(
-            "SELECT key,parent,name,stamp FROM displaced
+            "SELECT key,parent,name,stamp,trash FROM displaced
             WHERE retry<=?1 AND (due<=?1 OR NOT EXISTS(SELECT 1 FROM items WHERE id=displaced.node))
             AND NOT EXISTS(SELECT 1 FROM pending) ORDER BY due LIMIT ?2",
         )?;
@@ -208,6 +223,7 @@ impl Catalog {
                     parent: r.get(1)?,
                     name: r.get(2)?,
                     before: r.get(3)?,
+                    trash: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

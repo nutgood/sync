@@ -4,7 +4,7 @@ use fsync_proto::filesystem::{Entry, History, Kind, MAX_SIZE, PART, Read, Target
 
 use super::catalog::{Catalog, Item};
 use super::error::{Fault, Result, token};
-use super::journal::{Intent, Place};
+use super::journal::{Intent, Place, ProtectedTrash};
 use super::paths::{self, Stamp};
 
 pub(super) struct Range {
@@ -338,6 +338,40 @@ impl Catalog {
         self.publish(key, parent, name, Some(target), false)
     }
 
+    fn protect_trash(&self, item: &Item, key: &str, new_size: u64) -> Result<ProtectedTrash> {
+        let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
+        if stamp.identity != item.stamp.identity || stamp.kind != Kind::File {
+            return Err(Fault::Conflict);
+        }
+        let file = paths::regular(&self.dirs.trash, key, &stamp)?;
+        let e = &item.entry;
+        let new_version = match self.retained(e.node, e.version) {
+            Ok((before, size)) => {
+                if size == stamp.size && paths::same_bytes(&file, &before, &stamp)? {
+                    return Ok(ProtectedTrash {
+                        stamp,
+                        snapshot: None,
+                        new_version: false,
+                    });
+                }
+                true
+            }
+            Err(Fault::Missing) => stamp != item.stamp,
+            Err(e) => return Err(e),
+        };
+        // Both copies are still uncommitted. Reserve their combined size
+        // before either one is published or adopted by the index.
+        if self.info.history == History::Full {
+            self.reserve_copy(new_size.saturating_add(stamp.size))?;
+        }
+        let snapshot = Some(self.backup(&file, &stamp)?);
+        Ok(ProtectedTrash {
+            stamp,
+            snapshot,
+            new_version,
+        })
+    }
+
     pub fn publish(
         &self,
         key: String,
@@ -387,6 +421,11 @@ impl Catalog {
         );
         if let Some(old) = prior {
             intent.replacing(old)?;
+        } else if let Some(t) = target {
+            let item = self.matching(t)?;
+            if let Some(trash) = item.trash.as_ref() {
+                intent.protected = Some(self.protect_trash(&item, trash, intent.stamp.size)?);
+            }
         }
         if upload {
             intent.upload = Some(key.clone());

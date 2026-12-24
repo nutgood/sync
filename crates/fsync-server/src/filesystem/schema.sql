@@ -37,7 +37,7 @@ CREATE TABLE pending (slot INTEGER PRIMARY KEY CHECK(slot=1), intent TEXT NOT NU
 CREATE TABLE displaced (
   key TEXT PRIMARY KEY, node INTEGER NOT NULL,
   parent INTEGER NOT NULL, name TEXT NOT NULL, stamp TEXT,
-  due INTEGER NOT NULL, retry INTEGER NOT NULL DEFAULT 0
+  trash INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, retry INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX displaced_due ON displaced(due);
 -- Physical cleanup only starts after the transaction has committed.

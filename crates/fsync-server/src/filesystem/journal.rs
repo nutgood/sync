@@ -38,6 +38,13 @@ impl Place {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+pub(super) struct ProtectedTrash {
+    pub stamp: Stamp,
+    pub snapshot: Option<String>,
+    pub new_version: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 pub(super) struct Intent {
     pub source: Place,
     pub destination: Place,
@@ -50,6 +57,8 @@ pub(super) struct Intent {
     pub upload: Option<String>,
     #[serde(default)]
     pub revised: bool,
+    #[serde(default)]
+    pub protected: Option<ProtectedTrash>,
     #[serde(default)]
     pub ticket: Option<super::receipts::Ticket>,
 }
@@ -72,6 +81,7 @@ impl Intent {
             object: None,
             upload: None,
             revised: false,
+            protected: None,
             ticket: None,
         }
     }
@@ -230,7 +240,7 @@ impl Intent {
                     .as_ref()
                     .ok_or(Fault::State("missing displaced target"))?
                     .entry;
-                db.watch_displaced(key, prior, Some(&stamp))?;
+                db.watch_displaced(key, prior, Some(&stamp), false)?;
             }
             let entry = match &self.destination {
                 Place::Work(_) => return Err(Fault::State("invalid move destination")),
@@ -248,6 +258,22 @@ impl Intent {
                     } else {
                         &actual
                     };
+                    // Restoring a historical version must not implicitly
+                    // purge the only copy of the latest deleted contents.
+                    if let Some(saved) = &self.protected {
+                        let previous = &old
+                            .as_ref()
+                            .ok_or(Fault::State("missing restore target"))?
+                            .entry;
+                        if let Some(key) = &saved.snapshot {
+                            let version = if saved.new_version {
+                                db.change(previous.node, None, None, false)?
+                            } else {
+                                previous.version
+                            };
+                            db.record(previous.node, version, key, &saved.stamp)?;
+                        }
+                    }
                     let item = db.observed(
                         *parent,
                         name,
@@ -260,7 +286,11 @@ impl Intent {
                         && rebuilt
                     {
                         if let Some(trash) = &old.trash {
-                            db.discard("trash", trash)?;
+                            let saved = self
+                                .protected
+                                .as_ref()
+                                .ok_or(Fault::State("unprotected trash restore"))?;
+                            db.watch_displaced(trash, &old.entry, Some(&saved.stamp), true)?;
                         }
                         if actual.kind == Kind::Folder {
                             db.remap_children(old.entry.node, &paths::dir(&b, dst)?, 0)?;
