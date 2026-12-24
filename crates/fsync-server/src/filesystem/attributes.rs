@@ -12,6 +12,7 @@ use super::error::{Fault, Result};
 
 const ACCESS: &[u8] = b"system.posix_acl_access";
 const DEFAULT: &[u8] = b"system.posix_acl_default";
+const NFS4: &[u8] = b"system.nfs4_acl";
 const ATTR_ERROR: &str = "The server could not preserve the file’s sharing settings. Save a copy or ask the host to check folder permissions.";
 
 fn attr(f: &File, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -51,6 +52,36 @@ fn set(f: &File, key: &[u8], value: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
+// Linux exposes the ACL as an XDR array of nfsace4 (RFC 8881 §6.2.1).
+// The NAS decides how inheritance and the requested creation mode interact.
+// Staging outside the public parent would bypass those rules. If inheritance
+// applies we must not publish a new inode with only approximated permissions.
+pub(super) fn nfs_inherits(mut acl: &[u8], folder: bool) -> Result<bool> {
+    fn word(input: &mut &[u8]) -> Result<u32> {
+        let (bytes, rest) = input
+            .split_first_chunk::<4>()
+            .ok_or(Fault::Bad(ATTR_ERROR))?;
+        *input = rest;
+        Ok(u32::from_be_bytes(*bytes))
+    }
+    let count = word(&mut acl)?;
+    let mut inherits = false;
+    for _ in 0..count {
+        let _kind = word(&mut acl)?;
+        let flags = word(&mut acl)?;
+        let _mask = word(&mut acl)?;
+        let len = word(&mut acl)? as usize;
+        let padded = len.checked_add(3).ok_or(Fault::Bad(ATTR_ERROR))? & !3;
+        acl = acl.get(padded..).ok_or(Fault::Bad(ATTR_ERROR))?;
+        // A directory can inherit file-only rules for its future children.
+        inherits |= flags & if folder { 3 } else { 1 } != 0;
+    }
+    if !acl.is_empty() {
+        return Err(Fault::Bad(ATTR_ERROR));
+    }
+    Ok(inherits)
+}
+
 fn apply_owner(file: &File, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
     let current = file.metadata()?;
     let user = uid.filter(|v| *v != current.uid());
@@ -67,7 +98,7 @@ fn apply_owner(file: &File, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
 
 /// Do not transfer executable privileges or service-managed labels from an
 /// arbitrary external file onto uploaded content. Copy ordinary user xattrs
-/// (including user.DOSATTRIB) and the POSIX access ACL on replacements.
+/// (including user.DOSATTRIB), POSIX access and NFSv4 ACLs on replacements.
 pub(super) fn inherit(
     mapping: &Mapping,
     file: &File,
@@ -94,9 +125,33 @@ pub(super) fn inherit(
             let value = attr(previous, &name)?.ok_or(Fault::Conflict)?;
             set(file, &name, Some(&value))?;
         }
-        set(file, ACCESS, attr(previous, ACCESS)?.as_deref())?;
+        let access = attr(previous, ACCESS)?;
+        let network = attr(previous, NFS4)?;
+        set(file, ACCESS, access.as_deref())?;
         fs::fchmod(file, Mode::from_bits_retain(md.mode() & 0o777))?;
+        // chmod can change NFSv4 ACEs. Restore and read back the actual
+        // ordered list, including explicit denies. Fail before publication
+        // if the server cannot represent it on the staged inode.
+        if attr(file, NFS4)? != network {
+            set(file, NFS4, network.as_deref())?;
+        }
+        let after = file.metadata()?;
+        if after.mode() & 0o777 != md.mode() & 0o777
+            || after.gid() != md.gid()
+            || mapping.preserve_owner && after.uid() != md.uid()
+            || attr(file, ACCESS)? != access
+            || attr(file, NFS4)? != network
+        {
+            return Err(Fault::Bad(ATTR_ERROR));
+        }
     } else {
+        if let Some(acl) = attr(parent, NFS4)?
+            && nfs_inherits(&acl, folder)?
+        {
+            return Err(Fault::Bad(
+                "Cannot create an item here without bypassing inherited NFS permissions.",
+            ));
+        }
         let parent_md = parent.metadata()?;
         let setgid = parent_md.mode() & 0o2000 != 0;
         let gid = mapping.gid.or_else(|| setgid.then_some(parent_md.gid()));

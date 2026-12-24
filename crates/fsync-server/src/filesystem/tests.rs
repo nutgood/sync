@@ -1910,3 +1910,29 @@ fn gained_birth_times_keep_pairing_folders_files_and_physical_trash() {
     drop(db);
     assert!(open(d, &cfg, clock).is_err());
 }
+
+#[test]
+fn nfs_acl_inheritance_is_detected_and_malformed_entries_are_refused() {
+    use super::attributes::nfs_inherits;
+    let acl = |flags: u32| {
+        let mut buf = Vec::new();
+        for val in [2_u32, 0, 0, 7, 3] {
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+        buf.extend_from_slice(b"abc\0");
+        for val in [1, flags, 3, 4] {
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+        buf.extend_from_slice(b"user");
+        buf
+    };
+    assert!(!nfs_inherits(&acl(0), true).unwrap());
+    for dir in [false, true] {
+        assert!(nfs_inherits(&acl(1), dir).unwrap());
+        assert_eq!(nfs_inherits(&acl(2), dir).unwrap(), dir);
+        assert!(nfs_inherits(&acl(3), dir).unwrap());
+        let mut bad = acl(0);
+        bad.pop();
+        assert!(nfs_inherits(&bad, dir).is_err());
+    }
+}
