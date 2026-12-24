@@ -202,7 +202,7 @@ impl Catalog {
 
     /// A folder deleted by an external tool has no physical Trash entry.
     /// Rebuild a complete retained tree privately before exposing it.
-    fn materialize(&self, node: u64, dir: &File, depth: usize) -> Result<()> {
+    pub(super) fn materialize(&self, node: u64, dir: &File, depth: usize) -> Result<()> {
         if depth > 256 {
             return Err(Fault::State("invalid snapshot depth"));
         }
@@ -227,19 +227,56 @@ impl Catalog {
         dir.sync_all()?;
         Ok(())
     }
-    pub fn remap_children(&self, node: u64, dir: &File, depth: usize) -> Result<()> {
+    // Record the identities of the rebuilt files while the tree is
+    // private. Another application may write, remove, or replace any
+    // child immediately after the root becomes visible on disk.
+    pub(super) fn stage_children(&self, node: u64, dir: &File, depth: usize) -> Result<()> {
+        if depth > 256 {
+            return Err(Fault::State("invalid snapshot depth"));
+        }
+        for item in self.children(node)? {
+            let e = item.entry;
+            let stamp = paths::current(dir, &e.name)?.ok_or(Fault::Conflict)?;
+            if stamp.kind != e.kind || stamp.size != e.size {
+                return Err(Fault::Conflict);
+            }
+            let body =
+                serde_json::to_string(&stamp).map_err(|_| Fault::State("invalid rebuilt entry"))?;
+            self.db
+                .prepare_cached("INSERT INTO pending_children(node,stamp) VALUES(?,?)")?
+                .execute(rusqlite::params![e.node, body])?;
+            if e.kind == Kind::Folder {
+                self.stage_children(e.node, &paths::dir(dir, &e.name)?, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    // Do not inspect public children in the commit or replay path. Only
+    // restored bytes are associated with the retained version. Any edits
+    // made since publication are detected by live() and the next rescan.
+    pub(super) fn remap_children(&self, node: u64, depth: usize) -> Result<()> {
+        use rusqlite::OptionalExtension;
         if depth > 256 {
             return Err(Fault::State("invalid snapshot depth"));
         }
         for item in self.children(node)? {
             let e = &item.entry;
-            let actual = paths::inspect(dir, &e.name)?.ok_or(Fault::Conflict)?;
-            if actual.kind != e.kind || actual.size != e.size {
-                return Err(Fault::Conflict);
-            }
-            self.observed(node, &e.name, &actual, Some(&item), false, None)?;
+            let recorded: Option<String> = self
+                .db
+                .prepare_cached("SELECT stamp FROM pending_children WHERE node=?")?
+                .query_row([e.node], |r| r.get(0))
+                .optional()?;
+            // A journal from an older process has no prepared stamps.
+            // Leave the old identities for reconciliation instead of
+            // treating unknown public content as a verified snapshot.
+            let Some(recorded) = recorded else {
+                continue;
+            };
+            let stamp: Stamp = serde_json::from_str(&recorded)
+                .map_err(|_| Fault::State("invalid rebuilt metadata"))?;
+            self.observed(node, &e.name, &stamp, Some(&item), false, None)?;
             if e.kind == Kind::Folder {
-                self.remap_children(e.node, &paths::dir(dir, &e.name)?, depth + 1)?;
+                self.remap_children(e.node, depth + 1)?;
             }
         }
         Ok(())

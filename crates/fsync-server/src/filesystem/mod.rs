@@ -89,6 +89,7 @@ struct Mount {
     acl: Acl,
     catalog: Arc<Mutex<Slot>>,
     copies: Arc<tokio::sync::Semaphore>,
+    finishes: Arc<transfer::Finishes>,
 }
 
 impl Service {
@@ -119,6 +120,7 @@ impl Service {
                         acl,
                         catalog: Arc::new(Mutex::new(db)),
                         copies: Arc::new(tokio::sync::Semaphore::new(4)),
+                        finishes: Arc::default(),
                     },
                 );
             }

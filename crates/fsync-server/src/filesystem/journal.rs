@@ -92,8 +92,15 @@ impl Intent {
     pub fn prepare(&self, db: &Catalog) -> Result<()> {
         let body =
             serde_json::to_string(self).map_err(|_| Fault::State("could not serialize move"))?;
-        db.db.execute("INSERT INTO pending VALUES(1,?)", [body])?;
-        Ok(())
+        db.atomic(|| {
+            db.db.execute("INSERT INTO pending VALUES(1,?)", [body])?;
+            if let (Place::Work(key), Some(old), Kind::Folder) =
+                (&self.source, self.old, self.stamp.kind)
+            {
+                db.stage_children(old.node, &paths::dir(&db.dirs.work, key)?, 0)?;
+            }
+            Ok(())
+        })
     }
     pub fn perform(&self, db: &Catalog, portable: bool) -> Result<()> {
         let (a, src) = self.source.open(db)?;
@@ -171,7 +178,7 @@ impl Intent {
             paths::finish_link(&b, dst, &db.dirs.work, retired, prior)?;
         }
         paths::finish_link(&a, src, &b, dst, &self.stamp)?;
-        let observed = at(&b, dst)?;
+        let (observed, draining) = paths::published(&a, src, &b, dst, &self.stamp)?;
         let swapped = observed
             .as_ref()
             .is_some_and(|s| self.stamp.matches_identity(s));
@@ -199,6 +206,11 @@ impl Intent {
                     {
                         a.sync_all()?;
                         b.sync_all()?;
+                        // A second external save can win just before the
+                        // reverse exchange. Never let expiry destroy it.
+                        if !at(&a, src)?.is_some_and(|s| self.stamp.same_after_rename(&s)) {
+                            return Err(Fault::Conflict);
+                        }
                         return self.abandon(db);
                     }
                     return Err(Fault::Conflict);
@@ -311,12 +323,18 @@ impl Intent {
                             db.watch_displaced(trash, &old.entry, Some(&saved.stamp), true)?;
                         }
                         if actual.kind == Kind::Folder {
-                            db.remap_children(old.entry.node, &paths::dir(&b, dst)?, 0)?;
+                            db.remap_children(old.entry.node, 0)?;
                         }
                     }
                     item.entry
                 }
             };
+            if draining {
+                db.db.execute(
+                    "INSERT OR REPLACE INTO draining(node) VALUES(?)",
+                    [entry.node],
+                )?;
+            }
             if let Some(key) = &self.upload {
                 let receipt = serde_json::to_string(&entry)
                     .map_err(|_| Fault::State("invalid upload receipt"))?;

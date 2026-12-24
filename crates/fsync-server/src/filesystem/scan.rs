@@ -88,10 +88,51 @@ impl Catalog {
         {
             item.stamp = observed.clone();
         }
+        if current.is_none() && self.draining(&item, &dir)? {
+            return Err(Fault::Busy);
+        }
         if current.as_ref() != Some(&item.stamp) {
-            return Err(Fault::Conflict);
+            // Removal of a hidden NFS alias updates ctime. Keep the
+            // conditional handle only if we can verify the actual bytes.
+            // Large files use the unlocked verification in reconcile_with.
+            let actual = current.ok_or(Fault::Conflict)?;
+            if actual.size >= 1024 * 1024
+                || !item.entry.recoverable
+                || !item.stamp.same_after_rename(&actual)
+                || !self.was_draining(item.entry.node)?
+            {
+                return Err(Fault::Conflict);
+            }
+            let file = paths::regular(&dir, &item.entry.name, &actual)?;
+            let (before, _) = self.retained(item.entry.node, item.entry.version)?;
+            if !paths::same_bytes(&file, &before, &actual)? {
+                return Err(Fault::Conflict);
+            }
+            self.alias_closed(item.entry.node, &actual)?;
+            item.stamp = actual;
         }
         Ok((item, dir))
+    }
+
+    fn alias_closed(&self, node: u64, stamp: &Stamp) -> Result<()> {
+        self.db.execute(
+            "UPDATE items SET identity=?,stamp=? WHERE id=?",
+            params![stamp.identity, stamp.change, node],
+        )?;
+        self.db
+            .execute("DELETE FROM draining WHERE node=?", [node])?;
+        Ok(())
+    }
+
+    fn was_draining(&self, node: u64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM draining WHERE node=?)")?
+            .query_row([node], |r| r.get(0))?)
+    }
+    fn draining(&self, item: &Item, dir: &File) -> Result<bool> {
+        Ok(self.was_draining(item.entry.node)?
+            && paths::draining(dir, &item.entry.name, &item.stamp)?.is_some())
     }
 
     pub fn children(&self, parent: u64) -> Result<Vec<Item>> {
@@ -237,6 +278,11 @@ impl Catalog {
             }
             node
         };
+        if previous.is_some() {
+            self.db
+                .prepare_cached("DELETE FROM draining WHERE node=?")?
+                .execute([id])?;
+        }
         let from = previous.filter(|e| e.deleted.is_none()).map(|e| e.parent);
         let revision = self.change(id, from, Some(parent), false)?;
         let version = if stamp.kind == Kind::Folder {
@@ -337,6 +383,14 @@ impl Catalog {
                 let retained = self.retained(old.entry.node, old.entry.version)?.0;
                 let file = paths::regular(dir, name, stamp)?;
                 changed = !checks.equal(old, file, retained, stamp)?;
+                if !changed
+                    && !moved
+                    && old.stamp.same_after_rename(stamp)
+                    && self.was_draining(old.entry.node)?
+                {
+                    self.alias_closed(old.entry.node, stamp)?;
+                    return Ok(old.entry.node);
+                }
             } else if moved && old.stamp.same_after_rename(stamp) {
                 changed = false;
             }
@@ -387,6 +441,12 @@ impl Catalog {
                 let observed = match paths::inspect(&dir, &name) {
                     Ok(Some(stamp)) => self.observe_slot(parent, &dir, &name, &stamp, checks),
                     Ok(None) => {
+                        if let Some(item) = self.named(parent, &name)?
+                            && self.draining(&item, &dir)?
+                        {
+                            seen.insert(item.entry.node);
+                            continue;
+                        }
                         self.skip(parent, &name, &mut seen)?;
                         notice(&name, SkipReason::Unsupported);
                         skipped += 1;

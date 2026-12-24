@@ -53,6 +53,9 @@ impl Stamp {
         Self::read(file, AtFlags::empty())
     }
     fn read(file: &File, sync: AtFlags) -> Result<Option<Self>> {
+        Self::read_links(file, sync, 1)
+    }
+    fn read_links(file: &File, sync: AtFlags, links: u32) -> Result<Option<Self>> {
         let md = fs::statx(
             file,
             "",
@@ -61,7 +64,9 @@ impl Stamp {
         )?;
         let kind = match fs::FileType::from_raw_mode(md.stx_mode.into()) {
             fs::FileType::Directory => Kind::Folder,
-            fs::FileType::RegularFile if md.stx_nlink == 1 && md.stx_size <= MAX_SIZE => Kind::File,
+            fs::FileType::RegularFile if md.stx_nlink == links && md.stx_size <= MAX_SIZE => {
+                Kind::File
+            }
             _ => return Ok(None),
         };
         let birth = md.stx_btime;
@@ -407,7 +412,10 @@ pub(super) fn portable_move(a: &File, old: &str, b: &File, new: &str, want: &Sta
         Kind::File => {
             fs::linkat(a, old, b, new, AtFlags::empty())?;
             finish_link(a, old, b, new, want)?;
-            if !inspect(b, new)?.is_some_and(|s| want.matches_identity(&s)) {
+            if !published(a, old, b, new, want)?
+                .0
+                .is_some_and(|s| want.matches_identity(&s))
+            {
                 return Err(Fault::Conflict);
             }
         }
@@ -420,6 +428,49 @@ pub(super) fn portable_move(a: &File, old: &str, b: &File, new: &str, want: &Sta
         }
     }
     Ok(())
+}
+
+/// Linux can turn an NFS unlink into a hidden .nfs name while the
+/// source is open. Only recognize this condition for a move whose
+/// original name has disappeared and whose destination is the recorded
+/// inode. This exception is for publication receipts, never for reads.
+pub(super) fn published(
+    a: &File,
+    old: &str,
+    b: &File,
+    new: &str,
+    want: &Stamp,
+) -> Result<(Option<Stamp>, bool)> {
+    let got = match current(b, new) {
+        Ok(v) => v,
+        Err(Fault::Missing) => return Ok((None, false)),
+        Err(err) => return Err(err),
+    };
+    if got.is_some() || want.kind != Kind::File || !matches!(absent(a, old), Ok(())) {
+        return Ok((got, false));
+    }
+    let extra = draining(b, new, want)?;
+    if extra.is_some() {
+        return Ok((extra, true));
+    }
+    // The reader may have closed between the two stat calls.
+    match current(b, new) {
+        Ok(v) => Ok((v, false)),
+        Err(Fault::Missing) => Ok((None, false)),
+        Err(err) => Err(err),
+    }
+}
+pub(super) fn draining(dir: &File, name: &str, want: &Stamp) -> Result<Option<Stamp>> {
+    if fs::fstatfs(dir)?.f_type != fs::NFS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let file = match within(dir, name, OFlags::PATH) {
+        Ok(f) => f,
+        Err(Fault::Missing | Fault::Conflict | Fault::Bad(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Stamp::read_links(&file, AtFlags::STATX_FORCE_SYNC, 2)?
+        .filter(|got| want.matches_identity(got) && got.kind == Kind::File))
 }
 
 /// A server interruption may have occurred between linkat and unlinkat.

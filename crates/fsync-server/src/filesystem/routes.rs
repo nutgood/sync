@@ -97,14 +97,19 @@ async fn action(
         through,
     } = request
     {
+        let gate = mount.finishes.acquire(&upload).await;
+        crate::auth::session::lookup_session(&state, session.token_hash).await?;
         let prefix = mount
             .run(&state, session, move |db| {
                 db.prefix(&user, &upload, offset, through)
             })
             .await?;
-        let reply = tokio::task::spawn_blocking(move || prefix.checksums())
-            .await
-            .map_err(ApiError::internal)??;
+        let reply = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            prefix.checksums()
+        })
+        .await
+        .map_err(ApiError::internal)??;
         return Ok(json(&reply));
     }
     let ticket = if let Some(value) = headers

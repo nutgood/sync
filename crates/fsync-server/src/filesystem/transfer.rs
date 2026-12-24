@@ -232,6 +232,30 @@ impl Copies {
     }
 }
 
+/// Keep exactly one finalizer or prefix reader per upload handle.
+/// A disconnected HTTP request may still be publishing. Its retry must
+/// see the committed receipt instead of opening the stage a second time.
+#[derive(Default)]
+pub(super) struct Finishes {
+    gates: Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+}
+impl Finishes {
+    pub(super) async fn acquire(&self, upload: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.gates.lock().await;
+            gates.retain(|_, entry| entry.strong_count() > 0);
+            if let Some(existing) = gates.get(upload).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(upload.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+}
+
 struct Pending {
     // Unlike the HTTP permit, this limit survives a disconnected client.
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -273,11 +297,22 @@ impl Mount {
         }
         // The task owns the entire reservation lifetime. Even if an HTTP
         // client disconnects mid-copy it releases all temporary pins.
+        let gate = if let Action::Finish { upload, .. } = &request {
+            let started = std::time::Instant::now();
+            let permit = self.finishes.acquire(upload).await;
+            if started.elapsed() >= std::time::Duration::from_millis(100) {
+                crate::auth::session::lookup_session(state, session.token_hash).await?;
+            }
+            Some(permit)
+        } else {
+            None
+        };
         let state = state.clone();
         let session = session.clone();
         let mount = self.clone();
         let permits = self.copies.clone();
         tokio::spawn(async move {
+            let _gate = gate;
             let step = mount
                 .run(&state, &session, move |db| {
                     if let Some(t) = ticket.as_ref()

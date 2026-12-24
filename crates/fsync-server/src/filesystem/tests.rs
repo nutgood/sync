@@ -1439,9 +1439,27 @@ fn native_nfs_round_trip() {
     assert_eq!(content(&db, &saved), "garden");
     assert_eq!(fs::read(dir.join("photo")).unwrap(), b"garden");
     let folder = db.mkdir(0, "trip".into()).unwrap();
+    let mut held = fs::File::open(dir.join("photo")).unwrap();
     let moved = db
         .relocate(saved.target(), folder.node, "print".into())
         .unwrap();
+    let mut visible = String::new();
+    held.read_to_string(&mut visible).unwrap();
+    assert_eq!(visible, "garden");
+    db.scan(folder.node).unwrap();
+    assert_eq!(
+        db.named(folder.node, "print").unwrap().unwrap().entry.node,
+        moved.node
+    );
+    let Reply::Page { entries, .. } = db.page(folder.node, false, 0, (0, vec![])).unwrap() else {
+        panic!()
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.node == moved.node && e.name == "print")
+    );
+    drop(held);
     let key = match db
         .begin(
             user,
@@ -1486,7 +1504,11 @@ fn native_nfs_round_trip() {
     let trashed = db.delete(earliest.target()).unwrap();
     assert_eq!(open_read.metadata().unwrap().len(), 6);
     drop(open_read);
+    let trash_key = db.item(trashed.node).unwrap().trash.unwrap();
+    let held = fs::File::open(nas.path().join("state/trash").join(&trash_key)).unwrap();
     db.restore(trashed.target(), None, None, None).unwrap();
+    assert_eq!(held.metadata().unwrap().len(), 6);
+    drop(held);
     let gone = db.delete(back.target()).unwrap();
     db.purge(Some(gone.target()), None).unwrap();
     db.clean(256).unwrap();
@@ -2135,4 +2157,105 @@ async fn large_metadata_comparisons_are_unlocked_and_guarded_by_the_observed_sta
     assert_eq!(current.node, after.node);
     assert_ne!(current.version, after.version);
     assert!(db.retained(after.node, after.version).is_ok());
+}
+
+#[test]
+fn restored_folder_replay_does_not_assign_old_versions_to_external_edits() {
+    use super::journal::{Intent, Place};
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(100);
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    let dir = d.join("photos/box");
+    fs::create_dir(&dir).unwrap();
+    for name in ["same", "resized", "removed", "untouched"] {
+        fs::write(dir.join(name), "first").unwrap();
+    }
+    db.scan(0).unwrap();
+    let folder = db.named(0, "box").unwrap().unwrap().entry;
+    db.scan(folder.node).unwrap();
+    for node in db.capture_queue(folder.node, false).unwrap() {
+        let job = db.prepare_capture(node).unwrap().unwrap();
+        let copied = job.copy();
+        job.finish(&db, copied).unwrap();
+    }
+    assert!(db.tree_complete(folder.node).unwrap());
+    let original = db.named(folder.node, "same").unwrap().unwrap().entry;
+    let unchanged = db.named(folder.node, "untouched").unwrap().unwrap().entry;
+    fs::remove_dir_all(&dir).unwrap();
+    db.scan(0).unwrap();
+    let deleted = db.item(folder.node).unwrap().entry;
+    assert!(deleted.recoverable);
+    let key = db.allocate("work").unwrap();
+    let parent = paths::create_dir(&db.dirs.work, &key).unwrap();
+    db.materialize(folder.node, &parent, 0).unwrap();
+    let op = Intent::new(
+        Place::Work(key),
+        Place::Live(0, "box".into()),
+        paths::Stamp::require(&parent).unwrap(),
+        Some(deleted.target()),
+    );
+    op.prepare(&db).unwrap();
+    op.perform(&db, false).unwrap();
+    drop(parent);
+    drop(db);
+    let same = dir.join("same");
+    let modified = same.metadata().unwrap().modified().unwrap();
+    // Include a same-size outside save which preserves even the mtime.
+    let tmp = dir.join("tmp");
+    fs::write(&tmp, "third").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::rename(tmp, &same).unwrap();
+    fs::write(dir.join("resized"), "changed size").unwrap();
+    fs::remove_file(dir.join("removed")).unwrap();
+    let db = open(d, &cfg, clock.clone()).unwrap();
+    db.recover().unwrap();
+    assert!(db.item(folder.node).unwrap().entry.deleted.is_none());
+    assert_eq!(
+        db.db
+            .query_row("SELECT count(*) FROM pending_children", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    let stale = db.item(original.node).unwrap();
+    assert!(db.live(stale.entry.target()).is_err());
+    db.scan(folder.node).unwrap();
+    let changed = db.named(folder.node, "same").unwrap().unwrap().entry;
+    assert_eq!(changed.node, original.node);
+    assert_ne!(changed.version, original.version);
+    assert_eq!(content(&db, &changed), "third");
+    assert_eq!(
+        db.named(folder.node, "untouched")
+            .unwrap()
+            .unwrap()
+            .entry
+            .version,
+        unchanged.version
+    );
+    assert!(db.named(folder.node, "removed").unwrap().is_none());
+    assert_eq!(
+        content(
+            &db,
+            &db.named(folder.node, "resized").unwrap().unwrap().entry
+        ),
+        "changed size"
+    );
+    db.restore(changed.target(), Some(original.version), None, None)
+        .unwrap();
+    clock.set(100_000);
+    db.clean(256).unwrap();
+    let mut saved = String::new();
+    db.retained(changed.node, changed.version)
+        .unwrap()
+        .0
+        .read_to_string(&mut saved)
+        .unwrap();
+    assert_eq!(saved, "third");
+    assert_eq!(fs::read_to_string(&same).unwrap(), "first");
 }

@@ -25,8 +25,13 @@ impl Capture {
         paths::snapshot(&self.objects, &self.key, &self.file, &self.stamp)
     }
     pub fn finish(self, db: &Catalog, copied: Result<()>) -> Result<()> {
-        db.db
-            .execute("DELETE FROM capturing WHERE key=?", [&self.key])?;
+        if db
+            .db
+            .execute("DELETE FROM capturing WHERE key=?", [&self.key])?
+            != 1
+        {
+            return Err(Fault::Conflict);
+        }
         copied?;
         db.mounted()?;
         let current = db.item(self.node)?;

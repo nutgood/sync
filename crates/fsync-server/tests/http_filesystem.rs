@@ -34,6 +34,8 @@ index_directory="{p}/index"
 id="photos"
 name="Shared photos"
 history="full"
+# Exactly one copy of the test file fits, even with overlapping retries.
+max_history_bytes=1048649
 root="{p}/media"
 state="{p}/state"
 owner="{owner}"
@@ -152,10 +154,13 @@ editors=["{editor}"]
     part(&owner).await.expect(404, "not_found");
     part(&other).await.expect(404, "not_found");
     assert_eq!(part(&editor).await.ok()["offset"], bytes.len());
-    let entry = action(&h, &editor, json!({"op":"finish","upload":upload}))
-        .await
-        .ok()["entry"]
-        .clone();
+    let finish = json!({"op":"finish","upload":upload});
+    let (first, second) = tokio::join!(
+        action(&h, &editor, finish.clone()),
+        action(&h, &editor, finish)
+    );
+    let entry = first.ok()["entry"].clone();
+    assert_eq!(entry, second.ok()["entry"]);
     let u = action(&h, &owner, json!({"op":"usage"})).await.ok()["usage"].clone();
     assert_eq!(u["stagedBytes"], 0);
     assert_eq!(u["historyBytes"], bytes.len());
