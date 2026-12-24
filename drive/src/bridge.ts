@@ -154,7 +154,13 @@ export class Bridge {
     if (!worker) throw this.failure;
     signal?.throwIfAborted();
     const id = ++this.next;
-    const cancel = () => worker.postMessage({cancelPreview:id} satisfies WorkerMessage);
+    const cancel = () => {
+      worker.postMessage({cancelPreview:id} satisfies WorkerMessage);
+      // An upload can be queued behind another tab. The worker checks the
+      // same signal before starting and a cancelled stage cannot publish.
+      if(packet.request.op==="filesystemPart" || packet.request.op==="filesystemRead")
+        this.pending.get(id)?.reject(signal?.reason ?? new DOMException("Transfer stopped.","AbortError"));
+    };
     signal?.addEventListener("abort",cancel);
     try {
       return await new Promise<T>((resolve, reject) => {

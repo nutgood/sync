@@ -152,7 +152,7 @@ test("native multipart upload, download, move, replace, restore and permanently 
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
-test("a slow native upload leaves the encrypted drive responsive and cancels without publishing", async({context,page})=>{
+test("a slow native upload leaves other edits responsive and active and queued transfers cancellable", async({context,page})=>{
   test.skip(!await page.evaluate(()=>"SharedWorker" in window),"Requires a shared writer");
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   const link=await relay();
@@ -162,17 +162,39 @@ test("a slow native upload leaves the encrypted drive responsive and cancels wit
     await server.start(true);
     const root=await configure(page,server,base,"managed",link.backend);
     const second=await context.newPage();
+    await second.addInitScript(()=>{
+      const send=MessagePort.prototype.postMessage;
+      MessagePort.prototype.postMessage=function(value:unknown,...args:unknown[]){
+        if((value as {request?:{op:string}})?.request?.op==="filesystemPart")
+          document.documentElement.dataset.staging="yes";
+        Reflect.apply(send,this,[value,...args]);
+      };
+    });
     await second.goto(link.origin);
     await expect(heading(second,"My drive")).toBeVisible();
     const name="Large survey.bin";
     const file=join(base,name);
-    await writeFile(file,randomBytes(24*1024*1024));
+    await writeFile(file,randomBytes(64*1024*1024));
     const before=link.up.bytes;
-    link.up.mbps=24;
+    link.up.mbps=12;
     await field(page,"Upload library files").setInputFiles(file);
     await expect.poll(()=>link.up.bytes-before).toBeGreaterThan(750000);
     await newFolder(second,"While uploading");
     await expect(open(second,"While uploading")).toBeVisible();
+    await button(second,"Field archive").click();
+    await expect(open(second,"Sailing notes.md")).toBeVisible();
+    const queued="Queued survey.bin";
+    await field(second,"Upload library files").setInputFiles({
+      name:queued,mimeType:"application/octet-stream",buffer:randomBytes(5*1024*1024)
+    });
+    await expect(second.locator("html")).toHaveAttribute("data-staging","yes");
+    await button(second,"Cancel transfer").click();
+    await expect(button(second,"Cancel transfer")).toHaveCount(0);
+    await field(second,"Upload library files").setInputFiles({
+      name:"Quick note.txt",mimeType:"text/plain",buffer:Buffer.from("Tide at noon")
+    });
+    await expect(open(second,"Quick note.txt")).toBeVisible({timeout:20_000});
+    expect(await readFile(join(root,"Quick note.txt"),"utf8")).toBe("Tide at noon");
     await expect(button(page,"Cancel transfer")).toBeVisible();
     await button(page,"Cancel transfer").click();
     link.profile("local");
@@ -182,8 +204,42 @@ test("a slow native upload leaves the encrypted drive responsive and cancels wit
     await expect(open(page,"Sailing notes.md")).toBeVisible();
     await expect(page.getByRole("region",{name:"Unfinished uploads"})).toHaveCount(0);
     await expect(open(page,name)).toHaveCount(0);
+    await expect(stat(join(root,queued))).rejects.toMatchObject({code:"ENOENT"});
     await expect(stat(join(root,name))).rejects.toMatchObject({code:"ENOENT"});
   }finally{link.close();await server.cleanup();await rm(base,{recursive:true,force:true});}
+});
+
+test("a lost publication reply recovers its receipt even when cancel arrives late",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>release=resolve);
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    let replies=0,cancels=0;
+    await context.route("**/v1/filesystem/field",async route=>{
+      const op=route.request().postDataJSON()?.op;
+      if(op==="cancel")cancels++;
+      if(op!=="finish" || replies>=2)return route.continue();
+      const response=await route.fetch();
+      expect(response.ok()).toBe(true);
+      replies++;
+      await gate;
+      return route.abort("failed");
+    });
+    const name="Tides.txt";
+    await field(page,"Upload library files").setInputFiles({
+      name,mimeType:"text/plain",buffer:Buffer.from("Afternoon")
+    });
+    await expect.poll(()=>replies).toBe(1);
+    await button(page,"Cancel transfer").click();
+    release();
+    await expect(open(page,name)).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(replies).toBe(2);
+    expect(cancels).toBe(0);
+    expect(await readFile(join(root,name),"utf8")).toBe("Afternoon");
+  }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
 test("interrupted native upload verifies the saved prefix before resuming on refresh",async({page,drive,context})=>{
@@ -191,8 +247,8 @@ test("interrupted native upload verifies the saved prefix before resuming on ref
   try{
     await inspectWorker(page);
     const root=await configure(page,drive,base);
-    const size=4*1024*1024;
-    const payload=randomBytes(2*size+155);
+    const size=1024*1024;
+    const payload=randomBytes(10*size+155);
     const name="Lake survey.dat";
     const file={name,mimeType:"application/octet-stream",buffer:payload};
     const offsets:number[]=[];
@@ -211,10 +267,26 @@ test("interrupted native upload verifies the saved prefix before resuming on ref
     await expect(pending).toBeVisible({timeout:10_000});
     expect(offsets).toEqual([0]);
     await expect(open(page,name)).toHaveCount(0);
+    await screenshot(page,"native-resume");
+    // Simulate a listing which left the server before the first part
+    // became durable. Resume must obtain a fresh position and verify it.
+    let stale=0;
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(route.request().postDataJSON()?.op!=="uploads")return route.continue();
+      const response=await route.fetch();
+      const json=await response.json();
+      for(const row of json.uploads){
+        if(row.name===name && row.offset===size){
+          row.offset=0;
+          stale++;
+        }
+      }
+      return route.fulfill({response,json});
+    });
     await page.reload();
     await button(page,"Field archive").click();
     await expect(pending).toContainText(name);
-    await screenshot(page,"native-resume");
+    expect(stale).toBeGreaterThan(0);
     await button(page,"Library storage").click();
     await expect(dialog(page).getByText("Reserved for uploads")).toBeVisible();
     await screenshot(page,"native-storage");
@@ -234,8 +306,15 @@ test("interrupted native upload verifies the saved prefix before resuming on ref
     await select(payload);
     await expect(open(page,name)).toBeVisible();
     await expect(pending).toHaveCount(0);
-    // Network arrival order may differ, but every part must be sent exactly once.
-    expect([...offsets].sort((a,b)=>a-b)).toEqual([0,size,2*size]);
+    // Parts can vary in size and arrive out of order. No request should
+    // resend a verified prefix or repeat a successful part.
+    const boundaries=[...offsets].sort((a,b)=>a-b).concat(payload.length);
+    expect(boundaries[1]).toBe(size);
+    for(let i=1;i<boundaries.length;i++){
+      const length=boundaries[i]-boundaries[i-1];
+      expect(length).toBeGreaterThan(0);
+      expect(length).toBeLessThanOrEqual(4*size);
+    }
     expect((await readFile(join(root,name))).equals(payload)).toBe(true);
     await writeFile(join(root,"~$journal.xlsx"),"temporary");
     await button(page,"My drive").click();

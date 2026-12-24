@@ -52,12 +52,12 @@ export function display(e:NativeEntry):Item{
 }
 
 type Progress=(done:number,total:number)=>void;
-async function retry<T>(fn:()=>Promise<T>,signal:AbortSignal){
+async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal){
   for(let i=0;;i++){
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     try{return await fn();}
     catch(e){
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       if(i>=2 || !(e instanceof OfflineError || /unavailable|rate_limited/.test(message(e))))throw e;
       await new Promise(resolve=>setTimeout(resolve,350*(i+1)));
     }
@@ -108,7 +108,7 @@ export class LibraryClient {
           progress(offset+n-start,end-start);
         }
       });
-      const data=await retry(()=>this.bridge.filesystemRead({library:this.library.id,read},signal,track),signal);
+      const data=await this.bridge.filesystemRead({library:this.library.id,read},signal,track);
       signal.throwIfAborted();
       if(data.size!==length)throw Error("This download was interrupted.");
       if(writer)await writer.write(new Uint8Array(await data.arrayBuffer()));
@@ -157,9 +157,13 @@ export class LibraryClient {
 
   async resume(item:PendingUpload,data:File,signal:AbortSignal,check:Progress,progress:Progress,
     resolve:(name:string)=>Promise<string|undefined>){
-    const {upload,name,size,offset:through}=item;
+    const {upload,name,size}=item;
     if(data.size!==size)throw Error("That file has a different size. Choose the original file to resume.");
-    if(!Number.isSafeInteger(through)||through<0||through>size)throw Error("Invalid upload position.");
+    // A part can land after the last listing, including after a tab closes.
+    const status=await retry(()=>this.request({op:"uploadStatus",upload},"upload"),signal);
+    const through=status.offset;
+    if(status.upload!==upload || !Number.isSafeInteger(through)||through<item.offset||through>size)
+      throw Error("Invalid upload position.");
     // A file name, modification time and size do not prove that this is
     // the same file. Compare the entire accepted prefix without uploading
     // it again. The server checks the device and offset for each batch.
@@ -188,16 +192,14 @@ export class LibraryClient {
       for(let offset=from;offset<data.size;){
         const chunk=data.slice(offset,offset+4*windowSize);
         const attempt={start:offset,id:crypto.randomUUID().replaceAll("-","")};
-        let confirmed=0;
         const track=(n:number)=>{
-          if(!signal.aborted && n>confirmed && n<chunk.size){
-            confirmed=n;
-            progress(offset+n,data.size);
-          }
+          if(!signal.aborted && n<chunk.size)progress(offset+n,data.size);
         };
-        const next=await retry(()=>this.bridge.filesystemPart({
-          library:this.library.id,upload,attempt,offset:offset+confirmed,length:chunk.size-confirmed,
-        },chunk.slice(confirmed),signal,track),signal);
+        // Retries belong to each signed range in the SDK. A restart of
+        // this whole window would retransmit up to 64 MiB of good data.
+        const next=await this.bridge.filesystemPart({
+          library:this.library.id,upload,attempt,offset,length:chunk.size,
+        },chunk,signal,track);
         signal.throwIfAborted();
         if(next!==offset+chunk.size)throw Error("The server confirmed an unexpected upload offset.");
         progress(offset=next,data.size);
@@ -206,10 +208,15 @@ export class LibraryClient {
       for(;;){
         signal.throwIfAborted();
         try{
-          const result=await retry(()=>this.request({op:"finish",upload,copyAs},"entry"),signal);
+          // Once publication starts the upload may already be visible.
+          // Recover its receipt even if Cancel was clicked during the reply.
+          const result=await retry(()=>this.request({op:"finish",upload,copyAs},"entry"));
           return result.entry;
         }catch(e){
+          if(e instanceof OfflineError || /unavailable|internal/.test(message(e)))
+            throw Error("Couldn’t confirm the save. Refresh the folder before trying again.");
           if(!resolve || !conflict(e))throw e;
+          signal.throwIfAborted();
           copyAs=await resolve(copyAs??name);
           if(!copyAs)throw new DOMException("Upload cancelled.","AbortError");
           validate(copyAs);
