@@ -916,6 +916,7 @@ fn displaced_edits_are_saved_to_trash_after_a_grace_period() {
     let d = t.path();
     let clock = ManualClock::new(100);
     let db = open(d, &cfg, clock.clone()).unwrap();
+    let mut retained = None;
     for name in ["changed", "unchanged"] {
         let path = d.join("photos").join(name);
         fs::write(&path, "original").unwrap();
@@ -928,16 +929,32 @@ fn displaced_edits_are_saved_to_trash_after_a_grace_period() {
         if name == "changed" {
             writer.write_all(b" + changes").unwrap();
             writer.sync_all().unwrap();
+            retained = Some(writer);
         }
     }
     db.clean(256).unwrap();
     assert!(trash_files(&db).is_empty());
     drop(db);
     clock.set(60_100);
-    let db = open(d, &cfg, clock).unwrap();
+    let db = open(d, &cfg, clock.clone()).unwrap();
     db.clean(256).unwrap();
     db.clean(256).unwrap();
     assert_eq!(trash_files(&db), ["original + changes"]);
+    assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 1);
+    let mut writer = retained.unwrap();
+    writer.write_all(b" + later").unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    clock.set(120_100);
+    db.clean(256).unwrap();
+    db.clean(256).unwrap();
+    assert_eq!(
+        trash_files(&db),
+        ["original + changes", "original + changes + later"]
+    );
+    assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 1);
+    clock.set(180_100);
+    db.clean(256).unwrap();
     assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 0);
     assert_eq!(
         fs::read_to_string(d.join("photos/changed")).unwrap(),
@@ -1532,32 +1549,15 @@ fn native_nfs_round_trip() {
         assert_eq!(md.mode() & 0o777, 0o644);
         db.scan(0).unwrap();
         let original = db.named(0, "outside").unwrap().unwrap().entry;
-        let gone = db.delete(original.target()).unwrap();
-        let raw = db.item(gone.node).unwrap().trash.unwrap();
-        // On a client with protected hardlinks a direct portable move
-        // fails. The default refuses to silently change the file owner.
-        let private = nas.path().join("state/trash").join(&raw);
-        let probe = dir.join("link-probe");
-        match fs::hard_link(&private, &probe) {
-            Ok(()) => fs::remove_file(&probe).unwrap(),
-            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
-        }
-        match db.restore(gone.target(), None, None, None) {
-            Ok(entry) => {
-                assert_eq!(path.metadata().unwrap().uid(), md.uid());
-                db.delete(entry.target()).unwrap();
-            }
-            Err(Fault::Bad(_)) => {
-                assert!(!path.exists());
-                assert!(private.exists());
-            }
-            Err(e) => panic!("unexpected restore result: {e:?}"),
+        if db.link_uid().unwrap().is_some() {
+            assert!(matches!(db.delete(original.target()), Err(Fault::Bad(_))));
+            assert_eq!(fs::read(&path).unwrap(), b"outside");
         }
         drop(db);
         let cfg = format!("{cfg}preserve_owner=false\n");
         let db = open(d, &cfg, ManualClock::new(121_000)).unwrap();
         db.recover().unwrap();
-        let gone = db.item(gone.node).unwrap().entry;
+        let gone = db.delete(original.target()).unwrap();
         let restored = db.restore(gone.target(), None, None, None).unwrap();
         assert_eq!(content(&db, &restored), "outside");
         let after = path.metadata().unwrap();
@@ -1568,6 +1568,64 @@ fn native_nfs_round_trip() {
             md.uid(),
             after.uid()
         );
+
+        if let Some(source) = std::env::var_os("FSYNC_TEST_NATIVE_ROLLBACK") {
+            use super::journal::{Intent, Place};
+            let path = dir.join("foreign");
+            fs::rename(source, &path).unwrap();
+            db.scan(0).unwrap();
+            let item = db.named(0, "foreign").unwrap().unwrap();
+            let key = start(&db, "foreign", 6, Some(&item.entry));
+            db.part(user, key.clone(), 0, b"second").unwrap();
+            let stamp = paths::current(&db.dirs.work, &key).unwrap().unwrap();
+            let mut intent = Intent::new(
+                Place::Work(key.clone()),
+                Place::Live(0, "foreign".into()),
+                stamp,
+                Some(item.entry.target()),
+            );
+            intent.upload = Some(key.clone());
+            intent.replacing(item.stamp).unwrap();
+            intent.prepare(&db).unwrap();
+            let retired = &intent.replace.as_ref().unwrap().1;
+            paths::park(&db.dirs.root, "foreign", &db.dirs.work, retired).unwrap();
+            assert!(!path.exists());
+            drop(db);
+            let db = open(d, &cfg, ManualClock::new(122_000)).unwrap();
+            db.recover().unwrap();
+            db.recover().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"incumbent");
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o644);
+            assert!(db.status(user, key).is_ok());
+            db.scan(0).unwrap();
+            assert_eq!(
+                db.named(0, "foreign").unwrap().unwrap().entry.node,
+                item.entry.node
+            );
+            db.mkdir(0, "ok-after-rollback".into()).unwrap();
+
+            if let Some(other) = std::env::var_os("FSYNC_TEST_NATIVE_RACED") {
+                let item = db.named(0, "foreign").unwrap().unwrap();
+                let trash = super::error::token().unwrap();
+                let delete = Intent::new(
+                    Place::Live(0, "foreign".into()),
+                    Place::Trash(trash.clone()),
+                    item.stamp,
+                    Some(item.entry.target()),
+                );
+                delete.prepare(&db).unwrap();
+                fs::rename(other, &path).unwrap();
+                paths::park(&db.dirs.root, "foreign", &db.dirs.trash, &trash).unwrap();
+                drop(db);
+                let db = open(d, &cfg, ManualClock::new(123_000)).unwrap();
+                db.recover().unwrap();
+                db.recover().unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"external");
+                assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o644);
+                db.scan(0).unwrap();
+                db.mkdir(0, "ok-after-race".into()).unwrap();
+            }
+        }
     }
 }
 

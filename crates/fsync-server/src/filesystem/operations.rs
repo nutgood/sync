@@ -146,6 +146,17 @@ impl Catalog {
         Ok(())
     }
 
+    pub(super) fn require_restorable(&self, item: &Item, dir: &File) -> Result<()> {
+        if let Some(uid) = self.link_uid()?
+            && self.info.preserve_owner
+            && !paths::may_link(dir, &item.entry.name, uid)?
+        {
+            return Err(Fault::Bad(
+                "This file cannot be moved to Trash because the server cannot restore it with its current owner.",
+            ));
+        }
+        Ok(())
+    }
     pub fn delete(&self, target: Target) -> Result<Entry> {
         let (item, dir) = self.live(target)?;
         if item.entry.kind == Kind::Folder {
@@ -153,8 +164,11 @@ impl Catalog {
             if self.info.history == History::Full && !self.tree_complete(target.node)? {
                 return Err(Fault::Conflict);
             }
-        } else if self.info.history == History::Full {
-            self.capture(&item, &dir)?;
+        } else {
+            self.require_restorable(&item, &dir)?;
+            if self.info.history == History::Full {
+                self.capture(&item, &dir)?;
+            }
         }
         let key = token()?;
         Intent::new(
@@ -437,23 +451,13 @@ impl Catalog {
             return Err(Fault::Conflict);
         }
         let source = paths::regular(&self.dirs.trash, trash, &stamp)?;
-        self.require_free(stamp.size)?;
-        let key = self.allocate("work")?;
-        let file = paths::exclusive(&self.dirs.work, &key)?;
-        paths::copy_exact(&source, &file, stamp.size)?;
-        file.set_modified(source.metadata()?.modified()?)?;
-        super::attributes::inherit(&self.info, &file, &dir, Some(&source))?;
-        if Stamp::require(&source)? != stamp {
-            return Err(Fault::Conflict);
-        }
+        let (key, ready) = self.private_copy(&source, &stamp, &dir)?;
         let mut intent = Intent::new(
-            Place::Work(key.clone()),
+            Place::Work(key),
             Place::Live(parent, name),
-            Stamp::require(&file)?,
+            ready,
             Some(target),
         );
-        drop(file);
-        self.dirs.work.sync_all()?;
         if self.info.history == History::Full {
             intent.object = Some(self.backup(&source, &stamp)?);
         }
@@ -463,6 +467,41 @@ impl Catalog {
             new_version: false,
         });
         intent.commit(self)
+    }
+
+    fn private_copy(&self, source: &File, stamp: &Stamp, dir: &File) -> Result<(String, Stamp)> {
+        self.require_free(stamp.size)?;
+        let key = self.allocate("work")?;
+        let file = paths::exclusive(&self.dirs.work, &key)?;
+        paths::copy_exact(source, &file, stamp.size)?;
+        file.set_modified(source.metadata()?.modified()?)?;
+        super::attributes::inherit(&self.info, &file, dir, Some(source))?;
+        if Stamp::require(source)? != *stamp {
+            return Err(Fault::Conflict);
+        }
+        let ready = Stamp::require(&file)?;
+        drop(file);
+        self.dirs.work.sync_all()?;
+        Ok((key, ready))
+    }
+
+    // An interruption may leave another UID's incumbent parked in
+    // private storage. Do not abandon its public path on a denied link.
+    pub(super) fn copy_back(
+        &self,
+        private: &File,
+        retired: &str,
+        stamp: &Stamp,
+        dir: &File,
+        name: &str,
+    ) -> Result<()> {
+        paths::absent(dir, name)?;
+        let source = paths::regular(private, retired, stamp)?;
+        let (key, ready) = self.private_copy(&source, stamp, dir)?;
+        paths::move_exclusive(&self.dirs.work, &key, dir, name, &ready)?;
+        self.dirs.work.sync_all()?;
+        dir.sync_all()?;
+        Ok(())
     }
 
     fn protect_trash(&self, item: &Item, key: &str, new_size: u64) -> Result<ProtectedTrash> {

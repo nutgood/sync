@@ -24,6 +24,7 @@ pub(super) struct Catalog {
     pub info: Arc<Mapping>,
     pub clock: Arc<dyn Clock>,
     pub ticket: std::cell::Cell<Option<super::receipts::Ticket>>,
+    link_uid: std::cell::OnceCell<Option<u32>>,
     _index_lock: File,
 }
 
@@ -251,8 +252,25 @@ impl Catalog {
             dirs,
             clock,
             ticket: std::cell::Cell::new(None),
+            link_uid: std::cell::OnceCell::new(),
             _index_lock: guard,
         })
+    }
+
+    // Probe once per attachment, on the first operation requiring it.
+    // Opening a full volume for recovery or cleanup must not need a new inode.
+    pub(super) fn link_uid(&self) -> Result<Option<u32>> {
+        if let Some(uid) = self.link_uid.get() {
+            return Ok(*uid);
+        }
+        let source = self.allocate("work")?;
+        let target = self.allocate("work")?;
+        let uid = paths::probe_move(&self.dirs.work, &source, &target)?;
+        self.db.execute(
+            "DELETE FROM reclaim WHERE kind='work' AND key IN (?,?)",
+            [source, target],
+        )?;
+        Ok(*self.link_uid.get_or_init(|| uid))
     }
 
     pub fn atomic<T>(&self, mutate: impl FnOnce() -> Result<T>) -> Result<T> {

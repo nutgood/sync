@@ -146,7 +146,14 @@ impl Intent {
     }
 
     fn abandon(&self, db: &Catalog) -> Result<Option<Entry>> {
+        self.abandon_with(db, None)
+    }
+    fn abandon_with(&self, db: &Catalog, parked: Option<(&str, &Stamp)>) -> Result<Option<Entry>> {
         db.atomic(|| {
+            if let Some((key, actual)) = parked {
+                let target = self.old.ok_or(Fault::State("missing replacement target"))?;
+                db.watch_displaced(key, &db.item(target.node)?.entry, Some(actual), false)?;
+            }
             if let Some(key) = &self.object {
                 db.discard("object", key)?;
             }
@@ -165,7 +172,7 @@ impl Intent {
             Err(Fault::Missing | Fault::Conflict) => self.salvage(db),
             // A denied operation on a public name cannot be retried by
             // holding the whole library's journal open indefinitely.
-            Err(e) if e.permission() => self.salvage(db),
+            Err(e) if e.permission() || e.cannot_link() => self.salvage(db),
             other => other,
         }
     }
@@ -224,7 +231,21 @@ impl Intent {
                     // The new file was published, then renamed or replaced.
                     return Err(Fault::Conflict);
                 }
-                paths::move_exclusive(&db.dirs.work, retired, &b, dst, &old)?;
+                match paths::move_exclusive(&db.dirs.work, retired, &b, dst, &old) {
+                    Ok(()) => {}
+                    Err(e) if old.kind == Kind::File && e.cannot_link() => {
+                        // Keep any copies racing the rollback. If republishing
+                        // is impossible (quota, ownership, unsupported link)
+                        // salvage still records the private bytes for recovery.
+                        match db.copy_back(&db.dirs.work, retired, &old, &b, dst) {
+                            Ok(()) => return self.abandon_with(db, Some((retired, &old))),
+                            Err(Fault::Db(e)) => return Err(Fault::Db(e)),
+                            Err(_) => return Err(Fault::Conflict),
+                        }
+                    }
+                    Err(Fault::Io(_) | Fault::Full) => return Err(Fault::Conflict),
+                    Err(e) => return Err(e),
+                }
                 db.dirs.work.sync_all()?;
                 b.sync_all()?;
             } else if paths::private_exists(&db.dirs.work, retired)? {

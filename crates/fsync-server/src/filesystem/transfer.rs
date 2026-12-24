@@ -164,7 +164,13 @@ impl Copies {
                     copies.ready.incoming = Some((stamp, object));
                 }
             }
-            Action::Delete { target } if full => copies.protect(db, *target)?,
+            Action::Delete { target } if full => {
+                let (item, dir) = db.live(*target)?;
+                if item.entry.kind == Kind::File {
+                    db.require_restorable(&item, &dir)?;
+                }
+                copies.protect(db, *target)?;
+            }
             Action::Restore {
                 target,
                 version,

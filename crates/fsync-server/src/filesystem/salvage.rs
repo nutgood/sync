@@ -46,15 +46,30 @@ impl Intent {
             let item = old
                 .as_ref()
                 .ok_or(Fault::State("missing deletion target"))?;
-            let result = db
-                .directory(item.entry.parent)
-                .and_then(|dir| paths::put_back(&db.dirs.trash, key, &dir, &item.entry.name));
+            let result = db.directory(item.entry.parent).and_then(|dir| {
+                let name = &item.entry.name;
+                let restored = paths::put_back(&db.dirs.trash, key, &dir, name);
+                if let Err(e) = &restored
+                    && e.cannot_link()
+                    && let Some(stamp) = destination.as_ref()
+                    && stamp.kind == Kind::File
+                {
+                    // An external replacement owned by a different user
+                    // raced the delete. Keep its inode in Trash as well,
+                    // in case another writer still has it open.
+                    if let Err(Fault::Db(e)) = db.copy_back(&db.dirs.trash, key, stamp, &dir, name)
+                    {
+                        return Err(Fault::Db(e));
+                    }
+                }
+                restored
+            });
             match result {
                 Ok(()) => {}
                 Err(Fault::Conflict | Fault::Missing | Fault::Bad(_) | Fault::Full) => {
                     rescued = true
                 }
-                Err(e) if e.permission() => rescued = true,
+                Err(e) if e.permission() || e.cannot_link() => rescued = true,
                 Err(e) => return Err(e),
             }
         }
@@ -267,9 +282,20 @@ impl Catalog {
         self.atomic(|| {
             if let Some(object) = backup {
                 self.save_recovery(row.parent, &row.name, &stamp, &object)?;
+                // A changed inode (or a displaced file of uncertain origin)
+                // may still have a live writer. Observe a whole quiet
+                // interval before releasing it, even after a parent purge.
+                let saved = serde_json::to_string(&stamp)
+                    .map_err(|_| Fault::State("invalid displaced metadata"))?;
+                let due = self.clock.now_ms().saturating_add(GRACE_MS);
+                self.db.execute(
+                    "UPDATE displaced SET stamp=?1,due=?2,retry=?2 WHERE key=?3",
+                    params![saved, due, row.key],
+                )?;
+            } else {
+                self.db
+                    .execute("DELETE FROM displaced WHERE key=?", [&row.key])?;
             }
-            self.db
-                .execute("DELETE FROM displaced WHERE key=?", [&row.key])?;
             Ok(())
         })
     }

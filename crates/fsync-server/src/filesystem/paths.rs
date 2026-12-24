@@ -682,3 +682,44 @@ pub(super) fn put_back(private: &File, key: &str, dir: &File, original: &str) ->
     private.sync_all()?;
     Ok(())
 }
+
+/// Verify a no-clobber publication route on the actual mounted volume.
+/// This uses only fresh, journaled names under the private work directory.
+pub(super) fn probe_move(work: &File, source: &str, target: &str) -> Result<Option<u32>> {
+    let file = exclusive(work, source)?;
+    let stamp = Stamp::require(&file)?;
+    let uid = file.metadata()?.uid();
+    drop(file);
+    let link_uid = match fs::renameat_with(work, source, work, target, fs::RenameFlags::NOREPLACE) {
+        Ok(()) => None,
+        Err(e) if unsupported(e) => {
+            portable_move(work, source, work, target, &stamp)?;
+            Some(uid)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    unlink(work, target)?;
+    work.sync_all()?;
+    Ok(link_uid)
+}
+
+pub(super) fn may_link(parent: &File, name: &str, uid: u32) -> Result<bool> {
+    let file = within(parent, name, OFlags::PATH)?;
+    let md = file.metadata()?;
+    if md.uid() == uid {
+        return Ok(true);
+    }
+    if md.mode() & 0o6000 != 0 {
+        return Ok(false);
+    }
+    match fs::accessat(
+        parent,
+        name,
+        fs::Access::READ_OK | fs::Access::WRITE_OK,
+        AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(()) => Ok(true),
+        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
