@@ -59,7 +59,11 @@ impl Intent {
             }
         }
         let retired = if let Some((_, key)) = &self.replace {
-            inspect(&Place::Work(key.clone()))?.map(|_| key)
+            if paths::private_exists(&db.dirs.work, key)? {
+                Some((key, inspect(&Place::Work(key.clone()))?))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -88,11 +92,11 @@ impl Intent {
                     // A displaced file must no longer be usable as an
                     // unfinished upload. Preserve it independently of the
                     // prepared history copy of the published bytes.
-                    if let Some(key) = retired {
+                    if let Some((key, aside)) = retired {
                         let prior = old
                             .as_ref()
                             .ok_or(Fault::State("missing displaced target"))?;
-                        db.watch_displaced(key, &prior.entry, None, false)?;
+                        db.track_displaced(key, &prior.entry, aside.as_ref())?;
                     }
                     if !staged {
                         if let Some(key) = &self.object {
@@ -103,11 +107,11 @@ impl Intent {
                         }
                         match &self.source {
                             Place::Work(key) => {
-                                if source.is_some() {
+                                if paths::private_exists(&db.dirs.work, key)? {
                                     let prior = old
                                         .as_ref()
                                         .ok_or(Fault::State("missing displaced target"))?;
-                                    db.watch_displaced(key, &prior.entry, None, false)?;
+                                    db.track_displaced(key, &prior.entry, source.as_ref())?;
                                 }
                                 db.discard("work", key)?;
                             }
@@ -179,6 +183,14 @@ impl Catalog {
             ],
         )?;
         self.discard(if trash { "trash" } else { "work" }, key)
+    }
+
+    fn track_displaced(&self, key: &str, prior: &Entry, stamp: Option<&Stamp>) -> Result<()> {
+        if stamp.is_some_and(|s| s.kind == Kind::File) {
+            self.watch_displaced(key, prior, None, false)
+        } else {
+            self.quarantine(prior, "work", key)
+        }
     }
 
     /// An external save won the race and its old pathname is already occupied.

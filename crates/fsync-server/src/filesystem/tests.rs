@@ -1728,3 +1728,80 @@ fn delete_racing_an_external_save_restores_or_tracks_the_real_entry() {
         }
     }
 }
+
+#[test]
+fn replace_racing_an_unsupported_entry_preserves_it_and_the_outside_target() {
+    use super::journal::{Intent, Place};
+    for portable in [false, true] {
+        for collision in [false, true] {
+            let (t, cfg) = setup();
+            let d = t.path();
+            let clock = ManualClock::new(100);
+            let db = open(d, &cfg, clock.clone()).unwrap();
+            let path = d.join("photos/item");
+            let outside = d.join("outside");
+            fs::write(&outside, "outside").unwrap();
+            fs::write(&path, "first").unwrap();
+            db.scan(0).unwrap();
+            db.capture_small(0).unwrap();
+            let item = db.named(0, "item").unwrap().unwrap();
+            let key = start(&db, "item", 4, Some(&item.entry));
+            db.part(&[1; 48], key.clone(), 0, b"next").unwrap();
+            let mut op = Intent::new(
+                Place::Work(key.clone()),
+                Place::Live(0, "item".into()),
+                paths::current(&db.dirs.work, &key).unwrap().unwrap(),
+                Some(item.entry.target()),
+            );
+            op.replacing(item.stamp).unwrap();
+            op.upload = Some(key.clone());
+            op.prepare(&db).unwrap();
+            fs::remove_file(&path).unwrap();
+            symlink(&outside, &path).unwrap();
+            let hidden = if portable {
+                let retired = op.replace.as_ref().unwrap().1.clone();
+                paths::park(&db.dirs.root, "item", &db.dirs.work, &retired).unwrap();
+                retired
+            } else {
+                if !paths::exchange(&db.dirs.work, &key, &db.dirs.root, "item").unwrap() {
+                    continue;
+                }
+                key.clone()
+            };
+            if collision {
+                let new = d.join("new");
+                fs::write(&new, "third").unwrap();
+                fs::rename(&new, &path).unwrap();
+            }
+            drop(db);
+            let db = open(d, &cfg, clock).unwrap();
+            db.recover().unwrap();
+            db.clean(256).unwrap();
+            db.scan(0).unwrap();
+            if collision {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "third");
+                assert!(
+                    db.db
+                        .query_row(
+                            "SELECT kind='work' FROM quarantine WHERE key=?",
+                            [&hidden],
+                            |r| r.get::<_, bool>(0)
+                        )
+                        .unwrap()
+                );
+                assert_eq!(
+                    fs::read_link(d.join("state/work").join(&hidden)).unwrap(),
+                    outside
+                );
+            } else {
+                assert_eq!(fs::read_link(&path).unwrap(), outside);
+                assert_eq!(
+                    fs::read_to_string(d.join("state/work").join(&key)).unwrap(),
+                    "next"
+                );
+            }
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+            db.mkdir(0, "ok".into()).unwrap();
+        }
+    }
+}

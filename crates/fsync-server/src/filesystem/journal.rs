@@ -177,14 +177,17 @@ impl Intent {
             let parked = at(&db.dirs.work, retired)?;
             if swapped {
                 let (old, key) = if let Some(file) = parked {
-                    (file, retired.as_str())
+                    (Some(file), retired.as_str())
                 } else {
-                    (at(&a, src)?.ok_or(Fault::Conflict)?, src)
+                    (at(&a, src)?, src)
                 };
-                if !old.same_after_rename(prior) {
+                // Even a symlink or special entry may have been exchanged
+                // with the upload after our last check. Never open it.
+                if !old.as_ref().is_some_and(|old| old.same_after_rename(prior)) {
                     // A concurrent writer changed the incumbent during the
                     // exchange. Put those bytes back, retaining the upload.
                     if key == src
+                        && paths::private_exists(&a, src)?
                         && observed
                             .as_ref()
                             .is_some_and(|s| self.stamp.same_after_rename(s))
@@ -197,7 +200,7 @@ impl Intent {
                     }
                     return Err(Fault::Conflict);
                 }
-                drop_old = Some((key, old));
+                drop_old = Some((key, old.ok_or(Fault::Conflict)?));
             } else if let Some(old) = parked {
                 // Revert a half-finished two-step replace on network storage.
                 // If someone has already used the name, retain the displaced
@@ -209,6 +212,10 @@ impl Intent {
                 paths::move_exclusive(&db.dirs.work, retired, &b, dst, &old)?;
                 db.dirs.work.sync_all()?;
                 b.sync_all()?;
+            } else if paths::private_exists(&db.dirs.work, retired)? {
+                // A portable replace parked an unsupported entry. Undo the
+                // move without replacing anything an external writer added.
+                paths::put_back(&db.dirs.work, retired, &b, dst)?;
             } else if let Some(old) = at(&a, src)?
                 && old.identity != self.stamp.identity
             {
