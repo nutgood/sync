@@ -2,6 +2,7 @@
 // annotations, scripting, form controls, HTML or URL-based navigation.
 import { getDocument, GlobalWorkerOptions, PDFDataRangeTransport, type PDFDocumentProxy } from "pdfjs-dist";
 import worker from "pdfjs-dist/build/pdf.worker.min.mjs?worker&url";
+import { previewRange } from "../preview-range";
 
 GlobalWorkerOptions.workerSrc=worker;
 const pixels=6_000_000;
@@ -34,8 +35,7 @@ class Ranges extends PDFDataRangeTransport {
     for(let offset=begin;offset<end;){
       signal.throwIfAborted();
       const limit=Math.min(offset+4*1024*1024,end);
-      const piece=await this.source.read(offset,limit,signal);
-      if(piece.size!==limit-offset) throw Error("Incomplete PDF range");
+      const piece=await previewRange(()=>this.source.read(offset,limit,signal),limit-offset,signal);
       bytes.set(new Uint8Array(await piece.arrayBuffer()),offset-begin);
       offset=limit;
     }
@@ -45,7 +45,8 @@ class Ranges extends PDFDataRangeTransport {
 
 export async function openPdf(source:Blob|RangeSource) {
   const file=source instanceof Blob?undefined:source;
-  const first=source instanceof Blob?source:await source.read(0,Math.min(chunk,source.size),source.signal);
+  const first=source instanceof Blob?source:await previewRange(
+    ()=>source.read(0,Math.min(chunk,source.size),source.signal),Math.min(chunk,source.size),source.signal);
   const bytes=new Uint8Array(await first.arrayBuffer());
   file?.signal.throwIfAborted();
   if(file && bytes.length!==Math.min(chunk,file.size)) throw Error("The PDF changed. Reopen it to continue.");

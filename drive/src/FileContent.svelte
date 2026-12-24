@@ -24,9 +24,11 @@
     <img alt={file.name} src={data.url}/>
   {:else if data.url && type === "video"}
     <!-- svelte-ignore a11y_media_has_caption (user-provided media may have embedded captions) -->
-    <video src={data.url} aria-label={file.name} crossorigin="anonymous" controls playsinline preload="metadata" onerror={()=>failed=data.url}></video>
+    <video src={data.url} aria-label={file.name} crossorigin="anonymous" controls playsinline
+      preload={data.url.startsWith("blob:")?"auto":"metadata"} onerror={()=>failed=data.url}></video>
   {:else if data.url && type === "audio"}
-    <audio src={data.url} aria-label={file.name} crossorigin="anonymous" controls preload="metadata" onerror={()=>failed=data.url}></audio>
+    <audio src={data.url} aria-label={file.name} crossorigin="anonymous" controls
+      preload={data.url.startsWith("blob:")?"auto":"metadata"} onerror={()=>failed=data.url}></audio>
   {:else if data.text && type === "sheet"}
     <CsvPreview name={file.name} text={data.text.body} delimiter={separator(file)}/>
   {:else if data.text}

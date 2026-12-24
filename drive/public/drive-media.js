@@ -4,6 +4,12 @@
 "use strict";
 self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
+// A hard refresh can bypass an already active worker. Activation will
+// not fire a second time, so let that same-origin page ask to rejoin.
+self.addEventListener("message", event => {
+  if (event.origin === self.location.origin && event.source?.type === "window" &&
+      event.data?.driveMediaClaim === true) event.waitUntil(self.clients.claim());
+});
 
 const prefix = "/.drive-media/";
 const headers = {

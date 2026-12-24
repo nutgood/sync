@@ -3,11 +3,65 @@ import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, register, test } from "./fixtures";
-import { button, createLink, field, open } from "./actions";
+import { button, createLink, field, open, sync } from "./actions";
 import { split } from "./split";
 import { observe, type Span } from "./preview-reads";
 
-async function play(page: Page, size: number) {
+async function startVideo(page:Page) {
+  const video=page.locator("video");
+  await expect(video).toBeVisible();
+  await video.evaluate((element:HTMLVideoElement)=>{element.muted=true;return element.play();});
+  await expect.poll(()=>video.evaluate((element:HTMLVideoElement)=>element.currentTime)).toBeGreaterThan(.05);
+  await video.evaluate((element:HTMLVideoElement)=>element.pause());
+}
+
+test("small media stays playable in browsers without service workers", async ({drive,page},info)=>{
+  test.skip(spawnSync("ffmpeg",["-version"]).status!==0,"Requires ffmpeg");
+  await observe(page);
+  await page.addInitScript(()=>Object.defineProperty(navigator,"serviceWorker",{value:undefined}));
+  const path=info.outputPath("motion.webm");
+  execFileSync("ffmpeg",["-v","error","-f","lavfi","-i","testsrc2=duration=2:size=320x240:rate=15",
+    "-an","-c:v","libvpx","-deadline","realtime","-y",path]);
+  await register(page,drive.setup);
+  await field(page,"Select files to upload").setInputFiles(path);
+  await open(page,basename(path)).click();
+  await expect(page.locator("video")).toHaveAttribute("src",/^blob:/);
+  await startVideo(page);
+  expect(await page.evaluate(()=>window.requestedRanges)).toEqual([[0,statSync(path).size]]);
+  await button(page,"Close").click();
+  await expect(page.locator("video")).toHaveCount(0);
+});
+
+test("MOV and Matroska use native tracks and streaming survives a hard reload",async({drive,page,browserName},info)=>{
+  test.skip(browserName!=="chromium","Chromium supports a hard reload through CDP");
+  test.skip(!spawnSync("ffmpeg",["-v","error","-encoders"],{encoding:"utf8"}).stdout?.includes(" libx264 "),"Requires ffmpeg with libx264");
+  const files=[info.outputPath("coast.mov"),info.outputPath("bay.mkv")];
+  for(const path of files) {
+    execFileSync("ffmpeg",["-v","error","-f","lavfi","-i","testsrc2=duration=2:size=320x240:rate=15",
+      "-an","-c:v",path.endsWith(".mov")?"libx264":"libvpx","-threads","2","-y",path]);
+  }
+  await observe(page);
+  await register(page,drive.setup);
+  await field(page,"Select files to upload").setInputFiles(files);
+  await expect(open(page,"coast.mov")).toBeVisible();
+  await expect(open(page,"bay.mkv")).toBeVisible();
+  await sync(page);
+  const hints=await page.evaluate(()=>["video/quicktime","video/x-matroska"].map(t=>document.createElement("video").canPlayType(t)));
+  console.log("MOV and Matroska type hints",JSON.stringify(hints));
+  for(const name of ["coast.mov","bay.mkv","coast.mov"]){
+    if(name==="bay.mkv"){
+      const dev=await page.context().newCDPSession(page);
+      await Promise.all([page.waitForEvent("load"),dev.send("Page.reload",{ignoreCache:true})]);
+      await dev.detach();
+    }
+    await open(page,name).click();
+    await expect(page.locator("video")).toHaveAttribute("src",/^\/\.drive-media\//);
+    await startVideo(page);
+    await button(page,"Close").click();
+  }
+});
+
+async function play(page: Page, size: number, pause=0) {
   const video = page.locator("video");
   await expect(video).toBeVisible();
   await expect(video).toHaveAttribute("src", /^\/\.drive-media\/[a-f0-9]{32}$/);
@@ -19,6 +73,12 @@ async function play(page: Page, size: number) {
   expect(first).not.toContain(null);
   const total = (spans: (Span|null)[]) => spans.reduce((sum,r) => sum + (r ? r[1]-r[0] : size),0);
   expect(total(first)).toBeLessThan(size / 2);
+  if(pause>0){
+    // Optional long-running coverage for engines that retire idle workers.
+    await video.evaluate((v:HTMLVideoElement)=>v.pause());
+    await page.waitForTimeout(pause);
+    await video.evaluate((v:HTMLVideoElement)=>{void v.play();});
+  }
   const seconds = await video.evaluate((v: HTMLVideoElement) => {
     v.currentTime = v.duration * .85;
     return v.duration * .85;
@@ -35,7 +95,8 @@ async function play(page: Page, size: number) {
 }
 
 test("play and seek a large encrypted file in Drive and a fresh view-only link", async ({drive,page,browser}, info) => {
-  test.setTimeout(240000);
+  const pause=Number(process.env.DRIVE_TEST_MEDIA_PAUSE_MS??0);
+  test.setTimeout(240000+pause);
   let path = process.env.DRIVE_TEST_WEBM;
   if (!path) {
     test.skip(spawnSync("ffmpeg",["-version"]).status !== 0,"Requires ffmpeg or a large seekable DRIVE_TEST_WEBM fixture");
@@ -54,7 +115,7 @@ test("play and seek a large encrypted file in Drive and a fresh view-only link",
   await expect(open(page,name)).toBeVisible({timeout:90000});
   await expect(page.locator(".transfer")).toHaveCount(0,{timeout:90000});
   await open(page,name).click();
-  await play(page,size);
+  await play(page,size,pause);
   await button(page,"Close").click();
   const link = await createLink(page,name);
   const guest = await browser.newPage();

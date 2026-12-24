@@ -2,6 +2,61 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import { expect, register, test } from "./fixtures";
 import { button, field, open, screenshot } from "./actions";
 import { observe } from "./preview-reads";
+import { previewRange } from "../src/preview-range";
+
+test("a failed preview range retries the same bytes and respects cancellation",async()=>{
+  const controller=new AbortController();
+  let requests=0;
+  const read=async()=>{
+    requests++;
+    if(requests===1) throw Error("Interrupted");
+    return new Blob([requests===2?"a":"abc"]);
+  };
+  expect(await (await previewRange(read,3,controller.signal)).text()).toBe("abc");
+  expect(requests).toBe(3);
+  const waiting=previewRange(read,4,controller.signal);
+  await Promise.resolve();
+  controller.abort(new Error("closed"));
+  await expect(waiting).rejects.toThrow("closed");
+  expect(requests).toBe(4);
+});
+
+test("a short tail read recovers inside the open PDF",async({drive,page},info)=>{
+  const name="Storm journal.pdf";
+  const path=info.outputPath(name);
+  writeDocument(path);
+  await page.addInitScript(()=>{
+    let tailRead=false;
+    window.requestedRanges=[];
+    for(const proto of [Worker.prototype,MessagePort.prototype]){
+      proto.postMessage=new Proxy(proto.postMessage,{
+        apply(send,receiver,args){
+          const [message]=args, range=message?.request?.range;
+          if(message?.request?.op==="read" && message.preview==="previews" && range?.[0]>64*1024*1024){
+            window.requestedRanges.push([...range] as [number,number]);
+            if(!tailRead){
+              tailRead=true;
+              args[0]={...message,request:{...message.request,range:[range[0],range[0]+1]}};
+            }
+          }
+          return Reflect.apply(send,receiver,args);
+        }
+      });
+    }
+  });
+  await register(page,drive.setup);
+  await field(page,"Select files to upload").setInputFiles(path);
+  await open(page,name).click();
+  await expect(page.locator('canvas[aria-label="Page 1"]')).toBeVisible();
+  const reads=await page.evaluate(()=>window.requestedRanges);
+  expect(reads.length).toBeGreaterThan(1);
+  expect(reads[1]).toEqual(reads[0]);
+  await field(page,"Go to page").fill("2");
+  await field(page,"Go to page").press("Enter");
+  await expect(page.locator('canvas[aria-label="Page 2"]')).toBeVisible();
+  await button(page,"Show selectable text").click();
+  await expect(page.getByRole("article")).toContainText("Recording observations");
+});
 
 // A valid PDF with a large unreferenced object between two groups of pages.
 // Reading its cross-reference table or jumping to the last page should
