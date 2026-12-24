@@ -190,15 +190,25 @@ case "${1:-}" in
         build_sdk
         exit 0
         ;;
-    test-sdk)
+    test-sdk|bench-sdk)
+        command=$1
         shift
         check_rust
+        if [[ $command == bench-sdk ]]; then
+            [[ $# == 0 ]] || die 'Usage: drive.sh bench-sdk'
+            ensure_wasm wasm-bindgen
+            ./crates/fsync-web/build.sh --drive
+        fi
         cargo build --locked --release -p drive -p drive-web
         build_example
         cd drive
         export DRIVE_BIN="$server"
         npm run build:admin
         ensure_browser
+        if [[ $command == bench-sdk ]]; then
+            npm run build:drive
+            exec bash tests/benchmark/run.sh
+        fi
         exec npm test -- --workers=1 tests/sdk.spec.ts tests/sdk-bench.spec.ts tests/sdk-data-bench.spec.ts "$@"
         ;;
     test-helm)

@@ -324,6 +324,40 @@ to compare a standalone browser app with Drive.
 
 ### Measure the browser client
 
+See the [recorded comparisons](benchmarks/README.md#sync-clients) for
+individual trials, storage backends and the offline report. From the
+repository root, run a paired benchmark with disposable local storage.
+
+```sh
+./drive.sh bench-sdk
+```
+
+This builds both apps and the same API and web server for both. The default
+is five trials with 1, 10 and 100 MB files and a selection of 24 small files
+on a simulated gigabit link. Each trial uses the same inputs for both apps.
+They alternate which runs first. Run on a quiet machine for repeatable times.
+The launcher prints a fresh results directory under the Cargo target directory.
+It keeps the two JSON Lines files and `comparison.txt` and removes the generated
+inputs. The command returns a nonzero status on any failed transfer, mismatched
+trial or median above the 10% slowdown limit.
+
+To change the link profiles, sizes and repetitions, set the benchmark
+variables before running the command. For example, include a 1 GB file
+on a local connection and a 150 ms round trip.
+
+```sh
+DRIVE_BENCH_NETWORKS=local,remote DRIVE_BENCH_MB=1,10,100,1000 \
+  DRIVE_BENCH_REPEAT=3 ./drive.sh bench-sdk
+```
+
+For the bandwidth drop test use `DRIVE_BENCH_SLOWDOWN=1 ./drive.sh bench-sdk`.
+This defaults to fiber, 200 MB and single files only.
+
+### Run each client separately
+
+To use a separate storage installation per client or reuse existing test
+inputs, run both clients with the same input directory.
+
 ```sh
 out=$(mktemp -d)
 export DRIVE_BENCH_FILES="$out/input"
@@ -370,6 +404,19 @@ to its own destination. Drive saves a ZIP, which the test unpacks to
 check every file. Use medians of matching trials and keep the link,
 browser, storage profile and deployment constant.
 
+The `limited` and `narrow` profiles cap uploads at 2 Mbps and downloads
+at 3 Mbps respectively. Allow about 80 minutes on `limited` or 50 minutes
+on `narrow` per client and trial for a 1 GB round trip. The test timeout
+increases with the file size and accounts for both directions.
+
+Both clients can also change the link during a download. Set
+`DRIVE_BENCH_SLOWDOWN=1`, `DRIVE_BENCH_NETWORKS=fiber`,
+`DRIVE_BENCH_MB=200` and `DRIVE_SELECTION_BENCH=0` for both commands.
+After 70 MB the relay switches the existing connections to `narrow`
+for 100 seconds, then restores `fiber`. Each result includes the actual
+byte offsets at the two transitions. A download that finishes before
+the second transition fails this test.
+
 For a PostgreSQL comparison, use a fresh disposable database for each
 app and each browser pair. Set `DRIVE_BENCH_DATABASE_FILE` to the absolute
 path of the private connection URL file. Choose one network and one of
@@ -379,3 +426,25 @@ increment `DRIVE_BENCH_FIRST` to select the next input. Both apps support
 `DRIVE_BENCH_DATA_ROOT` for external file storage or `DRIVE_BENCH_S3=1`
 with a dedicated [test bucket and prefix](../scale.md). Each result
 records the storage backend. Keep the input directory across comparisons.
+
+### Measure an attachment in an application database
+
+The [attachment test](../../drive/tests/sdk-data-bench.spec.ts) stores
+the same content in two ways. One SQL transaction stores up to 2 MB in
+each row. The alternative stores an immutable blob and commits its ID
+in SQL. Use this comparison to choose how much of a large attachment
+to include in database refreshes.
+
+```sh
+out=$(mktemp -d)
+DRIVE_SDK_DATA_BENCH=1 DRIVE_BENCH_FILES="$out/input" \
+  DRIVE_BENCH_NETWORKS=local,fiber,remote DRIVE_BENCH_MB=1,10,24 \
+  DRIVE_BENCH_REPEAT=3 DRIVE_BENCH_REPORT="$out/attachments.jsonl" \
+  ./drive.sh test-sdk --grep 'SDK (rows|blob) attachment'
+```
+
+The fixture uses a fresh database and two fresh profiles per trial.
+`localMs` measures the durable save, `flushedMs` also includes the
+sender's flush, and `savedMs` runs through the receiver's refresh and
+file save. These intervals overlap. The test checks the saved bytes
+after timing. Use the default build with SQLite enabled.
