@@ -4,6 +4,7 @@
   import type { Item } from "./types";
   import FileIcon from "./ui/FileIcon.svelte";
   import CsvPreview from "./CsvPreview.svelte";
+  import { separator } from "./csv";
   import Spinner from "./ui/Spinner.svelte";
 
   let {file,data}: {file:Item; data:Content} = $props();
@@ -27,7 +28,7 @@
   {:else if data.url && type === "audio"}
     <audio src={data.url} aria-label={file.name} crossorigin="anonymous" controls preload="metadata" onerror={()=>failed=data.url}></audio>
   {:else if data.text && type === "sheet"}
-    <CsvPreview name={file.name} text={data.text.body}/>
+    <CsvPreview name={file.name} text={data.text.body} delimiter={separator(file)}/>
   {:else if data.text}
     <pre>{data.text.body}</pre>
   {:else}

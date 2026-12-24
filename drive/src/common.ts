@@ -47,7 +47,7 @@ export function fileType(item: Pick<Entry, "kind" | "media" | "name">) {
   if (type === "application/pdf" || /\.pdf$/i.test(item.name)) return "pdf";
   if (/\.(docx?|odt)$/i.test(item.name)) return "word";
   if (/\.(pptx?|odp)$/i.test(item.name)) return "slides";
-  if (type === "text/csv" || /\.(csv|xlsx?|numbers|ods)$/i.test(item.name)) return "sheet";
+  if (type === "text/csv" || type==="text/tab-separated-values" || /\.(csv|tsv|xlsx?|numbers|ods)$/i.test(item.name)) return "sheet";
   if (/\.(zip|tar|gz|bz2|7z|rar|xz)$/i.test(item.name)) return "archive";
   if (/\.(json|html?|xml|svg|css|tsx?|jsx?|rs|py|sh|toml|ya?ml|go|c|cpp|java)$/i.test(item.name)) return "code";
   if (type.startsWith("text/") || /\.(log|md|txt|rtf)$/i.test(item.name)) return "text";

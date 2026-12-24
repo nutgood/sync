@@ -173,6 +173,8 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 }
 
 .editor { width:min(700px,calc(100vw - 28px)) }
+.editor.wide-editor { width:min(1080px,calc(100vw - 28px)) }
+.editor .mode { display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:space-between; color:var(--muted); font-size:13px }
 .editor-text { font:14px/1.6 ui-monospace,monospace; min-height:120px; max-height:43dvh; tab-size:4 }
 .preview { width:min(950px,calc(100vw - 36px)); max-height:95dvh }
 .preview-stage { min-height:240px; max-height:66dvh; display:flex; align-items:center; justify-content:center; background:#f1f4fa; border-radius:13px; overflow:hidden }

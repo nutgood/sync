@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { trackDraft } from "./draft";
+  import { fileType } from "./common";
+  import { parseSheet, separator } from "./csv";
+  import CsvEditor from "./CsvEditor.svelte";
   import type { SheetProps } from "./content";
   import { DialogTask } from "./dialogTask.svelte";
   import { safeName, target } from "./model";
@@ -15,6 +18,10 @@
   const original = untrack(() => ({name:file?.name ?? "Untitled.txt",text:initial?.body ?? ""}));
   let name = $state(original.name);
   let text = $state(original.text);
+  const tabular = $derived(file && fileType(file)==="sheet");
+  const sheet = $derived(tabular && file ? parseSheet(text,separator(file)) : null);
+  let raw=$state(false);
+  const inTable=$derived(!!sheet && !sheet.clipped && !raw);
   let copy = $state(false);
   let discarding = $state(false);
   const dirty = $derived(text !== original.text || name !== original.name);
@@ -55,12 +62,24 @@
 </script>
 
 <svelte:window onbeforeunload={e => { if (dirty || task.busy) { e.preventDefault(); e.returnValue = true; } }}/>
-<Modal title={file ? "Edit text" : "New text file"} onClose={dismiss} class="editor" busy={task.busy}>
+<Modal title={inTable?"Edit table":file ? "Edit text" : "New text file"} onClose={dismiss} class={inTable?"editor wide-editor":"editor"} busy={task.busy}>
   <form onsubmit={submit}>
     {#if !file}<p>Save in <strong><bdi>{folder.name}</bdi></strong></p>{/if}
     <label>Name<input data-focus={!file || undefined} required bind:value={name} readonly={!!file && !copy} disabled={task.busy}/></label>
     {#if copy && file && !file.parent}<p>The copy will be saved in My drive.</p>{/if}
-    <label>Contents<textarea data-focus={!!file || undefined} class="editor-text" rows="14" bind:value={text} disabled={task.busy}></textarea></label>
+    {#if tabular}
+      <div class="mode">
+        <span>{inTable?"Cells are stored as text. Formulas don’t run here.":"Edit the original text, including separators."}</span>
+        {#if sheet && !sheet.clipped}
+          <Button class="small" disabled={task.busy} onclick={()=>raw=inTable}>{inTable?"Edit as text":"Edit as table"}</Button>
+        {/if}
+      </div>
+    {/if}
+    {#if inTable && sheet}
+      <CsvEditor {sheet} {text} change={value=>text=value} disabled={task.busy}/>
+    {:else}
+      <label>Contents<textarea data-focus={!!file || undefined} class="editor-text" rows="14" bind:value={text} disabled={task.busy} oninput={()=>raw=true}></textarea></label>
+    {/if}
     {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
     <div class="modal-actions">
       {#if file && !copy}
