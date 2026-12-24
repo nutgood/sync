@@ -214,3 +214,15 @@ This creates new database and administrator credentials. The script refuses a ru
 - If the origin check fails, verify `DRIVE_PUBLIC_URL`, the forwarded Host header and the public port. If storage identity checks fail, stop and restore a matching pair of stores.
 - With `mkpasswd` installed, run `docker build -f Dockerfile.drive -t sync-test:dex .` and `DRIVE_DEMO_IMAGE=sync-test:dex ./drive.sh test-compose tests/compose-dex.smoke.ts` to test operator OIDC with a private Dex instance.
 - Run `./drive.sh test-compose tests/compose-postgres.smoke.ts` to exercise initialization, admin rotation, snapshot safeguards, full restore and a byte-for-byte download using disposable projects.
+
+### Rehearse recovery and replica handoff
+
+From the repository root, use a local Docker engine with Compose and Buildx, Node.js 24, OpenSSL and curl with `--aws-sigv4`. This builds all three runtime images under the `sync-ci/*:local` tags and tests them in isolated projects. The tests create a private TLS object store and bind test ports to loopback. They never need your deployment settings or bucket credentials.
+
+```sh
+docker buildx bake -f deploy/images/docker-bake.hcl --load
+DRIVE_TEST_COMPOSE_TAG=local ./drive.sh test-compose \
+  tests/compose-postgres.smoke.ts tests/compose-cluster.smoke.ts
+```
+
+The cluster test starts one API, scales to three behind HAProxy, uploads from a separate Drive origin and stops the elected maintenance worker. It writes through the two surviving APIs and brings the third back. A fresh browser recovers the account and checks both downloads byte for byte. The test also checks that the file backup helper refuses S3 scratch storage. It removes the disposable projects and keeps the prebuilt images.

@@ -71,6 +71,7 @@ DRIVE_TEST_NATIVE_URL_FILE="$HOME/test-db/native" \
 | Check | What it does |
 | --- | --- |
 | `./drive.sh test-compose` | Replaces containers over loopback HTTP and proxied HTTPS. Tests PostgreSQL 19, operator key rotation and recovery from a paired backup in a fresh project. |
+| [Prebuilt Compose tests](../../deploy/compose/README.md#rehearse-recovery-and-replica-handoff) | Reuse the three runtime images. Exercise split origins, TLS object storage, one to three API replicas, leader replacement and recovery into a fresh browser. |
 | [`deploy/helm/check.sh`](../../deploy/helm/check.sh) | Lints the chart and checks valid and invalid configurations offline. |
 | `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Starts a three-instance PostgreSQL 19 cluster, checks the operator’s live database and TLS readings, replaces the primary, writes again, restores to another release and verifies downloaded bytes. |
 

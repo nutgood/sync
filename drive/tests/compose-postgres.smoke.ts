@@ -18,7 +18,8 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
   const origin="http://127.0.0.1:"+port;
   const source="sync-smoke-"+randomUUID();
   const target=source+"-restore";
-  const image=source+":test";
+  const tag=process.env.DRIVE_TEST_COMPOSE_TAG;
+  const image=tag?"sync-ci/sync-host:"+tag:source+":test";
   function run(project:string,program:string,args:string[],extra:Record<string,string>={}) {
     // Never inherit an existing deployment's Compose configuration or secrets.
     const base=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^(FSYNC_|SYNC_|DRIVE_|COMPOSE_)/.test(key)));
@@ -30,14 +31,15 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
   }
   const compose=(project:string,...args:string[])=>run(project,"docker",["compose","--project-name",project,"-f",resolve(root,"compose.yaml"),...args]);
   const storage=(project:string,operation:string)=>run(project,"sh",["deploy/compose/storage.sh",operation,archive]);
-  const up=(project:string)=>compose(project,"up","-d","--wait","--wait-timeout","150");
+  const up=(project:string)=>compose(project,"up","--no-build","-d","--wait","--wait-timeout","150");
   const key=(project:string)=>compose(project,"exec","-T","drive","cat","/run/sync/admin/token");
   const admin=async (credential:string)=>{
     const response=await request.post(origin+"/admin/api/login",{headers:{Authorization:"Bearer "+credential}});
     return response.status();
   };
   try{
-    compose(source,"build");
+    if(tag) run(source,"docker",["image","inspect",image]);
+    else compose(source,"build");
     up(source);
     const operator=key(source);
     expect(/^[a-f0-9]{64}$/.test(operator)).toBe(true);
@@ -103,7 +105,9 @@ test("PostgreSQL 19, private admin rotation and a paired volume restore",async({
       try { compose(project,"down","--volumes","--remove-orphans"); }
       catch { console.warn("Cleanup failed for test project",project); }
     }
-    try {run(source,"docker",["image","rm",image]);} catch { /* an early build failure may leave no image */ }
+    if(!tag) {
+      try {run(source,"docker",["image","rm",image]);} catch { /* an early build failure may leave no image */ }
+    }
     rmSync(temp,{recursive:true,force:true});
   }
 });
