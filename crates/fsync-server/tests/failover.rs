@@ -152,7 +152,7 @@ impl History {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "use scripts/test-{postgres,foundationdb}-failover.py with disposable storage"]
 async fn promotion_preserves_acknowledged_writes() {
-    timeout(Duration::from_secs(180), drill())
+    timeout(Duration::from_secs(300), drill())
         .await
         .expect("promotion test timed out");
 }
@@ -319,55 +319,6 @@ async fn drill() {
     );
 }
 
-/// Keep credentials and expected bytes only in these clients. The external
-/// controller receives a quiesced database and a matching object prefix.
 #[cfg(feature = "foundationdb")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "use scripts/test-foundationdb-failover.py"]
-async fn restore_foundationdb_and_objects() {
-    let root = PathBuf::from(std::env::var_os("FSYNC_TEST_FAILOVER_DIR").unwrap());
-    let mut opts = options();
-    opts.start_workers = false;
-    let original = H::start_with(opts.clone()).await;
-    let mut users = Vec::new();
-    for _ in 0..4 {
-        let mut user = User::create(&original).await;
-        user.upload(&original, 524_288, 5).await;
-        user.read(&original).await;
-        user.download(&original).await;
-        users.push(user);
-    }
-    original.srv.shutdown().await;
-    std::fs::write(root.join("quiesced"), b"ready").unwrap();
-    timeout(Duration::from_secs(360), async {
-        while !root.join("restored").exists() {
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("restore controller timed out");
-    let cfg = opts.config.as_mut().unwrap();
-    cfg.foundationdb.cluster_file =
-        Some(std::env::var_os("FSYNC_TEST_FDB_RESTORE").unwrap().into());
-    let prefix = &mut cfg.s3.as_mut().unwrap().prefix;
-    *prefix = std::env::var("FSYNC_TEST_S3_RESTORE_PREFIX").unwrap();
-    let reopened = H::start_with(opts.clone()).await;
-    let second = H::start_with(opts).await;
-    for mut user in users {
-        user.read(&reopened).await;
-        user.download(&second).await;
-        user.append(&second).await;
-        user.read(&reopened).await;
-        user.upload(&reopened, 262_144, 2).await;
-        user.download(&second).await;
-    }
-    std::fs::write(
-        root.join("restore.json"),
-        json!({
-            "restored_users":4, "restored_files":4, "new_files":4,
-            "verified_payload_bytes":4 * (524_288 * 5 + 262_144 * 2),
-        })
-        .to_string(),
-    )
-    .unwrap();
-}
+#[path = "failover/foundation.rs"]
+mod foundation;

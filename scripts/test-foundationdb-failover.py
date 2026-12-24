@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -81,13 +82,19 @@ class Cluster:
                     raise RuntimeError("private fdbserver exited")
             try:
                 state = self.status()
-                return state["client"]["database_status"]["available"] and state[
-                    "cluster"
-                ]["data"]["state"]["healthy"]
+                cluster = state["cluster"]
+                data = cluster["data"]["state"]
+                minimum = 3 if len(self.hosts) >= 7 else 1
+                return (
+                    state["client"]["database_status"]["available"]
+                    and data["healthy"]
+                    and data["min_replicas_remaining"] >= minimum
+                    and cluster["recovery_state"]["name"] == "fully_recovered"
+                )
             except (KeyError, ValueError, subprocess.SubprocessError):
                 return False
 
-        wait_for("healthy local cluster", ready, seconds=100)
+        wait_for("healthy local cluster", ready, seconds=180)
 
     def start(self):
         for index, address in enumerate(self.hosts):
@@ -108,10 +115,18 @@ class Cluster:
 
     def lose_log(self):
         candidates = self.status()["cluster"]["processes"].values()
-        address = next(
-            p["address"] for p in candidates if any(r["role"] == "log" for r in p["roles"])
+        # Prefer a non-coordinator, but placement can put all logs on
+        # coordinators. Lose both log and storage files, including the ID.
+        victim = min(
+            (p for p in candidates
+             if {"log", "storage"}.issubset(r["role"] for r in p["roles"])),
+            key=lambda p: p["address"] in self.hosts[:3],
         )
+        address = victim["address"]
         stop(self.processes[address])
+        directory = self.root / str(self.hosts.index(address)) / "data"
+        directory.rename(directory.with_name("lost"))
+        return address, victim["locality"]["processid"]
 
     def crash(self):
         for process in self.processes.values():
@@ -141,13 +156,20 @@ def failover(root, cluster, binary, env, cleanup):
     test = clients(binary, env, "promotion_preserves_acknowledged_writes", cleanup)
     await_client(root, test, "writing", 90)
     start = time.monotonic()
-    cluster.lose_log()
+    address, old_id = cluster.lose_log()
     (root / "lost-one").touch()
     await_client(root, test, "continued", 45)
     survived = round(1000 * (time.monotonic() - start))
     print(f"100 acknowledgements after log loss in {survived} ms", flush=True)
     cluster.start()
     cluster.wait_healthy()
+    details = cluster.status()["cluster"]
+    if not any(
+        p["address"] == address and p["locality"]["processid"] != old_id
+        for p in details["processes"].values()
+    ):
+        raise RuntimeError("failed server was not replaced")
+    fully_replicated = details["data"]["state"]["min_replicas_remaining"]
     (root / "stopping").touch()
     cluster.crash()
     # Force loss of both admission sessions before allowing any new commit.
@@ -157,7 +179,12 @@ def failover(root, cluster, binary, env, cleanup):
     if test.wait(timeout=110):
         raise RuntimeError("signed client checks failed")
     result = json.loads((root / "result.json").read_text())
-    result["hundred_acks_after_log_loss_ms"] = survived
+    result.update(
+        hundred_acks_after_log_loss_ms=survived,
+        replaced_storage=True, replicas_after_repair=fully_replicated,
+    )
+    if any(result["offline_after_log_loss"]) or survived > 30_000:
+        raise RuntimeError("a single storage loss exceeded the recovery budget")
     cluster.wait_healthy()
     return result
 
@@ -199,6 +226,13 @@ def copy_objects(env):
 
 def restore(root, source, binary, env, cleanup):
     destination = Cluster(root / "restore", cleanup, 1)
+    raw = Cluster(root / "import", cleanup, 1)
+    # Exercise regression even with --restore-only. Both clusters are local
+    # throwaways. The source has no connected API during this step.
+    target = int(destination.cli("getversion")) + 2_000_000_000
+    if int(source.cli("getversion")) < target:
+        source.cli(f"advanceversion {target}", timeout=30)
+        source.wait_healthy()
     backup = root / "backup"
     backup.mkdir()
     env = dict(env)
@@ -207,10 +241,30 @@ def restore(root, source, binary, env, cleanup):
         FSYNC_TEST_S3_RESTORE_PREFIX="restored",
         FSYNC_TEST_FDB_PREFIX=secrets.token_hex(8),
         FSYNC_TEST_FDB_RESTORE=str(destination.file),
+        FSYNC_TEST_FDB_IMPORT=str(raw.file),
+        FSYNC_TEST_RESTART_ADDR=local_addresses(1)[0],
+        TMPDIR=str(root),
     )
-    print("Quiescing new accounts before paired backup", flush=True)
-    test = clients(binary, env, "restore_foundationdb_and_objects", cleanup)
-    await_client(root, test, "quiesced", 75)
+    print("Starting independent API processes for paired backup", flush=True)
+    peer = clients(binary, env, "foundation::source_replica", cleanup)
+    await_client(root, peer, "peer-ready", 45)
+    test = clients(binary, env, "foundation::restore_foundationdb_and_objects", cleanup)
+    await_client(root, test, "pause-peer", 60)
+    peer.send_signal(signal.SIGSTOP)
+    started = time.monotonic()
+    await_client(root, test, "survived", 40)
+    takeover_ms = round(1000 * (time.monotonic() - started))
+    (root / "resume").touch()
+    peer.send_signal(signal.SIGCONT)
+    await_client(root, peer, "peer-back", 60)
+    await_client(root, peer, "quiesced", 90)
+    # The peer is now the only admitted leader. Skip graceful shutdown.
+    stop(peer)
+    quiesced = int(source.cli("getversion"))
+    (root / "crashed").touch()
+    await_client(root, test, "rejected", 30)
+    print("Lower-clock raw import refused", flush=True)
+    print("Backing up a crashed leader and a paired object prefix", flush=True)
     started = time.monotonic()
     agent = source.agent()
     subprocess.run(
@@ -221,7 +275,7 @@ def restore(root, source, binary, env, cleanup):
     # Keep the application stopped until the object marker and every
     # ciphertext object have been copied and independently read back.
     result = copy_objects(env)
-    upper = int(source.cli("getversion"))
+    result.update(independent_apis=2, takeover_ms=takeover_ms, leader_killed=True)
     result["backup_ms"] = round(1000 * (time.monotonic() - started))
     started = time.monotonic()
     agent = destination.agent()
@@ -232,19 +286,14 @@ def restore(root, source, binary, env, cleanup):
         timeout=150, check=True, cwd=root,
     )
     stop(agent)
-    # Versioned leases, relay cursors, rate budgets and cleanup deadlines
-    # refer to the source database clock. This is a fresh isolated target.
-    before = int(destination.cli("getversion"))
-    target = upper + 10_000_000
-    if before < target:
-        destination.cli(f"advanceversion {target}", timeout=30)
-        destination.wait_healthy()
-    if int(destination.cli("getversion")) < target:
-        raise RuntimeError("destination version is behind the source")
-    result["advanced_version"] = before < target
+    # The native restore raises the cluster clock automatically. Check
+    # the barrier before allowing even one API to attach to the new copy.
+    if int(destination.cli("getversion")) < quiesced:
+        raise RuntimeError("native restoration did not advance the destination version")
+    result["native_version_checked"] = True
     result["restore_ms"] = round(1000 * (time.monotonic() - started))
     (root / "restored").touch()
-    if test.wait(timeout=75):
+    if test.wait(timeout=130):
         raise RuntimeError("restored clients failed")
     result.update(json.loads((root / "restore.json").read_text()))
     return result
