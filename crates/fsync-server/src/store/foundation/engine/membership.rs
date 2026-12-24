@@ -72,6 +72,7 @@ pub(crate) struct Pulse {
     pub version: i64,
     pub leader: bool,
     pub peers: Vec<Peer>,
+    pub min_peer_version: i64,
 }
 
 #[derive(Default)]
@@ -262,6 +263,12 @@ impl FoundationStore {
             .collect()
     }
 
+    /// A read version obtained after the join commit is an upper bound
+    /// on the version at which every peer can see the new member.
+    pub(crate) fn live_barrier(&self) -> Result<i64> {
+        read_version(&self.begin()?)
+    }
+
     pub(crate) fn pulse(&self, a: &Admission, joining: bool, workers: bool) -> Result<Pulse> {
         let previous = match &*self
             .shared
@@ -285,6 +292,7 @@ impl FoundationStore {
             }
             let mut leader = self.leader(tx)?;
             let mut peers = Vec::new();
+            let mut min_peer_version = i64::MAX;
             let mut found = false;
             for (m, last) in self.members(tx)? {
                 let id = m.id.to_be_bytes();
@@ -317,6 +325,7 @@ impl FoundationStore {
                 if other.addr == own.addr {
                     return Err(invalid("another replica advertises this LIVE address"));
                 }
+                min_peer_version = min_peer_version.min(last);
                 peers.push(other);
             }
             let key = a.id().to_be_bytes();
@@ -340,6 +349,7 @@ impl FoundationStore {
                 version,
                 leader: leader == Some(a.id()),
                 peers,
+                min_peer_version,
             })
         })
     }

@@ -130,20 +130,11 @@ async fn session(
     let admission =
         Admission::new(transport.as_ref().map(|t| t.endpoint())).map_err(unavailable)?;
     let pulse = beat(db, &admission, true, state.cfg.workers.enabled).await?;
-    let (peers, view) = watch::channel(Arc::new(pulse.peers));
+    let (peers, view) = watch::channel(Arc::new(pulse.peers.clone()));
     let (input, incoming) = mpsc::channel(128);
-    let mut workers = pulse.leader.then(|| maintenance(state));
     let cursor = db.after(pulse.version);
     let local = admission.live.subscribe();
-    let steward = heartbeat(db, state, &admission, &peers, &mut workers);
-    state
-        .coordination
-        .pid
-        .store(admission.id(), Ordering::Release);
-    state.coordination.ready.store(true, Ordering::Release);
-    if let Some(sender) = started.take() {
-        let _ = sender.send(Ok(()));
-    }
+    let steward = heartbeat(db, state, &admission, &peers, pulse, started);
     let events = async {
         if let Some(t) = transport {
             tokio::select! {
@@ -167,26 +158,47 @@ async fn heartbeat(
     state: &AppState,
     a: &Arc<Admission>,
     peers: &watch::Sender<Arc<Vec<Peer>>>,
-    workers: &mut Option<super::Tasks>,
+    mut pulse: Pulse,
+    started: &mut Option<Startup>,
 ) -> io::Result<()> {
+    // The listener and relay are already running while a new member joins.
+    // Do not accept subscriptions until earlier replicas have read a roster
+    // that includes its address and certificate. An expired peer no longer
+    // contributes to the minimum. The first replica never waits for itself.
+    let barrier = if pulse.peers.is_empty() {
+        i64::MIN
+    } else {
+        blocking(db, FoundationStore::live_barrier).await?
+    };
+    let mut workers = None;
+    let mut ready = false;
     let mut tick = tokio::time::interval(SECOND);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
-        tick.tick().await;
         if state.coordination.stopping.load(Ordering::Acquire) {
             return Ok(());
         }
-        let pulse = beat(db, a, false, state.cfg.workers.enabled).await?;
         if !pulse.leader && workers.is_some() {
             return Err(unavailable(()));
-        }
-        if pulse.leader && workers.is_none() {
-            *workers = Some(maintenance(state));
         }
         if **peers.borrow() != pulse.peers {
             peers.send_replace(Arc::new(pulse.peers));
         }
+        let observed = ready || pulse.min_peer_version >= barrier;
+        if observed && pulse.leader && workers.is_none() {
+            workers = Some(maintenance(state));
+        }
+        if !ready && observed {
+            state.coordination.pid.store(a.id(), Ordering::Release);
+            state.coordination.ready.store(true, Ordering::Release);
+            if let Some(sender) = started.take() {
+                let _ = sender.send(Ok(()));
+            }
+            ready = true;
+        }
+        tick.tick().await;
+        pulse = beat(db, a, false, state.cfg.workers.enabled).await?;
     }
 }
 
