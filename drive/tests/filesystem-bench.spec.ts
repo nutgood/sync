@@ -58,19 +58,42 @@ if(enabled) {
         const name="sample-"+mb+"-"+trial+".bin", path=join(base,name);
         const hashes=await fingerprints(path,size,true);
         await expect(button(page,"Upload")).toBeEnabled();
-        const up=link.up.bytes, start=performance.now();
+        // Timestamp DOM publication itself. Playwright's assertion backoff
+        // can add hundreds of milliseconds to small-file measurements.
+        const timing=await page.evaluateHandle(name=>{
+          const result={feedbackMs:null as number|null,uploadMs:null as number|null};
+          document.addEventListener("change",()=>{
+            const start=performance.now();
+            const observer=new MutationObserver(()=>{
+              const elapsed=Math.round(performance.now()-start);
+              if(document.querySelector(".transfer bdi")?.textContent===name)result.feedbackMs??=elapsed;
+              if(document.querySelector('[aria-label="Open '+name+'"]')){
+                result.feedbackMs??=elapsed;
+                result.uploadMs=elapsed;
+                observer.disconnect();
+              }
+            });
+            observer.observe(document.body,{childList:true,subtree:true,attributeFilter:["aria-label"]});
+          },{once:true,capture:true});
+          return result;
+        },name);
+        const up=link.up.bytes;
         await field(page,"Upload library files").setInputFiles(path);
-        const ready=open(page,name);
-        await expect(ready.or(page.locator(".notice.error").first())).toBeVisible({timeout});
-        await expect(ready).toBeVisible();
-        const uploadMs=Math.round(performance.now()-start);
+        await page.waitForFunction(v=>v.uploadMs!==null || document.querySelector(".notice.error")!==null,
+          timing,{timeout,polling:50});
+        const {feedbackMs,uploadMs}=await timing.jsonValue();
+        await timing.dispose();
         const uploadWire=link.up.bytes-up;
+        expect(uploadMs).not.toBeNull();
+        expect(uploadWire).toBeGreaterThanOrEqual(size);
+        await expect(open(page,name)).toBeVisible();
         expect(await fingerprints(join(root,name),size)).toEqual(hashes);
         const down=link.down.bytes;
         const downloadMs=Math.round(await receive(page,name,size,hashes,timeout));
         const downloadWire=link.down.bytes-down;
+        expect(downloadWire).toBeGreaterThanOrEqual(size);
         const line=JSON.stringify({backend:"filesystem",history:"managed",profile,network,...profiles[network],
-          trial,mb,uploadMs,downloadMs,uploadWire,downloadWire});
+          trial,mb,feedbackMs,uploadMs,downloadMs,uploadWire,downloadWire});
         console.log(line);
         await appendFile(output,line+"\n",{mode:0o600});
         await rm(path);
