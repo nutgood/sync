@@ -429,16 +429,19 @@ test("a pin, the newest download and a pending file survive eviction and an offl
     });
     expect(pin).toMatchObject({state: "ready", files: 1, bytes: 12});
     expect(await page.evaluate(async () => (await window.example.sync.pins()).items)).toHaveLength(0);
-    // Both files fit individually. Together they exceed the 128 MiB cache.
+    // Exercise eviction on both budgets. Each download must fit alone,
+    // but the pair exceeds the cache even without any other activity.
+    const size = await peer.evaluate(() =>
+      (typeof navigator.storage?.estimate === "function" ? 70 : 5) * 1024 * 1024);
     let expected: number[] = [];
     for (const name of ["older", "current"]) {
-      expected = await page.evaluate(async name => {
-        const data = new Uint8Array(70 * 1024 * 1024);
+      expected = await page.evaluate(async ({name, size}) => {
+        const data = new Uint8Array(size);
         for (let i = 0; i < data.length; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
         const {space} = window.example;
         await space.put("/" + name, new Blob([data]));
         return [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))];
-      }, name);
+      }, {name, size});
       await visible(peer, [name], 45_000);
       const digest = await peer.evaluate(async name => {
         const value = await window.example.space.read("/" + name);
