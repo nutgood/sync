@@ -5,7 +5,7 @@ import type { Page } from "@playwright/test";
 import { expect, register, test } from "./fixtures";
 import { button, createLink, field, open, sync } from "./actions";
 import { split } from "./split";
-import { observe, type Span } from "./preview-reads";
+import { observe, play } from "./preview-reads";
 
 async function startVideo(page:Page) {
   const video=page.locator("video");
@@ -60,39 +60,6 @@ test("MOV and Matroska use native tracks and streaming survives a hard reload",a
     await button(page,"Close").click();
   }
 });
-
-async function play(page: Page, size: number, pause=0) {
-  const video = page.locator("video");
-  await expect(video).toBeVisible();
-  await expect(video).toHaveAttribute("src", /^\/\.drive-media\/[a-f0-9]{32}$/);
-  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(0);
-  await video.evaluate((v: HTMLVideoElement) => { void v.play(); });
-  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.05);
-  const first = await page.evaluate(() => window.requestedRanges.slice());
-  expect(first.length).toBeGreaterThan(0);
-  expect(first).not.toContain(null);
-  const total = (spans: (Span|null)[]) => spans.reduce((sum,r) => sum + (r ? r[1]-r[0] : size),0);
-  expect(total(first)).toBeLessThan(size / 2);
-  if(pause>0){
-    // Optional long-running coverage for engines that retire idle workers.
-    await video.evaluate((v:HTMLVideoElement)=>v.pause());
-    await page.waitForTimeout(pause);
-    await video.evaluate((v:HTMLVideoElement)=>{void v.play();});
-  }
-  const seconds = await video.evaluate((v: HTMLVideoElement) => {
-    v.currentTime = v.duration * .85;
-    return v.duration * .85;
-  });
-  await expect.poll(() => video.evaluate((v: HTMLVideoElement) =>
-    !v.seeking && v.readyState >= 2 ? v.currentTime : 0)).toBeGreaterThan(seconds);
-  await video.evaluate((v: HTMLVideoElement) => v.pause());
-  const ranges = await page.evaluate(() => window.requestedRanges.slice());
-  expect(ranges).not.toContain(null);
-  expect(ranges.some(r => r && r[0] > size * .7 && r[0] < size * .95)).toBe(true);
-  expect(ranges.every(r => r && r[1] - r[0] <= 4 * 1024 * 1024)).toBe(true);
-  expect(total(ranges)).toBeLessThan(size);
-  console.log(JSON.stringify({size,firstFrameBytes:total(first),throughSeekBytes:total(ranges),requests:ranges.length}));
-}
 
 test("play and seek a large encrypted file in Drive and a fresh view-only link", async ({drive,page,browser}, info) => {
   const pause=Number(process.env.DRIVE_TEST_MEDIA_PAUSE_MS??0);

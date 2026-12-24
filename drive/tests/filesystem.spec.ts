@@ -1,7 +1,9 @@
 import { unzipSync } from "fflate";
 import { blank } from "../src/office/new";
 import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { observe, play } from "./preview-reads";
+import { writeDocument } from "./pdf-fixture";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
@@ -345,5 +347,59 @@ test("admin shows configured library access without disclosing mounted paths or 
     await expect(page.getByText("Unencrypted on server",{exact:true})).toBeVisible();
     await grants.evaluate(node=>node.scrollIntoView({block:"center"}));
     await screenshot(page,"native-admin");
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("native PDFs load by range and source files with old template suffixes remain editable",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-native-preview-"));
+  try{
+    await observe(page);
+    const root=await configure(page,drive,base,"managed");
+    writeDocument(join(root,"Survey.pdf"));
+    await writeFile(join(root,"Flow.dot"),"digraph G { Oak -> Lake }");
+    await writeFile(join(root,"Labels.pot"),'msgid "English"\nmsgstr ""\n');
+    await button(page,"Refresh library").click();
+    await open(page,"Survey.pdf").click();
+    await expect(page.locator('canvas[aria-label="Page 1"]')).toBeVisible();
+    const search=field(page,"Find in PDF");
+    await search.fill("highest tide");
+    await search.press("Enter");
+    await expect(page.locator("article mark")).toHaveText("highest tide");
+    await expect(field(page,"Go to page")).toHaveValue("3");
+    const reads=await page.evaluate(()=>window.requestedRanges);
+    expect(reads.length).toBeGreaterThan(1);
+    expect(reads.every(r=>r && r[1]-r[0]<=4*1024*1024)).toBe(true);
+    const bytes=reads.reduce((n,r)=>n+(r?r[1]-r[0]:0),0);
+    expect(bytes).toBeLessThan(8*1024*1024);
+    console.log(JSON.stringify({nativePdf:bytes,requests:reads.length}));
+    await button(page,"Close file").click();
+    for(const name of ["Flow.dot","Labels.pot"]){
+      await open(page,name).click();
+      await button(page,"Edit").click();
+      const input=field(page,"File contents");
+      const updated=(await input.inputValue())+"\n";
+      await input.fill(updated);
+      await button(page,"Save").click();
+      await expect(dialog(page)).toHaveCount(0);
+      expect(await readFile(join(root,name),"utf8")).toBe(updated);
+    }
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("native video starts and seeks without downloading the entire file",async({page,drive})=>{
+  const path=process.env.DRIVE_TEST_WEBM;
+  test.skip(!path,"Set DRIVE_TEST_WEBM to a large seekable video");
+  const base=await mkdtemp(join(tmpdir(),"drive-native-media-"));
+  try{
+    await observe(page);
+    const root=await configure(page,drive,base,"managed");
+    const size=(await stat(path!)).size;
+    await copyFile(path!,join(root,"Waves.webm"));
+    await button(page,"Refresh library").click();
+    await open(page,"Waves.webm").click();
+    await play(page,size);
+    await screenshot(page,"native-video");
+    await button(page,"Close").click();
+    await expect(page.locator("video")).toHaveCount(0);
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
