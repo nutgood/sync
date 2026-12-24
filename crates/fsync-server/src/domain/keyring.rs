@@ -1290,6 +1290,17 @@ fn precheck(
                 v.insert(Arc::unwrap_or_clone(st))
             }
         };
+        // Version 2 checkpoint pages cannot be read by a version 1 client.
+        // The policy replaces the whole map, so omitting the minimum here
+        // would also be a downgrade. Historical policies remain replayable.
+        if let KeyringBody::Policy(p) = &pe.entry.body {
+            let engine = fsync_proto::op::TREE_ENGINE;
+            if st.min_engine_at(st.len(), engine) >= 2
+                && p.min_engine.get(engine).copied().unwrap_or(1) < 2
+            {
+                return Err(ApiError::invalid("cannot downgrade a version 2 tree"));
+            }
+        }
         let applied = st.apply(&pe.bytes, &lookup).map_err(map_keyring_error)?;
         static_kind_rules(tx, &applied, now)?;
         if let Some(c) = ParentKeyCheck::of(st, pe) {

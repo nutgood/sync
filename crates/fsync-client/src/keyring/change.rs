@@ -293,6 +293,44 @@ pub(crate) struct Built {
     pub batches: Vec<Batch>,
 }
 
+impl crate::Space {
+    /// Enable permanent deletion and file-bound previews. Only the owner
+    /// raises the minimum. After this, every reader and writer (including
+    /// service clients) needs tree engine 2. Repeated calls are inexpensive.
+    /// Ordinary reads and writes do not upgrade a space.
+    pub async fn enable_tree_v2(&self) -> Result<(), Error> {
+        use fsync_proto::op::TREE_ENGINE;
+        let cell = self.check_writable()?;
+        let view = cell.view().ok_or(Error::KeyUnavailable)?;
+        if view.state.min_engine_at(view.state.len(), TREE_ENGINE) >= 2 {
+            return Ok(());
+        }
+        let id = self.inner.ready_identity()?;
+        if view.state.owner() != id.account_id() {
+            return Err(Error::InvalidArgument(
+                "The owner needs to enable version 2 of this space.".into(),
+            ));
+        }
+        run(&self.inner, self.id, false, async |inner, _| {
+            let mut draft = Draft::of(&cell)?;
+            let mut policy = draft.state.current_policy();
+            if policy.min_engine.get(TREE_ENGINE).copied().unwrap_or(1) >= 2 {
+                return Ok(Built {
+                    drafts: vec![],
+                    batches: vec![],
+                });
+            }
+            policy.min_engine.insert(TREE_ENGINE.to_owned(), 2);
+            draft.push(inner, KeyringBody::Policy(policy), &id)?;
+            Ok(Built {
+                drafts: vec![draft],
+                batches: vec![],
+            })
+        })
+        .await
+    }
+}
+
 /// Sends a built request (C-8.5): entries in draft order, `expect` for every existing space.
 async fn send(inner: &Inner, b: &Built, lease: Option<String>) -> Result<(), Error> {
     let mut entries = Vec::new();
@@ -346,6 +384,9 @@ pub(crate) async fn run(
             guards.push(c.state.lock().await);
         }
         let built = build(inner, &descs).await?;
+        if built.drafts.is_empty() && built.batches.is_empty() {
+            return Ok(());
+        }
         let first = built
             .drafts
             .iter()

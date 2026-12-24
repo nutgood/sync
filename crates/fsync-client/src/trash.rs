@@ -356,6 +356,7 @@ impl Space {
             return Err(changed());
         }
         let cell = self.check_writable()?;
+        self.enable_tree_v2().await?;
         let mut head = plan.head;
         let mut remaining: HashSet<_> = plan.nodes.iter().copied().collect();
         for (page, nodes) in plan.nodes.chunks(PAGE).enumerate() {

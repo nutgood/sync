@@ -81,6 +81,7 @@ pub(crate) async fn ensure_tree(
     cell: &SpaceCell,
     st: &mut SpaceState,
 ) -> Result<bool, Error> {
+    cell.check_engine()?;
     if st.tree.is_some() {
         return Ok(true);
     }

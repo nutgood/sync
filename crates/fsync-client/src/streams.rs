@@ -425,6 +425,12 @@ impl StreamReader {
                 "expected derivative slot 0 or 1".into(),
             ));
         }
+        if self.key.source() != Some((node, slot)) {
+            return Err(Error::InvalidArgument(
+                "Expected a matching derivative stream.".into(),
+            ));
+        }
+        self.space.enable_tree_v2().await?;
         self.guarded()
             .write(self.verified, data, true, Some((node, version, slot)))
             .await

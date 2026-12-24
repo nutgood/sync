@@ -155,6 +155,20 @@ impl SpaceCell {
         }
     }
 
+    pub(crate) fn check_engine(&self) -> Result<(), Error> {
+        if self
+            .view()
+            .is_some_and(|v| crate::log::apply::unsupported_engine(&v))
+        {
+            *self.status.borrow_mut() = SpaceStatus::UnsupportedEngine;
+            return Err(Error::UnsupportedEngine);
+        }
+        if *self.status.borrow() == SpaceStatus::UnsupportedEngine {
+            *self.status.borrow_mut() = SpaceStatus::Ok;
+        }
+        Ok(())
+    }
+
     /// A remote page read might be the first to observe a released base.
     /// Force the next catch-up to recheck retention even if this read fails.
     pub(crate) fn page_fetch_base(&self) -> Option<String> {

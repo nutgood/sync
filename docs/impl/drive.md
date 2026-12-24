@@ -6,6 +6,23 @@ three. Drive uses the [portable Sync core](architecture.md) in the
 `org.fsync.drive` namespace on one server. Try the steps below with sample
 data. Use a host you trust to serve the code that handles your keys.
 
+## Upgrading an encrypted space
+
+Update Sync, Drive, SDK clients and service accounts together. Close old
+tabs after pending changes finish. The first permanent deletion or
+publication of a new file preview by the owner enables tree engine 2 for
+that space. The SDK also exposes `Space::enable_tree_v2()` to the owner.
+This signed change is one-way. It preserves other engine requirements.
+Version 1 clients cannot continue syncing the upgraded space. Update them
+in place and keep their local storage until pending work is recovered.
+Reading a file without publishing a preview leaves the policy alone.
+
+For a file whose preview predates the upgrade, Drive also checks the
+previous encrypted preview stream. It requires the same file version and
+verified author. If an old checkpoint lacks authorship information, use
+the original. Sync cannot accept a new attachment once the source log row
+has been truncated. Editing the original creates a new version.
+
 ## Try it in two browsers
 
 1. **Create a file revision.** Register with the setup link and save the
@@ -223,6 +240,11 @@ selection against the signed log. It processes up to 64 entries at a time,
 children first. After a conflict or interruption, sync and check Trash
 again. Completed pages remain deleted. An unfinished request may still
 complete at its original log position. It cannot overwrite a later restore.
+
+When an upload has exhausted the quota, you can still move an unrelated
+file to Trash and empty it. Pending uploads are preserved. A pending change
+to the selected file or one of its children must be resolved first.
+Space may become available only after the host runs storage maintenance.
 
 Drive can no longer restore discarded files. Sync releases their retained
 file versions in the same transaction. Duplicate data stays while other

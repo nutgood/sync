@@ -49,6 +49,35 @@ async fn keyring(h: &H, s: &Sess, entries: Vec<Vec<u8>>) -> common::R {
     .await
 }
 
+async fn upgrade_tree(h: &H, session: &Sess, owner: &Acct, sp: &mut Sp) {
+    let mut policy = fsync_proto::keyring::PolicyBody::default();
+    policy
+        .min_engine
+        .insert(fsync_proto::op::TREE_ENGINE.into(), 2);
+    let change = sp.entry(KeyringBody::Policy(policy), owner);
+    keyring(h, session, vec![change]).await.ok();
+}
+
+#[tokio::test]
+async fn new_checkpoint_features_require_a_signed_tree_upgrade_and_cannot_be_downgraded() {
+    let h = H::start().await;
+    let (a, s) = person(&h, "owner@example.org").await;
+    let mut sp = create(&h, &a, &s, &[]).await;
+    let path = format!("/v1/spaces/{}/trash/log", sp.hex());
+    let batch = sp.batch(
+        &a,
+        vec![op(fsync_proto::op::OpPlain::Meta, [5; 32], sp.cur_epoch())],
+    );
+    h.scbor(&s, &path, batch)
+        .await
+        .expect(400, "invalid_request");
+    upgrade_tree(&h, &s, &a, &mut sp).await;
+    let change = sp.peek_entry(KeyringBody::Policy(Default::default()), &a);
+    keyring(&h, &s, vec![change])
+        .await
+        .expect(400, "invalid_request");
+}
+
 /// A complete manifest of `owner` registered through `space` (S-4.4 rows).
 async fn manifest(h: &H, owner: [u8; 32], space: [u8; 16]) -> ([u8; 32], [u8; 32]) {
     let m = common::rand32();
@@ -260,6 +289,7 @@ async fn discard_requires_the_owner_and_current_head_and_releases_only_target_ve
     let (a, s) = person(&h, "alice@example.org").await;
     let (b, other) = person(&h, "bob@example.org").await;
     let mut sp = create(&h, &a, &s, &[(&b, Role::Admin)]).await;
+    upgrade_tree(&h, &s, &a, &mut sp).await;
     let space = sp.id;
     let path = format!("/v1/spaces/{}/trash/log", sp.hex());
     let e = sp.cur_epoch();
@@ -352,6 +382,7 @@ async fn derived_objects_follow_the_source_version_across_replacement_replay_and
     let (a, s) = person(&h, "writer@example.org").await;
     let (b, t) = person(&h, "editor@example.org").await;
     let mut sp = create(&h, &a, &s, &[(&b, Role::Writer)]).await;
+    upgrade_tree(&h, &s, &a, &mut sp).await;
     let e = sp.cur_epoch();
     let space = sp.id;
     let (src, hash) = manifest(&h, a.id, space).await;

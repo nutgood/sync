@@ -138,7 +138,9 @@ async fn catch_up_locked(
     if rec.keyring_n < 0 || i64::from(summary.keyring_n) > rec.keyring_n {
         crate::keyring::fetch_keyring(inner, cell).await?;
     }
-    if cell.view().is_none() {
+    // Do not install an opaque, unsupported checkpoint on a cold device.
+    // Keep this space paused without blocking other spaces in the account.
+    if cell.view().is_none() || cell.check_engine().is_err() {
         return Ok(());
     }
     // Step 3: bootstrap (C-9.7) or log pages.

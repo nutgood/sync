@@ -16,8 +16,9 @@ use crate::macros::cbor_map;
 
 /// Engine name of every non-doc payload (E-9.2).
 pub const TREE_ENGINE: &str = "fsync-tree";
-/// The only `fsync-tree` engine version defined in v1.
-pub const TREE_ENGINE_VERSION: u32 = 1;
+/// Highest supported reducer version. Version 2 adds file-bound preview
+/// indexes and permanent deletion receipts. Spaces start at version 1.
+pub const TREE_ENGINE_VERSION: u32 = 2;
 /// Engine name of every doc payload (E-9.2).
 pub const DOC_ENGINE: &str = "loro";
 /// Envelope format version.
@@ -480,7 +481,7 @@ impl PayloadHeader {
             doc_id: None,
             engine: TREE_ENGINE.to_string(),
             payload_type: kind,
-            engine_version: TREE_ENGINE_VERSION,
+            engine_version: 1,
         }
     }
 

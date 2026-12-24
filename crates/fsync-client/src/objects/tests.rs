@@ -620,6 +620,9 @@ fn trash_late_signed_edits_and_creates_can_be_restored_or_discarded_again() {
     for created in [false, true] {
         for recover in [false, true] {
             let (srv, a, s) = setup("owner@example.org");
+            // Exercise a still-current signed batch. A policy upgrade while
+            // the edit is in flight is covered by the next test.
+            block_on(s.enable_tree_v2()).unwrap();
             let target = if created {
                 block_on(s.mkdir("/draft")).unwrap()
             } else {
@@ -663,6 +666,31 @@ fn trash_late_signed_edits_and_creates_can_be_restored_or_discarded_again() {
             }
         }
     }
+}
+
+#[test]
+fn trash_upgrade_preserves_staged_bytes_if_a_new_policy_invalidates_a_signed_edit() {
+    let (srv, a, s) = setup("owner@example.org");
+    let old = put(&s, "/draft", vec![1]);
+    block_on(s.flush()).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, "owner@example.org");
+    let copy = block_on(b.space("files")).unwrap();
+    put(&copy, "/draft", vec![2, 3, 4]);
+    srv.set_intercept(|req| {
+        (req.method == crate::host::Method::Post && req.url.ends_with("/log"))
+            .then(|| crate::testing::flows::problem_resp(fsync_proto::ErrorCode::Unavailable))
+    });
+    assert!(block_on(copy.flush()).is_err());
+    assert_eq!(block_on(copy.pending()).unwrap()[0].state, "sent");
+    srv.set_intercept(|_| None);
+    block_on(old.delete()).unwrap();
+    let plan = block_on(s.plan_trash(&[old.id()])).unwrap();
+    block_on(s.discard_trash(plan)).unwrap();
+    block_on(b.flush()).unwrap();
+    let pending = block_on(copy.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    let exported = block_on(b.export_pending_files(copy.id(), pending[0].intent)).unwrap();
+    assert_eq!(exported[0].1, vec![2, 3, 4]);
 }
 
 #[test]

@@ -109,7 +109,11 @@ fn validate_stream_batch(
             return None;
         }
         let catalog = header.stream.name() == crate::blobs::NAME;
-        if header.stream.source().is_some() && (!header.object || header.guard.is_none()) {
+        if header.stream.source().is_some()
+            && (!header.object
+                || header.guard.is_none()
+                || view.state.min_engine_at(batch.keyring_len, TREE_ENGINE) < 2)
+        {
             return None;
         }
         if catalog && (header.stream.version() != 1 || header.through != 0) {
@@ -215,7 +219,9 @@ fn decode_one(
             let input = Input::from_meta_body(raw.as_bytes(), tag, &keys.stk);
             if let Input::Meta(meta) = &input
                 && meta.set.contains_key(crate::trash::FIELD)
-                && (batch.account_id != view.state.owner() || meta.node == fsync_tree::ROOT)
+                && (v < 2
+                    || batch.account_id != view.state.owner()
+                    || meta.node == fsync_tree::ROOT)
             {
                 return invalid(NoEffect::Malformed, "invalid trash marker");
             }

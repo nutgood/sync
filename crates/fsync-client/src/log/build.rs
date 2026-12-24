@@ -164,6 +164,16 @@ pub(crate) fn build_batch_in_epoch(
             Some(n) => NodeTag(keys.stk.node_tag(&n.0)),
             None => NodeTag::default(),
         };
+        let mut payload = header(kind, o.node_id);
+        if payload.engine == fsync_proto::op::TREE_ENGINE {
+            let version = view.state.min_engine_at(keyring_len, &payload.engine);
+            if version > fsync_tree::ENGINE_VERSION {
+                return Err(Error::InvalidArgument(
+                    "Update Sync to write to this space.".into(),
+                ));
+            }
+            payload.engine_version = version.max(1);
+        }
         let env = seal_op(
             &k_op,
             space,
@@ -174,7 +184,7 @@ pub(crate) fn build_batch_in_epoch(
                 version: ENVELOPE_VERSION,
                 node_tag,
             },
-            &header(kind, o.node_id),
+            &payload,
             &body,
         )
         .map_err(|e| match e {

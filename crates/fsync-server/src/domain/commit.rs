@@ -716,6 +716,11 @@ async fn append_inner(
                 Some(k) => k,
                 None => return Err(ApiError::not_found()),
             };
+            if !matches!(action, Append::Regular)
+                && k.min_engine_at(b.keyring_len, fsync_proto::op::TREE_ENGINE) < 2
+            {
+                return Err(ApiError::invalid("this operation requires tree engine 2"));
+            }
             let mut fx = CommitEffects::default();
             let c = commit_batch_tx(
                 &st,

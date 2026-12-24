@@ -54,7 +54,7 @@ pub const ROOT: NodeId = NodeId([0; 16]);
 /// Engine name of every non-doc payload (PT-6, encoding.md E-9.2).
 pub const ENGINE: &str = "fsync-tree";
 /// The tree engine version this crate implements (`u32`, encoding.md E-9.2).
-pub const ENGINE_VERSION: u32 = 1;
+pub const ENGINE_VERSION: u32 = fsync_proto::op::TREE_ENGINE_VERSION;
 /// Longest metadata field name in bytes (PT-6.2).
 pub const MAX_FIELD: usize = 255;
 /// Largest metadata value in bytes (PT-6.2).
@@ -198,9 +198,10 @@ mod lib_tests {
     fn min_engine_spec_6_8() {
         assert!(check_min_engine(1).is_ok());
         assert!(check_min_engine(0).is_ok());
+        assert!(check_min_engine(2).is_ok());
         assert!(matches!(
-            check_min_engine(2),
-            Err(TreeError::UnsupportedEngine(2))
+            check_min_engine(3),
+            Err(TreeError::UnsupportedEngine(3))
         ));
     }
 

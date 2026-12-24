@@ -872,6 +872,7 @@ async fn flush_locked(
     let mut retries = Retries::default();
     loop {
         cell.check_not_faulted()?;
+        cell.check_engine()?;
         let mut list = active_intents(inner, &s).await?;
         if let Some(roots) = trash {
             let Some(index) = crate::trash::next_delete(inner, cell, &list, roots).await? else {

@@ -614,6 +614,10 @@ impl Sync {
                 continue;
             }
             let mut st = cell.state.lock().await;
+            if let Err(e) = cell.check_engine() {
+                unresolved.get_or_insert(e);
+                continue;
+            }
             if *cell.status.borrow() == SpaceStatus::KeyUnavailable
                 || !log::ensure_tree(inner, &cell, &mut st).await?
             {
@@ -1807,6 +1811,7 @@ impl Space {
         let id = self.inner.ready_identity()?;
         let c = self.cell()?;
         c.check_not_faulted()?;
+        c.check_engine()?;
         if let Some(v) = c.view()
             && !v
                 .state

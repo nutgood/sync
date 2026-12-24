@@ -390,6 +390,7 @@ pub(crate) fn invalidate(cell: &SpaceCell) {
 
 /// The last committed provisional layer, built (under the space mutex) if there is none.
 pub(crate) async fn prov(inner: &Inner, cell: &SpaceCell) -> Result<Rc<ProvTree>, Error> {
+    cell.check_engine()?;
     if let Some(p) = cell.prov.borrow().clone() {
         return Ok(p);
     }
@@ -403,6 +404,7 @@ pub(crate) async fn prov_locked(
     cell: &SpaceCell,
     st: &mut SpaceState,
 ) -> Result<Rc<ProvTree>, Error> {
+    cell.check_engine()?;
     if let Some(p) = cell.prov.borrow().clone() {
         return Ok(p);
     }

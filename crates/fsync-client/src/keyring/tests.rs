@@ -23,6 +23,110 @@ use crate::keyring::build::{EpochSecrets, epoch_body, sign_entry};
 use crate::store::{SpaceRecord, epoch_key, table};
 use crate::testing::fixtures::{AccountFixture, EpochSpec, SpaceFixture, install, test_inner};
 
+#[test]
+fn only_the_owner_enables_tree_v2_once_and_preserves_unrelated_engine_minima() {
+    use crate::keyring::change::{Built, Draft, run};
+    use fsync_proto::op::TREE_ENGINE;
+    let (server, owner, space) = crate::objects::tests::setup("owner@example.org");
+    let (writer, copy) = crate::invites::tests::join(&server, &owner, &space, "writer@example.org");
+    block_on(async {
+        let cell = space.cell().unwrap();
+        let policy = || cell.view().unwrap().state.current_policy().min_engine;
+        space.mkdir("/ordinary").await.unwrap();
+        space.flush().await.unwrap();
+        assert!(!policy().contains_key(TREE_ENGINE));
+        assert!(matches!(
+            copy.enable_tree_v2().await,
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        run(&space.inner, space.id(), false, async |inner, _| {
+            let mut draft = Draft::of(&cell)?;
+            let mut change = draft.state.current_policy();
+            change.min_engine.insert("other-editor".into(), 18);
+            draft.push(
+                inner,
+                KeyringBody::Policy(change),
+                inner.ready_identity()?.as_ref(),
+            )?;
+            Ok(Built {
+                drafts: vec![draft],
+                batches: vec![],
+            })
+        })
+        .await
+        .unwrap();
+        let before = cell.view().unwrap().state.len();
+        space.enable_tree_v2().await.unwrap();
+        space.enable_tree_v2().await.unwrap();
+        assert_eq!(cell.view().unwrap().state.len(), before + 1);
+        assert_eq!(policy()["other-editor"], 18);
+        assert_eq!(policy()[TREE_ENGINE], 2);
+        space.mkdir("/enabled").await.unwrap();
+        space.flush().await.unwrap();
+        writer.flush().await.unwrap();
+        copy.enable_tree_v2().await.unwrap();
+        assert!(copy.node("/enabled").await.unwrap().is_some());
+    });
+}
+
+#[test]
+fn a_future_engine_pauses_cached_directories_but_other_spaces_still_sync() {
+    use crate::keyring::change::{Built, Draft, run};
+    let (server, client, space) = crate::objects::tests::setup("owner@example.org");
+    block_on(async {
+        space.mkdir("/draft").await.unwrap();
+        space.flush().await.unwrap();
+        let cell = space.cell().unwrap();
+        let _cached = space.directory().await.unwrap();
+        run(&space.inner, space.id(), false, async |inner, _| {
+            let mut draft = Draft::of(&cell)?;
+            let mut change = draft.state.current_policy();
+            change.min_engine.insert(
+                fsync_proto::op::TREE_ENGINE.into(),
+                fsync_tree::ENGINE_VERSION + 1,
+            );
+            draft.push(
+                inner,
+                KeyringBody::Policy(change),
+                inner.ready_identity()?.as_ref(),
+            )?;
+            Ok(Built {
+                drafts: vec![draft],
+                batches: vec![],
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            space.directory().await,
+            Err(crate::Error::UnsupportedEngine)
+        ));
+        assert!(matches!(
+            space.mkdir("/unsafe").await,
+            Err(crate::Error::UnsupportedEngine)
+        ));
+        // If we cannot prove the name is unused, do not silently create
+        // another root. Explicit creation and known spaces remain available.
+        assert!(matches!(
+            client.space("unknown").await,
+            Err(crate::Error::UnsupportedEngine)
+        ));
+        let other = client.create_space("other").await.unwrap();
+        other.mkdir("/ok").await.unwrap();
+        other.flush().await.unwrap();
+        assert!(other.pending().await.unwrap().is_empty());
+    });
+    let cold = crate::testing::flows::second_device(&server, &client, "owner@example.org");
+    block_on(async {
+        let other = cold.space("other").await.unwrap();
+        assert!(other.node("/ok").await.unwrap().is_some());
+        assert!(matches!(
+            cold.space("files").await,
+            Err(crate::Error::UnsupportedEngine)
+        ));
+    });
+}
+
 struct Env {
     acct: AccountFixture,
     sp: SpaceFixture,

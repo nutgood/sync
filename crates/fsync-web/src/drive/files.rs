@@ -64,6 +64,10 @@ impl Drive {
                             Err(Error::KeyUnavailable) => {
                                 (None, Some("Waiting for the keys to this space."))
                             }
+                            Err(Error::UnsupportedEngine) => (
+                                None,
+                                Some("Update Drive to open this space. Keep this browser’s data."),
+                            ),
                             Err(Error::Offline) => {
                                 (None, Some("Reconnect to finish loading this space."))
                             }

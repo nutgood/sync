@@ -1435,6 +1435,18 @@ impl KeyringState {
             .unwrap_or(1)
     }
 
+    /// Complete current policy for a read-modify-write. A policy entry
+    /// replaces the map, including engines unknown to the current client.
+    pub fn current_policy(&self) -> super::PolicyBody {
+        super::PolicyBody {
+            min_engine: self
+                .policies
+                .last()
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Every checkpoint entry `(n, body)`.
     pub fn checkpoints(&self) -> impl Iterator<Item = (u32, &CheckpointBody)> {
         self.checkpoints.iter().map(|(n, c)| (*n, c))
