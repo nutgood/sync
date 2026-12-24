@@ -101,6 +101,9 @@ build_sdk() {
     (
         cd drive
         ensure_packages
+        # Only the public SDK assets need to be readable by a separate
+        # web server. Keep the launcher's private umask for device state.
+        umask 022
         npm run build:sdk
     )
     printf 'Browser SDK built in crates/fsync-web/dist/\n'

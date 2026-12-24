@@ -1,20 +1,14 @@
-//! Sync portable client core (`docs/impl/decisions/client.md`).
+//! Portable Sync client. See `docs/impl/decisions/client.md`, sections C-2 through C-17.
+//!
+//! [`Host`] supplies HTTP and realtime transports, local storage, a clock and ID tokens.
+//! The single-threaded core returns futures and spawns no tasks. Drive [`Sync::run`]
+//! on your executor to receive updates and retry queued changes.
 //!
 //! Write a file with [`Space::put`] or commit a selection atomically with
-//! [`Space::put_many`]. Both return after the local commit. Keep [`Sync::run`]
-//! running to deliver pending changes, or await [`Space::flush`] before
-//! exiting. Stream verified bytes into a [`ByteSink`] with [`Node::read_to`].
-//! For progress and cancellation, wrap a call with [`Sync::transfer`].
-//!
-//! A single-threaded, sans-IO-style engine: the host supplies HTTP and realtime transports,
-//! the local store, the clock and ID tokens ([`Host`], client.md C-2); the core never spawns
-//! tasks and exposes futures. [`Sync::run`] is the background loop (C-15).
-//!
-//! The host interface and local store schema (C-2, C-5), accounts and chains (C-6),
-//! sessions (C-7), keyrings and epoch keys (C-8), log verification, op application and
-//! batch signing (C-9), objects (C-10), the tree, paths and mounts (C-11), checkpoints
-//! (C-12), invitations (C-13), membership changes and share links (C-14), the sync loop
-//! (C-15), the outbox (C-16) and retries (C-17).
+//! [`Space::put_many`]. Both return after the local commit. Await [`Space::flush`]
+//! to confirm publication. Stream verified bytes into a [`ByteSink`] with
+//! [`Node::read_to`]. For progress and cancellation, create a handle with
+//! [`Sync::transfer`] and wrap the operation in [`Transfer::run`].
 #![forbid(unsafe_code)]
 #![allow(async_fn_in_trait)]
 #![warn(missing_docs)]
