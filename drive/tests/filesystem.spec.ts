@@ -1,10 +1,12 @@
+import { unzipSync } from "fflate";
+import { blank } from "../src/office/new";
 import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { diagnose, expect, inspectWorker, type Instance, register, test } from "./fixtures";
-import { action, button, bytes, dialog, field, heading, open, screenshot } from "./actions";
+import { action, button, bytes, choose, dialog, field, heading, open, screenshot } from "./actions";
 
 test.skip(process.platform!=="linux","Native host libraries require Linux.");
 
@@ -203,4 +205,114 @@ test("interrupted native upload verifies the saved prefix before resuming on ref
     await expect(page.getByText("~$journal.xlsx")).toBeVisible();
     await expect(open(page,"~$journal.xlsx")).toHaveCount(0);
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+async function createNativeOffice(page:Page,kind:string,name:string){
+  await button(page,"More library actions").click();
+  await choose(page,"New Office file");
+  await page.getByRole("button",{name:new RegExp("^"+kind)}).click();
+  await field(page,"Name").fill(name);
+  await expect(dialog(page).getByText(/regular OpenDocument/)).toBeVisible();
+  await button(page,"Create and edit").click();
+}
+function nativeXml(data:Buffer){
+  return new TextDecoder().decode(unzipSync(data)["content.xml"]);
+}
+
+test("native Office uses the actual server folder for all three editors and preserves outside saves",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    drive.environment.DRIVE_OFFICE="ask";
+    const root=await configure(page,drive,base);
+    for(const [kind,name,fieldName,value] of [
+      ["Document","Field report.odt","Paragraph 1","Morning readings at the estuary"],
+      ["Spreadsheet","Readings.ods","A1","Oxygen"],
+      ["Presentation","Expedition.odp","Text 1","A field guide to the lake"],
+    ]){
+      await createNativeOffice(page,kind,name);
+      await expect(button(page,"Save")).toBeEnabled();
+      await expect(dialog(page).getByText("Unencrypted on server",{exact:true})).toBeVisible();
+      await expect(dialog(page).getByText("End-to-end encrypted")).toHaveCount(0);
+      await expect(button(page,"Share file")).toHaveCount(0);
+      await field(page,fieldName).fill(value);
+      await button(page,"Save").click();
+      await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+      expect(nativeXml(await readFile(join(root,name)))).toContain(value);
+      await button(page,"Close file").click();
+      await open(page,name).click();
+      await expect(dialog(page).getByText(value,{exact:true})).toBeVisible();
+      if(kind==="Document"){
+        await button(page,"Version history").click();
+        await expect(dialog(page)).toHaveAccessibleName("Version history");
+        await button(page,"Done").click();
+      }else await button(page,"Close file").click();
+    }
+    const name="Field report.odt";
+    await open(page,name).click();
+    await button(page,"Edit").click();
+    const outside=Buffer.from(await blank("odt").arrayBuffer());
+    await writeFile(join(root,name),outside);
+    await field(page,"Paragraph 1").fill("From an open tab");
+    await button(page,"Save").click();
+    await expect(dialog(page).getByRole("alert")).toContainText("changed on the server");
+    await screenshot(page,"native-office-conflict");
+    await button(page,"Save a copy").click();
+    await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+    expect((await readFile(join(root,name))).equals(outside)).toBe(true);
+    const copy="Field report (copy).odt";
+    expect(nativeXml(await readFile(join(root,copy)))).toContain("From an open tab");
+    await field(page,"Paragraph 1").fill("Only the copy changes");
+    await button(page,"Close file").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(open(page,copy)).toBeVisible();
+    expect(nativeXml(await readFile(join(root,copy)))).toContain("Only the copy changes");
+    expect((await readFile(join(root,name))).equals(outside)).toBe(true);
+    await open(page,copy).click();
+    await button(page,"Edit").click();
+    await writeFile(join(root,copy),outside);
+    await field(page,"Paragraph 1").fill("Discard me");
+    await button(page,"Save").click();
+    await button(page,"Discard edits").click();
+    await button(page,"Discard changes").click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect((await readFile(join(root,copy))).equals(outside)).toBe(true);
+    await button(page,"My drive").click();
+    await expect(heading(page,"My drive")).toBeVisible();
+    await expect(open(page,name)).toHaveCount(0);
+    await expect(open(page,copy)).toHaveCount(0);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("native documents move from Quick edit into full Writer and back to the same file",async({page,drive,context,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror||browserName!=="chromium","Uses the verified Office mirror with worker WebGL");
+  const base=await mkdtemp(join(tmpdir(),"drive-library-writer-"));
+  let release!:()=>void;
+  const held=new Promise<void>(resolve=>{release=resolve;});
+  try{
+    drive.environment.DRIVE_OFFICE=mirror!;
+    await context.route("**/office/v1/assets/soffice.data",async route=>{await held;await route.continue();});
+    const root=await configure(page,drive,base);
+    await createNativeOffice(page,"Document","Lake log");
+    await field(page,"Paragraph 1").fill("Survey of the estuary");
+    release();
+    await expect(button(page,"Open in Writer")).toBeEnabled({timeout:60_000});
+    await button(page,"Open in Writer").click();
+    const frame=page.frameLocator('iframe[title="Office editor"]');
+    await expect(frame.locator("canvas")).toBeFocused({timeout:45_000});
+    await page.keyboard.type("Spring ");
+    await button(page,"Save").click();
+    await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+    await screenshot(page,"native-writer");
+    await button(page,"Close file").click();
+    await expect(dialog(page)).toHaveCount(0);
+    const name="Lake log.odt";
+    expect(nativeXml(await readFile(join(root,name))).replace(/<[^>]+>/g,"")).toContain("Spring Survey of the estuary");
+    await open(page,name).click();
+    await expect(page.locator("dialog[open] canvas").first()).toBeVisible({timeout:30_000});
+    await button(page,"File options").click();
+    const pdf=await bytes(page,()=>button(page,"Export PDF").click());
+    expect(pdf.data.subarray(0,5).toString()).toBe("%PDF-");
+    await button(page,"Close file").click();
+  }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
 });

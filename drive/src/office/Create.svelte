@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { FileSpreadsheet, FileText, Presentation } from "@lucide/svelte";
+  import type { ServerDocuments } from "../filesystem/office";
   import { message, type Bridge } from "../bridge";
   import { safeName } from "../model";
   import type { Folder, Item } from "../types";
@@ -10,8 +11,8 @@
   import Progress from "./Progress.svelte";
   import type { Runtime } from "./runtime.svelte";
 
-  let {bridge,folder,close,open,runtime,source,initialName}:{
-    bridge:Bridge;folder:Folder;runtime?:Runtime;source?:WriterSource;initialName:string;close:()=>void;open:(file:Item)=>void;
+  let {bridge,server,folder,close,open,runtime,source,initialName}:{
+    bridge:Bridge;server?:ServerDocuments;folder:Folder;runtime?:Runtime;source?:WriterSource;initialName:string;close:()=>void;open:(file:Item)=>void;
   }=$props();
   const types=[
     {ext:"odt",label:"Document",icon:FileText},
@@ -33,6 +34,7 @@
       const filename=safeName(base+"."+type);
       const {space,node:parent}=folder;
       const bytes=source?writerCopy(source.state):blank(type);
+      if(server){open(await server.create(filename,bytes));return;}
       const node=await bridge.call("upload",{space,parent,name:filename,media:bytes.type,modified:Date.now()},bytes);
       open({...await bridge.call("entry",{space,node}),space});
     } catch(e){error=message(e);}
@@ -61,7 +63,11 @@
     {#if source}
       <p>Text and formatting are copied. Fields and list items appear as text at the end.</p>
     {:else}
+      {#if server}
+        <p>Saved as a regular OpenDocument file in <bdi>{folder.name}</bdi>. Anyone with server access to this folder can read it.</p>
+      {:else}
       <p>Saved as an encrypted OpenDocument file in <bdi>{folder.name}</bdi>.</p>
+      {/if}
     {/if}
     {#if runtime?.phase}
       <Progress {runtime}/>

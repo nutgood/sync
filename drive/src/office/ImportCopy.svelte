@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { FilePenLine } from "@lucide/svelte";
+  import type { ServerDocuments } from "../filesystem/office";
   import { message, type Bridge } from "../bridge";
   import { safeName } from "../model";
   import { ROOT, type Item } from "../types";
@@ -8,8 +9,8 @@
   import Button from "../ui/Button.svelte";
   import Modal from "../ui/Modal.svelte";
 
-  let {bridge,space,name,bytes,format,close,open}:{
-    bridge:Bridge;space:string;name:string;bytes:Blob;format:Destination;
+  let {bridge,server,space,name,bytes,format,close,open}:{
+    bridge:Bridge;server?:ServerDocuments;space:string;name:string;bytes:Blob;format:Destination;
     close:()=>void;open:(file:Item)=>void;
   }=$props();
   let title=$state(untrack(()=>name.replace(/\.[^/.]+$/,"")));
@@ -23,6 +24,7 @@
       const suffix="."+format;
       const base=title.trim();
       const filename=safeName(safeName(base.toLowerCase().endsWith(suffix)?base.slice(0,-4):base)+suffix);
+      if(server){open(await server.create(filename,bytes));return;}
       const node=await bridge.call("upload",{space,parent:ROOT,name:filename,media:bytes.type,modified:Date.now()},bytes);
       open({...await bridge.call("entry",{space,node}),space});
     } catch(e){error=message(e);}
@@ -32,7 +34,7 @@
 
 <Modal title="Edit a copy" onClose={close} {busy}>
   <form onsubmit={submit}>
-    <p>Save an editable {format.toUpperCase()} copy in My drive. The original stays unchanged. Some formatting and embedded features may differ after conversion.</p>
+    <p>Save an editable {format.toUpperCase()} copy in <bdi>{server?.folder.name??"My drive"}</bdi>. {#if server}This copy will be unencrypted on the server. {/if}The original stays unchanged. Some formatting and embedded features may differ after conversion.</p>
     <label>Copy name
       <span><input bind:value={title} required disabled={busy} aria-label="Copy name"/>.{format}</span>
     </label>

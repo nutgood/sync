@@ -1,0 +1,63 @@
+import { conflict,copyName,display,reason,type LibraryClient } from "./client";
+import type { NativeEntry } from "./types";
+import type { Browser } from "./browser.svelte";
+import type { Item,Folder } from "../types";
+
+// These references are for rendering and browser edit locks only. Never
+// pass them to the encrypted worker's draft, sharing or derivative APIs.
+export class ServerDocuments {
+  readonly folder:Folder;
+  readonly api:LibraryClient;
+  private entries=new Map<string,NativeEntry>();
+  constructor(private browser:Browser,private versions:(file:NativeEntry)=>void) {
+    this.api=browser.api;
+    const {id,name}=this.api.library;
+    this.folder={space:"filesystem:"+id,node:String(browser.parent),
+      name:browser.location.path.at(-1)?.name??name};
+  }
+  get writable(){return this.browser.writable && this.browser.api.library.id===this.api.library.id;}
+  item(entry:NativeEntry):Item{
+    const item=display(entry);
+    this.entries.set(item.id,entry);
+    return {...item,space:this.folder.space};
+  }
+  private resolve(file:Item){
+    const source=this.entries.get(file.id);
+    if(!source || file.space!==this.folder.space || String(source.version)!==file.version)
+      throw Error("This document is no longer available. Reopen it from the library.");
+    return source;
+  }
+  download(file:Item){return this.browser.download(this.resolve(file));}
+  history(file:Item){this.versions(this.resolve(file));}
+  changed=()=>{void this.browser.refresh();};
+  read(file:Item,signal:AbortSignal,start=0,end=file.size??0){
+    return this.api.read(this.resolve(file),start,end,signal);
+  }
+  private async write(name:string,data:Blob,prior?:NativeEntry){
+    if(!this.writable)throw Error("This library is not writable right now.");
+    const parent=prior?.parent??Number(this.folder.node);
+    try{
+      const file=await this.api.write(parent,name,data,prior,new AbortController().signal,()=>{});
+      return this.item(file);
+    }catch(e){
+      if(conflict(e)){
+        if(prior)throw new DocumentConflict();
+        throw Error("That name is already used. Choose a different name.");
+      }
+      throw Error(reason(e));
+    }
+  }
+  create(name:string,data:Blob){return this.write(name,data);}
+  save(file:Item,data:Blob){return this.write(file.name,data,this.resolve(file));}
+  async copy(file:Item,data:Blob){
+    const parent=this.resolve(file).parent;
+    const {entries}=await this.api.list(parent);
+    return this.create(copyName(file.name,entries),data);
+  }
+}
+
+export class DocumentConflict extends Error {
+  constructor(){
+    super("The original changed on the server. Save a separate copy to keep both versions.");
+  }
+}

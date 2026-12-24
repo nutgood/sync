@@ -477,7 +477,8 @@
           {#if library && loc.library}
             {#key library.id}
               <ServerLibrary bind:this={libraryView} {bridge} {library} location={loc.library} query={libraryFilter}
-                go={l=>drive.go("drive",[],l)} {success} paused={drive.paused} renew={onRenew}/>
+                go={l=>drive.go("drive",[],l)} {success} paused={drive.paused} renew={onRenew}
+                office={(server,file)=>void office(w=>file?w.open(server.item(file),false,server):w.start(server.folder,"",server))}/>
             {/key}
           {:else}
           {#if !top && !searching}

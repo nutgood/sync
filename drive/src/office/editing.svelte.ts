@@ -1,6 +1,7 @@
 import { message } from "../bridge";
 import { saveBlob } from "../common";
 import type { FileDraft } from "../draft";
+import { DocumentConflict, type ServerDocuments } from "../filesystem/office";
 import { syncOrigin } from "../endpoint";
 import { safeName, target } from "../model";
 import type { Session } from "../session";
@@ -37,6 +38,7 @@ function copyName(file:Item,conflict:boolean,taken:Set<string>){
 export type Recovery={meta:Draft;blob:Blob};
 type Checkpoint=Recovery|{meta:Draft;parts:Record<string,string>};
 interface Hooks {
+  server?:ServerDocuments;
   version:(file:Item,bytes:Blob)=>void;
   copy:(file:Item)=>void;
 }
@@ -62,6 +64,7 @@ export class Editing {
   private timer?:ReturnType<typeof setTimeout>;
   private publish?:ReturnType<typeof setTimeout>;
   private closed=false;
+  private discarding=false;
   private capturing=false;
   private delay=300;
   private readonly media:string;
@@ -120,7 +123,7 @@ export class Editing {
   }
   private run(work:()=>Promise<void>){
     const job=this.queue.then(async()=>{
-      if(this.closed) return false;
+      if(this.closed || this.discarding) return false;
       try {await work();return true;}
       catch(err){this.error=message(err);return false;}
     });
@@ -139,7 +142,10 @@ export class Editing {
       const seed=patch && !(this.draft && "parts" in this.draft);
       const blob=patch ? new Blob([JSON.stringify(patch.parts)]) : await this.editor.snapshot();
       if(this.closed) return;
-      const meta=await this.session.bridge.call("stageDraft",{
+      // Native documents are online files. Keep their checkpoint in
+      // memory while editing, never in an encrypted space's draft store.
+      const meta:Draft=this.hooks.server ? {...target(this.file),name:this.file.name,media:this.media,
+        version:this.base,revision:String(n),time:Date.now()} : await this.session.bridge.call("stageDraft",{
         ...target(this.file), name:this.file.name, media:this.media, version:this.base, previous:this.draft?.meta.revision,
         partial:!!patch,base:seed ? patch.base : undefined,
       },blob);
@@ -194,6 +200,29 @@ export class Editing {
       await this.capture();
     });
   }
+  private async publishNative(blob:Blob,copy:boolean){
+    const server=this.hooks.server!;
+    let file:Item;
+    try{
+      file=await (copy?server.copy(this.file,blob):server.save(this.file,blob));
+    }catch(e){
+      if(e instanceof DocumentConflict)this.conflict=true;
+      throw e;
+    }
+    if(copy){
+      const release=await reserve(this.session,file);
+      this.release();
+      this.release=release;
+    }
+    this.file=file;
+    this.base=file.version!;
+    this.hooks.version(file,blob);
+    this.conflict=false;
+    this.draft=null;
+    this.savedAt=Date.now();
+    this.error="";
+  }
+
   save(explicit=true){
     clearTimeout(this.publish);
     return this.run(async()=>{
@@ -205,6 +234,7 @@ export class Editing {
         if(this.conflict) throw Error(this.error);
         const {meta}=this.draft;
         const blob=await this.savedBytes(this.draft);
+        if(this.hooks.server)return await this.publishNative(blob,false);
         const ref=target(this.file);
         let version:string;
         try {
@@ -234,6 +264,7 @@ export class Editing {
         await this.commit();
         await this.capture();
         const blob=await (this.draft?this.savedBytes(this.draft):this.editor.snapshot());
+        if(this.hooks.server)return await this.publishNative(blob,true);
         const {home:space,bridge}=this.session;
         const list=async()=>new Set((await bridge.call("list",{space,parent:ROOT})).map(item=>item.name));
         let taken=await list();
@@ -271,10 +302,20 @@ export class Editing {
     return this.editor.exportPdf?.();
   }
   async finish(keepDraft=false){
-    const ok=keepDraft ? await this.flush() : await this.save();
-    if(!ok || this.dirty) return false;
+    if(keepDraft && this.hooks.server){
+      // Native edits have no persistent draft. A confirmed discard must
+      // never flush the editor or let an autosave timer publish it.
+      this.discarding=true;
+      clearTimeout(this.timer);
+      clearTimeout(this.publish);
+      this.timer=undefined;
+      await this.queue;
+    }else {
+      const ok=keepDraft ? await this.flush() : await this.save();
+      if(!ok || this.dirty) return false;
+    }
     try {await this.editor.close();}
-    catch(err){this.error=message(err);return false;}
+    catch(err){this.discarding=false;this.error=message(err);return false;}
     this.dispose();
     return true;
   }

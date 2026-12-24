@@ -2,7 +2,7 @@
   import { onMount,untrack } from "svelte";
   import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Download, Ellipsis, FilePenLine,
     FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, HardDrive, History, Info, LockKeyholeOpen,
-    RefreshCw, RotateCcw, Trash2, Upload, X } from "@lucide/svelte";
+    RefreshCw, RotateCcw, Trash2, Upload, X, PanelsTopLeft } from "@lucide/svelte";
   import type { Bridge } from "../bridge";
   import { date, readable } from "../common";
   import { anchor, type MenuAnchor, type Order } from "../library";
@@ -13,6 +13,8 @@
   import FileIcon from "../ui/FileIcon.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
+  import { ambiguousTemplate,isCompound,supported } from "../office/formats";
+  import { ServerDocuments } from "./office";
   import { Browser } from "./browser.svelte";
   import { display,reason } from "./client";
   import type { Library, Location, NativeEntry } from "./types";
@@ -22,9 +24,10 @@
   import Pending from "./Pending.svelte";
   import type { Dialog } from "./dialogs";
 
-  let {bridge,library,location,query,go,success,paused,renew}:{
+  let {bridge,library,location,query,go,success,paused,renew,office}:{
     bridge:Bridge;library:Library;location:Location;query:string;go:(loc:Location)=>void;
     success:(message:string)=>void;paused:boolean;renew:()=>void;
+    office:(server:ServerDocuments,file?:NativeEntry)=>void;
   }=$props();
   const browser=new Browser(untrack(()=>bridge),()=>library,()=>location,()=>paused,text=>success(text));
   const trash=$derived(location.trash);
@@ -59,6 +62,9 @@
   const home=()=>go({id:library.id,path:[],trash:false});
   export function refresh(){error="";void browser.refresh();}
   function close(){dialog=undefined;}
+  function documents(){
+    return new ServerDocuments(browser,file=>dialog={kind:"versions",file});
+  }
   function enter(file:NativeEntry) {
     if(trash){
       if(edit && file.recoverable)dialog={kind:"restore",file};
@@ -66,6 +72,17 @@
       else dialog={kind:"info"};
     }else if(file.kind==="folder"){
       go({...location,path:[...here,{node:file.node,name:file.name}]});
+    }else if(supported(display(file))){
+      if(ambiguousTemplate(file.name)){
+        const start=location;
+        void perform(async()=>{
+          const bytes=file.size<8?new Uint8Array():new Uint8Array(await (
+            await browser.api.read(file,0,8,new AbortController().signal)).arrayBuffer());
+          if(start!==location || dialog)return;
+          if(isCompound(bytes))office(documents(),file);
+          else dialog={kind:"preview",file};
+        });
+      }else office(documents(),file);
     }else dialog={kind:"preview",file};
   }
   function sort(by:Order["by"]){
@@ -290,6 +307,7 @@
       <Option icon={FolderUp} action={()=>folders.click()}>Upload folder</Option>
       <hr/>
       <Option icon={FilePlus2} action={()=>dialog={kind:"note"}}>New text file</Option>
+      <Option icon={PanelsTopLeft} action={()=>office(documents())}>New Office file</Option>
     {/if}
   </Menu>
 {/if}

@@ -1,34 +1,31 @@
 <script lang="ts">
-  import { onDestroy,untrack } from "svelte";
+  import { untrack } from "svelte";
   import { Download, FilePenLine, History, LockKeyholeOpen, Save } from "@lucide/svelte";
   import { date,fileType,readable } from "../common";
   import { parseSheet, separator } from "../csv";
-  import { maxPdf } from "../office/formats";
+  import { ambiguousTemplate } from "../office/formats";
   import { preview } from "../preview.svelte";
   import CsvEditor from "../CsvEditor.svelte";
   import FileContent from "../FileContent.svelte";
   import Button from "../ui/Button.svelte";
   import Modal from "../ui/Modal.svelte";
-  import Spinner from "../ui/Spinner.svelte";
   import type { Browser } from "./browser.svelte";
   import type { NativeEntry } from "./types";
   import { display,reason } from "./client";
 
   let {browser,file,close,versions}:{browser:Browser;file:NativeEntry;close:()=>void;versions:()=>void}=$props();
-  const item=$derived(display(file));
+  // The library already checked the header before sending a template
+  // here. Compound Word and PowerPoint files open in Office instead.
+  const item=$derived(ambiguousTemplate(file.name)?{...display(file),media:"text/plain"}:display(file));
   const type=$derived(fileType(item));
   const client=untrack(()=>browser.api);
   const source=$derived(client.preview(file));
   const get=preview(()=>source,()=>item,false);
   const data=$derived(get());
-  const life=new AbortController();
-  const pdf=$derived({size:file.size,signal:life.signal,
-    read:(start:number,end:number,signal:AbortSignal)=>client.read(file,start,end,signal)});
   let editing=$state(false),busy=$state(false),discard=$state(false);
   let text=$state(""),error=$state("");
   const sheet=$derived(type==="sheet" && editing?parseSheet(text,separator(item)):null);
   const dirty=$derived(editing && text!==data.text?.body);
-  onDestroy(()=>life.abort());
 
   function dismiss(){
     if(dirty)discard=true;
@@ -58,14 +55,6 @@
     {:else}
       <textarea aria-label="File contents" spellcheck="false" data-focus bind:value={text} disabled={busy}></textarea>
     {/if}
-  {:else if type==="pdf" && file.size<=maxPdf && file.size>0}
-    {#await import("../reader/InlinePdf.svelte")}
-      <Spinner/>
-    {:then module}
-      <module.default source={pdf}/>
-    {:catch}
-      <p class="notice error">The PDF reader could not load.</p>
-    {/await}
   {:else}
     <FileContent file={item} {data} bridge={source}/>
   {/if}

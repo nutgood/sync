@@ -4,6 +4,7 @@
   import { trackDraft } from "../draft";
   import { message } from "../bridge";
   import { date, saveBlob } from "../common";
+  import type { ServerDocuments } from "../filesystem/office";
   import type { Session } from "../session";
   import { ROOT, type Draft, type Folder, type Item, type SyncStatus } from "../types";
   import Button from "../ui/Button.svelte";
@@ -32,7 +33,7 @@
   let runtime=$state.raw<Runtime>();
   let view=$state.raw<View>();
   let settings=$state(false);
-  let create=$state.raw<{folder:Folder;name:string;source?:WriterSource;done?:()=>void}>();
+  let create=$state.raw<{folder:Folder;name:string;server?:ServerDocuments;source?:WriterSource;done?:()=>void}>();
   let presenting=$state(false);
   let discard=$state(false);
   let importing=$state(false);
@@ -83,9 +84,10 @@
       }
     });
   }
-  export function open(file:Item,edit=false){
+  export function open(file:Item,edit=false,server?:ServerDocuments){
     if(!alive || view) return;
-    const v=view=new View(session,file,engine(),{edit:canEdit(file),change,copied});
+    const v=view=new View(session,file,engine(),{server,edit:server?server.writable:canEdit(file),
+      change:server?.changed??change,copied});
     desk.showModal();
     void v.start().then(async()=>{
       if(edit && view===v && !v.failure) await v.editPreferred();
@@ -105,8 +107,8 @@
     if(v.editor) await v.useFullEditor();
     else await v.fullPreview(false).catch(e=>v.warning=message(e));
   }
-  export function start(folder:Folder,name=""){
-    create={folder,name};
+  export function start(folder:Folder,name="",server?:ServerDocuments){
+    create={folder,name,server};
     if(!viewer) void engine().preload();
   }
   export function copyDocument(source:WriterSource,done:()=>void){
@@ -114,11 +116,11 @@
     create={folder:{space:session.home,node:ROOT,name:"My drive"},name:source.name.replace(/\.odt$/i,""),source,done};
     void engine().preload();
   }
-  function created(file:Item){
+  function created(file:Item,server=create?.server){
     create?.done?.();
     create=undefined;
-    change();
-    void tick().then(()=>open(file,true));
+    if(server)server.changed();else change();
+    void tick().then(()=>open(file,true,server));
   }
   export function queue(list:Target[]){
     // Upload completion never waits for optional previews. Generate one at
@@ -150,15 +152,22 @@
     presenting=true;
     void screen.requestFullscreen?.().catch(()=>{});
   }
+  function versions(){
+    const server=view?.server;
+    return close(server?file=>server.history(file):history);
+  }
   async function close(next?:(file:Item)=>void,keep=false){
     if(closing || !view) return;
     if(presenting){end();return;}
+    if(!keep && view.server && view.editor?.stopped && (view.editor.draft || view.editor.dirty)){
+      discard=true;return;
+    }
     closing=true;
     try {
       if(!await view.leave(keep)) return;
       const file=view.file;
       const update=view.needsPreview();
-      if(keep) notify("Encrypted draft kept in this browser");
+      if(keep && !view.server) notify("Encrypted draft kept in this browser");
       dismiss();
       if(update) queue([{space:file.mount??file.space,node:file.mount?ROOT:file.id}]);
       next?.(file);
@@ -182,7 +191,7 @@
 </script>
 
 <svelte:window onkeydown={key} onbeforeunload={e=>{
-  if(view?.editor?.dirty || view?.editor?.saving){e.preventDefault();e.returnValue=true;}
+  if(view?.editor?.dirty || view?.editor?.saving || (view?.server && view.editor?.draft)){e.preventDefault();e.returnValue=true;}
 }}/>
 <svelte:document onvisibilitychange={()=>{if(document.hidden && view?.editor) void view.editor.flush();}}
   onfullscreenchange={()=>{if(!document.fullscreenElement) presenting=false;}}/>
@@ -191,15 +200,19 @@
     {#if view && !presenting}
       {const v=$derived(view)}
       {const edit=$derived(view.editor)}
-      <Toolbar view={v} {status} {viewer} canEdit={canEdit(v.file)} settings={configure} copy={()=>importing=true}
-        share={canShare(v.file)?()=>close(share):undefined}
-        history={viewer?undefined:()=>close(history)} close={()=>close()} {present}/>
+      <Toolbar view={v} {status} {viewer} canEdit={v.server?v.server.writable:canEdit(v.file)} settings={configure} copy={()=>importing=true}
+        share={!v.server && canShare(v.file)?()=>close(share):undefined}
+        history={viewer?undefined:versions} close={()=>close()} {present}/>
       {#if edit?.error}
         <div class="band issue" role="alert">
           <span>{edit.error}</span>
           {#if !edit.stopped}
-            <Button disabled={edit.saving} onclick={()=>edit.copy()}>Save a copy to My drive</Button>
-            {#if edit.draft && !edit.dirty}<Button disabled={edit.saving} onclick={()=>close(undefined,true)}>Keep draft and close</Button>{/if}
+            <Button disabled={edit.saving} onclick={()=>edit.copy()}>{v.server?"Save a copy":"Save a copy to My drive"}</Button>
+            {#if !v.server && edit.draft && !edit.dirty}<Button disabled={edit.saving} onclick={()=>close(undefined,true)}>Keep draft and close</Button>{/if}
+          {/if}
+          {#if v.server}
+            <Button disabled={edit.saving} onclick={()=>edit.download()}>Download changes</Button>
+            <Button disabled={edit.saving} onclick={()=>discard=true}>Discard edits</Button>
           {/if}
         </div>
       {:else if v.draft}
@@ -299,12 +312,20 @@
 </dialog>
 
 {#if importing && view?.original && view.converted && !viewer}
-  <ImportCopy {bridge} space={session.home} name={view.file.name} bytes={view.converted}
-    format={view.original.destination} close={()=>importing=false} open={file=>{dismiss();created(file);}}/>
+  <ImportCopy {bridge} server={view.server} space={session.home} name={view.file.name} bytes={view.converted}
+    format={view.original.destination} close={()=>importing=false} open={file=>{const server=view?.server;dismiss();created(file,server);}}/>
 {:else if create}
-  <Create {bridge} {runtime} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
+  <Create {bridge} {runtime} server={create.server} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
+{:else if discard && view?.server}
+  <Modal title="Discard your changes?" onClose={()=>discard=false}>
+    <p>Unsaved edits in this tab will be lost. The file on the server will stay as it is.</p>
+    <div class="modal-actions">
+      <Button onclick={()=>discard=false}>Keep editing</Button>
+      <Button class="danger" onclick={()=>{discard=false;void close(undefined,true);}}>Discard changes</Button>
+    </div>
+  </Modal>
 {:else if discard && view}
   <Modal title="Discard this local draft?" onClose={()=>discard=false}>
     <p>This permanently removes the unsaved changes from this browser. The version in Drive stays as it is.</p>

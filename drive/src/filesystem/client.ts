@@ -129,13 +129,13 @@ export class LibraryClient {
   }
 
   async write(parent:number,name:string,data:Blob,replace:NativeEntry|undefined,signal:AbortSignal,progress:Progress,
-    resolve:(name:string)=>Promise<string|undefined>){
+    resolve?:(name:string)=>Promise<string|undefined>){
     validate(name);
     const begin=(name:string,old?:NativeEntry)=>this.request({
       op:"begin",parent,name,size:data.size,modified:data instanceof File?data.lastModified:undefined,replace:old?target(old):undefined,
     },"upload");
     const staged=await begin(name,replace).catch(async err=>{
-      if(!conflict(err))throw err;
+      if(!resolve || !conflict(err))throw err;
       const copy=await resolve(name);
       if(!copy)throw new DOMException("Upload cancelled.","AbortError");
       name=validate(copy);
@@ -171,7 +171,7 @@ export class LibraryClient {
   }
 
   private async continueWrite(upload:string,name:string,data:Blob,from:number,signal:AbortSignal,progress:Progress,
-    resolve:(name:string)=>Promise<string|undefined>,fresh:boolean){
+    resolve:((name:string)=>Promise<string|undefined>)|undefined,fresh:boolean){
     try{
       progress(from,data.size);
       for(let offset=from;offset<data.size;){
@@ -189,7 +189,7 @@ export class LibraryClient {
           const result=await retry(()=>this.request({op:"finish",upload,copyAs},"entry"),signal);
           return result.entry;
         }catch(e){
-          if(!conflict(e))throw e;
+          if(!resolve || !conflict(e))throw e;
           copyAs=await resolve(copyAs??name);
           if(!copyAs)throw new DOMException("Upload cancelled.","AbortError");
           validate(copyAs);

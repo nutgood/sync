@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowDownToLine, Check, Download, Ellipsis, FileDown, FilePenLine, FileSpreadsheet, FileText, History,
-    LockKeyhole, MonitorDown, Pencil, Play, Presentation, Save, Share2, X } from "@lucide/svelte";
+    LockKeyhole, LockKeyholeOpen, MonitorDown, Pencil, Play, Presentation, Save, Share2, X } from "@lucide/svelte";
   import type { SyncStatus } from "../types";
   import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
@@ -30,6 +30,8 @@
     if(editor.stopped) return "Closed";
     if(editor.saving) return "Saving…";
     if(editor.enteringCell) return "Editing cell · Enter to finish";
+    if(view.server && (editor.dirty || editor.draft)) return "Unsaved changes";
+    if(view.server && editor.savedAt) return "Saved";
     if(editor.dirty) return "Encrypting draft…";
     if(editor.draft) return "Draft saved on this device";
     if(editor.savedAt && (!status?.online || status.blocked || status.pending)) return "Saved locally";
@@ -51,12 +53,13 @@
   <div class="info">
     <h2 title={view.file.name}><bdi>{view.file.name}</bdi></h2>
     <div class="meta">
-      {#if busy || view.preparing}<Spinner size={12}/>{:else if statusText==="Saved"}<Check size={13}/>{:else}<LockKeyhole size={12}/>{/if}
+      {#if busy || view.preparing}<Spinner size={12}/>{:else if statusText==="Saved"}<Check size={13}/>{:else if view.server}<LockKeyholeOpen size={12}/>{:else}<LockKeyhole size={12}/>{/if}
       <span aria-live="polite">{statusText}</span>
       {#if view.full}<strong>{view.app}</strong>{:else if allowed && active && !editor && runtime.ready}
         <strong class="ready">{view.app} ready</strong>
       {/if}
-      <span class="privacy-note">End-to-end encrypted</span>
+      {#if view.server}<span class="host-label">Unencrypted on server</span>
+      {:else}<span class="privacy-note">End-to-end encrypted</span>{/if}
     </div>
   </div>
   <div class="actions">
@@ -67,7 +70,7 @@
       {#if kind==="presentation" && (view.pdf||view.basic?.pages.length)}
         <Button icon={Play} class="present" disabled={busy} onclick={present}>Present</Button>
       {/if}
-      {#if !viewer && view.converted}
+      {#if !viewer && view.converted && (!view.server || canEdit)}
         <Button icon={Pencil} class="primary" disabled={busy} onclick={copy}>Edit a copy</Button>
       {:else if allowed && (editFull||!view.basic||view.basic.editable)}
         <Button icon={Pencil} class="primary" title={active?"Edit in "+view.app:undefined}
@@ -100,7 +103,7 @@
               {/if}
               <button type="button" disabled={busy} onclick={()=>action(settings)}><MonitorDown size={16}/>Office settings</button>
             {/if}
-            <button type="button" disabled={busy} onclick={()=>action(()=>editor.copy())}><ArrowDownToLine size={16}/>Save a copy to My drive</button>
+            <button type="button" disabled={busy} onclick={()=>action(()=>editor.copy())}><ArrowDownToLine size={16}/>{view.server?"Save a copy":"Save a copy to My drive"}</button>
           {/if}
         </div>
       {/if}
@@ -122,6 +125,11 @@
   .meta strong{display:inline-flex;align-items:center;gap:5px;color:var(--ink);font-weight:570}
   .meta strong::before,.privacy-note::before{content:"·";color:var(--muted)}
   .privacy-note::before{margin-right:6px}
+  .host-label {color:#8a5004;background:#fff1d5;border-radius:5px;padding:2px 6px;font-weight:550}
+  @media(max-width:610px){
+    .meta:has(.host-label){flex-wrap:wrap;gap:2px 4px}
+    .host-label {font-size:10px}
+  }
   .actions{gap:5px}
   .actions :global(.button){margin-left:6px;padding:8px 16px;min-height:36px}
   .more{position:relative}

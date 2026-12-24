@@ -4,6 +4,7 @@ import { download } from "../content";
 import { saveBlob } from "../common";
 import { target } from "../model";
 import type { Session } from "../session";
+import type { ServerDocuments } from "../filesystem/office";
 import type { Item } from "../types";
 import type { Basic } from "./basic";
 import { type Cover, readCover, cache, key, saveCover, coverOfPdf } from "./covers";
@@ -15,7 +16,7 @@ import type { Pages } from "./pdf";
 import { readDraft } from "./recovery";
 import type { Runtime } from "./runtime.svelte";
 
-export type OpenOptions={edit:boolean;change:()=>void;copied:(file:Item)=>void};
+export type OpenOptions={server?:ServerDocuments;edit:boolean;change:()=>void;copied:(file:Item)=>void};
 
 export class View {
   file=$state.raw<Item>()!;
@@ -53,16 +54,18 @@ export class View {
 
   runtime=$state.raw<Runtime>()!;
   app=$derived(this.kind==="spreadsheet"?"Calc":this.kind==="presentation"?"Impress":"Writer");
+  get server(){return this.options.server;}
   constructor(private session:Session,file:Item,runtime:Runtime,private options:OpenOptions) {
     this.runtime=runtime;
     this.file=file;
     this.handler=handlerFor(file);
     this.signal=this.life.signal;
-    this.cover=cache(session.bridge).get(key(file));
+    if(!this.server)this.cover=cache(session.bridge).get(key(file));
   }
   private bytes(){
     const file=this.file;
-    return this.source??=this.session.bridge.preview({...target(file),version:this.session.viewer?undefined:file.version??undefined},false,this.signal)
+    return this.source??=(this.server ? this.server.read(file,this.signal)
+      : this.session.bridge.preview({...target(file),version:this.session.viewer?undefined:file.version??undefined},false,this.signal))
       .catch(err=>{this.source=undefined;throw err;});
   }
   private parse(){
@@ -106,9 +109,9 @@ export class View {
       await this.showPdf(undefined,false);
       return;
     }
-    if(!viewer) {
+    if(!viewer)void this.warm();
+    if(!viewer && !this.server) {
       void readDraft(bridge,target(file)).then(d=>{this.draft=d;}).catch(err=>{this.warning=message(err);});
-      void this.warm();
       if(file.version){
         this.cover=await readCover(bridge,file,this.signal,true).catch(()=>this.cover);
         this.signal.throwIfAborted();
@@ -124,7 +127,7 @@ export class View {
     }
     const basic=await this.parse();
     this.signal.throwIfAborted();
-    if(!this.cover && basic.pages.length) await this.thumbnail(basic,false);
+    if(!this.server && !this.cover && basic.pages.length) await this.thumbnail(basic,false);
     if(!viewer && !basic.readonly) void this.fullPreview(false).catch(()=>{});
   }
   private async warm(){
@@ -148,7 +151,8 @@ export class View {
     this.signal.throwIfAborted();
     const file={...target(this.file),version};
     return openPdf({size,signal:this.signal,read:(start,end,signal)=>
-      this.session.bridge.preview({...file,range:[start,end]},false,signal)});
+      this.server?this.server.read(this.file,signal,start,end):
+        this.session.bridge.preview({...file,range:[start,end]},false,signal)});
   }
   private async showPdf(bytes:Blob|undefined,publish:boolean){
     const doc=bytes?await pdf.preview(this.file,bytes):await this.originalPdf();
@@ -157,7 +161,7 @@ export class View {
     this.previewBytes=bytes;
     this.pdf=doc;
     this.page=Math.min(this.page,doc.count);
-    if(!this.cover?.exact || publish) {
+    if(!this.server && (!this.cover?.exact || publish)) {
       const file=this.file;
       const {bridge}=this.session;
       try {
@@ -208,7 +212,7 @@ export class View {
   }
   async publish(){
     const {bridge}=this.session;
-    if(this.original) return;
+    if(this.original || this.server) return;
     if(!this.file.version || this.session.viewer || !this.options.edit || this.pushed) return;
     if(this.handler===pdf){
       const pages=await this.originalPdf();
@@ -257,7 +261,7 @@ export class View {
       release=await reserve(this.session,this.file);
       await this.start();
       this.signal.throwIfAborted();
-      const latest=await readDraft(this.session.bridge,target(this.file));
+      const latest=this.server?null:await readDraft(this.session.bridge,target(this.file));
       this.draft=latest;
       if(latest && !recover) throw Error("Recover or discard your draft before starting a new edit.");
       if(!latest && recover) throw Error("This draft has already been saved or discarded.");
@@ -282,7 +286,7 @@ export class View {
           this.file=file;
           this.options.change();
         },
-        copy:this.options.copied,
+        copy:this.options.copied,server:this.server,
       },latest);
       if(recovery){
         this.basic?.dispose();
@@ -306,7 +310,8 @@ export class View {
       if(notice==="save") void editor.save();
       if(notice==="closed"){
         editor.stopped=true;
-        editor.error="The full editor closed. Reopen the document to recover your latest encrypted draft.";
+        editor.error=this.server?"The full editor closed. Download your latest changes before closing."
+          :"The full editor closed. Reopen the document to recover your latest encrypted draft.";
       }
     };
   }
@@ -343,7 +348,7 @@ export class View {
     }
   }
   async discard(){
-    if(!this.draft) return;
+    if(!this.draft || this.server) return;
     try {
       await this.session.bridge.call("discardDraft",{...target(this.file),revision:this.draft.meta.revision});
       this.draft=null;
@@ -363,7 +368,8 @@ export class View {
   async download(){
     if(this.editor) return this.editor.download();
     try {
-      if(this.handler===pdf && !this.source) await download(this.session.bridge,this.file);
+      if(this.server && !this.source) await this.server.download(this.file);
+      else if(this.handler===pdf && !this.source) await download(this.session.bridge,this.file);
       else saveBlob(await this.bytes(),this.file.name);
     } catch(err){if((err as Error).name!=="AbortError") this.warning=message(err);}
   }
@@ -375,7 +381,7 @@ export class View {
       return true;
     } finally {this.working="";}
   }
-  needsPreview(){return this.changed;}
+  needsPreview(){return !this.server && this.changed;}
   dispose(){
     this.life.abort();
     this.editor?.dispose();
