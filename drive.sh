@@ -117,9 +117,7 @@ build_example() {
 
 build_web() {
     ensure_wasm wasm-bindgen
-    cargo build --locked --profile drive-web --target "$wasm" -p fsync-web
-    wasm-bindgen --target web --remove-name-section --out-name sync --out-dir drive/src/wasm \
-        "$CARGO_TARGET_DIR/$wasm/drive-web/fsync_web.wasm"
+    ./crates/fsync-web/build.sh --drive
     (
         cd drive
         ensure_packages
