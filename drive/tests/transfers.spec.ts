@@ -5,7 +5,8 @@ import { action, add, button, bytes, dialog, field, newFolder, open, pair, scree
 import { once } from "node:events";
 import { createServer, request } from "node:http";
 import { inspectWorker, expect, Instance, register, test } from "./fixtures";
-import { loopbackPort } from "./ports";
+import type { Duplex } from "node:stream";
+import { forwardUpgrade, loopbackPort } from "./ports";
 
 test("sync details measure encrypted reads and distinguish local changes from a running upload", async ({ drive, page, browser }) => {
   await register(page, drive.setup);
@@ -148,7 +149,12 @@ test("a proxy blocking WebSockets still allows automatic uploads and downloads a
     res.on("close",()=>upstream.destroy());
     req.pipe(upstream);
   });
-  proxy.on("upgrade",(_req,socket)=>{ blocked++; socket.destroy(); });
+  let allowUpgrades=false;
+  const sockets=new Set<Duplex>();
+  proxy.on("upgrade",(req,socket,head)=>{
+    if (allowUpgrades) forwardUpgrade(Number(port),sockets,req,socket,head);
+    else { blocked++; socket.destroy(); }
+  });
   proxy.listen(0,"127.0.0.1");
   await once(proxy,"listening");
   const address=proxy.address();
@@ -173,9 +179,15 @@ test("a proxy blocking WebSockets still allows automatic uploads and downloads a
     await button(page,"Sync details").click();
     await expect(dialog(page).getByText("Reconnecting",{exact:true})).toBeVisible();
     await screenshot(page,"http-fallback");
+    // Restore live updates without a reload, a new edit or a manual sync.
+    allowUpgrades=true;
+    await button(peer,"Sync details").click();
+    await Promise.all([page,peer].map(tab =>
+      expect(dialog(tab).getByText("Connected",{exact:true})).toBeVisible({timeout:20_000})));
   } finally {
     proxy.close();
     proxy.closeAllConnections();
+    for (const socket of sockets) socket.destroy();
     await peer.close();
     await server.cleanup();
   }

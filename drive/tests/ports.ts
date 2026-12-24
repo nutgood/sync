@@ -1,5 +1,7 @@
 import { once } from "node:events";
-import { createServer, type Server } from "node:net";
+import type { IncomingMessage } from "node:http";
+import { connect, createServer, type Server } from "node:net";
+import type { Duplex } from "node:stream";
 
 // Keep each socket bound until the whole group has an address. The OS
 // can immediately reuse a closed port for another origin in the same test.
@@ -25,4 +27,29 @@ export async function loopbackPorts(count: number) {
 
 export async function loopbackPort() {
   return (await loopbackPorts(1))[0];
+}
+
+// Forward an upgrade between loopback fixtures. Upgraded connections are
+// no longer owned by the HTTP server, so track them until teardown.
+export function forwardUpgrade(
+  port: number, peers: Set<Duplex>, req: IncomingMessage, socket: Duplex, head: Buffer,
+) {
+  const upstream = connect(port, "127.0.0.1");
+  peers.add(socket);
+  const stop = () => {
+    peers.delete(socket);
+    upstream.destroy();
+    socket.destroy();
+  };
+  socket.on("error", stop).on("close", stop);
+  upstream.on("error", stop).on("close", stop);
+  upstream.on("connect", () => {
+    const headers = [req.method + " " + req.url + " HTTP/1.1"];
+    for (let n = 0; n < req.rawHeaders.length; n += 2)
+      headers.push(req.rawHeaders[n] + ": " + req.rawHeaders[n + 1]);
+    upstream.write(headers.join("\r\n") + "\r\n\r\n");
+    if (head.length) upstream.write(head);
+    socket.pipe(upstream).pipe(socket);
+  });
+  return upstream;
 }

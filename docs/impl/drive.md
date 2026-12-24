@@ -132,7 +132,7 @@ Choose **Use another account** in the account menu to open a separate session. I
 
 The [multi-tab tests](../../drive/tests/tabs.spec.ts) cover concurrent writes while the host is down, signing out with an unfinished draft, simultaneous reloads, loss of the original tab during encryption, isolated accounts and fallback lock ownership.
 
-When a network blocks WebSocket upgrades, Drive switches to authenticated HTTP long polling. The shared queue still sends edits and receives changes automatically. **Sync details** shows **Reconnecting** for live updates. Drive retries the live connection every 30–60 seconds while polling continues. Live features such as cursors resume when the connection returns. The [proxy test](../../drive/tests/transfers.spec.ts) transfers and verifies a file between browsers with every WebSocket upgrade blocked.
+When a network blocks WebSocket upgrades, Drive switches to authenticated HTTP long polling. The shared queue still sends edits and receives changes automatically. **Sync details** shows **Reconnecting** for live updates. Sync retries the upgrade after 250–500 ms and increases the delay to 30–60 seconds if the gateway keeps blocking it. Successful HTTP polls do not reset that delay. Cursors resume when the live connection returns. The [proxy test](../../drive/tests/transfers.spec.ts) transfers and verifies a file while upgrades are blocked, then checks that both devices reconnect automatically.
 
 ### Refreshing a tab
 

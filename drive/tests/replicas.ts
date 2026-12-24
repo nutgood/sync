@@ -4,12 +4,11 @@
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createServer, request, type IncomingMessage } from "node:http";
-import { connect } from "node:net";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { Instance } from "./fixtures";
 import { Provider } from "./oidc-provider";
-import { loopbackPort } from "./ports";
+import { forwardUpgrade, loopbackPort } from "./ports";
 
 export const clusterDatabase = process.env.DRIVE_TEST_CLUSTER_DATABASE_FILE;
 
@@ -76,24 +75,8 @@ export class Replicas {
     this.provider.override = {groups: ["operators"]};
     this.proxy.on("upgrade", (req, socket, head) => {
       const i = this.route(req, true);
-      const upstream = connect(this.ports[i], "127.0.0.1");
-      this.peers.add(socket);
-      const stop = () => {
-        this.peers.delete(socket);
-        upstream.destroy();
-        socket.destroy();
-      };
-      socket.on("error", stop).on("close", stop);
-      upstream.on("error", stop).on("close", stop);
-      upstream.on("connect", () => {
-        this.sockets[i]++;
-        const headers = [req.method + " " + req.url + " HTTP/1.1"];
-        for (let n = 0; n < req.rawHeaders.length; n += 2)
-          headers.push(req.rawHeaders[n] + ": " + req.rawHeaders[n + 1]);
-        upstream.write(headers.join("\r\n") + "\r\n\r\n");
-        if (head.length) upstream.write(head);
-        socket.pipe(upstream).pipe(socket);
-      });
+      forwardUpgrade(this.ports[i], this.peers, req, socket, head)
+        .once("connect", () => this.sockets[i]++);
     });
     await new Promise<void>((done, fail) => {
       this.proxy.once("error", fail);

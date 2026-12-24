@@ -1340,10 +1340,12 @@ async fn reconnect(inner: &Inner, enabled: bool) -> Result<Connected, Error> {
     if !enabled {
         return futures::future::pending().await;
     }
+    // HTTP can recover between a failed upgrade and the first successful
+    // poll. Retry promptly, then back off even if HTTP keeps succeeding.
+    // Sharing HTTP's backoff would hammer a gateway that blocks upgrades.
+    let mut backoff = Backoff::new();
     loop {
-        let jitter = fsync_crypto::rng::u32().unwrap_or_default();
-        let delay = RT_PING_INTERVAL_MS + u64::from(jitter) % RT_PING_INTERVAL_MS;
-        inner.host.clock.sleep_ms(delay).await;
+        inner.host.clock.sleep_ms(backoff.next_delay()).await;
         match connect(inner).await {
             Ok(Some(connected)) => return Ok(connected),
             Ok(None) => return futures::future::pending().await,
@@ -1528,6 +1530,31 @@ mod flush_tests {
     use super::*;
     use crate::objects::tests::setup;
     use pollster::block_on;
+
+    #[test]
+    fn failed_upgrade_retries_early_then_backs_off_independently_of_http() {
+        let (srv, sync, _) = setup("probe@drive.invalid");
+        srv.enable_realtime();
+        srv.block_upgrades(true);
+        block_on(async {
+            let mut probe = Box::pin(reconnect(&sync.inner, true));
+            for ceiling in [
+                500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000,
+            ] {
+                let before = srv.clock.now.get();
+                assert!(futures::poll!(&mut probe).is_pending());
+                let delay = srv.clock.now.get() - before;
+                assert!((ceiling / 2..ceiling).contains(&delay), "delay {delay} ms");
+                // HTTP stays usable throughout the outage. A successful
+                // sync must not restart the WebSocket retry schedule.
+                sync.flush().await.unwrap();
+            }
+            srv.block_upgrades(false);
+            let connected = probe.await.unwrap();
+            assert_eq!(srv.rt_connects(), 1);
+            connected.rt.close().await;
+        });
+    }
 
     #[test]
     fn reconnect_delay_survives_typing_but_not_shutdown_or_refresh() {
