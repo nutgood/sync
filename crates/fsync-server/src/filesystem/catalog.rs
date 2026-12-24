@@ -69,6 +69,29 @@ impl Item {
     }
 }
 
+/// Only accept the artifacts of a partial first open. A lost local index
+/// must never cause the private bytes of an existing space to be adopted.
+fn empty_setup(state: &Path, paired: bool) -> Result<()> {
+    for entry in fs::read_dir(state)? {
+        let entry = entry?;
+        let md = fs::symlink_metadata(entry.path())?;
+        let ok = match entry.file_name().to_str() {
+            Some("objects" | "trash" | "work") if md.is_dir() => {
+                fs::read_dir(entry.path())?.next().is_none()
+            }
+            Some("writer.lock") => md.is_file() && md.nlink() == 1 && md.len() == 0,
+            Some("space.id") => paired && md.is_file() && md.nlink() == 1,
+            _ => false,
+        };
+        if !ok {
+            return Err(Fault::State(
+                "expected an empty private directory for a new index",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Catalog {
     pub fn open(index: &Path, info: Arc<Mapping>, clock: Arc<dyn Clock>) -> Result<Self> {
         info.verify_paths().map_err(|_| Fault::Offline)?;
@@ -80,25 +103,14 @@ impl Catalog {
         }
         config::private(&info.state)
             .map_err(|_| Fault::Bad("expected private state storage with mode 0700"))?;
-        if !known && fs::read_dir(&info.state)?.next().is_some() {
-            return Err(Fault::State(
-                "expected an empty private directory for a new index",
-            ));
-        }
         if known {
             let md = fs::symlink_metadata(&db_path)?;
-            if !md.is_file() || md.nlink() != 1 || !info.state.join("space.id").try_exists()? {
-                return Err(Fault::State(
-                    "the existing index must be paired with its original state directory",
-                ));
+            if !md.is_file() || md.nlink() != 1 {
+                return Err(Fault::State("invalid filesystem index"));
             }
-            for sub in ["objects", "trash", "work"] {
-                if !info.state.join(sub).is_dir() {
-                    return Err(Fault::State("missing state subdirectory"));
-                }
-            }
+        } else {
+            empty_setup(&info.state, false)?;
         }
-        let dirs = Dirs::open(&info.root, &info.state)?;
         let db = Connection::open_with_flags(
             &db_path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -107,6 +119,34 @@ impl Catalog {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             PRAGMA secure_delete=FAST; PRAGMA trusted_schema=OFF;",
         )?;
+        let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let initializing = match format {
+            0 if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                r.get::<_, bool>(0)
+            })? =>
+            {
+                empty_setup(&info.state, false)?;
+                true
+            }
+            1 => {
+                let unfinished = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='initializing')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                if unfinished {
+                    empty_setup(&info.state, true)?;
+                }
+                for sub in ["objects", "trash", "work"] {
+                    if !info.state.join(sub).is_dir() {
+                        return Err(Fault::State("missing state subdirectory"));
+                    }
+                }
+                unfinished
+            }
+            _ => return Err(Fault::State("unsupported filesystem index version")),
+        };
+        let dirs = Dirs::open(&info.root, &info.state)?;
         // Device numbers can change after a remount. Pair the index to the
         // exact private marker and exported directory instead.
         let root = Stamp::require(&dirs.root)?;
@@ -116,25 +156,50 @@ impl Catalog {
             info.owner.to_ascii_lowercase(),
             root.identity
         );
-        if known {
-            let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if format != 1 {
-                return Err(Fault::State("unsupported filesystem index version"));
-            }
-            let local: String = db.query_row("SELECT binding FROM volume", [], |r| r.get(0))?;
-            if !local.starts_with(&binding) || paths::read_marker(&dirs.state)? != local {
-                return Err(Fault::State(
-                    "index, state, owner and export must match the original library",
-                ));
-            }
-        } else {
+        // Store the random binding in the local database before publishing
+        // it to the mount. A power loss is retryable at either commit point.
+        if format == 0 {
+            // Another local index may have initialized this mount while
+            // we waited for its exclusive writer lock.
+            empty_setup(&info.state, false)?;
             let marker = format!("{binding}{}\n", token()?);
             let tx = db.unchecked_transaction()?;
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.execute("INSERT INTO volume VALUES (?)", [&marker])?;
-            paths::write_marker(&dirs.state, &marker)?;
+            tx.execute("CREATE TABLE initializing (unused INTEGER)", [])?;
             tx.commit()?;
             File::open(index)?.sync_all()?;
+        }
+        let local: String = db.query_row("SELECT binding FROM volume", [], |r| r.get(0))?;
+        if !local.starts_with(&binding) {
+            return Err(Fault::State(
+                "index, owner and export must match the original library",
+            ));
+        }
+        if initializing {
+            empty_setup(&info.state, true)?;
+            match paths::read_marker(&dirs.state) {
+                Ok(value) if value == local => {}
+                Ok(value) if local.starts_with(&value) => {
+                    // The first write stopped mid-marker. There are no
+                    // private files and no committed operations yet.
+                    paths::unlink(&dirs.state, "space.id")?;
+                    paths::write_marker(&dirs.state, &local)?;
+                }
+                Err(Fault::Missing) => paths::write_marker(&dirs.state, &local)?,
+                _ => {
+                    return Err(Fault::State(
+                        "mismatched state during library initialization",
+                    ));
+                }
+            }
+            dirs.state.sync_all()?;
+            db.execute("DROP TABLE initializing", [])?;
+        }
+        if paths::read_marker(&dirs.state)? != local {
+            return Err(Fault::State(
+                "the index must be paired with its original state directory",
+            ));
         }
         db.execute_batch(
             "-- A concurrent save can race a move with an unsupported directory entry.

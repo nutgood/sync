@@ -1805,3 +1805,58 @@ fn replace_racing_an_unsupported_entry_preserves_it_and_the_outside_target() {
         }
     }
 }
+
+#[test]
+fn only_a_partial_first_open_can_resume_without_an_intact_pair() {
+    for phase in [
+        "lock", "folders", "empty", "absent", "short", "complete", "live", "foreign", "bytes",
+        "lost",
+    ] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let clock = ManualClock::new(1);
+        let state = d.join("state");
+        let index = d.join("index/photos.sqlite3");
+        let marker = state.join("space.id");
+        super::config::private(&state).unwrap();
+        fs::write(state.join("writer.lock"), b"").unwrap();
+        if phase != "lock" {
+            fs::create_dir(state.join("work")).unwrap();
+        }
+        if phase == "empty" {
+            super::config::private(&d.join("index")).unwrap();
+            fs::write(&index, b"").unwrap();
+        }
+        if phase == "bytes" {
+            fs::write(state.join("work/important"), b"data").unwrap();
+        }
+        if !matches!(phase, "lock" | "folders" | "empty" | "bytes") {
+            let db = open(d, &cfg, clock.clone()).unwrap();
+            if !matches!(phase, "live" | "lost") {
+                db.db
+                    .execute("CREATE TABLE initializing(unused INTEGER)", [])
+                    .unwrap();
+            }
+            drop(db);
+            match phase {
+                "absent" | "live" => fs::remove_file(&marker).unwrap(),
+                "short" => fs::write(&marker, b"sync-files-v1").unwrap(),
+                "foreign" => fs::write(&marker, b"someone else").unwrap(),
+                "lost" => fs::remove_file(&index).unwrap(),
+                _ => {}
+            }
+        }
+        if matches!(phase, "live" | "foreign" | "bytes" | "lost") {
+            assert!(open(d, &cfg, clock).is_err(), "{phase}");
+            if phase == "bytes" {
+                assert_eq!(fs::read(state.join("work/important")).unwrap(), b"data");
+            }
+            continue;
+        }
+        let db = open(d, &cfg, clock.clone()).unwrap();
+        db.mkdir(0, "still here".into()).unwrap();
+        drop(db);
+        let db = open(d, &cfg, clock).unwrap();
+        assert!(db.named(0, "still here").unwrap().is_some(), "{phase}");
+    }
+}

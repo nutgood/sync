@@ -73,6 +73,8 @@ mod defaults {
         [
             ".nfs*",
             ".snapshot",
+            ".snapshots",
+            "#recycle",
             "@eaDir",
             "~$*",
             ".~lock.*#",
