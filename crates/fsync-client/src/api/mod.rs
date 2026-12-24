@@ -181,6 +181,7 @@ pub(crate) struct Api {
     pub(crate) origin: String,
     pub(crate) discovery: Rc<RefCell<Option<Rc<InstanceDocument>>>>,
     pub(crate) sessions: Rc<SessionManager>,
+    pub(crate) file_rates: Rc<crate::filesystem::Rates>,
     /// A share link's bearer (B64): every session-level request uses link auth instead
     /// (C-14.6 step 5).
     pub(crate) link_bearer: Rc<RefCell<Option<String>>>,
@@ -192,6 +193,7 @@ impl Api {
     pub(crate) fn new(host: Host, origin: String, db: crate::store::Db) -> Self {
         Api {
             sessions: Rc::new(SessionManager::new(host.clone(), db)),
+            file_rates: Rc::default(),
             host,
             origin,
             discovery: Rc::default(),

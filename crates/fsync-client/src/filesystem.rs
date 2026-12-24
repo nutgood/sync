@@ -14,8 +14,10 @@ use crate::api::{Api, Req};
 use crate::host::Method;
 use crate::{ByteSink, ByteSource, Error, ProtoErrorCode, Sync};
 
+mod pace;
 #[cfg(test)]
 mod tests;
+pub(crate) use pace::Rates;
 
 /// Online client for one server-readable directory, scoped to this device.
 pub struct Filesystem<'a> {
@@ -129,23 +131,31 @@ impl Filesystem<'_> {
             return Err(Error::InvalidArgument("Invalid file range.".into()));
         }
         let total = range.end - range.start;
-        let mut reads = stream::iter(0..total.div_ceil(u64::from(PART)).max(1))
-            .map(|i| {
-                let offset = range.start + i * u64::from(PART);
-                self.read(Read {
-                    target,
-                    version,
-                    offset,
-                    length: (range.end - offset).min(u64::from(PART)) as u32,
-                })
+        self.api
+            .file_rates
+            .download
+            .stream(&self.api.host, range, async |range, width| {
+                let total = range.end - range.start;
+                let mut reads = stream::iter(0..total.div_ceil(u64::from(PART)).max(1))
+                    .map(|i| {
+                        let offset = range.start + i * u64::from(PART);
+                        self.read(Read {
+                            target,
+                            version,
+                            offset,
+                            length: (range.end - offset).min(u64::from(PART)) as u32,
+                        })
+                    })
+                    .buffered(width);
+                while let Some(bytes) = reads.next().await {
+                    let bytes = bytes?;
+                    if !bytes.is_empty() {
+                        sink.write(&bytes).await?;
+                    }
+                }
+                Ok(())
             })
-            .buffered(IN_FLIGHT);
-        while let Some(bytes) = reads.next().await {
-            let bytes = bytes?;
-            if !bytes.is_empty() {
-                sink.write(&bytes).await?;
-            }
-        }
+            .await?;
         Ok(total)
     }
 
@@ -228,39 +238,51 @@ impl Filesystem<'_> {
         let path = format!("{upload}/{}/{}", attempt.start, attempt.id);
         let path = path.as_str();
         let end = range.end;
-        // Reading one source in order avoids concurrent seeks. The transport
-        // can send previous parts while the source fills the next buffer.
-        let writes = stream::try_unfold((source, range.start), |(source, offset)| async move {
-            if offset == end {
-                return Ok::<_, Error>(None);
-            }
-            let len = (end - offset).min(u64::from(PART)) as usize;
-            let mut bytes = vec![0; len];
-            let mut pos = 0;
-            while pos < len {
-                let n = source.read(&mut bytes[pos..]).await?;
-                if n == 0 || n > len - pos {
-                    return Err(Error::InvalidArgument("Incomplete upload part.".into()));
+        self.api
+            .file_rates
+            .upload
+            .stream(&self.api.host, range, async |range, width| {
+                // Reading one source in order avoids concurrent seeks. The transport
+                // can send previous parts while the source fills the next buffer.
+                let writes = stream::try_unfold(
+                    (&mut *source, range.start),
+                    |(source, offset)| async move {
+                        if offset == range.end {
+                            return Ok::<_, Error>(None);
+                        }
+                        let len = (range.end - offset).min(u64::from(PART)) as usize;
+                        let mut bytes = vec![0; len];
+                        let mut pos = 0;
+                        while pos < len {
+                            let n = source.read(&mut bytes[pos..]).await?;
+                            if n == 0 || n > len - pos {
+                                return Err(Error::InvalidArgument(
+                                    "Incomplete upload part.".into(),
+                                ));
+                            }
+                            pos += n;
+                        }
+                        let next = offset + len as u64;
+                        let send = async move {
+                            let confirmed = self.put_part(upload, path, offset, bytes).await?;
+                            if confirmed > end {
+                                return Err(Error::Protocol("unexpected upload offset".into()));
+                            }
+                            // A replay can report a longer prefix. Verify every intervening
+                            // part byte-for-byte before reporting its progress.
+                            Ok(next)
+                        };
+                        Ok(Some((send, (source, next))))
+                    },
+                )
+                .try_buffered(width);
+                futures::pin_mut!(writes);
+                while let Some(position) = writes.try_next().await? {
+                    progress(position);
                 }
-                pos += n;
-            }
-            let next = offset + len as u64;
-            let send = async move {
-                let confirmed = self.put_part(upload, path, offset, bytes).await?;
-                if confirmed > end {
-                    return Err(Error::Protocol("unexpected upload offset".into()));
-                }
-                // A replay can report a longer prefix. Verify every intervening
-                // part byte-for-byte before reporting its progress.
-                Ok(next)
-            };
-            Ok(Some((send, (source, next))))
-        })
-        .try_buffered(IN_FLIGHT);
-        futures::pin_mut!(writes);
-        while let Some(position) = writes.try_next().await? {
-            progress(position);
-        }
+                Ok(())
+            })
+            .await?;
         Ok(end)
     }
 }

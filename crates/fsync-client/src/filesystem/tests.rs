@@ -76,12 +76,12 @@ impl Transport for Probe {
             _ => unreachable!(),
         };
         self.started.borrow_mut().push(offset);
-        if self.started.borrow().len() == 1 {
-            // Deliver later responses first, without timing assumptions.
+        if self.started.borrow().len() == 2 {
+            // After the single probe, deliver later responses first.
             for _ in 0..3 {
                 yield_now().await;
             }
-            self.first_pending.set(self.started.borrow().len());
+            self.first_pending.set(self.started.borrow().len() - 1);
         }
         Ok(HttpResponse {
             status: 200,
