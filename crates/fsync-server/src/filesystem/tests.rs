@@ -19,6 +19,7 @@ name="Photos"
 root="{p}/photos"
 state="{p}/state"
 owner="{id}"
+history="full"
 "#,
         p = d.display(),
         id = "10".repeat(32)
@@ -180,7 +181,12 @@ fn capture_external_rename_edits_deletions_and_restart_without_spurious_changes(
 fn managed_import_stores_no_private_copies_and_pages_by_id() {
     let (t, cfg) = setup();
     let d = t.path();
-    let db = open(d, &format!("{cfg}history=\"managed\""), ManualClock::new(0)).unwrap();
+    let db = open(
+        d,
+        &cfg.replace("history=\"full\"", "history=\"managed\""),
+        ManualClock::new(0),
+    )
+    .unwrap();
     for i in 0..276 {
         fs::write(d.join(format!("photos/image {i}")), b"picture").unwrap();
     }
@@ -455,7 +461,7 @@ fn versions_restore_and_reclaim_in_both_history_modes() {
         let d = t.path();
         let db = open(
             d,
-            &format!("{cfg}history=\"{history}\"\nkeep=1"),
+            &format!("{}keep=1", cfg.replace("full", history)),
             ManualClock::new(100),
         )
         .unwrap();
@@ -1006,4 +1012,52 @@ fn lost_parent_during_link_fallback_leaves_one_public_copy() {
         };
         assert_eq!(db.open_range(read).unwrap().read().unwrap(), b"oo");
     }
+}
+
+#[test]
+fn managed_trash_never_copies_the_data_to_move_or_restore_it() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(
+        d,
+        &cfg.replace("history=\"full\"", "history=\"managed\""),
+        ManualClock::new(10),
+    )
+    .unwrap();
+    let path = d.join("photos/large");
+    fs::write(&path, "original").unwrap();
+    let mut outside = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let ino = outside.metadata().unwrap().ino();
+    db.scan(0).unwrap();
+    let item = db.named(0, "large").unwrap().unwrap().entry;
+    let trashed = db.delete(item.target()).unwrap();
+    assert!(trashed.recoverable);
+    assert_eq!(content(&db, &trashed), "original");
+    outside.write_all(b" edited").unwrap();
+    outside.sync_all().unwrap();
+    assert!(matches!(
+        db.open_range(RequestRead {
+            target: trashed.target(),
+            version: None,
+            offset: 0,
+            length: 3
+        }),
+        Err(Fault::Conflict)
+    ));
+    let live = db.restore(trashed.target(), None, None, None).unwrap();
+    assert_ne!(live.version, item.version);
+    assert_eq!(content(&db, &live), "original edited");
+    let folder = db.mkdir(0, "album".into()).unwrap();
+    db.relocate(live.target(), folder.node, "large".into())
+        .unwrap();
+    let gone = db.delete(folder.target()).unwrap();
+    assert!(gone.recoverable);
+    db.restore(gone.target(), None, None, None).unwrap();
+    assert_eq!(
+        fs::metadata(d.join("photos/album/large")).unwrap().ino(),
+        ino
+    );
+    assert_eq!(fs::read_dir(d.join("state/objects")).unwrap().count(), 0);
 }

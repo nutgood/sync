@@ -42,19 +42,27 @@ impl Catalog {
         }
         // An immutable version is addressed by node and version. Moving
         // or renaming it must not invalidate the next range of a download.
-        let e = if read.version.is_some() {
+        let item = if read.version.is_some() {
             self.item(read.target.node)?
         } else {
             self.matching(read.target)?
-        }
-        .entry;
+        };
+        let e = &item.entry;
         if e.kind != Kind::File {
             return Err(Fault::Bad("Expected a file."));
         }
         let file = if let Some(version) = read.version {
             self.retained(e.node, version)?.0
         } else if e.deleted.is_some() {
-            self.retained(e.node, e.version)?.0
+            match self.retained(e.node, e.version) {
+                Ok((file, _)) => file,
+                Err(Fault::Missing) if item.trash.is_some() => paths::regular(
+                    &self.dirs.trash,
+                    item.trash.as_deref().ok_or(Fault::Missing)?,
+                    &item.stamp,
+                )?,
+                Err(e) => return Err(e),
+            }
         } else {
             let (item, dir) = self.live(read.target)?;
             paths::regular(&dir, &e.name, &item.stamp)?
@@ -123,7 +131,7 @@ impl Catalog {
         for child in self.children(node)? {
             if child.entry.kind == Kind::Folder {
                 self.protect_tree(&child, depth + 1)?;
-            } else {
+            } else if self.info.history == History::Full {
                 self.capture(&child, &dir)?;
             }
         }
@@ -137,10 +145,10 @@ impl Catalog {
         let (item, dir) = self.live(target)?;
         if item.entry.kind == Kind::Folder {
             self.protect_tree(&item, 0)?;
-            if !self.tree_complete(target.node)? {
+            if self.info.history == History::Full && !self.tree_complete(target.node)? {
                 return Err(Fault::Conflict);
             }
-        } else {
+        } else if self.info.history == History::Full {
             self.capture(&item, &dir)?;
         }
         let key = token()?;
@@ -268,11 +276,21 @@ impl Catalog {
                     // An outside writer can retain a descriptor across the
                     // move to Trash. Do not reuse a version for new bytes.
                     let source = paths::regular(&self.dirs.trash, key, &intent.stamp)?;
-                    let (before, size) = self.retained(e.node, e.version)?;
-                    if size != intent.stamp.size
-                        || !paths::same_bytes(&source, &before, &intent.stamp)?
-                    {
-                        intent.object = Some(self.backup(&source, &intent.stamp)?);
+                    match self.retained(e.node, e.version) {
+                        Ok((before, size)) => {
+                            if size != intent.stamp.size
+                                || !paths::same_bytes(&source, &before, &intent.stamp)?
+                            {
+                                intent.revised = true;
+                                if self.info.history == History::Full {
+                                    intent.object = Some(self.backup(&source, &intent.stamp)?);
+                                }
+                            }
+                        }
+                        // Managed Trash already holds the file. No extra
+                        // copy or free disk space is required to restore it.
+                        Err(Fault::Missing) => intent.revised = intent.stamp != item.stamp,
+                        Err(e) => return Err(e),
                     }
                 }
                 return intent.commit(self);

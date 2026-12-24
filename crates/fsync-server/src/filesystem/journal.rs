@@ -48,6 +48,8 @@ pub(super) struct Intent {
     pub replace: Option<(Stamp, String)>,
     pub object: Option<String>,
     pub upload: Option<String>,
+    #[serde(default)]
+    pub revised: bool,
 }
 
 pub(super) fn at(dir: &File, name: &str) -> Result<Option<Stamp>> {
@@ -67,6 +69,7 @@ impl Intent {
             replace: None,
             object: None,
             upload: None,
+            revised: false,
         }
     }
     pub fn replacing(&mut self, stamp: Stamp) -> Result<()> {
@@ -232,8 +235,8 @@ impl Intent {
                 }
                 Place::Live(parent, name) => {
                     let rebuilt = matches!(self.source, Place::Work(_));
-                    let new_version =
-                        actual.kind == Kind::File && (rebuilt || self.object.is_some());
+                    let new_version = actual.kind == Kind::File
+                        && (rebuilt || self.revised || self.object.is_some());
                     let reported = if changed && actual.kind == Kind::File {
                         &self.stamp
                     } else {

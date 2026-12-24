@@ -33,6 +33,7 @@ index_directory="{p}/index"
 [[space]]
 id="photos"
 name="Shared photos"
+history="full"
 root="{p}/media"
 state="{p}/state"
 owner="{owner}"

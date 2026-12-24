@@ -44,9 +44,10 @@ pub enum Access {
 #[serde(rename_all = "lowercase")]
 pub enum History {
     /// Snapshot each observed version, including externally written files.
-    #[default]
     Full,
-    /// Snapshot the prior version when replacing or deleting through Sync.
+    /// Keep the prior version when replacing through Sync. Move deleted
+    /// files directly to Trash. Never copy an existing library on import.
+    #[default]
     Managed,
 }
 

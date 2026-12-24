@@ -127,6 +127,33 @@ impl Catalog {
                 complete,
                 e.node
             ])?;
+        if let Some(key) = key
+            && e.kind == Kind::File
+            && !e.recoverable
+        {
+            // The physical Trash name is the only copy in managed mode.
+            // Record post-rename ctime so a later write through an open
+            // descriptor cannot be mistaken for the same version.
+            let at = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
+            if at.identity != item.stamp.identity {
+                return Err(Fault::Conflict);
+            }
+            self.db.execute(
+                "UPDATE items SET stamp=?,mode=?,size=?,modified=?,version=? WHERE id=?",
+                params![
+                    at.change,
+                    at.mode,
+                    at.size,
+                    at.modified,
+                    if at.same_after_rename(&item.stamp) {
+                        e.version
+                    } else {
+                        revision
+                    },
+                    e.node
+                ],
+            )?;
+        }
         Ok(())
     }
 
