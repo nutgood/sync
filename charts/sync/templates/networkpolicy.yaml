@@ -25,6 +25,13 @@ spec:
               app.kubernetes.io/component: test
               app.kubernetes.io/instance: {{ .Release.Name }}
         {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+    {{- if and .Values.metrics.enabled (not .Values.maintenance) }}
+    - ports:
+        - protocol: TCP
+          port: metrics
+      from:
+        {{- toYaml .Values.metrics.ingressFrom | nindent 8 }}
+    {{- end }}
   {{- with .Values.networkPolicy.egress }}
   egress: {{ toYaml . | nindent 4 }}
   {{- end }}

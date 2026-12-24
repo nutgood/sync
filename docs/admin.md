@@ -110,4 +110,4 @@ The same-origin JSON endpoints are under `/admin/api`. Send the administrator ke
 | `GET /audit` | Read up to 50 entries, newest first. Use `before` with the last event ID to continue. |
 | `DELETE /session` | Revoke this operator session. |
 
-For monitoring, unauthenticated `GET /healthz` reports process health. `GET /readyz` checks for the object directory and an accessible metadata store. Both return empty bodies. The executable also provides `./drive healthcheck --connect 127.0.0.1:8080` for container probes.
+Unauthenticated `GET /healthz` reports process health. `GET /readyz` checks storage and admission. Both return empty bodies. The executable also provides `./drive healthcheck --connect 127.0.0.1:8080` for container probes. Use the separate [Prometheus listener](monitoring.md) to track transfer rates, pressure and errors over time without giving the collector operator access.

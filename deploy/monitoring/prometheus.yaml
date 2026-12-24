@@ -1,0 +1,25 @@
+# One Sync installation. Resolve each API address independently of HAProxy.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules.yaml
+
+storage:
+  tsdb:
+    retention:
+      time: 7d
+      size: 2GB
+
+scrape_configs:
+  - job_name: sync
+    authorization:
+      credentials_file: /run/secrets/sync-metrics
+    follow_redirects: false
+    dns_sd_configs:
+      - names: [sync-api-metrics]
+        type: A
+        port: 9091
+        refresh_interval: 15s

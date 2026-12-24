@@ -49,6 +49,7 @@ Use a distinct label of 1–128 ASCII letters, digits, dots, hyphens or undersco
 
 ## Route and observe traffic
 
+- [Collect per-process metrics](monitoring.md) directly from every API to detect loss of admission or leadership, interrupted transfers and pool saturation.
 - Route to ready backends without sticky sessions. Forward WebSocket upgrades and allow long polls. Disable caching of API and callback responses. Preserve authorization and idempotency headers. Keep authentication codes, query strings, cookies, invitation URLs and bearer tokens out of logs. Avoid proxy buffering of large uploads.
 - For the `drive` binary, probe `/healthz` for process liveness and `/readyz` for traffic eligibility. Readiness checks the database and storage identity as well as coordination. Liveness remains available during database recovery. Give a starting instance time to create or check schema and reconnect. Remove it from rotation before stopping it. Allow in-flight work to finish.
 - In [Sync admin](admin.md#check-database-and-disk-capacity), open **API replicas**. Check the number of admitted servers, the worker leader, database and upload queues, conflicts, pool timeouts, sockets, relay progress and dropped presence. Admission and leadership come from PostgreSQL locks. Samples refresh approximately every two seconds, skip busy pools and can age independently. A missing sample alone does not prove a server has stopped.

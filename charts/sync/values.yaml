@@ -180,6 +180,15 @@ service:
   port: 8080
   annotations: {}
 
+# Prometheus reads each API pod directly through a headless Service. The
+# credential is only mounted on the API. Port 9091 is never added to a route.
+metrics:
+  enabled: false
+  existingSecret: ""
+  tokenKey: token
+  # Required when networkPolicy.enabled. Allow only the collector pods.
+  ingressFrom: []
+
 # Public routes derive their hosts from publicUrl and web.publicUrl.
 # Provide a separate private proxy for admin.publicUrl.
 ingress:

@@ -118,6 +118,12 @@ spec:
             - --quota
             - {{ $v.quota | quote }}
           env:
+            {{- if $v.metrics.enabled }}
+            - name: FSYNC_METRICS_LISTEN
+              value: "0.0.0.0:9091"
+            - name: FSYNC_METRICS_TOKEN_FILE
+              value: /run/credentials/metrics/token
+            {{- end }}
             {{- if $s3.enabled }}
             {{- include "sync.s3Env" $s3 | nindent 12 }}
             {{- end }}
@@ -253,6 +259,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if $v.metrics.enabled }}
+            - name: metrics
+              containerPort: 9091
+              protocol: TCP
+            {{- end }}
           {{- if and $mode.enabled $mode.drainSeconds }}
           lifecycle:
             preStop:
@@ -281,6 +292,11 @@ spec:
             failureThreshold: 4
           resources: {{ include "sync.apiResources" . | nindent 12 }}
           volumeMounts:
+            {{- if $v.metrics.enabled }}
+            - name: metrics
+              mountPath: /run/credentials/metrics
+              readOnly: true
+            {{- end }}
             {{- if $s3.enabled }}
             - name: s3
               mountPath: /run/credentials/s3
@@ -349,6 +365,9 @@ spec:
             claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
           {{- end }}
         {{- if not $v.maintenance }}
+        {{- if $v.metrics.enabled }}
+        {{- include "sync.secretVolume" (dict "name" "metrics" "secret" $v.metrics.existingSecret "key" $v.metrics.tokenKey "file" "token") | nindent 8 }}
+        {{- end }}
         {{- if $s3.enabled }}
         {{- include "sync.s3Volumes" $s3 | nindent 8 }}
         {{- end }}

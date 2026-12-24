@@ -39,7 +39,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "cluster", "s3", "uploads", "admin", "oidc", "database", "persistence", "service", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
+  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "cluster", "s3", "uploads", "admin", "oidc", "database", "persistence", "service", "metrics", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
   "properties": {
     "global": { "type": "object" },
     "image": {
@@ -356,6 +356,17 @@
         "parentRefs": { "$ref": "#/definitions/objectList" },
         "annotations": { "$ref": "#/definitions/stringMap" },
         "timeouts": { "type": "object" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "existingSecret", "tokenKey", "ingressFrom"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "existingSecret": { "$ref": "#/definitions/name" },
+        "tokenKey": { "$ref": "#/definitions/key" },
+        "ingressFrom": { "$ref": "#/definitions/objectList" }
       }
     },
     "networkPolicy": {

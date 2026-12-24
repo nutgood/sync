@@ -134,6 +134,10 @@ In [Sync admin](../../docs/admin.md), check the replica count and one active mai
 - **Schema, authentication policy or deployment mode changes.** Drain traffic, pause reconciliation and set `maintenance: true` using the **currently installed** chart and values. Verify every serving process has stopped, including outside this release. In the S3 profile the API scales to zero and the web deployment is removed. Complete a paired backup, follow the [schema upgrade instructions](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment), then start a single new API before scaling. Use your complete values with the new chart. Avoid `--reuse-values` across chart versions.
 - **Restore or rollback.** Follow [object recovery](../../docs/object-storage.md#failure-and-recovery) for S3 deployments. The file-volume archive helper below does not copy a bucket. Restore the matching database and object versions in isolation, check a known file and verify access before switching traffic. Rolling back only an image after a schema change can leave the older build unable to start.
 
+## Collect metrics
+
+Follow [the monitoring guide](../../docs/monitoring.md#kubernetes) to enable the private headless metrics Service, set a dedicated token Secret and authorize the collector in NetworkPolicy. Prometheus discovers the individual API pods, including unready ones. The chart leaves metrics disabled by default.
+
 ## Route a public origin
 
 Copy [the Gateway API example](../../deploy/helm/gateway.yaml) or [the Ingress example](../../deploy/helm/ingress.yaml). Replace the example domains, registry, route parent or class, storage and Secret references. Validate the configuration with the API server before installing it.

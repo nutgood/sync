@@ -1,0 +1,46 @@
+# Starter thresholds for one installation per job. Adjust to the workload.
+groups:
+  - name: sync
+    rules:
+      - alert: SyncNoTargets
+        expr: absent(up{job="sync"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: No Sync API addresses discovered
+      - alert: SyncScrapeFailed
+        expr: up{job="sync"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Cannot collect measurements from {{ $labels.instance }}
+      - alert: SyncAdmissionLost
+        expr: fsync_admitted{job="sync"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Sync API {{ $labels.instance }} is withholding requests
+      - alert: SyncWorkerElection
+        expr: sum by (job) (fsync_worker_leader{job="sync"}) != 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Expected one Sync maintenance leader
+      - alert: SyncSpoolPressure
+        expr: fsync_upload_spool_reserved_bytes{job="sync"} / fsync_upload_spool_capacity_bytes{job="sync"} > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Uploads on {{ $labels.instance }} reserve over 90% of the spool
+      - alert: SyncPostgresPoolTimeouts
+        expr: increase(fsync_postgres_pool_timeouts_total{job="sync"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: PostgreSQL pool checkouts timed out on {{ $labels.instance }}

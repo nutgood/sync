@@ -198,6 +198,17 @@ seccompProfile:
 {{- if and $v.networkPolicy.enabled (not $v.networkPolicy.ingressFrom) -}}
 {{ fail "Set networkPolicy.ingressFrom to the clients or gateways that should reach Drive" }}
 {{- end -}}
+{{- if $v.metrics.enabled -}}
+{{- if not $v.metrics.existingSecret -}}
+{{ fail "Set metrics.existingSecret to a Secret containing a dedicated monitoring token" }}
+{{- end -}}
+{{- if and $v.networkPolicy.enabled (not $v.metrics.ingressFrom) -}}
+{{ fail "Set metrics.ingressFrom to allow the collector pods to reach the metrics port" }}
+{{- end -}}
+{{- if and (not $v.networkPolicy.enabled) $v.metrics.ingressFrom -}}
+{{ fail "Enable networkPolicy to enforce metrics.ingressFrom" }}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "sync.officeEnv" -}}

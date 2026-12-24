@@ -31,6 +31,8 @@ accept 'type: Recreate'
 accept 'helm.sh/resource-policy: keep'
 accept 'readOnlyRootFilesystem: true'
 reject 'kind: Secret'
+reject 'FSYNC_METRICS'
+reject 'port: 9091'
 reject 'FSYNC_OIDC_'
 reject 'FSYNC_ADMIN_OIDC'
 accept 'FSYNC_ADMIN_TOKEN_FILE'
@@ -139,6 +141,13 @@ invalid --set ingress.enabled=true
 invalid --set httpRoute.enabled=true --set publicUrl=https://drive.example.org
 invalid -f deploy/helm/gateway.yaml --set ingress.enabled=true
 invalid --set networkPolicy.enabled=true
+invalid --set metrics.enabled=true
+invalid --set metrics.token=inline
+invalid --set metrics.enabled=true --set metrics.existingSecret=monitor --set metrics.tokenKey=
+invalid --set metrics.enabled=true --set metrics.existingSecret=monitor \
+    --set networkPolicy.enabled=true --set 'networkPolicy.ingressFrom[0].podSelector.matchLabels.role=gateway'
+invalid --set metrics.enabled=true --set metrics.existingSecret=monitor \
+    --set 'metrics.ingressFrom[0].podSelector.matchLabels.role=collector'
 invalid --set oidc.localLogin=false
 invalid --set oidc.enabled=true
 invalid --set admin.publicUrl=https://ops.example.org/admin
@@ -192,6 +201,27 @@ reject 'kind: PodDisruptionBudget'
 reject 'name: FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE'
 render -f "$lab" --set web.image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 accept 'ghcr.io/nutgood/drive@sha256:aaaa'
+render -f "$lab" --set metrics.enabled=true --set metrics.existingSecret=monitor --set metrics.tokenKey=scrape \
+    --set networkPolicy.enabled=true --set 'networkPolicy.ingressFrom[0].podSelector.matchLabels.role=gateway' \
+    --set 'metrics.ingressFrom[0].podSelector.matchLabels.role=collector'
+accept 'name: team-sync-metrics'
+accept 'publishNotReadyAddresses: true'
+accept 'clusterIP: None'
+accept 'port: metrics'
+accept 'role: collector'
+accept 'containerPort: 9091'
+accept 'name: FSYNC_METRICS_TOKEN_FILE'
+accept 'secretName: "monitor"'
+accept 'key: "scrape"'
+if awk '/^# Source: / {public=($0 ~ /templates\/(service|web|routes).yaml$/)} public' "$out" |
+    grep -Eq '9091|[mM][eE][tT][rR][iI][cC][sS]|secretName: "monitor"'; then
+    echo 'Unexpected monitoring settings on public or static services' >&2
+    exit 1
+fi
+render -f "$lab" --set metrics.enabled=true --set metrics.existingSecret=monitor --set maintenance=true
+reject 'team-sync-metrics'
+reject 'FSYNC_METRICS'
+reject 'secretName: "monitor"'
 invalid --set web.enabled=true
 invalid -f "$lab" --set web.publicUrl=https://sync.example.org
 invalid -f "$lab" --set web.publicUrl=https://sync.example.org:9090

@@ -83,6 +83,8 @@ For a private CA use `init admin-oidc-ca` and `FSYNC_ADMIN_OIDC_CA_FILE=/run/syn
 
 ## Optional deployment profiles
 
+[Monitor each API](../../docs/monitoring.md#docker-compose) with `-f deploy/compose/metrics.yaml` and a dedicated token file. Add `-f deploy/compose/prometheus.yaml` to run the example collector and a loopback-only console. Both profiles are optional.
+
 Run [the API and Drive on separate origins](../../docs/browser-apps.md) with `-f deploy/compose/split.yaml`. Use a [PostgreSQL and NFS deployment](../../docs/nfs.md) with the additional `-f deploy/compose/nfs.yaml` file. For backups and restores export `SYNC_COMPOSE_SPLIT=true` when using the split profile and `SYNC_NFS_VOLUME` when using NFS. Always use the same Compose project name.
 
 The [Office guide](../../docs/impl/office.md#local-mirror) shows how to prepare a verified local mirror. Set `DRIVE_OFFICE_DIR` to its absolute path and add `-f deploy/compose/office.yaml` for the combined host or `-f deploy/compose/office-split.yaml` after the split profile. Without a mirror, `DRIVE_OFFICE=auto` (the default) downloads the suite directly in the browser on first Office use. Choose `DRIVE_OFFICE=ask` to wait for explicit installation. Use `DRIVE_OFFICE=off` to keep only built-in viewing and Quick edit.
@@ -225,4 +227,4 @@ DRIVE_TEST_COMPOSE_TAG=local ./drive.sh test-compose \
   tests/compose-postgres.smoke.ts tests/compose-cluster.smoke.ts
 ```
 
-The cluster test starts one API, scales to three behind HAProxy, uploads from a separate Drive origin and stops the elected maintenance worker. It writes through the two surviving APIs and brings the third back. A fresh browser recovers the account and checks both downloads byte for byte. The test also checks that the file backup helper refuses S3 scratch storage. It removes the disposable projects and keeps the prebuilt images.
+The cluster test starts one API, scales to three behind HAProxy, uploads from a separate Drive origin and stops the elected maintenance worker. It writes through the two surviving APIs and brings the third back. A fresh browser recovers the account and checks both downloads byte for byte. Prometheus discovers all three targets and checks leadership. The test also checks transfer counters and that the file backup helper refuses S3 scratch storage. It removes the disposable projects and keeps the prebuilt images.

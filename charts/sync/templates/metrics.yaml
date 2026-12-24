@@ -1,0 +1,21 @@
+{{- if and .Values.metrics.enabled (not .Values.maintenance) }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sync.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # Collect admission and pressure measurements while an API recovers.
+  publishNotReadyAddresses: true
+  selector:
+    sync-serving: "true"
+    {{- include "sync.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      protocol: TCP
+      port: 9091
+      targetPort: metrics
+{{- end }}

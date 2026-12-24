@@ -16,7 +16,7 @@ const rustfs = "rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad
 test("split Drive survives losing the elected API behind HAProxy", async ({browser, request}) => {
   const tag = process.env.DRIVE_TEST_COMPOSE_TAG;
   test.skip(!tag, "Build the runtime images and set DRIVE_TEST_COMPOSE_TAG to their local tag");
-  const [apiPort, webPort, bucketPort] = await loopbackPorts(3);
+  const [apiPort, webPort, bucketPort, monitorPort] = await loopbackPorts(4);
   const api = "http://127.0.0.1:" + apiPort;
   const site = "http://127.0.0.1:" + webPort;
   const admin = api + "/admin/api";
@@ -24,6 +24,7 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
   const root = resolve("..");
   const dir = mkdtempSync(join(tmpdir(), "drive-cluster-"));
   const store = join(dir, "object-store.json");
+  const collector = randomBytes(32).toString("hex");
   const bare = {
     ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DRIVE_|SYNC_|FSYNC_|COMPOSE_)/.test(k))),
     COMPOSE_DISABLE_ENV_FILE: "1", COMPOSE_PROJECT_NAME: project, DRIVE_PORT: apiPort,
@@ -31,11 +32,13 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
   const env = {
     ...bare, DRIVE_UI_PORT: webPort, DRIVE_PUBLIC_URL: site, FSYNC_PUBLIC_URL: api,
     SYNC_API_IMAGE: "sync-ci/sync:" + tag, DRIVE_WEB_IMAGE: "sync-ci/drive:" + tag, SYNC_API_REPLICAS: "1",
+    SYNC_METRICS_TOKEN_FILE: join(dir, "collector"), SYNC_PROMETHEUS_PORT: monitorPort,
     FSYNC_S3_BUCKET: "test-ciphertext", FSYNC_S3_PREFIX: "test/files", FSYNC_S3_REGION: "us-east-1",
     FSYNC_S3_ENDPOINT: "https://objects:9000", FSYNC_S3_CA_FILE: "/run/sync/admin/s3-ca",
   };
   const config = ["compose", "-p", project, "-f", "compose.yaml", "-f", "deploy/compose/split.yaml",
-    "-f", "deploy/compose/s3.yaml", "-f", "deploy/compose/cluster.yaml", "-f", store];
+    "-f", "deploy/compose/s3.yaml", "-f", "deploy/compose/cluster.yaml",
+    "-f", "deploy/compose/metrics.yaml", "-f", "deploy/compose/prometheus.yaml", "-f", store];
   function run(program: string, args: string[], input?: string) {
     const result = spawnSync(program, args, { cwd: root, env, input, encoding: "utf8", stdio: "pipe",
       maxBuffer: 16 * 1024 * 1024, timeout: 900_000 });
@@ -68,7 +71,12 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
     chmodSync(tls, 0o755);
     for (const name of ["rustfs_key.pem", "rustfs_cert.pem"]) chmodSync(join(tls, name), 0o444);
     writeFileSync(settings, "RUSTFS_ACCESS_KEY=" + access + "\nRUSTFS_SECRET_KEY=" + secret + "\n", {mode:0o600});
-    writeFileSync(store, JSON.stringify({services:{objects:{
+    // The temporary directory is private. Allow the unprivileged API uid to read its mount.
+    writeFileSync(env.SYNC_METRICS_TOKEN_FILE, collector + "\n");
+    chmodSync(env.SYNC_METRICS_TOKEN_FILE, 0o444);
+    writeFileSync(store, JSON.stringify({services:{
+      drive: {ports:["127.0.0.1::9091"]}, // Each test replica gets its own loopback port.
+      objects:{
       image: rustfs, env_file: [settings], ports: ["127.0.0.1:" + bucketPort + ":9000"],
       environment: {RUSTFS_CONSOLE_ENABLE:"false", RUSTFS_VOLUMES:"/data", RUSTFS_TLS_PATH:"/keys"},
       tmpfs: ["/data:rw,mode=0700,uid=10001,gid=10001,size=1g"],
@@ -103,10 +111,48 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
           rows.filter(n => n.leader).length];
       }, {timeout:45000}).toEqual([count, count, 1]);
     }
+    async function scrape(count: number) {
+      const ids = compose("ps", "--status", "running", "--quiet", "drive").split("\n");
+      expect(ids).toHaveLength(count);
+      const reports = await Promise.all(ids.map(async id => {
+        const address = run("docker", ["port", id, "9091/tcp"]);
+        expect(address).toMatch(/^127\.0\.0\.1:\d+$/);
+        const url = "http://" + address + "/metrics";
+        expect((await request.get(url)).status()).toBe(401);
+        const res = await request.get(url, {headers:{Authorization:"Bearer " + collector}});
+        expect(res.status()).toBe(200);
+        const data = await res.text();
+        expect(data.includes(collector)).toBe(false);
+        expect(data.includes("fsync_admitted 1\n")).toBe(true);
+        expect(data.includes("fsync_postgres_pool_capacity ")).toBe(true);
+        return data;
+      }));
+      expect(reports.filter(r => r.includes("fsync_worker_leader 1\n"))).toHaveLength(1);
+      if (count === 1) run("sh", ["deploy/monitoring/check.sh", "--metrics"], reports[0]);
+      return (name: string) => reports.reduce((n,r) => {
+        const line = r.split("\n").find(l => l.startsWith(name + " "));
+        if (!line) throw new Error("Missing metric " + name);
+        return n + Number(line.slice(name.length + 1));
+      }, 0);
+    }
     await healthy(1);
+    await scrape(1);
+    const publicReply = await request.get(api + "/metrics");
+    expect((await publicReply.text()).includes("fsync_admitted ")).toBe(false);
     env.SYNC_API_REPLICAS = "3";
     up();
     await healthy(3);
+    async function collected(count: number) {
+      // DNS discovery and scrape intervals are independent. A stopped target
+      // may take two further scrapes to disappear from the query.
+      const query = 'sum(up{job="sync"}) and on() (sum(fsync_worker_leader{job="sync"}) == 1)';
+      await expect.poll(async () => {
+        const res = await request.get("http://127.0.0.1:" + monitorPort + "/api/v1/query", {params:{query}, timeout:5000});
+        expect(res.status()).toBe(200);
+        return (await res.json()).data.result[0]?.value[1];
+      }, {timeout:90000, intervals:[500,1000,2500]}).toBe(String(count));
+    }
+    await test.step("Prometheus sees all three API processes and one worker leader", () => collected(3));
     const invite = await request.post(admin + "/invitations", {headers, data:{hours:1, label:"Cluster test"}});
     expect(invite.ok()).toBe(true);
     const link = (await invite.json()).url;
@@ -134,6 +180,9 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
       await healthy(2);
       expect((await nodes()).some(n => n.sample?.name === name)).toBe(false);
       await upload(files[1]);
+      const sum = await scrape(2);
+      expect(sum('fsync_http_received_bytes_total{operation="upload"}')).toBeGreaterThan(files[1][1].length);
+      await collected(2);
       await page.close();
       run("docker", ["start", leader]);
       await healthy(3);
@@ -152,6 +201,10 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
       expect(saved.data.equals(data)).toBe(true);
     }
     await fresh.close();
+    const sum = await scrape(3);
+    expect(sum('fsync_http_sent_bytes_total{operation="download"}')).toBeGreaterThan(files[0][1].length + files[1][1].length);
+    expect(sum('fsync_http_request_duration_seconds_count{operation="download"}')).toBeGreaterThan(0);
+    await collected(3);
 
     // The helper must catch an existing S3 deployment even without its overrides.
     const backup = join(dir, "backup");

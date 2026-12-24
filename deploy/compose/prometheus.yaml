@@ -1,0 +1,33 @@
+# Optional local collector. Include metrics.yaml first. Only the collector UI
+# is published, on host loopback. No API, database or operator credentials.
+services:
+  prometheus:
+    image: prom/prometheus:v3.12.0@sha256:69f5241418838263316593f7274a304b095c40bcf22e57272865da91bd60a8ac
+    user: "65534:65534"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./deploy/monitoring/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/rules.yaml:/etc/prometheus/rules.yaml:ro
+      - samples:/prometheus
+    secrets:
+      - sync-metrics
+    # Docker needs a non-internal network to publish the loopback UI.
+    # Only Prometheus joins this bridge. API discovery stays on metrics.
+    networks: [metrics, console]
+    ports:
+      - "127.0.0.1:${SYNC_PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-T", "3", "-qO", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      start_period: 15s
+      timeout: 5s
+      retries: 4
+
+networks:
+  console: {}
+
+volumes:
+  samples:

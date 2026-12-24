@@ -1,0 +1,87 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 15s
+tests:
+  - name: An empty discovery result needs a separate alert
+    interval: 1m
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SyncNoTargets
+        exp_alerts:
+          - exp_labels: { job: sync, severity: critical }
+            exp_annotations: { summary: No Sync API addresses discovered }
+  - name: A failed scrape differs from lost admission
+    interval: 1m
+    input_series:
+      - series: 'up{job="sync",instance="api-a"}'
+        values: '0x4'
+      - series: 'up{job="sync",instance="api-b"}'
+        values: '1x4'
+      - series: 'fsync_admitted{job="sync",instance="api-b"}'
+        values: '0x4'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SyncNoTargets
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SyncScrapeFailed
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: Cannot collect measurements from api-a }
+      - eval_time: 3m
+        alertname: SyncAdmissionLost
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-b, severity: critical }
+            exp_annotations: { summary: Sync API api-b is withholding requests }
+  - name: Allow a brief handoff but flag a persistent missing or second leader
+    interval: 1m
+    input_series:
+      - series: 'fsync_worker_leader{job="sync",instance="api-a"}'
+        values: '1 0 0 0 0 0 0 1 1 1 1'
+      - series: 'fsync_worker_leader{job="sync",instance="api-b"}'
+        values: '0 0 1 0 0 0 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SyncWorkerElection
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SyncWorkerElection
+        exp_alerts:
+          - exp_labels: { job: sync, severity: critical }
+            exp_annotations: { summary: Expected one Sync maintenance leader }
+      - eval_time: 6m
+        alertname: SyncWorkerElection
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SyncWorkerElection
+        exp_alerts:
+          - exp_labels: { job: sync, severity: critical }
+            exp_annotations: { summary: Expected one Sync maintenance leader }
+  - name: Detect sustained pressure per process and ignore a counter reset
+    interval: 1m
+    input_series:
+      - series: 'fsync_upload_spool_reserved_bytes{job="sync",instance="api-a"}'
+        values: '900 910 910 910 950 950 950 500'
+      - series: 'fsync_upload_spool_capacity_bytes{job="sync",instance="api-a"}'
+        values: '1000x7'
+      - series: 'fsync_postgres_pool_timeouts_total{job="sync",instance="api-a"}'
+        values: '0 1 1 1 1 1 1 1'
+      - series: 'fsync_postgres_pool_timeouts_total{job="sync",instance="api-b"}'
+        values: '8 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SyncPostgresPoolTimeouts
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: PostgreSQL pool checkouts timed out on api-a }
+      - eval_time: 5m
+        alertname: SyncSpoolPressure
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SyncSpoolPressure
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: Uploads on api-a reserve over 90% of the spool }
+      - eval_time: 7m
+        alertname: SyncSpoolPressure
+        exp_alerts: []

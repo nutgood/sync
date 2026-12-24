@@ -43,6 +43,7 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 
 - [Run multiple Sync API servers](docs/replicas.md) on PostgreSQL and shared object storage with the [Helm cluster profile](charts/sync/README.md#run-multiple-api-replicas).
 - [Size PostgreSQL and test throughput](docs/scale.md) with real uploads, retention and object deletion.
+- [Monitor Sync with Prometheus](docs/monitoring.md) for transfer rates, interrupted responses, storage pressure and replica health.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
 - [Run Drive separately from the Sync API](docs/browser-apps.md) and register additional browser clients.
 - [Manage users and namespaces](docs/admin.md) in Sync admin. Sign in using [operator OIDC](docs/admin.md#operator-sign-in-with-openid-connect) or a private key. Inspect storage and access, adjust quotas and revoke sessions.

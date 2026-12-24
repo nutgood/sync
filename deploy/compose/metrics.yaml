@@ -1,0 +1,20 @@
+# Add to either the combined or split stack. Prometheus can discover all
+# replicas at sync-api-metrics on this internal network. No host port.
+services:
+  drive:
+    environment:
+      FSYNC_METRICS_LISTEN: "0.0.0.0:9091"
+      FSYNC_METRICS_TOKEN_FILE: /run/secrets/sync-metrics
+    secrets:
+      - sync-metrics
+    networks:
+      metrics:
+        aliases: [sync-api-metrics]
+
+networks:
+  metrics:
+    internal: true
+
+secrets:
+  sync-metrics:
+    file: ${SYNC_METRICS_TOKEN_FILE:?Set SYNC_METRICS_TOKEN_FILE to the private monitoring token file}

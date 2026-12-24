@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_URL \
     SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
     FSYNC_S3_ENDPOINT FSYNC_PUBLIC_URL SYNC_PG_MAX_CONNECTIONS SYNC_PG_LOCKS_PER_TX \
-    FSYNC_DATABASE_PARTITIONS
+    FSYNC_DATABASE_PARTITIONS SYNC_METRICS_TOKEN_FILE SYNC_PROMETHEUS_PORT
 cat >"$tmp/example" <<'EOF'
 FSYNC_S3_BUCKET=test-ciphertext
 FSYNC_S3_REGION=us-east-1
@@ -21,6 +21,7 @@ FSYNC_DATABASE_PARTITIONS=256
 DRIVE_PUBLIC_URL=https://drive.example.org
 FSYNC_PUBLIC_URL=https://sync.example.org
 SYNC_NFS_VOLUME=example-files
+SYNC_METRICS_TOKEN_FILE=/private/example-scrape-token
 EOF
 render() {
     docker compose --project-name sync-check --env-file "$tmp/example" \
@@ -34,6 +35,7 @@ check() {
 }
 render
 check '(.postgres.ports | not) and (.postgres.networks | keys == ["database"]) and
+    (.drive.environment.FSYNC_METRICS_LISTEN | not) and (.drive.networks.metrics | not) and
     (.postgres.command | index("max_connections=145") and index("max_locks_per_transaction=1056")) and
     .drive.environment.FSYNC_DATABASE_PARTITIONS == "256" and
     .drive.ports[0].host_ip == "127.0.0.1" and
@@ -59,4 +61,25 @@ check '(.drive.ports | not) and .drive.deploy.replicas == 3 and
     (.["drive-web"].environment | keys | all(startswith("FSYNC_S3_") | not)) and
     (.["drive-web"].volumes | not) and
     all(.drive.volumes[]; .target == "/app/drive-data" or .read_only)'
+for mode in combined cluster; do
+    set --
+    if [ "$mode" = cluster ]; then
+        set -- -f deploy/compose/split.yaml -f deploy/compose/s3.yaml -f deploy/compose/cluster.yaml
+    fi
+    render "$@" -f deploy/compose/metrics.yaml
+    check '.drive.environment.FSYNC_METRICS_LISTEN == "0.0.0.0:9091" and
+        .drive.secrets[0].target == .drive.environment.FSYNC_METRICS_TOKEN_FILE and
+        .drive.networks.metrics.aliases == ["sync-api-metrics"] and
+        (.drive.networks | has("database") and has("default")) and
+        all(.[]; all(.ports[]?; .target != 9091)) and
+        all(del(.drive)[]; (.networks | .metrics | not) and (.secrets | not))'
+    jq -e '.networks.metrics.internal and .secrets["sync-metrics"].file == "/private/example-scrape-token"' "$tmp/config" >/dev/null
+    render "$@" -f deploy/compose/metrics.yaml -f deploy/compose/prometheus.yaml
+    check '.prometheus.ports[0].host_ip == "127.0.0.1" and
+        .prometheus.ports[0].target == 9090 and
+        (.prometheus.networks | keys == ["console", "metrics"]) and
+        all(del(.prometheus)[]; .networks.console | not) and
+        (.prometheus.secrets | map(.source) == ["sync-metrics"]) and
+        all(.prometheus.volumes[]; .read_only or .source == "samples")'
+done
 echo "Sync Compose render checks passed."
