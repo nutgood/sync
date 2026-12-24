@@ -256,21 +256,32 @@ impl H {
                 && !s3.prefix.is_empty(),
             "supply a disposable FSYNC_TEST_S3_PREFIX"
         );
-        TestOptions {
-            config: Some(Config {
-                cluster: true,
-                s3: Some(s3),
-                database: DatabaseConfig {
-                    url_file: Some(
-                        std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
-                            .unwrap()
-                            .into(),
-                    ),
-                    ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
-                    ..Default::default()
-                },
+        let mut cfg = Config {
+            cluster: true,
+            s3: Some(s3),
+            ..Default::default()
+        };
+        if let Some(path) = std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE") {
+            assert!(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").is_none(),
+                "select one test backend"
+            );
+            cfg.foundationdb.cluster_file = Some(path.into());
+            cfg.foundationdb.prefix =
+                Some(std::env::var("FSYNC_TEST_FDB_PREFIX").expect("supply a fresh FDB subspace"));
+        } else {
+            cfg.database = DatabaseConfig {
+                url_file: Some(
+                    std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                        .unwrap()
+                        .into(),
+                ),
+                ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
                 ..Default::default()
-            }),
+            };
+        }
+        TestOptions {
+            config: Some(cfg),
             ..Default::default()
         }
     }

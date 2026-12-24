@@ -33,8 +33,17 @@ async fn start(backend: &str, count: usize) -> Vec<H> {
     cfg.rate_limit.per_ip_burst = 50_000;
     cfg.rate_limit.per_account_rps = 50_000;
     cfg.rate_limit.per_account_burst = 50_000;
-    assert!(matches!(backend, "sqlite" | "postgres" | "s3" | "cluster"));
-    if backend != "sqlite" {
+    let hosted = matches!(backend, "foundationdb" | "foundationdb-cluster");
+    assert!(hosted || matches!(backend, "sqlite" | "postgres" | "s3" | "cluster"));
+    if hosted {
+        cfg.foundationdb.cluster_file = Some(
+            std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE")
+                .expect("supply a disposable FDB cluster")
+                .into(),
+        );
+        cfg.foundationdb.prefix =
+            Some(std::env::var("FSYNC_TEST_FDB_PREFIX").expect("supply a fresh FDB subspace"));
+    } else if backend != "sqlite" {
         cfg.database = DatabaseConfig {
             url_file: Some(
                 std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
@@ -49,7 +58,7 @@ async fn start(backend: &str, count: usize) -> Vec<H> {
             ..Default::default()
         };
     }
-    if matches!(backend, "s3" | "cluster") {
+    if hosted || matches!(backend, "s3" | "cluster") {
         S3Config::apply_env(&mut cfg.s3, |key| {
             let suffix = key.strip_prefix("FSYNC_S3_")?;
             std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
@@ -62,7 +71,7 @@ async fn start(backend: &str, count: usize) -> Vec<H> {
             "supply a disposable bucket and unique FSYNC_TEST_S3_PREFIX"
         );
     }
-    cfg.cluster = backend == "cluster";
+    cfg.cluster = matches!(backend, "cluster" | "foundationdb-cluster");
     assert!((1..=32).contains(&count) && (count == 1 || cfg.cluster));
     let mut nodes = Vec::new();
     for _ in 0..count {
@@ -105,7 +114,7 @@ async fn signed_api_load() {
     assert!((1..=128).contains(&chunks) && bytes * chunks <= 64 * 1024 * 1024);
     let nodes = Arc::new(start(&backend, replicas).await);
     let database = &nodes[0].srv.server().state().cfg.database;
-    let pool = (backend != "sqlite").then_some(database.pool_size);
+    let pool = database.enabled().then_some(database.pool_size);
     let partitions = database.partitions;
     let mut users = Vec::new();
     for raw in option("CLIENTS", "1,8,32").split(',') {
@@ -145,8 +154,8 @@ async fn signed_api_load() {
                                 .server()
                                 .state()
                                 .meta
-                                .postgres()
-                                .map(|pg| pg.activity())
+                                .cluster_store()
+                                .map(|db| db.activity())
                         })
                         .collect::<Vec<_>>()
                 };
@@ -158,13 +167,16 @@ async fn signed_api_load() {
                     let nodes = nodes.clone();
                     jobs.push(tokio::spawn(async move {
                         let mut times = Vec::new();
+                        let mut stages = Vec::new();
                         loop {
                             let h = &nodes[(i + times.len()) % nodes.len()];
                             let t = Instant::now();
                             match work {
                                 Work::Read => user.read(h).await,
                                 Work::Append => user.append(h).await,
-                                Work::Upload => user.upload(h, bytes, chunks).await,
+                                Work::Upload => {
+                                    stages.push(user.profile_upload(h, bytes, chunks).await)
+                                }
                                 Work::Download => user.download(h).await,
                             }
                             times.push(t.elapsed().as_micros() as u64);
@@ -172,13 +184,15 @@ async fn signed_api_load() {
                                 break;
                             }
                         }
-                        (user, times)
+                        (user, times, stages)
                     }));
                 }
                 let mut samples = Vec::new();
+                let mut stages = Vec::new();
                 for job in jobs {
-                    let (user, times) = job.await.unwrap();
+                    let (user, times, parts) = job.await.unwrap();
                     samples.extend(times);
+                    stages.extend(parts);
                     users.push(user);
                 }
                 let duration = start.elapsed().as_secs_f64();
@@ -190,7 +204,26 @@ async fn signed_api_load() {
                 } else {
                     0
                 };
+                let mut upload_stages = serde_json::Map::new();
+                if !stages.is_empty() {
+                    for (i, stage) in ["prepare", "reserve", "put", "edges", "commit"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut t: Vec<_> = stages.iter().map(|parts| parts[i]).collect();
+                        t.sort_unstable();
+                        let at = |p: usize| t[t.len() * p / 100] as f64 / 1000.;
+                        upload_stages.insert(
+                            stage.into(),
+                            json!({
+                                "mean_ms":t.iter().sum::<u64>() as f64 / t.len() as f64 / 1000.,
+                                "median_ms":at(50), "p95_ms":at(95), "p99_ms":at(99)
+                            }),
+                        );
+                    }
+                }
                 let summary = json!({
+                    "upload_stages":upload_stages,
                     "backend":backend,"replicas":replicas,"clients":clients,
                     "pool_per_replica":pool,"requested_partitions":partitions,
                     "trial":trial,"work":label,"n":count,"seconds":duration,

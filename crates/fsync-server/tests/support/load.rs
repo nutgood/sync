@@ -76,6 +76,20 @@ impl User {
     }
 
     pub async fn upload(&mut self, h: &H, size: usize, count: usize) {
+        self.profile_upload(h, size, count).await;
+    }
+
+    /// Elapsed microseconds for preparation, reservation, payload,
+    /// manifest edges and signed commit. The wire operations are identical
+    /// to storage_util::upload but timed separately here.
+    pub async fn profile_upload(&mut self, h: &H, size: usize, count: usize) -> [u64; 5] {
+        let mut last = std::time::Instant::now();
+        let mut step = || {
+            let now = std::time::Instant::now();
+            let us = (now - last).as_micros() as u64;
+            last = now;
+            us
+        };
         let mut data = vec![0; size * count];
         getrandom::fill(&mut data).unwrap();
         for chunk in data.chunks_exact_mut(size) {
@@ -90,13 +104,27 @@ impl User {
             .chunks_exact(size)
             .chain([metadata.as_slice()])
             .collect();
-        let reply = storage::upload(h, &self.session, &self.space.id, &contents).await;
+        let prepare = step();
+        let total: usize = contents.iter().map(|c| c.len()).sum();
+        let rid = storage::reserve(h, &self.session, &self.space.id, total as u64).await;
+        let reservation = step();
+        let reply = storage::put_raw(
+            h,
+            &self.session,
+            &self.space.id,
+            &rid,
+            storage::upload_body(&contents),
+        )
+        .await
+        .ok();
+        let payload = step();
         assert_eq!(
             reply["staged"].as_array().unwrap().len(),
             count + 1,
             "partial upload: {reply}"
         );
         storage::register(h, &self.session, &self.space.id, &manifest, &chunks).await;
+        let edges = step();
         let hash = edges_hash(&chunks.iter().copied().map(ChunkId).collect::<Vec<_>>()).0;
         let parents = self.file.iter().map(|f| f.version).collect();
         let op = version_op(2, manifest, hash, parents, self.space.cur_epoch());
@@ -109,6 +137,7 @@ impl User {
             manifest,
             version,
         });
+        [prepare, reservation, payload, edges, step()]
     }
 
     pub async fn download(&self, h: &H) {

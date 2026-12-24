@@ -101,6 +101,14 @@ impl TestServer {
         let url = format!("http://127.0.0.1:{}", addr.port());
         let mut cfg = opts.config.unwrap_or_default();
         cfg.listen = addr;
+        if cfg.cluster && cfg.foundationdb.enabled() && cfg.foundationdb.live_addr.is_none() {
+            // Each clone of a cluster fixture needs its own loopback LIVE address.
+            cfg.foundationdb.live_addr = Some(
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr())
+                    .map_err(|e| StartError::Storage(e.into()))?,
+            );
+        }
         cfg.public_url = url.clone();
         cfg.data_dir = data_dir.path().to_path_buf();
         // A cluster fixture mints tokens in the test process, but must not
