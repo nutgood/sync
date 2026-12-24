@@ -2,8 +2,8 @@
 //! operator's configured directories. Never follow an entry in the library
 //! out of that tree or across a nested mount, including during a rescan.
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::error::{Fault, Result, valid_token};
@@ -30,35 +30,42 @@ pub(super) struct Stamp {
 }
 impl Stamp {
     pub fn inspect(file: &File) -> Result<Option<Self>> {
-        let md = file.metadata()?;
-        let kind = if md.is_dir() {
-            Kind::Folder
-        } else if md.is_file() && md.nlink() == 1 && md.len() <= MAX_SIZE {
-            Kind::File
-        } else {
-            return Ok(None);
+        Self::read(file, AtFlags::empty())
+    }
+    fn read(file: &File, sync: AtFlags) -> Result<Option<Self>> {
+        let md = fs::statx(
+            file,
+            "",
+            AtFlags::EMPTY_PATH | sync,
+            StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+        )?;
+        let kind = match fs::FileType::from_raw_mode(md.stx_mode.into()) {
+            fs::FileType::Directory => Kind::Folder,
+            fs::FileType::RegularFile if md.stx_nlink == 1 && md.stx_size <= MAX_SIZE => Kind::File,
+            _ => return Ok(None),
         };
-
+        let birth = md.stx_btime;
+        let mtime = md.stx_mtime;
+        let ctime = md.stx_ctime;
         Ok(Some(Self {
             kind,
-            identity: identity(file)?,
-            size: if kind == Kind::File { md.len() } else { 0 },
-            modified: md
-                .mtime()
+            identity: format!("{}:{}:{}", md.stx_ino, birth.tv_sec, birth.tv_nsec),
+            size: if kind == Kind::File { md.stx_size } else { 0 },
+            modified: mtime
+                .tv_sec
                 .saturating_mul(1000)
-                .saturating_add(md.mtime_nsec() / 1_000_000),
+                .saturating_add((mtime.tv_nsec / 1_000_000).into()),
             change: format!(
                 "{}:{}:{}:{}",
-                md.mtime(),
-                md.mtime_nsec(),
-                md.ctime(),
-                md.ctime_nsec()
+                mtime.tv_sec, mtime.tv_nsec, ctime.tv_sec, ctime.tv_nsec
             ),
-            mode: md.mode() & 0o777,
+            mode: u32::from(md.stx_mode) & 0o777,
         }))
     }
     pub fn require(file: &File) -> Result<Self> {
-        Self::inspect(file)?.ok_or(Fault::Conflict)
+        // Confirm reads and history copies against the backing server on
+        // network filesystems, even if the local attribute cache is warm.
+        Self::read(file, AtFlags::STATX_FORCE_SYNC)?.ok_or(Fault::Conflict)
     }
 }
 
@@ -288,10 +295,6 @@ pub(super) fn write_marker(state: &File, marker: &str) -> Result<()> {
     state.sync_all()?;
     Ok(())
 }
-pub(super) fn chmod(file: &File, mode: u32) -> io::Result<()> {
-    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
-}
-
 pub(super) fn read_marker(state: &File) -> Result<String> {
     let file = within(state, "space.id", OFlags::RDONLY | OFlags::NONBLOCK)?;
     let stamp = Stamp::require(&file)?;

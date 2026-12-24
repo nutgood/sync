@@ -20,7 +20,7 @@ export type Action =
   | {op:"move";target:Target;parent:number;name:string}
   | {op:"restore";target:Target;version?:number;parent?:number;name?:string}
   | {op:"emptyTrash";revision:number}
-  | {op:"begin";parent:number;name:string;size:number;replace?:Target}
+  | {op:"begin";parent:number;name:string;size:number;modified?:number;replace?:Target}
   | {op:"finish";upload:string;copyAs?:string}
   | {op:"uploadStatus"|"cancel";upload:string};
 export type Page={kind:"page";revision:number;entries:NativeEntry[];next:number|null;skipped:number};

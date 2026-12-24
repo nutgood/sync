@@ -132,7 +132,7 @@ export class LibraryClient {
     resolve:(name:string)=>Promise<string|undefined>){
     validate(name);
     const begin=(name:string,old?:NativeEntry)=>this.request({
-      op:"begin",parent,name,size:data.size,replace:old?target(old):undefined,
+      op:"begin",parent,name,size:data.size,modified:data instanceof File?data.lastModified:undefined,replace:old?target(old):undefined,
     },"upload");
     const staged=await begin(name,replace).catch(async err=>{
       if(!conflict(err))throw err;

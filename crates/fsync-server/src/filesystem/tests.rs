@@ -360,7 +360,14 @@ fn interrupted_moves_are_resolved_after_restart() {
 
 fn start(db: &Catalog, name: &str, size: u64, replace: Option<&Entry>) -> String {
     let Reply::Upload { upload, offset: 0 } = db
-        .begin(&[1; 48], 0, name.into(), size, replace.map(Entry::target))
+        .begin(
+            &[1; 48],
+            0,
+            name.into(),
+            size,
+            replace.map(Entry::target),
+            None,
+        )
         .unwrap()
     else {
         panic!()
@@ -378,7 +385,7 @@ fn resumable_parts_are_durable_conditional_and_device_bound() {
     let key = start(&db, "notes", 6, None);
     let user = &[1; 48];
     assert!(matches!(
-        db.begin(user, 0, "b".into(), 1, None),
+        db.begin(user, 0, "b".into(), 1, None, None),
         Err(Fault::Full)
     ));
     assert!(matches!(
@@ -619,4 +626,100 @@ fn one_unexpected_private_entry_does_not_block_the_cleanup_queue() {
     while db.clean(2).unwrap() > 0 {}
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
     assert!(directory.join(keep).is_symlink());
+}
+
+#[test]
+fn staged_publications_inherit_the_shared_group_and_preserve_file_metadata() {
+    use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (t, cfg) = setup();
+    let d = t.path();
+    let root = d.join("photos");
+    let gid = fs::metadata(&root).unwrap().gid();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o2770)).unwrap();
+    let config = format!("{cfg}gid={gid}\nfile_mode=0o640\ndir_mode=0o770");
+    let db = open(d, &config, ManualClock::new(100)).unwrap();
+    db.mkdir(0, "album".into()).unwrap();
+    let album = fs::metadata(root.join("album")).unwrap();
+    assert_eq!((album.mode() & 0o7777, album.gid()), (0o2770, gid));
+    let user = &[1; 48];
+    let timestamp = 1_709_345_781_099;
+    let Reply::Upload { upload, .. } = db
+        .begin(user, 0, "view".into(), 3, None, Some(timestamp))
+        .unwrap()
+    else {
+        panic!()
+    };
+    db.part(user, upload.clone(), 0, b"raw").unwrap();
+    let added = db.finish(user, upload, None).unwrap();
+    assert_eq!(added.modified, timestamp);
+    let path = root.join("view");
+    let f = fs::File::open(&path).unwrap();
+    assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o640);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+    fsetxattr(&f, "user.test_tag", b"shared", XattrFlags::empty()).unwrap();
+    db.scan(0).unwrap();
+    let current = db.item(added.node).unwrap().entry;
+    assert_eq!(current.version, added.version);
+    let key = start(&db, "view", 3, Some(&current));
+    db.part(user, key.clone(), 0, b"new").unwrap();
+    let replaced = db.finish(user, key, None).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let md = file.metadata().unwrap();
+    assert_eq!((md.mode() & 0o777, md.gid()), (0o660, gid));
+    let mut value = [0; 8];
+    let len = fgetxattr(&file, "user.test_tag", &mut value[..]).unwrap();
+    assert_eq!(&value[..len], b"shared");
+    let restored = db
+        .restore(replaced.target(), Some(added.version), None, None)
+        .unwrap();
+    assert_eq!(restored.modified, timestamp);
+    fs::remove_file(&path).unwrap();
+    db.scan(0).unwrap();
+    let gone = db.item(restored.node).unwrap().entry;
+    let restored = db.restore(gone.target(), None, None, None).unwrap();
+    assert_eq!(restored.modified, timestamp);
+    assert_eq!(content(&db, &restored), "raw");
+}
+
+#[test]
+fn shared_posix_default_acl_survives_staging_and_replacement_when_supported() {
+    use rustix::fs::fgetxattr;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let root = d.join("photos");
+    // On builders without the optional acl utilities the mode and xattr
+    // checks above still run. Exercise Linux ACL inheritance when available.
+    let Ok(status) = std::process::Command::new("setfacl")
+        .args(["-m", "d:u:65519:r-x,d:m::rwx"])
+        .arg(&root)
+        .status()
+    else {
+        return;
+    };
+    if !status.success() {
+        return;
+    }
+    let acl = |path: &std::path::Path, kind: &str| {
+        let mut bytes = [0; 256];
+        let n = fgetxattr(fs::File::open(path).unwrap(), kind, &mut bytes[..]).unwrap();
+        bytes[..n].to_vec()
+    };
+    let db = open(
+        d,
+        &format!("{cfg}file_mode=0o660\ndir_mode=0o770"),
+        ManualClock::new(100),
+    )
+    .unwrap();
+    db.mkdir(0, "album".into()).unwrap();
+    assert_eq!(
+        acl(&root, "system.posix_acl_default"),
+        acl(&root.join("album"), "system.posix_acl_default")
+    );
+    let key = start(&db, "image", 0, None);
+    let e = db.finish(&[1; 48], key, None).unwrap();
+    let added = acl(&root.join("image"), "system.posix_acl_access");
+    let key = start(&db, "image", 0, Some(&e));
+    db.finish(&[1; 48], key, None).unwrap();
+    assert_eq!(added, acl(&root.join("image"), "system.posix_acl_access"));
 }

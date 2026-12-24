@@ -241,6 +241,8 @@ pub enum Action {
         name: String,
         /// Declared length.
         size: u64,
+        /// Original modification time in Unix milliseconds, when known.
+        modified: Option<i64>,
         /// Required for a replacement. Omit for an exclusive create.
         replace: Option<Target>,
     },

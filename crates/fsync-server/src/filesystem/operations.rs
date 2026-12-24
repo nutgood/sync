@@ -75,9 +75,10 @@ impl Catalog {
     }
 
     pub fn mkdir(&self, parent: u64, name: String) -> Result<Entry> {
-        self.destination(parent, &name)?;
+        let dest = self.destination(parent, &name)?;
         let key = self.allocate("work")?;
         let dir = paths::create_dir(&self.dirs.work, &key)?;
+        super::attributes::inherit(&self.info, &dir, &dest, None)?;
         let stamp = Stamp::require(&dir)?;
         Intent::new(Place::Work(key), Place::Live(parent, name), stamp, None).commit(self)
     }
@@ -189,13 +190,16 @@ impl Catalog {
             let e = child.entry;
             if e.kind == Kind::Folder {
                 let out = paths::create_dir(dir, &e.name)?;
+                super::attributes::inherit(&self.info, &out, dir, None)?;
                 self.materialize(e.node, &out, depth + 1)?;
-                paths::chmod(&out, child.stamp.mode)?;
+                super::attributes::modified(&out, child.stamp.modified)?;
+                out.sync_all()?;
             } else {
                 let (file, size) = self.retained(e.node, e.version)?;
                 let out = paths::exclusive(dir, &e.name)?;
                 paths::copy_exact(&file, &out, size)?;
-                paths::chmod(&out, child.stamp.mode)?;
+                super::attributes::inherit(&self.info, &out, dir, None)?;
+                super::attributes::modified(&out, child.stamp.modified)?;
                 out.sync_all()?;
             }
         }
@@ -266,14 +270,21 @@ impl Catalog {
                     ));
                 }
                 let folder = paths::create_dir(&self.dirs.work, &key)?;
+                super::attributes::inherit(&self.info, &folder, &self.directory(parent)?, None)?;
                 self.materialize(e.node, &folder, 0)?;
-                paths::chmod(&folder, item.stamp.mode)?;
+                super::attributes::modified(&folder, item.stamp.modified)?;
+                folder.sync_all()?;
                 return Ok(());
             }
             let (source, size) = self.retained(e.node, version.unwrap_or(e.version))?;
             let output = paths::exclusive(&self.dirs.work, &key)?;
             paths::copy_exact(&source, &output, size)?;
-            paths::chmod(&output, item.stamp.mode)?;
+            let modified: i64 = self.db.query_row(
+                "SELECT modified FROM versions WHERE node=? AND version=?",
+                rusqlite::params![e.node, version.unwrap_or(e.version)],
+                |r| r.get(0),
+            )?;
+            super::attributes::modified(&output, modified)?;
             output.sync_all()?;
             Ok(())
         })();
@@ -314,10 +325,14 @@ impl Catalog {
             self.destination(parent, &name)?;
             None
         };
-        if let Some(incumbent) = &prior {
+        if paths::inspect(&self.dirs.work, &key)?.is_some_and(|s| s.kind == Kind::File) {
+            let dir = self.directory(parent)?;
+            let existing = prior
+                .as_ref()
+                .map(|s| paths::regular(&dir, &name, s))
+                .transpose()?;
             let file = paths::staged(&self.dirs.work, &key, false)?;
-            paths::chmod(&file, incumbent.mode)?;
-            file.sync_all()?;
+            super::attributes::inherit(&self.info, &file, &dir, existing.as_ref())?;
         }
         let stamp = paths::inspect(&self.dirs.work, &key)?.ok_or(Fault::Conflict)?;
         self.dirs.work.sync_all()?;

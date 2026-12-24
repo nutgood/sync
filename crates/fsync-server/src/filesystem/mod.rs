@@ -1,5 +1,6 @@
 //! Opt-in, server-readable spaces backed by ordinary directories.
 //! No dependency on the opaque encrypted object store.
+mod attributes;
 mod capture;
 mod catalog;
 mod config;
@@ -206,7 +207,8 @@ impl Catalog {
                 name,
                 size,
                 replace,
-            } => self.begin(user, parent, name, size, replace)?,
+                modified,
+            } => self.begin(user, parent, name, size, replace, modified)?,
             UploadStatus { upload } => self.status(user, upload)?,
             Finish { upload, copy_as } => Reply::Entry {
                 entry: self.finish(user, upload, copy_as)?,

@@ -26,7 +26,7 @@ CREATE TABLE uploads (
   handle TEXT PRIMARY KEY, principal BLOB NOT NULL,
   parent INTEGER NOT NULL, name TEXT NOT NULL,
   size INTEGER NOT NULL, offset INTEGER NOT NULL,
-  node INTEGER, revision INTEGER, expires INTEGER NOT NULL, receipt TEXT
+  node INTEGER, revision INTEGER, expires INTEGER NOT NULL, receipt TEXT, modified INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX upload_expiry ON uploads(expires);
 -- At most one operation can cross the boundary between the local database

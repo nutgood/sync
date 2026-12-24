@@ -36,9 +36,20 @@ pub(super) struct Mapping {
     pub max_staged_bytes: u64,
     #[serde(default)]
     pub require_nfs: bool,
+    #[serde(default)]
+    pub file_mode: Option<u32>,
+    #[serde(default)]
+    pub dir_mode: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
+    #[serde(default = "defaults::yes")]
+    pub preserve_owner: bool,
 }
 
 mod defaults {
+    pub fn yes() -> bool {
+        true
+    }
     pub fn keep() -> u32 {
         5
     }
@@ -161,6 +172,14 @@ impl Settings {
                     "{}: expected keep 1–100, scan_seconds 5–86400 and a positive max_staged_bytes",
                     m.id
                 ));
+            }
+            if m.file_mode
+                .is_some_and(|n| n & !0o666 != 0 || n & 0o600 != 0o600)
+                || m.dir_mode
+                    .is_some_and(|n| n & !0o777 != 0 || n & 0o700 != 0o700)
+                || m.gid == Some(u32::MAX)
+            {
+                return Err(format!("{}: invalid file_mode, dir_mode or gid", m.id));
             }
             m.access()?;
             let root = absolute(&m.root)?;

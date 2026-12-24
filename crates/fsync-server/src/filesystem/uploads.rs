@@ -20,6 +20,7 @@ struct Upload {
     offset: u64,
     replace: Option<Target>,
     receipt: Option<String>,
+    modified: Option<i64>,
 }
 
 impl Catalog {
@@ -28,7 +29,7 @@ impl Catalog {
             return Err(Fault::Missing);
         }
         let mut stmt = self.db.prepare_cached(
-            "SELECT parent,name,size,offset,node,revision,receipt FROM uploads
+            "SELECT parent,name,size,offset,node,revision,receipt,modified FROM uploads
             WHERE handle=? AND principal=? AND expires>?",
         )?;
         stmt.query_row(params![key, user.as_slice(), self.clock.now_ms()], |r| {
@@ -43,6 +44,7 @@ impl Catalog {
                     .zip(revision)
                     .map(|(node, revision)| Target { node, revision }),
                 receipt: r.get(6)?,
+                modified: r.get(7)?,
             })
         })
         .optional()?
@@ -62,8 +64,12 @@ impl Catalog {
         name: String,
         size: u64,
         replace: Option<Target>,
+        modified: Option<i64>,
     ) -> Result<Reply> {
         paths::name(&name)?;
+        if modified.is_some_and(|ms| ms.unsigned_abs() > 8_640_000_000_000_000) {
+            return Err(Fault::Bad("Invalid modification time."));
+        }
         if size > MAX_SIZE {
             return Err(Fault::Bad("File exceeds the maximum supported size."));
         }
@@ -92,8 +98,8 @@ impl Catalog {
         file.sync_all()?;
         self.dirs.work.sync_all()?;
         self.db.execute(
-            "INSERT INTO uploads(handle,principal,parent,name,size,offset,node,revision,expires)
-            VALUES(?,?,?,?,?,0,?,?,?)",
+            "INSERT INTO uploads(handle,principal,parent,name,size,offset,node,revision,expires,modified)
+            VALUES(?,?,?,?,?,0,?,?,?,?)",
             params![
                 key,
                 user.as_slice(),
@@ -102,7 +108,7 @@ impl Catalog {
                 size,
                 replace.map(|t| t.node),
                 replace.map(|t| t.revision),
-                self.clock.now_ms().saturating_add(DAY)
+                self.clock.now_ms().saturating_add(DAY),modified
             ],
         )?;
         Ok(Reply::Upload {
@@ -169,6 +175,9 @@ impl Catalog {
         let stage = paths::staged(&self.dirs.work, &key, false)?;
         if stage.metadata()?.len() != upload.size {
             return Err(Fault::Conflict);
+        }
+        if let Some(time) = upload.modified {
+            super::attributes::modified(&stage, time)?;
         }
         let (name, replace) = if let Some(name) = copy_as {
             (name, None)
