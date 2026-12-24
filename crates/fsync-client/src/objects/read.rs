@@ -28,7 +28,7 @@ use crate::objects::Material;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
     /// The winner head of the provisional layer (C-10.4 step 1).
-    Head(NodeId),
+    Head(NodeId, Option<VersionId>),
     /// A given version.
     Version(NodeId, VersionId),
 }
@@ -843,7 +843,7 @@ impl StreamState {
         let prov = crate::tree::prov(inner, &cell).await?;
         let (node, v) = match self.target {
             Target::Version(n, v) => (n, v),
-            Target::Head(n) => {
+            Target::Head(n, expected) => {
                 let rec = prov
                     .state
                     .record(n)
@@ -855,6 +855,20 @@ impl StreamState {
                 }
                 let w = rec.winner().ok_or(Error::NotFound)?;
                 if w.kind != fsync_tree::HeadKind::Version {
+                    return Err(Error::NotFound);
+                }
+                // Seeking opens multiple streams. Check the requested
+                // revision in the same snapshot that resolves the head.
+                // A link must never gain access to history on replacement.
+                if let Some(id) = expected
+                    && (id != VersionId(w.version_id)
+                        || prov
+                            .state
+                            .path(n)
+                            .await
+                            .map_err(crate::tree::terr)?
+                            .is_none())
+                {
                     return Err(Error::NotFound);
                 }
                 (n, VersionId(w.version_id))

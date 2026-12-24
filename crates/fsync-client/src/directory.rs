@@ -157,11 +157,29 @@ impl LinkSpace {
 
     /// Stream a file by ID, without following a mount or resolving ambiguous names.
     pub async fn read_node(&self, id: NodeId) -> Result<ReadStream, Error> {
+        Ok(self.visible_file(id).await?.read(None))
+    }
+
+    /// Seek within a linked file. A version is a precondition on its current
+    /// contents and cannot be used to retrieve an older revision.
+    pub async fn read_node_range(
+        &self,
+        id: NodeId,
+        version: VersionId,
+        range: (u64, u64),
+    ) -> Result<ReadStream, Error> {
+        Ok(self
+            .visible_file(id)
+            .await?
+            .read_current_range(version, range))
+    }
+
+    async fn visible_file(&self, id: NodeId) -> Result<Node, Error> {
         let n = self.space.node_by_id(id).await?.ok_or(Error::NotFound)?;
         if n.kind().await? != (NodeKind::File, false) || n.path().await?.is_none() {
             return Err(Error::NotFound);
         }
-        Ok(n.read(None))
+        Ok(n)
     }
 }
 

@@ -139,8 +139,27 @@ impl Drive {
         space: SpaceId,
         node: NodeId,
         version: Option<VersionId>,
+        range: Option<(u64, u64)>,
         sink: &wasm_bindgen::JsValue,
     ) -> Result<(), Error> {
+        if let Some((start, end)) = range {
+            let version = version.ok_or(Error::NotFound)?;
+            if end <= start || end - start > 4 * 1024 * 1024 {
+                return Err(Error::InvalidArgument("invalid preview range".into()));
+            }
+            let stream = match &self.session {
+                Session::Link(link) if space == link.space_id() => {
+                    link.read_node_range(node, version, (start, end)).await?
+                }
+                Session::Link(_) => return Err(Error::NotFound),
+                Session::Device(_) => self
+                    .node(space, node)
+                    .await?
+                    .read_current_range(version, (start, end)),
+            };
+            crate::host::read_to(stream, sink).await?;
+            return Ok(());
+        }
         let stream = match &self.session {
             Session::Link(link) if space == link.space_id() && version.is_none() => {
                 link.read_node(node).await?

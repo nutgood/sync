@@ -2017,7 +2017,22 @@ impl Node {
 
     /// Streams `[start, end)` of the winner head's content (C-10.4).
     pub fn read(&self, range: Option<(u64, u64)>) -> ReadStream {
-        ReadStream::new(&self.space, objects::read::Target::Head(self.id), range)
+        ReadStream::new(
+            &self.space,
+            objects::read::Target::Head(self.id, None),
+            range,
+        )
+    }
+
+    /// Read a half-open byte range only if this version is still the live
+    /// winner. A reader seeking across independent requests can use this to
+    /// avoid combining revisions or silently switching to historical data.
+    pub fn read_current_range(&self, version: VersionId, range: (u64, u64)) -> ReadStream {
+        ReadStream::new(
+            &self.space,
+            objects::read::Target::Head(self.id, Some(version)),
+            Some(range),
+        )
     }
 
     /// Inspect the current file and stream that exact revision. Use this to

@@ -151,7 +151,7 @@ export interface PixelEdit { x: number; y: number; color: string }
 export interface Mosaic { pixels: string[]; pending: number; changes: number; authors: Id[] }
 export interface RawBlob { name: string; id: Id; bytes: number; media: string }
 
-type Target = { space: Id; node: Id };
+export type Target = { space: Id; node: Id };
 type InSpace = { space: Id };
 type Versioned = Target & {version:Id};
 type Preview = Versioned & {part:"pdf"|"cover"};
@@ -237,7 +237,7 @@ export type CallMap = {
   discardDraft: [Target & {revision:string}, void];
   drafts: [None, Draft[]];
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
-  read: [Target & { version?: Id; downloadSize?: number }, Blob];
+  read: [Target & { version?: Id; downloadSize?: number; range?: [number, number] }, Blob];
   readZip: [{items: (Target & {size:number})[]}, Blob[]];
   relocate: [Target & { parent: Id; name: string }, void];
   star: [Target & { on: boolean }, void];

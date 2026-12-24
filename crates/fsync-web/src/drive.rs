@@ -474,6 +474,7 @@ enum Command {
         space: SpaceId,
         node: NodeId,
         version: Option<VersionId>,
+        range: Option<(u64, u64)>,
     },
     Relocate {
         space: SpaceId,
@@ -935,7 +936,11 @@ impl Drive {
                 space,
                 node,
                 version,
-            } => self.download(space, node, version, &transfer).await?,
+                range,
+            } => {
+                self.download(space, node, version, range, &transfer)
+                    .await?
+            }
             Relocate {
                 space,
                 node,

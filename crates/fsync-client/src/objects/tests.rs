@@ -80,6 +80,23 @@ fn a_sized_download_keeps_its_original_revision() {
 /// multi-chunk object are written, readable at once from the provisional layer, uploaded,
 /// committed, and read on a second device through `chunks/read` with every check.
 #[test]
+fn seeking_a_replaced_file_cannot_mix_revisions() {
+    let (_srv, _account, space) = setup("seek@example.org");
+    let data = data(13, 2_600_000);
+    let file = put(&space, "/preview.webm", data.clone());
+    let first = block_on(file.conflicts()).unwrap()[0].id;
+    let mut read = file.read_current_range(first, (101_749, 1_843_000));
+    assert_eq!(
+        block_on(read.read_to_end()).unwrap(),
+        data[101_749..1_843_000]
+    );
+    let mut next = file.read_current_range(first, (1_843_000, 2_600_000));
+    let replaced = put(&space, "/preview.webm", b"different file".to_vec());
+    assert_eq!(file.id(), replaced.id());
+    assert!(matches!(block_on(next.read_to_end()), Err(Error::NotFound)));
+}
+
+#[test]
 fn put_flush_read_elsewhere() {
     let (srv, a, s) = setup("ann@example.org");
     let small = b"hello".to_vec();

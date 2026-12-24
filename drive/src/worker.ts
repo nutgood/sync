@@ -409,7 +409,7 @@ async function handle(client:Client, { request, blob, stream }: Packet, signal?:
         // The save dialog's estimate belongs to the UI. Pass only the
         // authenticated read target to the strict Rust command decoder.
         const target = request.op === "read" ?
-          { op:"read", space:request.space, node:request.node, version:request.version } : request;
+          { op:"read", space:request.space, node:request.node, version:request.version, range:request.range } : request;
         const result = await command(target, download, cancelled);
         signal?.throwIfAborted();
         await writer?.close();

@@ -818,6 +818,23 @@ fn share_link_read_only() {
         // The promoted file is the ROOT of S' (C-14.2 step 3); its content is the file.
         let bytes = ls.read_all("/").await.expect("read via link");
         assert_eq!(bytes, b"shared by link");
+        let root = fsync_tree::ROOT;
+        let version = ls
+            .directory()
+            .await
+            .unwrap()
+            .entry(root)
+            .await
+            .unwrap()
+            .version
+            .unwrap();
+        let mut preview = ls.read_node_range(root, version, (7, 9)).await.unwrap();
+        assert_eq!(preview.read_to_end().await.unwrap(), b"by");
+        let mut stale = ls
+            .read_node_range(root, fsync_client::VersionId([1; 32]), (0, 2))
+            .await
+            .unwrap();
+        assert!(matches!(stale.read_to_end().await, Err(Error::NotFound)));
 
         // Link auth cannot append (API Conventions: links may call read calls only).
         let secret_b64 = link.url.split('#').nth(1).expect("secret fragment");
