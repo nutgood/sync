@@ -38,6 +38,25 @@ impl Bucket {
         wall >= self.expires
             && version.saturating_sub(self.version) / 1000 >= self.expires.saturating_sub(self.wall)
     }
+    // Charge only time corroborated by both clocks. Keep unused fractions and
+    // elapsed time on the faster clock until the other catches up. Advancing
+    // both to "now" after every debit loses refill when replicas alternate.
+    fn refill(&mut self, rate: Rate, wall: i64, version: i64) {
+        let elapsed = wall
+            .saturating_sub(self.wall)
+            .min(version.saturating_sub(self.version) / 1000)
+            .max(0);
+        self.tokens = (self.tokens + elapsed as f64 * (rate.per_sec / 1000.)).min(rate.burst);
+        if self.tokens == rate.burst {
+            // No credit can accumulate above a full burst.
+            self.wall = self.wall.max(wall);
+            self.version = self.version.max(version);
+        } else {
+            self.wall = self.wall.saturating_add(elapsed);
+            self.version = self.version.saturating_add(elapsed.saturating_mul(1000));
+        }
+    }
+
     fn bytes(&self) -> Vec<u8> {
         [
             self.tokens.to_le_bytes(),
@@ -103,13 +122,8 @@ impl FoundationStore {
                         }
                     }
                 };
-                // A fast node clock or database version jump alone cannot
-                // refill a protected budget. Never count an interval twice.
-                let elapsed = (wall.saturating_sub(bucket.wall))
-                    .min(version.saturating_sub(bucket.version) / 1000)
-                    .max(0);
+                bucket.refill(*rate, wall, version);
                 let per_ms = rate.per_sec / 1000.;
-                bucket.tokens = (bucket.tokens + elapsed as f64 * per_ms).min(rate.burst);
                 if bucket.tokens < cost {
                     wait = wait.max(Duration::from_millis(
                         (((cost - bucket.tokens) / per_ms).ceil() as u64).max(1),
@@ -117,8 +131,6 @@ impl FoundationStore {
                 } else {
                     bucket.tokens -= cost;
                 }
-                bucket.wall = bucket.wall.max(wall);
-                bucket.version = bucket.version.max(version);
                 let ttl = ((rate.burst / per_ms).ceil() as i64).max(HOUR);
                 bucket.expires = bucket
                     .wall
@@ -181,6 +193,50 @@ impl FoundationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternating_replica_offsets_preserve_subcapacity_traffic() {
+        for (interval, offsets) in [
+            (25, &[0, 50, 100][..]),
+            (40, &[300, 0, 0, 0, 0, 0, 0, 0][..]),
+        ] {
+            let rate = Rate::per(50., 1., 200.);
+            let mut b = Bucket {
+                tokens: rate.burst,
+                wall: 0,
+                version: 0,
+                expires: 0,
+            };
+            for i in 0..(120_000 / interval) {
+                let now = i * interval;
+                b.refill(rate, now + offsets[i as usize % offsets.len()], now * 1000);
+                assert!(b.tokens >= 1., "false denial at {now} ms with {offsets:?}");
+                b.tokens -= 1.;
+            }
+        }
+    }
+
+    #[test]
+    fn time_cannot_be_banked_past_the_burst_or_credited_twice() {
+        let rate = Rate::per(100., 1., 5.);
+        let mut b = Bucket {
+            tokens: 0.,
+            wall: 0,
+            version: 0,
+            expires: 0,
+        };
+        b.refill(rate, 60_000, 0);
+        assert_eq!(b.tokens, 0.);
+        b.refill(rate, 0, 60_000_000);
+        assert_eq!(b.tokens, 0.);
+        b.refill(rate, 60_000, 60_000_000);
+        assert_eq!(b.tokens, 5.);
+        b.tokens = 0.;
+        for offset in [0, 0, 1000, 1000, 9999, 10_000] {
+            b.refill(rate, 70_000, 60_000_000 + offset);
+        }
+        assert_eq!(b.tokens, 1.);
+    }
 
     #[test]
     fn neither_clock_alone_can_restore_a_burst() {
