@@ -74,6 +74,13 @@ impl FoundationStore {
     }
 
     pub(crate) fn poll(&self, start: &Cursor) -> Result<Page> {
+        // A rejected read is safe to retry from precisely the same cursor.
+        // The caller bounds the whole retry loop. Fences and retention
+        // gaps still interrupt the session immediately.
+        poll_from(start, |cursor| self.poll_once(cursor))
+    }
+
+    fn poll_once(&self, start: &Cursor) -> Result<Page> {
         let tx = self.begin()?;
         self.fence(&tx)?;
         let version = block_on(tx.get_read_version()).map_err(classify)?;
@@ -128,5 +135,37 @@ impl FoundationStore {
             }
             Ok(())
         })
+    }
+}
+
+fn poll_from(start: &Cursor, mut read: impl FnMut(&Cursor) -> Result<Page>) -> Result<Page> {
+    retry(|| read(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_poll_rejections_retry_the_same_position() -> Result<()> {
+        let start = Cursor {
+            next: vec![3, 1, 2],
+            version: 99,
+        };
+        let mut errors = [1009, 1037, 1078, 1213].into_iter();
+        let result = poll_from(&start, |pos| {
+            assert_eq!(pos.next, [3, 1, 2]);
+            assert_eq!(pos.version, 99);
+            if let Some(code) = errors.next() {
+                return Err(classify(FdbError::from_code(code)));
+            }
+            Ok(Page {
+                cursor: pos.clone(),
+                records: vec![vec![4]],
+                caught_up: true,
+            })
+        })?;
+        assert_eq!(result.records, [vec![4]]);
+        Ok(())
     }
 }

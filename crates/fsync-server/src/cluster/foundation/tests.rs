@@ -169,3 +169,31 @@ async fn live_foundation_cluster_admission_handoff_relay_limits() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].local && rows[0].leader);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE and FSYNC_TEST_S3_*"]
+async fn live_foundation_cluster_graceful_restart_reuses_address_and_exclusive_slot() {
+    let root = tempfile::tempdir().unwrap();
+    for cluster in [false, true] {
+        let prefix = hex::encode(crate::ids::random_bytes::<8>().unwrap());
+        let cfg = node(root.path(), "restart", &prefix, cluster)
+            .await
+            .cfg
+            .clone();
+        for _ in 0..3 {
+            let deps = ServerDeps::from_config(&cfg).await.unwrap();
+            let server = Server::new(cfg.clone(), deps).await.unwrap();
+            let state = server.state().clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // A new server instance and connection, just as on a process
+            // restart. Never wait for an eight-second stale peer expiry.
+            let shutdown = async move {
+                assert!(state.serving() && state.worker_leader());
+            };
+            timeout(SECOND * 4, server.serve(listener, shutdown))
+                .await
+                .expect("the previous registration survived shutdown")
+                .unwrap();
+        }
+    }
+}

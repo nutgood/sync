@@ -161,11 +161,13 @@ async fn supervise(state: AppState, started: Startup) {
         .cluster_store()
         .expect("coordinator selected at startup");
     let mut started = Some(started);
-    let mut delay = 1;
+    let mut delay = 250_u64;
     loop {
         let result = backend.participate(&state, &mut started).await;
-        if state.serving() {
-            delay = 1;
+        // participate may already have fenced itself on the way out.
+        // Reset the reconnect delay whenever this session reached readiness.
+        if state.coordination.ready.load(Ordering::Acquire) {
+            delay = 250;
         }
         state.coordination.disconnect();
         backend.disconnect();
@@ -179,7 +181,10 @@ async fn supervise(state: AppState, started: Startup) {
         if let Err(e) = result {
             tracing::warn!("coordination interrupted, reconnecting: {e}");
         }
-        sleep(Duration::from_secs(delay)).await;
-        delay = (delay * 2).min(10);
+        // Stagger re-admissions after a shared outage. A healthy session
+        // always resets the base, including after it fences itself.
+        let jitter = crate::ids::random_u64().unwrap_or(0) % (delay / 2);
+        sleep(Duration::from_millis(delay + jitter)).await;
+        delay = (delay * 2).min(2000);
     }
 }

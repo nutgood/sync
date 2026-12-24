@@ -127,7 +127,13 @@ impl Transport {
                         if result.is_err_and(|e|e.is_panic()){return Err(failed(()));}
                     }
                     conn=self.listener.accept()=>{
-                        let (stream,_)=conn.map_err(failed)?;
+                        let Ok((stream, _)) = conn else {
+                            // LIVE is best effort. A transient accept error
+                            // must not invalidate the durable session.
+                            tracing::warn!("private LIVE accept deferred");
+                            tokio::time::sleep(SECOND/10).await;
+                            continue;
+                        };
                         let Some(tls)=server.clone() else { continue };
                         let Ok(slot)=limit.clone().try_acquire_owned() else {continue};
                         let peers=peers.clone();

@@ -8,6 +8,7 @@ use crate::{Replica, ReplicaSample, store::DatabaseActivity};
 use bytes::Bytes;
 use std::{
     net::SocketAddr,
+    sync::Mutex,
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -21,8 +22,15 @@ const GATE: u8 = 0xd1;
 const BEAT: u8 = 0xd2;
 const LEADER: u8 = 0xd3;
 const SAMPLE: u8 = 0xd4;
-// Versions normally advance at about a million per second. A jump can
-// cause early re-admission, never a second owner of the same ticket.
+const HIGH_WATER: u8 = 0xda;
+
+fn regressed() -> StoreError {
+    invalid(
+        "restored FoundationDB version is behind the source. Advance the isolated destination past the source backup version before opening Sync",
+    )
+}
+// Both the database clock and a local observation must expire. Neither
+// elapsed time nor a version jump alone can cancel a peer's registration.
 const EXPIRE: i64 = 8_000_000;
 const LOCAL_LEASE: Duration = Duration::from_secs(4);
 pub(crate) const MAX_NODES: usize = 128;
@@ -87,6 +95,8 @@ enum Binding {
 #[derive(Default)]
 pub(super) struct Shared {
     binding: RwLock<Binding>,
+    attempts_to_join: Mutex<Vec<[u8; 16]>>,
+    observed: Mutex<HashMap<[u8; 16], (i64, Instant)>>,
     attempts: AtomicU64,
     commits: AtomicU64,
     conflicts: AtomicU64,
@@ -263,6 +273,99 @@ impl FoundationStore {
             .collect()
     }
 
+    /// Remember even an admission whose commit acknowledgement got lost.
+    /// A new session can retire our attempts immediately without evicting
+    /// a different process that happens to share an address or numeric id.
+    fn remember(&self, nonce: [u8; 16]) -> Result<Vec<[u8; 16]>> {
+        let mut attempts = self
+            .shared
+            .attempts_to_join
+            .lock()
+            .map_err(|_| StoreError::Interrupted)?;
+        if !attempts.contains(&nonce) {
+            if attempts.len() == MAX_NODES {
+                attempts.remove(0);
+            }
+            attempts.push(nonce);
+        }
+        Ok(attempts.clone())
+    }
+
+    pub(crate) fn leave(&self) -> Result<()> {
+        self.offline();
+        let attempts = self
+            .shared
+            .attempts_to_join
+            .lock()
+            .map_err(|_| StoreError::Interrupted)?
+            .clone();
+        self.retry(|tx| {
+            let leader = self.leader(tx)?;
+            for (member, _) in self.members(tx)? {
+                if !attempts.contains(&member.nonce) {
+                    continue;
+                }
+                let id = member.id.to_be_bytes();
+                if get(tx, &self.key(GATE, &id))?.as_deref() != Some(&member.nonce[..]) {
+                    return Err(StoreError::Interrupted);
+                }
+                for tag in [GATE, MEMBER, BEAT, SAMPLE] {
+                    tx.clear(&self.key(tag, &id));
+                }
+                if leader == Some(member.id) {
+                    tx.clear(&self.key(LEADER, &[]));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // Versions can jump on database recovery. Do not evict a peer until
+    // its heartbeat was also observed unchanged for a full local interval.
+    fn observe(&self, members: &[(Member, i64)], version: i64) -> Result<Vec<[u8; 16]>> {
+        let mut observed = self
+            .shared
+            .observed
+            .lock()
+            .map_err(|_| StoreError::Interrupted)?;
+        let mut expired = Vec::new();
+        let now = Instant::now();
+        let mut retained = HashMap::new();
+        for (member, beat) in members {
+            if *beat > version {
+                return Err(regressed());
+            }
+            let nonce = member.nonce;
+            let start = observed
+                .get(&nonce)
+                .filter(|(last, _)| last == beat)
+                .map_or(now, |(_, at)| *at);
+            retained.insert(nonce, (*beat, start));
+            if version - *beat > EXPIRE && now.duration_since(start) >= Duration::from_secs(8) {
+                expired.push(nonce);
+            }
+        }
+        *observed = retained;
+        Ok(expired)
+    }
+
+    pub(super) fn check_clock(&self, tx: &Transaction) -> Result<i64> {
+        let version = read_version(tx)?;
+        let last = block_on(tx.get(&self.key(HIGH_WATER, &[]), true)).map_err(classify)?;
+        if let Some(bytes) = last {
+            let v = i64::from_le_bytes(
+                bytes
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| invalid("invalid version watermark"))?,
+            );
+            if version < v {
+                return Err(regressed());
+            }
+        }
+        Ok(version)
+    }
+
     /// A read version obtained after the join commit is an upper bound
     /// on the version at which every peer can see the new member.
     pub(crate) fn live_barrier(&self) -> Result<i64> {
@@ -285,8 +388,13 @@ impl FoundationStore {
             }
             _ => return Err(StoreError::Interrupted),
         };
+        let attempted = if joining {
+            self.remember(a.member.nonce)?
+        } else {
+            Vec::new()
+        };
         self.retry(|tx| {
-            let version = read_version(tx)?;
+            let version = self.check_clock(tx)?;
             if get(tx, &self.key(SCHEMA, &[]))?.as_deref() != Some(FORMAT) {
                 return Err(invalid("unsupported FoundationDB metadata format"));
             }
@@ -294,10 +402,12 @@ impl FoundationStore {
             let mut peers = Vec::new();
             let mut min_peer_version = i64::MAX;
             let mut found = false;
-            for (m, last) in self.members(tx)? {
+            let members = self.members(tx)?;
+            let expired = self.observe(&members, version)?;
+            for (m, last) in members {
                 let id = m.id.to_be_bytes();
-                let old = previous == Some(m.nonce);
-                if old || version.saturating_sub(last) > EXPIRE {
+                let old = previous == Some(m.nonce) || attempted.contains(&m.nonce);
+                if m.nonce != a.member.nonce && (old || expired.contains(&m.nonce)) {
                     if get(tx, &self.key(BEAT, &id))?.as_deref() != Some(&last.to_be_bytes()[..]) {
                         return Err(StoreError::Conflict);
                     }
@@ -318,12 +428,10 @@ impl FoundationStore {
                     return Err(invalid("duplicate replica identifier"));
                 }
                 let (Some(other), Some(own)) = (m.peer, &a.member.peer) else {
-                    return Err(invalid(
-                        "an incompatible server already holds this deployment",
-                    ));
+                    return Err(StoreError::Superseded);
                 };
                 if other.addr == own.addr {
-                    return Err(invalid("another replica advertises this LIVE address"));
+                    return Err(StoreError::Superseded);
                 }
                 min_peer_version = min_peer_version.min(last);
                 peers.push(other);
@@ -341,6 +449,11 @@ impl FoundationStore {
                 return Err(StoreError::Interrupted);
             }
             tx.set(&self.key(BEAT, &key), &version.to_be_bytes());
+            tx.atomic_op(
+                &self.key(HIGH_WATER, &[]),
+                &version.to_le_bytes(),
+                foundationdb::options::MutationType::Max,
+            );
             if workers && leader.is_none() {
                 tx.set(&self.key(LEADER, &[]), &key);
                 leader = Some(a.id());
@@ -379,10 +492,9 @@ impl FoundationStore {
         let (lo, hi) = prefix_range(&self.key(SAMPLE, &[]));
         let samples: HashMap<_, _> = range(&tx, lo, hi, MAX_NODES, false)?.into_iter().collect();
         let mut replicas = Vec::new();
-        for (member, last) in self.members(&tx)? {
-            if version.saturating_sub(last) > EXPIRE {
-                continue;
-            }
+        // Show all registered peers until their gate is actually revoked.
+        // Version jumps alone are insufficient evidence of departure.
+        for (member, _) in self.members(&tx)? {
             let id = member.id;
             let sample = samples
                 .get(&self.key(SAMPLE, &id.to_be_bytes()))
@@ -408,6 +520,112 @@ impl FoundationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+    fn a_restore_must_advance_past_persisted_versions() -> Result<()> {
+        let store = super::super::tests::open()?;
+        let future = read_version(&store.begin()?)? + 1_000_000_000_000;
+        let key = store.key(HIGH_WATER, &[]);
+        store.retry(|tx| {
+            tx.set(&key, &future.to_le_bytes());
+            Ok(())
+        })?;
+        let cfg = FoundationConfig {
+            cluster_file: Some(
+                std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            prefix: Some(hex::encode(&store.root[3..])),
+            ..Default::default()
+        };
+        assert!(matches!(FoundationStore::open(&cfg),
+            Err(StoreError::Backend(m)) if m.contains("Advance the isolated destination")));
+        assert!(
+            store
+                .pulse(Admission::new(None)?.as_ref(), true, true)
+                .is_err()
+        );
+        store.retry(|tx| {
+            tx.clear(&key);
+            Ok(())
+        })?;
+        let a = Admission::new(None)?;
+        store.pulse(&a, true, true)?;
+        store.bind(&a, Instant::now())?;
+        store.retry(|tx| {
+            tx.set(
+                &store.key(BEAT, &a.id().to_be_bytes()),
+                &future.to_be_bytes(),
+            );
+            Ok(())
+        })?;
+        assert!(matches!(store.pulse(&a, false, true),
+            Err(StoreError::Backend(m)) if m.contains("behind the source")));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+    fn missed_admission_replies_and_repeated_reconnects_retire_all_owned_nonces() -> Result<()> {
+        let store = super::super::tests::open()?;
+        for _ in 0..5 {
+            // A committed join with a lost response has no local binding.
+            assert!(
+                store
+                    .pulse(Admission::new(None)?.as_ref(), true, true)?
+                    .leader
+            );
+            store.offline();
+            let a = Admission::new(None)?;
+            assert!(store.pulse(&a, true, true)?.leader);
+            store.bind(&a, Instant::now())?;
+            assert_eq!(store.members(&store.begin()?)?.len(), 1);
+            store.offline();
+            assert!(store.bind(&a, Instant::now()).is_err());
+        }
+        store.leave()?;
+        assert!(store.members(&store.begin()?)?.is_empty());
+        assert_eq!(store.leader(&store.begin()?)?, None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+    fn version_jump_alone_cannot_expire_a_live_peer() -> Result<()> {
+        let db = super::super::tests::open()?;
+        let a = Admission::new(None)?;
+        let b = Admission::new(None)?;
+        let v = db.pulse(&a, true, true)?.version;
+        db.bind(&a, Instant::now())?;
+        let member = b.member.clone();
+        assert!(
+            db.observe(&[(member.clone(), v)], v + EXPIRE * 100)?
+                .is_empty()
+        );
+        let past = Instant::now() - Duration::from_secs(9);
+        db.shared
+            .observed
+            .lock()
+            .unwrap()
+            .insert(member.nonce, (v, past));
+        assert!(db.observe(&[(member.clone(), v)], v + 1000)?.is_empty());
+        assert!(
+            db.observe(&[(member.clone(), v + 1)], v + EXPIRE * 100)?
+                .is_empty()
+        );
+        db.shared
+            .observed
+            .lock()
+            .unwrap()
+            .insert(member.nonce, (v + 1, past));
+        assert_eq!(
+            db.observe(&[(member.clone(), v + 1)], v + EXPIRE * 100)?,
+            vec![member.nonce]
+        );
+        Ok(())
+    }
 
     #[test]
     fn application_tables_leave_room_for_replica_keys_and_owner_indexes() {

@@ -1,6 +1,7 @@
 //! Native FoundationDB transactions, run by the same blocking executor as
 //! SQLite and PostgreSQL. No process-local state is the source of truth.
 
+pub(crate) mod control;
 mod limits;
 pub(crate) mod membership;
 mod parts;
@@ -57,6 +58,7 @@ pub struct FoundationStore {
     root: [u8; ROOT_LEN],
     shared: Arc<membership::Shared>,
     limits: Arc<limits::Limits>,
+    lanes: Arc<control::Lanes>,
 }
 
 impl FoundationStore {
@@ -78,8 +80,10 @@ impl FoundationStore {
             root,
             shared: Arc::default(),
             limits: Arc::default(),
+            lanes: Arc::default(),
         };
         store.retry(|tx| {
+            store.check_clock(tx)?;
             let key = store.key(SCHEMA, &[]);
             match get(tx, &key)?.as_deref() {
                 Some(FORMAT) => {}
@@ -108,19 +112,22 @@ impl FoundationStore {
         Ok(tx)
     }
 
-    pub(crate) fn maintain(&self, clustered: bool) -> Result<()> {
+    pub(crate) fn maintain(&self, before: Option<i64>) -> Result<i64> {
         let tx = self.begin()?;
         self.fence(&tx)?;
-        if clustered {
-            let version = block_on(tx.get_read_version()).map_err(classify)?;
-            self.expire_relay(version.saturating_sub(60_000_000))?;
+        let version = block_on(tx.get_read_version()).map_err(classify)?;
+        if let Some(before) = before {
+            if before > version {
+                return Err(StoreError::Interrupted);
+            }
+            self.expire_relay(before)?;
         }
         for _ in 0..8 {
             if self.cleanup_orphans()? < 128 {
                 break;
             }
         }
-        Ok(())
+        Ok(version)
     }
 
     fn retry<T>(&self, mut f: impl FnMut(&Transaction) -> Result<T>) -> Result<T> {

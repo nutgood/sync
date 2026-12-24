@@ -15,6 +15,8 @@ pub trait ClusterStore: Send + Sync {
     /// listener. On loss of either condition, return to the supervisor.
     async fn participate(&self, state: &AppState, started: &mut Option<Startup>) -> io::Result<()>;
     fn disconnect(&self);
+    /// Best-effort release after the HTTP listener drains.
+    async fn shutdown(&self) {}
     /// Cheap local check, including any deadline that can expire while the
     /// heartbeat task is starved. Never poll the database here.
     fn active(&self) -> bool {

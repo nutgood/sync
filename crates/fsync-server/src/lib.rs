@@ -235,7 +235,7 @@ impl Server {
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let metrics = metrics::Listener::bind(&self.state.cfg.metrics).await?;
-        let _tasks = cluster::start(&self.state).await?;
+        let tasks = cluster::start(&self.state).await?;
         let app = if self.state.coordination.required {
             app.layer(axum::middleware::from_fn_with_state(
                 self.state.clone(),
@@ -271,15 +271,21 @@ impl Server {
             shutdown.await;
             state.coordination.stop();
         });
-        if let Some(m) = metrics {
+        let result = if let Some(m) = metrics {
             // Dropping the private listener also stops its active scrapes.
             tokio::select! {
                 result = http.into_future() => result,
-                () = m.run(self.state) => unreachable!(),
+                () = m.run(self.state.clone()) => unreachable!(),
             }
         } else {
             http.await
+        };
+        self.state.coordination.stop();
+        drop(tasks);
+        if let Some(db) = self.state.meta.cluster_store() {
+            db.shutdown().await;
         }
+        result
     }
 }
 

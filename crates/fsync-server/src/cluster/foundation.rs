@@ -9,7 +9,7 @@ use crate::{
     ratelimit::{Budget, Rate},
     store::{
         ClusterStore, DatabaseActivity, FoundationStore,
-        foundation::{Admission, Cursor, Peer, Pulse},
+        foundation::{Admission, Control, Cursor, Peer, Pulse},
     },
 };
 use bytes::Bytes;
@@ -26,25 +26,27 @@ use tokio::{
 const SECOND: Duration = Duration::from_secs(1);
 const HEARTBEAT_DEADLINE: Duration = Duration::from_millis(3200);
 const LIVE_AGE: Duration = Duration::from_secs(2);
-const MAX_GAP: i64 = 20_000_000;
+const MAX_GAP: Duration = SECOND.saturating_mul(20);
+const RETENTION: Duration = SECOND.saturating_mul(60);
 type Pending = (Instant, Bytes);
 
 fn unavailable<E>(_: E) -> io::Error {
     io::Error::other("FoundationDB coordination interrupted")
 }
 
-async fn blocking<T: Send + 'static>(
+async fn control<T: Send + 'static>(
+    work: Control,
     db: &FoundationStore,
     f: impl FnOnce(&FoundationStore) -> Result<T, StoreError> + Send + 'static,
 ) -> io::Result<T> {
-    let db = db.clone();
-    tokio::task::spawn_blocking(move || f(&db))
-        .await
-        .map_err(unavailable)?
-        .map_err(|e| match e {
-            StoreError::Backend(msg) => io::Error::other(msg),
-            _ => unavailable(e),
-        })
+    db.control(work, f).await.map_err(|e| match e {
+        StoreError::Backend(msg) => io::Error::other(msg),
+        StoreError::Superseded => io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another server holds the deployment or LIVE address",
+        ),
+        _ => unavailable(e),
+    })
 }
 
 #[async_trait::async_trait]
@@ -54,6 +56,18 @@ impl ClusterStore for FoundationStore {
     }
     fn disconnect(&self) {
         self.offline();
+    }
+    async fn shutdown(&self) {
+        if !matches!(
+            timeout(
+                HEARTBEAT_DEADLINE,
+                control(Control::Heartbeat, self, FoundationStore::leave)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!("FoundationDB admission will be released by expiry");
+        }
     }
     fn active(&self) -> bool {
         self.current().is_ok()
@@ -103,7 +117,9 @@ async fn beat(
     let start = Instant::now();
     let pulse = timeout(
         HEARTBEAT_DEADLINE,
-        blocking(db, move |db| db.pulse(&a, join, workers)),
+        control(Control::Heartbeat, db, move |db| {
+            db.pulse(&a, join, workers)
+        }),
     )
     .await
     .map_err(unavailable)??;
@@ -129,7 +145,15 @@ async fn session(
     };
     let admission =
         Admission::new(transport.as_ref().map(|t| t.endpoint())).map_err(unavailable)?;
-    let pulse = beat(db, &admission, true, state.cfg.workers.enabled).await?;
+    let joining = Instant::now();
+    let pulse = loop {
+        match beat(db, &admission, true, state.cfg.workers.enabled).await {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && joining.elapsed() < SECOND * 10 => {
+                sleep(SECOND / 4).await;
+            }
+            result => break result?,
+        }
+    };
     let (peers, view) = watch::channel(Arc::new(pulse.peers.clone()));
     let (input, incoming) = mpsc::channel(128);
     let cursor = db.after(pulse.version);
@@ -168,7 +192,7 @@ async fn heartbeat(
     let barrier = if pulse.peers.is_empty() {
         i64::MIN
     } else {
-        blocking(db, FoundationStore::live_barrier).await?
+        control(Control::Heartbeat, db, FoundationStore::live_barrier).await?
     };
     let mut workers = None;
     let mut ready = false;
@@ -210,17 +234,26 @@ async fn cleanup(
 ) -> io::Result<()> {
     // Also run in deployments without periodic protocol workers. Orphans
     // and the relay are properties of the database, not user retention.
+    // A database recovery can jump many seconds of versions at once.
+    // Trim only through a read version observed a full minute ago here.
+    let mut history = std::collections::VecDeque::<(Instant, i64)>::new();
     loop {
-        sleep(Duration::from_secs(10)).await;
+        sleep(SECOND * 10).await;
         if peers.borrow().iter().any(|other| other.id < a.id()) {
             continue;
         }
-        let clustered = state.cfg.cluster;
-        if blocking(db, move |db| db.maintain(clustered))
-            .await
-            .is_err()
+        let mut before = None;
+        while history
+            .front()
+            .is_some_and(|(at, _)| at.elapsed() >= RETENTION)
         {
-            tracing::warn!("FoundationDB relay and orphan cleanup deferred");
+            before = history.pop_front().map(|(_, version)| version);
+        }
+        let store = db.clone();
+        match tokio::task::spawn_blocking(move || store.maintain(before)).await {
+            Ok(Ok(version)) if state.cfg.cluster => history.push_back((Instant::now(), version)),
+            Ok(Ok(_)) => {}
+            _ => tracing::warn!("FoundationDB relay and orphan cleanup deferred"),
         }
     }
 }
@@ -274,13 +307,17 @@ async fn relay(
                 waiting.push(frame);
             }
         }
-        let previous = cursor.version;
-        let page = timeout(HEARTBEAT_DEADLINE, blocking(db, move |db| db.poll(&cursor)))
-            .await
-            .map_err(unavailable)??;
+        let page = timeout(
+            HEARTBEAT_DEADLINE,
+            control(Control::Relay, db, move |db| db.poll(&cursor)),
+        )
+        .await
+        .map_err(unavailable)??;
         cursor = page.cursor;
-        let gap = cursor.version.saturating_sub(previous);
-        if gap > MAX_GAP || last.elapsed() > Duration::from_secs(20) {
+        // poll checks the exact retained floor. Versions can jump on
+        // recovery, so measure the operator-facing gap on a local clock.
+        let gap = last.elapsed();
+        if gap > MAX_GAP {
             return Err(unavailable(()));
         }
         last = Instant::now();
@@ -288,7 +325,8 @@ async fn relay(
         c.relay_polls.fetch_add(1, Ordering::Relaxed);
         c.relay_records
             .fetch_add(page.records.len() as u64, Ordering::Relaxed);
-        c.relay_gap_ms.store(gap as u64 / 1000, Ordering::Relaxed);
+        c.relay_gap_ms
+            .store(gap.as_millis() as u64, Ordering::Relaxed);
         for record in page.records {
             state.apply_effects(events::decode(&record)?).await;
         }

@@ -10,6 +10,7 @@ mod engine;
 pub use engine::FoundationStore;
 #[cfg(feature = "foundationdb")]
 pub(crate) use engine::{
+    control::Control,
     membership::{Admission, MAX_NODES, Peer, Pulse},
     relay::Cursor,
 };
