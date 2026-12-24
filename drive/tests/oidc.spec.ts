@@ -404,6 +404,9 @@ test("a display-only OIDC address cannot accept an email invitation",async ({pag
     await register(page,drive.setup,"jordan");
     provider.verified=false;
     await enroll(guest,drive.origin);
+    // The new account's root can still be pending when Upload is enabled.
+    // Wait for it so sign-out doesn't ask to leave with unsent changes.
+    await sync(guest);
     await signOut(guest);
     await add(page,"Private.txt","Still private");
     await action(page,"Private.txt","Share");
@@ -423,6 +426,7 @@ test("a verified OIDC email can accept an encrypted invitation from a local acco
   try {
     await register(page,drive.setup,"jordan");
     await enroll(guest,drive.origin);
+    await sync(guest);
     await signOut(guest);
     await add(page,"Team plan.txt","Walk at noon.");
     await action(page,"Team plan.txt","Share");
