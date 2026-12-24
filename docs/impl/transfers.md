@@ -135,7 +135,7 @@ if a partial result would be unsafe. `readManyTo` opens destinations only
 when their slot is available. Up to 24 small files can read at once,
 with at most 1.5 MiB of declared file content in that group. Files over
 256 KiB use the full transfer window on their own. Each destination
-closes independently. If a picker fails or the batch is cancelled,
+closes independently. If a picker fails, the batch is cancelled or the client closes,
 Sync stops the other reads and aborts any destination that opens later.
 Earlier completed files stay in place.
 

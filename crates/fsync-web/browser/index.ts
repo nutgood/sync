@@ -107,9 +107,6 @@ async function stream(
   invoke: Invoke, action: Action, destination: Destination, options: ReadOptions,
 ) {
   const {range, signal, onProgress} = options;
-  if (range && (range.length !== 2 || !Number.isSafeInteger(range[0]) ||
-    !Number.isSafeInteger(range[1]) || range[0] < 0 || range[1] < range[0]))
-    throw new RangeError("Expected [start, end) byte offsets.");
   const writer = destination.getWriter();
   const {port1, port2} = new MessageChannel();
   let written = 0;
@@ -127,6 +124,11 @@ async function stream(
     }
   };
   try {
+    // The app may have opened a temporary file before calling us. Abort
+    // that destination on validation failure just like a failed read.
+    if (range && (range.length !== 2 || !Number.isSafeInteger(range[0]) ||
+      !Number.isSafeInteger(range[1]) || range[0] < 0 || range[1] < range[0]))
+      throw new RangeError("Expected [start, end) byte offsets.");
     const result = await invoke<number>({...action, range}, {signal}, undefined, port2);
     if (result.value !== written) throw new Error("Incomplete Sync download.");
     await writer.close();
@@ -150,7 +152,7 @@ async function collect(read: (destination: Destination) => Promise<number>) {
   return new Blob(chunks);
 }
 
-function openSpace(invoke: Invoke, space: string, watches: Watches) {
+function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: AbortSignal) {
   const call = async <T>(op: string, args = {}) => (await invoke<T>({space, op, ...args})).value;
   const put = async (items: readonly Input[], options: TransferOptions, expected?: string) => {
     if (!items.length) throw new TypeError("Select at least one file.");
@@ -201,8 +203,11 @@ function openSpace(invoke: Invoke, space: string, watches: Watches) {
         failed ??= {reason};
         batch.abort(reason);
       };
-      const abort = () => stop(options.signal?.reason);
+      // A pending destination picker has no worker request to cancel.
+      const abort = () => stop(lifetime.aborted ? lifetime.reason : options.signal?.reason);
+      lifetime.throwIfAborted();
       options.signal?.throwIfAborted();
+      lifetime.addEventListener("abort", abort, {once: true});
       options.signal?.addEventListener("abort", abort, {once: true});
       const check = () => batch.signal.throwIfAborted();
       const one = async (output: Output, info: Metadata, version: string) => {
@@ -244,6 +249,7 @@ function openSpace(invoke: Invoke, space: string, watches: Watches) {
         stop(error);
       } finally {
         await Promise.all(active);
+        lifetime.removeEventListener("abort", abort);
         options.signal?.removeEventListener("abort", abort);
       }
       if (failed) throw failed.reason;
@@ -267,12 +273,14 @@ export type Sync = Awaited<ReturnType<typeof openSync>>;
 
 export async function openSync(options: Options) {
   const watches = new Watches(options.onError);
+  const lifetime = new AbortController();
   const {invoke, close} = await connect({...options,
     onEvent(event) {
       watches.change(event);
       options.onEvent?.(event);
     },
     onError(error) {
+      lifetime.abort(error);
       watches.close(error);
       options.onError?.(error);
     },
@@ -307,8 +315,9 @@ export async function openSync(options: Options) {
     /** Release a selection by ID even when its original path is unavailable. */
     unpin: ({space, node}: Pick<Pin, "space" | "node">) => call<null>("unpin", {space, node}),
     discard: ({space, intent}: WriteId) => call<null>("discard", {space, intent}),
-    space: async (name: string) => openSpace(invoke, await call<string>("space", {name}), watches),
+    space: async (name: string) => openSpace(invoke, await call<string>("space", {name}), watches, lifetime.signal),
     close() {
+      lifetime.abort();
       watches.close();
       return close();
     },

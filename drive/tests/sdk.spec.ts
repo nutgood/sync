@@ -165,6 +165,41 @@ test("a cancelled selection releases pending pickers and aborts late destination
   } finally { await cleanup(); }
 });
 
+test("invalid ranges and closing with an open picker release the destination", async ({devices}) => {
+  const {page, peer} = devices;
+  const {cleanup} = await openDevices(page, peer);
+  try {
+    const result = await page.evaluate(async () => {
+      const {sync, space} = window.example;
+      const path = "/song";
+      await space.put(path, new Blob(["music"]));
+      let error: unknown;
+      const sink = new WritableStream({abort(reason) { error = reason; }});
+      const invalid = await space.readTo(path, sink, {range: [3, 1]})
+        .then(() => false, e => e instanceof RangeError && e === error && !sink.locked);
+
+      let opened!: () => void;
+      let late!: (stream: WritableStream) => void;
+      const opening = new Promise<void>(resolve => { opened = resolve; });
+      const picker = new Promise<WritableStream>(resolve => { late = resolve; });
+      const reading = space.readManyTo([{path, open() { opened(); return picker; }}])
+        .then(() => "saved", e => e.name);
+      await opening;
+      await sync.close();
+      // The caller should be free even if the system picker stays open.
+      const closed = await Promise.race([reading, new Promise(resolve => setTimeout(() => resolve("waiting"), 500))]);
+      const aborted = await new Promise<boolean>(resolve => {
+        late(new WritableStream({
+          abort(reason) { resolve(reason.name === "AbortError"); },
+          write() { resolve(false); },
+        }));
+      });
+      return {invalid, closed, aborted};
+    });
+    expect(result).toEqual({invalid: true, closed: "AbortError", aborted: true});
+  } finally { await cleanup(); }
+});
+
 test("small download slots bound both open destinations and their declared bytes", async ({devices}) => {
   const {page, peer} = devices;
   const {cleanup} = await openDevices(page, peer);
