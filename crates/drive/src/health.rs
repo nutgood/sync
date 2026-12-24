@@ -20,6 +20,10 @@ pub fn router(state: &AppState) -> Router {
 }
 
 async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> StatusCode {
+    if !state.serving() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    let replica = state.clone();
     let check = async {
         let Ok(permit) = gate.acquire_owned().await else {
             return false;
@@ -58,6 +62,7 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
     if timeout(Duration::from_secs(3), check)
         .await
         .unwrap_or(false)
+        && replica.serving()
     {
         StatusCode::OK
     } else {
