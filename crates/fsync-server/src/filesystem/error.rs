@@ -21,6 +21,13 @@ pub(super) enum Fault {
     State(&'static str),
 }
 
+impl Fault {
+    pub(super) fn permission(&self) -> bool {
+        use std::io::ErrorKind;
+        matches!(self,Self::Io(e) if matches!(e.kind(),ErrorKind::PermissionDenied|ErrorKind::ReadOnlyFilesystem))
+    }
+}
+
 pub(super) type Result<T> = std::result::Result<T, Fault>;
 
 impl From<rustix::io::Errno> for Fault {
@@ -58,6 +65,16 @@ impl From<Fault> for ApiError {
             }
             Fault::Offline => Self::new(ErrorCode::Unavailable),
             Fault::Db(_) | Fault::State(_) => Self::internal(e),
+            Fault::Io(ref io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Self::invalid(
+                    "The host could not change this file or folder. Check the server's filesystem permissions.",
+                )
+            }
             Fault::Io(io) => {
                 tracing::warn!(reason=?io.kind(),"native filesystem request failed");
                 Self::new(ErrorCode::Unavailable)

@@ -48,6 +48,7 @@ impl Catalog {
             chain.push(current);
         }
         let mut parent = self.dirs.root.try_clone()?;
+        Stamp::require(&parent)?;
         for folder in chain.into_iter().rev() {
             parent = paths::dir(&parent, &folder.entry.name)?;
             if Stamp::require(&parent)?.identity != folder.stamp.identity {
@@ -76,7 +77,7 @@ impl Catalog {
             return Err(Fault::Conflict);
         }
         let dir = self.directory(item.entry.parent)?;
-        let current = match paths::inspect(&dir, &item.entry.name) {
+        let current = match paths::current(&dir, &item.entry.name) {
             Ok(got) => got,
             Err(Fault::Missing) => None,
             Err(e) => return Err(e),
@@ -187,7 +188,7 @@ impl Catalog {
                     Ok(_) => return Ok(None),
                     Err(e) => return Err(e),
                 },
-                Err(Fault::Missing | Fault::Conflict) => {}
+                Err(Fault::Missing | Fault::Conflict | Fault::Bad(_)) => {}
                 Err(e) => return Err(e),
             }
         }

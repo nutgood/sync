@@ -121,6 +121,15 @@ pub(super) fn inspect(parent: &File, path: &str) -> Result<Option<Stamp>> {
         Err(e) => Err(e),
     }
 }
+/// Refresh metadata for mutation/recovery decisions even on a client
+/// with a warm NFS attribute cache. Directory scans use the cheaper inspect.
+pub(super) fn current(parent: &File, path: &str) -> Result<Option<Stamp>> {
+    match within(parent, path, OFlags::PATH) {
+        Ok(file) => Stamp::read(&file, AtFlags::STATX_FORCE_SYNC),
+        Err(Fault::Conflict | Fault::Bad(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 pub(super) fn regular(parent: &File, path: &str, expected: &Stamp) -> Result<File> {
     if expected.kind != Kind::File {
         return Err(Fault::Conflict);
@@ -418,7 +427,24 @@ pub(super) fn finish_link(a: &File, old: &str, b: &File, new: &str, want: &Stamp
             b.sync_all()?;
             drop(first);
             drop(second);
-            fs::unlinkat(a, old, AtFlags::empty())?;
+            if let Err(e) = fs::unlinkat(a, old, AtFlags::empty()) {
+                // A read-only source directory may still permit linkat
+                // into a writable destination. Roll back precisely the
+                // second name we created before abandoning the move.
+                if matches!(e, Errno::ACCESS | Errno::PERM | Errno::ROFS)
+                    && let Some(source) = meta(a, old)?
+                    && let Some(target) = meta(b, new)?
+                    && identity(&source)? == want.identity
+                    && identity(&target)? == want.identity
+                    && source.metadata()?.dev() == target.metadata()?.dev()
+                {
+                    drop(source);
+                    drop(target);
+                    fs::unlinkat(b, new, AtFlags::empty())?;
+                    b.sync_all()?;
+                }
+                return Err(e.into());
+            }
             a.sync_all()?;
         }
     }

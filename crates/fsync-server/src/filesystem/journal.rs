@@ -64,7 +64,7 @@ pub(super) struct Intent {
 }
 
 pub(super) fn at(dir: &File, name: &str) -> Result<Option<Stamp>> {
-    match paths::inspect(dir, name) {
+    match paths::current(dir, name) {
         Err(Fault::Missing) => Ok(None),
         other => other,
     }
@@ -153,6 +153,9 @@ impl Intent {
     pub(super) fn resolve(&self, db: &Catalog) -> Result<Option<Entry>> {
         match self.settle(db) {
             Err(Fault::Missing | Fault::Conflict) => self.salvage(db),
+            // A denied operation on a public name cannot be retried by
+            // holding the whole library's journal open indefinitely.
+            Err(e) if e.permission() => self.salvage(db),
             other => other,
         }
     }

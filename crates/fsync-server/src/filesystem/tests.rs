@@ -1500,6 +1500,7 @@ fn native_nfs_round_trip() {
             "{part}"
         );
     }
+    denied_unlink_does_not_wedge(&db, &dir, true);
 }
 
 #[test]
@@ -1577,4 +1578,58 @@ fn older_version_restore_preserves_the_latest_physical_trash_contents() {
             assert_eq!(trash_files(&db), ["latest! later"]);
         }
     }
+}
+
+fn denied_unlink_does_not_wedge(db: &Catalog, dir: &std::path::Path, require_denial: bool) {
+    use super::journal::{Intent, Place};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let folder = db.mkdir(0, "readonly".into()).unwrap();
+    let from = dir.join("readonly");
+    let source = from.join("original");
+    let dest = dir.join("renamed");
+    fs::write(&source, "one").unwrap();
+    fs::set_permissions(&from, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(from.join("probe"), "").is_ok() {
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!require_denial, "run the NFS client as a nonprivileged UID");
+        return;
+    }
+    for crash in [false, true] {
+        db.scan(folder.node).unwrap();
+        let old = db.named(folder.node, "original").unwrap().unwrap();
+        let move_file = Intent::new(
+            Place::Live(folder.node, "original".into()),
+            Place::Live(0, "renamed".into()),
+            old.stamp,
+            Some(old.entry.target()),
+        );
+        move_file.prepare(db).unwrap();
+        if crash {
+            fs::hard_link(&source, &dest).unwrap();
+        } else {
+            let failure = move_file.perform(db, true).unwrap_err();
+            assert!(failure.permission(), "{failure}");
+        }
+        db.recover().unwrap();
+        db.recover().unwrap();
+        assert_eq!(
+            db.db
+                .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"one");
+        assert_eq!(source.metadata().unwrap().nlink(), 1);
+        assert!(!dest.exists());
+        db.scan(folder.node).unwrap();
+        db.mkdir(0, format!("available-{crash}")).unwrap();
+    }
+    fs::set_permissions(&from, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn permission_errors_roll_back_only_the_created_alias() {
+    let (t, cfg) = setup();
+    let db = open(t.path(), &cfg, ManualClock::new(100)).unwrap();
+    denied_unlink_does_not_wedge(&db, &t.path().join("photos"), false);
 }
