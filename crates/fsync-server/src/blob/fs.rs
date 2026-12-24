@@ -188,13 +188,19 @@ impl FsBlobStore {
         ))
     }
 
-    async fn put_impl(&self, key: BlobKey, data: Bytes) -> Result<(), BlobError> {
+    async fn put_impl(
+        &self,
+        key: BlobKey,
+        data: Bytes,
+        ready: impl Future<Output = Result<(), BlobError>>,
+    ) -> Result<(), BlobError> {
         let final_path = self.path_of(&key);
         let want = data.len() as u64;
         // The contents are synced before rename. Seeing the final name
         // cannot prove that the process which renamed it synced the entry.
         match Self::existing_len(&final_path).await? {
             Some(have) if have == want => {
+                ready.await?;
                 self.ensure_fanout(&key).await?;
                 sync_dir(final_path.parent().expect("blob has a fan-out directory")).await?;
                 return Ok(());
@@ -215,12 +221,14 @@ impl FsBlobStore {
             f.write_all(&data).await?;
             f.flush().await?;
             f.sync_all().await?;
-            Ok::<(), std::io::Error>(())
+            // Only .tmp can be left behind before the cleanup row is
+            // durable. Startup removes that directory unconditionally.
+            ready.await
         }
         .await;
         if let Err(e) = written {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
+            return Err(e);
         }
 
         let result = self.install(&key, &tmp_path, &final_path, want).await;
@@ -298,7 +306,16 @@ impl FsBlobStore {
 
 impl BlobStore for FsBlobStore {
     fn put(&self, key: BlobKey, data: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
-        Box::pin(self.put_impl(key, data))
+        Box::pin(self.put_impl(key, data, std::future::ready(Ok(()))))
+    }
+
+    fn put_after<'a>(
+        &'a self,
+        key: BlobKey,
+        data: Bytes,
+        ready: BoxFut<'a, Result<(), BlobError>>,
+    ) -> BoxFut<'a, Result<(), BlobError>> {
+        Box::pin(self.put_impl(key, data, ready))
     }
 
     fn get_range(
@@ -483,6 +500,30 @@ mod tests {
         let b: Arc<dyn BlobStore> = Arc::new(s);
         b.put(key(10), Bytes::from_static(b"x")).await.unwrap();
         assert_eq!(b.len(key(10)).await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_record_never_installs_the_temporary_file() {
+        let (_d, s) = store().await;
+        let k = key(4);
+        let tmp = s.root().join(TMP_DIR);
+        let ready = Box::pin(async {
+            let path = std::fs::read_dir(&tmp)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(std::fs::read(path).unwrap(), b"private");
+            assert_eq!(s.len(k).await.unwrap(), None);
+            Err(BlobError::Unavailable("test cleanup record"))
+        });
+        assert!(matches!(
+            s.put_after(k, Bytes::from_static(b"private"), ready).await,
+            Err(BlobError::Unavailable("test cleanup record"))
+        ));
+        assert_eq!(s.len(k).await.unwrap(), None);
+        assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
     }
 
     #[tokio::test]

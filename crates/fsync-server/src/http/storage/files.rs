@@ -5,6 +5,7 @@ use super::*;
 use crate::domain::manifests;
 use crate::store::{Table, tables::blob_delete};
 use fsync_proto::ErrorCode;
+use futures_util::FutureExt;
 
 async fn publish(
     st: &AppState,
@@ -85,7 +86,7 @@ pub(super) async fn store(
         let ids = items.iter().map(|v| v.chunk_id).collect::<Vec<_>>();
         let _guards = st.chunk_locks.lock_many(&ids).await;
         // A crash after rename can leave a file with no ownership record.
-        // Commit one batch of cleanup records before the first put. The
+        // Commit one batch of cleanup records before the first rename. The
         // worker waits for the same stripes and rechecks ownership. A
         // successful publication clears these records atomically.
         let installs = items
@@ -93,12 +94,16 @@ pub(super) async fn store(
             .filter(|v| v.at.is_some())
             .map(|v| v.chunk_id)
             .collect::<Vec<_>>();
-        if !installs.is_empty() {
-            run_write(st.meta.clone(), move |tx| {
-                manifests::queue_file_cleanup(tx, &installs)
-            })
-            .await?;
+        let record = async move {
+            if !installs.is_empty() {
+                run_write(st.meta.clone(), move |tx| {
+                    manifests::queue_file_cleanup(tx, &installs)
+                })
+                .await?;
+            }
+            Ok::<_, crate::StoreError>(())
         }
+        .shared();
         let mut writes = Vec::with_capacity(items.len());
         for v in items {
             // Read the whole bounded group before starting any file writes.
@@ -107,17 +112,26 @@ pub(super) async fn store(
                 Some(at) => Some(spool.read(at, v.len).await?),
                 None => None,
             };
+            let committed = record.clone();
             writes.push(async move {
                 if let Some(bytes) = data {
-                    st.blobs.put(BlobKey(v.chunk_id), bytes).await?;
+                    let ready = Box::pin(async move {
+                        committed
+                            .await
+                            .map_err(|_| crate::BlobError::Unavailable("file cleanup record"))
+                    });
+                    st.blobs
+                        .put_after(BlobKey(v.chunk_id), bytes, ready)
+                        .await?;
                 }
                 Ok::<_, ApiError>(())
             });
         }
         // Always join the outstanding writes before dropping locks or removing
         // failed objects. Completion order does not affect the response.
-        let results = futures_util::future::join_all(writes).await;
+        let (recorded, results) = tokio::join!(record, futures_util::future::join_all(writes));
         drop(permit);
+        recorded?;
         let written = results.iter().map(Result::is_ok).collect::<Vec<_>>();
         let mut failure = results
             .into_iter()

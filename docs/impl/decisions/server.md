@@ -632,7 +632,11 @@ pub trait BlobStore: Send + Sync + 'static {
   dirs, `rename` to the final path, `sync_all` the parent directory. If the final path exists
   with the same length, delete the temp file and return Ok; a different length is `Io`
   (corruption, logged).
-- `get_range`: open, `seek`, `read_exact`. `delete`: `remove_file`, `NotFound` → Ok.
+- For HTTP uploads the temporary write can overlap the database commit of
+  `blob_delete`. Wait for that commit before renaming anything into place.
+- `get_range` opens the file, seeks and reads exactly the requested bytes.
+  `delete` removes the file and flushes its parent directory on Unix, even
+  when retrying a removal of a file that is already absent.
 - On startup, delete everything in `<root>/.tmp`.
 
 Upload staging files (S-10.6.3) live in `<data_dir>/tmp`, owned by the HTTP layer, not here.
@@ -2068,7 +2072,7 @@ namespace cap.
 4. At end of body, verify the request MAC (S-7.3 step 4) using the streamed body hash;
    failure → delete temp files, `unauthorized`.
 5. For file storage, lock each bounded group's stripes and commit cleanup records
-   for the distinct files about to be installed. Run `BlobStore::put` for the group,
+   for the distinct files about to be installed. Run `BlobStore::put_after` for the group,
    then stage the successful prefix in request order (S-9.4.3). Remove the matching
    cleanup records in that transaction. The first failed put or stage ends the prefix.
 6. Response: if at least one chunk staged or no failure: 200 `UploadResponse{staged,

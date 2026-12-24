@@ -56,6 +56,22 @@ pub trait BlobStore: Send + Sync + 'static {
 
     /// Store immutable bytes. Idempotent: if the key exists with the same length, Ok.
     fn put(&self, key: BlobKey, data: Bytes) -> BoxFut<'_, Result<(), BlobError>>;
+
+    /// A file upload may prepare private temporary data while the cleanup
+    /// record commits. Never install a new object until `ready` succeeds.
+    /// Stores without a separate prepare step wait before doing any work.
+    fn put_after<'a>(
+        &'a self,
+        key: BlobKey,
+        data: Bytes,
+        ready: BoxFut<'a, Result<(), BlobError>>,
+    ) -> BoxFut<'a, Result<(), BlobError>> {
+        Box::pin(async move {
+            ready.await?;
+            self.put(key, data).await
+        })
+    }
+
     /// Bytes `[offset, offset+len)`. A range beyond the object is `BlobError::Range`.
     fn get_range(
         &self,
