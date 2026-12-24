@@ -7,6 +7,17 @@ import { add, button, bytes, field, open, screenshot } from "./actions";
 import { expect, Instance, register, test } from "./fixtures";
 import { docx, odf } from "./office-fixtures";
 
+test("Graphviz and gettext source files keep their text editors",async({drive,page})=>{
+  await register(page,drive.setup);
+  for(const [name,text,media] of [["paths.dot","graph { A -- B }","text/vnd.graphviz"],["fr.pot",'msgid "Open"',"text/x-gettext-translation-template"]]){
+    await add(page,name,text,media);
+    await open(page,name).click();
+    await button(page,"Edit").click();
+    await expect(field(page,"Contents")).toHaveValue(text);
+    await button(page,"Cancel").click();
+  }
+});
+
 test("flat documents become editable copies without installing the full suite",async({page})=>{
   const host=new Instance([],{DRIVE_OFFICE:"off"});
   try {

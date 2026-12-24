@@ -48,6 +48,9 @@ export function importFormat(item:{name:string;media?:string|null}){
   const suffix=item.name.includes(".")?item.name.split(".").at(-1)!.toLowerCase():"";
   if(suffix && Object.hasOwn(formats,suffix)) return;
   const type=item.media?.split(";")[0].trim().toLowerCase();
+  // Graphviz graphs and gettext templates share suffixes with old
+  // Word and PowerPoint templates. Keep their text editors available.
+  if((suffix==="dot" || suffix==="pot") && type?.startsWith("text/")) return;
   // Do not turn a CSV sent as application/vnd.ms-excel into a binary import.
   const fallback=!suffix || suffix==="bin" ? legacyMedia.get(type??"") : undefined;
   return imports.get(fallback??suffix);
