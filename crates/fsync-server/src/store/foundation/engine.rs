@@ -1,7 +1,10 @@
 //! Native FoundationDB transactions, run by the same blocking executor as
 //! SQLite and PostgreSQL. No process-local state is the source of truth.
 
+pub(crate) mod membership;
 mod parts;
+mod rates;
+pub(crate) mod relay;
 mod rows;
 use super::{FoundationConfig, invalid};
 use crate::store::{
@@ -10,6 +13,8 @@ use crate::store::{
 use foundationdb::{Database, FdbError, RangeOption, Transaction, options::TransactionOption};
 use pollster::block_on;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 type Result<T> = std::result::Result<T, StoreError>;
 const FORMAT: &[u8] = b"fsync/fdb/1";
@@ -17,8 +22,7 @@ const SCHEMA: u8 = 0;
 const ROOT_LEN: usize = 11;
 const TABLE_START: usize = ROOT_LEN + 1;
 
-// The C client's automatic idempotency handles ambiguous outcomes while it
-// can. Never give a possibly committed transaction to the outer retry loop.
+// Never give a possibly committed transaction to the outer retry loop.
 fn classify(error: FdbError) -> StoreError {
     if error.is_maybe_committed() || error.code() == 1031 {
         StoreError::Interrupted
@@ -44,9 +48,11 @@ fn commit(tx: Transaction) -> Result<()> {
 
 /// Each installation gets a fixed-width prefix. Byte 0 is the format,
 /// 1..=127 are protocol tables and higher tags are private to this backend.
+#[derive(Clone)]
 pub struct FoundationStore {
-    db: Database,
+    db: Arc<Database>,
     root: [u8; ROOT_LEN],
+    shared: Arc<membership::Shared>,
 }
 
 impl FoundationStore {
@@ -64,8 +70,9 @@ impl FoundationStore {
         root[..3].copy_from_slice(b"\x02sy");
         root[3..].copy_from_slice(&cfg.namespace()?);
         let store = Self {
-            db: Database::from_path(path).map_err(classify)?,
+            db: Arc::new(Database::from_path(path).map_err(classify)?),
             root,
+            shared: Arc::default(),
         };
         store.retry(|tx| {
             let key = store.key(SCHEMA, &[]);
@@ -93,9 +100,22 @@ impl FoundationStore {
         let tx = self.db.create_trx().map_err(classify)?;
         tx.set_option(TransactionOption::Timeout(4500))
             .map_err(classify)?;
-        tx.set_option(TransactionOption::AutomaticIdempotency)
-            .map_err(classify)?;
         Ok(tx)
+    }
+
+    pub(crate) fn maintain(&self, clustered: bool) -> Result<()> {
+        let tx = self.begin()?;
+        self.fence(&tx)?;
+        if clustered {
+            let version = block_on(tx.get_read_version()).map_err(classify)?;
+            self.expire_relay(version.saturating_sub(60_000_000))?;
+        }
+        for _ in 0..8 {
+            if self.cleanup_orphans()? < 128 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn retry<T>(&self, mut f: impl FnMut(&Transaction) -> Result<T>) -> Result<T> {
@@ -108,9 +128,13 @@ impl FoundationStore {
     }
 
     fn execute(&self, write: bool, mut f: impl FnMut(&mut Tx<'_>) -> Result<()>) -> Result<()> {
+        let raw = self.begin()?;
+        let admission = self.fence(&raw)?;
         let mut tx = Tx {
             store: self,
-            raw: self.begin()?,
+            raw,
+            live: Vec::new(),
+            next_event: 0,
             cache: HashMap::new(),
             bulk: HashMap::new(),
             parts: parts::Pending::default(),
@@ -123,7 +147,15 @@ impl FoundationStore {
         result?;
         if write {
             tx.parts.finish(self, &tx.raw)?;
+            self.recheck(&admission)?;
             commit(tx.raw)?;
+            if let Some(a) = admission {
+                for frame in tx.live {
+                    let _ = a.live.send(frame);
+                }
+            }
+        } else {
+            self.recheck(&admission)?;
         }
         Ok(())
     }
@@ -140,6 +172,9 @@ fn retry<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 impl MetaStore for FoundationStore {
+    fn cluster_store(&self) -> Option<&dyn crate::store::ClusterStore> {
+        Some(self)
+    }
     fn stats(&self) -> Result<Option<StoreStats>> {
         Ok(Some(StoreStats::FoundationDb {
             api_version: 740,
@@ -152,17 +187,22 @@ impl MetaStore for FoundationStore {
     }
 
     fn write(&self, f: &mut WriteFn<'_>) -> Result<()> {
-        retry(|| self.execute(true, |tx| f(tx)))
+        retry(|| self.write_attempt(&mut WriteRetry::default(), f))
     }
 
     fn write_attempt(&self, _: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
-        self.execute(true, |tx| f(tx))
+        let start = Instant::now();
+        let result = self.execute(true, |tx| f(tx));
+        self.shared.record(start.elapsed(), &result);
+        result
     }
 }
 
 struct Tx<'a> {
     store: &'a FoundationStore,
     raw: Transaction,
+    live: Vec<bytes::Bytes>,
+    next_event: u32,
     cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
     bulk: HashMap<Vec<u8>, bool>,
     parts: parts::Pending,
@@ -243,7 +283,7 @@ fn range(tx: &Transaction, lo: Vec<u8>, hi: Vec<u8>, limit: usize, reverse: bool
 }
 
 #[cfg(test)]
-mod tests {
+mod errors {
     use super::*;
 
     #[test]
@@ -267,3 +307,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod tests;

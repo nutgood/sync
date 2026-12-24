@@ -1,5 +1,7 @@
 //! Shared server admission, fail-closed reconnect and worker lifetime.
 mod backend;
+#[cfg(feature = "foundationdb")]
+mod foundation;
 pub use backend::ClusterStore;
 mod events;
 mod live;
@@ -88,10 +90,11 @@ impl AppState {
     pub fn serving(&self) -> bool {
         !self.coordination.stopping.load(Ordering::Acquire)
             && self.coordination.ready.load(Ordering::Acquire)
+            && self.meta.cluster_store().is_none_or(|db| db.active())
     }
 
     pub fn worker_leader(&self) -> bool {
-        self.coordination.leader.load(Ordering::Acquire)
+        self.coordination.leader.load(Ordering::Acquire) && self.serving()
     }
 }
 

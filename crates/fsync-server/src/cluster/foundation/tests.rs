@@ -1,0 +1,171 @@
+use super::*;
+use crate::cluster::start;
+use crate::{
+    Config, Effect, Server, ServerDeps, StoreError, Table,
+    blob::S3Config,
+    hub::{NotifyKind, SpaceEvent},
+    ratelimit::Rate,
+    run_write,
+};
+use std::path::Path;
+
+async fn node(root: &Path, name: &str, namespace: &str, cluster: bool) -> AppState {
+    let mut cfg = Config {
+        data_dir: root.join(name),
+        cluster,
+        replica_name: Some(name.to_string()),
+        ..Default::default()
+    };
+    cfg.oidc.dev_issuer = false;
+    cfg.foundationdb.cluster_file = Some(
+        std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE")
+            .expect("disposable cluster")
+            .into(),
+    );
+    cfg.foundationdb.prefix = Some(namespace.to_string());
+    if cluster {
+        cfg.foundationdb.live_addr = Some(
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+        );
+    }
+    S3Config::apply_env(&mut cfg.s3, |name| {
+        let suffix = name.strip_prefix("FSYNC_S3_")?;
+        std::env::var(format!("FSYNC_TEST_S3_{suffix}")).ok()
+    })
+    .unwrap();
+    cfg.s3
+        .as_mut()
+        .unwrap()
+        .prefix
+        .push_str(&format!("/{namespace}"));
+    let deps = ServerDeps::from_config(&cfg).await.unwrap();
+    Server::new(cfg, deps).await.unwrap().state().clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE and FSYNC_TEST_S3_*"]
+async fn live_foundation_cluster_admission_handoff_relay_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = hex::encode(crate::ids::random_bytes::<8>().unwrap());
+    let a = node(root.path(), "a", &prefix, true).await;
+    let b = node(root.path(), "b", &prefix, true).await;
+    let single = node(root.path(), "private", &prefix, false).await;
+    let one = start(&a).await.unwrap();
+    let _two = start(&b).await.unwrap();
+    assert!(a.serving() && a.worker_leader() && b.serving() && !b.worker_leader());
+    assert!(start(&single).await.is_err());
+    timeout(SECOND * 6, async {
+        loop {
+            let rows = b.replicas().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.iter().filter(|r| r.leader).count(), 1);
+            if rows.iter().any(|r| {
+                r.leader
+                    && !r.local
+                    && r.sample.as_ref().and_then(|s| s.name.as_deref()) == Some("a")
+            }) {
+                break;
+            }
+            sleep(SECOND / 20).await;
+        }
+    })
+    .await
+    .expect("operator did not receive replica sample");
+
+    let account = [6; 32];
+    let mut rx_a = a.hub.account_bus(account);
+    let mut rx_b = b.hub.account_bus(account);
+    let rolled = run_write(a.meta.clone(), move |tx| {
+        let mut effects = vec![Effect::notify(account, NotifyKind::InviteAccepted, "never")];
+        crate::cluster::enqueue(tx, &mut effects)?;
+        Err::<(), StoreError>(StoreError::Aborted)
+    })
+    .await;
+    assert!(rolled.is_err());
+    for i in 0..12 {
+        let node = if i % 2 == 0 { &a } else { &b };
+        node.write_effects(move |tx| {
+            tx.put(Table::Host, b"note", &[i])?;
+            Ok::<_, StoreError>((
+                (),
+                vec![Effect::notify(
+                    account,
+                    NotifyKind::InviteAccepted,
+                    i.to_string(),
+                )],
+            ))
+        })
+        .await
+        .unwrap();
+    }
+    for rx in [&mut rx_a, &mut rx_b] {
+        for i in 0..12 {
+            let event = timeout(SECOND * 3, rx.recv()).await.unwrap().unwrap();
+            assert_eq!(event.r#ref, i.to_string());
+        }
+    }
+
+    // Exercise actual loopback TLS sockets in both directions.
+    for (publisher, receiver) in [(&a, &b), (&b, &a)] {
+        let space = [42; 16];
+        let mut local = publisher.hub.space_bus(space);
+        let mut remote = receiver.hub.space_bus(space);
+        let origin = publisher.clone();
+        let frame = vec![79u8; 65536];
+        let marker = frame.clone();
+        run_write(publisher.meta.clone(), move |tx| {
+            origin.coordination.send_live(tx, space, 3, &frame)
+        })
+        .await
+        .unwrap();
+        let ev = timeout(SECOND * 3, remote.recv())
+            .await
+            .expect("remote LIVE")
+            .unwrap();
+        assert!(matches!(&*ev,SpaceEvent::Live{from:0,frame} if frame.as_ref()==marker));
+        let ev = timeout(SECOND * 3, local.recv())
+            .await
+            .expect("local LIVE")
+            .unwrap();
+        assert!(matches!(&*ev,SpaceEvent::Live{from:3,frame} if frame.as_ref()==marker));
+    }
+
+    let mut jobs = tokio::task::JoinSet::new();
+    for i in 0..1000 {
+        let node = if i % 2 == 0 { a.clone() } else { b.clone() };
+        jobs.spawn(async move {
+            node.limits()
+                .request("shared", Rate::per(1., 3600., 10.))
+                .await
+        });
+    }
+    let mut granted = 0;
+    while let Some(job) = jobs.join_next().await {
+        match job.unwrap() {
+            Ok(()) => granted += 1,
+            Err(e) => assert_eq!(*e.code(), fsync_proto::ErrorCode::RateLimited),
+        }
+    }
+    assert_eq!(granted, 10);
+    a.coordination.stop();
+    drop(one);
+    timeout(SECOND * 14, async {
+        while !b.worker_leader() {
+            assert!(b.serving());
+            sleep(SECOND / 20).await;
+        }
+    })
+    .await
+    .expect("missing handoff");
+    assert!(
+        a.meta
+            .write(&mut |tx| tx.put(Table::Host, b"stale", b"stale"))
+            .is_err()
+    );
+    let rows = b.replicas().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].local && rows[0].leader);
+}

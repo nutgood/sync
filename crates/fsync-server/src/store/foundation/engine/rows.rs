@@ -231,6 +231,9 @@ impl ReadTx for Tx<'_> {
 }
 
 impl WriteTx for Tx<'_> {
+    fn broadcast(&mut self, signal: crate::store::Signal<'_>) -> Result<()> {
+        self.checked(|tx| tx.signal(signal))
+    }
     fn prefetch_for_update(
         &mut self,
         keys: &mut dyn Iterator<Item = (Table, Vec<u8>)>,

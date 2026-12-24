@@ -8,6 +8,11 @@ use std::{net::SocketAddr, path::PathBuf};
 mod engine;
 #[cfg(feature = "foundationdb")]
 pub use engine::FoundationStore;
+#[cfg(feature = "foundationdb")]
+pub(crate) use engine::{
+    membership::{Admission, MAX_NODES, Peer, Pulse},
+    relay::Cursor,
+};
 
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

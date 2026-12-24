@@ -1,6 +1,6 @@
 //! LIVE (cursors, presence and provisional edits) must never be written
-//! to a table. PostgreSQL notifications alone carry these best-effort
-//! frames. The protocol ciphertext gets a second envelope for the relay
+//! to a table. PostgreSQL notifications and direct replica connections carry
+//! these best-effort frames. The PostgreSQL relay gets a second envelope
 //! because LISTEN channels have no per-user access controls. The relay key
 //! is unrelated to client keys and stays with the database role.
 
@@ -65,9 +65,6 @@ impl Coordination {
         from: ConnId,
         frame: &[u8],
     ) -> Result<(), StoreError> {
-        let Some(key) = self.live.key() else {
-            return Ok(());
-        };
         let msg = [
             &self.publisher().to_be_bytes()[..],
             &from.to_be_bytes(),
@@ -75,7 +72,13 @@ impl Coordination {
             frame,
         ]
         .concat();
-        tx.broadcast(Signal::Live(&|sender| seal(&key, sender, &msg)))
+        tx.broadcast(Signal::Live {
+            message: &msg,
+            seal: &|sender| {
+                let key = self.live.key().ok_or(StoreError::Interrupted)?;
+                seal(&key, sender, &msg)
+            },
+        })
     }
 }
 
@@ -128,26 +131,30 @@ impl Buffer {
         let Some(msg) = self.decode(&st.coordination.live, sender, part) else {
             return;
         };
-        let Some((source, rest)) = msg.split_first_chunk::<4>() else {
-            return;
-        };
-        let Some((conn, rest)) = rest.split_first_chunk::<8>() else {
-            return;
-        };
-        let Some((&space, _)) = rest.split_first_chunk::<16>() else {
-            return;
-        };
-        // Connection ids are local and start at one. Never suppress
-        // transmission to a different node's connection with the same id.
-        let from = if i32::from_be_bytes(*source) == st.coordination.publisher() {
-            u64::from_be_bytes(*conn)
-        } else {
-            0
-        };
-        let frame = Bytes::from(msg).slice(28..);
-        st.hub
-            .publish_space(space, SpaceEvent::Live { from, frame });
+        publish(st, Bytes::from(msg));
     }
+}
+
+pub(super) fn publish(st: &AppState, msg: Bytes) {
+    let Some((source, rest)) = msg.split_first_chunk::<4>() else {
+        return;
+    };
+    let Some((conn, rest)) = rest.split_first_chunk::<8>() else {
+        return;
+    };
+    let Some((&space, _)) = rest.split_first_chunk::<16>() else {
+        return;
+    };
+    // Connection ids are local and start at one. Never suppress
+    // transmission to a different node's connection with the same id.
+    let from = if i32::from_be_bytes(*source) == st.coordination.publisher() {
+        u64::from_be_bytes(*conn)
+    } else {
+        0
+    };
+    let frame = msg.slice(28..);
+    st.hub
+        .publish_space(space, SpaceEvent::Live { from, frame });
 }
 
 #[cfg(test)]

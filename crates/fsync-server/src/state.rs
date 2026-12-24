@@ -98,8 +98,8 @@ impl Effect {
 }
 
 impl AppState {
-    /// Commits a change and its realtime effects together. PostgreSQL
-    /// publishes dependent changes in order. Only the writing node sends mail.
+    /// Commits a change and its realtime effects together. Cluster relays
+    /// publish dependent changes in order. Only the writing node sends mail.
     pub async fn write_effects<T, E, F>(&self, mut f: F) -> Result<T, E>
     where
         T: Send + 'static,

@@ -170,7 +170,46 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
         "Messages waiting for payload capacity."
     );
 
-    if let Some(pg) = activity.database {
+    if let Some(db) = &activity.database
+        && state.cfg.foundationdb.enabled()
+    {
+        metric!(
+            counter,
+            foundationdb_write_attempts_total,
+            db.attempts,
+            "Metadata write transaction attempts."
+        );
+        metric!(
+            counter,
+            foundationdb_write_commits_total,
+            db.commits,
+            "Committed metadata write transactions."
+        );
+        metric!(
+            counter,
+            foundationdb_write_conflicts_total,
+            db.conflicts,
+            "Write attempts requiring a fresh snapshot."
+        );
+        metric!(
+            counter,
+            foundationdb_write_errors_total,
+            db.failures,
+            "Storage failures excluding deliberate aborts and conflicts."
+        );
+        metric!(
+            counter,
+            foundationdb_write_interruptions_total,
+            db.timeouts,
+            "Interrupted writes including uncertain commit outcomes."
+        );
+        metric!(
+            counter,
+            foundationdb_write_seconds_total,
+            seconds(db.write_us),
+            "Time spent on metadata write attempts."
+        );
+    } else if let Some(pg) = activity.database {
         metric!(
             gauge,
             postgres_pool_open,

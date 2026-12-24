@@ -859,7 +859,7 @@ impl WriteTx for PgTx<'_> {
         self.op(Access::Relay, |tx, _| {
             let payload = match signal {
                 super::Signal::Ordered(data) => data,
-                super::Signal::Live(seal) => {
+                super::Signal::Live { seal, .. } => {
                     let pid = tx.query_one("SELECT pg_backend_pid()", &[])?.get(0);
                     let fragments = seal(pid)?;
                     tx.query(

@@ -1,6 +1,7 @@
 //! Durable, transaction-ordered effects shared by all cluster backends.
 use crate::{Effect, StoreError, WriteTx, hub::SpaceEvent};
 use std::io;
+
 // Upgrade readers on every replica before enabling a new wire format
 // in writers. On any unknown value close sockets and resynchronize.
 const FORMAT: u8 = 1;

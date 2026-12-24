@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+
 /// Totals since this API process started. A rejected domain operation can
 /// abort a transaction intentionally and does not count as a database error.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

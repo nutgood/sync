@@ -414,7 +414,12 @@ pub trait ReadTx {
 /// may only travel via the notification channel, never in a database row.
 pub enum Signal<'a> {
     Ordered(&'a [Vec<u8>]),
-    Live(&'a dyn Fn(i32) -> Result<Vec<String>, StoreError>),
+    Live {
+        message: &'a [u8],
+        // LISTEN/NOTIFY uses an extra session-bound envelope. A direct
+        // authenticated connection can send the original frame instead.
+        seal: &'a dyn Fn(i32) -> Result<Vec<String>, StoreError>,
+    },
 }
 
 /// Write operations of one transaction.
