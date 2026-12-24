@@ -16,7 +16,10 @@ export default defineConfig({
     browserName: browser,
     actionTimeout: 12_000,
     viewport: { width: 1440, height: 920 },
-    launchOptions: { executablePath: process.env.DRIVE_BROWSER_PATH || (browser === "chromium" ? process.env.CHROMIUM_PATH : undefined) },
+    launchOptions: {
+      channel: process.env.DRIVE_BROWSER_CHANNEL,
+      executablePath: process.env.DRIVE_BROWSER_PATH || (browser === "chromium" ? process.env.CHROMIUM_PATH : undefined),
+    },
     trace: "off", screenshot: "off", video: "off",
   },
 });

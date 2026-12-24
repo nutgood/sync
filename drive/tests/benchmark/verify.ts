@@ -18,10 +18,12 @@ declare global {
 // Some WebKit builds have no StorageManager. Still exercise a real,
 // backpressured destination in the temporary receiver profile. Each
 // benchmark filename is unique within the profile.
-export function prepareOutput(page: Page) {
-  return page.evaluate(async size => {
-    if (typeof navigator.storage?.getDirectory === "function" && typeof FileSystemFileHandle !== "undefined" &&
-        "createWritable" in FileSystemFileHandle.prototype) return "opfs";
+export function prepareOutput(page: Page, requested?: "opfs" | "indexeddb") {
+  return page.evaluate(async ({size, requested}) => {
+    const available = typeof navigator.storage?.getDirectory === "function" &&
+      typeof FileSystemFileHandle !== "undefined" && "createWritable" in FileSystemFileHandle.prototype;
+    if (requested !== "indexeddb" && available) return "opfs";
+    if (requested === "opfs") throw Error("This browser cannot save to OPFS.");
     if (!window.benchmarkStore) {
       const request = <T>(req: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
         req.onsuccess = () => resolve(req.result);
@@ -67,7 +69,7 @@ export function prepareOutput(page: Page) {
       };
     }
     return "indexeddb";
-  }, blockSize);
+  }, {size: blockSize, requested});
 }
 
 export async function fingerprints(path:string, size:number, generate=false) {

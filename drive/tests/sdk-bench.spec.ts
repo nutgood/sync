@@ -12,6 +12,7 @@ import { profiles, slowDownload, suiteTimeout, transferTimeout, validFileSize, t
 
 const env = process.env;
 const enabled = env.DRIVE_SDK_BENCH === "1";
+const destination = enabled ? outputMode(env.DRIVE_BENCH_OUTPUT) : undefined;
 const slowdown = env.DRIVE_BENCH_SLOWDOWN === "1";
 const networks = (env.DRIVE_BENCH_NETWORKS || "fiber").split(",") as Profile[];
 const sizes = (env.DRIVE_BENCH_MB || "1,10,100,1000").split(",").map(Number);
@@ -21,6 +22,12 @@ if (enabled && (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteg
     !Number.isSafeInteger(repeat) || repeat < 1 || repeat > 100 ||
     !sizes.every(validFileSize))) throw Error("Invalid benchmark settings");
 const trials = Array.from({length: enabled ? repeat : 0}, (_, i) => first + i);
+
+function outputMode(value?: string) {
+  if (!value) return undefined;
+  if (value === "opfs" || value === "indexeddb") return value;
+  throw Error("Set DRIVE_BENCH_OUTPUT to opfs or indexeddb.");
+}
 
 async function transfer(
   page: Page, peer: Page, backend: string, profile: string, link: Awaited<ReturnType<typeof relay>>,
@@ -52,7 +59,9 @@ async function transfer(
   const uploadMs = Math.round(performance.now() - start);
   const sent = link.up.bytes - up;
   expect(sent).toBeGreaterThanOrEqual(total);
-  const output = await prepareOutput(peer);
+  // Also measure from before setup to include the first IndexedDB open.
+  const beginOutput = performance.now();
+  const output = await prepareOutput(peer, destination);
   const down = link.down.bytes;
   const change = slowdown && mb ? slowDownload(link) : undefined;
   const save = performance.now();
@@ -63,7 +72,9 @@ async function transfer(
     if (names.length === 1) return app.space.readTo("/" + names[0], db.open(names[0]));
     return app.space.readManyTo(names.map(name => ({path: "/" + name, open: info => db.open(name, info.size)})));
   }, names).finally(() => change?.stop());
-  const downloadMs = Math.round(performance.now() - save);
+  const finished = performance.now();
+  const downloadMs = Math.round(finished - save);
+  const withSetupMs = Math.round(finished - beginOutput);
   const received = link.down.bytes - down;
   expect(bytes).toBe(total);
   expect(received).toBeGreaterThanOrEqual(total);
@@ -71,7 +82,7 @@ async function transfer(
 
   const result = JSON.stringify({
     backend, deployment: "split", profile, network, output, ...profiles[network],
-    ...(mb ? {mb} : {count, size}), trial, localMs, uploadMs, downloadMs, sentAtLocal, sent, received,
+    ...(mb ? {mb} : {count, size}), trial, localMs, uploadMs, downloadMs, withSetupMs, sentAtLocal, sent, received,
     ...change?.report(),
   });
   console.log("SDK", result);
