@@ -348,7 +348,6 @@ pub(crate) async fn delete(stage: &mut Stage, node: NodeId) -> Result<(), Error>
     if rec.deleted {
         return Err(Error::InvalidArgument("already deleted".into()));
     }
-    crate::trash::clear_marker(stage, node, &rec).await?;
     let heads = head_ids(&rec);
     if !heads.is_empty() {
         stage.tombstone(node, heads).await?;
@@ -371,7 +370,8 @@ pub(crate) async fn restore_from_trash(
     new_name: Option<&str>,
 ) -> Result<bool, Error> {
     let rec = stage.record(node).await?.ok_or(Error::NotFound)?;
-    if !rec.deleted {
+    let orphan = crate::trash::orphan(&stage.state, &rec).await?;
+    if !rec.deleted && !orphan {
         return Err(Error::InvalidArgument("not deleted".into()));
     }
     if rec.mount.is_none() && crate::trash::discarded(&rec) {
@@ -390,8 +390,9 @@ pub(crate) async fn restore_from_trash(
     let destination = if relocated { ROOT } else { parent };
     crate::directory::check_target(stage, destination, name, None).await?;
 
-    crate::trash::clear_marker(stage, node, &rec).await?;
-    stage.tree(TreeOp::Restore { node }).await?;
+    if !orphan {
+        stage.tree(TreeOp::Restore { node }).await?;
+    }
     if relocated {
         stage
             .tree(TreeOp::Move {

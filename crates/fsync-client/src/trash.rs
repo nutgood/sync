@@ -10,7 +10,7 @@ use fsync_tree::{NodeRecord, ROOT, TreeOp, kind};
 use crate::tree::terr;
 use crate::{Error, MetaValue, NodeId, NodeInfo, Space, SpaceId, VersionId, objects, outbox, tree};
 
-const FIELD: &str = "sync.trash.discarded";
+pub(crate) const FIELD: &str = "fsync.trash.discarded";
 const PAGE: usize = 64;
 
 pub(crate) fn changed() -> Error {
@@ -21,20 +21,32 @@ pub(crate) fn changed() -> Error {
 
 pub(crate) fn discarded(rec: &NodeRecord) -> bool {
     rec.deleted
+        // A signed edit already in transit can arrive after the discard.
+        // Its live branch must be recoverable and removable on every device.
+        && rec.heads.iter().all(|h| h.kind == fsync_tree::HeadKind::Tombstone)
         && rec.meta.get(FIELD).is_some_and(
             |v| matches!(MetaValue::decode_bytes(v),Some(MetaValue::Bytes(b)) if b.len()==16),
         )
 }
 
-pub(crate) async fn clear_marker(
-    stage: &mut objects::Stage,
-    node: NodeId,
+/// A late create or move into a discarded folder has no reachable path.
+/// Expose only the first surviving entry below the discarded ancestor.
+pub(crate) async fn orphan(
+    tree: &fsync_tree::TreeState<tree::ClientPages>,
     rec: &NodeRecord,
-) -> Result<(), Error> {
-    if rec.meta.contains_key(FIELD) {
-        stage.meta(node, FIELD, None).await?;
+) -> Result<bool, Error> {
+    if rec.deleted || rec.moved_to.is_some() {
+        return Ok(false);
     }
-    Ok(())
+    let Some(parent) = rec.parent else {
+        return Ok(false);
+    };
+    Ok(tree
+        .record(parent)
+        .await
+        .map_err(terr)?
+        .as_ref()
+        .is_some_and(discarded))
 }
 
 impl NodeInfo {
@@ -119,7 +131,12 @@ impl Space {
                 .await
                 .map_err(terr)?
                 .ok_or_else(changed)?;
-            if rec.deleted != (at < roots.len()) || rec.moved_to.is_some() || discarded(&rec) {
+            let root = at < roots.len();
+            if rec.moved_to.is_some()
+                || discarded(&rec)
+                || (root && !rec.deleted && !orphan(&snapshot.state, &rec).await?)
+                || (!root && rec.deleted)
+            {
                 return Err(changed());
             }
             at += 1;

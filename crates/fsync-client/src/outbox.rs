@@ -236,12 +236,12 @@ fn needs_validation(intent: &Intent) -> bool {
 }
 
 /// Replay just this intent. Later queued restores must not make an earlier write look safe.
-async fn destinations_live(
+async fn invalid_destination(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut crate::inner::SpaceState,
     intent: &Intent,
-) -> Result<bool, Error> {
+) -> Result<Option<&'static str>, Error> {
     use crate::tree::terr;
     use fsync_tree::{Input, OpPos, TreeOp};
     if !crate::log::ensure_tree(inner, cell, st).await? {
@@ -258,7 +258,7 @@ async fn destinations_live(
         if crate::document::is_snapshot(op)
             && !crate::document::snapshot_allowed(cell, &tree, intent, op).await?
         {
-            return Ok(false);
+            return Ok(Some("destination_unreachable"));
         }
         let Some(input) = crate::tree::plain_input(op) else {
             continue;
@@ -277,7 +277,16 @@ async fn destinations_live(
                     .map_err(terr)?
                     .is_some_and(|r| r.mount.is_none() && crate::trash::discarded(&r))
                 {
-                    return Ok(false);
+                    // An unsigned offline restore of a now-discarded file
+                    // cannot succeed. Keep the notice without holding up new
+                    // writes. Never skip an intent with staged user data.
+                    return Ok(Some(
+                        if intent.uploads.is_empty() && !crate::document::has_draft(intent) {
+                            RESTORE_EXPIRED
+                        } else {
+                            "destination_unreachable"
+                        },
+                    ));
                 }
                 restored.insert(*node);
                 None
@@ -291,12 +300,12 @@ async fn destinations_live(
         if let Some(node) = target
             && tree.path(node).await.map_err(terr)?.is_none()
         {
-            return Ok(false);
+            return Ok(Some("destination_unreachable"));
         }
         if (crate::document::has_draft(intent) || crate::document::is_tag(op))
             && !crate::document::can_sign(inner, cell, &tree, op, &input).await?
         {
-            return Ok(false);
+            return Ok(Some("destination_unreachable"));
         }
         tree.apply(
             OpPos {
@@ -310,10 +319,10 @@ async fn destinations_live(
     }
     for node in restored {
         if tree.path(node).await.map_err(terr)?.is_none() {
-            return Ok(false);
+            return Ok(Some("destination_unreachable"));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Every intent of a space, in `id` order (C-16.3).
@@ -332,6 +341,7 @@ pub(crate) async fn intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, E
 /// An acknowledged write that could not take effect keeps its staged data
 /// for local export. It consumed a device sequence and must never be resent.
 pub(crate) const WRITE_CONFLICT: &str = "write_conflict";
+const RESTORE_EXPIRED: &str = "restore_expired";
 
 /// Conflicts are recovery records, not dependencies of later edits or of
 /// checkpoint duties. Ordinary errors (quota, access, etc.) still stop the queue.
@@ -340,7 +350,12 @@ fn recovery_only(i: &Intent) -> bool {
         && i.signed.is_none()
         && matches!(
             i.blocked.as_deref(),
-            Some(WRITE_CONFLICT | crate::document::CONFLICT | crate::streams::HISTORY_CHANGED)
+            Some(
+                WRITE_CONFLICT
+                    | RESTORE_EXPIRED
+                    | crate::document::CONFLICT
+                    | crate::streams::HISTORY_CHANGED
+            )
         )
 }
 
@@ -556,15 +571,19 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
         return Err(Error::KeyUnavailable);
     }
     let mut b = WriteBatch::default();
-    if needs_validation(&intent) && !destinations_live(inner, cell, &mut st, &intent).await?
-        || !crate::document::reapply(inner, cell, &st, &mut intent, &mut b).await?
+    let invalid = if needs_validation(&intent) {
+        invalid_destination(inner, cell, &mut st, &intent).await?
+    } else {
+        None
+    };
+    if invalid.is_some() || !crate::document::reapply(inner, cell, &st, &mut intent, &mut b).await?
     {
         let reason = if crate::document::has_draft(&intent)
             || intent.ops.iter().any(crate::document::is_snapshot)
         {
             crate::document::CONFLICT
         } else {
-            "destination_unreachable"
+            invalid.unwrap_or("destination_unreachable")
         };
         return block(inner, &s, intent, ErrorCode::Other(reason.into())).await;
     }

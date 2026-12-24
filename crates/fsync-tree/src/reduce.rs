@@ -223,6 +223,9 @@ impl<S: PageStore> TreeState<S> {
                 need!(old.deleted, NoEffect::NotDeleted);
                 let mut new = old.clone();
                 new.deleted = false;
+                // An older writer may restore without an explicit metadata
+                // removal. A later delete starts a fresh stay in Trash.
+                new.meta.remove("fsync.trash.discarded");
                 Ok(write(w, node, Some(&old), &new))
             }
         }

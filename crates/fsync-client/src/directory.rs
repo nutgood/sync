@@ -44,6 +44,9 @@ pub struct NodeInfo {
 
 impl NodeInfo {
     pub(crate) fn new(id: NodeId, mut r: NodeRecord) -> Self {
+        if !crate::trash::discarded(&r) {
+            r.meta.remove(crate::trash::FIELD);
+        }
         let winner = r.winner();
         let size = winner.and_then(|h| h.size);
         let version = winner.map(|h| VersionId(h.version_id));

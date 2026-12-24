@@ -208,12 +208,16 @@ fn decode_one(
             space,
             seq,
         ),
-        (OpPlain::Meta, PayloadBody::Meta(raw)) => op(
-            index,
-            Input::from_meta_body(raw.as_bytes(), tag, &keys.stk),
-            space,
-            seq,
-        ),
+        (OpPlain::Meta, PayloadBody::Meta(raw)) => {
+            let input = Input::from_meta_body(raw.as_bytes(), tag, &keys.stk);
+            if let Input::Meta(meta) = &input
+                && meta.set.contains_key(crate::trash::FIELD)
+                && (batch.account_id != view.state.owner() || meta.node == fsync_tree::ROOT)
+            {
+                return invalid(NoEffect::Malformed, "invalid trash marker");
+            }
+            op(index, input, space, seq)
+        }
         (OpPlain::Version(p), PayloadBody::Version(b)) => {
             let fk = match sym_unwrap(
                 &keys.sek.file_key_wrap_key(&b.node_id.0),

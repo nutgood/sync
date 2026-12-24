@@ -615,6 +615,125 @@ fn trash_discard_cannot_rebase_over_another_devices_restore() {
     assert_eq!(srv.log_len(&s.id()), before + 1);
 }
 
+#[test]
+fn trash_late_signed_edits_and_creates_can_be_restored_or_discarded_again() {
+    for created in [false, true] {
+        for recover in [false, true] {
+            let (srv, a, s) = setup("owner@example.org");
+            let target = if created {
+                block_on(s.mkdir("/draft")).unwrap()
+            } else {
+                put(&s, "/draft", vec![1])
+            };
+            block_on(s.flush()).unwrap();
+            let b = crate::testing::flows::second_device(&srv, &a, "owner@example.org");
+            let bs = block_on(b.space("files")).unwrap();
+            let path = if created { "/draft/late" } else { "/draft" };
+            let late = put(&bs, path, vec![2, 3, 4]);
+            // B has already signed its batch and must resend these bytes.
+            srv.set_intercept(|req| {
+                (req.method == crate::host::Method::Post && req.url.ends_with("/log")).then(|| {
+                    crate::testing::flows::problem_resp(fsync_proto::ErrorCode::Unavailable)
+                })
+            });
+            assert!(block_on(bs.flush()).is_err());
+            assert_eq!(block_on(bs.pending()).unwrap()[0].state, "sent");
+            srv.set_intercept(|_| None);
+            block_on(target.delete()).unwrap();
+            let plan = block_on(s.plan_trash(&[target.id()])).unwrap();
+            block_on(s.discard_trash(plan)).unwrap();
+            block_on(b.flush()).unwrap();
+            block_on(a.flush()).unwrap();
+            let node = block_on(s.node_by_id(late.id())).unwrap().unwrap();
+            let entry = block_on(block_on(s.directory()).unwrap().entry(late.id())).unwrap();
+            assert!(!entry.discarded());
+            assert!(!block_on(node.versions()).unwrap().is_empty());
+            let plan = block_on(s.plan_trash(&[late.id()])).unwrap();
+            if recover {
+                assert_eq!(block_on(node.restore_from_trash()).unwrap(), created);
+                block_on(s.flush()).unwrap();
+                let name = if created { "/late" } else { "/draft" };
+                let restored = block_on(s.node(name)).unwrap().unwrap();
+                assert_eq!(block_on(restored.read_all()).unwrap(), vec![2, 3, 4]);
+                block_on(restored.delete()).unwrap();
+                assert!(block_on(s.plan_trash(&[restored.id()])).is_ok());
+            } else {
+                block_on(s.discard_trash(plan)).unwrap();
+                assert!(block_on(node.versions()).unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn trash_receipts_in_verified_metadata_require_the_spaces_owner() {
+    let (srv, a, s) = setup("owner@example.org");
+    let (b, bs) = crate::invites::tests::join(&srv, &a, &s, "writer@example.org");
+    let item = block_on(s.mkdir("/draft")).unwrap();
+    block_on(item.delete()).unwrap();
+    block_on(a.flush()).unwrap();
+    block_on(b.flush()).unwrap();
+    // Exercise the receive-side check independently of the reserved name
+    // check on the public authoring API.
+    block_on(bs.staged("test metadata".into(), async |_, _, stage| {
+        stage
+            .meta(
+                item.id(),
+                crate::trash::FIELD,
+                Some(MetaValue::Bytes(vec![3; 16]).to_bytes()),
+            )
+            .await
+    }))
+    .unwrap();
+    block_on(bs.flush()).unwrap();
+    block_on(a.flush()).unwrap();
+    for copy in [&s, &bs] {
+        let rec = block_on(block_on(copy.directory()).unwrap().entry(item.id())).unwrap();
+        assert!(rec.deleted && !rec.discarded());
+    }
+    let plan = block_on(s.plan_trash(&[item.id()])).unwrap();
+    block_on(s.discard_trash(plan)).unwrap();
+    block_on(b.flush()).unwrap();
+    assert!(
+        block_on(block_on(bs.directory()).unwrap().entry(item.id()))
+            .unwrap()
+            .discarded()
+    );
+}
+
+#[test]
+fn trash_stale_offline_restore_does_not_block_a_later_upload() {
+    let (srv, a, s) = setup("owner@example.org");
+    let item = put(&s, "/draft", vec![1]);
+    assert!(
+        block_on(
+            item.meta()
+                .set(crate::trash::FIELD, MetaValue::Bytes(vec![1; 16]))
+        )
+        .is_err()
+    );
+    block_on(item.delete()).unwrap();
+    let plan = block_on(s.plan_trash(&[item.id()])).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, "owner@example.org");
+    let bs = block_on(b.space("files")).unwrap();
+    let remote = block_on(bs.node_by_id(item.id())).unwrap().unwrap();
+    block_on(remote.restore_from_trash()).unwrap();
+    put(&bs, "/unrelated", vec![2]);
+    block_on(s.discard_trash(plan)).unwrap();
+    assert!(block_on(item.meta().all()).unwrap().is_empty());
+    block_on(b.flush()).unwrap();
+    block_on(a.flush()).unwrap();
+    let here = block_on(s.node("/unrelated")).unwrap().unwrap();
+    assert_eq!(block_on(here.read_all()).unwrap(), vec![2]);
+    assert!(block_on(s.node("/draft")).unwrap().is_none());
+    let pending = block_on(bs.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].blocked.as_ref().unwrap().as_str(),
+        "restore_expired"
+    );
+}
+
 /// spec 8.2 / C-10.5: concurrent writes from two devices leave two heads; the winner is the
 /// later position; `resolve` merges them; a `Conflict` event is emitted.
 #[test]

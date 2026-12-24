@@ -33,6 +33,7 @@
       case "quota_exceeded": return "The owner’s storage is full";
       case "destination_unreachable": case "not_found": return "Destination moved or deleted";
       case "document_conflict": return "The document or its base revision is unavailable";
+      case "restore_expired": return "This item was permanently deleted before the restore could sync";
       case "write_conflict": return "This change could not be applied. Export a copy to keep it";
       case "history_changed": return "Membership changed without sharing history. Export this change before discarding it";
       case "key_not_held": case "stale_keyring": return "Waiting for a new encryption key";

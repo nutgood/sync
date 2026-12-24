@@ -821,7 +821,7 @@ fn stale_keyring_resigns() {
     assert!(block_on(s.pending()).unwrap().is_empty());
 }
 
-fn problem_resp(code: fsync_proto::ErrorCode) -> crate::host::HttpResponse {
+pub(crate) fn problem_resp(code: fsync_proto::ErrorCode) -> crate::host::HttpResponse {
     let p = fsync_proto::Problem::new(code, "x");
     crate::host::HttpResponse {
         status: p.status,

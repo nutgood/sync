@@ -76,11 +76,19 @@ export async function browse(bridge: Bridge, spaces: Map<Id, Space>, home: Id, l
       // Hiding a folder never revokes its child grants. Surface these mounts
       // for access management only, without exposing their contents in search.
       const shown = new Set(live.map(e => e.id));
+      const discardedFolders = new Set(rows.filter(e=>e.discarded && e.kind==="folder").map(e=>e.id));
       for (const e of rows) {
         if (shown.has(e.id) || e.moved || e.id === ROOT) continue;
         // A removed shortcut can still manage access from Shared. Never
         // traverse a hidden mount or include a discarded entry in Trash.
         if (e.discarded && loc.view === "trash") continue;
+        // A file signed before deletion can land in a discarded folder.
+        // Offer to recover this entry at the root or discard it separately.
+        const orphan = !e.deleted && e.parent && discardedFolders.has(e.parent);
+        if (orphan && loc.view === "trash") {
+          all.push({...materialize(e,s.id,spaces),deleted:true});
+          continue;
+        }
         if (e.mount) {
           const child = spaces.get(e.mount);
           if (child?.root && isAdmin(child)) {

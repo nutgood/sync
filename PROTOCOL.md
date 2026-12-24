@@ -580,7 +580,9 @@ The batch names 1 to 64 distinct node tags. Each tag carries one encrypted metad
 
 All remaining heads for every targeted tag after applying the batch MUST be tombstones. A surviving content or moved head rejects the whole transaction, including when the request omitted the tombstone for that tag. In the same commit, the server removes the targeted version rows and releases their manifest references under section 8.5. Unrelated retained versions keep their normal policy.
 
-Clients expand folders before submitting the request. They stop at mounts. The encrypted directory keeps deletion markers so replicas can converge. This operation does not erase signed history, document snapshots, other copies, local caches or backups. Object reclamation still follows reference counts and garbage collection.
+Clients expand folders before submitting the request. They stop at mounts. The encrypted directory keeps a reserved `fsync.trash.discarded` marker (16 random bytes). Only the owner's signed metadata can set it on a non-root entry. A restore clears it. Clients hide marked entries from Trash only while directly deleted and every remaining head is a tombstone. A late content head brings the entry back. A live child added under a discarded folder appears as its own Trash root and can be recovered at the space root.
+
+This operation does not erase signed history, document snapshots, other copies, local caches or backups. Object reclamation still follows reference counts and garbage collection.
 
 ## 9. Views
 
