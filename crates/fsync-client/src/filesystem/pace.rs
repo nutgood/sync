@@ -2,8 +2,7 @@
 //! These per-API estimates are independent in each direction. No file
 //! data or user identifiers are kept here.
 
-use super::{Error, IN_FLIGHT, PART, Range};
-use crate::host::Host;
+use super::{IN_FLIGHT, PART};
 use std::cell::Cell;
 
 #[derive(Default)]
@@ -15,13 +14,13 @@ pub(crate) struct Rates {
 // Start small enough for slow mobile uplinks. One 4 MiB request already
 // exceeds the browser's 60 s deadline at 0.5 Mbps.
 pub(super) const PROBE: u64 = 1024 * 1024;
-const MIN_PART: u64 = 64 * 1024;
+pub(super) const MIN_PART: u64 = 64 * 1024;
 const QUEUE_MS: u64 = 1250;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Window {
-    part: u64,
-    width: usize,
+pub(super) struct Window {
+    pub(super) part: u64,
+    pub(super) width: usize,
 }
 
 const FIRST: Window = Window {
@@ -33,13 +32,13 @@ const FIRST: Window = Window {
 pub(super) struct Pace(Cell<Option<(u64, Window)>>);
 
 impl Pace {
-    fn window(&self, now: u64) -> Window {
+    pub(super) fn window(&self, now: u64) -> Window {
         self.0
             .get()
             .filter(|(when, _)| now.checked_sub(*when).is_some_and(|age| age < 120_000))
             .map_or(FIRST, |(_, window)| window)
     }
-    fn observe(&self, start: u64, end: u64, bytes: u64) {
+    pub(super) fn observe(&self, start: u64, end: u64, bytes: u64) {
         if bytes < MIN_PART {
             return;
         }
@@ -51,33 +50,20 @@ impl Pace {
         while part > MIN_PART && 2 * part > budget {
             part /= 2;
         }
-        let width = (budget / part).clamp(1, IN_FLIGHT as u64) as usize;
+        // Even a very slow line benefits from overlapping the next
+        // request with the preceding flush, within the deadline.
+        let min_width = if budget >= MIN_PART / 2 { 2 } else { 1 };
+        let width = (budget / part).clamp(min_width, IN_FLIGHT as u64) as usize;
         self.0.set(Some((end, Window { part, width })));
     }
-    pub(super) async fn stream(
-        &self,
-        host: &Host,
-        range: Range<u64>,
-        mut send: impl AsyncFnMut(Range<u64>, usize, u64) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let mut at = range.start;
-        loop {
-            let start = host.now_ms();
-            let Window { part, width } = self.window(start);
-            let count = if width == 1 { 1 } else { 4 * width };
-            let next = range.end.min(at + count as u64 * part);
-            if let Err(error) = send(at..next, width, part).await {
-                if super::transient(&error) {
-                    self.0.set(None);
-                }
-                return Err(error);
-            }
-            self.observe(start, host.now_ms(), next - at);
-            if next == range.end {
-                return Ok(());
-            }
-            at = next;
-        }
+    pub(super) fn slow_start(&self, now: u64) {
+        self.0.set(Some((
+            now,
+            Window {
+                part: MIN_PART,
+                width: 1,
+            },
+        )));
     }
 }
 

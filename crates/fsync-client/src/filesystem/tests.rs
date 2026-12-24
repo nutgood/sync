@@ -23,6 +23,11 @@ struct Probe {
     drop_once: Rc<RefCell<Vec<u64>>>,
     first_pending: Rc<Cell<usize>>,
     reply: Option<u64>,
+    // Simulate a link where a request larger than the limit can no
+    // longer finish before the host's deadline.
+    slow: Option<(TestClock, u64, usize)>,
+    sizes: Rc<RefCell<Vec<(u64, usize)>>>,
+    cooldown: Option<&'static str>,
 }
 
 impl Probe {
@@ -30,7 +35,10 @@ impl Probe {
         let host = Host::new(
             self.clone(),
             MemoryStore::new(),
-            TestClock::new(1_700_000_000_000),
+            self.slow
+                .as_ref()
+                .map(|s| s.0.clone())
+                .unwrap_or_else(|| TestClock::new(1_700_000_000_000)),
         );
         let inner = Inner::new(host, testing::config("t"));
         *inner.api.discovery.borrow_mut() = Some(Rc::new(testing::fake::discovery_doc()));
@@ -55,7 +63,13 @@ impl Transport for Probe {
                 (
                     read.offset,
                     "application/octet-stream",
-                    vec![(read.offset / P) as u8; read.length as usize],
+                    if self.slow.is_some() {
+                        (read.offset..read.offset + u64::from(read.length))
+                            .map(|n| (n % 251) as u8)
+                            .collect()
+                    } else {
+                        vec![(read.offset / P) as u8; read.length as usize]
+                    },
                 )
             }
             Method::Put => {
@@ -78,12 +92,28 @@ impl Transport for Probe {
             _ => unreachable!(),
         };
         self.started.borrow_mut().push(offset);
+        let n = if req.method == Method::Post {
+            data.len()
+        } else {
+            req.body.len()
+        };
+        self.sizes.borrow_mut().push((offset, n));
+        if let Some((clock, from, limit)) = &self.slow
+            && offset >= *from
+        {
+            yield_now().await;
+            if n > *limit {
+                clock.advance(req.timeout_ms);
+                return Err(TransportError::Timeout);
+            }
+            clock.advance(2500);
+        }
         let fail = self.drop_once.borrow().iter().position(|v| *v == offset);
         if let Some(i) = fail {
             self.drop_once.borrow_mut().remove(i);
             return Ok(HttpResponse {
                 status: 503,
-                headers: vec![("retry-after".into(), "2".into())],
+                headers: vec![("retry-after".into(), self.cooldown.unwrap_or("2").into())],
                 body: Vec::new(),
             });
         }
@@ -240,6 +270,98 @@ fn isolated_drops_retry_one_part_and_honor_server_backoff_in_each_direction() {
                 start + 3 * P
             ]
         );
+    }
+}
+
+#[test]
+fn shrink_the_first_probe_or_switch_speed_without_rewinding_the_source() {
+    let begin = 13;
+    let limit = pace::MIN_PART as usize;
+    for upload in [true, false] {
+        for from in [begin, begin + Q] {
+            let clock = TestClock::new(1_700_000_000_000);
+            let probe = Probe {
+                slow: Some((clock, from, limit)),
+                ..Default::default()
+            };
+            let inner = probe.open();
+            let lib = library(&inner);
+            let end = begin + Q + P + 31;
+            let mut positions = Vec::new();
+            if upload {
+                let attempt = UploadAttempt {
+                    start: begin,
+                    id: KEY.into(),
+                };
+                let mut source = Fragmented(end - begin);
+                block_on(
+                    lib.write_attempt(ID, begin..end, &mut source, &attempt, |n| positions.push(n)),
+                )
+                .unwrap();
+                assert_eq!(source.0, 0);
+            } else {
+                let mut out = Vec::new();
+                block_on(lib.read_to(FILE, Some(6), begin..end, &mut out)).unwrap();
+                assert_eq!(out.len() as u64, end - begin);
+                assert!(
+                    out.iter()
+                        .enumerate()
+                        .all(|(i, &b)| b == ((begin + i as u64) % 251) as u8)
+                );
+            }
+            let sizes = probe.sizes.borrow();
+            let mut confirmed = Vec::new();
+            let mut current = begin;
+            let mut stalled = 0;
+            for &(offset, len) in sizes.iter() {
+                if offset >= from && len > limit {
+                    stalled += 1;
+                    continue;
+                }
+                confirmed.push((offset, len));
+            }
+            confirmed.sort_unstable();
+            assert_eq!(stalled, 1);
+            for (offset, len) in confirmed {
+                assert_eq!(offset, current);
+                current += len as u64;
+                if upload {
+                    assert_eq!(positions.remove(0), current);
+                }
+            }
+            assert!(positions.is_empty());
+            assert_eq!(current, end);
+        }
+    }
+}
+
+#[test]
+fn busy_slots_back_off_and_recover_but_long_cooldowns_are_surfaced() {
+    for long in [true, false] {
+        let probe = Probe {
+            cooldown: long.then_some("11"),
+            ..Default::default()
+        };
+        probe.drop_once.borrow_mut().extend([13; 5]);
+        let inner = probe.open();
+        let fs = library(&inner);
+        let before = inner.host.now_ms();
+        let mut out = Vec::new();
+        let result = block_on(fs.read_to(FILE, Some(6), 13..13 + Q, &mut out));
+        if long {
+            assert_eq!(
+                result.unwrap_err().code(),
+                Some(&ProtoErrorCode::Unavailable)
+            );
+            assert_eq!(inner.host.now_ms(), before);
+            assert_eq!(*probe.started.borrow(), [13]);
+            assert!(out.is_empty());
+        } else {
+            assert_eq!(result.unwrap(), Q);
+            assert_eq!(out.len() as u64, Q);
+            assert!(inner.host.now_ms() - before >= 10_000);
+            assert_eq!(probe.sizes.borrow()[3].1, pace::MIN_PART as usize);
+        }
     }
 }
 

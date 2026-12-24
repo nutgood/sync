@@ -7,7 +7,6 @@
 
 pub use fsync_proto::filesystem::*;
 
-use futures::{StreamExt, TryStreamExt, stream};
 use std::ops::Range;
 
 use crate::api::{Api, Req};
@@ -15,6 +14,8 @@ use crate::host::Method;
 use crate::{ByteSink, ByteSource, Error, ProtoErrorCode, Sync};
 
 mod pace;
+mod pipeline;
+use pipeline::Route;
 #[cfg(test)]
 mod tests;
 pub(crate) use pace::Rates;
@@ -98,56 +99,17 @@ impl Filesystem<'_> {
         }
     }
 
-    /// Retry just this immutable range or replayable part. A sibling that
-    /// already succeeded never has to pass through the network again.
-    async fn transfer(&self, mut req: Req) -> Result<crate::HttpResponse, Error> {
-        let mut backoff = crate::retry::Backoff::new();
-        for _ in 0..2 {
-            let err = match self.api.send_ref(&mut req).await {
-                Ok(response) => return Ok(response),
-                Err(e) if transient(&e) => e,
-                Err(e) => return Err(e),
-            };
-            let delay = err
-                .problem()
-                .and_then(|p| p.retry_after)
-                .map(|s| s.saturating_mul(1000))
-                .unwrap_or_else(|| backoff.next_delay());
-            // Surface long cooldowns instead of retrying before the server permits it.
-            if delay > 10_000 {
-                return Err(err);
-            }
-            let wait = self.api.host.clock.sleep_ms(delay);
-            if req.method == Method::Post
-                && let Some(cancel) = self.api.host.read_cancel()
-            {
-                use futures::future::{Either, select};
-                if let Either::Left(_) = select(cancel, wait).await {
-                    return Err(crate::HostError::Cancelled.into());
-                }
-            } else {
-                wait.await;
-            }
-        }
-        self.api.send(req).await
-    }
-
     /// Read an exact byte range, pinned to a single file revision. Multiple
     /// calls with the same target cannot combine different observed versions.
     pub async fn read(&self, read: Read) -> Result<Vec<u8>, Error> {
         if read.length > PART || read.offset > MAX_SIZE - u64::from(read.length) {
             return Err(Error::InvalidArgument("Invalid file range.".into()));
         }
-        let req = Req::new(Method::Post, format!("{}/read", self.path))
+        let mut req = Req::new(Method::Post, format!("{}/read", self.path))
             .json(&read)?
             .cancellable_read();
-        let res = self.transfer(req).await?;
-        if res.body.len() != read.length as usize
-            || res.header("content-type") != Some("application/octet-stream")
-        {
-            return Err(Error::Protocol("unexpected library range response".into()));
-        }
-        Ok(res.body)
+        let res = self.transfer(&mut req, false).await?;
+        pipeline::read_bytes(res, u64::from(read.length))
     }
 
     /// Download a half-open range directly into an ordered sink. Requests
@@ -165,31 +127,18 @@ impl Filesystem<'_> {
             return Err(Error::InvalidArgument("Invalid file range.".into()));
         }
         let total = range.end - range.start;
-        self.api
-            .file_rates
-            .download
-            .stream(&self.api.host, range, async |range, width, part| {
-                let total = range.end - range.start;
-                let mut reads = stream::iter(0..total.div_ceil(part).max(1))
-                    .map(|i| {
-                        let offset = range.start + i * part;
-                        self.read(Read {
-                            target,
-                            version,
-                            offset,
-                            length: (range.end - offset).min(part) as u32,
-                        })
-                    })
-                    .buffered(width);
-                while let Some(bytes) = reads.next().await {
-                    let bytes = bytes?;
-                    if !bytes.is_empty() {
-                        sink.write(&bytes).await?;
-                    }
+        self.pump(
+            Route::Read { target, version },
+            range,
+            async |_| Ok(Vec::new()),
+            async |_, bytes: Vec<u8>| {
+                if !bytes.is_empty() {
+                    sink.write(&bytes).await?;
                 }
                 Ok(())
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(total)
     }
 
@@ -204,32 +153,14 @@ impl Filesystem<'_> {
         {
             return Err(Error::InvalidArgument("Invalid upload part.".into()));
         }
-        self.put_part(upload, upload, offset, bytes).await
-    }
-
-    async fn put_part(
-        &self,
-        upload: &str,
-        path: &str,
-        offset: u64,
-        bytes: Vec<u8>,
-    ) -> Result<u64, Error> {
         let end = offset + bytes.len() as u64;
-        let req = Req::new(
+        let mut req = Req::new(
             Method::Put,
-            format!("{}/uploads/{path}/{offset}", self.path),
+            format!("{}/uploads/{upload}/{offset}", self.path),
         )
         .octets(bytes);
-        let response = self.transfer(req).await?;
-        match serde_json::from_slice(&response.body)
-            .map_err(|e| Error::Protocol(format!("response: {e}")))?
-        {
-            Reply::Upload {
-                upload: returned,
-                offset: next,
-            } if returned == upload && (end..=MAX_SIZE).contains(&next) => Ok(next),
-            _ => Err(Error::Protocol("unexpected library upload response".into())),
-        }
+        let response = self.transfer(&mut req, false).await?;
+        pipeline::ack(response, upload, end, MAX_SIZE)
     }
 
     /// Send exactly the bytes of a nonempty half-open file range, starting
@@ -272,53 +203,32 @@ impl Filesystem<'_> {
             return Err(Error::InvalidArgument("Invalid upload stream.".into()));
         }
         let path = format!("{upload}/{}/{}", attempt.start, attempt.id);
-        let path = path.as_str();
         let end = range.end;
-        self.api
-            .file_rates
-            .upload
-            .stream(&self.api.host, range, async |range, width, part| {
-                // Reading one source in order avoids concurrent seeks. The transport
-                // can send previous parts while the source fills the next buffer.
-                let writes = stream::try_unfold(
-                    (&mut *source, range.start),
-                    |(source, offset)| async move {
-                        if offset == range.end {
-                            return Ok::<_, Error>(None);
-                        }
-                        let len = (range.end - offset).min(part) as usize;
-                        let mut bytes = vec![0; len];
-                        let mut pos = 0;
-                        while pos < len {
-                            let n = source.read(&mut bytes[pos..]).await?;
-                            if n == 0 || n > len - pos {
-                                return Err(Error::InvalidArgument(
-                                    "Incomplete upload part.".into(),
-                                ));
-                            }
-                            pos += n;
-                        }
-                        let next = offset + len as u64;
-                        let send = async move {
-                            let confirmed = self.put_part(upload, path, offset, bytes).await?;
-                            if confirmed > end {
-                                return Err(Error::Protocol("unexpected upload offset".into()));
-                            }
-                            // A replay can report a longer prefix. Verify every intervening
-                            // part byte-for-byte before reporting its progress.
-                            Ok(next)
-                        };
-                        Ok(Some((send, (source, next))))
-                    },
-                )
-                .try_buffered(width);
-                futures::pin_mut!(writes);
-                while let Some(position) = writes.try_next().await? {
-                    progress(position);
+        self.pump(
+            Route::Write {
+                upload,
+                path: &path,
+                end,
+            },
+            range,
+            async |len: usize| {
+                let mut bytes = vec![0; len];
+                let mut pos = 0;
+                while pos < len {
+                    let n = source.read(&mut bytes[pos..]).await?;
+                    if n == 0 || n > len - pos {
+                        return Err(Error::InvalidArgument("Incomplete upload part.".into()));
+                    }
+                    pos += n;
                 }
+                Ok(bytes)
+            },
+            async |next, _| {
+                progress(next);
                 Ok(())
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(end)
     }
 }
