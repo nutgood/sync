@@ -130,14 +130,19 @@ async fn signed_api_load() {
         }
         for trial in 1..=trials {
             for label in option("WORK", "append,read,upload,download").split(',') {
+                let mixed = label == "mixed";
+                assert!(
+                    !mixed || clients >= 2,
+                    "mixed traffic requires at least two clients"
+                );
                 let work = match label {
                     "read" => Work::Read,
                     "append" => Work::Append,
-                    "upload" => Work::Upload,
+                    "upload" | "mixed" => Work::Upload,
                     "download" => Work::Download,
                     _ => panic!("unknown workload"),
                 };
-                if matches!(work, Work::Download) {
+                if mixed || matches!(work, Work::Download) {
                     for (i, user) in users[..clients].iter_mut().enumerate() {
                         if user.file.is_none() {
                             user.upload(&nodes[i % replicas], bytes, chunks).await;
@@ -172,6 +177,10 @@ async fn signed_api_load() {
                 let mut jobs = Vec::new();
                 for (i, mut user) in users.drain(..clients).enumerate() {
                     let nodes = nodes.clone();
+                    // Report each direction separately. A slow final PUT
+                    // should not reduce the throughput of a finished reader.
+                    let reader = mixed && i % 2 == 1;
+                    let work = if reader { Work::Download } else { work };
                     jobs.push(tokio::spawn(async move {
                         let mut times = Vec::new();
                         let mut stages = Vec::new();
@@ -191,18 +200,35 @@ async fn signed_api_load() {
                                 break;
                             }
                         }
-                        (user, times, stages)
+                        (user, times, stages, reader, start.elapsed().as_secs_f64())
                     }));
                 }
                 let mut samples = Vec::new();
                 let mut stages = Vec::new();
+                let mut downloads = Vec::new();
+                let (mut duration, mut read_time) = (0_f64, 0_f64);
                 for job in jobs {
-                    let (user, times, parts) = job.await.unwrap();
-                    samples.extend(times);
+                    let (user, times, parts, reader, elapsed) = job.await.unwrap();
+                    if reader {
+                        downloads.extend(times);
+                        read_time = read_time.max(elapsed);
+                    } else {
+                        samples.extend(times);
+                        duration = duration.max(elapsed);
+                    }
                     stages.extend(parts);
                     users.push(user);
                 }
-                let duration = start.elapsed().as_secs_f64();
+                let concurrent = if mixed {
+                    downloads.sort_unstable();
+                    let n = downloads.len();
+                    let at = |p: usize| downloads[n * p / 100] as f64 / 1000.;
+                    Some(json!({"work":"download","clients":clients / 2,
+                        "seconds":read_time,"n":n,"ops_per_sec":n as f64 / read_time,
+                        "median_ms":at(50),"p95_ms":at(95),"p99_ms":at(99)}))
+                } else {
+                    None
+                };
                 samples.sort_unstable();
                 let count = samples.len();
                 let at = |p: usize| samples[count * p / 100] as f64 / 1000.;
@@ -230,7 +256,7 @@ async fn signed_api_load() {
                     }
                 }
                 let summary = json!({
-                    "upload_stages":upload_stages,
+                    "upload_stages":upload_stages, "concurrent":concurrent,
                     "objects":{"before":initial,"after":transfers()},
                     "backend":backend,"replicas":replicas,"clients":clients,
                     "pool_per_replica":pool,"requested_partitions":partitions,
