@@ -144,13 +144,19 @@ Budget the pool size plus two dedicated connections per clustered API, or plus o
 
 ### Upgrade an existing deployment
 
-For the [schema 4 upgrade](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment) or a change of API mode, plan an outage. Drain traffic, stop every API and prevent old containers from restarting. Take a [matched backup](#back-up-and-restore) before the upgrade. For files and NFS the following command stops the running API and leaves it stopped, including on a backup error.
+For the [schema 4 upgrade](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment) or a change of API mode, plan an outage. Preserve the deployed Compose files, environment, secrets and image digests. Drain traffic and pause any automation that could restart the old containers. Stop all other writers, including maintenance jobs.
+
+**Files and NFS.** Leave the single API running for the [backup helper](#back-up-and-restore). Use the current deployment's project name and volume. Export `SYNC_NFS_VOLUME` for NFS and `SYNC_COMPOSE_SPLIT=true` for split deployments. The helper stops the API and leaves it stopped even if the dump fails.
 
 ```sh
 SYNC_BACKUP_KEEP_STOPPED=true ./deploy/compose/storage.sh backup /private/pre-upgrade
 ```
 
-Confirm the backup completed before changing images. Start one API with the new build and check readiness, a known download and a new upload before adding replicas. Restore both stores together to roll back to an incompatible schema.
+**S3.** Stop every API replica and take a [matched database and bucket backup](../../docs/object-storage.md#failure-and-recovery). The file backup helper cannot archive a bucket.
+
+Confirm the backup completed and all writers are stopped before changing images. Start one new API. Check readiness, the schema version, a known download and a new upload before adding replicas and admitting client traffic.
+
+To roll back, stop the new APIs and restore both pre-upgrade stores to fresh targets. Use the original images **and** configuration, including the original public URLs. For example, older Drive images accept `DRIVE_OFFICE=ask` and reject the current `auto` default. Verify a known download from a fresh browser before switching traffic. Writes made after the snapshot will be absent from the restored installation.
 
 ## Data and credentials
 
