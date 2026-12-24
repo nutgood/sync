@@ -341,6 +341,11 @@ It keeps the two JSON Lines files and `comparison.txt` and removes the generated
 inputs. The command returns a nonzero status on any failed transfer, mismatched
 trial or median above the 10% slowdown limit.
 
+The default example bundles the installed package with Vite. To measure a
+direct ES module import, run `SYNC_SDK_STATIC=1 ./drive.sh bench-sdk`. This
+serves the built SDK files unchanged on the example application's origin.
+The same setting works with `./drive.sh test-sdk`.
+
 To change the link profiles, sizes and repetitions, set the benchmark
 variables before running the command. For example, include a 1 GB file
 on a local connection and a 150 ms round trip.
