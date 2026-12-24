@@ -129,7 +129,13 @@ impl Pending {
     ) -> Result<()> {
         let mut pending = Vec::new();
         for (key, head) in heads {
-            if head.first() != Some(&EXTERNAL) || self.blobs.contains_key(key) {
+            // Point prefetch mixes maps and counters. The first byte of
+            // an unframed little-endian counter is not a value tag.
+            if head.first() != Some(&EXTERNAL)
+                || Table::from_id(key[ROOT_LEN])
+                    .is_none_or(|t| t.kind() != crate::store::TableKind::Map)
+                || self.blobs.contains_key(key)
+            {
                 continue;
             }
             let n = length(head)?;

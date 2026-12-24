@@ -351,3 +351,28 @@ fn aggregate_payloads_fit_one_logical_commit() -> Result<(), StoreError> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+fn mixed_prefetch_preserves_unframed_counters() -> Result<(), StoreError> {
+    let db = FoundationStore::open(&config())?;
+    db.write(&mut |tx| {
+        tx.put(MAP, b"map", b"body")?;
+        for i in 0..=255u8 {
+            tx.add(COUNT, &[i], 256 + i64::from(i))?;
+        }
+        Ok(())
+    })?;
+    db.read(&mut |tx| {
+        tx.prefetch(
+            &mut (0..=255u8)
+                .map(|i| (COUNT, vec![i]))
+                .chain([(MAP, b"map".to_vec())]),
+        )?;
+        for i in 0..=255u8 {
+            assert_eq!(tx.counter(COUNT, &[i])?, 256 + i64::from(i));
+        }
+        assert_eq!(tx.get(MAP, b"map")?.unwrap(), b"body");
+        Ok(())
+    })
+}
