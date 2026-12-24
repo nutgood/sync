@@ -1,8 +1,8 @@
 apiVersion: v2
 name: sync
-description: Self-hosted Sync API, Drive and Sync admin with PostgreSQL 19
+description: Sync API, Drive and Sync admin with SQLite, PostgreSQL or FoundationDB
 type: application
-version: 0.4.0
+version: 0.5.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.31.0-0"
 home: https://github.com/nutgood/sync
@@ -12,3 +12,4 @@ keywords:
   - sync
   - storage
   - postgresql
+  - foundationdb

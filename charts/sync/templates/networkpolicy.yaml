@@ -1,4 +1,5 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $live := and (eq .Values.database.mode "foundationdb") .Values.cluster.enabled (not .Values.maintenance) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -25,6 +26,15 @@ spec:
               app.kubernetes.io/component: test
               app.kubernetes.io/instance: {{ .Release.Name }}
         {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+    {{- if $live }}
+    - ports:
+        - protocol: TCP
+          port: live
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "sync.selectorLabels" . | nindent 14 }}
+    {{- end }}
     {{- if and .Values.metrics.enabled (not .Values.maintenance) }}
     - ports:
         - protocol: TCP
@@ -34,5 +44,14 @@ spec:
     {{- end }}
   {{- with .Values.networkPolicy.egress }}
   egress: {{ toYaml . | nindent 4 }}
+    {{- if $live }}
+    - ports:
+        - protocol: TCP
+          port: 7447
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "sync.selectorLabels" $ | nindent 14 }}
+    {{- end }}
   {{- end }}
 {{- end }}

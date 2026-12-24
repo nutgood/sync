@@ -1,6 +1,6 @@
 {{ if and .Values.maintenance .Values.s3.enabled -}}
 Offline maintenance. Wait for every API pod and administrative command to exit.
-Back up the PostgreSQL database and the matching S3 prefix together.
+Back up the {{ ternary "FoundationDB" "PostgreSQL" (eq .Values.database.mode "foundationdb") }} database and the matching S3 prefix together.
 {{ else if .Values.maintenance -}}
 Drive is offline. Only the maintenance container can access the data volume.
 Check the database and file backup together before setting maintenance=false.

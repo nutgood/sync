@@ -235,11 +235,25 @@
     "database": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "poolSize", "partitions", "cnpg", "external"],
+      "required": ["mode", "poolSize", "partitions", "cnpg", "external", "foundationdb"],
       "properties": {
         "mode": {
           "type": "string",
-          "enum": ["cnpg", "external", "sqlite"]
+          "enum": ["cnpg", "external", "sqlite", "foundationdb"]
+        },
+        "foundationdb": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prefix", "existingSecret", "clusterFileKey", "tlsSecret", "allowPlaintext", "storageClass", "storageSize"],
+          "properties": {
+            "prefix": { "type": "string", "pattern": "^([0-9A-Fa-f]{16})?$" },
+            "existingSecret": { "$ref": "#/definitions/name" },
+            "clusterFileKey": { "$ref": "#/definitions/key" },
+            "tlsSecret": { "$ref": "#/definitions/name" },
+            "allowPlaintext": { "type": "boolean" },
+            "storageClass": { "$ref": "#/definitions/name" },
+            "storageSize": { "$ref": "#/definitions/size" }
+          }
         },
         "partitions": { "type": "integer", "enum": [0, 1, 2, 4, 8, 16, 32, 64, 128, 256] },
         "poolSize": {

@@ -2,6 +2,7 @@
 {{- $v := .Values -}}
 {{- $pg := eq $v.database.mode "cnpg" -}}
 {{- $external := eq $v.database.mode "external" -}}
+{{- $fdb := eq $v.database.mode "foundationdb" -}}
 {{- $db := $v.database.external -}}
 {{- $cluster := include "sync.database" . -}}
 {{- $oidc := $v.oidc -}}
@@ -12,7 +13,7 @@
 {{- $keyLogin := and $admin.enabled $admin.keyLogin -}}
 {{- $a := $admin.oidc -}}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ ternary "StatefulSet" "Deployment" $fdb }}
 metadata:
   name: {{ include "sync.fullname" . }}
   namespace: {{ .Release.Namespace }}
@@ -23,7 +24,24 @@ metadata:
 spec:
   replicas: {{ ternary (ternary 0 1 $s3.enabled) (int $mode.replicas) $v.maintenance }}
   revisionHistoryLimit: 3
-  {{- if $rolling }}
+  {{- if $fdb }}
+  serviceName: {{ include "sync.fullname" . }}-peers
+  podManagementPolicy: Parallel
+  minReadySeconds: 10
+  updateStrategy:
+    type: {{ ternary "RollingUpdate" "OnDelete" (or (not $mode.enabled) $mode.rollingUpdate) }}
+  volumeClaimTemplates:
+    - metadata:
+        name: fdb-client
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with $v.database.foundationdb.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $v.database.foundationdb.storageSize | quote }}
+  {{- else if $rolling }}
   minReadySeconds: 10
   strategy:
     type: RollingUpdate
@@ -74,8 +92,15 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if $fdb }}
+            - name: fdb-client
+              mountPath: /run/foundationdb
+            {{- end }}
       {{- else }}
-      {{- if and $keyLogin (not $admin.existingSecret) }}
+      {{- if $fdb }}
+      initContainers:
+        {{- include "sync.fdbInit" . | nindent 8 }}
+      {{- else if and $keyLogin (not $admin.existingSecret) }}
       initContainers:
         - name: admin-key
           image: {{ include "sync.image" . | quote }}
@@ -111,13 +136,16 @@ spec:
             - --data
             - /data/sync
             - --no-setup
-            {{- if or $pg $external }}
+            {{- if or $pg $external $fdb }}
             - --wait-for-database
             - "240"
             {{- end }}
             - --quota
             - {{ $v.quota | quote }}
           env:
+            {{- if $fdb }}
+            {{- include "sync.fdbEnv" . | nindent 12 }}
+            {{- end }}
             {{- if $v.metrics.enabled }}
             - name: FSYNC_METRICS_LISTEN
               value: "0.0.0.0:9091"
@@ -259,6 +287,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if and $fdb $mode.enabled }}
+            - name: live
+              containerPort: 7447
+              protocol: TCP
+            {{- end }}
             {{- if $v.metrics.enabled }}
             - name: metrics
               containerPort: 9091
@@ -292,6 +325,15 @@ spec:
             failureThreshold: 4
           resources: {{ include "sync.apiResources" . | nindent 12 }}
           volumeMounts:
+            {{- if $fdb }}
+            - name: fdb-client
+              mountPath: /run/foundationdb
+            {{- if $v.database.foundationdb.tlsSecret }}
+            - name: fdb-tls
+              mountPath: /run/credentials/fdb
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- if $v.metrics.enabled }}
             - name: metrics
               mountPath: /run/credentials/metrics
@@ -365,6 +407,9 @@ spec:
             claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
           {{- end }}
         {{- if not $v.maintenance }}
+        {{- if $fdb }}
+        {{- include "sync.fdbVolumes" . | nindent 8 }}
+        {{- end }}
         {{- if $v.metrics.enabled }}
         {{- include "sync.secretVolume" (dict "name" "metrics" "secret" $v.metrics.existingSecret "key" $v.metrics.tokenKey "file" "token") | nindent 8 }}
         {{- end }}

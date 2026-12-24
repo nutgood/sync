@@ -43,7 +43,7 @@ trustProxy: false
 maintenance: false
 quota: 100GiB
 
-# Multiple APIs require a shared PostgreSQL primary and the S3 profile below.
+# Multiple APIs require PostgreSQL or FoundationDB and the S3 profile below.
 # Keep one replica during initial setup and schema upgrades.
 cluster:
   enabled: false
@@ -125,6 +125,7 @@ oidc:
 database:
   # cnpg provisions a Cluster using an installed CloudNativePG operator.
   # external uses an existing PostgreSQL Secret. sqlite uses the object PVC.
+  # foundationdb connects to an existing FoundationDB cluster and requires S3.
   mode: cnpg
   # Add a dedicated admission session per API and a second in cluster mode.
   # The CNPG check also budgets for terminating replicas and 10 spare slots.
@@ -132,6 +133,18 @@ database:
   # 0 detects the existing layout and creates one partition for a new install.
   # A positive power of two pins the count. Only fresh stores can choose it.
   partitions: 0
+  foundationdb:
+    # Supply a distinct 8-byte prefix as 16 hex digits for each installation.
+    prefix: ""
+    existingSecret: ""
+    clusterFileKey: fdb.cluster
+    # Existing Secret with ca.crt, tls.crt and tls.key. Only API pods see it.
+    tlsSecret: ""
+    # Isolated local tests only. Every address in a TLS seed must end in :tls.
+    allowPlaintext: false
+    # Per-replica state for the native client's learned coordinator list.
+    storageClass: ""
+    storageSize: 64Mi
   cnpg:
     instances: 3
     image: ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie

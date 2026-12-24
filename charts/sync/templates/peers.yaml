@@ -1,0 +1,20 @@
+{{- if eq .Values.database.mode "foundationdb" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sync.fullname" . }}-peers
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sync.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "sync.selectorLabels" . | nindent 4 }}
+  {{- if .Values.cluster.enabled }}
+  ports:
+    - name: live
+      protocol: TCP
+      port: 7447
+      targetPort: live
+  {{- end }}
+{{- end }}

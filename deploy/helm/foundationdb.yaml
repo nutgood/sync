@@ -1,0 +1,46 @@
+# New installation. Supply the four Secrets and replace the example origins,
+# 16-digit prefix, object store and image tags before installation.
+image:
+  repository: ghcr.io/nutgood/sync
+  tag: main
+publicUrl: https://sync.example.org
+web:
+  enabled: true
+  publicUrl: https://drive.example.org
+  image:
+    repository: ghcr.io/nutgood/drive
+    tag: main
+cluster:
+  enabled: true
+  replicas: 3
+
+database:
+  mode: foundationdb
+  foundationdb:
+    # Generate once with openssl rand -hex 8 and record it with backups.
+    prefix: "0123456789abcdef"
+    existingSecret: sync-coordinators
+    tlsSecret: sync-database-tls
+s3:
+  enabled: true
+  bucket: sync-encrypted
+  prefix: primary/files
+  region: us-east-1
+  endpoint: https://objects.example.org
+  existingSecret: sync-objects
+admin:
+  publicUrl: https://sync-admin.example.org
+  existingSecret: sync-admin
+
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 2Gi

@@ -8,13 +8,30 @@
 {{ fail "More than one API requires cluster.enabled=true" }}
 {{- end -}}
 {{- if and $c.enabled (not $s.enabled) -}}
-{{ fail "Cluster mode requires PostgreSQL and shared S3 storage" }}
+{{ fail "Cluster mode requires shared S3 storage" }}
 {{- end -}}
 {{- if and $c.enabled (le (int $v.terminationGracePeriodSeconds) (int $c.drainSeconds)) -}}
 {{ fail "terminationGracePeriodSeconds must leave time to finish requests after cluster.drainSeconds" }}
 {{- end -}}
 {{- if and (eq $db.mode "sqlite") (or $s.enabled (gt (int $db.partitions) 0)) -}}
-{{ fail "S3 and database.partitions require PostgreSQL" }}
+{{ fail "SQLite does not support S3 or database.partitions" }}
+{{- end -}}
+{{- $f := $db.foundationdb -}}
+{{- if eq $db.mode "foundationdb" -}}
+{{- if or (not $s.enabled) $db.external.existingSecret $db.external.caSecret (ne (int $db.partitions) 0) -}}
+{{ fail "FoundationDB requires S3, no PostgreSQL credentials and database.partitions=0" }}
+{{- end -}}
+{{- if or (not $f.existingSecret) (not $f.prefix) -}}
+{{ fail "Set database.foundationdb.existingSecret and a dedicated database.foundationdb.prefix" }}
+{{- end -}}
+{{- if eq $f.allowPlaintext (not (empty $f.tlsSecret)) -}}
+{{ fail "Set database.foundationdb.tlsSecret for TLS or allowPlaintext for an isolated test cluster" }}
+{{- end -}}
+{{- if gt (int $c.replicas) 128 -}}
+{{ fail "One FoundationDB deployment supports up to 128 admitted replicas" }}
+{{- end -}}
+{{- else if or $f.prefix $f.existingSecret $f.tlsSecret $f.allowPlaintext -}}
+{{ fail "Set database.mode=foundationdb to use its connection settings" }}
 {{- end -}}
 {{- if eq $db.mode "cnpg" -}}
 {{- $params := $db.cnpg.parameters | default dict -}}

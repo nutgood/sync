@@ -334,4 +334,49 @@ invalid -f "$cluster" --set s3.accessKeyIdKey=secret-access-key
 invalid -f "$cluster" --set s3.sessionTokenKey=secret-access-key
 invalid -f "$cluster" --set s3.maxRequests=2049
 invalid -f "$cluster" --set s3.roleArn=arn:aws:iam::123456789012:role/sync
+fdb=deploy/helm/foundationdb.yaml
+render -f "$fdb"
+accept 'kind: StatefulSet'
+accept 'serviceName: team-sync-peers'
+accept 'name: foundationdb-client'
+accept 'volumeClaimTemplates:'
+accept 'storage: "64Mi"'
+accept 'name: FSYNC_FDB_CLUSTER_FILE'
+accept 'name: FSYNC_FDB_LIVE_ADDR'
+accept 'name: FSYNC_FDB_PREFIX'
+accept 'fieldPath: status.podIP'
+accept 'value: "0123456789abcdef"'
+accept 'containerPort: 7447'
+accept 'port: live'
+accept 'name: FDB_TLS_KEY_FILE'
+accept 'name: FDB_TLS_CERTIFICATE_FILE'
+accept 'name: FDB_TLS_CA_FILE'
+reject 'kind: Cluster'
+reject 'FSYNC_DATABASE_'
+reject 'kind: Secret'
+render -f "$fdb" --set 'networkPolicy.egress[0].ports[0].port=4500'
+accept 'port: 4500'
+accept 'port: 7447'
+render -f "$fdb" --set maintenance=true
+accept 'replicas: 0'
+reject 'FSYNC_FDB_'
+reject 'name: fdb-tls'
+reject 'name: fdb-seed'
+render -f "$fdb" --set cluster.replicas=1 --set cluster.enabled=false
+reject 'FSYNC_FDB_LIVE_ADDR'
+reject 'containerPort: 7447'
+render -f "$fdb" --set database.foundationdb.tlsSecret= --set database.foundationdb.allowPlaintext=true
+reject 'FDB_TLS_'
+accept '"/run/foundationdb/state", "plain"'
+invalid --set database.mode=foundationdb
+invalid --set database.foundationdb.existingSecret=stale
+invalid -f "$fdb" --set database.mode=sqlite
+invalid -f "$fdb" --set database.mode=cnpg
+invalid -f "$fdb" --set database.external.existingSecret=other
+invalid -f "$fdb" --set database.partitions=16
+invalid -f "$fdb" --set database.foundationdb.prefix=abc
+invalid -f "$fdb" --set database.foundationdb.existingSecret=
+invalid -f "$fdb" --set database.foundationdb.tlsSecret=
+invalid -f "$fdb" --set database.foundationdb.allowPlaintext=true
+invalid -f "$fdb" --set cluster.replicas=129
 echo "Sync chart render checks passed."
