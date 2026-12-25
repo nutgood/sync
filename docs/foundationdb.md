@@ -110,4 +110,6 @@ The [disposable recovery test](../scripts/test-foundationdb-failover.py) uses in
 python3 scripts/test-foundationdb-failover.py --conformance --output /tmp/sync-fdb-drill.json
 ```
 
-The drill checks acknowledged writes across loss of a combined log and storage process, leader suspension and resumption, native backup, object readback and paired restore. A local rehearsal cannot measure an independent zone failure. Repeat recovery with your actual routing, timeouts, keys and storage layout before a production cutover.
+The drill checks acknowledged writes across loss of a combined log and storage process, leader suspension and resumption, native backup, object readback and paired restore. In the failover result, `single_loss_ack_gap_ms` is the longest silence for any writer between warm-up and 100 further acknowledgments after the process loss. The drill waits for full replication before the next event. `restart_ack_gap_ms` covers the second window, including nine seconds of forced downtime. `longest_ack_gap_ms` covers the entire run. These are per-writer observations. The test separately checks API admission and reads back every acknowledged batch.
+
+A local rehearsal cannot measure an independent zone failure. Repeat recovery with your actual routing, timeouts, keys and storage layout before a production cutover.

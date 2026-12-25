@@ -59,6 +59,7 @@ struct History {
     entries: Vec<Vec<u8>>,
     failures: BTreeMap<u16, usize>,
     longest_gap: Duration,
+    ack_times: Vec<Instant>,
 }
 
 impl History {
@@ -75,6 +76,7 @@ impl History {
         let mut turn = number;
         let mut last = Instant::now();
         let mut longest_gap = Duration::ZERO;
+        let mut ack_times = Vec::new();
         let mut after = 0;
         while after < AFTER {
             let op = support::tree_op(1, user.space.cur_epoch());
@@ -103,8 +105,10 @@ impl History {
                 *failures.entry(status).or_default() += 1;
                 sleep(Duration::from_millis(60)).await;
             };
-            longest_gap = longest_gap.max(last.elapsed());
-            last = Instant::now();
+            let now = Instant::now();
+            longest_gap = longest_gap.max(now - last);
+            last = now;
+            ack_times.push(now);
             user.space.committed(&bytes);
             assert_eq!((ack.seq, ack.head.0), (user.space.seq, user.space.head));
             entries.push(bytes);
@@ -120,6 +124,7 @@ impl History {
             entries,
             failures,
             longest_gap,
+            ack_times,
         }
     }
 
@@ -168,6 +173,30 @@ async fn wait_for_api(api: &H) {
     .expect("API did not become ready");
 }
 
+fn longest_silence(start: Instant, end: Instant, acks: &[Instant]) -> Duration {
+    let mut prev = start;
+    let mut gap = Duration::ZERO;
+    for &t in acks {
+        if t >= start && t <= end {
+            gap = gap.max(t - prev);
+            prev = t;
+        }
+    }
+    gap.max(end - prev)
+}
+
+#[test]
+fn silence_counts_only_the_requested_window() {
+    let base = Instant::now();
+    let at = |ms| base + Duration::from_millis(ms);
+    let gap = |acks: &[Instant]| longest_silence(at(1), at(10), acks).as_millis();
+    assert_eq!(gap(&[]), 9);
+    assert_eq!(gap(&[at(0), at(11)]), 9);
+    assert_eq!(gap(&[at(2), at(3), at(12)]), 7);
+    assert_eq!(gap(&[at(7), at(9)]), 6);
+    assert_eq!(gap(&[at(0), at(2), at(9), at(10)]), 7);
+}
+
 async fn drill() {
     let root = PathBuf::from(
         std::env::var_os("FSYNC_TEST_FAILOVER_DIR").expect("use the promotion test script"),
@@ -209,7 +238,9 @@ async fn drill() {
     while state.acks.load(SeqCst) < 100 {
         sleep(Duration::from_millis(10)).await;
     }
+    let ready_at = Instant::now();
     std::fs::write(&ready, b"ready").unwrap();
+    let mut single_loss_end = None;
     let mut offline_after_log_loss = [false; 2];
     if std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE").is_some() {
         // Keep writing across one transaction-log process loss first.
@@ -225,12 +256,22 @@ async fn drill() {
             }
             let count = state.acks.load(SeqCst);
             if !continued && count >= start + 100 {
+                single_loss_end = Some(Instant::now());
                 std::fs::write(root.join("continued"), count.to_string()).unwrap();
                 continued = true;
             }
             sleep(Duration::from_millis(10)).await;
         }
     }
+    // The orchestrator waits for this signal before stopping all processes.
+    // A delayed database repair must not be counted in the restart gap.
+    let restart_begin = if single_loss_end.is_some() {
+        let begin = Instant::now();
+        std::fs::write(root.join("stop-armed"), b"ready").unwrap();
+        begin
+    } else {
+        ready_at
+    };
     let mut disconnected = [false; 2];
     let mut before = 0;
     let mut first_disconnect = None;
@@ -297,10 +338,28 @@ async fn drill() {
         "promotion did not interrupt any client"
     );
     let unfenced = early.iter().sum::<usize>();
+    // Keep the single-process interruption separate from the deliberately
+    // timed whole-database outage. Count silence at both window boundaries
+    // even for a writer that did not receive any responses in the interval.
+    let loss_gap_ms = single_loss_end.map(|end| {
+        histories
+            .iter()
+            .map(|h| longest_silence(ready_at, end, &h.ack_times).as_millis())
+            .max()
+            .unwrap()
+    });
+    let restart_gap_ms = histories
+        .iter()
+        .map(|h| {
+            longest_silence(restart_begin, *h.ack_times.last().unwrap(), &h.ack_times).as_millis()
+        })
+        .max()
+        .unwrap();
     let result = json!({"acks_before_readmission":unfenced, "before_readmission_by_api":early,"clients":WRITERS, "acknowledged":after, "before_disconnect":before,
         "both_readmitted_ms":return_time.as_millis(),"new_replica_ms":opening.as_millis(),
         "after_restart_signal_ms":since_move.as_millis(), "offline_after_log_loss":offline_after_log_loss,
         "verified":histories.iter().map(|h|h.entries.len()).sum::<usize>(),
+        "single_loss_ack_gap_ms":loss_gap_ms, "restart_ack_gap_ms":restart_gap_ms,
         "retries_by_status":statuses,"longest_ack_gap_ms":longest.as_millis(),
         "files_checked":WRITERS*2,"api_replicas":3,"worker_leaders":1});
     assert_eq!(

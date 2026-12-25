@@ -55,6 +55,7 @@ def failover(root, cluster, binary, env, cleanup):
         raise RuntimeError("failed server was not replaced")
     fully_replicated = details["data"]["state"]["min_replicas_remaining"]
     (root / "stopping").touch()
+    await_client(root, test, "stop-armed", 15)
     cluster.crash()
     # Force loss of both admission sessions before allowing any new commit.
     time.sleep(9)
@@ -67,6 +68,8 @@ def failover(root, cluster, binary, env, cleanup):
         hundred_acks_after_log_loss_ms=survived,
         replaced_storage=True, replicas_after_repair=fully_replicated,
     )
+    if result["single_loss_ack_gap_ms"] is None:
+        raise RuntimeError("missing single-process recovery interval")
     if any(result["offline_after_log_loss"]) or survived > 30_000:
         raise RuntimeError("a single storage loss exceeded the recovery budget")
     cluster.wait_healthy()
