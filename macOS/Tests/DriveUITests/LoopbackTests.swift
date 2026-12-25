@@ -63,6 +63,14 @@ extension DriveUITests {
             let binding = try XCTUnwrap(model.status?.binding)
             XCTAssertEqual(try binding.checkedRoot().path, folder.path)
             XCTAssertEqual(try binding.checkedRoot(recovered: true).lastPathComponent, "Recovered")
+            let list = await model.run("devices")
+            let connected = try XCTUnwrap(list?.devices)
+            XCTAssertTrue(connected.known.contains { $0.current })
+            XCTAssertTrue(connected.known.contains { !$0.current })
+            XCTAssertTrue(connected.requests.isEmpty)
+            model.go(.devices)
+            try await render(MainWindow().environmentObject(model), name: "devices", width: 1020, height: 648)
+            model.go(.drive)
             for event in [NSWorkspace.didWakeNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didMountNotification] {
                 let lastCheck = try XCTUnwrap(model.status?.lastGood)
                 workspace.post(name: event, object: nil)
@@ -171,13 +179,16 @@ extension DriveUITests {
             }
             let trash = await model.run("trash")
             XCTAssertTrue(trash?.items?.contains { $0.id == itinerary.id } == true)
+            model.go(.trash)
+            try await render(MainWindow().environmentObject(model), name: "trash", width: 1020, height: 648)
+            model.go(.drive)
             let snapshot = try XCTUnwrap(trash?.snapshot)
             let preview = await model.run("previewTrash", ["snapshot": snapshot, "node": itinerary.id])
             XCTAssertEqual(preview?.deletion?.count, 1)
             XCTAssertEqual(preview?.deletion?.shortcuts, 0)
-            try await send("restore", ["node": itinerary.id])
+            try await send("restore", ["node": itinerary.id, "name": "Road trip.txt"])
             try await waitFor("restore from Trash") {
-                model.library.byID[itinerary.id]?.path == "Archive/Route.txt" && model.status?.state == "synced"
+                model.library.byID[itinerary.id]?.path == "Archive/Road trip.txt" && model.status?.state == "synced"
             }
             model.go(.drive, folder: archive.id)
             XCTAssertTrue(model.canImport)

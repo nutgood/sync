@@ -111,6 +111,30 @@ package struct Approval: Decodable {
     package let code, fingerprint: String
 }
 
+package struct ConnectedDevice: Decodable, Identifiable {
+    package let id, label, clientId: String
+    package let current: Bool
+    package var title: String { label.isEmpty ? clientId : label }
+}
+
+package struct PairingRequest: Codable, Identifiable, Hashable {
+    package let enrollmentId, code, fingerprint, requestedKey, preselect, clientId, namespace: String
+    package let deviceLabel: String?
+    package var id: String { enrollmentId }
+    package var drive: Bool {
+        clientId == "drive-web" && namespace == "org.fsync.drive" && requestedKey == "primary"
+    }
+    package func approvedFields() throws -> [String: Any] {
+        ["request": try JSONSerialization.jsonObject(with: JSONEncoder().encode(self))]
+    }
+}
+
+package struct DeviceList: Decodable {
+    package let known: [ConnectedDevice]
+    package let requests: [PairingRequest]
+    package let revoking: Bool
+}
+
 package struct Version: Decodable, Identifiable {
     package let id, name: String
     package let head: Bool
@@ -140,6 +164,7 @@ package struct Status: Decodable {
     package let verified, pending: Int
     package let lastGood, used, quota: UInt64?
     package let approval: Approval?
+    package let enrollmentRevision: UInt64?
     package let progress: Transfer?
     package let saving: Bool?
     package let issues: [Issue]
@@ -191,6 +216,8 @@ package struct Reply: Decodable {
     package let items: [Trashed]?
     package let snapshot: String?
     package let deletion: TrashDeletion?
+    package let devices: DeviceList?
+    package let unrotated, incomplete: Int?
     package let bytes: UInt64?
 }
 

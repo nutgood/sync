@@ -152,6 +152,7 @@ impl Worker {
         let space = self.home.as_ref().map(Space::id);
         let next = json!({
             "event":"status","phase":self.phase,"state":state,"detail":self.detail,
+            "enrollmentRevision":self.enrollment_revision,
             "label":self.label,"name":p.map(|p|p.name.as_str()),"unverified":p.is_some_and(|p|p.unverified),
             "drive":self.site.as_ref().map(|s|&s.drive),"api":self.site.as_ref().map(|s|&s.api),
             "local":self.site.as_ref().is_some_and(|s|s.local),"provider":self.site.as_ref().and_then(|s|s.provider.as_ref()),

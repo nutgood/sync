@@ -26,6 +26,7 @@ use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 use zeroize::Zeroizing;
 
 mod actions;
+mod devices;
 mod status;
 mod transfers;
 mod trash;
@@ -52,6 +53,16 @@ enum Command {
     },
     Pair,
     CancelPair,
+    Devices,
+    ApproveDevice {
+        request: fsync_client::EnrollmentRequest,
+    },
+    DeclineDevice {
+        enrollment: String,
+    },
+    RemoveDevice {
+        device: fsync_client::DeviceId,
+    },
     Recover {
         key: String,
     },
@@ -194,6 +205,7 @@ struct Worker {
     phase: &'static str,
     detail: Option<String>,
     removed: bool,
+    enrollment_revision: u64,
     items: Vec<Item>,
     revision: u64,
     listing: Option<fsync_client::Directory>,
@@ -234,6 +246,7 @@ impl Worker {
             phase: "starting",
             detail: None,
             removed: false,
+            enrollment_revision: 0,
             items: vec![],
             revision: 0,
             listing: None,
@@ -562,6 +575,9 @@ impl Worker {
                 }
                 Event::DeviceVerificationRequired => {
                     self.creds.requested.set(true);
+                }
+                Event::EnrollmentRequested { .. } => {
+                    self.enrollment_revision = self.enrollment_revision.saturating_add(1);
                 }
                 Event::SpaceUpdated { space, .. } | Event::SpaceAdded { space }
                     if self.home.as_ref().is_some_and(|s| s.id() == space) =>

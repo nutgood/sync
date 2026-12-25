@@ -98,6 +98,22 @@ final class DriveUITests: XCTestCase {
             .environmentObject(connected), name: "move", width: 490, height: 430)
     }
 
+    func testReviewDeviceRequest() async throws {
+        let values = [
+            "enrollmentId": "pending", "deviceLabel": "Travel laptop", "requestedKey": "primary",
+            "clientId": "drive-web", "namespace": "org.fsync.drive", "preselect": "own",
+            "code": "123456", "fingerprint": "ABCDEF23",
+        ]
+        let request = try decode(values, as: PairingRequest.self)
+        XCTAssertTrue(request.drive)
+        XCTAssertEqual(try request.approvedFields()["request"] as? [String: String], values)
+        var another = values
+        another["requestedKey"] = "own"
+        XCTAssertFalse(try decode(another, as: PairingRequest.self).drive)
+        try await render(RequestRow(request: request) { _ in }.padding(20),
+                         name: "pair", width: 518, height: 260)
+    }
+
     func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat,
                                appearance: NSAppearance.Name = .aqua) async throws {
         let frame = NSRect(x: 0, y: 0, width: width, height: height)

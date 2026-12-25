@@ -42,6 +42,7 @@ private struct Sidebar: View {
                 if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
                     link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
                 }
+                link(.devices)
                 link(.trash)
             } header: {
                 Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
@@ -100,6 +101,7 @@ private struct ConnectedDrive: View {
                     switch model.tab {
                     case .activity: ActivityView(status: status)
                     case .issues: IssuesView(status: status)
+                    case .devices: DevicesView()
                     default: TrashView()
                     }
                 }

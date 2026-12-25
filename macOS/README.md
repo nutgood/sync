@@ -42,6 +42,10 @@ Finder deletions move items to Drive Trash after a short delay and another direc
 
 Removing a file elsewhere or making it online-only moves the local copy to **Recovered Files**. View it from Settings and check the contents before removing unneeded copies in Finder. These copies still occupy disk space. The hidden `.drive-local` directory holds this recovery area, the folder identity and temporary downloads. Leave the directory in place.
 
+### Manage devices
+
+Open **Devices** to check connected clients. To approve another Drive installation, start pairing there, then compare both its code and fingerprint with the request on this Mac. Approval grants full Drive access. Use the web app to review requests from other apps. Removing another device stops future access after key updates finish. That device can keep its existing copies. To disconnect this Mac, use Settings.
+
 ### Scope and local data
 
 One Mac profile mirrors one personal encrypted My Drive space. Shared mounts, collaborative documents and server-readable filesystem libraries use the web app. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.

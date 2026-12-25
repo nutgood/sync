@@ -6,7 +6,7 @@ import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { action, add, button, bytes, dialog, field, newFolder, open, sync } from "./actions";
-import { Instance, expect, finishSetup, password, register, test } from "./fixtures";
+import { credentials, Instance, expect, finishSetup, password, register, test } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { Provider } from "./oidc-provider";
 import { split } from "./split";
@@ -17,7 +17,7 @@ import { recoveryFile } from "../src/recovery";
 test.skip(!process.env.DRIVE_DESKTOP_BIN, "Set DRIVE_DESKTOP_BIN to test the bundled Mac helper.");
 const assets = resolve(process.env.DRIVE_DESKTOP_WEB || "dist");
 
-function server(scenario: "PAIR" | "OIDC" | "FILES") {
+function server(scenario: "PAIR" | "OIDC" | "FILES" | "DEVICES") {
   const host = new Instance();
   // Each server owns its database and data volume for the whole test,
   // including restarts. Leave the variable unset for SQLite.
@@ -36,6 +36,11 @@ type Reply = {
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
   items?: { id: string; name: string }[]; snapshot?: string;
   deletion?: { count: number; shortcuts: number; confirmation: string };
+  devices?: {
+    known: { id: string; label: string; current: boolean }[];
+    requests: { enrollmentId: string; code: string; fingerprint: string; deviceLabel: string }[];
+    revoking: boolean;
+  };
 };
 const all = { all: true, exceptions: [] };
 
@@ -339,6 +344,54 @@ test("organize online-only files, reject stale operations and restore from Drive
     expect((await mac.send("trash")).items).toEqual([]);
     await expect(mac.send("restore", { node: folder.id })).rejects.toThrow();
   } finally {
+    await mac.stop();
+    await host.cleanup();
+  }
+});
+
+test("a paired Mac can review and approve a new browser and remove it later", async ({ page, browser }) => {
+  const host = server("DEVICES");
+  const mac = new Desktop(host.data);
+  const next = await browser.newPage();
+  try {
+    await host.start(true, assets);
+    const key = await register(page, host.setup);
+    await mac.unlock(randomBytes(32).toString("hex"));
+    await mac.send("inspect", { drive: host.origin });
+    await mac.send("password", { username: "robin", password });
+    await mac.send("recover", { key });
+    const path = join(host.data, "Drive");
+    await mac.send("configure", { path, selection: all });
+    await expect.poll(() => mac.status?.state).toBe("synced");
+    const devices = async () => (await mac.send("devices")).devices!;
+    const current = (await devices()).known.find(d => d.current)!;
+    await expect(mac.send("removeDevice", { device: current.id })).rejects.toThrow(/different/);
+    await next.goto(host.origin);
+    await credentials(next, "robin", false, "Travel laptop");
+    await button(next, "Pair with another device").click();
+    const shown = next.locator(".pair-values strong");
+    await expect(shown).toHaveCount(2);
+    const [request] = (await devices()).requests;
+    expect(request.deviceLabel).toBe("Travel laptop");
+    expect(request.code === await shown.nth(0).innerText() &&
+      request.fingerprint === await shown.nth(1).innerText()).toBe(true);
+    await expect(mac.send("approveDevice", { request: { ...request, deviceLabel: "Changed" } })).rejects.toThrow(/changed/);
+    await mac.send("approveDevice", { request });
+    await expect(next.getByRole("heading", { name: "My drive", exact: true })).toBeVisible();
+    await writeFile(join(path, "On the road.txt"), "Checked from a Mac");
+    await mac.send("changed");
+    await expect(open(next, "On the road.txt")).toBeVisible();
+    const approved = await devices();
+    expect(approved.requests.length).toBe(0);
+    const other = approved.known.find(d => d.label === "Travel laptop")!;
+    await mac.send("removeDevice", { device: other.id });
+    await expect.poll(async () => (await devices()).known.some(d => d.id === other.id)).toBe(false);
+    await expect.poll(async () => (await devices()).revoking).toBe(false);
+    await writeFile(join(path, "Still connected.txt"), "After removal");
+    await mac.send("changed");
+    await expect(open(page, "Still connected.txt")).toBeVisible();
+  } finally {
+    await next.close();
     await mac.stop();
     await host.cleanup();
   }

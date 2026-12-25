@@ -5,7 +5,7 @@ import SwiftUI
 
 enum Destination: String, Identifiable, CaseIterable {
     case drive = "My Drive", recent = "Recent", favorites = "Starred", offline = "On This Mac"
-    case activity = "Activity", issues = "Sync issues", trash = "Trash"
+    case activity = "Activity", issues = "Sync issues", devices = "Devices", trash = "Trash"
     var id: Self { self }
     var icon: String {
         switch self {
@@ -15,10 +15,11 @@ enum Destination: String, Identifiable, CaseIterable {
         case .offline: return "laptopcomputer"
         case .activity: return "arrow.up.arrow.down"
         case .issues: return "exclamationmark.triangle"
+        case .devices: return "laptopcomputer.and.iphone"
         case .trash: return "trash"
         }
     }
-    var showsItems: Bool { self != .activity && self != .issues && self != .trash }
+    var showsItems: Bool { [.drive, .recent, .favorites, .offline].contains(self) }
 }
 
 enum FileChange: String {
