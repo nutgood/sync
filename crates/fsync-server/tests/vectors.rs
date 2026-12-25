@@ -99,6 +99,7 @@ fn vectors() -> Value {
             email: Some("a@example.com".into()),
         }),
         "space": row(Table::Space, &SpaceRow {
+            confidentiality: Default::default(),
             namespace: "org.example.drive".into(),
             owner: a,
             parent: None,

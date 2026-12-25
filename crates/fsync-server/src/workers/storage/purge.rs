@@ -475,6 +475,7 @@ mod tests {
                 tx,
                 &tables::space::key(&s),
                 &SpaceRow {
+                    confidentiality: Default::default(),
                     namespace: "org.example.x".into(),
                     owner: [9; 32],
                     parent: None,

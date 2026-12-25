@@ -209,7 +209,7 @@ async fn secret_wraps(
         if r.kind != MemberKind::Person || !r.role.is_admin() {
             continue;
         }
-        let rc = recipient(inner, &r).await?;
+        let rc = recipient(d.state.confidentiality(), inner, &r).await?;
         let mut w = MemberWrap {
             key_id: r.key_id,
             member: r.member,
@@ -309,6 +309,8 @@ pub(crate) async fn accept(
             } else {
                 chain
                     .keys()
+                    // An as-yet unverified invitation may be to an encrypted vault.
+                    .filter(|k| !k.plaintext_only())
                     .map(|k| k.key_id)
                     .find(|k| held(k))
                     .ok_or(Error::KeyUnavailable)?

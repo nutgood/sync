@@ -16,6 +16,11 @@ pub mod state;
 /// Maximum label length in bytes (`tstr .size (0..128)`).
 pub const MAX_LABEL: usize = 128;
 
+/// Reserved client and non-primary account key for opt-in, server-readable
+/// spaces. This signer issues grants only to authenticated devices of the
+/// same account. It has no session credentials and cannot sign as the owner.
+pub const PLAINTEXT_ISSUER: &str = "org.fsync.plaintext.enrollment.v1";
+
 fn check_label(l: &str) -> Result<()> {
     ensure(l.len() <= MAX_LABEL, "label longer than 128 bytes")
 }

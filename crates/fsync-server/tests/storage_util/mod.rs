@@ -60,6 +60,7 @@ pub async fn seed_space(h: &H, owner: &Acct, ns: &str) -> [u8; 16] {
             tx,
             &tables::space::key(&s),
             &SpaceRow {
+                confidentiality: Default::default(),
                 namespace: ns.clone(),
                 owner: o,
                 parent: None,

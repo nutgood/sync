@@ -333,10 +333,19 @@ impl Inner {
     pub(crate) fn ready_identity(&self) -> Result<Rc<Identity>, Error> {
         let id = self.identity()?;
         match self.identity_rec.borrow().as_ref().map(|r| r.state) {
-            Some(crate::store::IdentityState::Ready) => Ok(id),
+            Some(crate::store::IdentityState::Ready | crate::store::IdentityState::Plaintext) => {
+                Ok(id)
+            }
             Some(crate::store::IdentityState::Unconfirmed) => Err(Error::MasterKeyNotConfirmed),
             _ => Err(Error::NoAccount),
         }
+    }
+
+    pub(crate) fn plaintext_only(&self) -> bool {
+        self.identity_rec
+            .borrow()
+            .as_ref()
+            .is_some_and(|rec| rec.state == crate::store::IdentityState::Plaintext)
     }
 
     pub(crate) fn wake(&self, w: Wake) {

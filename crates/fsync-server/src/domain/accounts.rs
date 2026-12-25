@@ -496,6 +496,7 @@ pub async fn chain_append(
                 return Err(ApiError::new(ErrorCode::ChainConflict));
             }
             // Step 4: verification through the shared state machine.
+            super::plaintext::check_external_entry(&chain, &entry)?;
             let mut next = (*chain).clone();
             let applied = next.apply(&entry_bytes).map_err(chain_error)?;
             // Step 5: store and side effects.

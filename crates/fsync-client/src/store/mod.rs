@@ -329,6 +329,8 @@ cbor_record!(InstanceRecord {
 pub enum IdentityState {
     /// Master key ceremony pending (C-6.8).
     Unconfirmed,
+    /// A fresh OIDC device enrolled only for server-readable spaces.
+    Plaintext,
     /// Ready.
     Ready,
     /// Waiting for approval (C-18.2).
@@ -339,6 +341,7 @@ impl IdentityState {
     fn as_str(self) -> &'static str {
         match self {
             IdentityState::Unconfirmed => "unconfirmed",
+            IdentityState::Plaintext => "plaintext",
             IdentityState::Ready => "ready",
             IdentityState::PendingEnrollment => "pending-enrollment",
         }
@@ -355,6 +358,7 @@ impl Decode for IdentityState {
     fn decode(d: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match d.text()? {
             "unconfirmed" => Ok(IdentityState::Unconfirmed),
+            "plaintext" => Ok(IdentityState::Plaintext),
             "ready" => Ok(IdentityState::Ready),
             "pending-enrollment" => Ok(IdentityState::PendingEnrollment),
             _ => Err(DecodeError::Invalid("unknown identity state")),

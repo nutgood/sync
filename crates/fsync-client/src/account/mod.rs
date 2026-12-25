@@ -504,7 +504,7 @@ pub(crate) fn status(inner: &Inner) -> AccountStatus {
         IdentityState::Unconfirmed => AccountStatus::MasterKeyUnconfirmed {
             account_id: rec.account_id,
         },
-        IdentityState::Ready => AccountStatus::Ready {
+        IdentityState::Plaintext | IdentityState::Ready => AccountStatus::Ready {
             account_id: rec.account_id,
             device_id: rec.device_id,
         },

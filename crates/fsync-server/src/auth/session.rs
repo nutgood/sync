@@ -292,6 +292,7 @@ pub async fn create(
             .ok_or_else(ApiError::unauthorized)?;
         let dev = chain
             .device(&DeviceId(device))
+            .filter(|_| !chain.plaintext_issuer(&DeviceId(device)))
             .filter(|_| chain.device_current(&DeviceId(device)))
             .ok_or_else(ApiError::unauthorized)?;
         Ok::<_, ApiError>(dev.dkem_public.clone())

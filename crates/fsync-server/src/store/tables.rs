@@ -537,6 +537,9 @@ pub struct SessionRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceRow {
+    /// Materialized from the signed genesis for queries. Legacy rows are encrypted.
+    #[serde(default, skip_serializing_if = "encrypted_profile")]
+    pub confidentiality: fsync_proto::Confidentiality,
     pub namespace: String,
     #[serde(with = "serde_bytes")]
     pub owner: [u8; 32],
@@ -548,6 +551,10 @@ pub struct SpaceRow {
     pub created_ms: Ms,
     pub deleted_ms: Option<Ms>,
     pub min_suite: u8,
+}
+
+fn encrypted_profile(profile: &fsync_proto::Confidentiality) -> bool {
+    *profile == fsync_proto::Confidentiality::E2ee
 }
 
 /// `space_head` value (spec 10.6 `(space,"head")`).

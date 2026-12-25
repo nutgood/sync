@@ -10,7 +10,7 @@ use fsync_crypto::secret::{BridgeKey, DedupKey, KeySeed};
 use fsync_proto::ErrorCode;
 use fsync_proto::codec::Encode;
 use fsync_proto::ids::{AccountId, Hash32, Head, MemberId, SpaceId};
-use fsync_proto::keyring::state::{AtMinChainLen, KeyringState, check_key_ref};
+use fsync_proto::keyring::state::{AtMinChainLen, KeyringState, check_key_ref_for};
 use fsync_proto::keyring::{KeyringBody, KeyringEntry, MemberKind, MemberRecord};
 use fsync_proto::log::Batch;
 
@@ -115,7 +115,11 @@ pub(crate) async fn chain_of(
 /// The recipient of a member record (C-8.5): persons and machines through the public key
 /// of `(key_id, key_gen)` in their verified chain after the C-8.2 account-key reference
 /// check; links through `LinkKeys.kem_public`.
-pub(crate) async fn recipient(inner: &Inner, r: &MemberRecord) -> Result<Recipient, Error> {
+pub(crate) async fn recipient(
+    profile: fsync_proto::Confidentiality,
+    inner: &Inner,
+    r: &MemberRecord,
+) -> Result<Recipient, Error> {
     if r.kind == MemberKind::Link {
         let l = r
             .link
@@ -131,7 +135,7 @@ pub(crate) async fn recipient(inner: &Inner, r: &MemberRecord) -> Result<Recipie
     }
     let a = AccountId::from(r.member);
     let chain = chain_of(inner, &a, r.chain_len).await?;
-    let pk = check_key_ref(&chain, &a, &r.key_id, r.key_gen, r.chain_len, None)
+    let pk = check_key_ref_for(profile, &chain, &a, &r.key_id, r.key_gen, r.chain_len, None)
         .map_err(|e| Error::Protocol(format!("member key reference: {e}")))?;
     Ok(Recipient {
         member: r.member,
@@ -188,7 +192,7 @@ pub(crate) async fn push_epoch(
         if r.inherited {
             continue;
         }
-        let rc = recipient(inner, &r).await?;
+        let rc = recipient(draft.state.confidentiality(), inner, &r).await?;
         if r.first_epoch < e {
             bridge.push(rc.clone());
         }

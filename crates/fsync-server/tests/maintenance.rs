@@ -235,6 +235,7 @@ fn put_space(tx: &mut dyn WriteTx, s: &[u8; 16], ns: &str) -> Result<(), StoreEr
         tx,
         &tables::space::key(s),
         &SpaceRow {
+            confidentiality: Default::default(),
             namespace: ns.into(),
             owner: OWNER,
             parent: None,

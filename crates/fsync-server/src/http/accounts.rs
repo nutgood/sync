@@ -19,6 +19,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/accounts", post(create))
         .route("/v1/me", get(me))
+        .route("/v1/me/plaintext", post(plaintext))
         .route(
             "/v1/accounts/{account_id}/chain",
             get(chain_get).post(chain_append),
@@ -54,6 +55,13 @@ async fn create(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
 async fn me(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let ctx = a.session()?;
     Ok(super::json(&accounts::me(&st, ctx).await?))
+}
+
+/// No user-controlled account, device or key IDs in this operation.
+async fn plaintext(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    a.no_body()?;
+    let access = crate::domain::plaintext::enroll(&st, a.session()?).await?;
+    Ok(super::json(&access))
 }
 
 /// `GET /v1/accounts/{id}/chain` (Session; ID token header for the own account; Link).

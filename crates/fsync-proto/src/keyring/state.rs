@@ -1737,6 +1737,9 @@ pub enum KeyRefError {
     /// `AccountKeyBody.public` differs from the chain's key.
     #[error("public key differs from the chain")]
     PublicMismatch,
+    /// A server-managed key cannot receive an encrypted-space credential.
+    #[error("plaintext enrollment key in an encrypted space")]
+    PlaintextOnly,
     /// `chain` is not the subject's chain.
     #[error("chain of another account")]
     NotSubject,
@@ -1754,6 +1757,28 @@ pub fn check_key_ref<'a>(
     chain_len: u32,
     public: Option<&[u8]>,
 ) -> Result<&'a KemPublicKey, KeyRefError> {
+    check_key_ref_for(
+        Confidentiality::E2ee,
+        chain,
+        subject,
+        key_id,
+        key_gen,
+        chain_len,
+        public,
+    )
+}
+
+/// Check an account-key reference using the profile of the signed space.
+/// The legacy helper defaults to the more restrictive encrypted profile.
+pub fn check_key_ref_for<'a>(
+    profile: Confidentiality,
+    chain: &'a AccountState,
+    subject: &AccountId,
+    key_id: &KeyId,
+    key_gen: u32,
+    chain_len: u32,
+    public: Option<&[u8]>,
+) -> Result<&'a KemPublicKey, KeyRefError> {
     if chain.account_id() != *subject {
         return Err(KeyRefError::NotSubject);
     }
@@ -1764,6 +1789,9 @@ pub fn check_key_ref<'a>(
         });
     }
     let key = chain.key(key_id).ok_or(KeyRefError::UnknownKey)?;
+    if profile == Confidentiality::E2ee && key.plaintext_only() {
+        return Err(KeyRefError::PlaintextOnly);
+    }
     let g = key
         .generation(key_gen)
         .filter(|g| g.introduced_n < chain_len)

@@ -242,7 +242,11 @@ pub async fn accept(
                 .ok_or_else(ApiError::unauthorized)?;
             let dev: DeviceId = acc.device_id;
             let key: KeyId = acc.account_key_id;
-            if !chain.device_current(&dev) || !chain.holds_key(&dev, &key) {
+            if !chain.device_current(&dev)
+                || !chain.holds_key(&dev, &key)
+                || (space.confidentiality == fsync_proto::Confidentiality::E2ee
+                    && chain.key(&key).is_some_and(|k| k.plaintext_only()))
+            {
                 return Err(ApiError::new(ErrorCode::KeyNotHeld));
             }
             let pk = chain

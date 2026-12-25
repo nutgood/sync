@@ -133,7 +133,7 @@ pub(crate) async fn add_member_checked(
         rec.inherited = false;
         if with_history {
             rec.first_epoch = 0;
-            let rc = recipient(inner, &rec).await?;
+            let rc = recipient(d0.state.confidentiality(), inner, &rec).await?;
             let keys = Deriver::new(inner)
                 .epoch_keys(&s, e)
                 .ok_or(Error::KeyUnavailable)?;
@@ -976,6 +976,9 @@ async fn run_revoke(
     let primary = chain.primary_key_id();
     let mut order: Vec<KeyId> = chain
         .keys()
+        // The enrollment signer never wraps an encrypted space. Revocation
+        // invalidates the removed device's session and signatures immediately.
+        .filter(|k| !k.plaintext_only())
         .filter(|k| devices.iter().any(|d| k.current().holders.contains_key(d)))
         .map(|k| k.key_id)
         .collect();

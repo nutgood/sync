@@ -420,6 +420,15 @@ impl Api {
         self.json_resp(req.idem(hex::encode(&key[..16]))).await
     }
 
+    pub(crate) async fn plaintext_access(
+        &self,
+    ) -> Result<fsync_proto::api::PlaintextAccess, Error> {
+        self.json_resp(
+            Req::new(Method::Post, "/v1/me/plaintext").idem(crate::retry::idempotency_key()?),
+        )
+        .await
+    }
+
     pub(crate) async fn me(&self) -> Result<Me, Error> {
         self.json_resp(Req::new(Method::Get, "/v1/me")).await
     }

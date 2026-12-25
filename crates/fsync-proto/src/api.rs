@@ -678,6 +678,20 @@ pub struct AccountCreateResponse {
     pub account_id: AccountId,
 }
 
+/// Receipt from `POST /v1/me/plaintext`. The client verifies the grant,
+/// signer and public key against the ordinary signed account chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaintextAccess {
+    /// Logged-in account.
+    pub account_id: AccountId,
+    /// Only this session's device receives a grant.
+    pub device_id: DeviceId,
+    /// Dedicated, non-primary account key.
+    pub key_id: KeyId,
+    /// Sessionless signer for future grants.
+    pub issuer: DeviceId,
+}
+
 /// Account kind (E-15.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

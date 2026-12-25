@@ -143,6 +143,7 @@ pub fn account(tx: &mut dyn WriteTx, id: Id, row: &t::AccountRow) {
 
 pub fn space(tx: &mut dyn WriteTx, id: Space, owner: Id, ns: &str, active: bool) {
     let row = t::SpaceRow {
+        confidentiality: Default::default(),
         namespace: ns.into(),
         owner,
         parent: None,

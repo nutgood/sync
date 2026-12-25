@@ -18,7 +18,7 @@ use fsync_proto::chain::state::AccountState;
 use fsync_proto::ids::{self, AccountId, EntryHash, HEAD_0, Head, MemberId, SpaceId};
 use fsync_proto::keyring::state::{
     Applied, AppliedEntry, CurrentDevices, KeyringError, KeyringState, SignerError, SignerLookup,
-    check_key_ref, check_mounted_genesis,
+    check_key_ref_for, check_mounted_genesis,
 };
 use fsync_proto::keyring::{KeyringBody, KeyringEntry, MemberBody, MemberKind, MemberRecord, Role};
 use fsync_proto::log::Batch;
@@ -311,6 +311,7 @@ fn secs_to_ms(s: u64) -> Ms {
 /// current chain (`chain_len <= len`, generation present at prefix `chain_len`, and for
 /// `account-key` the same public key).
 fn check_k10(
+    profile: fsync_proto::Confidentiality,
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
     r: &MemberRecord,
@@ -324,15 +325,24 @@ fn check_k10(
         .chains
         .load(tx, &subject.0)?
         .ok_or_else(|| ApiError::invalid("member account has no chain"))?;
-    check_key_ref(&chain, &subject, &r.key_id, r.key_gen, r.chain_len, public)
-        .map(|_| ())
-        .map_err(|e| ApiError::invalid(format!("account-key reference (K10): {e}")))
+    check_key_ref_for(
+        profile,
+        &chain,
+        &subject,
+        &r.key_id,
+        r.key_gen,
+        r.chain_len,
+        public,
+    )
+    .map(|_| ())
+    .map_err(|e| ApiError::invalid(format!("account-key reference (K10): {e}")))
 }
 
 /// Person, machine and link rules of a record being added (S-9.3.1 `member` add and the
 /// genesis member rules). `registered_by`: the chain that must register a machine
 /// (`None` for inherited copies, whose registration was checked in the ancestor).
 fn check_new_record(
+    profile: fsync_proto::Confidentiality,
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
     r: &MemberRecord,
@@ -348,7 +358,7 @@ fn check_new_record(
                     ApiError::invalid("a person member must be an active person account")
                 })?;
             let _ = a;
-            check_k10(state, tx, r, None)
+            check_k10(profile, state, tx, r, None)
         }
         MemberKind::Machine => {
             let account = tables::account::T
@@ -376,7 +386,7 @@ fn check_new_record(
                     "the machine account is not registered in the signer's chain (spec 7.9)",
                 ));
             }
-            check_k10(state, tx, r, None)
+            check_k10(profile, state, tx, r, None)
         }
         MemberKind::Link => {
             if r.inherited {
@@ -661,13 +671,26 @@ pub fn append_tx(
                 .into());
             }
             genesis_rules(
-                state, tx, &works, caller, &chain, owner, namespace, *parent, members, mode, e, now,
+                st.confidentiality(),
+                state,
+                tx,
+                &works,
+                caller,
+                &chain,
+                owner,
+                namespace,
+                *parent,
+                members,
+                mode,
+                e,
+                now,
             )?;
             // Rows (S-9.3.1 genesis effects).
             tables::space::T.put(
                 tx,
                 &tables::space::key(&space),
                 &SpaceRow {
+                    confidentiality: st.confidentiality(),
                     namespace: namespace.clone(),
                     owner: owner.0,
                     parent: parent.map(|p| p.0),
@@ -705,6 +728,7 @@ pub fn append_tx(
             active.insert(
                 space,
                 SpaceRow {
+                    confidentiality: st.confidentiality(),
                     namespace: namespace.clone(),
                     owner: owner.0,
                     parent: parent.map(|p| p.0),
@@ -1513,6 +1537,7 @@ fn store_entry(
 /// S-9.3.1 `genesis` server rules.
 #[allow(clippy::too_many_arguments)]
 fn genesis_rules(
+    profile: fsync_proto::Confidentiality,
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
     works: &BTreeMap<[u8; 16], Work>,
@@ -1562,7 +1587,7 @@ fn genesis_rules(
                 if m.inherited {
                     return Err(ApiError::invalid("a root space has no inherited members"));
                 }
-                check_new_record(state, tx, m, Some(signer_chain), now)?;
+                check_new_record(profile, state, tx, m, Some(signer_chain), now)?;
             }
         }
         Some(p) => {
@@ -1613,7 +1638,7 @@ fn genesis_rules(
             for m in members {
                 // Inherited copies: account checks and K10; registration of machines was
                 // checked where they were added.
-                check_new_record(state, tx, m, None, now)?;
+                check_new_record(profile, state, tx, m, None, now)?;
             }
         }
     }
@@ -1710,7 +1735,14 @@ fn kind_rules(
             let KeyringBody::Member(MemberBody::Add(add)) = &pe.entry.body else {
                 return Err(ApiError::internal("member add without an add body"));
             };
-            check_new_record(state, tx, record, Some(signer_chain), now)?;
+            check_new_record(
+                after.confidentiality(),
+                state,
+                tx,
+                record,
+                Some(signer_chain),
+                now,
+            )?;
             if record.kind == MemberKind::Person {
                 complete_invite(tx, space, record, invite_id.as_ref().map(|i| i.0), now)?;
             }
@@ -1764,7 +1796,7 @@ fn kind_rules(
         }
         Applied::MemberChange { before, after: rec } => {
             if before.kind != MemberKind::Link {
-                check_k10(state, tx, rec, None)?;
+                check_k10(after.confidentiality(), state, tx, rec, None)?;
             }
             if rec.role == Role::Owner || before.role == Role::Owner {
                 return Err(ApiError::invalid("the owner's record cannot be changed"));
@@ -1813,7 +1845,13 @@ fn kind_rules(
                 chain_len: *chain_len,
                 ..rec
             };
-            check_k10(state, tx, &probe, Some(&body.public))?;
+            check_k10(
+                after.confidentiality(),
+                state,
+                tx,
+                &probe,
+                Some(&body.public),
+            )?;
             let mk = tables::member::key(space, &account_id.0);
             if let Some(mut m) = tables::member::T.get(tx, &mk)? {
                 m.key_id = Some(key_id.0);

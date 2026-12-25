@@ -551,7 +551,37 @@ impl Sync {
 
     /// Enrolls with a key of its own and no approval (C-18.3).
     pub async fn self_enroll(&self, account_id: AccountId) -> Result<(), Error> {
-        account::onboard::self_enroll(&self.inner, account_id).await
+        account::onboard::self_enroll(&self.inner, account_id, store::IdentityState::Ready).await
+    }
+
+    /// Explicitly opt this device into the instance's server-readable spaces.
+    /// A fresh device uses only the host identity provider. It receives no
+    /// credentials for encrypted vaults. The first device may later enable
+    /// encrypted spaces by completing its pending master-key ceremony.
+    pub async fn sign_in_plaintext(&self) -> Result<AccountId, Error> {
+        if !self.space_policy()?.plaintext_login {
+            return Err(Error::InvalidArgument(
+                "Plaintext sign-in is disabled on this server.".into(),
+            ));
+        }
+        account::onboard::sign_in_plaintext(&self.inner).await
+    }
+
+    /// Whether this device signed in without enrolling for encrypted spaces.
+    pub fn plaintext_only(&self) -> bool {
+        self.inner.plaintext_only()
+    }
+
+    /// Grant an already enrolled device access to this account's server-readable
+    /// space key. Does not change any encrypted membership.
+    pub async fn request_plaintext_access(&self) -> Result<fsync_proto::ids::KeyId, Error> {
+        if !self.space_policy()?.plaintext_login {
+            return Err(Error::InvalidArgument(
+                "Plaintext sign-in is disabled on this server.".into(),
+            ));
+        }
+        self.inner.ready_identity()?;
+        account::onboard::request_plaintext_access(&self.inner).await
     }
 
     /// Recovery with the master key text (C-18.4).
@@ -692,30 +722,48 @@ impl Sync {
     ) -> Result<Space, Error> {
         let inner = &self.inner;
         let id = inner.ready_identity()?;
-        if !self.space_policy()?.allows(confidentiality) {
+        if confidentiality == Confidentiality::E2ee && inner.plaintext_only() {
+            return Err(Error::KeyUnavailable);
+        }
+        let policy = self.space_policy()?;
+        if !policy.allows(confidentiality) {
             return Err(Error::InvalidArgument(format!(
                 "This server does not allow new {} spaces.",
                 confidentiality.as_str()
             )));
         }
+        let plaintext_key =
+            if confidentiality == Confidentiality::Plaintext && policy.plaintext_login {
+                Some(self.request_plaintext_access().await?)
+            } else {
+                None
+            };
         let chain = account::onboard::own_chain(inner).await?;
         if chain.machine_owner().is_some() {
             return Err(Error::InvalidArgument(
                 "machine accounts can only open delegated spaces".into(),
             ));
         }
-        // Owner key: the primary if held, else this device's own key (C-18.5 step 2).
+        // Use the dedicated key for a server-readable home. It must never be
+        // a fallback for the primary or this device's own key (C-18.5 step 2).
         let pk = chain.primary_key_id();
         let pgen = chain
             .current_generation(&pk)
             .ok_or_else(|| Error::Protocol("no primary key".into()))?;
-        let (key_id, key_gen, public) = if id.akey(&pk, pgen.generation).is_some() {
+        let (key_id, key_gen, public) = if let Some(k) = plaintext_key {
+            let key = chain
+                .key(&k)
+                .filter(|key| key.plaintext_only())
+                .ok_or(Error::KeyUnavailable)?;
+            (k, key.current().generation, key.current().public.clone())
+        } else if id.akey(&pk, pgen.generation).is_some() {
             (pk, pgen.generation, pgen.public.clone())
         } else {
             let k = chain
                 .keys()
                 .find(|k| {
                     !k.primary
+                        && !k.plaintext_only()
                         && k.current().holders.contains_key(&id.device_id())
                         && id.akey(&k.key_id, k.current().generation).is_some()
                 })
@@ -771,8 +819,13 @@ impl Sync {
         if self.inner.space_cell(&id).is_none() {
             sync_loop::refresh_spaces(&self.inner).await?;
         }
-        if self.inner.space_cell(&id).is_none() {
-            return Err(Error::NotFound);
+        let cell = self.inner.space_cell(&id).ok_or(Error::NotFound)?;
+        if self.inner.plaintext_only()
+            && cell
+                .view()
+                .is_some_and(|v| v.state.confidentiality() == Confidentiality::E2ee)
+        {
+            return Err(Error::KeyUnavailable);
         }
         Ok(self.handle(id))
     }
@@ -1885,6 +1938,12 @@ impl Space {
         let c = self.cell()?;
         c.check_not_faulted()?;
         c.check_engine()?;
+        if self.inner.plaintext_only()
+            && c.view()
+                .is_some_and(|v| v.state.confidentiality() == Confidentiality::E2ee)
+        {
+            return Err(Error::KeyUnavailable);
+        }
         if let Some(v) = c.view()
             && !v
                 .state

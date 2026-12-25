@@ -302,6 +302,7 @@ async fn popular_chunk_keeps_other_owners_and_only_retires_on_last_release() {
                 tx,
                 &space::key(&space),
                 &SpaceRow {
+                    confidentiality: Default::default(),
                     namespace: "files".into(),
                     owner,
                     parent: None,

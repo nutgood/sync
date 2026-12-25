@@ -692,7 +692,11 @@ pub(crate) async fn decline(inner: &Inner, enrollment_id: &str) -> Result<(), Er
 // ------------------------------------------------------------------ self-enrollment (C-18.3)
 
 /// C-18.3: enroll with a key of its own, no approval.
-pub(crate) async fn self_enroll(inner: &Inner, account_id: AccountId) -> Result<(), Error> {
+pub(crate) async fn self_enroll(
+    inner: &Inner,
+    account_id: AccountId,
+    state: IdentityState,
+) -> Result<(), Error> {
     let _g = inner.account_lock.lock().await;
     if inner
         .identity_rec
@@ -710,7 +714,7 @@ pub(crate) async fn self_enroll(inner: &Inner, account_id: AccountId) -> Result<
     let device_id = DeviceId(device.device_id());
     let rec = IdentityRecord {
         email: None,
-        state: IdentityState::Ready,
+        state,
         device_id,
         account_id,
     };
@@ -1000,4 +1004,86 @@ pub(crate) async fn own_chain(
     };
     refresh_holdings(inner, &id, &chain).await?;
     Ok(chain)
+}
+
+/// The authority can only add a grant to the current session's device. Neither
+/// the unverified response nor the discovery document can select an account
+/// key for us. Check the role, issuer and grant on the verified chain.
+pub(crate) async fn request_plaintext_access(
+    inner: &Inner,
+) -> Result<fsync_proto::ids::KeyId, Error> {
+    let _guard = inner.account_lock.lock().await;
+    let id = inner.identity()?;
+    let mut rec = inner
+        .identity_rec
+        .borrow()
+        .clone()
+        .ok_or(Error::NoAccount)?;
+    if rec.state == IdentityState::PendingEnrollment {
+        return Err(Error::NoAccount);
+    }
+    let access = inner.api.plaintext_access().await?;
+    let chain = own_chain(inner).await?;
+    let k = access.key_id;
+    if access.account_id != id.account_id()
+        || access.device_id != id.device_id()
+        || access.issuer == id.device_id()
+        || !chain.plaintext_issuer(&access.issuer)
+        || !chain.device_current(&access.issuer)
+        || !chain.device_current(&id.device_id())
+        || !chain.holds_key(&access.issuer, &k)
+        || !chain.holds_key(&id.device_id(), &k)
+        || !chain
+            .key(&k)
+            .is_some_and(|key| key.plaintext_only() && key.current().generation == 0)
+        || id.akey(&k, 0).is_none()
+    {
+        return Err(Error::tamper(TamperReport::account(
+            id.account_id(),
+            TamperCheck::ServerResponse,
+            "missing or inconsistent plaintext device grant",
+        )));
+    }
+    if rec.state == IdentityState::Unconfirmed {
+        // The first device keeps the pending ceremony available for the user
+        // to enable a vault later. It has not acknowledged a recovery key.
+        rec.state = IdentityState::Plaintext;
+        let mut b = WriteBatch::default();
+        put_identity(&mut b, &rec);
+        inner.db.commit(b).await?;
+        *inner.identity_rec.borrow_mut() = Some(rec);
+    }
+    inner.wake(Wake::Refresh);
+    Ok(k)
+}
+
+/// Sign-up and self-enrollment both use the host's OIDC identity. No encrypted
+/// account key, master secret or recovery blob is requested from the server.
+pub(crate) async fn sign_in_plaintext(inner: &Inner) -> Result<AccountId, Error> {
+    let status = inner.identity_rec.borrow().as_ref().map(|r| r.state);
+    match status {
+        None => match sign_up(inner).await? {
+            SignUpOutcome::Created { .. } => {}
+            SignUpOutcome::AccountExists {
+                account_id: Some(account),
+            } => {
+                self_enroll(inner, account, IdentityState::Plaintext).await?;
+            }
+            _ => {
+                return Err(Error::Protocol(
+                    "missing account ID for plaintext enrollment".into(),
+                ));
+            }
+        },
+        Some(IdentityState::Unconfirmed | IdentityState::Plaintext | IdentityState::Ready) => {
+            finish_session(inner).await?;
+        }
+        Some(IdentityState::PendingEnrollment) => {
+            return Err(Error::InvalidArgument(
+                "Finish or cancel the pending enrollment first.".into(),
+            ));
+        }
+    }
+    request_plaintext_access(inner).await?;
+    Ok(inner.ready_identity()?.account_id())
 }

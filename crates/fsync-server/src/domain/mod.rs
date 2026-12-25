@@ -6,6 +6,7 @@ pub mod invites;
 pub mod keyring;
 pub mod manifests;
 pub(crate) mod objects;
+pub(crate) mod plaintext;
 pub mod quota;
 pub mod refs;
 pub mod retention;

@@ -138,6 +138,11 @@ impl<'a> Deriver<'a> {
 
     /// `SEK_e` and its keys, if obtainable by C-8.4 steps 1–4 (order 1, 2, 4, 3).
     pub(crate) fn epoch_keys(&self, s: &SpaceId, e: u32) -> Option<Rc<EpochKeys>> {
+        if self.inner.plaintext_only()
+            && self.view(s)?.state.confidentiality() != fsync_proto::Confidentiality::Plaintext
+        {
+            return None;
+        }
         if let Some(k) = self.cached(s, e) {
             return Some(k);
         }

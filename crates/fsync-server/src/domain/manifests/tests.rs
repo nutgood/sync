@@ -508,6 +508,7 @@ async fn check_manifest_ref_rules() {
             tx,
             &tables::space::key(&S),
             &SpaceRow {
+                confidentiality: Default::default(),
                 namespace: NS.into(),
                 owner: O,
                 parent: None,

@@ -25,6 +25,7 @@ async fn seed_space(h: &H, space: [u8; 16], ns: &str, owner: [u8; 32], members: 
             tx,
             &tables::space::key(&space),
             &SpaceRow {
+                confidentiality: Default::default(),
                 namespace: ns.clone(),
                 owner,
                 parent: None,

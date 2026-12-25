@@ -69,6 +69,12 @@ pub struct KeyInfo {
 }
 
 impl KeyInfo {
+    /// Only a separate, non-primary, non-recovery key can be used for the
+    /// server-readable sign-in profile. Never select it for an encrypted space.
+    pub fn plaintext_only(&self) -> bool {
+        !self.primary && !self.recoverable && self.label == super::PLAINTEXT_ISSUER
+    }
+
     /// The current (newest) generation.
     pub fn current(&self) -> &KeyGeneration {
         // Invariant: every key has at least generation 0.
@@ -834,6 +840,12 @@ impl AccountState {
     /// An account key.
     pub fn key(&self, k: &KeyId) -> Option<&KeyInfo> {
         self.keys.get(k).map(|x| x.as_ref())
+    }
+
+    /// Whether this is the dedicated, sessionless plaintext enrollment signer.
+    pub fn plaintext_issuer(&self, id: &DeviceId) -> bool {
+        self.device(id)
+            .is_some_and(|d| d.client_id.as_deref() == Some(super::PLAINTEXT_ISSUER))
     }
 
     /// Every account key.

@@ -13,7 +13,7 @@ use fsync_proto::codec::{DecodeError, Encode, from_slice, split_seq};
 use fsync_proto::ids::{self, AccountId, EntryHash, HEAD_0, Head, MemberId, SpaceId};
 use fsync_proto::keyring::state::{
     Applied, AppliedEntry, AtMinChainLen, KeyRefError, KeyringError, KeyringState, SignerError,
-    check_key_ref, check_mounted_genesis_any,
+    check_key_ref_for, check_mounted_genesis_any,
 };
 use fsync_proto::keyring::{
     History, KeyringBody, KeyringEntry, MemberBody, MemberKind, MemberRecord,
@@ -364,7 +364,7 @@ pub(crate) fn verify_entries<'a>(
             entries.push(Rc::new(entry.clone()));
             let view = KeyringView { state, entries };
             // Client L2 checks (C-8.2).
-            check_key_refs(inner, &s, &entry, &applied).await?;
+            check_key_refs(view.state.confidentiality(), inner, &s, &entry, &applied).await?;
             if cross_checks {
                 check_parent_rules(inner, &s, &view, &entry).await?;
             }
@@ -387,6 +387,7 @@ pub(crate) fn verify_entries<'a>(
 /// (L2, client) account-key references (C-8.2): checked against the subject's chain
 /// whenever this client holds it.
 async fn check_key_refs(
+    profile: fsync_proto::Confidentiality,
     inner: &Inner,
     s: &SpaceId,
     entry: &KeyringEntry,
@@ -415,10 +416,22 @@ async fn check_key_refs(
     }
     let n = entry.n;
     for (a, r) in refs {
-        check_one_ref(inner, s, n, &a, &r.key_id, r.key_gen, r.chain_len, None).await?;
+        check_one_ref(
+            profile,
+            inner,
+            s,
+            n,
+            &a,
+            &r.key_id,
+            r.key_gen,
+            r.chain_len,
+            None,
+        )
+        .await?;
     }
     if let Some((a, b)) = ak {
         check_one_ref(
+            profile,
             inner,
             s,
             n,
@@ -435,6 +448,7 @@ async fn check_key_refs(
 
 #[allow(clippy::too_many_arguments)]
 async fn check_one_ref(
+    profile: fsync_proto::Confidentiality,
     inner: &Inner,
     s: &SpaceId,
     n: u32,
@@ -449,7 +463,7 @@ async fn check_one_ref(
         return Ok(());
     };
     for attempt in 0..2 {
-        match check_key_ref(&chain, a, key_id, key_gen, chain_len, public) {
+        match check_key_ref_for(profile, &chain, a, key_id, key_gen, chain_len, public) {
             Ok(_) => return Ok(()),
             Err(KeyRefError::ChainTooShort { .. }) if attempt == 0 => {
                 chain = fetch_chain(inner, a, Auth::Session).await?;
