@@ -1,0 +1,322 @@
+import AppKit
+import Combine
+import DriveKit
+import SwiftUI
+
+enum Destination: String, Identifiable, CaseIterable {
+    case drive = "My Drive", recent = "Recent", favorites = "Starred", offline = "On This Mac"
+    case activity = "Activity", issues = "Sync issues", trash = "Trash"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .drive: return "externaldrive.fill"
+        case .recent: return "clock"
+        case .favorites: return "star"
+        case .offline: return "laptopcomputer"
+        case .activity: return "arrow.up.arrow.down"
+        case .issues: return "exclamationmark.triangle"
+        case .trash: return "trash"
+        }
+    }
+    var showsItems: Bool { self != .activity && self != .issues && self != .trash }
+}
+
+enum Panel: Identifiable {
+    case choose, review(Review), history(Item), newFolder, availability(Item), account
+    var id: String {
+        switch self {
+        case .choose: return "choose"
+        case .review(let value): return "review-" + value.token
+        case .history(let item): return "history-" + item.id
+        case .newFolder: return "newFolder"
+        case .availability(let item): return "availability-" + item.id
+        case .account: return "account"
+        }
+    }
+}
+
+@MainActor
+package final class DriveModel: ObservableObject {
+    @Published var status: Status?
+    @Published var library = Library()
+    @Published var activity: [Activity] = []
+    @Published var destination: Destination? = .drive
+    @Published var parent = Item.root
+    @Published var search = ""
+    @Published var selected: String?
+    @Published var panel: Panel?
+    @Published var preview: URL?
+    @Published var error: String?
+    @Published var offlineError: String?
+    @Published var authorizing = false
+    @Published var inFlight = 0
+    @Published var importing: String?
+    @Published var saving: String?
+    @Published var disconnectPrompt = false
+    @Published var disconnected = false
+
+    var blocked: Bool { inFlight > 0 }
+    var tab: Destination { destination ?? .drive }
+    var current: Item? { library.byID[parent] }
+    var chosen: Item? { selected.flatMap { library.byID[$0] } }
+    var canImport: Bool {
+        guard status?.ready == true, tab == .drive, search.isEmpty, importing == nil else { return false }
+        return parent == Item.root || (current?.local == true && current?.selected == true && current?.available == true)
+    }
+
+    private var worker: Worker?
+    private var profile: Profile?
+    private var watcher: FolderWatch?
+    private var watched: URL?
+    private var closing = false
+    private var opening = false
+    private let login = BrowserLogin()
+    private var quickLookDirectory: URL?
+
+    package init() {}
+
+    package func start() async {
+        guard worker == nil, !opening else { return }
+        opening = true
+        defer { opening = false }
+        offlineError = nil
+        error = nil
+        disconnected = false
+        do {
+            let profile = try Profile.open()
+            self.profile = profile
+            let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/drive-desktop")
+            try await connect(executable: binary, directory: profile.directory, key: profile.key)
+        } catch {
+            await stop()
+            offlineError = error.localizedDescription
+        }
+    }
+
+    func connect(executable: URL, directory: URL, key: Data) async throws {
+        let service = try Worker(executable: executable, directory: directory)
+        worker = service
+        service.receive = { [weak self] in self?.receive($0) }
+        service.stopped = { [weak self] error in
+            guard let self, !self.closing, self.status?.phase != "disconnected" else { return }
+            self.watcher = nil
+            self.watched = nil
+            self.worker = nil
+            self.offlineError = error.localizedDescription
+        }
+        let label = String((Host.current().localizedName ?? "Mac").prefix(24))
+        try await service.call("unlock", ["key": key.hexadecimal, "label": "Drive for Mac · " + label])
+    }
+
+    func receive(_ event: Event) {
+        switch event {
+        case .status(let next):
+            status = next
+            if !next.ready {
+                panel = nil
+                if next.phase != "folder" { library = Library() }
+                if next.phase == "removed" || next.phase == "login" { activity = [] }
+            }
+            let root = next.ready ? next.root : nil
+            if root != watched {
+                watcher = nil
+                watched = root
+                if let root {
+                    do {
+                        watcher = try FolderWatch(root: root) { [weak self] in self?.notifyChange() }
+                    } catch { self.error = error.localizedDescription }
+                }
+            }
+        case .library(let value):
+            library = value
+            if parent != Item.root, value.byID[parent] == nil { parent = Item.root }
+            if let selected, value.byID[selected] == nil { self.selected = nil }
+        case .activity(let list): activity = list
+        }
+    }
+
+    private func notifyChange() {
+        guard let worker, !closing else { return }
+        Task { _ = try? await worker.call("changed") }
+    }
+
+    @discardableResult
+    func run(_ action: String, _ fields: [String: Any] = [:], quiet: Bool = false) async -> Reply? {
+        guard let worker, !closing else { return nil }
+        if !quiet { inFlight += 1 }
+        defer { if !quiet { inFlight -= 1 } }
+        do { return try await worker.call(action, fields) }
+        catch {
+            if !closing { self.error = error.localizedDescription }
+            return nil
+        }
+    }
+
+    func send(_ action: String, _ fields: [String: Any] = [:]) {
+        Task { await run(action, fields) }
+    }
+
+    func signIn() {
+        Task { [self] in
+            guard let path = await run("beginOidc")?.url, let url = URL(string: path) else { return }
+            authorizing = true
+            login.launch(url) { [weak self] result in
+                guard let self, self.authorizing else { return }
+                self.authorizing = false
+                switch result {
+                case .success(let url): self.send("finishOidc", ["callback": url.absoluteString])
+                case .failure(let error): self.error = error.localizedDescription
+                case nil: break
+                }
+            }
+        }
+    }
+
+    func cancelLogin() {
+        authorizing = false
+        login.cancel()
+    }
+
+    package func openURL(_ url: URL) {
+        guard authorizing, status?.phase == "login", url.scheme == "org.fsync.drive.mac",
+              url.host == "login", url.path == "/callback" else { return }
+        cancelLogin()
+        send("finishOidc", ["callback": url.absoluteString])
+    }
+
+    func go(_ newTab: Destination, folder: String = Item.root) {
+        destination = newTab
+        search = ""
+        selected = nil
+        parent = folder
+    }
+
+    func openWeb() {
+        guard let drive = status?.drive, let url = URL(string: drive),
+              ["https", "http"].contains(url.scheme) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func showFolder(recovered: Bool = false) {
+        guard let root = status?.root else { return }
+        let folder = recovered ? root.appendingPathComponent(".drive-local/Recovered", isDirectory: true) : root
+        if !NSWorkspace.shared.open(folder) { error = "The Drive folder is unavailable. Reconnect its disk and try again." }
+    }
+
+    func show(_ item: Item, reveal: Bool = false) {
+        if item.folder && !reveal { go(.drive, folder: item.id); return }
+        guard item.available else { openWeb(); return }
+        guard item.local, let root = status?.root else {
+            if item.file { save(item) }
+            return
+        }
+        do {
+            let url = try FinderFiles.existing(item.path, under: root)
+            if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            else if !NSWorkspace.shared.open(url) { error = "No app could open this file. Try Show in Finder." }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func quickLook(_ item: Item) {
+        guard item.available, item.file, let root = status?.root else { return }
+        do {
+            clearPreview()
+            if item.local { preview = try FinderFiles.existing(item.path, under: root); return }
+            guard saving == nil else { return }
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            quickLookDirectory = directory
+            let dest = directory.appendingPathComponent(item.name)
+            saving = item.name
+            Task {
+                defer { saving = nil }
+                guard await run("download", ["node": item.id, "destination": dest.path], quiet: true) != nil,
+                      !closing, quickLookDirectory == directory else {
+                    try? FileManager.default.removeItem(at: directory)
+                    return
+                }
+                preview = dest
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func clearPreview() {
+        preview = nil
+        if let dir = quickLookDirectory { try? FileManager.default.removeItem(at: dir) }
+        quickLookDirectory = nil
+    }
+
+    func save(_ item: Item, version: Version? = nil) {
+        guard saving == nil else { return }
+        let dialog = NSSavePanel()
+        dialog.title = version == nil ? "Download a copy" : "Save version"
+        dialog.nameFieldStringValue = item.name
+        dialog.canCreateDirectories = true
+        guard dialog.runModal() == .OK, let url = dialog.url else { return }
+        var args: [String: Any] = ["node": item.id, "destination": url.path]
+        if let version { args["version"] = version.id }
+        saving = item.name
+        Task {
+            defer { saving = nil }
+            if await run("download", args, quiet: true) != nil {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+
+    func chooseImport() {
+        let dialog = NSOpenPanel()
+        dialog.allowsMultipleSelection = true
+        dialog.canChooseDirectories = false
+        dialog.prompt = "Add to Drive"
+        if dialog.runModal() == .OK { importFiles(dialog.urls) }
+    }
+
+    func importFiles(_ urls: [URL]) {
+        guard canImport, let root = status?.root, !urls.isEmpty else { return }
+        do {
+            let folder = try current.map { try FinderFiles.existing($0.path, under: root) } ?? root
+            importing = urls[0].lastPathComponent
+            Task {
+                defer { importing = nil; notifyChange() }
+                for source in urls {
+                    importing = source.lastPathComponent
+                    do {
+                        _ = try await Task.detached(priority: .utility) { try FinderFiles.copy(source, into: folder) }.value
+                    } catch { self.error = error.localizedDescription; return }
+                }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func disconnect() async {
+        guard importing == nil, saving == nil, let profile, let worker else {
+            error = "Finish any file copies before signing out."
+            return
+        }
+        guard await run("disconnect") != nil else { return }
+        await worker.waitForExit()
+        self.worker = nil
+        self.profile = nil
+        status = nil
+        activity = []
+        library = Library()
+        clearPreview()
+        go(.drive)
+        do {
+            try profile.remove()
+            disconnected = true
+        } catch { offlineError = error.localizedDescription }
+    }
+
+    package func stop() async {
+        closing = true
+        cancelLogin()
+        watcher = nil
+        watched = nil
+        await worker?.waitForExit()
+        worker = nil
+        clearPreview()
+        closing = false
+    }
+}

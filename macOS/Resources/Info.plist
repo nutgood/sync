@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Drive</string>
+    <key>CFBundleExecutable</key><string>Drive</string>
+    <key>CFBundleIconFile</key><string>Drive</string>
+    <key>CFBundleIdentifier</key><string>org.fsync.drive.mac</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>Drive</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Drive needs access to files you choose to sync from your Desktop.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Drive needs access to files you choose to sync from Documents.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Drive needs access to files you choose to add or download.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Keep your chosen Drive folder in sync on an external disk.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Drive needs access to files on the volume you choose.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLName</key><string>Drive sign-in</string>
+            <key>CFBundleURLSchemes</key><array><string>org.fsync.drive.mac</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>

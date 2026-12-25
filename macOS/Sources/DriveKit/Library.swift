@@ -1,0 +1,196 @@
+import Foundation
+
+package struct Selection: Codable, Equatable {
+    package var all: Bool
+    package var exceptions: Set<String>
+
+    package init(all: Bool = true, exceptions: Set<String> = []) {
+        self.all = all
+        self.exceptions = exceptions
+    }
+
+    package func includes(_ top: String) -> Bool { all != exceptions.contains(top) }
+
+    package mutating func keep(_ top: String, _ on: Bool) {
+        if all == on { exceptions.remove(top) } else { exceptions.insert(top) }
+    }
+}
+
+package struct Item: Decodable, Identifiable, Hashable {
+    package static let root = String(repeating: "0", count: 32)
+    package let id, top, parent, path, kind: String
+    package let size: UInt64
+    package let modified: Int64?
+    package let version: String?
+    package let conflict, starred, available, local, selected: Bool
+
+    package var folder: Bool { kind == "folder" }
+    package var file: Bool { kind == "file" }
+    package var name: String { (path as NSString).lastPathComponent }
+    package var location: String { (path as NSString).deletingLastPathComponent }
+    package var date: Date? { modified.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+    package var topLevel: Bool { top == id && parent == Self.root }
+
+    package static func ordered(_ lhs: Item, _ rhs: Item) -> Bool {
+        if lhs.folder != rhs.folder { return lhs.folder }
+        switch lhs.name.localizedStandardCompare(rhs.name) {
+        case .orderedSame: return lhs.id < rhs.id
+        case .orderedAscending: return true
+        case .orderedDescending: return false
+        }
+    }
+}
+
+package struct Library {
+    package let revision = UUID()
+    package let items: [Item]
+    package let byID: [String: Item]
+    private let children: [String: [Item]]
+
+    package init(_ items: [Item] = []) {
+        self.items = items
+        self.byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        self.children = Dictionary(grouping: items, by: \.parent)
+    }
+
+    package func contents(_ parent: String = Item.root) -> [Item] { children[parent] ?? [] }
+
+    package var roots: [Item] { contents().filter(\.available).sorted(by: Item.ordered) }
+
+    package func parents(of id: String) -> [Item] {
+        var result: [Item] = []
+        var next = id
+        var seen = Set<String>()
+        while next != Item.root, let item = byID[next], seen.insert(next).inserted {
+            result.append(item)
+            next = item.parent
+        }
+        return result.reversed()
+    }
+
+    package func search(_ query: String) -> [Item] {
+        items.filter { $0.name.localizedStandardContains(query) }
+    }
+}
+
+package struct Transfer: Decodable {
+    package let direction, path: String
+    package let bytes, total: UInt64
+    package var uploading: Bool { direction == "upload" }
+    package var fraction: Double { total == 0 ? 0 : min(1, Double(bytes) / Double(total)) }
+}
+
+package struct PendingChange: Decodable, Identifiable {
+    package let id: UInt64
+    package let name, state: String
+    package let blocked: String?
+    package let bytes, time: UInt64
+}
+
+package struct Activity: Decodable, Identifiable {
+    package let id, time: Int64
+    package let kind, path, detail: String
+    package let bytes: Int64
+    package var date: Date { Date(timeIntervalSince1970: Double(time) / 1000) }
+}
+
+package struct Issue: Decodable, Hashable {
+    package let path, reason: String
+}
+
+package struct Review: Decodable, Identifiable {
+    package let token: String
+    package let paths: [String]
+    package let count: Int
+    package var id: String { token }
+}
+
+package struct Approval: Decodable {
+    package let code, fingerprint: String
+}
+
+package struct Version: Decodable, Identifiable {
+    package let id, name: String
+    package let head: Bool
+    package let size: UInt64
+    package let modified: Int64?
+}
+
+package struct Trashed: Decodable, Identifiable {
+    package let id, name: String
+    package let folder: Bool
+}
+
+package struct Status: Decodable {
+    package let phase, state, label: String
+    package let name, drive, api, provider, detail: String?
+    package let unverified, local, hasProfile: Bool
+    package let account, device, space, folder: String?
+    package let selection: Selection?
+    package let busy, paused, askBeforeDelete, realtime, online: Bool
+    package let uploadRate, downloadRate, pendingBytes: UInt64
+    package let verified, pending: Int
+    package let lastGood, used, quota: UInt64?
+    package let approval: Approval?
+    package let progress: Transfer?
+    package let issues: [Issue]
+    package let queue: [PendingChange]
+    package let review: Review?
+
+    package var lastSync: Date? { lastGood.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+    package var ready: Bool { phase == "ready" }
+    package var root: URL? { folder.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+    package var host: String? { drive.flatMap { URL(string: $0)?.host } }
+    package var headline: String {
+        guard ready else {
+            switch phase {
+            case "removed": return "Device removed"
+            case "pairing": return "Waiting for approval"
+            case "login" where hasProfile: return "Sign in again"
+            case "starting", "opening": return "Opening Drive"
+            default: return "Set up Drive"
+            }
+        }
+        switch state {
+        case "synced": return "Up to date"
+        case "syncing": return progress.map { $0.uploading ? "Uploading" : "Downloading" } ?? "Syncing changes"
+        case "checking": return "Checking for changes"
+        case "offline": return "Working offline"
+        case "paused": return "Sync paused"
+        case "blocked": return "Changes blocked"
+        case "update": return "Update required"
+        case "review": return "Review deletions"
+        default: return "Needs attention"
+        }
+    }
+    package var explanation: String? {
+        if let detail { return detail }
+        switch state {
+        case "offline": return "Your Finder files stay available. Sync resumes when Drive reconnects."
+        case "blocked": return "One or more changes couldn’t be sent. Check the queue, then try again."
+        case "update": return "Install a newer version of Drive to continue syncing."
+        case "paused": return "Finder changes stay on this Mac until you resume."
+        default: return nil
+        }
+    }
+}
+
+package struct Reply: Decodable {
+    package let url, node: String?
+    package let versions: [Version]?
+    package let items: [Trashed]?
+    package let bytes: UInt64?
+}
+
+package enum DriveError: LocalizedError {
+    case message(String)
+    case closed
+    case protocolError
+    package var errorDescription: String? {
+        switch self {
+        case .message(let text): return text
+        case .closed: return "The sync service stopped. Restart Drive to reconnect."
+        case .protocolError: return "The app and its sync service don’t match. Install the complete Drive app."
+        }
+    }
+}
