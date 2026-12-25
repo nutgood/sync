@@ -57,6 +57,14 @@ import Foundation
         try await wait(name) { fm.fileExists(atPath: saved.path) }
     }
 
+    private static func show(_ panel: FilePanel, in parent: String, app: DriveStore, named name: String) async throws {
+        app.presentation = FilePresentation(panel: panel, parent: parent)
+        try await shot(name)
+        guard app.presentation != nil, app.error == nil else { throw Failure.check }
+        app.presentation = nil
+        try await Task.sleep(for: .milliseconds(650))
+    }
+
     private static func first(_ app: DriveStore, _ f: Fixture) async throws {
         try await wait("welcome") { app.status?.phase == "server" }
         try await shot("welcome")
@@ -88,6 +96,7 @@ import Foundation
         stage = "download"
         let note = try await app.fetch(launch)
         guard try String(contentsOf: note.url, encoding: .utf8) == "Book studio" else { throw Failure.check }
+        try await show(.edit(launch), in: research.id, app: app, named: "editor")
         stage = "document"
         guard let revision = launch.version else { throw Failure.check }
         let draft = try await app.request("openText", ["node": launch.id, "version": revision])
@@ -112,7 +121,31 @@ import Foundation
             }
         }
         try await wait("mirror") { (try? item("Design/Colors.txt").local) == true }
+        let survey = try item("Survey.txt")
+        let archive = try item("Archive")
+        try await show(.move(survey, app.library.workerRevision), in: Item.root, app: app, named: "move")
+        stage = "move file"
+        _ = try await app.request("relocate", ["node": survey.id, "name": survey.name,
+                                              "parent": archive.id, "revision": app.library.workerRevision])
+        try await wait("moved") { (try? item("Archive/Survey.txt").id) == survey.id && app.status?.state == "synced" }
+        try await show(.space, in: Item.root, app: app, named: "spaces")
+        stage = "create space"
+        let result = try await app.request("createSpace", ["name": "Studio", "confidentiality": "plaintext"])
+        guard let studio = result.node else { throw Failure.check }
+        try await wait("space") { app.library.byID[studio]?.ownedSpace == true && app.status?.state == "synced" }
+        guard app.privacy(of: studio) == .plaintext, app.privacy(of: survey.id) == .e2ee,
+              let version = survey.version else { throw Failure.check }
+        stage = "copy into readable space"
+        _ = try await app.request("copyEntry", ["node": survey.id, "version": version, "parent": studio,
+                                                "name": survey.name, "confidentiality": "plaintext"])
+        try await wait("copy") {
+            (try? item("Studio/Survey.txt").parent) == studio && app.status?.state == "synced"
+        }
         try await shot("files")
+        app.trails[.files] = [studio]
+        try await shot("readable")
+        try await show(.preview(try item("Studio/Survey.txt")), in: studio, app: app, named: "preview")
+        app.trails[.files] = []
         app.area = .starred
         try await shot("starred")
         app.area = .offline

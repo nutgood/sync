@@ -112,6 +112,11 @@ async fn run(client: FixtureClient) {
     )
     .unwrap();
     let mut command = isolated("DRIVE_BIN");
+    if matches!(client, FixtureClient::Phone) {
+        // The phone starts with an encrypted home, then creates an independent
+        // readable space and copies one selected file across that boundary.
+        command.env("FSYNC_ALLOW_PLAINTEXT", "true");
+    }
     let mut server = command
         .arg("--data")
         .arg(base.join("server"))
@@ -243,12 +248,29 @@ async fn run(client: FixtureClient) {
         owner.flush().await.unwrap();
         check_document(&home).await;
         for (path, expected) in [
-            ("/Survey.txt", "Recorded on the phone"),
+            ("/Archive/Survey.txt", "Recorded on the phone"),
             ("/Design/Colors.txt", "Cobalt and sky"),
         ] {
             let file = home.node(path).await.unwrap().expect("missing iOS file");
             assert_eq!(file.read_all().await.unwrap(), expected.as_bytes());
         }
+        assert!(home.node("/Survey.txt").await.unwrap().is_none());
+        let published = owner
+            .space_with_confidentiality("Studio", fsync_client::Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        owner.flush().await.unwrap();
+        assert_eq!(
+            published
+                .node("/Survey.txt")
+                .await
+                .unwrap()
+                .expect("missing cross-space copy")
+                .read_all()
+                .await
+                .unwrap(),
+            b"Recorded on the phone"
+        );
         owner.shutdown();
         server.kill().await.unwrap();
         return;
