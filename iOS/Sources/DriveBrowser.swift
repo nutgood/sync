@@ -5,10 +5,17 @@ struct DriveBrowser: View {
     @Environment(DriveStore.self) private var drive
     @Environment(\.horizontalSizeClass) private var width
 
+    private var regular: Bool {
+        #if DRIVE_TEST && targetEnvironment(simulator)
+        if drive.simulateCompact { return false }
+        #endif
+        return width == .regular
+    }
+
     var body: some View {
         @Bindable var store = drive
         ZStack {
-            if width == .regular {
+            if regular {
                 expanded
             } else {
                 TabView(selection: $store.area) {
@@ -40,27 +47,44 @@ struct DriveBrowser: View {
             .navigationTitle("Drive")
             .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
         } detail: {
-            section(drive.area).id(drive.area)
+            section(drive.area)
         }
         .navigationSplitViewStyle(.balanced)
     }
 
-    @ViewBuilder
     private func section(_ area: Area) -> some View {
-        switch area {
-        case .files, .starred, .offline:
-            NavigationStack(path: Binding(
-                get: { drive.trails[area] ?? [] }, set: { drive.trails[area] = $0 }
-            )) {
-                FileList(area: area, parent: Item.root)
-                    .navigationDestination(for: String.self) { id in
-                        FileList(area: area, parent: id)
-                    }
+        // Keep one typed stack in the detail column. Switching between a bound
+        // folder stack and an unbound stack can trap inside NavigationSplitView.
+        NavigationStack(path: Binding(
+            get: { drive.trails[area] ?? [] }, set: { drive.trails[area] = $0 }
+        )) {
+            Group {
+                switch area {
+                case .files, .starred, .offline:
+                    FileList(area: area, parent: Item.root)
+                case .activity:
+                    ActivityView()
+                case .settings:
+                    SettingsView()
+                }
             }
-        case .activity:
-            NavigationStack { ActivityView() }
-        case .settings:
-            NavigationStack { SettingsView() }
+            .id(area)
+            .navigationDestination(for: BrowserRoute.self) { route in
+                destination(route, area: area)
+                    #if DRIVE_TEST && targetEnvironment(simulator)
+                    .onAppear { Simulation.displayedRoute = route }
+                    #endif
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func destination(_ route: BrowserRoute, area: Area) -> some View {
+        switch route {
+        case .folder(let id): FileList(area: area, parent: id)
+        case .devices: DevicesView()
+        case .trash: TrashView()
+        case .storage: StorageView(node: Item.root)
         }
     }
 }
@@ -231,7 +255,7 @@ struct FileList: View {
             Button {
                 if item.folder {
                     drive.searches[area] = ""
-                    drive.trails[area, default: []].append(item.id)
+                    drive.trails[area, default: []].append(.folder(item.id))
                 } else if item.document && item.canEditText { present(.edit(item)) }
                 else { present(.preview(item)) }
             } label: {

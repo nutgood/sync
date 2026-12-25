@@ -24,13 +24,13 @@ struct SettingsView: View {
                             } else { Text("\(fileSize(used)) used") }
                         }.font(.subheadline)
                     }
-                    NavigationLink { DevicesView() } label: { Label("Devices", systemImage: "iphone.and.arrow.forward") }
-                    NavigationLink { TrashView() } label: { Label("Trash", systemImage: "trash") }
+                    NavigationLink(value: BrowserRoute.devices) { Label("Devices", systemImage: "iphone.and.arrow.forward") }
+                    NavigationLink(value: BrowserRoute.trash) { Label("Trash", systemImage: "trash") }
                 }
                 if let mode = status.storage?.confidentiality {
                     Section("My Drive") {
                         PrivacyBox(mode: mode)
-                        NavigationLink("Storage and publication") { StorageView(node: Item.root) }
+                        NavigationLink("Storage and publication", value: BrowserRoute.storage)
                         if status.storage?.canUnlock == true {
                             Button("Unlock encrypted spaces", systemImage: "lock.open") { unlocking = true }
                         }

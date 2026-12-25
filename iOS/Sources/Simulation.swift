@@ -1,6 +1,7 @@
 #if DRIVE_TEST && targetEnvironment(simulator)
 import AVFoundation
 import Foundation
+import UIKit
 
 /// Built only by the simulator test configuration. The harness writes one
 /// disposable fixture to this app's sandbox. No credentials in launch args.
@@ -15,6 +16,7 @@ import Foundation
     private static var stage = "startup"
     static weak var player: AVPlayer?
     static var displayedText: String?
+    static var displayedRoute: BrowserRoute?
     static var mediaBytes = 0
     static var didReadTail = false
 
@@ -100,7 +102,7 @@ import Foundation
         _ = try await app.request("star", ["node": design.id, "on": true])
         _ = try await app.request("star", ["node": launch.id, "on": true])
         try await wait("favorite") { app.library.byID[launch.id]?.starred == true }
-        app.trails[.files] = [research.parent, research.id]
+        app.trails[.files] = [.folder(research.parent), .folder(research.id)]
         try await shot("nested")
         stage = "download"
         let note = try await app.fetch(launch)
@@ -151,7 +153,7 @@ import Foundation
             (try? item("Studio/Survey.txt").parent) == studio && app.status?.state == "synced"
         }
         try await shot("files")
-        app.trails[.files] = [studio]
+        app.trails[.files] = [.folder(studio)]
         try await shot("readable")
         try await show(.preview(try item("Studio/Survey.txt")), in: studio, app: app, named: "preview")
         app.trails[.files] = []
@@ -164,13 +166,34 @@ import Foundation
               app.library.starred(matching: "Launch").map(\.id) == [launch.id] else { throw Failure.check }
         try await shot("starred")
         app.area = .offline
-        app.trails[.offline] = [design.id]
+        app.trails[.offline] = [.folder(design.id)]
         try await shot("offline")
         app.area = .activity
         try await wait("history") { app.activity.contains { $0.path == "Survey.txt" && ($0.kind == "upload" || $0.kind == "uploaded") } }
         try await shot("activity")
         app.area = .settings
         try await shot("account")
+        for (route, name) in [(BrowserRoute.devices, "devices"), (.trash, "trash"), (.storage, "storage")] {
+            displayedRoute = nil
+            app.trails[.settings] = [route]
+            try await wait(name) { displayedRoute == route }
+            try await shot(name)
+            app.trails[.settings] = []
+            try await Task.sleep(for: .milliseconds(550))
+        }
+        displayedRoute = nil
+        app.area = .offline
+        try await wait("return to folder") { displayedRoute == .folder(design.id) }
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // Exercise both sides of the adaptive layout while a folder is open.
+            for compact in [true, false] {
+                displayedRoute = nil
+                app.simulateCompact = compact
+                try await wait("adaptive navigation") { displayedRoute == .folder(design.id) }
+                try await shot(compact ? "compact" : "expanded")
+            }
+        }
+        guard app.trails[.offline] == [.folder(design.id)], app.error == nil else { throw Failure.check }
     }
 
     private static func play(_ movie: Item, app: DriveStore) async throws {

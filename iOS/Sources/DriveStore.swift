@@ -21,6 +21,12 @@ enum Area: String, CaseIterable, Identifiable {
     }
 }
 
+/// Each split-view detail uses the same path type, even when it is empty.
+enum BrowserRoute: Hashable {
+    case folder(String)
+    case devices, trash, storage
+}
+
 /// One session for the whole scene. SwiftUI can replace its compact or
 /// expanded navigation without tearing down the replica or restarting work.
 @MainActor @Observable
@@ -34,7 +40,10 @@ final class DriveStore {
     private(set) var profile: Profile?
     var area: Area = .files
     var presentation: FilePresentation?
-    var trails: [Area: [String]] = [:]
+    var trails: [Area: [BrowserRoute]] = [:]
+    #if DRIVE_TEST && targetEnvironment(simulator)
+    var simulateCompact = false
+    #endif
     var searches: [Area: String] = [:]
     var error: String?
     @ObservationIgnored private var worker: Worker?
@@ -96,7 +105,10 @@ final class DriveStore {
         case .library(let next):
             library = next
             for (area, path) in trails {
-                if let i = path.firstIndex(where: { next.byID[$0]?.folder != true }) {
+                if let i = path.firstIndex(where: { route in
+                    guard case .folder(let id) = route else { return false }
+                    return next.byID[id]?.folder != true
+                }) {
                     trails[area] = Array(path.prefix(i))
                 }
             }
