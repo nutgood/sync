@@ -11,7 +11,7 @@ import { Provider } from "./oidc-provider";
 const phrase=randomUUID();
 const authButton=(page:Page)=>button(page,"Continue with Northwind");
 
-async function start(options:{public?:boolean;open?:boolean;only?:boolean;postgres?:boolean;apps?:string;operator?:string}={}) {
+async function start(options:{public?:boolean;open?:boolean;only?:boolean;database?:string;apps?:string;operator?:string}={}) {
   const drive=new Instance();
   const provider=new Provider();
   try {
@@ -23,16 +23,14 @@ async function start(options:{public?:boolean;open?:boolean;only?:boolean;postgr
       for (const id of options.apps.split(",")) provider.publicApps.add(id.trim());
     }
     if (options.operator) {
-      if (process.env.DRIVE_TEST_NATIVE_URL_FILE) drive.environment.FSYNC_DATABASE_URL_FILE=process.env.DRIVE_TEST_NATIVE_URL_FILE;
       const path=join(drive.data,"operator");
       writeFileSync(path,options.operator+"\n",{mode:0o600});
       drive.environment.FSYNC_ADMIN_TOKEN_FILE=path;
     }
     if (options.open) drive.environment.FSYNC_OIDC_REGISTRATION="open";
     if (options.only) drive.environment.FSYNC_LOCAL_LOGIN="false";
-    if (options.postgres && process.env.DRIVE_TEST_OIDC_URL_FILE) {
-      drive.environment.FSYNC_DATABASE_URL_FILE=process.env.DRIVE_TEST_OIDC_URL_FILE;
-    }
+    // A PostgreSQL database is paired with a single fixture's data volume.
+    if (options.database) drive.environment.FSYNC_DATABASE_URL_FILE=options.database;
     await drive.start();
     return {drive,provider,close:async()=>{await drive.cleanup();await provider.close();}};
   } catch(e) {await drive.cleanup();await provider.close();throw e;}
@@ -95,7 +93,7 @@ test("OIDC binds sign-in to one browser, one authorization code and a trusted id
 });
 
 test("OIDC enrollment, browser unlock, email change and new-device recovery survive restart",async({page,browser,context})=>{
-  const {drive,provider,close}=await start({postgres:true});
+  const {drive,provider,close}=await start({database:process.env.DRIVE_TEST_OIDC_URL_FILE});
   diagnose(page);
   let leaked=false;
   context.on("request",r=>{ if([r.postData()??"",r.url()].some(t=>t.includes(phrase)||t.includes(provider.secret))) leaked=true; });
@@ -494,7 +492,7 @@ test("untrusted discovery metadata is rejected without breaking local login",asy
 test("two native OIDC apps pair with Drive and appear under one user in Sync admin",async({page,browser,request})=>{
   test.skip(!process.env.DRIVE_NATIVE_BIN,"requires fsync with the oidc feature");
   const operator=randomBytes(32).toString("hex");
-  const {drive,provider,close}=await start({operator,apps:"trails-cli,books-cli"});
+  const {drive,provider,close}=await start({operator,apps:"trails-cli,books-cli",database:process.env.DRIVE_TEST_NATIVE_URL_FILE});
   const dir=mkdtempSync(join(tmpdir(),"sync-native-"));
   const admin=await browser.newPage();
   try {

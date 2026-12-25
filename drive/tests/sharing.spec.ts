@@ -69,7 +69,12 @@ test("single file sharing keeps a live document and isolates each independent li
   const reader = tab.getByRole("region",{name:"File preview"});
   await expect(heading(tab,name)).toBeVisible();
   await expect(reader).toContainText("from owner");
-  await expect(tab.getByRole("searchbox")).toHaveCount(0);
+  const find = reader.getByRole("searchbox",{name:"Find in file"});
+  await expect(tab.getByRole("searchbox")).toHaveCount(1);
+  await find.fill("owner");
+  await expect(reader.locator("mark")).toHaveText("owner");
+  await find.clear();
+  await expect(field(tab,"Search files and folders")).toHaveCount(0);
   await expect(button(tab,"Edit")).toHaveCount(0);
   await expect(button(tab,"Versions")).toHaveCount(0);
   await edit(page,name,"newest text");
