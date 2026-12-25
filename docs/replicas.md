@@ -95,7 +95,11 @@ cargo test --locked -p fsync-server --test realtime live_cluster_ -- --ignored
 cargo test --locked -p fsync-server --test http_idempotency live_cluster_ -- --ignored
 ```
 
-For the browser test, use a separate empty database, change the prefix and run the following commands. Playwright launches two independent API processes with a local test provider and routes requests between them.
+### Check Drive across two APIs
+
+Playwright starts two API processes and a local OIDC provider. It splits sign-in between replicas, moves maintenance to the surviving process, verifies a download byte for byte and checks live edits and revocation across two browsers. The admin check uses metrics specific to the selected database.
+
+Use a fresh set of [S3 test settings](object-storage.md#checks) and a unique object prefix for **each** run. Set only one of the two `DRIVE_TEST_CLUSTER_*` variables below. For PostgreSQL, use a separate empty database.
 
 ```sh
 ./drive.sh build
@@ -103,4 +107,16 @@ cd drive
 npx playwright install chromium
 DRIVE_TEST_CLUSTER_DATABASE_FILE="$FSYNC_TEST_DATABASE_URL_FILE" \
     npm test -- tests/replicas.spec.ts --workers=1
+```
+
+For [FoundationDB](foundationdb.md), start in the repository root with the 7.4.8 client installed and a disposable cluster running. Set `FSYNC_TEST_FDB_CLUSTER_FILE` to the seed file. Each run uses a random metadata prefix, a writable copy of the seed per process and separate loopback ports for live events. Dispose of the test database and bucket after the run.
+
+```sh
+./drive.sh build-web
+cargo build --locked --release -p drive --features foundationdb
+export DRIVE_BIN="$(realpath "${CARGO_TARGET_DIR:-target}/release/drive")"
+export DRIVE_TEST_CLUSTER_FDB_FILE="$(realpath "$FSYNC_TEST_FDB_CLUSTER_FILE")"
+cd drive
+npx playwright install chromium
+npm test -- tests/replicas.spec.ts --workers=1
 ```

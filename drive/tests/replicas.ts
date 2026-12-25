@@ -1,16 +1,18 @@
-// A loopback-only load balancer for the PostgreSQL and S3 integration test.
+// A loopback-only load balancer for the shared metadata and S3 integration test.
 // Both processes see exactly the same public origin. Do not record the
 // requests, authentication headers or websocket frames.
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createServer, request, type IncomingMessage } from "node:http";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { Instance } from "./fixtures";
 import { Provider } from "./oidc-provider";
-import { forwardUpgrade, loopbackPort } from "./ports";
+import { forwardUpgrade, loopbackPorts } from "./ports";
 
-export const clusterDatabase = process.env.DRIVE_TEST_CLUSTER_DATABASE_FILE;
+const postgres = process.env.DRIVE_TEST_CLUSTER_DATABASE_FILE;
+const foundation = process.env.DRIVE_TEST_CLUSTER_FDB_FILE;
+export const clusterBackend = foundation ? "FoundationDB" : postgres ? "PostgreSQL" : undefined;
 
 export class Replicas {
   origin = "";
@@ -58,14 +60,15 @@ export class Replicas {
   });
 
   async start() {
-    if (!clusterDatabase) throw new Error("Provide a fresh disposable cluster database");
+    if (!clusterBackend || (postgres && foundation)) throw new Error("Provide exactly one disposable cluster database");
     const config: NodeJS.ProcessEnv = {
       FSYNC_CLUSTER: "true",
-      FSYNC_DATABASE_URL_FILE: clusterDatabase,
       FSYNC_OIDC_REGISTRATION: "open",
       FSYNC_ADMIN_OIDC_USE_DRIVE: "true",
       FSYNC_ADMIN_OIDC_GROUPS: '["operators"]',
     };
+    if (foundation) config.FSYNC_FDB_PREFIX = randomBytes(8).toString("hex");
+    else config.FSYNC_DATABASE_URL_FILE = postgres;
     for (const [key, value] of Object.entries(process.env)) {
       if (key.startsWith("FSYNC_TEST_S3_")) config[key.replace("FSYNC_TEST_", "FSYNC_")] = value;
     }
@@ -85,6 +88,7 @@ export class Replicas {
     const address = this.proxy.address();
     if (!address || typeof address === "string") throw new Error("Missing load balancer address");
     this.origin = "http://127.0.0.1:" + address.port;
+    const ports = await loopbackPorts(foundation ? 4 : 2);
     for (let i = 0; i < 2; i++) {
       const node = new Instance(["--no-setup"], { ...config, DRIVE_PUBLIC_URL: this.origin, FSYNC_REPLICA_NAME: "api-0" + (i+1) });
       this.nodes.push(node);
@@ -92,7 +96,14 @@ export class Replicas {
       const secret = join(node.data, "operator");
       writeFileSync(secret, this.key, { mode: 0o600 });
       node.environment.FSYNC_ADMIN_TOKEN_FILE = secret;
-      this.ports[i] = Number(await loopbackPort());
+      if (foundation) {
+        // Both clients learn the same coordinators but rewrite their own copies.
+        const file = join(node.data, "fdb.cluster");
+        writeFileSync(file, readFileSync(foundation), { mode: 0o600 });
+        node.environment.FSYNC_FDB_CLUSTER_FILE = file;
+        node.environment.FSYNC_FDB_LIVE_ADDR = "127.0.0.1:" + ports[i + 2];
+      }
+      this.ports[i] = Number(ports[i]);
       await this.resume(i);
     }
   }

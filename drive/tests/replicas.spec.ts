@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { test, expect, finishSetup } from "./fixtures";
 import { add, approvePair, button, bytes, heading, newFolder, open, screenshot, sync } from "./actions";
-import { clusterDatabase, Replicas } from "./replicas";
+import { clusterBackend, Replicas } from "./replicas";
 
 const auth = (token: string) => ({ Authorization: "Bearer " + token });
 
-test("two PostgreSQL and S3 API replicas share sign-in and survive a backend change", async ({ browser, page, request }) => {
-  test.skip(!clusterDatabase, "Set DRIVE_TEST_CLUSTER_DATABASE_FILE and FSYNC_TEST_S3_* for a fresh deployment");
+test("Drive keeps sign-in, file access and live updates across an API handoff", async ({ browser, page, request }) => {
+  test.skip(!clusterBackend, "Set DRIVE_TEST_CLUSTER_DATABASE_FILE or DRIVE_TEST_CLUSTER_FDB_FILE and FSYNC_TEST_S3_*");
   test.setTimeout(240_000);
   const replicas = new Replicas();
   try {
@@ -84,6 +84,7 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
         const result = await summary(session);
         expect(result.status()).toBe(200);
         const { host } = await result.json();
+        expect(host.backend).toBe(clusterBackend);
         expect(host.cluster).toBe(true);
         return host.workerLeader as boolean;
       };
@@ -184,7 +185,14 @@ test("two PostgreSQL and S3 API replicas share sign-in and survive a backend cha
             for (const name of ["api-01","api-02"]) await expect(region).toContainText(name);
             await expect(region.getByText("API + workers", {exact:true})).toHaveCount(1);
             await region.locator("summary").first().click();
-            await expect(region.getByText("Mean checkout").first()).toBeVisible();
+            await expect(region.getByText("Mean attempt").first()).toBeVisible();
+            if (clusterBackend === "FoundationDB") {
+              await expect(panel.getByText("Read version", {exact:true})).toBeVisible();
+              await expect(region.getByText("Interrupted", {exact:true}).first()).toBeVisible();
+              await expect(region.getByText("Connection pool")).toHaveCount(0);
+            } else {
+              await expect(region.getByText("Mean checkout").first()).toBeVisible();
+            }
             await expect(region.getByText("Upload capacity").first()).toBeVisible();
             await expect(region.getByText("0 B / 2 GiB").first()).toBeVisible();
             await screenshot(panel,"admin-replicas");
