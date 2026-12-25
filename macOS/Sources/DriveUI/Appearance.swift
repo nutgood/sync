@@ -88,10 +88,10 @@ extension Status {
     var color: Color {
         guard ready else { return .accentColor }
         switch state {
-        case "synced": return .green
-        case "syncing", "checking": return .accentColor
+        case "synced": return Color(nsColor: .systemGreen)
+        case "syncing", "checking": return Color(nsColor: .controlAccentColor)
         case "paused", "offline": return Color(nsColor: .secondaryLabelColor)
-        default: return .orange
+        default: return Color(nsColor: .systemOrange)
         }
     }
 }
@@ -149,8 +149,11 @@ struct StatusLabel: View {
     let status: Status
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: status.symbol).symbolRenderingMode(.monochrome)
-                .frame(width: 16).foregroundStyle(status.color)
+            // A sidebar inset can override the tint of a template image.
+            // Use the symbol as a mask to preserve the system status color.
+            status.color.frame(width: 17, height: 17)
+                .mask { Image(systemName: status.symbol).symbolRenderingMode(.monochrome) }
+                .accessibilityHidden(true)
             Text(status.headline).fontWeight(.medium).lineLimit(1).foregroundStyle(Color(nsColor: .labelColor))
         }
         .accessibilityElement(children: .combine)
