@@ -4,7 +4,7 @@
 //! tamper hook that rewrites responses (the "malicious server" of the tests).
 
 use core::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -172,6 +172,9 @@ pub(crate) struct State {
     session_ms: u64,
     realtime: bool,
     rt_connects: u32,
+    pub(crate) reject_subscriptions: VecDeque<Problem>,
+    /// Clock, HTTP request count, requested positions.
+    pub(crate) subscriptions: Vec<(u64, usize, Vec<fsync_proto::realtime::SubscribeSpace>)>,
     upgrade_blocked: bool,
     /// Entries per `GET .../keyring` and `GET .../chain` response (server: 10,000).
     pub(crate) page_max: usize,
@@ -1866,6 +1869,20 @@ impl crate::host::RealtimeConnection for FakeRt {
                 }
             }
             Frame::Subscribe(sub) => {
+                let reject = {
+                    let mut srv = self.server.state.borrow_mut();
+                    let requests = srv.log.len();
+                    srv.subscriptions.push((
+                        self.server.clock.now.get(),
+                        requests,
+                        sub.spaces.clone(),
+                    ));
+                    srv.reject_subscriptions.pop_front()
+                };
+                if let Some(problem) = reject {
+                    self.push(m.id, Frame::Reject(problem));
+                    return Ok(());
+                }
                 for x in &sub.spaces {
                     self.st
                         .borrow_mut()

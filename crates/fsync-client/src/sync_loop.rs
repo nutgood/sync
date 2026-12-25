@@ -1,6 +1,8 @@
 //! The background loop (client.md C-15): followed spaces, HTTP catch-up, realtime and
 //! long-poll modes, notifications and periodic work.
 
+mod subscriptions;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -9,7 +11,7 @@ use fsync_proto::api::SpaceSummary;
 use fsync_proto::codec::{Encode, split_seq};
 use fsync_proto::ids::{Head, SpaceId};
 use fsync_proto::log::split_log_record;
-use fsync_proto::realtime::{Frame, Message, Subscribe, SubscribeSpace};
+use fsync_proto::realtime::{Frame, Message};
 use futures::StreamExt;
 use futures::future::{Either, LocalBoxFuture, select};
 use futures::stream::FuturesUnordered;
@@ -834,31 +836,6 @@ async fn session(
     r
 }
 
-async fn subscribe(
-    rt: &RtConn,
-    cells: &[Rc<SpaceCell>],
-) -> Result<BTreeMap<u64, Vec<SpaceId>>, Error> {
-    let mut pending = BTreeMap::new();
-    for chunk in cells.chunks(SUBSCRIBE_PER_MESSAGE) {
-        let spaces: Vec<SubscribeSpace> = chunk
-            .iter()
-            .map(|c| {
-                let r = c.rec.borrow();
-                SubscribeSpace {
-                    space_id: c.id,
-                    seq: r.seq,
-                    keyring_n: r.keyring_n.max(0) as u32,
-                }
-            })
-            .collect();
-        let id = rt.next_id();
-        pending.insert(id, chunk.iter().map(|c| c.id).collect());
-        rt.send(&Message::new(id, Frame::Subscribe(Subscribe { spaces })))
-            .await?;
-    }
-    Ok(pending)
-}
-
 /// A re-HELLO in progress on an open connection (C-7.4): its frames arrive through the
 /// loop's single receive path, so pushes keep being handled while it runs.
 struct Rehello {
@@ -889,7 +866,8 @@ async fn realtime_body(
         (v, rest)
     };
     let mut subscribed_ids: BTreeSet<SpaceId> = subscribed.iter().map(|c| c.id).collect();
-    let mut pending_subs = subscribe(rt, &subscribed).await?;
+    let mut pending_subs = subscriptions::Subscriptions::default();
+    pending_subs.add(rt, &subscribed).await?;
     let mut polls: FuturesUnordered<PollFuture<'_>> = FuturesUnordered::new();
     for c in &polled {
         polls.push(poll_one(inner, c.clone(), 0));
@@ -944,6 +922,15 @@ async fn realtime_body(
             .min(last_refresh + SPACE_LIST_REFRESH_MS)
             .min(session_due.max(now));
         if let Some(t) = retry_at {
+            deadline = deadline.min(t);
+        }
+        if let Some(t) = pending_subs.deadline() {
+            if t <= now {
+                pending_subs
+                    .retry_due(inner, rt, &mut subscribed_ids, now)
+                    .await?;
+                continue;
+            }
             deadline = deadline.min(t);
         }
         if let Some(t) = inner.live.deadline() {
@@ -1078,7 +1065,7 @@ async fn realtime_body(
                                     .collect();
                                 if !new.is_empty() {
                                     subscribed_ids.extend(new.iter().map(|c| c.id));
-                                    pending_subs.extend(subscribe(rt, &new).await?);
+                                    pending_subs.add(rt, &new).await?;
                                 }
                             }
                         }
@@ -1092,12 +1079,12 @@ async fn realtime_body(
                             }
                         }
                         Frame::Ack(_) => {
-                            if let Some(spaces) = pending_subs.remove(&m.id) {
+                            if let Some(spaces) = pending_subs.ack(m.id) {
                                 inner.live.subscribed(spaces);
                             }
                         }
                         Frame::Reject(p) => {
-                            if let Some(spaces) = pending_subs.remove(&m.id) {
+                            if let Some(spaces) = pending_subs.reject(m.id, &p, inner.now_ms()) {
                                 // C-15.2: catch the rejected message's spaces up over HTTP, drop
                                 // the one named by the problem, resubscribe the rest.
                                 let mut again = Vec::new();
@@ -1112,7 +1099,7 @@ async fn realtime_body(
                                     }
                                 }
                                 if !again.is_empty() {
-                                    pending_subs.extend(subscribe(rt, &again).await?);
+                                    pending_subs.add(rt, &again).await?;
                                 }
                             }
                         }
@@ -1132,7 +1119,7 @@ async fn realtime_body(
                         .collect();
                     if !new.is_empty() {
                         subscribed_ids.extend(new.iter().map(|c| c.id));
-                        pending_subs.extend(subscribe(rt, &new).await?);
+                        pending_subs.add(rt, &new).await?;
                     }
                 }
                 Tick::Wake(Some(Wake::Outbox(_))) => want_flush = true,
@@ -1538,6 +1525,50 @@ mod flush_tests {
     use super::*;
     use crate::objects::tests::setup;
     use pollster::block_on;
+
+    #[test]
+    fn busy_subscription_backs_off_without_polling_each_space() {
+        use fsync_proto::Problem;
+        let (srv, sync, _) = setup("busy@drive.invalid");
+        block_on(sync.create_space("second")).unwrap();
+        block_on(sync.flush()).unwrap();
+        srv.enable_realtime();
+        let mut limited = Problem::new(ErrorCode::RateLimited, "wait");
+        limited.retry_after = Some(7);
+        srv.state.borrow_mut().reject_subscriptions.extend([
+            Problem::new(ErrorCode::Unavailable, "busy"),
+            Problem::new(ErrorCode::Internal, "retry"),
+            limited,
+        ]);
+        block_on(async {
+            let Connected { rt, mut expires_ms } = connect(&sync.inner).await.unwrap().unwrap();
+            let (_tx, mut rx) = futures::channel::mpsc::unbounded();
+            let mut backoff = Backoff::new();
+            let mut task = Box::pin(realtime_body(
+                &sync.inner,
+                &rt,
+                &mut rx,
+                &mut backoff,
+                &mut expires_ms,
+            ));
+            for _ in 0..100 {
+                assert!(futures::poll!(&mut task).is_pending());
+                if srv.state.borrow().subscriptions.len() >= 4 {
+                    break;
+                }
+            }
+            let state = srv.state.borrow();
+            let attempts = &state.subscriptions;
+            assert_eq!(attempts.len(), 4);
+            assert_eq!(attempts[0].2.len(), 2);
+            for (window, delay) in attempts.windows(2).zip([250..500, 500..1000, 7000..7001]) {
+                assert!(delay.contains(&(window[1].0 - window[0].0)), "{window:?}");
+                assert_eq!(window[0].1, window[1].1, "unexpected HTTP traffic");
+                assert_eq!(window[0].2, window[1].2);
+            }
+            assert_eq!(srv.rt_connects(), 1);
+        });
+    }
 
     #[test]
     fn failed_upgrade_retries_early_then_backs_off_independently_of_http() {

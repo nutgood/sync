@@ -2429,8 +2429,12 @@ readable until the host deletes it.
    (server.md S-11.4 rejects a larger message all-or-nothing). At most 10,000 spaces are
    subscribed per connection (S-11.4); spaces beyond that (in ascending `space_id` order)
    are long-polled as in C-15.4 while realtime serves the rest. A `REJECT` of one
-   SUBSCRIBE affects only its own spaces: the client catches them up over HTTP, drops any
-   space named by the problem's `space_id` from that message, and resubscribes the rest.
+   SUBSCRIBE affects only its own spaces. On `unavailable`, `rate_limited` or `internal`,
+   retry that message from the latest verified positions on the same connection. Keep a
+   separate C-17.2 backoff per message and wait at least `retry_after` seconds when present.
+   Other subscriptions and the outbox continue. For other rejections, catch the spaces up
+   over HTTP, drop any space named by the problem's `space_id` from that message and
+   resubscribe the rest.
 3. Messages:
    - `KEYRING {space_id, entries}`: verify (C-8.2), commit.
    - `BATCHES {space_id, records}`: verify (C-9.2), commit, emit `SpaceUpdated`.
