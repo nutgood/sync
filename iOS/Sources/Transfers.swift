@@ -19,6 +19,21 @@ final class PreparedFile: Sendable {
 
     deinit { try? FileManager.default.removeItem(at: folder) }
 
+    /// Avoid spinning up a Quick Look service for short notes and tables.
+    /// Stay bounded even if the downloaded size differs from the listing.
+    func textPreview() -> String? {
+        let limit = 512 * 1024
+        let extensions = ["txt", "csv", "tsv", "md", "markdown", "log", "json", "yaml", "toml"]
+        guard extensions.contains(url.pathExtension.lowercased()),
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        do {
+            let bytes = try handle.read(upToCount: limit + 1) ?? Data()
+            guard bytes.count <= limit, !bytes.contains(0) else { return nil }
+            return String(data: bytes, encoding: .utf8)
+        } catch { return nil }
+    }
+
     static func importCopy(_ source: URL) throws -> PreparedFile {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }

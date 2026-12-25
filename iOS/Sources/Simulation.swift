@@ -14,6 +14,7 @@ import Foundation
     private static let fm = FileManager.default
     private static var stage = "startup"
     static weak var player: AVPlayer?
+    static var displayedText: String?
     static var mediaBytes = 0
     static var didReadTail = false
 
@@ -64,6 +65,9 @@ import Foundation
 
     private static func show(_ panel: FilePanel, in parent: String, app: DriveStore, named name: String) async throws {
         app.presentation = FilePresentation(panel: panel, parent: parent)
+        if name == "preview" {
+            try await wait("render text") { displayedText == "Recorded on the phone" }
+        }
         try await shot(name)
         guard app.presentation != nil, app.error == nil else { throw Failure.check }
         app.presentation = nil

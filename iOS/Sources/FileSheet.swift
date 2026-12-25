@@ -136,13 +136,29 @@ struct DownloadPreview: View {
     @Environment(DriveStore.self) private var drive
     @Environment(\.dismiss) private var dismiss
     @State private var copy: PreparedFile?
+    @State private var preview: String?
     @State private var failure: String?
     @State private var attempt = 0
 
     var body: some View {
         Group {
             if let copy {
-                if QLPreviewController.canPreview(copy.url as NSURL) {
+                if let preview {
+                    if preview.isEmpty {
+                        ContentUnavailableView("Empty file", systemImage: "doc")
+                    } else {
+                        ScrollView {
+                            Text(verbatim: preview)
+                                .textSelection(.enabled)
+                                .font(item.document ? .body : .body.monospaced())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding()
+                                #if DRIVE_TEST && targetEnvironment(simulator)
+                                .onAppear { Simulation.displayedText = preview }
+                                #endif
+                        }
+                    }
+                } else if QLPreviewController.canPreview(copy.url as NSURL) {
                     QuickLookFile(file: copy)
                 } else {
                     ContentUnavailableView("No preview available", systemImage: "doc",
@@ -179,8 +195,13 @@ struct DownloadPreview: View {
         }
         .task(id: attempt) {
             failure = nil
-            do { copy = try await drive.fetch(item, version: version) }
-            catch is CancellationError { dismiss() }
+            do {
+                let file = try await drive.fetch(item, version: version)
+                let text = await Task.detached(priority: .userInitiated) { file.textPreview() }.value
+                try Task.checkCancellation()
+                preview = text
+                copy = file
+            } catch is CancellationError { dismiss() }
             catch { failure = error.localizedDescription }
         }
     }

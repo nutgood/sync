@@ -7,9 +7,10 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 export JOBS="${JOBS:-6}"
 export DRIVE_IOS_TARGET_DIR="${DRIVE_IOS_TARGET_DIR:-$PWD/target/drive-ios}"
 case "${1:-both}" in
+    all) phones=(iphone duo tablet) ;;
     both) phones=(iphone duo) ;;
-    duo|iphone) phones=("$1") ;;
-    *) echo "Usage: $0 [both|iphone|duo]" >&2; exit 1 ;;
+    duo|iphone|tablet) phones=("$1") ;;
+    *) echo "Usage: $0 [all|both|iphone|duo|tablet]" >&2; exit 1 ;;
 esac
 (
     if [[ -n ${DRIVE_IOS_RUSTUP_HOME:-} ]]; then
@@ -26,12 +27,23 @@ mkdir -p "$DRIVE_IOS_SCREENSHOTS"
 for phone in "${phones[@]}"; do
     (
         case "$phone" in
+            tablet)
+                # Check the regular-width UI even on a headless Mac where
+                # simctl does not expose a change of iPhone Duo posture.
+                device=$(xcrun simctl list devicetypes | awk '
+                    /^iPad mini .*A17 Pro/ && !found {
+                        sub(/^.*\.SimDeviceType\./, ""); sub(/\)$/, ""); print; found=1
+                    }')
+                [[ $device =~ ^iPad-mini-[A-Za-z0-9.-]+$ ]] || exit 1
+                runtime=iOS-27-2
+                ;;
             duo) device=iPhone-Duo; runtime=iOS-27-2-iPhone19-4 ;;
             iphone) device=iPhone-17-Pro; runtime=iOS-27-2 ;;
         esac
         udid=$(xcrun simctl create "Drive test $(uuidgen)" \
             "com.apple.CoreSimulator.SimDeviceType.$device" "com.apple.CoreSimulator.SimRuntime.$runtime")
         [[ $udid =~ ^[A-Fa-f0-9-]{36}$ ]] || exit 1
+        # shellcheck disable=SC2329 # called by the subshell EXIT trap
         cleanup() {
             xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
             xcrun simctl delete "$udid"

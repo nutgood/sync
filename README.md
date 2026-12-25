@@ -4,6 +4,8 @@
 
 **Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. End-to-end encryption is the default. The [space storage guide](docs/space-storage.md) covers the optional server-readable profile and its compatibility checks.
 
+**[Drive for iOS](iOS/README.md)** is a SwiftUI preview for iOS 27. Open shared folders, edit collaborative text, keep chosen files offline and seek through online video.
+
 **[Drive for Mac](macOS/README.md)** is a native SwiftUI client for the same account. Browse files online, sync selected folders with Finder, work offline and review transfers from the menu bar. Requires macOS 27 or later.
 
 [Start Drive](#start-the-demo) · [Build your own client](#build-your-own-client) · [Self-host with PostgreSQL 19](#start-with-docker-and-postgresql-19) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
