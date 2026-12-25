@@ -114,7 +114,12 @@ package struct Approval: Decodable {
 package struct ConnectedDevice: Decodable, Identifiable {
     package let id, label, clientId: String
     package let current: Bool
-    package var title: String { label.isEmpty ? clientId : label }
+    package var title: String { label.isEmpty ? (clientId.isEmpty ? "Device" : clientId) : label }
+    package var subtitle: String {
+        let shortID = String(id.prefix(12))
+        if current || clientId.isEmpty || clientId == "drive-web" || label.isEmpty { return shortID }
+        return clientId + " · " + shortID
+    }
 }
 
 package struct PairingRequest: Codable, Identifiable, Hashable {

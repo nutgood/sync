@@ -123,7 +123,7 @@ package final class DriveModel: ObservableObject {
         }
     }
 
-    func connect(executable: URL, directory: URL, key: Data) async throws {
+    func connect(executable: URL, directory: URL, key: Data, computerName: String? = nil) async throws {
         let service = try Worker(executable: executable, directory: directory)
         worker = service
         service.receive = { [weak self] in self?.receive($0) }
@@ -134,7 +134,7 @@ package final class DriveModel: ObservableObject {
             self.worker = nil
             self.offlineError = error.localizedDescription
         }
-        let label = String((Host.current().localizedName ?? "Mac").prefix(24))
+        let label = String((computerName ?? Host.current().localizedName ?? "Mac").prefix(24))
         try await service.call("unlock", ["key": key.hexadecimal, "label": "Drive for Mac · " + label])
     }
 

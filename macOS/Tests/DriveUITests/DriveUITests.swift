@@ -73,9 +73,16 @@ final class DriveUITests: XCTestCase {
                          name: "dark", width: 1020, height: 648, appearance: .darkAqua)
     }
 
+    func testWindowSizes() async throws {
+        _ = NSApplication.shared
+        try await render(MainWindow().environmentObject(try example()), name: "compact", width: 780, height: 550)
+        try await render(MainWindow().environmentObject(try example()), name: "wide", width: 1280, height: 760)
+    }
+
     func testMenu() async throws {
         _ = NSApplication.shared
         try await render(DriveMenu().environmentObject(try example()), name: "menu", width: 356, height: 469)
+        try await render(DriveMenu().environmentObject(try example()), name: "menu-dark", width: 356, height: 469, appearance: .darkAqua)
     }
 
     func testConnectionForm() async throws {
@@ -112,6 +119,8 @@ final class DriveUITests: XCTestCase {
         XCTAssertFalse(try decode(another, as: PairingRequest.self).drive)
         try await render(RequestRow(request: request) { _ in }.padding(20),
                          name: "pair", width: 518, height: 260)
+        try await render(RequestRow(request: request) { _ in }.padding(20),
+                         name: "pair-dark", width: 518, height: 260, appearance: .darkAqua)
     }
 
     func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat,

@@ -47,7 +47,7 @@ extension DriveUITests {
             }
         }
         do {
-            try await model.connect(executable: child, directory: directory, key: key)
+            try await model.connect(executable: child, directory: directory, key: key, computerName: "Studio")
             try await send("inspect", ["drive": account.drive])
             try await send("password", ["username": account.user, "password": account.password])
             XCTAssertEqual(model.status?.phase, "device")
@@ -70,6 +70,7 @@ extension DriveUITests {
             XCTAssertTrue(connected.requests.isEmpty)
             model.go(.devices)
             try await render(MainWindow().environmentObject(model), name: "devices", width: 1020, height: 648)
+            try await render(MainWindow().environmentObject(model), name: "devices-dark", width: 830, height: 600, appearance: .darkAqua)
             model.go(.drive)
             for event in [NSWorkspace.didWakeNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didMountNotification] {
                 let lastCheck = try XCTUnwrap(model.status?.lastGood)
@@ -115,7 +116,7 @@ extension DriveUITests {
             // While paused it must repopulate the list from the disk cache.
             model = DriveModel(workspace: workspace)
             XCTAssertTrue(model.library.items.isEmpty)
-            try await model.connect(executable: child, directory: directory, key: key)
+            try await model.connect(executable: child, directory: directory, key: key, computerName: "Studio")
             XCTAssertEqual(model.status?.paused, true)
             try await waitFor("cached directory while paused") {
                 model.library.byID[star.id]?.version == star.version && model.library.roots.count == 8
@@ -181,6 +182,7 @@ extension DriveUITests {
             XCTAssertTrue(trash?.items?.contains { $0.id == itinerary.id } == true)
             model.go(.trash)
             try await render(MainWindow().environmentObject(model), name: "trash", width: 1020, height: 648)
+            try await render(MainWindow().environmentObject(model), name: "trash-dark", width: 830, height: 600, appearance: .darkAqua)
             model.go(.drive)
             let snapshot = try XCTUnwrap(trash?.snapshot)
             let preview = await model.run("previewTrash", ["snapshot": snapshot, "node": itinerary.id])

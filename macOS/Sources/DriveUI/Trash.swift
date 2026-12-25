@@ -71,7 +71,7 @@ struct TrashView: View {
                 Button("Reload") { Task { await reload() } }.disabled(loading || model.blocked)
                 Button("Empty Trash…", role: .destructive) { review(nil) }
                     .disabled(items?.isEmpty != false || cannotDelete)
-            }.padding(20)
+            }.padding(.horizontal, 20).padding(.vertical, 14)
             Text(model.status?.online == true && model.status?.paused == false
                  ? "Restore items to My Drive or permanently delete them from all devices."
                  : "Reconnect and resume sync to delete items permanently.")

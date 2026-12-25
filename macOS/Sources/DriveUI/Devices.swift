@@ -8,7 +8,7 @@ struct RequestRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(request.deviceLabel ?? request.clientId, systemImage: "rectangle.connected.to.line.below")
+            Label(request.deviceLabel ?? request.clientId, systemImage: "laptopcomputer.and.iphone")
                 .font(.headline).lineLimit(2)
             if request.drive {
                 Text("Only approve a device you’re setting up. It will get your primary key, including access to your files and device settings.")
@@ -91,7 +91,7 @@ struct DevicesView: View {
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
                 Button("Reload") { Task { await reload() } }.disabled(busy)
-            }.padding(20)
+            }.padding(.horizontal, 20).padding(.vertical, 14)
             if inactive {
                 ContentUnavailableView("Connect to manage devices", systemImage: "wifi.slash",
                                        description: Text("Resume sync and check your connection."))
@@ -106,7 +106,8 @@ struct DevicesView: View {
                     }
                     Section("Pairing requests") {
                         if devices.requests.isEmpty {
-                            Text("Choose Pair with another device when signing in on your other device.").foregroundStyle(.secondary)
+                            Text("Choose Pair with another device when signing in on your other device.")
+                                .foregroundStyle(.secondary).padding(.vertical, 8)
                         }
                         // Reset the comparison checkbox if any request detail changes.
                         ForEach(devices.requests, id: \.self) { request in
@@ -123,7 +124,7 @@ struct DevicesView: View {
                                     .font(.title2).foregroundStyle(.secondary).frame(width: 32)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(device.title).lineLimit(1).truncationMode(.middle)
-                                    Text(device.clientId + " · " + device.id.prefix(12)).font(.caption)
+                                    Text(device.subtitle).font(.caption)
                                         .foregroundStyle(.secondary).textSelection(.enabled)
                                 }
                                 Spacer()
