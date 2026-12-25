@@ -280,6 +280,50 @@ even after a move. The original default store can be a source. Destinations
 must be named pools. For an account migrating from an unconfigured server,
 first add an empty pool without assigning any defaults.
 
+## Backing up and restoring named pools
+
+Back up the deployment as one recovery point. The single-volume Compose
+and Helm helpers do not include additional pools, buckets or import roots.
+
+1. Pause client writes, storage moves and external writers. Wait until each
+   native space shows a completed publication at its current revision. Stop
+   **all** API replicas between scans. Keep outside applications stopped.
+2. Save the metadata database, the original object store, every registered
+   pool and every imported tree, including hidden files and volume markers.
+   Include old generations retained during moves. Save configuration, keys
+   and credentials separately. Protect plaintext backups accordingly.
+3. Restore into an isolated deployment at the same configured paths and
+   prefixes. Preserve permissions and the original pool markers. Restore
+   the data directory, including its lock file. Keep all writers stopped.
+4. With the same server configuration, check each published native space
+   individually. Use its stable ID from **Sync admin → Users**.
+
+   ```sh
+   drive --data /data verify-native-restore --space "$space"
+   ```
+
+   Review the pool, revision, file and folder counts and byte total. The
+   check reads every published file, compares the full tree with the
+   database inventory and checks for changes during the scan. Allow time
+   and temporary space for the largest file. A missing or extra entry, a
+   changed digest, a pending publication or a mismatched configuration
+   fails the check. Recover a matching pair before resuming service.
+5. A filesystem restore can assign a new identity to the directory. Only
+   if the review reports `rebind_required` and matches the expected backup,
+   approve that exact review with its fingerprint. This repeats the check
+   and updates the space's directory identity. It cannot replace a pool
+   marker, authorize a different import or accept a changed tree.
+
+   ```sh
+   drive --data /data verify-native-restore --space "$space" --confirm "$fingerprint"
+   ```
+
+6. Test a cold client against the isolated restore. Check current files,
+   older revisions, Trash and at least one new publication in each layout.
+   The offline check covers the published projection. A successful review
+   alone does not establish the integrity of retained history, private
+   chunks or client recovery keys. Reopen access only after verifying them.
+
 ## Application API
 
 Call `sync.space_policy()?` before presenting the choice. A host that implements

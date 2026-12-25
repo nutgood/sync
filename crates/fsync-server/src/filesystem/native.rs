@@ -93,6 +93,14 @@ struct Intent {
     replacement: Option<Digest>,
 }
 
+/// A restore check must not initialize a missing directory or replay a
+/// publication journal against a different directory.
+enum Open<'a> {
+    First,
+    Attached(&'a str),
+    VerifyRestore,
+}
+
 pub(crate) struct Files {
     pub scratch: tempfile::TempDir,
     disk: Disk,
@@ -112,30 +120,63 @@ impl Files {
         source: Option<&str>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
+        Self::open_mode(
+            disk,
+            space,
+            known.map_or(Open::First, Open::Attached),
+            source,
+            scratch,
+        )
+    }
+
+    pub(crate) fn verify_restore(
+        disk: Disk,
+        space: [u8; 16],
+        source: Option<&str>,
+        scratch: tempfile::TempDir,
+    ) -> Checked<Self> {
+        Self::open_mode(disk, space, Open::VerifyRestore, source, scratch)
+    }
+
+    fn open_mode(
+        disk: Disk,
+        space: [u8; 16],
+        mode: Open<'_>,
+        source: Option<&str>,
+        scratch: tempfile::TempDir,
+    ) -> Checked<Self> {
+        let initialize = matches!(mode, Open::First);
         let dir = disk
-            .native_root(&space, known.is_none())
+            .native_root(&space, initialize)
             .map_err(|_| Failure::Identity)?;
         let guard: File = fs::openat(
             &dir,
             "publisher.lock",
-            OFlags::RDWR | OFlags::CLOEXEC | OFlags::CREATE | OFlags::NOFOLLOW,
+            OFlags::RDWR
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | if initialize {
+                    OFlags::CREATE
+                } else {
+                    OFlags::empty()
+                },
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(|_| Failure::Unavailable)?
         .into();
         guard.try_lock().map_err(|_| Failure::Lease)?;
         let source = source.map(PathBuf::from);
-        let root = public_root(&dir, source.as_deref(), known.is_none())?;
-        let work = subdir(&dir, "publication", known.is_none())?;
+        let root = public_root(&dir, source.as_deref(), initialize)?;
+        let work = subdir(&dir, "publication", initialize)?;
         let identity = Stamp::require(&root)?.identity;
-        if known.is_some_and(|s| s != identity) {
+        if matches!(mode, Open::Attached(s) if s != identity) {
             return Err(Failure::Identity);
         }
         // Only reviewed imports may start with existing files. Never
         // replay an intent from an earlier placement into another tree.
-        if known.is_none()
+        if !matches!(mode, Open::Attached(_))
             && (paths::list(&work)? != (Vec::new(), 0)
-                || source.is_none() && paths::list(&root)? != (Vec::new(), 0))
+                || initialize && source.is_none() && paths::list(&root)? != (Vec::new(), 0))
         {
             return Err(Failure::Identity);
         }
@@ -149,7 +190,7 @@ impl Files {
             _guard: guard,
             identity,
         };
-        if known.is_some() {
+        if matches!(mode, Open::Attached(_)) {
             files.recover()?;
         }
         Ok(files)

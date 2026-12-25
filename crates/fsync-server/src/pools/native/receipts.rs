@@ -20,7 +20,7 @@ pub(super) struct Receipt {
     pub missing: bool,
 }
 
-fn key(space: &Space, path: &str) -> Vec<u8> {
+pub(super) fn key(space: &Space, path: &str) -> Vec<u8> {
     [RECEIPT, space, blake3::hash(path.as_bytes()).as_bytes()].concat()
 }
 

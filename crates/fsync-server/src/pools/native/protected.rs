@@ -177,7 +177,7 @@ pub(crate) async fn accept(
     Ok(accepted)
 }
 
-fn head(tx: &mut dyn ReadTx, space: &Space) -> Checked<Option<u64>> {
+pub(super) fn head(tx: &mut dyn ReadTx, space: &Space) -> Checked<Option<u64>> {
     let Some(index) = get::<Index>(tx, INDEX, space)?.filter(|v| v.complete) else {
         return Ok(None);
     };
@@ -185,6 +185,24 @@ fn head(tx: &mut dyn ReadTx, space: &Space) -> Checked<Option<u64>> {
         .get(tx, &t::space_head::key(space))?
         .ok_or(Failure::Identity)?;
     Ok((index.seq == current.seq && index.head.0 == current.head).then_some(index.seq))
+}
+
+/// Check that this is a completed publication for the restored head.
+pub(super) fn issued(
+    space: &Space,
+    seq: u64,
+    row: &[u8],
+    value: &[u8],
+) -> Result<(String, Digest), StoreError> {
+    let item: Item = decode_row(Table::Host, value)?;
+    let issued = item
+        .issued
+        .filter(|p| p.version == item.version && !p.external.folder)
+        .ok_or_else(|| invalid("missing protected file receipt"))?;
+    if item.seq != seq || row != [ITEM, &key(space, &item.tag)].concat() {
+        return Err(invalid("stale protected file receipt"));
+    }
+    Ok((format!("{}.fsync", item.tag), issued.digest))
 }
 
 /// Build one portable container from immutable, verified generations.

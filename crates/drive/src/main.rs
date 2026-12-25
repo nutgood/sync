@@ -91,6 +91,15 @@ enum Command {
     Invite,
     /// Copy local metadata into an empty PostgreSQL database while Drive is stopped.
     MigratePostgres,
+    /// Compare a restored external tree with the paired metadata. Stop all writers first.
+    VerifyNativeRestore {
+        /// Space identifier from the operator console.
+        #[arg(long)]
+        space: String,
+        /// Reattach a restored directory after repeating the exact review.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Generate an administrator key into a new private file.
     AdminKey {
         #[arg(long)]
@@ -195,6 +204,32 @@ fn create_data(dir: &std::path::Path) -> std::io::Result<()> {
     builder.recursive(true).create(dir)
 }
 
+fn configure_storage(cli: &Cli, cfg: &mut Config) -> Result<(), Failure> {
+    cfg.filesystem_spaces_file =
+        std::env::var_os(fsync_server::config::ENV_FILESYSTEM_SPACES).map(Into::into);
+    cfg.replica_name = cli.replica_name.clone();
+    if cli.admin_token_file.is_some() {
+        cfg.private_paths
+            .extend(cli.admin_token_file.iter().cloned());
+    }
+    for name in [
+        "FSYNC_OIDC_CLIENT_SECRET_FILE",
+        "FSYNC_OIDC_CA_FILE",
+        "FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE",
+        "FSYNC_ADMIN_OIDC_CA_FILE",
+    ] {
+        if let Some(path) = std::env::var_os(name).filter(|p| !p.is_empty()) {
+            cfg.private_paths.push(path.into());
+        }
+    }
+    cfg.uploads.apply_env(|k| std::env::var(k).ok())?;
+    cfg.apply_space_policy(|k| std::env::var(k).ok())?;
+    cfg.realtime.apply_env(|k| std::env::var(k).ok())?;
+    cfg.metrics.apply_env(|k| std::env::var(k).ok())?;
+    cfg.validate()?;
+    Ok(())
+}
+
 async fn run(mut cli: Cli) -> Result<(), Failure> {
     if let Some(Command::AdminKey { out }) = cli.command {
         use std::io::Write;
@@ -229,7 +264,9 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         database.enabled() || foundationdb.enabled(),
         cli.require_nfs,
     )?;
-    create_data(&cli.data)?;
+    if !matches!(cli.command, Some(Command::VerifyNativeRestore { .. })) {
+        create_data(&cli.data)?;
+    }
     if cli.wait_for_database > 0 {
         let wait = std::time::Duration::from_secs(cli.wait_for_database.into());
         if foundationdb.enabled() {
@@ -252,6 +289,29 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         println!(
             "Metadata migrated to PostgreSQL. Keep this data directory and database together."
         );
+        return Ok(());
+    }
+    if let Some(Command::VerifyNativeRestore { space, confirm }) = &cli.command {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(cli.data.join("drive.lock"))?;
+        lock.try_lock()
+            .map_err(|_| "Stop all Drive processes before restoring")?;
+        let mut cfg = config(&cli, cli.listen)?;
+        cfg.database = database;
+        cfg.foundationdb = foundationdb;
+        cfg.s3 = s3;
+        cfg.cluster = cli.cluster;
+        configure_storage(&cli, &mut cfg)?;
+        if cfg.storage_file.is_none() {
+            return Err("Set FSYNC_STORAGE_FILE to the paired storage configuration".into());
+        }
+        let meta = fsync_server::open_metadata(&cfg).await?;
+        let report =
+            fsync_server::pools::verify_native_restore(&cfg, meta, space, confirm.as_deref())
+                .await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     if cli.command.is_some() {
@@ -305,28 +365,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     cfg.foundationdb = foundationdb;
     cfg.s3 = s3;
     cfg.cluster = cli.cluster;
-    cfg.filesystem_spaces_file =
-        std::env::var_os(fsync_server::config::ENV_FILESYSTEM_SPACES).map(Into::into);
-    cfg.replica_name = cli.replica_name.clone();
-    if key.is_some() {
-        cfg.private_paths
-            .extend(cli.admin_token_file.iter().cloned());
-    }
-    for name in [
-        "FSYNC_OIDC_CLIENT_SECRET_FILE",
-        "FSYNC_OIDC_CA_FILE",
-        "FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE",
-        "FSYNC_ADMIN_OIDC_CA_FILE",
-    ] {
-        if let Some(path) = std::env::var_os(name).filter(|p| !p.is_empty()) {
-            cfg.private_paths.push(path.into());
-        }
-    }
-    cfg.uploads.apply_env(|k| std::env::var(k).ok())?;
-    cfg.apply_space_policy(|k| std::env::var(k).ok())?;
-    cfg.realtime.apply_env(|k| std::env::var(k).ok())?;
-    cfg.metrics.apply_env(|k| std::env::var(k).ok())?;
-    cfg.validate()?;
+    configure_storage(&cli, &mut cfg)?;
     let sites = Sites::load(&cli, &cfg.public_url)?;
     let origin = sites.drive.clone();
     let login = oidc::Settings::from_env(&cfg, &sites)?;

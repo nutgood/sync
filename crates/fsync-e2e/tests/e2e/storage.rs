@@ -1243,6 +1243,17 @@ fn native_approval() {
     });
 }
 
+#[cfg(target_os = "linux")]
+async fn restored_tree(
+    env: &TestEnv,
+    id: SpaceId,
+    approve: Option<&str>,
+) -> Result<fsync_server::pools::RestoreReview, fsync_server::StorageOpenError> {
+    let st = env.server.server().state();
+    fsync_server::pools::verify_native_restore(&st.cfg, st.meta.clone(), &id.to_hex(), approve)
+        .await
+}
+
 async fn native_scan(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::StorageStatus {
     use fsync_server::{Worker, Workers};
     // TestServer starts the listener asynchronously. Direct worker calls
@@ -1552,6 +1563,12 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     let path = &FILE[1..];
     published(&env, &a).await;
     assert!(external.read(s, path).await.unwrap() == original);
+    let review = restored_tree(&env, s, None).await.unwrap();
+    assert!(!review.rebind_required);
+    assert_eq!(
+        (review.files, review.folders, review.bytes),
+        (1, 1, original.len() as u64)
+    );
     let b = peer
         .sync
         .home(HOME, Confidentiality::Plaintext)
@@ -1837,6 +1854,9 @@ async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
     assert!(a.machine_members().unwrap().is_empty());
     let name = n.protected_filename().unwrap();
     let inline = tiny.protected_filename().unwrap();
+    let review = restored_tree(&env, id, None).await.unwrap();
+    assert!(!review.rebind_required);
+    assert_eq!((review.files, review.folders), (2, 0));
     assert_eq!(name.len(), 70);
     let sealed = external.read(id, &name).await.unwrap();
     assert!(sealed.starts_with(fsync_proto::native::MAGIC));
@@ -1875,6 +1895,7 @@ async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
     );
     owner.net.set_offline(false);
     external.write(id, &name, Some(corrupted)).await;
+    assert!(restored_tree(&env, id, None).await.is_err());
     assert_eq!(native_scan(&env, &a).await.state, Publication::Failed);
     assert!(n.read_all().await.unwrap() == bytes);
     external.write(id, &name, None).await;
@@ -2093,5 +2114,122 @@ fn native_selection_export() {
             sync.as_secs_f64() * 1000.,
             publish.as_secs_f64() * 1000.
         );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_restore_requires_complete_reviews_for_each_space() {
+    use fsync_client::Publication;
+    use std::fs;
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = TestEnv::start(native_options(&dir)).await;
+        let device = env
+            .account(
+                &env.person("recovery@example.org"),
+                "Laptop",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let home = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let vault = device
+            .sync
+            .create_space_with_confidentiality("Private", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        let text = b"Paired backup";
+        let a = put(&home, FILE, text).await;
+        let b = put(&vault, "/Private.pdf", text).await;
+        device.flush().await;
+        let writer = home.enable_native().await.unwrap().writer.unwrap();
+        let plain = published(&env, &home).await;
+        let protected = published(&env, &vault).await;
+        let root = |id: SpaceId| {
+            disk_root(&dir, None)
+                .join("spaces")
+                .join(id.to_hex())
+                .join("files")
+        };
+        let folder = root(home.id());
+        let other = root(vault.id());
+        let saved = dir.path().join("old-files");
+        fs::rename(&folder, &saved).unwrap();
+        assert!(restored_tree(&env, home.id(), None).await.is_err());
+        assert!(!folder.exists(), "verification cannot create a new root");
+        fs::create_dir_all(folder.join("Reports")).unwrap();
+        let pdf = folder.join(&FILE[1..]);
+        let expected = saved.join(&FILE[1..]);
+        assert!(
+            restored_tree(&env, home.id(), None).await.is_err(),
+            "missing file"
+        );
+        fs::write(&pdf, b"Fake snapshot").unwrap();
+        assert!(
+            restored_tree(&env, home.id(), None).await.is_err(),
+            "changed bytes"
+        );
+        fs::copy(&expected, &pdf).unwrap();
+        fs::create_dir(folder.join("Extra")).unwrap();
+        assert!(
+            restored_tree(&env, home.id(), None).await.is_err(),
+            "additional entry"
+        );
+        fs::remove_dir(folder.join("Extra")).unwrap();
+        let pending = folder.with_file_name("publication").join("intent");
+        fs::write(&pending, b"Unfinished publication").unwrap();
+        assert!(restored_tree(&env, home.id(), None).await.is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"Unfinished publication");
+        fs::remove_file(pending).unwrap();
+        let stale = restored_tree(&env, home.id(), None).await.unwrap();
+        assert!(stale.rebind_required && !stale.approved);
+        fs::rename(&pdf, dir.path().join("saved")).unwrap();
+        fs::copy(&expected, &pdf).unwrap();
+        assert!(
+            restored_tree(&env, home.id(), Some(&stale.fingerprint))
+                .await
+                .is_err()
+        );
+        assert_eq!(native_scan(&env, &home).await.state, Publication::Failed);
+        let opaque = b.protected_filename().unwrap();
+        let sealed = fs::read(other.join(&opaque)).unwrap();
+        fs::rename(&other, dir.path().join("old-vault")).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(&opaque), &sealed).unwrap();
+        let plan = restored_tree(&env, home.id(), None).await.unwrap();
+        let vault_plan = restored_tree(&env, vault.id(), None).await.unwrap();
+        assert!(
+            restored_tree(&env, vault.id(), Some(&plan.fingerprint))
+                .await
+                .is_err()
+        );
+        for (space, review) in [(home.id(), plan), (vault.id(), vault_plan)] {
+            assert!(review.rebind_required);
+            let approve = Some(review.fingerprint.as_str());
+            assert!(restored_tree(&env, space, approve).await.unwrap().approved);
+            assert!(restored_tree(&env, space, approve).await.is_err());
+            assert!(
+                !restored_tree(&env, space, None)
+                    .await
+                    .unwrap()
+                    .rebind_required
+            );
+        }
+        let attached = published(&env, &home).await;
+        assert_eq!(attached.head, plain.head);
+        assert_eq!(attached.writer, Some(writer));
+        assert_eq!(published(&env, &vault).await.head, protected.head);
+        device.flush().await;
+        assert_eq!(a.read_all().await.unwrap(), text);
+        assert_eq!(b.read_all().await.unwrap(), text);
+        assert_eq!(fs::read(other.join(opaque)).unwrap(), sealed);
+        fs::write(pdf, b"New external revision").unwrap();
+        published(&env, &home).await;
+        device.flush().await;
+        assert_eq!(a.read_all().await.unwrap(), b"New external revision");
     });
 }

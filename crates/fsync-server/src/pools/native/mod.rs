@@ -7,6 +7,7 @@ pub(crate) mod protected;
 mod receipts;
 mod reconcile;
 mod replica;
+pub(super) mod restore;
 mod work;
 pub(crate) use work::{run, wake};
 pub(crate) mod tree;

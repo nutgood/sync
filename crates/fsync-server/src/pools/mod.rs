@@ -7,6 +7,7 @@ pub(crate) mod moves;
 pub(crate) mod native;
 pub use control::{Change, ControlError, OperatorPage, OperatorSpace};
 pub use moves::{Progress, Stage};
+pub use native::restore::{RestoreReview, verify_native_restore};
 #[cfg(target_os = "linux")]
 mod disk;
 #[cfg(all(test, target_os = "linux"))]
