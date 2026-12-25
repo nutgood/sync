@@ -122,6 +122,7 @@ impl Sp {
         members.sort_by_key(|m| m.member);
         let mount = kem_public();
         let g = GenesisBody {
+            confidentiality: fsync_proto::Confidentiality::E2ee,
             parent: None,
             members: members.clone(),
             min_suite: 1,
@@ -176,6 +177,7 @@ impl Sp {
             .collect();
         let mount = kem_public();
         let g = GenesisBody {
+            confidentiality: fsync_proto::Confidentiality::E2ee,
             parent: Some(SpaceId(self.id)),
             members: members.clone(),
             min_suite: 1,

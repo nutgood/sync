@@ -1,6 +1,7 @@
 //! `keyring::KeyringState`: the incremental keyring verifier shared by server and client
 //! (encoding.md E-21.2; spec 7.3-7.7; E-2.9 checklist).
 
+use crate::Confidentiality;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -427,6 +428,7 @@ type MemberHistory = Vec<(u32, Option<MemberRecord>)>;
 /// collections that entry touches.
 #[derive(Clone, Debug)]
 pub struct KeyringState {
+    confidentiality: Confidentiality,
     space_id: SpaceId,
     owner: AccountId,
     namespace: String,
@@ -669,6 +671,7 @@ impl KeyringState {
         }
         let mount_id = ids::mount_key_id(&g.mount_public);
         let st = KeyringState {
+            confidentiality: g.confidentiality,
             space_id,
             owner,
             namespace: g.namespace.clone(),
@@ -1301,6 +1304,11 @@ impl KeyringState {
         &self.namespace
     }
 
+    /// Authenticated content profile, fixed by the space ID.
+    pub fn confidentiality(&self) -> Confidentiality {
+        self.confidentiality
+    }
+
     /// Minimum suite.
     pub fn min_suite(&self) -> u8 {
         self.min_suite
@@ -1556,7 +1564,11 @@ impl KeyringState {
             e.u64(u64::from(*n));
             c.encode(&mut e);
         }
-        e.null(); // reserved
+        // Legacy snapshots end with null. Old readers reject any other value.
+        match self.confidentiality {
+            Confidentiality::E2ee => e.null(),
+            Confidentiality::Plaintext => e.text("plaintext"),
+        }
         e.into_vec()
     }
 
@@ -1669,7 +1681,14 @@ impl KeyringState {
             let n = d.u32()?;
             checkpoints.push((n, CheckpointBody::decode(&mut d)?));
         }
-        d.null()?;
+        let confidentiality = if d.peek_null()? {
+            d.null()?;
+            Confidentiality::E2ee
+        } else if d.text()? == "plaintext" {
+            Confidentiality::Plaintext
+        } else {
+            return Err(DecodeError::Invalid("unknown snapshot confidentiality"));
+        };
         d.finish()?;
         if entries.is_empty()
             || entries.len() != len as usize
@@ -1679,6 +1698,7 @@ impl KeyringState {
             return Err(DecodeError::Invalid("inconsistent snapshot"));
         }
         Ok(KeyringState {
+            confidentiality,
             space_id,
             owner,
             namespace,
@@ -1767,6 +1787,9 @@ pub fn check_mounted_genesis(
 ) -> Result<(), &'static str> {
     if genesis.parent != Some(parent.space_id()) {
         return Err("genesis does not name this parent");
+    }
+    if genesis.confidentiality != parent.confidentiality() {
+        return Err("a mounted space must use its parent's confidentiality");
     }
     if genesis.namespace != parent.namespace() {
         return Err("a mounted space has its parent's namespace");

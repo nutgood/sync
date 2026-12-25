@@ -1517,7 +1517,7 @@ fn genesis_rules(
     parent: Option<SpaceId>,
     members: &[MemberRecord],
     mode: Mode,
-    _e: &KeyringEntry,
+    e: &KeyringEntry,
     now: Ms,
 ) -> ApiResult<()> {
     let session = caller.ctx()?;
@@ -1599,14 +1599,10 @@ fn genesis_rules(
             if mount_depth(tx, &p.0)? + 1 > MAX_MOUNT_DEPTH {
                 return Err(ApiError::invalid("mount depth above 16"));
             }
-            let g = fsync_proto::keyring::GenesisBody {
-                parent,
-                members: members.to_vec(),
-                min_suite: pstate.min_suite(),
-                namespace: namespace.to_string(),
-                mount_public: fsync_proto::codec::Bytes::default(),
+            let KeyringBody::Genesis(g) = &e.body else {
+                return Err(ApiError::invalid("expected signed genesis"));
             };
-            check_mounted_genesis(&g, &pstate, pstate.len())
+            check_mounted_genesis(g, &pstate, pstate.len())
                 .map_err(|m| ApiError::invalid(format!("mounted genesis (spec 7.5): {m}")))?;
             for m in members {
                 // Inherited copies: account checks and K10; registration of machines was

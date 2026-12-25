@@ -367,6 +367,7 @@ pub fn genesis_body(
     let mut members = members;
     members.sort_by_key(|m| m.member);
     GenesisBody {
+        confidentiality: crate::Confidentiality::E2ee,
         parent,
         members,
         min_suite: 1,

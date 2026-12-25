@@ -367,9 +367,33 @@ pub fn namespace_valid(ns: &str) -> bool {
         })
 }
 
+/// How a space's content is stored. Selected by its signed genesis, never
+/// negotiated from a listing, object header or server preference at read time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidentiality {
+    /// Existing protocol profile. Only authorized clients can read the content.
+    #[default]
+    E2ee,
+    /// Server-readable content with the same writer signatures and log rules.
+    Plaintext,
+}
+
+impl Confidentiality {
+    /// Canonical configuration and API spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::E2ee => "e2ee",
+            Self::Plaintext => "plaintext",
+        }
+    }
+}
+
 /// `genesis` body (kind 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisBody {
+    /// Immutable for the lifetime of the space.
+    pub confidentiality: Confidentiality,
     /// Parent space if mounted.
     pub parent: Option<SpaceId>,
     /// Initial members, sorted by member, unique; exactly one owner.
@@ -400,15 +424,61 @@ fn validate_genesis(g: &GenesisBody) -> Result<()> {
     ensure(namespace_valid(&g.namespace), "invalid namespace (E-6.6)")
 }
 
-cbor_map!(GenesisBody {
-    parent: "parent",
-    members: "members",
-    min_suite: "min_suite",
-    namespace: "namespace",
-    mount_public: "mount_public",
-} validate = validate_genesis);
+impl Encode for GenesisBody {
+    fn encode(&self, e: &mut Encoder) {
+        // The five-field profile is byte-for-byte identical to the original.
+        // Its strict parser rejects the additional field before using any data.
+        let extended = self.confidentiality == Confidentiality::Plaintext;
+        e.map(Self::KEYS.len() - usize::from(!extended));
+        e.text("parent");
+        self.parent.encode(e);
+        e.text("members");
+        self.members.encode(e);
+        e.text("min_suite");
+        self.min_suite.encode(e);
+        e.text("namespace");
+        self.namespace.encode(e);
+        e.text("mount_public");
+        self.mount_public.encode(e);
+        if extended {
+            e.text("confidentiality");
+            e.text(self.confidentiality.as_str());
+        }
+    }
+}
+
+impl Decode for GenesisBody {
+    fn decode(d: &mut Decoder<'_>) -> Result<Self> {
+        let mut m = MapDecoder::strict(d)?;
+        let body = Self {
+            parent: m.req("parent")?,
+            members: m.req("members")?,
+            min_suite: m.req("min_suite")?,
+            namespace: m.req("namespace")?,
+            mount_public: m.req("mount_public")?,
+            confidentiality: match m.opt::<String>("confidentiality")?.as_deref() {
+                None => Confidentiality::E2ee,
+                Some("plaintext") => Confidentiality::Plaintext,
+                Some(_) => return Err(DecodeError::Invalid("unsupported space confidentiality")),
+            },
+        };
+        m.finish()?;
+        validate_genesis(&body)?;
+        Ok(body)
+    }
+}
 
 impl GenesisBody {
+    /// All recognized map keys, in FS-CBOR order.
+    pub const KEYS: &'static [&'static str] = &[
+        "parent",
+        "members",
+        "min_suite",
+        "namespace",
+        "mount_public",
+        "confidentiality",
+    ];
+
     /// The owner's record.
     pub fn owner(&self) -> Option<&MemberRecord> {
         self.members.iter().find(|m| m.role == Role::Owner)

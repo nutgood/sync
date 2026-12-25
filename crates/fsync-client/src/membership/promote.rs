@@ -205,6 +205,7 @@ async fn build(
     let genesis = sign_entry(
         pos(SpaceId::default(), 0, Hash32::default()),
         KeyringBody::Genesis(GenesisBody {
+            confidentiality: pview.state.confidentiality(),
             parent: Some(parent),
             members,
             min_suite: 1,

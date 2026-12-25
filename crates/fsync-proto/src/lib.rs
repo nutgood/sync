@@ -35,6 +35,7 @@ pub mod storage;
 pub use codec as cbor;
 pub use codec::{Bytes, Decode, DecodeError, Encode, from_slice};
 pub use error::{ErrorCode, Problem};
+pub use keyring::Confidentiality;
 
 #[cfg(test)]
 mod adversarial;

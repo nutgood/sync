@@ -150,6 +150,41 @@ fn parent_mount(p: &Space) -> Bytes {
 
 // ---------------------------------------------------------------- genesis and epoch 0
 
+#[test]
+fn confidentiality_is_canonical_signed_and_survives_snapshot() {
+    let owner = Account::person(1);
+    let chains = Chains::of(&[&owner]);
+    let mut body = genesis_body(vec![owner.record(Role::Owner, false)], None, 0x31);
+    let legacy = genesis_entry(body.clone(), &owner);
+    let legacy_body = body.to_cbor();
+    assert_eq!(legacy_body[0], 0xa5);
+    let (old, _) = KeyringState::genesis(&legacy.to_cbor(), &chains).unwrap();
+    assert_eq!(old.confidentiality(), Confidentiality::E2ee);
+    assert_eq!(old.to_snapshot().last(), Some(&0xf6));
+    body.confidentiality = Confidentiality::Plaintext;
+    let public = genesis_entry(body.clone(), &owner);
+    let mut extended = legacy_body;
+    extended[0] = 0xa6;
+    extended.extend_from_slice(b"\x6fconfidentiality\x69plaintext");
+    assert_eq!(body.to_cbor(), extended);
+    let (plain, _) = KeyringState::genesis(&public.to_cbor(), &chains).unwrap();
+    assert_ne!(old.space_id(), plain.space_id());
+    for original in [old, plain] {
+        let restored = KeyringState::from_snapshot(&original.to_snapshot()).unwrap();
+        assert_eq!(restored.confidentiality(), original.confidentiality());
+        assert_eq!(restored.space_id(), original.space_id());
+    }
+    let mut changed = legacy;
+    changed.body = public.body;
+    assert!(KeyringState::genesis(&changed.to_cbor(), &chains).is_err());
+    extended.truncate(extended.len() - 10);
+    for bad in [&b"\x64e2ee"[..], b"\x67unknown", b"\xf6"] {
+        let mut invalid = extended.clone();
+        invalid.extend_from_slice(bad);
+        assert!(from_slice::<GenesisBody>(&invalid).is_err());
+    }
+}
+
 /// spec 6.1 / encoding E-4: space_id = H(SPACE_ID, genesis)[..16]; genesis Applied;
 /// queries at prefixes.
 #[test]

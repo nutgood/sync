@@ -190,6 +190,7 @@ async fn create_space_errors() {
         use fsync_proto::ids::{AccountId, DeviceId, Hash32, SpaceId};
         use fsync_proto::keyring::{GenesisBody, KeyringBody, KeyringEntry};
         let gb = GenesisBody {
+            confidentiality: fsync_proto::Confidentiality::E2ee,
             parent: None,
             members: vec![record(&a, Role::Owner, false)],
             min_suite: 1,

@@ -220,6 +220,7 @@ fn namespaces() {
 #[test]
 fn genesis_rules() {
     let g = GenesisBody {
+        confidentiality: crate::Confidentiality::E2ee,
         parent: None,
         members: vec![person_record(1, Role::Owner), person_record(2, Role::Admin)],
         min_suite: 1,

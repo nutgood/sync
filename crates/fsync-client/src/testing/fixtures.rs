@@ -283,6 +283,7 @@ impl SpaceFixture {
                 log_head: HEAD_0,
             },
             KeyringBody::Genesis(GenesisBody {
+                confidentiality: fsync_proto::Confidentiality::E2ee,
                 parent: Some(parent.space_id),
                 members,
                 min_suite: 1,

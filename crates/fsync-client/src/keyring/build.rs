@@ -373,6 +373,7 @@ pub(crate) fn new_space(
             log_head: HEAD_0,
         },
         KeyringBody::Genesis(GenesisBody {
+            confidentiality: fsync_proto::Confidentiality::E2ee,
             parent: None,
             members: vec![owner],
             min_suite: 1,

@@ -510,6 +510,7 @@ impl Bench {
             n: 0,
             sig: CBytes::default(),
             body: KeyringBody::Genesis(GenesisBody {
+                confidentiality: fsync_proto::Confidentiality::E2ee,
                 parent: None,
                 members: members.clone(),
                 min_suite: 1,
