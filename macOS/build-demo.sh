@@ -31,12 +31,12 @@ if [[ "$(uname -s)" != Darwin ]] || [[ ! -f "$web/dist/index.html" || ! -s "$web
     exit 1
 fi
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-export MACOSX_DEPLOYMENT_TARGET=14.0
 mkdir -p "${CARGO_TARGET_DIR:-target}"
 CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)"
 export CARGO_TARGET_DIR
 # shellcheck source=macOS/scripts/build-common.sh
 source macOS/scripts/build-common.sh
+drive_mac_sdk
 DRIVE_EMBED_WEB="$web/dist" drive_mac_cargo drive
 
 dir="$stage/Drive Demo"
@@ -48,6 +48,7 @@ install -m 644 LICENSE.md "$web/WEB-NOTICES.txt" "$dir/"
 rust_host=$(rustc -vV | awk '/^host:/ {print $2}')
 python3 -B scripts/macos-notices.py "$dir" --target "$rust_host" --server
 drive_mac_strip "$dir/drive"
+drive_mac_verify_target "$dir/drive"
 drive_mac_sign --identifier org.fsync.drive.mac.demo "$dir/drive"
 codesign --verify --strict "$dir/drive"
 name="Drive-Demo-$(uname -m)"

@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+# shellcheck source=macOS/scripts/build-common.sh
+source macOS/scripts/build-common.sh
+drive_mac_sdk
 jobs=${JOBS:-6}
 mkdir -p "${CARGO_TARGET_DIR:-target}"
 target_dir=$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)
@@ -12,5 +15,5 @@ export DRIVE_DESKTOP_BIN="${DRIVE_DESKTOP_BIN:-$target_dir/debug/drive-desktop}"
 export DRIVE_BIN="$target_dir/debug/drive"
 unset DRIVE_MAC_FIXTURE
 cargo test --locked -j "$jobs" -p drive-desktop
-swift test --package-path macOS -j "$jobs" --skip testLoopbackDrive
+swift test --package-path macOS --sdk "$SDKROOT" -j "$jobs" --skip testLoopbackDrive
 cargo test --locked -j "$jobs" -p drive-desktop --lib native_mac_roundtrip -- --ignored --nocapture

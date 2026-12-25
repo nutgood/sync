@@ -1,5 +1,30 @@
 #!/bin/bash
 # Shared by the client and the optional standalone demo server.
+drive_mac_sdk() {
+    local sdk
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+    sdk=$(xcrun --sdk macosx --show-sdk-version)
+    if [[ ${sdk%%.*} -lt 27 ]]; then
+        printf 'Drive requires the macOS 27 SDK or later. Selected SDK is %s.\n' "$sdk" >&2
+        return 1
+    fi
+    export SDKROOT MACOSX_DEPLOYMENT_TARGET=27.0
+    printf 'Building with macOS SDK %s for macOS %s or later\n' "$sdk" "$MACOSX_DEPLOYMENT_TARGET"
+}
+
+# Validate the actual load commands. A plist alone does not select the SDK
+# that controls AppKit and SwiftUI behavior.
+drive_mac_verify_target() {
+    xcrun vtool -show-build "$1" | awk '
+        $1 == "platform" { mac = ($2 == "MACOS") }
+        $1 == "minos" { minimum = $2 }
+        $1 == "sdk" { sdk = $2 }
+        END {
+            print "Mach-O deployment target", minimum, "SDK", sdk
+            if (!mac || minimum !~ /^27\.0(\.0)?$/ || sdk + 0 < 27) exit 1
+        }'
+}
+
 drive_mac_cargo() {
     local flags prefix
     # Rust panic locations can contain absolute paths from crates and build

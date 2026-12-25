@@ -6,7 +6,7 @@ Drive for Mac is a native SwiftUI client for an existing [Drive installation](..
 
 ## Try it
 
-Use macOS 14 or later. This is a preview. Start with a disposable account and keep an independent backup. Builds from this checkout use an ad hoc signature by default. They have no Apple notarization ticket.
+Use macOS 27 or later. This is a preview. Start with a disposable account and keep an independent backup. Builds from this checkout use an ad hoc signature by default. They have no Apple notarization ticket.
 
 1. [Build the app](#build-and-test) on the Mac. Copy `Drive.app` to Applications and open it.
 2. Enter your **Drive web address**, such as `https://drive.example.org`. Drive discovers the Sync API even if it is on a different host. Check both addresses before continuing. **Advanced** accepts a separate API origin. HTTP is limited to loopback development servers.
@@ -56,7 +56,7 @@ The signed [Rust helper](../crates/drive-desktop/src/lib.rs) uses the same Sync 
 
 ## Build and test
 
-Install Xcode with its macOS SDK, a stable Rust toolchain and Python 3.9 or later. From the repository root, run
+Install Xcode with the macOS 27 SDK or later, a stable Rust toolchain and Python 3.9 or later. From the repository root, run
 
 ```sh
 ./macOS/build.sh

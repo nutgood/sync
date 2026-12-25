@@ -3,7 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-export MACOSX_DEPLOYMENT_TARGET=14.0
 jobs=${JOBS:-6}
 out="$PWD/macOS/build"
 mkdir -p "$out" "${CARGO_TARGET_DIR:-target}"
@@ -11,9 +10,10 @@ CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)"
 export CARGO_TARGET_DIR
 # shellcheck source=macOS/scripts/build-common.sh
 source macOS/scripts/build-common.sh
+drive_mac_sdk
 drive_mac_cargo drive-desktop
-swift build --package-path macOS --configuration release -j "$jobs" --product Drive
-swift_bin=$(swift build --package-path macOS --configuration release --show-bin-path)
+swift build --package-path macOS --sdk "$SDKROOT" --configuration release -j "$jobs" --product Drive
+swift_bin=$(swift build --package-path macOS --sdk "$SDKROOT" --configuration release --show-bin-path)
 stage=$(mktemp -d "$out/.pack.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/install/Drive.app"
@@ -23,6 +23,7 @@ install -m 755 "$swift_bin/Drive" "$bundle/MacOS/Drive"
 install -m 755 "$CARGO_TARGET_DIR/release/drive-desktop" "$bundle/Helpers/drive-desktop"
 install -m 644 macOS/Resources/Info.plist "$bundle/Info.plist"
 plutil -lint "$bundle/Info.plist"
+[[ "$(plutil -extract LSMinimumSystemVersion raw "$bundle/Info.plist")" == "$MACOSX_DEPLOYMENT_TARGET" ]]
 install -m 644 LICENSE.md "$bundle/Resources/LICENSE.md"
 rust_host=$(rustc -vV | awk '/^host:/ {print $2}')
 python3 -B scripts/macos-notices.py "$bundle/Resources" --target "$rust_host"
@@ -31,6 +32,8 @@ iconutil -c icns "$stage/Drive.iconset" -o "$bundle/Resources/Drive.icns"
 
 drive_mac_strip "$bundle/MacOS/Drive"
 drive_mac_strip "$bundle/Helpers/drive-desktop"
+drive_mac_verify_target "$bundle/MacOS/Drive"
+drive_mac_verify_target "$bundle/Helpers/drive-desktop"
 drive_mac_sign --identifier org.fsync.drive.mac.helper "$bundle/Helpers/drive-desktop"
 drive_mac_sign "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
