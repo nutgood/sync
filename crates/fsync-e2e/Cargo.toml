@@ -24,6 +24,7 @@ serde_json.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+fsync-chunk.workspace = true
 fsync-sqlite.workspace = true
 blake3.workspace = true
 reqwest.workspace = true

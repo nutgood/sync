@@ -14,6 +14,7 @@ mod realtime;
 mod sharing;
 mod spaces;
 mod sqlite;
+mod storage;
 mod streams;
 mod tamper;
 mod typed_metadata;

@@ -92,7 +92,26 @@ impl TestServer {
         layer: impl FnOnce(Arc<dyn crate::BlobStore>) -> Arc<dyn crate::BlobStore>,
     ) -> Result<TestServer, StartError> {
         let data_dir = tempfile::tempdir().map_err(|e| StartError::Storage(e.into()))?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        Self::listen(opts, data_dir, 0, layer).await
+    }
+
+    /// Reopen the same disposable store and issuer on the original port.
+    /// Drop all connections and in-memory state before starting a new server.
+    pub async fn restart(mut self, opts: TestOptions) -> Result<TestServer, StartError> {
+        let port = self.server.state().cfg.listen.port();
+        let scratch = tempfile::tempdir().map_err(|e| StartError::Storage(e.into()))?;
+        let data_dir = std::mem::replace(&mut self.data_dir, scratch);
+        self.shutdown().await;
+        Self::listen(opts, data_dir, port, |store| store).await
+    }
+
+    async fn listen(
+        opts: TestOptions,
+        data_dir: tempfile::TempDir,
+        port: u16,
+        layer: impl FnOnce(Arc<dyn crate::BlobStore>) -> Arc<dyn crate::BlobStore>,
+    ) -> Result<TestServer, StartError> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|e| StartError::Storage(e.into()))?;
         let addr = listener
