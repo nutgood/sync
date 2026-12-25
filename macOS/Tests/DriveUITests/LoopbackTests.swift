@@ -96,6 +96,27 @@ extension DriveUITests {
             try await render(MainWindow().environmentObject(model), name: "synced", width: 1030, height: 650)
             model.go(.activity)
             try await render(MainWindow().environmentObject(model), name: "activity", width: 1030, height: 650)
+            let itinerary = try XCTUnwrap(model.library.roots.first { $0.name == "Itinerary.txt" })
+            let beforeMove = model.library.workerRevision
+            try await send("relocate", ["node": itinerary.id, "parent": archive.id,
+                                        "name": "Route.txt", "revision": beforeMove])
+            try await waitFor("move to online-only folder") {
+                guard let moved = model.library.byID[itinerary.id] else { return false }
+                return moved.path == "Archive/Route.txt" && !moved.local && model.status?.state == "synced"
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Itinerary.txt").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
+            XCTAssertNotEqual(model.library.workerRevision, beforeMove)
+            try await send("moveToTrash", ["node": itinerary.id, "revision": model.library.workerRevision])
+            try await waitFor("move to Trash") {
+                model.library.byID[itinerary.id] == nil && model.status?.state == "synced"
+            }
+            let trash = await model.run("trash")
+            XCTAssertTrue(trash?.items?.contains { $0.id == itinerary.id } == true)
+            try await send("restore", ["node": itinerary.id])
+            try await waitFor("restore from Trash") {
+                model.library.byID[itinerary.id]?.path == "Archive/Route.txt" && model.status?.state == "synced"
+            }
             try await send("disconnect")
             XCTAssertTrue(try Data(contentsOf: finderURL) == reference)
             await model.stop()

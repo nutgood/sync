@@ -26,6 +26,37 @@ impl Worker {
         Ok(())
     }
 
+    // Bind destructive operations to what the person saw on screen and
+    // what the SDK still sees under its write lock. Both can independently
+    // advance between opening a sheet and confirming it.
+    fn change_target(
+        &self,
+        node: NodeId,
+        revision: u64,
+    ) -> Result<(&Item, &fsync_client::Directory)> {
+        self.phase_is(&["ready"])?;
+        if self.profile()?.paused {
+            return Err(message("Resume sync before organizing files."));
+        }
+        if self.scanning || self.refreshing || self.session()?.status().pending_batches > 0 {
+            return Err(message("Let pending changes finish syncing and try again."));
+        }
+        if self.revision != revision {
+            return Err(Error::Changed);
+        }
+        let item = self
+            .items
+            .iter()
+            .find(|item| item.id == node && item.available)
+            .ok_or(Error::Changed)?;
+        if item.conflict {
+            return Err(message(
+                "Resolve the version conflict in Drive on the web first.",
+            ));
+        }
+        Ok((item, self.listing.as_ref().ok_or(Error::Changed)?))
+    }
+
     pub(super) fn cancel_download(&self) {
         if let Some(job) = &self.download {
             job.transfer.cancel();
@@ -233,6 +264,52 @@ impl Worker {
                 }
                 self.schedule(Duration::ZERO);
                 return Ok(Some(json!({"node":folder.id()})));
+            }
+            Relocate {
+                node,
+                revision,
+                parent,
+                name,
+            } => {
+                let (item, listing) = self.change_target(node, revision)?;
+                let pin = (parent == ROOT && item.parent != ROOT).then_some(item.selected);
+                if !crate::disk::usable(&name) {
+                    return Err(message("Choose a filename Finder can display."));
+                }
+                if parent != ROOT
+                    && !self
+                        .items
+                        .iter()
+                        .any(|i| i.id == parent && i.folder() && i.available)
+                {
+                    return Err(Error::Changed);
+                }
+                if self.items.iter().any(|i| {
+                    i.parent == parent
+                        && i.id != node
+                        && crate::disk::fold(crate::disk::leaf(&i.path)) == crate::disk::fold(&name)
+                }) {
+                    return Err(message(
+                        "An item with this name already exists in the folder.",
+                    ));
+                }
+                let n = cloud::node(self.space()?, node).await?;
+                if !n.relocate_if_current(parent, &name, listing).await? {
+                    return Err(Error::Changed);
+                }
+                if let Some(on) = pin {
+                    let mut profile = self.profile()?;
+                    profile.selection.set_included(node, on);
+                    self.db.configure(&profile)?;
+                }
+                self.schedule(Duration::ZERO);
+            }
+            MoveToTrash { node, revision } => {
+                let (_, listing) = self.change_target(node, revision)?;
+                if !self.space()?.trash_if_current(listing, &[node]).await? {
+                    return Err(Error::Changed);
+                }
+                self.schedule(Duration::ZERO);
             }
             Download {
                 node,

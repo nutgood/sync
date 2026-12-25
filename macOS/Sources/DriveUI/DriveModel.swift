@@ -21,8 +21,13 @@ enum Destination: String, Identifiable, CaseIterable {
     var showsItems: Bool { self != .activity && self != .issues && self != .trash }
 }
 
+enum FileChange: String {
+    case rename = "Rename", move = "Move", trash = "Move to Trash"
+}
+
 enum Panel: Identifiable {
     case choose, review(Review), history(Item), newFolder, availability(Item), account
+    case change(Item, FileChange, UInt64)
     var id: String {
         switch self {
         case .choose: return "choose"
@@ -31,6 +36,7 @@ enum Panel: Identifiable {
         case .newFolder: return "newFolder"
         case .availability(let item): return "availability-" + item.id
         case .account: return "account"
+        case .change(let item, let change, _): return change.rawValue + item.id
         }
     }
 }
@@ -192,6 +198,12 @@ package final class DriveModel: ObservableObject {
         search = ""
         selected = nil
         parent = folder
+    }
+
+    func organize(_ item: Item, _ change: FileChange) {
+        guard item.available, !item.conflict, library.byID[item.id] == item else { return }
+        error = nil
+        panel = .change(item, change, library.workerRevision)
     }
 
     func openWeb() {

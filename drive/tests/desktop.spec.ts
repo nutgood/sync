@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFile, writeFile, rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { action, add, button, bytes, dialog, field, open, sync } from "./actions";
+import { action, add, button, bytes, dialog, field, newFolder, open, sync } from "./actions";
 import { Instance, expect, finishSetup, password, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { recoveryFile } from "../src/recovery";
@@ -17,8 +17,8 @@ type Status = {
   phase: string; state: string; name: string; paused: boolean; online: boolean;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
-type Item = { id: string; path: string; local: boolean; starred: boolean; top: string };
-type Reply = { url?: string; versions?: { id: string }[]; bytes?: number; cancelled?: boolean };
+type Item = { id: string; path: string; parent:string; local: boolean; starred: boolean; top: string };
+type Reply = { url?: string; versions?: { id: string }[]; bytes?: number; cancelled?: boolean; items?: { id:string; name:string }[] };
 const all = { all: true, exceptions: [] };
 
 class Desktop {
@@ -27,6 +27,7 @@ class Desktop {
   private pending = new Map<number, { ok: (value: Reply) => void; fail: (error: Error) => void }>();
   status?: Status;
   items: Item[] = [];
+  revision = 0;
   constructor(data: string) {
     this.proc = spawn(resolve(process.env.DRIVE_DESKTOP_BIN!), [join(data, "mac")], {
       stdio: ["pipe", "pipe", "ignore"],
@@ -34,7 +35,10 @@ class Desktop {
     createInterface({ input: this.proc.stdout }).on("line", line => {
       const msg = JSON.parse(line);
       if (msg.event === "status") this.status = msg;
-      if (msg.event === "library") this.items = [...(msg.first ? [] : this.items), ...msg.items];
+      if (msg.event === "library") {
+        this.items = [...(msg.first ? [] : this.items), ...msg.items];
+        this.revision = msg.revision;
+      }
       const waiter = this.pending.get(msg.id);
       if (!waiter) return;
       this.pending.delete(msg.id);
@@ -174,5 +178,50 @@ test("return from system browser SSO and enroll with a downloaded recovery file"
     await app.stop();
     await host.cleanup();
     await provider.close();
+  }
+});
+
+test("organize online-only files, reject stale operations and restore from Drive Trash", async ({ page }) => {
+  const host = new Instance();
+  const mac = new Desktop(host.data);
+  try {
+    await host.start(true, assets);
+    const key = await register(page, host.setup);
+    await newFolder(page, "Recordings");
+    await add(page, "Track.txt", "first take");
+    await sync(page);
+    await mac.unlock(randomBytes(32).toString("hex"));
+    await mac.send("inspect", { drive: host.origin });
+    await mac.send("password", { username: "robin", password });
+    await mac.send("recover", { key });
+    const path = join(host.data, "Drive");
+    await mac.send("configure", { path, selection: { all: false, exceptions: [] } });
+    async function settled(name: string) {
+      await expect.poll(() => mac.status?.state === "synced" && mac.items.some(i => i.path === name)).toBe(true);
+      return mac.items.find(i => i.path === name)!;
+    }
+    const item = await settled("Track.txt");
+    const stale = mac.revision;
+    const folder = await settled("Recordings");
+    await mac.send("relocate", { node: item.id, parent: item.parent, name: "Final.txt", revision: stale });
+    expect((await settled("Final.txt")).local).toBe(false);
+    await expect(open(page, "Final.txt")).toBeVisible();
+    await expect(mac.send("moveToTrash", { node: item.id, revision: stale })).rejects.toThrow(/changed/);
+    await mac.send("relocate", { node: item.id, parent: folder.id, name: "Final.txt", revision: mac.revision });
+    const moved = await settled("Recordings/Final.txt");
+    expect(moved.id).toBe(item.id);
+    await expect(readFile(join(path, "Recordings/Final.txt"))).rejects.toThrow(/ENOENT/);
+    await mac.send("moveToTrash", { node: item.id, revision: mac.revision });
+    await expect.poll(() => mac.status?.state === "synced" && !mac.items.some(i => i.id === item.id)).toBe(true);
+    expect((await mac.send("trash")).items?.some(i => i.id === item.id && i.name === "Final.txt")).toBe(true);
+    await mac.send("restore", { node: item.id });
+    expect((await settled("Recordings/Final.txt")).id).toBe(item.id);
+    await mac.send("select", { selection: { all: false, exceptions: [folder.id] } });
+    await expect.poll(() => readFile(join(path, "Recordings/Final.txt"), "utf8").catch(() => mac.status?.detail)).toBe("first take");
+    await open(page, "Recordings").click();
+    await expect(open(page, "Final.txt")).toBeVisible();
+  } finally {
+    await mac.stop();
+    await host.cleanup();
   }
 });

@@ -38,10 +38,15 @@ impl Worker {
     pub(super) fn library(&self) -> Result<()> {
         let total = self.items.len();
         if total == 0 {
-            output(json!({"event":"library","first":true,"last":true,"items":[]}))?
+            output(
+                json!({"event":"library","first":true,"last":true,"items":[],"revision":self.revision}),
+            )?
         }
         for (n, batch) in self.items.chunks(512).enumerate() {
-            output(json!({"event":"library","first":n==0,"last":(n+1)*512>=total,"items":batch}))?;
+            output(
+                json!({"event":"library","first":n==0,"last":(n+1)*512>=total,
+                "items":batch,"revision":self.revision}),
+            )?;
         }
         Ok(())
     }
@@ -56,6 +61,8 @@ impl Worker {
             self.control.stop.set(true);
             self.detail = Some("Sign in again to resume sync. This Mac keeps its files.".into());
             self.items.clear();
+            self.listing = None;
+            self.revision += 1;
             self.library()?;
         }
         if !matches!(self.phase, "folder" | "ready") {

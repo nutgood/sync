@@ -109,6 +109,16 @@ struct FileActions: View {
                 .disabled(model.saving != nil || model.status?.paused == true)
             Button { model.panel = .history(item) } label: { Label("Version history…", systemImage: "clock.arrow.circlepath") }
         }
+        if item.available && !item.conflict {
+            Divider()
+            Group {
+                Button { model.organize(item, .rename) } label: { Label("Rename…", systemImage: "pencil") }
+                Button { model.organize(item, .move) } label: { Label("Move…", systemImage: "folder") }
+                Button(role: .destructive) { model.organize(item, .trash) } label: {
+                    Label("Move to Trash…", systemImage: "trash")
+                }
+            }.disabled(model.status?.paused == true)
+        }
     }
 }
 

@@ -87,6 +87,16 @@ enum Command {
         parent: NodeId,
         name: String,
     },
+    Relocate {
+        node: NodeId,
+        revision: u64,
+        parent: NodeId,
+        name: String,
+    },
+    MoveToTrash {
+        node: NodeId,
+        revision: u64,
+    },
     Download {
         node: NodeId,
         destination: PathBuf,
@@ -160,6 +170,8 @@ struct Worker {
     detail: Option<String>,
     removed: bool,
     items: Vec<Item>,
+    revision: u64,
+    listing: Option<fsync_client::Directory>,
     review: Option<Review>,
     issues: Vec<Issue>,
     waiting: bool,
@@ -197,6 +209,8 @@ impl Worker {
             detail: None,
             removed: false,
             items: vec![],
+            revision: 0,
+            listing: None,
             review: None,
             issues: vec![],
             waiting: false,
@@ -508,6 +522,8 @@ impl Worker {
                     self.control.stop.set(true);
                     self.network.pause(true);
                     self.items.clear();
+                    self.listing = None;
+                    self.revision += 1;
                     self.library()?;
                 }
                 Event::DeviceVerificationRequired => {
@@ -555,6 +571,7 @@ impl Worker {
             Notice::PausedLibrary(items) => {
                 if self.phase == "ready" && self.profile()?.paused {
                     self.items = items?;
+                    self.revision += 1;
                     self.library()?;
                 }
             }
@@ -600,8 +617,10 @@ impl Worker {
                         self.last_good = Some(now_ms());
                     }
                 }
+                self.listing = out.listing;
                 if self.items != out.items {
                     self.items = out.items;
+                    self.revision += 1;
                     self.library()?;
                 }
                 self.activity()?;

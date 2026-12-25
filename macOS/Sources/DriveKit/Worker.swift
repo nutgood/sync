@@ -24,6 +24,7 @@ private struct Reader {
     private struct Activities: Decodable { let items: [Activity] }
     private struct Page: Decodable {
         let first, last: Bool
+        let revision: UInt64
         let items: [Item]
     }
     private let decoder = JSONDecoder()
@@ -41,7 +42,7 @@ private struct Reader {
             pages?.append(contentsOf: page.items)
             if page.last, let all = pages {
                 pages = nil
-                return .event(.library(Library(all)))
+                return .event(.library(Library(all, workerRevision: page.revision)))
             }
             return nil
         case nil:

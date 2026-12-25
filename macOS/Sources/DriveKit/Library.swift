@@ -43,11 +43,13 @@ package struct Item: Decodable, Identifiable, Hashable {
 
 package struct Library {
     package let revision = UUID()
+    package let workerRevision: UInt64
     package let items: [Item]
     package let byID: [String: Item]
     private let children: [String: [Item]]
 
-    package init(_ items: [Item] = []) {
+    package init(_ items: [Item] = [], workerRevision: UInt64 = 0) {
+        self.workerRevision = workerRevision
         self.items = items
         self.byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
         self.children = Dictionary(grouping: items, by: \.parent)

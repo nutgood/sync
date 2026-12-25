@@ -34,7 +34,10 @@ impl Selection {
         self.all != self.exceptions.contains(&id)
     }
     pub fn include(&mut self, id: NodeId) {
-        if self.all {
+        self.set_included(id, true);
+    }
+    pub fn set_included(&mut self, id: NodeId, on: bool) {
+        if self.all == on {
             self.exceptions.remove(&id);
         } else {
             self.exceptions.insert(id);

@@ -34,6 +34,7 @@ pub struct Issue {
 #[derive(Default)]
 pub struct Outcome {
     pub items: Vec<Item>,
+    pub listing: Option<fsync_client::Directory>,
     pub issues: Vec<Issue>,
     pub review: Option<Review>,
     pub more: bool,
@@ -247,6 +248,7 @@ impl Mirror {
             self.downloads_and_edits(&mut p).await?;
             self.additions(&mut p).await?;
         }
+        p.out.listing = Some(p.cloud.listing);
         p.out.items = p.cloud.items.into_values().collect();
         p.out.items.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(p.out)
@@ -309,6 +311,11 @@ impl Mirror {
                     .await?
                 {
                     return Err(Error::Changed);
+                }
+                if dest == ROOT && !p.profile.selection.includes(id) {
+                    let mut latest = self.db.profile()?.ok_or(Error::Detached)?;
+                    latest.selection.include(id);
+                    self.db.configure(&latest)?;
                 }
                 self.db.rebase(&p.bases, &path, &to, "moved")?;
                 return Ok(true);

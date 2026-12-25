@@ -211,6 +211,8 @@ struct PanelHost: View {
         case .newFolder: NewFolder()
         case .history(let item): VersionList(item: item)
         case .account: AccountPane()
+        case .change(let item, let change, let revision):
+            Organize(item: item, action: change, revision: revision)
         }
     }
 }

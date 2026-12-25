@@ -263,6 +263,12 @@ case "${1:-}" in
         cargo build --locked --release -p fsync-client-native --features oidc --bins
         export DRIVE_SERVICE_BIN="$CARGO_TARGET_DIR/release/fsync-service"
         export DRIVE_NATIVE_BIN="$CARGO_TARGET_DIR/release/fsync"
+        case "$(uname -s)" in
+            Darwin|Linux)
+                cargo build --locked --release -p drive-desktop
+                export DRIVE_DESKTOP_BIN="$CARGO_TARGET_DIR/release/drive-desktop"
+                ;;
+        esac
         cd drive
         export DRIVE_BIN="$bundle" DRIVE_TEST_BUNDLE=1
         npm run build:admin
