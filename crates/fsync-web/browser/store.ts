@@ -5,9 +5,9 @@ type Bytes = Uint8Array<ArrayBuffer>;
 type Edit = ["put", string, Bytes] | ["delete", string] | ["range", string, string];
 type Mutation = [string | IDBKeyRange, Bytes?];
 
-// Sync has already sealed and content-addressed these containers. Keep a
-// distinct record shape so existing AES-wrapped blobs, including unsent
-// offline edits, remain readable without a bulk database migration.
+// The IndexedDB format version is independent of the wire format. Only
+// encrypted v1 suite 1 wire containers can skip the local envelope. Wrap
+// server-readable and unknown formats the same way as legacy offline edits.
 type Container = { version: 2; ciphertext: Bytes };
 const cacheKind = 1;
 const isContainer = (kind: number) => kind === cacheKind || kind === 2 || kind === 4; // Cache, Pending, Pinned
@@ -338,6 +338,14 @@ export function storage(domain: string, syncOrigin: string,
       return this.commitRows(ops);
     }
 
+    private storedBlob(kind: number, id: string, bytes: Bytes): Container | Promise<Bytes> {
+      // fsync_chunk::consts::HEADER_BYTES. The SDK verifies the content and
+      // requested version independently when reading a container.
+      if (isContainer(kind) && bytes[0] === 1 && bytes[1] === 1)
+        return {version:2, ciphertext:bytes};
+      return seal(this.key, "blob:" + kind + ":" + id, bytes);
+    }
+
     private async commitRows(ops: Edit[], containers?: {kind: number; group: [string, Bytes][]; evict?: string[]}) {
       if (!ops.length && !containers?.group.length) return;
       const hasPrivate = ops.some(([, k]) => privateKey(k));
@@ -377,14 +385,22 @@ export function storage(domain: string, syncOrigin: string,
           if (row[1]) row[1] = await seal(this.key, "row:" + row[0], row[1]);
         }));
       }
+      const stored: (Container | Bytes)[] = [];
+      if (containers) {
+        const {kind, group} = containers;
+        // Finish Web Crypto before opening the transaction. Limit concurrent
+        // buffers without splitting one atomic update into separate commits.
+        for (let i = 0; i < group.length; i += 8) {
+          const records = group.slice(i, i+8).map(([id, bytes]) => this.storedBlob(kind, id, bytes));
+          stored.push(...await Promise.all(records));
+        }
+      }
       const tables = containers ? (mutations.length ? ["rows", "blobs"] : "blobs") : "rows";
       await writeTransaction(this.db, tables, tx => {
         if (containers) {
           const blobs = tx.objectStore("blobs");
           for (const id of containers.evict ?? []) blobs.delete(containers.kind + ":" + id);
-          for (const [id, ciphertext] of containers.group) {
-            blobs.put({version:2, ciphertext} satisfies Container, containers.kind + ":" + id);
-          }
+          containers.group.forEach(([id], i) => blobs.put(stored[i], containers.kind + ":" + id));
         }
         if (mutations.length) {
           const rows = tx.objectStore("rows");
@@ -399,9 +415,7 @@ export function storage(domain: string, syncOrigin: string,
 
     async putBlob(kind: number, id: string, bytes: Bytes) {
       const key = kind + ":" + id;
-      const data: Container | Bytes = isContainer(kind)
-        ? {version:2, ciphertext:bytes}
-        : await seal(this.key, "blob:" + key, bytes);
+      const data = await this.storedBlob(kind, id, bytes);
       await write(this.db, "blobs", s => s.put(data, key));
     }
 
