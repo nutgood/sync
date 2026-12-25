@@ -17,6 +17,7 @@ let package = Package(
         .target(name: "DriveKit", dependencies: ["FinderKit"]),
         .target(name: "DriveUI", dependencies: ["DriveKit"]),
         .executableTarget(name: "Drive", dependencies: ["DriveKit", "DriveUI"]),
+        .executableTarget(name: "FinderProbe", dependencies: ["DriveKit"], path: "Tests/FinderProbe"),
         .testTarget(name: "DriveKitTests", dependencies: ["DriveKit"]),
         .testTarget(name: "DriveProviderTests", dependencies: ["DriveKit", "DriveProvider", "FinderKit"]),
         .testTarget(name: "DriveUITests", dependencies: ["DriveKit", "DriveUI", "DriveProvider", "FinderKit"]),

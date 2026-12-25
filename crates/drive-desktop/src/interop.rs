@@ -14,13 +14,23 @@ use tokio::{
 #[ignore = "run with macOS/test.sh on a Mac with Xcode"]
 fn native_mac_roundtrip() {
     fsync_e2e::run_local(async {
-        timeout(Duration::from_secs(230), run())
+        timeout(Duration::from_secs(230), run(false))
             .await
             .expect("native test timeout");
     });
 }
 
-async fn run() {
+#[test]
+#[ignore = "macOS/test-finder.sh temporarily registers an isolated File Provider domain"]
+fn native_mac_finder() {
+    fsync_e2e::run_local(async {
+        timeout(Duration::from_secs(240), run(true))
+            .await
+            .expect("Finder test timeout");
+    });
+}
+
+async fn run(finder: bool) {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let web = base.join("web");
@@ -127,6 +137,25 @@ async fn run() {
         .unwrap(),
     )
     .unwrap();
+    if finder {
+        let probe = env::var_os("DRIVE_FINDER_PROBE").expect("use macOS/test-finder.sh");
+        let result = Command::new(probe)
+            .arg(&fixture)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        assert!(result.success(), "File Provider test failed");
+        owner.flush().await.unwrap();
+        let note = home.node("/Field notes.md").await.unwrap().unwrap();
+        assert_eq!(
+            note.read_all().await.unwrap(),
+            b"Edited by the system provider"
+        );
+        owner.shutdown();
+        server.kill().await.unwrap();
+        return;
+    }
     let package = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../macOS")
         .canonicalize()
