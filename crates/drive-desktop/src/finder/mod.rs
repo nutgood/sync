@@ -1,8 +1,8 @@
 //! Finder uses the already signed-in worker. It can request metadata,
 //! version-bound byte streams and edits, never a session or replica key.
-use crate::{Error, Result, cloud, disk, mirror};
+use crate::{Error, Result, cloud, disk, documents, mirror};
 use fsync_client::{NodeId, Space, Sync, Transfer, VersionId};
-use fsync_client_native::{FileMode, save_file};
+use fsync_client_native::{FileMode, save_document, save_file};
 use fsync_tree::ROOT;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -109,6 +109,29 @@ impl Finder {
         })
     }
 
+    async fn saved_document(
+        &self,
+        id: NodeId,
+        target: &fsync_client::Node,
+        file: &str,
+    ) -> Result<Value> {
+        let mut catalog = self.catalog.lock().await;
+        catalog.refresh(&self.sync, &self.space).await?;
+        let Some(mut item) = catalog.entry(id)? else {
+            return Ok(fault("missing"));
+        };
+        let version = item.version.ok_or(Error::Changed)?;
+        drop(catalog);
+        let content = documents::read(target, version).await?;
+        self.catalog
+            .lock()
+            .await
+            .remember(id, version, &content.frontier)?;
+        let merged = content.text();
+        item.size = merged.len() as u64;
+        Ok(json!({"item":item,"refetch": merged != file}))
+    }
+
     pub async fn run(
         &self,
         query: Query,
@@ -194,6 +217,25 @@ impl Finder {
                 }
                 let source = catalog.target(space, node, false)?;
                 drop(catalog);
+                if item.document {
+                    let target = cloud::node(&source.space, source.node).await?;
+                    let revision = item.version.ok_or(Error::Changed)?;
+                    let content = documents::read(&target, revision).await?;
+                    self.catalog
+                        .lock()
+                        .await
+                        .remember(node, revision, &content.frontier)?;
+                    let bytes = transfer
+                        .run(save_document(
+                            &content,
+                            path.ok_or(Error::Changed)?,
+                            FileMode::CreateNew,
+                        ))
+                        .await?;
+                    let mut item = item;
+                    item.size = bytes;
+                    return Ok(json!({"item": item, "bytes": bytes}));
+                }
                 let (record, stream) = cloud::node(&source.space, source.node)
                     .await?
                     .read_snapshot()
@@ -216,6 +258,22 @@ impl Finder {
                 };
                 if item.folder || item.read_only {
                     return Ok(fault("readonly"));
+                }
+                if item.document {
+                    let location = catalog.target(space, node, true)?;
+                    let base = catalog.base(node, version)?;
+                    drop(catalog);
+                    let file = documents::load(&path.ok_or(Error::Changed)?, &self.data)?;
+                    let target = cloud::node(&location.space, location.node).await?;
+                    let original = match base {
+                        Some(frontier) => frontier,
+                        None if item.version == Some(version) => {
+                            documents::read(&target, version).await?.frontier
+                        }
+                        None => return Ok(fault("stale")),
+                    };
+                    documents::save(&target, &original, &file).await?;
+                    return self.saved_document(node, &target, &file).await;
                 }
                 // Content is bound to the observed version. Moving, renaming
                 // or pinning the same node leaves that version untouched.
@@ -265,7 +323,7 @@ impl Finder {
                 if node == ROOT || current.read_only || !dest.folder || dest.read_only {
                     return Ok(fault("readonly"));
                 }
-                if !disk::usable(&name) {
+                if !disk::usable(&name) || current.document && !documents::is_document_name(&name) {
                     return Ok(fault("invalid"));
                 }
                 if current.metadata != metadata {

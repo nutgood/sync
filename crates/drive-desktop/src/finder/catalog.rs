@@ -34,6 +34,8 @@ pub(crate) struct Record {
     pub read_only: bool,
     #[serde(default)]
     pub share_root: bool,
+    #[serde(default)]
+    pub document: bool,
 }
 
 impl Record {
@@ -50,6 +52,7 @@ impl Record {
             pinned: false,
             read_only: false,
             share_root: false,
+            document: false,
         }
     }
 }
@@ -61,7 +64,7 @@ fn names(items: &[crate::cloud::Item]) -> BTreeMap<NodeId, String> {
     let mut out = BTreeMap::new();
     for item in items
         .iter()
-        .filter(|i| i.folder() || (i.file() && i.version.is_some()))
+        .filter(|i| i.folder() || ((i.file() || i.document()) && i.version.is_some()))
     {
         let name = leaf(&item.path);
         if usable(name) && taken.insert((item.parent, fold(name))) {
@@ -100,7 +103,10 @@ impl Catalog {
                 id BLOB NOT NULL, old_parent BLOB, parent BLOB, body BLOB);
             CREATE INDEX IF NOT EXISTS changes_old ON changes(old_parent,seq);
             CREATE INDEX IF NOT EXISTS changes_new ON changes(parent,seq);
-            CREATE TABLE IF NOT EXISTS pins(id BLOB PRIMARY KEY) WITHOUT ROWID;")?;
+            CREATE TABLE IF NOT EXISTS pins(id BLOB PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS doc_bases(
+                seq INTEGER PRIMARY KEY, id BLOB NOT NULL, version BLOB NOT NULL,
+                frontier BLOB NOT NULL, UNIQUE(id,version));")?;
         let epoch = db.query_row("SELECT token FROM generation", [], |r| r.get(0))?;
         Ok(Self {
             db,
@@ -151,6 +157,7 @@ impl Catalog {
                 pinned: pins.contains(&item.id),
                 read_only: item.conflict || !item.available || item.read_only,
                 share_root: item.share == Some(item.id),
+                document: item.document(),
                 metadata: String::new(),
             };
             records.insert(item.id, r);
@@ -202,6 +209,8 @@ impl Catalog {
             tx.prepare_cached("INSERT INTO changes(id,old_parent) VALUES (?,?)")?
                 .execute(params![id.as_bytes(), parent.as_bytes()])?;
             tx.prepare_cached("DELETE FROM items WHERE id=?")?
+                .execute([id.as_bytes()])?;
+            tx.prepare_cached("DELETE FROM doc_bases WHERE id=?")?
                 .execute([id.as_bytes()])?;
             tx.prepare_cached("DELETE FROM pins WHERE id=?")?
                 .execute([id.as_bytes()])?;
@@ -256,6 +265,46 @@ impl Catalog {
             .mounts
             .snapshot(id, self.listing.as_ref().ok_or(Error::Changed)?)
             .clone())
+    }
+
+    // The base belongs to this replica, never to the user-visible file.
+    // Remember several materialized revisions for delayed, offline saves.
+    pub fn remember(
+        &mut self,
+        id: NodeId,
+        version: VersionId,
+        base: &fsync_client::document::Frontier,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO doc_bases(id,version,frontier) VALUES (?,?,?)",
+            params![id.as_bytes(), version.as_bytes(), serde_json::to_vec(base)?],
+        )?;
+        tx.execute(
+            "DELETE FROM doc_bases WHERE id=?1 AND seq NOT IN
+            (SELECT seq FROM doc_bases WHERE id=?1 ORDER BY seq DESC LIMIT 16)",
+            [id.as_bytes()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn base(
+        &self,
+        id: NodeId,
+        version: VersionId,
+    ) -> Result<Option<fsync_client::document::Frontier>> {
+        let data: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT frontier FROM doc_bases WHERE id=? AND version=?",
+                params![id.as_bytes(), version.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(data
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
     }
 
     pub fn pin(&mut self, ids: &[NodeId], keep: bool) -> Result<()> {
@@ -410,6 +459,7 @@ mod tests {
             pinned: false,
             read_only: false,
             share_root: false,
+            document: false,
         }
     }
 

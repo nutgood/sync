@@ -167,6 +167,12 @@ fn read_at(dir: &File, name: &str) -> Result<File> {
 /// Open an explicit file-picker selection. Stream the original descriptor so
 /// replacing the filename during a transfer cannot switch the source.
 pub fn import_file(path: &Path, data: &Path) -> Result<(String, Stamp, PutSource)> {
+    let (name, file, stamp) = open_import(path, data)?;
+    let (source, _) = Upload::source(file, stamp);
+    Ok((name, stamp, source))
+}
+
+pub fn open_import(path: &Path, data: &Path) -> Result<(String, File, Stamp)> {
     let invalid = || message("Choose a regular file outside Drive’s application data.");
     let name = path
         .file_name()
@@ -183,8 +189,7 @@ pub fn import_file(path: &Path, data: &Path) -> Result<(String, Stamp, PutSource
     }
     let file = read_at(&root_dir(&parent)?, name).map_err(|_| invalid())?;
     let stamp = Stamp::read(&file.metadata()?);
-    let (source, _) = Upload::source(file, stamp);
-    Ok((name.to_owned(), stamp, source))
+    Ok((name.to_owned(), file, stamp))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

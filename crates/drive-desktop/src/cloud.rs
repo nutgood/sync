@@ -54,6 +54,9 @@ impl Item {
     pub fn file(&self) -> bool {
         self.kind == "file"
     }
+    pub fn document(&self) -> bool {
+        self.kind == "document"
+    }
     pub fn matches(&self, b: &Base) -> bool {
         self.id == b.id
             && self.path == b.path
@@ -204,7 +207,7 @@ impl Cloud {
                     mount: row.mount,
                     size: row.size.unwrap_or(0),
                     modified: row.mtime_ms,
-                    version: row.version,
+                    version: row.document_revision.map(VersionId).or(row.version),
                     conflict: row.conflict,
                     starred: row.meta.get(&star) == Some(&MetaValue::Bool(true)),
                     content_type: row.media_type,

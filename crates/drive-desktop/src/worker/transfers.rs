@@ -107,9 +107,10 @@ impl Worker {
         let item = self
             .items
             .iter()
-            .find(|i| i.id == node && i.file())
+            .find(|i| i.id == node && (i.file() || i.document()))
             .ok_or(Error::Changed)?;
         let target = self.target(node, false)?;
+        let document = item.document();
         let total = Rc::new(Cell::new(item.size));
         let job = TransferJob {
             upload: false,
@@ -119,6 +120,16 @@ impl Worker {
         };
         self.transfer(id, job, async move {
             let n = get_node(target.space, target.node).await?;
+            if document {
+                if version.is_some() {
+                    return Err(fsync_client::Error::VersionGone);
+                }
+                let content = n.document().await?.read().await?;
+                let bytes =
+                    fsync_client_native::save_document(&content, destination, FileMode::CreateNew)
+                        .await?;
+                return Ok(json!({"bytes":bytes}));
+            }
             let stream = if let Some(v) = version {
                 let view = n.at(v).await?;
                 if let VersionKind::Content { size, .. } = &view.info.kind {

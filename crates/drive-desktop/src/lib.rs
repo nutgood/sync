@@ -7,6 +7,7 @@ mod auth;
 mod client;
 mod cloud;
 mod disk;
+mod documents;
 mod finder;
 mod index;
 mod mirror;

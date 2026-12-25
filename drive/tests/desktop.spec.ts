@@ -5,7 +5,7 @@ import { readFile, writeFile, rename, symlink } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { action, add, button, bytes, dialog, field, newFolder, open, sync } from "./actions";
+import { action, add, button, bytes, choose, dialog, field, newFolder, open, sync } from "./actions";
 import { credentials, Instance, expect, finishSetup, password, register, test } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { Provider } from "./oidc-provider";
@@ -31,10 +31,10 @@ type Status = {
   drive?: string; api?: string;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
-type Item = { id: string; path: string; parent: string; kind: string; available: boolean; local: boolean; starred: boolean; top: string };
-type FinderChild = { id: string; parent: string; folder: boolean; name: string; version?: string; metadata: string; shareRoot: boolean };
+type Item = { id: string; path: string; parent: string; kind: string; version?: string; available: boolean; local: boolean; starred: boolean; top: string };
+type FinderChild = { id: string; parent: string; folder: boolean; name: string; version?: string; metadata: string; shareRoot: boolean; document: boolean };
 type Reply = {
-  finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; anchor?: string; bytes?: number };
+  finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; refetch?: boolean; anchor?: string; bytes?: number };
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
   items?: { id: string; name: string }[]; snapshot?: string;
   deletion?: { count: number; shortcuts: number; confirmation: string };
@@ -542,3 +542,86 @@ for (const shared of [false, true]) {
     }
   });
 }
+
+test("Finder text saves merge with the rich web document after restart", async ({ page }) => {
+  const host = server("FILES");
+  let mac = new Desktop(host.data);
+  const secret = randomBytes(32).toString("hex");
+  const root = "0".repeat(32);
+  const editor = page.getByRole("textbox", { name: "Document text" });
+  async function finder(query: Record<string, unknown>, file?: string) {
+    const reply = await mac.send("finder", { ticket: randomBytes(16).toString("hex"), query, file });
+    return reply.finder!;
+  }
+  try {
+    await host.start(true, assets);
+    await register(page, host.setup);
+    await button(page, "More upload options").click();
+    await choose(page, "Collaborative document");
+    await field(page, "Document name").fill("Journal");
+    await button(page, "Create document").click();
+    await expect(editor).toBeEditable();
+    await editor.fill("Field 🗂 notes");
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.press("Control+Shift+ArrowRight");
+    await button(page, "Bold").click();
+    await expect(editor.locator(".bold")).toContainText("Field");
+    await button(page, "Fields and list").click();
+    await field(page, "Field name").fill("Owner");
+    await field(page, "Field value").fill("Robin");
+    await button(page, "Add field").click();
+    await field(page, "List item").fill("Draft");
+    await button(page, "Add item").click();
+    await expect(dialog(page).getByText("Draft", { exact: true })).toBeVisible();
+    await button(page, "Done").click();
+    await sync(page);
+
+    await mac.unlock(secret);
+    await mac.send("inspect", { drive: host.origin });
+    await mac.send("password", { username: "robin", password });
+    await approveMac(mac, page);
+    await mac.send("configure", { path: join(host.data, "Drive"), selection: all });
+    await expect.poll(() => mac.status?.state === "synced" && mac.items.map(i => i.path)).toContain("Journal.txt");
+    const listed = (await finder({ op: "page", parent: root })).items!;
+    const entry = listed.find(i => i.name === "Journal.txt")!;
+    expect(entry).toMatchObject({ parent: root, folder: false, document: true });
+    const file = join(host.data, "Journal.txt");
+    const fetch = { op: "fetch", node: entry.id, version: entry.version };
+    const received = await finder(fetch, file);
+    const raw = await readFile(file);
+    expect(received.bytes).toBe(raw.length);
+    expect(raw.toString("utf8")).toBe("Field 🗂 notes");
+    await mac.stop();
+
+    await open(page, "Journal").click();
+    await expect(editor).toHaveText("Field 🗂 notes");
+    await editor.click();
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.insertText("New ");
+    await expect(editor).toHaveText("New Field 🗂 notes");
+    await button(page, "Done").click();
+    await sync(page);
+
+    mac = new Desktop(host.data);
+    await mac.unlock(secret);
+    await expect.poll(() => mac.status?.state === "synced" &&
+      mac.items.some(i => i.id === entry.id && i.version !== entry.version)).toBe(true);
+    await writeFile(file, raw.toString("utf8") + " today");
+    const saved = await finder({ op: "write", node: entry.id, version: entry.version, metadata: entry.metadata }, file);
+    expect(saved.fault).toBeFalsy();
+    expect(saved.refetch).toBe(true);
+    expect(saved.item?.version).not.toBe(entry.version);
+    const destination = join(host.data, "Copy.txt");
+    await mac.send("download", { node: entry.id, destination });
+    expect(await readFile(destination, "utf8")).toBe("New Field 🗂 notes today");
+    await open(page, "Journal").click();
+    await expect(editor).toHaveText("New Field 🗂 notes today", { timeout: 30_000 });
+    await expect(editor.locator(".bold")).toContainText("Field");
+    await button(page, "Fields and list").click();
+    await expect(dialog(page).getByText("Robin", { exact: true })).toBeVisible();
+    await expect(dialog(page).locator(".data bdi.grow")).toHaveText(["Draft"]);
+  } finally {
+    await mac.stop();
+    await host.cleanup();
+  }
+});

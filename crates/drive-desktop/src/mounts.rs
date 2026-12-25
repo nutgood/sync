@@ -142,6 +142,7 @@ impl Mounts {
             }
         }
         if queue.is_empty() {
+            crate::documents::project(items);
             return Ok(view);
         }
         let mut occupied: BTreeSet<_> = items.iter().map(|i| i.id).collect();
@@ -193,7 +194,10 @@ impl Mounts {
             let top = anchor.top;
             anchor.share = Some(root);
             anchor.kind = kind;
-            anchor.version = entry.version;
+            anchor.version = entry
+                .document_revision
+                .map(fsync_client::VersionId)
+                .or(entry.version);
             anchor.available = kind != "document";
             anchor.read_only = !writable;
             anchor.conflict = entry.conflict;
@@ -233,6 +237,7 @@ impl Mounts {
                 items.push(item);
             }
         }
+        crate::documents::project(items);
         items.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(view)
     }
