@@ -28,6 +28,8 @@ pub struct PendingWrite {
     pub state: String,
     /// Code when blocked.
     pub blocked: Option<ErrorCode>,
+    /// Kept for local recovery. Later writes can sync past this change.
+    pub recovery_only: bool,
     /// Ciphertext bytes still to upload.
     pub pending_bytes: u64,
     /// Staged files that can be exported, even after the byte counter reaches zero.
@@ -43,6 +45,7 @@ impl From<&Intent> for PendingWrite {
             label: i.label.clone(),
             state: i.state.as_str().to_string(),
             blocked: i.blocked.as_deref().map(ErrorCode::parse),
+            recovery_only: recovery_only(i),
             pending_bytes: i.pending_bytes,
             // A view also has upload jobs, but its derived pages aren't files.
             staged_files: i
@@ -257,6 +260,52 @@ fn needs_validation(intent: &Intent) -> bool {
         })
 }
 
+/// A soft delete or a move to another space may still be resolved. Only
+/// skip the write when the verified tree proves a permanent deletion, or
+/// when a missing parent was itself a local create parked for that reason.
+async fn unreachable(
+    inner: &Inner,
+    space: &SpaceId,
+    tree: &fsync_tree::TreeState<crate::tree::ClientPages>,
+    node: crate::NodeId,
+    intent: u64,
+) -> Result<&'static str, Error> {
+    use crate::tree::terr;
+    use fsync_tree::{Input, TreeOp};
+    if let Some(record) = tree.record(node).await.map_err(terr)? {
+        if crate::trash::discarded(&record) {
+            return Ok(DESTINATION_DISCARDED);
+        }
+        for parent in tree
+            .ancestors(node)
+            .await
+            .map_err(terr)?
+            .unwrap_or_default()
+        {
+            if tree
+                .record(parent)
+                .await
+                .map_err(terr)?
+                .as_ref()
+                .is_some_and(crate::trash::discarded)
+            {
+                return Ok(DESTINATION_DISCARDED);
+            }
+        }
+    } else if intents(inner, space).await?.iter().any(|row| {
+        row.id < intent
+            && row.blocked.as_deref() == Some(DESTINATION_DISCARDED)
+            && recovery_only(row)
+            && row.ops.iter().any(|op| {
+                matches!(crate::tree::plain_input(op),
+                    Some(Input::Tree(TreeOp::Create { node: created, .. })) if created == node)
+            })
+    }) {
+        return Ok(DESTINATION_DISCARDED);
+    }
+    Ok(DESTINATION_UNREACHABLE)
+}
+
 /// Replay just this intent. Later queued restores must not make an earlier write look safe.
 async fn invalid_destination(
     inner: &Inner,
@@ -280,7 +329,7 @@ async fn invalid_destination(
         if crate::document::is_snapshot(op)
             && !crate::document::snapshot_allowed(cell, &tree, intent, op).await?
         {
-            return Ok(Some("destination_unreachable"));
+            return Ok(Some(DESTINATION_UNREACHABLE));
         }
         let Some(input) = crate::tree::plain_input(op) else {
             continue;
@@ -300,13 +349,12 @@ async fn invalid_destination(
                     .is_some_and(|r| r.mount.is_none() && crate::trash::discarded(&r))
                 {
                     // An unsigned offline restore of a now-discarded file
-                    // cannot succeed. Keep the notice without holding up new
-                    // writes. Never skip an intent with staged user data.
+                    // cannot succeed. Preserve the notice and any staged data.
                     return Ok(Some(
                         if intent.uploads.is_empty() && !crate::document::has_draft(intent) {
                             RESTORE_EXPIRED
                         } else {
-                            "destination_unreachable"
+                            DESTINATION_DISCARDED
                         },
                     ));
                 }
@@ -322,12 +370,14 @@ async fn invalid_destination(
         if let Some(node) = target
             && tree.path(node).await.map_err(terr)?.is_none()
         {
-            return Ok(Some("destination_unreachable"));
+            return Ok(Some(
+                unreachable(inner, &cell.id, &tree, node, intent.id).await?,
+            ));
         }
         if (crate::document::has_draft(intent) || crate::document::is_tag(op))
             && !crate::document::can_sign(inner, cell, &tree, op, &input).await?
         {
-            return Ok(Some("destination_unreachable"));
+            return Ok(Some(DESTINATION_UNREACHABLE));
         }
         tree.apply(
             OpPos {
@@ -341,7 +391,9 @@ async fn invalid_destination(
     }
     for node in restored {
         if tree.path(node).await.map_err(terr)?.is_none() {
-            return Ok(Some("destination_unreachable"));
+            return Ok(Some(
+                unreachable(inner, &cell.id, &tree, node, intent.id).await?,
+            ));
         }
     }
     Ok(None)
@@ -364,6 +416,8 @@ pub(crate) async fn intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, E
 /// for local export. It consumed a device sequence and must never be resent.
 pub(crate) const WRITE_CONFLICT: &str = "write_conflict";
 const RESTORE_EXPIRED: &str = "restore_expired";
+const DESTINATION_DISCARDED: &str = "destination_discarded";
+const DESTINATION_UNREACHABLE: &str = "destination_unreachable";
 
 /// Conflicts are recovery records, not dependencies of later edits or of
 /// checkpoint duties. Ordinary errors (quota, access, etc.) still stop the queue.
@@ -375,6 +429,7 @@ fn recovery_only(i: &Intent) -> bool {
             Some(
                 WRITE_CONFLICT
                     | RESTORE_EXPIRED
+                    | DESTINATION_DISCARDED
                     | crate::document::CONFLICT
                     | crate::streams::HISTORY_CHANGED
             )
@@ -572,6 +627,9 @@ pub(crate) async fn block(
 ) -> Result<(), Error> {
     i.state = IntentState::Blocked;
     i.blocked = Some(code.as_str().to_string());
+    if recovery_only(&i) {
+        i.pending_bytes = 0;
+    }
     put_intent(inner, s, &i).await?;
     if recovery_only(&i)
         && let Some(cell) = inner.space_cell(s)
@@ -637,7 +695,7 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
         {
             crate::document::CONFLICT
         } else {
-            invalid.unwrap_or("destination_unreachable")
+            invalid.unwrap_or(DESTINATION_UNREACHABLE)
         };
         return block(inner, &s, intent, ErrorCode::Other(reason.into())).await;
     }
@@ -912,19 +970,47 @@ async fn flush_locked(
             }
         }
         match first.state {
-            IntentState::Blocked => return Ok(Flushed::Blocked),
-            IntentState::Queued | IntentState::Uploading => {
+            IntentState::Blocked | IntentState::Queued | IntentState::Uploading => {
                 // C-16.5: `cancel` runs under the space mutex and may delete the intent while
                 // its uploads run (they do not hold the mutex). Every write of the intent
                 // here re-reads it under the mutex, so a cancelled intent is never put back.
                 {
-                    let _st = cell.state.lock().await;
+                    let mut st = cell.state.lock().await;
                     let Some(mut i) = load_intent(inner, &s, first.id).await? else {
                         continue;
                     };
+                    if i.state != first.state || i.signed != first.signed {
+                        continue;
+                    }
+                    // Don't spend quota uploading bytes to a known discarded
+                    // destination. A soft deletion can also become permanent
+                    // while a write waits for a restore or additional quota.
+                    // Use only the verified tree on hand. Ready writes are
+                    // checked again after catch-up, just before signing.
+                    if i.signed.is_none()
+                        && i.derivative.is_none()
+                        && matches!(
+                            i.blocked.as_deref(),
+                            None | Some(DESTINATION_UNREACHABLE | "quota_exceeded")
+                        )
+                        && cell.view().is_some_and(|v| {
+                            v.state
+                                .min_engine_at(v.state.len(), fsync_proto::op::TREE_ENGINE)
+                                >= 2
+                        })
+                        && needs_validation(&i)
+                        && let Some(code @ (DESTINATION_DISCARDED | RESTORE_EXPIRED)) =
+                            invalid_destination(inner, cell, &mut st, &i).await?
+                    {
+                        block(inner, &s, i, ErrorCode::Other(code.into())).await?;
+                        continue;
+                    }
+                    if i.state == IntentState::Blocked {
+                        return Ok(Flushed::Blocked);
+                    }
                     if crate::streams::stale(cell, &i)? {
                         if i.derivative.is_some() {
-                            drop(_st);
+                            drop(st);
                             cancel(inner, cell, i.id).await?;
                             continue;
                         }

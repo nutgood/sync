@@ -4382,8 +4382,15 @@ Preserve a signed batch with an uncertain outcome until its identity is
 settled. A stale document edit can become `document_conflict`. A signed
 change accepted by the server but ineffective in the folded tree can become
 `write_conflict`. A stale guarded stream write becomes `history_changed`.
-Blocked intents stay visible in `Sync::pending_writes` and are excluded from
-the active projection. Export the available staged content or recovery
+An unsigned write whose destination was permanently deleted becomes
+`destination_discarded`, including dependent creates below a local folder
+that could never sync. An ordinary move to Trash stays retryable as
+`destination_unreachable`. If a later permanent deletion is verified,
+the next flush reclassifies that blocked write. A restore that expired
+without staged data becomes `restore_expired`.
+Blocked intents stay visible in `Sync::pending_writes`. Entries with
+`recovery_only` are excluded from the active projection and let subsequent
+changes sync. Retrying leaves them available locally. Export the staged content or recovery
 draft before discarding it. A pending tag alone has no standalone edit
 draft. Background work can continue even when `Space::flush` reports a
 blocked intent.

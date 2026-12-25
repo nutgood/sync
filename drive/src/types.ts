@@ -122,7 +122,7 @@ export interface Invite extends InvitePolicy {
 }
 export interface Incoming { id: Id; from: string; role: Role; status: string; space?: Id }
 export interface Access { members: Member[]; invites: Invite[] }
-export interface Pending { space: Id; intent: number; label: string; state: string; blocked: string | null; bytes: number; staged: number }
+export interface Pending { space: Id; intent: number; label: string; state: string; blocked: string | null; bytes: number; staged: number; recoveryOnly: boolean }
 export interface Checkpoint { seq: number; signed: number; objections: number }
 export type StagedFile={space:Id;parent:Id;name:string;size:number;media:string|null};
 export type DriveEvent =

@@ -683,6 +683,7 @@ fn trash_upgrade_preserves_staged_bytes_if_a_new_policy_invalidates_a_signed_edi
     assert!(block_on(copy.flush()).is_err());
     assert_eq!(block_on(copy.pending()).unwrap()[0].state, "sent");
     srv.set_intercept(|_| None);
+    put(&copy, "/unrelated", vec![9]);
     block_on(old.delete()).unwrap();
     let plan = block_on(s.plan_trash(&[old.id()])).unwrap();
     block_on(s.discard_trash(plan)).unwrap();
@@ -691,6 +692,69 @@ fn trash_upgrade_preserves_staged_bytes_if_a_new_policy_invalidates_a_signed_edi
     assert_eq!(pending.len(), 1);
     let exported = block_on(b.export_pending_files(copy.id(), pending[0].intent)).unwrap();
     assert_eq!(exported[0].1, vec![2, 3, 4]);
+    block_on(a.flush()).unwrap();
+    let unrelated = block_on(s.node("/unrelated")).unwrap().unwrap();
+    assert_eq!(block_on(unrelated.read_all()).unwrap(), vec![9]);
+}
+
+#[test]
+fn discarded_parent_keeps_offline_creates_recoverable_without_blocking_the_queue() {
+    for initially_in_trash in [false, true] {
+        let email = "offline@example.org";
+        let srv = server();
+        let store = MemoryStore::new();
+        let a = open(&srv, &store, email, "laptop");
+        signed_up(&a);
+        let s = block_on(a.create_space("files")).unwrap();
+        block_on(s.mkdir("/old/sub")).unwrap();
+        block_on(a.flush()).unwrap();
+        let b = crate::testing::flows::second_device(&srv, &a, email);
+        let remote = block_on(b.space("files")).unwrap();
+        let root = block_on(remote.node("/old")).unwrap().unwrap();
+        let large = data(17, 300_000);
+        put(&s, "/old/sub/nested/draft", vec![1, 2]);
+        put(&s, "/old/sub/nested/later", large.clone());
+        put(&s, "/unrelated", vec![5]);
+        block_on(root.delete()).unwrap();
+        let plan = block_on(remote.plan_trash(&[root.id()])).unwrap();
+        if initially_in_trash {
+            block_on(a.flush()).unwrap();
+            let rows = block_on(s.pending()).unwrap();
+            assert_eq!(
+                rows[0].blocked.as_ref().unwrap().as_str(),
+                "destination_unreachable"
+            );
+            assert!(block_on(remote.node("/unrelated")).unwrap().is_none());
+        }
+        block_on(remote.discard_trash(plan)).unwrap();
+        // There is room for the unrelated write, but not the doomed upload.
+        let used = srv.state.borrow().used_bytes;
+        srv.set_quota(Some(used + 4096));
+        block_on(a.flush()).unwrap();
+        block_on(b.flush()).unwrap();
+        let node = block_on(remote.node("/unrelated"))
+            .unwrap()
+            .expect("unrelated upload");
+        assert_eq!(block_on(node.read_all()).unwrap(), vec![5]);
+        drop((s, a));
+
+        let a = open(&srv, &store, email, "laptop");
+        block_on(a.retry_blocked()).unwrap();
+        block_on(a.flush()).unwrap();
+        let rows = block_on(a.pending_writes()).unwrap();
+        assert_eq!(rows.len(), 2);
+        for ((space, row), bytes) in rows.iter().zip([vec![1, 2], large]) {
+            assert!(row.recovery_only);
+            assert_eq!(
+                row.blocked.as_ref().unwrap().as_str(),
+                "destination_discarded"
+            );
+            assert_eq!(
+                block_on(a.export_pending_files(*space, row.intent)).unwrap()[0].1,
+                bytes
+            );
+        }
+    }
 }
 
 #[test]

@@ -32,6 +32,7 @@
       case "not_admin": return "Only an admin can make this change";
       case "quota_exceeded": return "The owner’s storage is full";
       case "destination_unreachable": case "not_found": return "Destination moved or deleted";
+      case "destination_discarded": return "This file or its folder was permanently deleted";
       case "document_conflict": return "The document or its base revision is unavailable";
       case "restore_expired": return "This item was permanently deleted before the restore could sync";
       case "write_conflict": return "This change could not be applied. Export a copy to keep it";
@@ -41,7 +42,7 @@
       case "signin_required": case "unauthorized": return "Sign in again to continue";
       case "rate_limited": return "Waiting for the server";
       case null: {
-        const previous = queue?.find(other => other.space === p.space && other.intent < p.intent);
+        const previous = queue?.find(other => !other.recoveryOnly && other.space === p.space && other.intent < p.intent);
         return writeStage(p, previous, status, paused, traffic);
       }
       default: return "Couldn’t sync this change";
@@ -145,7 +146,8 @@
       <div class="activity-row">
         <div>
           <strong><bdi>{p.label}</bdi></strong>
-          <p>{pendingReason(p)}{p.bytes ? " · " + readable(p.bytes) + " remaining" : ""}</p>
+          <p>{pendingReason(p)}{p.bytes && !p.recoveryOnly ? " · " + readable(p.bytes) + " remaining" : ""}</p>
+          {#if p.recoveryOnly}<p>Other changes can still sync.</p>{/if}
           {#if p.staged && p.blocked}<p>Export a copy before discarding this change.</p>{/if}
         </div>
         <div class="button-group">

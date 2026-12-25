@@ -823,7 +823,8 @@ impl Drive {
                 return Ok(Value::Array(writes.into_iter().map(|(space,intent)|
                     json!({"space":space,"intent":intent.intent,
                         "label":intent.label,"state":intent.state,"blocked":intent.blocked.as_ref().map(|c|c.as_str()),
-                        "bytes":intent.pending_bytes,"staged":intent.staged_files})).collect()));
+                        "bytes":intent.pending_bytes,"staged":intent.staged_files,
+                        "recoveryOnly":intent.recovery_only})).collect()));
             }
             Retry => self.device()?.retry_blocked().await?,
             Cancel { space, intent } => self.device()?.discard_pending_write(space, intent).await?,
