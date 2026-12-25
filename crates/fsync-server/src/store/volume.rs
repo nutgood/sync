@@ -1,4 +1,4 @@
-//! Pair a PostgreSQL database with its encrypted object volume. A failed
+//! Pair an external metadata database with its file volume. A failed
 //! mount, a changed secret or accidentally removing the URL must fail closed.
 //! A pending marker lets startup resume across a crash at the commit boundary.
 use super::{
@@ -11,7 +11,25 @@ use std::{fs, io::Write, path::Path};
 const MARKER: &str = "postgres-volume";
 const PENDING: &str = ".postgres-volume.pending";
 pub(crate) const ID: &[u8] = b"storage/volume";
-const MISMATCH: &str = "PostgreSQL and the data directory do not match. Check the database URL and restore the paired volume.";
+const FDB_MARKER: &str = "foundationdb-volume";
+const FDB_PENDING: &str = ".foundationdb-volume.pending";
+const MISMATCH: &str = "Metadata and the data directory do not match. Check the database configuration and restore the paired volume.";
+
+/// Distinct names prevent accidentally attaching a PostgreSQL volume to an
+/// empty FoundationDB prefix (or vice versa), including interrupted startups.
+fn names(cfg: &Config) -> Result<(&'static str, &'static str), StoreError> {
+    let (active, other) = if cfg.foundationdb.enabled() {
+        ((FDB_MARKER, FDB_PENDING), (MARKER, PENDING))
+    } else {
+        ((MARKER, PENDING), (FDB_MARKER, FDB_PENDING))
+    };
+    if cfg.data_dir.join(other.0).try_exists().map_err(io)?
+        || cfg.data_dir.join(other.1).try_exists().map_err(io)?
+    {
+        return Err(error(MISMATCH));
+    }
+    Ok(active)
+}
 
 fn error(msg: &str) -> StoreError {
     StoreError::Backend(msg.to_owned())
@@ -22,7 +40,7 @@ fn io(e: std::io::Error) -> StoreError {
 
 /// Inspect the filesystem containing a directory before creating anything
 /// there. A required network volume must never fall back to the local disk.
-pub fn check_mount(dir: &Path, postgres: bool, require_nfs: bool) -> Result<(), StoreError> {
+pub fn check_mount(dir: &Path, external: bool, require_nfs: bool) -> Result<(), StoreError> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{NFS_SUPER_MAGIC, statfs};
@@ -37,9 +55,9 @@ pub fn check_mount(dir: &Path, postgres: bool, require_nfs: bool) -> Result<(), 
                             "NFS is required. Mount the configured export before starting Sync.",
                         ));
                     }
-                    if nfs && !postgres {
+                    if nfs && !external {
                         return Err(error(
-                            "Use PostgreSQL for metadata on NFS. SQLite requires a local filesystem.",
+                            "Use external metadata on NFS. SQLite requires a local filesystem.",
                         ));
                     }
                     return Ok(());
@@ -55,7 +73,7 @@ pub fn check_mount(dir: &Path, postgres: bool, require_nfs: bool) -> Result<(), 
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (dir, postgres);
+        let _ = (dir, external);
         if require_nfs {
             return Err(error("NFS mount verification requires a Linux host"));
         }
@@ -69,12 +87,14 @@ pub fn verify_volume(cfg: &Config, db: &dyn MetaStore) -> Result<(), StoreError>
     if !cfg.blobs_dir().is_dir() {
         return Err(error("Encrypted object storage is unavailable."));
     }
+    let external = cfg.database.enabled() || cfg.foundationdb.enabled();
     if cfg.require_nfs {
-        check_mount(&cfg.data_dir, cfg.database.enabled(), true)?;
-        check_mount(&cfg.blobs_dir(), cfg.database.enabled(), true)?;
+        check_mount(&cfg.data_dir, external, true)?;
+        check_mount(&cfg.blobs_dir(), external, true)?;
     }
-    let expected = if cfg.database.enabled() {
-        Some(marker(&cfg.data_dir.join(MARKER))?.ok_or_else(|| error(MISMATCH))?)
+    let expected = if external {
+        let (active, _) = names(cfg)?;
+        Some(marker(&cfg.data_dir.join(active))?.ok_or_else(|| error(MISMATCH))?)
     } else {
         check_sqlite(&cfg.data_dir)?;
         None
@@ -143,6 +163,13 @@ pub(crate) fn file_sqlite(cfg: &Config) -> Result<SqliteStore, StoreError> {
 }
 
 pub(crate) fn check_sqlite(dir: &Path) -> Result<(), StoreError> {
+    if dir.join(FDB_MARKER).try_exists().map_err(io)?
+        || dir.join(FDB_PENDING).try_exists().map_err(io)?
+    {
+        return Err(error(
+            "this volume uses FoundationDB. Check the database configuration.",
+        ));
+    }
     if dir.join(MARKER).try_exists().map_err(io)? || dir.join(PENDING).try_exists().map_err(io)? {
         return Err(error(
             "this volume uses PostgreSQL. Check the database configuration.",
@@ -187,10 +214,14 @@ fn sync_marker_dir(_dir: &Path) -> Result<(), StoreError> {
 
 /// Run on a blocking thread. Only the caller holding the data directory
 /// lock may request an import. The old database is never removed.
-pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<(), StoreError> {
+pub(crate) fn attach(cfg: &Config, db: &dyn MetaStore, migrate: bool) -> Result<(), StoreError> {
+    if migrate && cfg.foundationdb.enabled() {
+        return Err(error("migrate-postgres cannot import into FoundationDB"));
+    }
     let dir = &cfg.data_dir;
-    let active = dir.join(MARKER);
-    let pending = dir.join(PENDING);
+    let (name, unfinished) = names(cfg)?;
+    let active = dir.join(name);
+    let pending = dir.join(unfinished);
     let mut existing = None;
     db.read(&mut |tx| {
         existing = tx.get(Table::Host, ID)?;
@@ -223,9 +254,11 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
             || (cfg.blobs_dir().try_exists().map_err(io)?
                 && fs::read_dir(cfg.blobs_dir()).map_err(io)?.next().is_some())
         {
-            return Err(error(
-                "existing data directory. Back it up, stop the server and run drive migrate-postgres first.",
-            ));
+            return Err(error(if cfg.foundationdb.enabled() {
+                "FoundationDB needs a new, empty volume or the original paired data directory."
+            } else {
+                "existing data directory. Back it up, stop the server and run drive migrate-postgres first."
+            }));
         }
         None
     };
@@ -251,7 +284,11 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
     sync_marker_dir(dir)?;
     db.write(&mut |tx| {
         if !empty(tx)? {
-            return Err(error("PostgreSQL destination must be empty"));
+            return Err(error(if cfg.foundationdb.enabled() {
+                "FoundationDB destination must be empty"
+            } else {
+                "PostgreSQL destination must be empty"
+            }));
         }
         if let Some(source) = &source {
             source.read(&mut |src| copy_rows(src, tx))?;
@@ -328,6 +365,46 @@ mod tests {
         assert!(check_mount(&data, true, true).is_err());
         assert!(check_mount(&data, true, false).is_ok());
         assert!(!data.exists());
+    }
+
+    #[test]
+    fn separate_external_markers_survive_interruption_and_reject_wrong_databases() {
+        // The pairing contract is backend-independent. Keep these two test
+        // metadata stores separate from the blob directory under test.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        fs::create_dir_all(cfg.blobs_dir()).unwrap();
+        cfg.foundationdb.cluster_file = Some(dir.path().join("test.cluster"));
+        let first = SqliteStore::open(dir.path().join("one.sqlite")).unwrap();
+        let wrong = SqliteStore::open(dir.path().join("two.sqlite")).unwrap();
+        let marker = cfg.data_dir.join(FDB_MARKER);
+        let pending = cfg.data_dir.join(FDB_PENDING);
+        attach(&cfg, &first, false).unwrap();
+        assert!(marker.is_file());
+        assert!(!cfg.data_dir.join(MARKER).exists());
+        assert!(check_sqlite(&cfg.data_dir).is_err());
+        assert!(attach(&cfg, &first, true).is_err());
+        assert!(attach(&cfg, &wrong, false).is_err());
+        assert!(verify_volume(&cfg, &wrong).is_err());
+        verify_volume(&cfg, &first).unwrap();
+        let original = fs::read(&marker).unwrap();
+        fs::rename(&marker, &pending).unwrap();
+        assert!(verify_volume(&cfg, &first).is_err());
+        assert!(check_sqlite(&cfg.data_dir).is_err());
+        let mut pg = cfg.clone();
+        pg.foundationdb = Default::default();
+        pg.database.url = Some("postgresql://unused/test".into());
+        assert!(attach(&pg, &first, false).is_err());
+        assert!(verify_volume(&pg, &first).is_err());
+        attach(&cfg, &first, false).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), original);
+        assert!(!pending.exists());
+        fs::write(cfg.data_dir.join(PENDING), [1; 32]).unwrap();
+        assert!(attach(&cfg, &first, false).is_err());
+        assert!(verify_volume(&cfg, &first).is_err());
     }
 
     #[test]

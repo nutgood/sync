@@ -326,7 +326,11 @@ async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || -> Result<Arc<dyn MetaStore>, StoreError> {
         cfg.validate_metadata()?;
-        store::check_mount(&cfg.data_dir, cfg.database.enabled(), cfg.require_nfs)?;
+        store::check_mount(
+            &cfg.data_dir,
+            cfg.database.enabled() || cfg.foundationdb.enabled(),
+            cfg.require_nfs,
+        )?;
         if cfg.require_nfs {
             store::check_mount(&cfg.blobs_dir(), true, true)?;
         }
@@ -351,6 +355,12 @@ async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
             return Err(StoreError::Backend(
                 "S3 configuration missing for this data directory".into(),
             ));
+        }
+        #[cfg(feature = "foundationdb")]
+        if cfg.foundationdb.enabled() {
+            let db = store::FoundationStore::open(&cfg.foundationdb)?;
+            store::volume::attach(&cfg, &db, false)?;
+            return Ok(Arc::new(db));
         }
         if cfg.database.enabled() {
             let db = PostgresStore::open(&cfg.database)?;

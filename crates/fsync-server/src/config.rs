@@ -793,9 +793,10 @@ impl Config {
             if self.database.enabled() {
                 return Err(Backend("configure only one metadata database".into()));
             }
-            if self.s3.is_none() || self.require_nfs {
+            if self.cluster && self.s3.is_none() {
                 return Err(Backend(
-                    "FoundationDB requires S3 with private local scratch space".into(),
+                    "A FoundationDB API cluster requires S3 with private local scratch space"
+                        .into(),
                 ));
             }
             if self.cluster && self.foundationdb.live_addr.is_none() {

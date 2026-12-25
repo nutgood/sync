@@ -224,7 +224,11 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     }
     let mut s3 = None;
     fsync_server::blob::S3Config::apply_env(&mut s3, |k| std::env::var(k).ok())?;
-    fsync_server::store::check_mount(&cli.data, database.enabled(), cli.require_nfs)?;
+    fsync_server::store::check_mount(
+        &cli.data,
+        database.enabled() || foundationdb.enabled(),
+        cli.require_nfs,
+    )?;
     create_data(&cli.data)?;
     if cli.wait_for_database > 0 {
         let wait = std::time::Duration::from_secs(cli.wait_for_database.into());
