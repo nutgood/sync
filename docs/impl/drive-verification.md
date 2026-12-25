@@ -24,10 +24,17 @@ WebKit needs an active network interface even when all traffic stays on loopback
 | [Devices](../../drive/tests/devices.spec.ts) | Pair, revoke, take a stopped-server backup, recover on a fresh profile and check the downloaded bytes. |
 | [Transfers](../../drive/tests/transfers.spec.ts) | Check rates and acknowledgements, send small files in a batch, recover a failed ZIP and reconnect after a local outage. |
 | [Streaming](../../drive/tests/transfer.spec.ts) | Interrupt a save, verify the previous destination, recover an unread range, compare the saved bytes and test constrained devices and unavailable workers. |
+| [Playback](../../drive/tests/playback.spec.ts) | Seek in a video larger than 128 MiB as the owner and a guest. Check the byte ranges, a hard reload, split origins and fallback playback. |
+| [PDFs](../../drive/tests/pdf.spec.ts) | Search, rotate a page, select text, recover a short read and keep large files out of the whole-file path. |
+| [Tables](../../drive/tests/csv.spec.ts) and [text](../../drive/tests/reader.spec.ts) | Round-trip quoted cells and Markdown with line endings intact. Preserve JSON numbers and duplicate keys. Check that untrusted HTML stays inert. |
+| [Archives](../../drive/tests/archives.spec.ts) and [books](../../drive/tests/books.spec.ts) | Extract a single ZIP entry, read a comic or embedded Apple preview and navigate EPUB chapters without fetching third-party resources. |
+| [Trash](../../drive/tests/trash.spec.ts) | Check quota recovery, nested items, cancellation, stale confirmations and access to shared spaces after removal. |
+| [Filesystem libraries](../../drive/tests/filesystem.spec.ts) | On Linux, edit ordinary files from Drive and outside it. Exercise concurrent changes, interrupted transfers, restore, permanent deletion and the admin view. |
 | [Folder listings](../../drive/tests/folder-refresh.spec.ts) | Refresh immediately when idle and coalesce changes during a slow listing. |
 | [Shared tabs](../../drive/tests/tabs.spec.ts) | Close the original tab during an upload, refresh two tabs, verify changes offline and isolate download progress. |
 | [Reload](../../drive/tests/refresh.spec.ts) | Reopen a pending upload across refresh and check that the one-use handoff expires. |
 | [Office](../../drive/tests/office.spec.ts) | Start editing before installation, keep unsaved changes and the edit lock, reopen saved files and verify Writer, Calc and Impress. |
+| [Document imports](../../drive/tests/imports.spec.ts) | Make editable copies of older Office documents while retaining the original bytes. Distinguish templates from source files with the same extension. |
 | [Office hosting](../../drive/tests/office-host.spec.ts) | Check the isolated renderer, optional mirror and disabled or manual installation policies. |
 | [Concurrent edits](../../drive/tests/documents.spec.ts) | Edit offline on two devices, reconnect, merge and compare. |
 | [Sharing](../../drive/tests/sharing.spec.ts) | Isolate shared folders, invite a writer, verify selection direction and remove access. |
@@ -44,6 +51,9 @@ WebKit needs an active network interface even when all traffic stays on loopback
 
 - Set `DRIVE_TEST_PREVIOUS_WEB` to an older web bundle to test pending uploads across a storage upgrade. For the reverse direction, set `DRIVE_TEST_ROLLBACK_WEB` to a compatible fallback bundle. The [refresh tests](../../drive/tests/refresh.spec.ts) then stage unsent data, replace the UI on the same origin and verify the finished file on a second device. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
 - For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test direct vendor downloads. The combined and split deployments each download a full suite into a fresh Chromium profile. The [split test](../../drive/tests/origins.spec.ts) starts typing during installation, switches to Writer and verifies the saved text after a reload without fetching the components again.
+- Set `DRIVE_TEST_SOFFICE` to the path of the LibreOffice executable alongside `DRIVE_TEST_OFFICE_DIR` to generate the full set of import fixtures. Without the executable or a prepared `DRIVE_TEST_IMPORT_DIR`, the conversion test uses a single RTF file.
+- For playback, install FFmpeg with libvpx and libx264. Codec support also depends on the browser. Set `DRIVE_TEST_WEBM` to the absolute path of a disposable seekable WebM larger than 128 MiB to use it for both encrypted and Linux filesystem playback. Set `DRIVE_TEST_MEDIA_PAUSE_MS=180000` to seek after a three-minute pause.
+- On Linux, set `DRIVE_TEST_HANDOVER=1` to include a bandwidth drop during a native library upload and download. This adds several minutes.
 - Run the [transfer benchmarks](drive-transfers.md) separately to compare the time until the name appears, the local save, peer visibility and a verified cold download.
 
 ## Exercise PostgreSQL
@@ -72,6 +82,7 @@ DRIVE_TEST_NATIVE_URL_FILE="$HOME/test-db/native" \
 | --- | --- |
 | `./drive.sh test-compose` | Replaces containers over loopback HTTP and proxied HTTPS. Tests PostgreSQL 19, operator key rotation and recovery from a paired backup in a fresh project. |
 | [Prebuilt Compose tests](../../deploy/compose/README.md#rehearse-recovery-and-replica-handoff) | Reuse the three runtime images. Exercise split origins, TLS object storage, one to three API replicas, leader replacement and recovery into a fresh browser. |
+| [FoundationDB recovery](../foundationdb.md#back-up-and-recover) | Check writes through a process failure and full restart. Restore the database and its objects together in isolation. |
 | [`deploy/helm/check.sh`](../../deploy/helm/check.sh) | Lints the chart and checks valid and invalid configurations offline. |
 | `DRIVE_TEST_KIND_CONTEXT=kind-my-cluster ./drive.sh test-helm` | Starts a three-instance PostgreSQL 19 cluster, checks the operator’s live database and TLS readings, replaces the primary, writes again, restores to another release and verifies downloaded bytes. |
 

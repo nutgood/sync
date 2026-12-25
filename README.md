@@ -46,6 +46,7 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 **Update clients together.** Let pending edits finish and close old tabs. The first permanent deletion or newly published preview by an owner [upgrades that space to tree engine 2](docs/impl/drive.md#upgrading-an-encrypted-space). Older clients and service accounts need an update to continue syncing it.
 
 - [Run multiple Sync API servers](docs/replicas.md) with shared S3 storage. Use the [PostgreSQL cluster profile](charts/sync/README.md#run-multiple-api-replicas) or [FoundationDB for a new distributed installation](docs/foundationdb.md).
+- [Compare hosting options](docs/impl/benchmarks/README.md#hosting) in the offline report. Explore browser transfers, signed API requests, database recovery and storage estimates.
 - [Measure metadata and test throughput](docs/scale.md) with real uploads, retention and object deletion.
 - [Monitor Sync with Prometheus](docs/monitoring.md) for transfer rates, interrupted responses, storage pressure and replica health.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
@@ -63,8 +64,9 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 5. **Work offline.** Use **Make available offline** on a folder. Check **Offline files**, disconnect, open the downloaded files and add a note. Reconnect and watch it arrive in the second browser. Use [File views](docs/impl/views.md) to publish an encrypted index and verify it on the other device.
 6. **Write together.** Open a new collaborative document in both profiles. Format some text, name a version and edit on each device. [Documents](docs/impl/documents.md) describes merging, restore and plain-text exports.
 7. **Try the other APIs.** Connect a [service account](docs/impl/machines.md#connect-an-automation-client) for automation or try temporary folder access. Use [Developer tools](docs/impl/developer-tools.md) to inspect the signed log, merge edits to a shared mosaic and fetch a blob by its manifest ID.
-
 8. **Edit Office files.** Choose **New Office file** to start a document, spreadsheet or presentation. On narrow screens, open the arrow beside **Upload**. You can also open a DOCX, XLSX or PPTX, change text or values and save it as a new encrypted version. Use **Edit a copy** to import older Word, Excel or PowerPoint files without changing the original. See [Office in Drive](docs/impl/office.md) for full layouts, local recovery and PDF export.
+9. **Play or read part of a file.** Open a video your browser supports and seek to a later scene. Try the same in a fresh view-only link. With service workers enabled, Drive requests the ranges it needs as you play. For a large PDF, jump to a page or search for text. In a ZIP, use **Search archive** to find and download one entry.
+10. **Empty Trash.** Move a test folder to Trash. Review the item count, cancel, and check that the folder is still there. Only confirm permanent removal on disposable data. See [what gets removed](docs/impl/drive.md#empty-trash) for shared items, old clients and retention.
 
 See the [two-browser guide](docs/impl/drive.md) for detailed steps, including what recipients can see after an access change.
 
@@ -151,6 +153,7 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh proof` | Advances a test clock, truncates logs, recovers a cold device and replaces a released checkpoint on a returning device. |
 | `./drive.sh proof-web` | Removes the original log on a disposable host and verifies recovery, a 1 MiB download and a later write through a new browser profile. |
 | `cargo test --workspace --locked` | Runs the native workspace tests, including protocol, persistence and multi-device flows. |
+| `(cd drive && npm ci && npm run report:hosting)` | Creates `dist/sync-hosting.html` at the repository root. Open it locally to compare the recorded measurements. |
 | `./drive.sh storage --shape drive --nodes 1e6 --verify` | Builds a million-node tree, seals every page and checks the recovered bytes. |
 | `./drive.sh storage --shape drive --nodes 1e6 --verify --changes 10,100,1000` | Measures extra encrypted pages for a second checkpoint. Temporarily stores the original tree and index. |
 
