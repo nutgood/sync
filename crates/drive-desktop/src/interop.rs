@@ -163,6 +163,26 @@ async fn run() {
         b"Saved by File Provider!!"
     );
     assert!(home.node("/Private.txt").await.unwrap().is_none());
+    let conflict = home
+        .directory()
+        .await
+        .unwrap()
+        .children(fsync_tree::ROOT, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name.starts_with("New title (Mac conflict "))
+        .unwrap();
+    assert_eq!(
+        home.node_by_id(conflict.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap(),
+        b"Both changes must survive"
+    );
     assert_eq!(
         home.node("/Archive/Upload.txt")
             .await

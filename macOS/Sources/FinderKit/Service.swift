@@ -72,6 +72,7 @@ package struct FinderReply: Codable, Sendable {
     package let removed: [String]?
     package let anchor, cursor: String?
     package let more: Bool?
+    package let refetch: Bool?
     package let bytes: UInt64?
 
     package func validate() throws {

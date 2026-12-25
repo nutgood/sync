@@ -2,6 +2,17 @@ import FileProvider
 import FinderKit
 import Foundation
 
+// NSXPCConnection supports sending from multiple threads. Do not retain
+// the connection from its own exported object.
+private final class ProgressChannel: @unchecked Sendable {
+    private weak var channel: NSXPCConnection?
+    init(_ channel: NSXPCConnection) { self.channel = channel }
+    func report(_ ticket: String, _ bytes: Int64, _ total: Int64) {
+        (channel?.remoteObjectProxyWithErrorHandler { _ in } as? DriveFinderHandshake)?
+            .progress(ticket, bytes: bytes, total: total)
+    }
+}
+
 /// One domain per local enrollment. Disconnecting retires the domain, so
 /// an old dataless file cannot be resolved against a different account.
 @MainActor
@@ -50,7 +61,7 @@ package final class FinderDomain {
                 let domains = try await NSFileProviderManager.domains()
                 try Task.checkCancellation()
                 let target: NSFileProviderDomain
-                if let current = domains.first(where: { $0.identifier == identifier }) {
+                if let current = domains.first(where: { $0.identifier == self.identifier }) {
                     target = current
                 } else {
                     target = NSFileProviderDomain(identifier: identifier, displayName: name)
@@ -68,9 +79,9 @@ package final class FinderDomain {
                 }
                 let channel = try await service.fileProviderConnection()
                 try Task.checkCancellation()
-                let bridge = FinderHost(worker) { [weak channel] ticket, bytes, total in
-                    (channel?.remoteObjectProxyWithErrorHandler { _ in } as? DriveFinderHandshake)?
-                        .progress(ticket, bytes: bytes, total: total)
+                let relay = ProgressChannel(channel)
+                let bridge = FinderHost(worker) { ticket, bytes, total in
+                    relay.report(ticket, bytes, total)
                 }
                 channel.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
                 channel.exportedObject = bridge
@@ -83,7 +94,7 @@ package final class FinderDomain {
                 let accepted: Bool = await withCheckedContinuation { reply in
                     let proxy = channel.remoteObjectProxyWithErrorHandler { _ in reply.resume(returning: false) }
                     guard let port = proxy as? DriveFinderHandshake else { reply.resume(returning: false); return }
-                    port.attach(identifier.rawValue) { reply.resume(returning: $0) }
+                    port.attach(self.identifier.rawValue) { reply.resume(returning: $0) }
                 }
                 try Task.checkCancellation()
                 guard accepted else { throw NSFileProviderError(.serverUnreachable) }

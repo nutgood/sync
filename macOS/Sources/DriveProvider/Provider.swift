@@ -90,25 +90,9 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                     var query = FinderQuery("write", node: id)
                     query.version = try ProviderFiles.token(baseVersion.contentVersion)
                     query.metadata = meta
-                    do {
-                        result = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
-                    } catch let error as NSFileProviderError where error.code == .versionNoLongerAvailable {
-                        if options.contains(.failOnConflict) { throw NSFileProviderError(.localVersionConflictingWithServer) }
-                        // Preserve the user's bytes as a sibling before asking
-                        // File Provider to fetch the newer version of the original.
-                        let current = try await link.request(FinderQuery("item", node: id)).requireItem()
-                        var copy = FinderQuery("create")
-                        copy.folder = false
-                        copy.parent = current.parent
-                        let filename = current.name as NSString
-                        let suffix = filename.pathExtension
-                        let base = filename.deletingPathExtension.prefix(38)
-                        let tag = UUID().uuidString.prefix(8)
-                        copy.name = "\(base) (Mac conflict \(tag))" + (suffix.isEmpty ? "" : "." + suffix.prefix(12))
-                        _ = try await ProviderFiles.save(copy, from: url, link: link, progress: progress)
-                        completionHandler(ProviderItem(current), [], true, nil)
-                        return
-                    }
+                    result = try await ProviderFiles.saveEdit(query, from: url, requestedName: item.filename,
+                                                              failOnConflict: options.contains(.failOnConflict),
+                                                              link: link, progress: progress)
                     // Let the system retry a combined save/rename with the
                     // version returned by the conditional content write.
                     remaining = moved
@@ -122,7 +106,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                     let value = try await link.request(FinderQuery("item", node: id))
                     result = ProviderItem(try value.requireItem())
                 }
-                completionHandler(result, remaining, false, nil)
+                completionHandler(result, remaining, result.refetch, nil)
             } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
         }
     }
@@ -226,6 +210,33 @@ enum ProviderFiles {
             handle = try FileHandle(forReadingFrom: url)
         }
         let value = try await link.send(query, file: handle, progress: progress)
-        return ProviderItem(try value.requireItem())
+        let item = ProviderItem(try value.requireItem())
+        item.refetch = value.refetch == true
+        return item
+    }
+}
+
+extension ProviderFiles {
+    static func saveEdit(_ query: FinderQuery, from url: URL, requestedName: String, failOnConflict: Bool,
+                         link: ProviderSession, progress: Progress) async throws -> ProviderItem {
+        do { return try await save(query, from: url, link: link, progress: progress) }
+        catch let error as NSFileProviderError where error.code == .versionNoLongerAvailable {
+            if failOnConflict { throw NSFileProviderError(.localVersionConflictingWithServer) }
+            // Preserve this edit under a distinct name before refreshing the
+            // original. A pending rename/reparent is returned to the system.
+            let current = try await link.request(FinderQuery("item", node: query.node)).requireItem()
+            var copy = FinderQuery("create")
+            copy.folder = false
+            copy.parent = current.parent
+            let filename = requestedName as NSString
+            let suffix = filename.pathExtension
+            let base = filename.deletingPathExtension.prefix(38)
+            let tag = UUID().uuidString.prefix(8)
+            copy.name = "\(base) (Mac conflict \(tag))" + (suffix.isEmpty ? "" : "." + suffix.prefix(12))
+            _ = try await save(copy, from: url, link: link, progress: progress)
+            let original = ProviderItem(current)
+            original.refetch = true
+            return original
+        }
     }
 }

@@ -51,6 +51,30 @@ extension DriveUITests {
         _ = try await link.request(pin)
         let refreshed = try await link.request(FinderQuery("item", node: file.id))
         XCTAssertTrue(try refreshed.requireItem().pinned)
+        // The pin changed metadata only. An editor with the previous metadata
+        // and current content must still be able to save without a conflict.
+        var contentEdit = FinderQuery("write", node: file.id)
+        contentEdit.version = changed.record.version
+        contentEdit.metadata = changed.record.metadata
+        let pinnedEdit = try await ProviderFiles.saveEdit(contentEdit, from: url, requestedName: "Outline.txt",
+            failOnConflict: true, link: link, progress: Progress(totalUnitCount: 1))
+        XCTAssertFalse(pinnedEdit.refetch)
+        try Data("Both changes must survive".utf8).write(to: url, options: .atomic)
+        do {
+            _ = try await ProviderFiles.saveEdit(edit, from: url, requestedName: "New title.txt",
+                failOnConflict: true, link: link, progress: Progress(totalUnitCount: 1))
+            XCTFail("A stale write succeeded")
+        } catch {
+            XCTAssertEqual((error as NSError).code, NSFileProviderError.Code.localVersionConflictingWithServer.rawValue)
+        }
+        let conflict = try await ProviderFiles.saveEdit(edit, from: url, requestedName: "New title.txt",
+            failOnConflict: false, link: link, progress: Progress(totalUnitCount: 1))
+        XCTAssertTrue(conflict.refetch)
+        XCTAssertEqual(conflict.record.id, file.id)
+        let fresh = try await link.request(page)
+        let copies = try XCTUnwrap(fresh.items).filter { $0.name.hasPrefix("New title (Mac conflict ") }
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(copies.first?.size, 25)
         do {
             _ = try await ProviderFiles.fetch(item.itemIdentifier, version: item.itemVersion, to: folder,
                                                link: link, progress: Progress(totalUnitCount: 1))

@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 final class ProviderItem: NSObject, NSFileProviderItem {
     let record: FinderRecord
+    var refetch = false
     init(_ record: FinderRecord) { self.record = record }
 
     var itemIdentifier: NSFileProviderItemIdentifier { FinderWire.identifier(record.id) }

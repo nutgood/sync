@@ -45,7 +45,8 @@ pub(crate) enum Query {
     },
     Write {
         node: NodeId,
-        metadata: String,
+        #[serde(rename = "metadata")]
+        _metadata: Option<String>,
         version: VersionId,
     },
     Move {
@@ -203,18 +204,16 @@ impl Finder {
                     .await?;
                 return Ok(json!({"item":item,"bytes":bytes}));
             }
-            Write {
-                node,
-                metadata,
-                version,
-            } => {
+            Write { node, version, .. } => {
                 let Some(item) = catalog.entry(node)? else {
                     return Ok(fault("missing"));
                 };
                 if item.folder || item.read_only {
                     return Ok(fault("readonly"));
                 }
-                if item.metadata != metadata || item.version != Some(version) {
+                // Content is bound to the observed version. Moving, renaming
+                // or pinning the same node leaves that version untouched.
+                if item.version != Some(version) {
                     return Ok(fault("stale"));
                 }
                 drop(catalog);
@@ -232,8 +231,10 @@ impl Finder {
                 let mut catalog = self.catalog.lock().await;
                 catalog.refresh(&self.sync, space).await?;
                 return Ok(match catalog.entry(node)? {
-                    Some(current) if current.version == Some(version) => json!({"item":current}),
-                    _ => fault("stale"),
+                    Some(current) => {
+                        json!({"item":current, "refetch":current.version != Some(version)})
+                    }
+                    None => fault("missing"),
                 });
             }
             Move {
