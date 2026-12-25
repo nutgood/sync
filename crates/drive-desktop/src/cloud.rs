@@ -162,7 +162,10 @@ impl Cloud {
                     _ => "other",
                 };
                 let safe = eligible
-                    && usable(&row.name)
+                    && (usable(&row.name)
+                        || location.is_some_and(|l| {
+                            l.id == row.id && l.binding.only.as_ref() == Some(&row.name)
+                        }))
                     && names[&fold(&row.name)] == 1
                     && path.len() <= 3000;
                 let available =

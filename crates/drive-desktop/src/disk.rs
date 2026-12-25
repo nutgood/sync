@@ -119,6 +119,14 @@ fn valid(path: &str) -> Result<()> {
         Ok(())
     }
 }
+/// The picker may explicitly grant one dotfile. Never expand that exception
+/// to a recursive scan or to a name supplied by another device.
+fn explicit_name(name: &str) -> bool {
+    name.len() <= 255
+        && name != ".DS_Store"
+        && !name.starts_with(PRIVATE)
+        && usable(name.strip_prefix('.').unwrap_or(name))
+}
 fn dir_at(parent: &File, name: &str) -> Result<File> {
     Ok(at::openat(parent, name, DIR_FLAGS, Mode::empty())?.into())
 }
@@ -314,8 +322,8 @@ impl Root {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|n| usable(n))
-            .ok_or_else(|| message("Choose a regular, visible file or folder."))?;
+            .filter(|n| explicit_name(n))
+            .ok_or_else(|| message("Choose a regular file or folder."))?;
         // Resolve links in parent components and normalize case for volumes
         // where two spellings can select the same place.
         let normalized = fold(path.to_str().ok_or(Error::Detached)?);
@@ -434,15 +442,37 @@ impl Root {
         }
         Ok(())
     }
-    fn container(&self, path: &str) -> Result<File> {
-        valid(path)?;
-        if self
-            .binding
-            .only
-            .as_deref()
-            .is_some_and(|name| path != name)
-        {
+    /// Drop only our own empty bookkeeping. A recovery file or an unexpected
+    /// entry always keeps the private directory intact.
+    pub fn release(&self) -> Result<()> {
+        if !self.binding.external {
             return Err(Error::Detached);
+        }
+        self.check()?;
+        let contents = list(&self.private)?;
+        if contents.len() != 2
+            || !contents.iter().any(|n| n == "identity")
+            || !list(&dir_at(&self.private, REMOVED)?)?.is_empty()
+        {
+            return Ok(());
+        }
+        at::unlinkat(&self.private, REMOVED, AtFlags::REMOVEDIR)?;
+        at::unlinkat(&self.private, "identity", AtFlags::empty())?;
+        at::unlinkat(
+            &self.dir,
+            self.binding.private_name().as_str(),
+            AtFlags::REMOVEDIR,
+        )?;
+        self.dir.sync_all()?;
+        Ok(())
+    }
+    fn container(&self, path: &str) -> Result<File> {
+        if let Some(name) = &self.binding.only {
+            if path != name || !explicit_name(path) {
+                return Err(Error::Detached);
+            }
+        } else {
+            valid(path)?;
         }
         let mut f = self.dir.try_clone()?;
         for part in parent(path).split('/').filter(|v| !v.is_empty()) {
@@ -477,7 +507,6 @@ impl Root {
         Ok(())
     }
     pub fn absent(&self, path: &str) -> Result<bool> {
-        valid(path)?;
         match self.container(path) {
             Ok(dir) => match at::statat(&dir, leaf(path), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => Ok(false),
@@ -584,7 +613,7 @@ impl Root {
     }
     pub fn preserve_conflict(&self, path: &str, stamp: Stamp) -> Result<String> {
         let suffix = hex::encode(random::<4>()?);
-        let name = conflict_name(leaf(path), &suffix);
+        let name = conflict_name(leaf(path).trim_start_matches('.'), &suffix);
         let renamed = child(parent(path), &name);
         if self.binding.only.is_some() {
             self.check()?;

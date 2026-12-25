@@ -147,9 +147,9 @@ package enum FinderFiles {
         return url
     }
 
-    package static func validateFile(_ source: URL) throws {
+    package static func validateFile(_ source: URL, explicitlySelected: Bool = false) throws {
         let name = source.lastPathComponent
-        guard source.isFileURL, !name.isEmpty, name.utf8.count <= 255, !name.hasPrefix("."),
+        guard source.isFileURL, !name.isEmpty, name.utf8.count <= 255, explicitlySelected || !name.hasPrefix("."),
               !name.hasPrefix("~$"), !name.contains(":"), !name.contains("\\"),
               !name.hasSuffix(".download"), !name.hasSuffix(".crdownload"),
               name.rangeOfCharacter(from: .controlCharacters) == nil

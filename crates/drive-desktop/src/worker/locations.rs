@@ -55,6 +55,7 @@ impl Worker {
             .file_name()
             .and_then(|p| p.to_str())
             .ok_or(Error::Detached)?;
+        let base = base.trim_start_matches('.');
         let mut name = base.to_owned();
         let names: std::collections::BTreeSet<_> = self
             .items
@@ -125,7 +126,16 @@ impl Worker {
                 .paused = paused;
             self.db.configure(&p)?;
         } else {
+            let old = self
+                .profile()?
+                .locations
+                .into_iter()
+                .find(|loc| loc.id == id)
+                .ok_or(Error::Changed)?;
             self.db.stop_location(id)?;
+            if let Ok(root) = Root::open(old.binding) {
+                let _ = root.release();
+            }
         }
         if self.control.choice_location.get() == Some(id) {
             self.control.choice.take();
@@ -152,16 +162,6 @@ pub(crate) async fn attach(
     if p.paused || p.space != Some(space.id()) || p.binding.is_none() || !usable(&name) {
         return Err(Error::Detached);
     }
-    let others = bindings(&p);
-    let root = tokio::task::spawn_blocking(move || {
-        if Root::inspect_location(&candidate.path, &data, &others)? != candidate {
-            return Err(message(
-                "The selection changed. Review the current files before syncing.",
-            ));
-        }
-        Root::bind_location(&candidate)
-    })
-    .await??;
     let listing = space.directory().await?;
     let mut cursor = None::<(String, NodeId)>;
     let key = fold(&name);
@@ -183,8 +183,27 @@ pub(crate) async fn attach(
         }
         cursor = page.into_iter().last().map(|i| (i.name, i.id));
     }
-    root.check()?;
     let parent = cloud::node(space, ROOT).await?;
+    let others = bindings(&p);
+    let root = tokio::task::spawn_blocking(move || {
+        if Root::inspect_location(&candidate.path, &data, &others)? != candidate {
+            return Err(message(
+                "The selection changed. Review the current files before syncing.",
+            ));
+        }
+        Root::bind_location(&candidate)
+    })
+    .await??;
+    struct Pending<'a>(Option<&'a Root>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(root) = self.0 {
+                let _ = root.release();
+            }
+        }
+    }
+    let mut guard = Pending(Some(&root));
+    root.check()?;
     let (id, base) = if let Some(path) = &root.binding.only {
         let scan = root.scan().await?;
         let stamp = *scan.files.get(path).ok_or(Error::Changed)?;
@@ -218,6 +237,7 @@ pub(crate) async fn attach(
         },
         base.as_ref(),
     )?;
+    guard.0 = None;
     Ok(id)
 }
 

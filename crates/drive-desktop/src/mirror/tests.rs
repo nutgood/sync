@@ -762,3 +762,46 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
         );
     })
 }
+
+#[test]
+fn explicit_dotfile_does_not_grant_hidden_siblings_and_failed_attach_cleans_up() {
+    run_local(async {
+        let s = Setup::new().await;
+        let dir = s._tmp.path().join("Config");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(".editorconfig");
+        fs::write(&path, b"root = true").unwrap();
+        fs::write(dir.join(".other"), b"private sibling").unwrap();
+        let cancelled = s.mac.sync.transfer();
+        cancelled.cancel();
+        let plan = s.preview(&path).unwrap();
+        assert!(
+            crate::worker::locations::attach(
+                &s.mirror.db,
+                &s.mirror.space,
+                s.data(),
+                plan,
+                "editorconfig".into(),
+                cancelled
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        s.attach(&path, "editorconfig").await;
+        let out = s.locations().await;
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        assert_eq!(out.items.len(), 1);
+        let location = s.mirror.db.profile().unwrap().unwrap().locations.remove(0);
+        let root = Root::open(location.binding.clone()).unwrap();
+        assert!(root.absent(".other").is_err());
+        assert!(root.absent("../Data").is_err());
+        s.put("/editorconfig", b"updated").await;
+        s.locations().await;
+        assert_eq!(fs::read(&path).unwrap(), b"updated");
+        assert_eq!(fs::read(dir.join(".other")).unwrap(), b"private sibling");
+        s.mirror.db.stop_location(location.id).unwrap();
+        root.release().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    })
+}

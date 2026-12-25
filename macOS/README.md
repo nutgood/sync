@@ -25,7 +25,7 @@ Choose **Synced locations → Add file or folder** in the sidebar or **Sync in p
 
 Use the location menu to pause it, reveal the original or stop syncing while keeping both copies. The linked root must stay at the top level of My Drive. Losing a disk, replacing a folder or moving the linked root to Trash suspends that location. Restore the original location to reconnect it. Drive asks before applying local deletions to the cloud. A simultaneous edit leaves a conflict copy next to the original. For a single-file location that extra copy stays local.
 
-Each writable location has a hidden `.drive-local-…` directory for verification, temporary transfers and recovery. For a single file it sits in the same directory as the file. Use **Show Recovered Files** from that location’s menu to find items removed remotely. Hidden entries, links, nested mounts, protected folders and folders already managed by a file provider are unsuitable sources.
+Each writable location has a hidden `.drive-local-…` directory for verification, temporary transfers and recovery. For a single file it sits in the same directory as the file. Use **Show Recovered Files** from that location’s menu to find items removed remotely. Recursive scans skip hidden entries. Use **Command-Shift-.** in the picker to select a specific dotfile. Links, nested mounts, protected folders and folders already managed by a file provider are unsuitable sources.
 
 ### Try it without a hosted account
 

@@ -174,8 +174,9 @@ package struct SyncLocation: Decodable, Identifiable {
         if let item, item.top != id { throw DriveError.protocolError }
         if let name = binding.only {
             if let item, !item.topLevel || item.id != id { throw DriveError.protocolError }
-            let file = try FinderFiles.existing(name, under: root)
-            try FinderFiles.validateFile(file)
+            guard !name.contains("/"), name != ".", name != ".." else { throw DriveError.protocolError }
+            let file = root.appendingPathComponent(name, isDirectory: false)
+            try FinderFiles.validateFile(file, explicitlySelected: true)
             return file
         }
         guard let item, !item.topLevel else { return root }
