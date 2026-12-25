@@ -416,7 +416,9 @@ removes only the test projects and their volumes.
 prerequisites. It runs a test executable on an ephemeral loopback port with a
 new temporary data directory. The test advances the server clock by 91 days
 and checks that the original log is empty before recovering in a new browser
-profile. Use `DRIVE_BROWSER=firefox` or `DRIVE_BROWSER=webkit` to change browsers.
+profile. Two other cases keep either the local draft or a later version
+after a missed upload and verify the selected bytes on a newly paired device.
+Use `DRIVE_BROWSER=firefox` or `DRIVE_BROWSER=webkit` to change browsers.
 The normal Drive server has no clock control. Neither proof touches a running
 Drive or its storage.
 

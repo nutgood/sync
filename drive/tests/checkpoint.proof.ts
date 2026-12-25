@@ -218,7 +218,9 @@ test("a lost reply after retention keeps the draft across retry and rollback",as
   expect(await revision()).toBe(head+1);
 });
 
-test("two offline saves with an expired first attempt keep every version recoverable",async ({browser,page,context,proof:{setup,send}})=>{
+for (const keepLocal of [false,true]) test(
+  "two offline saves with an expired first attempt let you keep the " + (keepLocal ? "local copy" : "current version"),
+  async ({browser,page,context,proof:{setup,send}})=>{
   const origin = new URL(setup).origin;
   const user = "river";
   const name = "Soundings.bin";
@@ -273,21 +275,37 @@ test("two offline saves with an expired first attempt keep every version recover
   const row = (title:string)=>dialog(tab).locator(".activity-row").filter({hasText:title});
   const current = row("Current version");
   const older = row("Conflicting version");
+  const local = row("Local copy");
   await expect(older).toHaveCount(1);
-  for (const [version,expected] of [[current,last],[older,first]] as const) {
+  for (const [version,expected] of [[current,last],[older,first],[local,middle]] as const) {
     const result = await bytes(tab,()=>version.getByRole("button",{name:"Download"}).click());
     expect(result.data.equals(expected)).toBe(true);
   }
-  await screenshot(tab,"retained-versions");
-  await current.getByRole("button",{name:"Keep"}).click();
+  if (keepLocal) await tab.setViewportSize({width:360,height:640});
+  await (keepLocal ? local : current).getByRole("button",{name:"Keep"}).click();
+  if (keepLocal) {
+    await expect(dialog(tab)).toContainText("Drive will sync a new copy");
+    await expect(button(tab,"Confirm restore")).toBeInViewport();
+    await screenshot(tab,"retained-versions-mobile");
+    await tab.setViewportSize({width:1440,height:920});
+    await screenshot(tab,"retained-versions");
+  }
   await button(tab,"Confirm restore").click();
   await expect(dialog(tab)).toHaveCount(0);
   await sync(tab);
+  expect(Number(await send("revision","PROOF_REVISION "))).toBe(head+2);
   await tab.reload();
   await action(tab,name,"Version history");
   await expect(current).toHaveCount(1);
   await expect(older).toHaveCount(0);
   await button(tab,"Close").click();
   const kept = await bytes(tab,()=>action(tab,name,"Download"));
-  expect(kept.data.equals(last)).toBe(true);
+  const selected = keepLocal ? middle : last;
+  expect(kept.data.equals(selected)).toBe(true);
+  const fresh = await browser.newPage();
+  try {
+    await pair(tab,fresh,origin,user,"After recovery");
+    const verified = await bytes(fresh,()=>action(fresh,name,"Download"));
+    expect(verified.data.equals(selected)).toBe(true);
+  } finally { await fresh.close(); }
 });

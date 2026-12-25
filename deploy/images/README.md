@@ -83,7 +83,9 @@ Drive static files by image digest. For an offline run, set
 9f555ee Drive assets. The test also exports the local `proof-binary`
 target to exercise retention after 91 simulated days. It checks the
 server revision before and after retrying an unconfirmed upload in both
-browser versions. The temporary host runs only during tests. The rollback
+browser versions. It also recovers two edits to the same file, selects
+each version in separate runs, and compares the downloaded bytes on a
+fresh device. The temporary host runs only during tests. The rollback
 test uses a space on tree engine 1.
 After an owner enables tree engine 2, every client needs to support it.
 

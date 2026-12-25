@@ -18,10 +18,13 @@
   onMount(() => {
     void task.run(async () => { versions = await bridge.call("versions",target(file)); });
   });
+  function reveal(panel: HTMLDivElement) {
+    panel.scrollIntoView({block:"nearest"});
+  }
   async function restore() {
     if (!chosen) return;
     await bridge.call("restore",{...target(file),version:chosen.id});
-    changed(); success("Version restored"); close();
+    changed(); success(chosen.seq == null ? "Local copy saved for sync" : "Version restored"); close();
   }
 </script>
 
@@ -36,7 +39,7 @@
   {#each versions ?? [] as v (v.id)}
     <div class="activity-row">
       <div>
-        <strong>{v.current ? "Current version" : v.head ? "Conflicting version" : v.seq ? "Revision " + v.seq : "Pending"}</strong>
+        <strong>{v.current ? "Current version" : v.head ? "Conflicting version" : v.seq ? "Revision " + v.seq : "Local copy"}</strong>
         <p>{date(v.modified,true)} · {readable(v.size)}</p>
         {#if v.service !== null}<p title={v.author}>Service · <bdi>{v.service}</bdi> · {short(v.author)}</p>{/if}
       </div>
@@ -47,15 +50,18 @@
         {/if}
       </div>
     </div>
+    {#if chosen === v}
+      <div class="notice vertical" role="group" aria-label="Restore this version" {@attach reveal}>
+        <span>Make the {readable(v.size)} version from {date(v.modified,true)} current?</span>
+        {#if v.seq == null}
+          <span>Drive will sync a new copy. You can still review the original in Sync details.</span>
+        {/if}
+        <div class="button-group">
+          <Button class="small" disabled={task.busy} onclick={() => chosen = undefined}>Cancel</Button>
+          <Button class="small primary" disabled={task.busy} onclick={() => task.run(restore)}>Confirm restore</Button>
+        </div>
+      </div>
+    {/if}
   {/each}
   {#if versions?.some(v => v.checkpoint)}<p>History on this browser starts with the last recovered checkpoint.</p>{/if}
-  {#if chosen}
-    <div class="notice vertical">
-      <span>Make the version from {date(chosen.modified,true)} current?</span>
-      <div class="button-group">
-        <Button class="small" onclick={() => chosen = undefined}>Cancel</Button>
-        <Button class="small primary" disabled={task.busy} onclick={() => task.run(restore)}>Confirm restore</Button>
-      </div>
-    </div>
-  {/if}
 </Modal>

@@ -31,7 +31,9 @@ If you saved the same file several times offline, **Version history**
 may show a conflict even on a single device. This can happen when
 Drive cannot tell whether an intermediate save reached the server
 before the log expired. Download the versions to compare them, then
-choose **Keep** on the version you want.
+choose **Keep** on the version you want. Choosing **Local copy** queues a
+new upload. After you verify it on another device, you can discard the
+original recovery copy in **Sync details**.
 
 For a file whose preview predates the upgrade, Drive also checks the
 previous encrypted preview stream. It requires the same file version and
