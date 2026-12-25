@@ -1083,7 +1083,9 @@ impl Drive {
                 }
             }
             TrashPlan { space, nodes } => {
-                let plan = self.space(space).await?.preview_trash(&nodes).await?;
+                let Some(plan) = self.space(space).await?.try_preview_trash(&nodes).await? else {
+                    return Ok(json!({"waiting":true}));
+                };
                 return Ok(
                     json!({"confirmation":hex::encode(plan.id()),"items":plan.items(),"shortcuts":plan.shortcuts()}),
                 );

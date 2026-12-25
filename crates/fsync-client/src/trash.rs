@@ -21,21 +21,31 @@ pub(crate) fn changed() -> Error {
     Error::InvalidArgument(CHANGED.into())
 }
 
+fn pending_changes() -> Error {
+    Error::InvalidArgument(
+        "This drive has pending changes. Finish syncing or check Sync details before emptying Trash.".into(),
+    )
+}
+
+fn syncing(queue: &[Intent]) -> bool {
+    queue
+        .first()
+        .is_some_and(|i| i.state != IntentState::Blocked)
+}
+
 fn check_queue(queue: &[Intent], selection: Option<&HashSet<NodeId>>) -> Result<(), Error> {
     let Some(first) = queue.first() else {
         return Ok(());
     };
     // Deletion may pass a definitively refused upload, never an ambiguous
     // send, another discard, or a pending change to a selected entry.
-    if first.state != IntentState::Blocked
+    if syncing(queue)
         || first.blocked.as_deref() != Some("quota_exceeded")
         || queue
             .iter()
             .any(|i| i.signed.is_some() || i.discard_base_head.is_some())
     {
-        return Err(Error::InvalidArgument(
-            "This drive has pending changes. Finish syncing or check Sync details before emptying Trash.".into(),
-        ));
+        return Err(pending_changes());
     }
     if let Some(ids) = selection {
         for op in queue.iter().flat_map(|i| &i.ops) {
@@ -254,6 +264,15 @@ impl Space {
     /// Preview using the verified tree without starting or waiting for uploads.
     /// A busy caller can retry after sync. Quota-blocked uploads are preserved.
     pub async fn preview_trash(&self, roots: &[NodeId]) -> Result<TrashPlan, Error> {
+        self.try_preview_trash(roots)
+            .await?
+            .ok_or_else(pending_changes)
+    }
+
+    /// Like [`Self::preview_trash`], but return `None` while local changes
+    /// are syncing. A UI may check again before showing its first confirmation.
+    /// Never use this to retry a confirmed deletion against a newer tree.
+    pub async fn try_preview_trash(&self, roots: &[NodeId]) -> Result<Option<TrashPlan>, Error> {
         if roots.is_empty() || roots.contains(&ROOT) {
             return Err(Error::InvalidArgument("Select a trashed item.".into()));
         }
@@ -261,6 +280,9 @@ impl Space {
         let inner = &self.inner;
         let selected = roots.iter().copied().collect::<HashSet<_>>();
         let pending = outbox::active_intents(inner, &self.id).await?;
+        if syncing(&pending) {
+            return Ok(None);
+        }
         check_queue(&pending, None)?;
         if !pending.is_empty() {
             outbox::sync_trash_deletes(inner, &cell, &selected).await?;
@@ -275,6 +297,9 @@ impl Space {
                 ));
             }
             let queue = outbox::active_intents(inner, &self.id).await?;
+            if syncing(&queue) {
+                return Ok(None);
+            }
             check_queue(&queue, Some(&selected))?;
             if !crate::log::ensure_tree(inner, &cell, &mut state).await? {
                 return Err(Error::KeyUnavailable);
@@ -337,14 +362,14 @@ impl Space {
         check_queue(&queue, Some(&seen))?;
         nodes.reverse();
         fingerprints.reverse();
-        Ok(TrashPlan {
+        Ok(Some(TrashPlan {
             space: self.id,
             head,
             nodes,
             fingerprints,
             roots: roots.len(),
             mounts,
-        })
+        }))
     }
 
     /// Permanently remove only the items in a confirmed plan. Each page of

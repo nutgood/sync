@@ -16,11 +16,13 @@
   let items = $state(0);
   let shortcuts = $state(0);
   let busy = $state(false);
+  let waiting = $state(false);
   let error = $state("");
   const controller = new AbortController();
   const action = $derived(all ? "Empty trash" : files[0].mount ? "Remove from trash" : "Delete forever");
 
   async function preview(){
+    waiting=false;
     items=0;
     shortcuts=0;
     plans=[];
@@ -31,10 +33,27 @@
       groups.get(file.space)!.push(file.id);
     }
     const ready:Plan[] = [];
+    // A move appears locally before its signed batch has been acknowledged.
+    // Bound the wait across the whole dialog. Only retry the initial preview.
+    const delays=[100,200,400,800,1000,1500,2000];
     try {
       for (const [space,nodes] of groups) {
         if (controller.signal.aborted) return;
-        const plan = await bridge.trashPlan({space,nodes},controller.signal);
+        let plan = await bridge.trashPlan({space,nodes},controller.signal);
+        while ("waiting" in plan) {
+          if (controller.signal.aborted) return;
+          const delay=delays.shift();
+          if (delay===undefined) throw new Error("Recent changes haven’t finished syncing. Check Sync details before emptying Trash.");
+          waiting=true;
+          await new Promise<void>(resolve=>{
+            const timer=setTimeout(resolve,delay);
+            controller.signal.onabort=()=>{clearTimeout(timer);resolve();};
+          });
+          controller.signal.onabort=null;
+          if (controller.signal.aborted) return;
+          plan=await bridge.trashPlan({space,nodes},controller.signal);
+        }
+        waiting=false;
         if (controller.signal.aborted) return;
         items += plan.items;
         shortcuts += plan.shortcuts;
@@ -65,7 +84,7 @@
     <div role="alert" class="notice error">{error}</div>
     <p>Sync again and review what’s left in Trash. Completed deletions can’t be undone.</p>
   {:else if !plans.length}
-    <div class="summary" role="status"><Spinner/> Checking items and folder contents…</div>
+    <div class="summary" role="status"><Spinner/> {waiting?"Waiting for recent changes to sync…":"Checking items and folder contents…"}</div>
   {:else}
     {#if !all}<strong class="name"><bdi>{files[0].name}</bdi></strong>{/if}
     {#if items}

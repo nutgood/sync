@@ -590,6 +590,29 @@ fn trash_plan_walks_live_descendants_in_pages_and_preserves_other_trash() {
 }
 
 #[test]
+fn trash_preview_can_wait_for_a_local_move_without_flushing_or_discarding_it() {
+    let (srv, a, s) = setup("owner@example.org");
+    let file = put(&s, "/survey", vec![1, 2, 3]);
+    block_on(a.flush()).unwrap();
+    let before = srv.log_len(&s.id());
+    block_on(file.delete()).unwrap();
+    let roots = [file.id()];
+    assert!(block_on(s.try_preview_trash(&roots)).unwrap().is_none());
+    assert!(matches!(
+        block_on(s.preview_trash(&roots)),
+        Err(Error::InvalidArgument(reason)) if reason.contains("pending changes")
+    ));
+    assert_eq!(srv.log_len(&s.id()), before);
+    assert_eq!(block_on(s.pending()).unwrap().len(), 1);
+    block_on(s.flush()).unwrap();
+    let plan = block_on(s.try_preview_trash(&roots)).unwrap().unwrap();
+    assert_eq!((plan.items(), plan.shortcuts()), (1, 0));
+    assert!(!block_on(file.restore_from_trash()).unwrap()); // Original parent is available.
+    block_on(s.flush()).unwrap();
+    assert_eq!(block_on(file.read_all()).unwrap(), vec![1, 2, 3]);
+}
+
+#[test]
 fn trash_discard_cannot_rebase_over_another_devices_restore() {
     let (srv, a, s) = setup("owner@example.org");
     let file = put(&s, "/draft", vec![1, 2]);

@@ -250,7 +250,7 @@ export type CallMap = {
   pin: [Target & { on: boolean }, PinInfo | null];
   offline: [None, Offline];
   trash: [Target & { deleted: boolean; name?: string }, boolean | null];
-  trashPlan: [InSpace & { nodes: Id[] }, { confirmation:string; items:number; shortcuts:number }];
+  trashPlan: [InSpace & { nodes: Id[] }, { waiting:true } | { confirmation:string; items:number; shortcuts:number }];
   discardTrash: [InSpace & { nodes:Id[]; confirmation:string }, void];
   versions: [Target, Version[]];
   restore: [Target & { version: Id }, void];

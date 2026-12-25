@@ -277,6 +277,39 @@ test("emptying trash keeps a shared space reachable and its link revocable",asyn
   } finally { await viewer.close(); }
 });
 
+test("empty trash waits for a recent move, stays cancellable and always requires confirmation",async({drive,page,context})=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"cabin");
+  await add(page,"Sample.txt","Keep me until confirmed");
+  await sync(page);
+  await context.setOffline(true);
+  try {
+    await remove(page,"Sample.txt");
+    await button(page,"Trash").click();
+    await button(page,"Empty trash").click();
+    const waiting=dialog(page).getByText("Waiting for recent changes to sync…");
+    await expect(waiting).toBeVisible();
+    await expect(confirm(page)).toBeDisabled();
+    await button(page,"Cancel").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await button(page,"Empty trash").click();
+    await expect(waiting).toBeVisible();
+    await expect(confirm(page)).toBeDisabled();
+    await expect(dialog(page).getByRole("alert")).toContainText("haven’t finished syncing");
+    await expect(confirm(page)).toHaveCount(0);
+    await button(page,"Check again").click();
+    await expect(waiting).toBeVisible();
+  } finally {await context.setOffline(false);}
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await expect(dialog(page)).toContainText("1 item will be deleted forever");
+  await expect(confirm(page)).toBeEnabled();
+  await button(page,"Cancel").click();
+  await expect(details(page,"Sample.txt")).toBeVisible();
+  await action(page,"Sample.txt","Restore");
+  await button(page,"My drive").click();
+  expect((await bytes(page,()=>action(page,"Sample.txt","Download"))).data.toString()).toBe("Keep me until confirmed");
+});
+
 test("an outdated trash confirmation cannot remove a restored file",async({drive,page,browser})=>{
   await register(page,drive.setup,"inlet");
   const other=await browser.newPage();

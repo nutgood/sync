@@ -256,6 +256,11 @@ and folders inside a trashed folder. Items trashed separately have their
 own entry. Only the owner can permanently delete an item. Trash in drives
 owned by other people stays untouched.
 
+If the move to Trash is still syncing, Drive waits briefly for the count.
+You can cancel while waiting. If sync takes longer, check **Sync details**
+and choose **Check again** when connected. You still need to confirm the
+deletion after reviewing the count.
+
 Shared shortcuts have a separate count. Removing a shortcut from Trash
 leaves its target and permissions intact. Under **Shared**, you can restore
 the shortcut or use **Manage access** to revoke a link.
