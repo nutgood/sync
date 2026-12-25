@@ -3,13 +3,15 @@
   import { ExternalLink, ImageOff } from "@lucide/svelte";
   import Spinner from "../ui/Spinner.svelte";
   import CopyButton from "../ui/CopyButton.svelte";
+  import { previewMarkdown, type Preview } from "./markdown-preview";
 
   let {text}:{text:string}=$props();
-  let tokens=$state.raw<Token[]|null>();
+  let tokens=$state.raw<Preview>();
+  let attempt=$state(0);
   let article=$state<HTMLElement>();
   // The built-in lexer is used without extensions.
   const known=(parts:Token[])=>parts as MarkedToken[];
-  const headings=$derived(known(tokens??[]).filter(t=>t.type==="heading"));
+  const headings=$derived(known(Array.isArray(tokens)?tokens:[]).filter(t=>t.type==="heading"));
   function destination(href:string) {
     try {
       const url=new URL(href);
@@ -24,22 +26,9 @@
     select.value="";
   }
   $effect(()=>{
-    const input=text;
+    void attempt;
     tokens=undefined;
-    if(input.length>512*1024) {tokens=null;return;}
-    let worker:Worker;
-    try{worker=new Worker(new URL("./markdown.worker.ts",import.meta.url),{type:"module"});}
-    catch{tokens=null;return;}
-    const limit=setTimeout(()=>finish(null),3500);
-    function finish(result:Token[]|null){
-      clearTimeout(limit);
-      worker.terminate();
-      tokens=result;
-    }
-    worker.onmessage=e=>finish(e.data);
-    worker.onerror=()=>finish(null);
-    worker.postMessage(input);
-    return ()=>{clearTimeout(limit);worker.terminate();};
+    return previewMarkdown(text, result=>tokens=result);
   });
 </script>
 
@@ -116,8 +105,15 @@
 
 {#if tokens===undefined}
   <div class="pending"><Spinner/> Reading Markdown…</div>
-{:else if tokens===null}
-  <p class="notice">This document is too complex for a formatted preview. Showing source text.</p>
+{:else if typeof tokens==="string"}
+  {#if tokens==="unavailable"}
+    <div class="notice retry">
+      <span role="status">Markdown preview couldn’t start. Showing source text.</span>
+      <button type="button" class="button" onclick={()=>attempt++}>Retry preview</button>
+    </div>
+  {:else}
+    <p class="notice">This document is too complex for a formatted preview. Showing source text.</p>
+  {/if}
   <pre>{text}</pre>
 {:else}
   {#if headings.length>1}
@@ -135,6 +131,7 @@
 <style>
   article{background:white;width:100%;min-height:0;overflow:auto;padding:24px clamp(18px,6vw,68px) 36px;color:#243250;line-height:1.7;overflow-wrap:anywhere;font-size:15px}
   .pending{min-height:220px;display:flex;align-items:center;justify-content:center;gap:9px}
+  .retry{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:12px}
   .index{padding:7px 16px;border-bottom:1px solid var(--line);background:white}
   .index select{font-size:12px;max-width:280px;padding:6px 10px}
   article :global(:is(h1,h2,h3,h4,h5,h6)){margin:1.1em 0 .4em;line-height:1.3;font-weight:700;color:var(--ink)}

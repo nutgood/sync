@@ -75,6 +75,48 @@ test("read, search and edit a Markdown notebook without changing its encoding",a
   await expect(input).toHaveValue("## \n> second\nthird");
 });
 
+test("Markdown keeps the source readable and retries an interrupted preview",async({drive,page})=>{
+  await register(page,drive.setup);
+  const name="Notebook.md";
+  await add(page,name,note,"text/markdown");
+  await sync(page);
+  // Interrupt both initial attempts and the first manual attempt. Only
+  // Markdown is affected. Delay the real worker's final startup message
+  // beyond the parse budget to exercise the two independent timers.
+  await page.evaluate(()=>{
+    let failures=3;
+    const NativeWorker=window.Worker;
+    window.Worker=class extends NativeWorker {
+      constructor(...args:ConstructorParameters<typeof Worker>) {
+        const markdown=String(args[0]).includes("markdown.worker-");
+        if(markdown && failures>0) {
+          failures--;
+          throw new DOMException("Preview could not load","NetworkError");
+        }
+        super(...args);
+        if(markdown) {
+          this.addEventListener("message",event=>{
+            event.stopImmediatePropagation();
+            setTimeout(()=>this.dispatchEvent(new MessageEvent("message",{data:event.data})),3900);
+          },{once:true});
+        }
+      }
+    };
+  });
+  await open(page,name).click();
+  const retry=button(page,"Retry preview");
+  await expect(retry).toBeVisible();
+  await expect(dialog(page).locator("pre")).toHaveText(note);
+  await screenshot(page,"markdown-retry");
+  await retry.click();
+  const reader=page.getByRole("article",{name:"Markdown preview"});
+  await expect(reader.getByRole("heading",{name:"Field notebook"})).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await screenshot(page,"markdown-recovered");
+  await button(page,"Source").click();
+  expect(await dialog(page).locator("pre").textContent()).toBe(note);
+});
+
 test("Markdown is inert on a shared link and HTML remains source text",async({drive,page,browser})=>{
   await register(page,drive.setup);
   const name="Read me.md";

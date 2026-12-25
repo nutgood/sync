@@ -14,3 +14,5 @@ worker.onmessage=({data}:{data:string})=>{
     worker.postMessage(tokens);
   } catch {worker.postMessage(null);}
 };
+// The parser's time budget starts once the script has loaded.
+worker.postMessage("ready");
