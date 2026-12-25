@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod commit;
+pub mod home;
 pub mod invites;
 pub mod keyring;
 pub mod manifests;

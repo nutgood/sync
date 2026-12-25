@@ -531,6 +531,28 @@ impl SpacePolicy {
     }
 }
 
+/// A home is an owned, unmounted root of one application namespace.
+/// Clients verify the root and its profile from the signed keyring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeRoot {
+    /// Stable root identity.
+    pub space_id: SpaceId,
+    /// Advisory until verified against the signed genesis.
+    pub confidentiality: crate::Confidentiality,
+}
+
+/// Per-account, per-namespace home selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeSettings {
+    /// Policy for new roots.
+    pub policy: SpacePolicy,
+    /// Stable binding if this account has already chosen a home.
+    pub home: Option<HomeRoot>,
+    /// Unbound pre-upgrade roots may require normal encrypted enrollment.
+    /// They must be resolved before automatically creating a home.
+    pub existing: bool,
+}
+
 /// `GET /.well-known/fsync.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceDocument {

@@ -22,6 +22,8 @@ pub const SPACE_CREATE_MAX: usize = 8_388_608;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/spaces", post(create).get(list))
+        .route("/v1/me/homes", post(create_home))
+        .route("/v1/me/homes/{namespace}", get(home).put(adopt))
         .route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)))
         .route("/v1/spaces/{space_id}", get(get_one).delete(delete))
 }
@@ -50,6 +52,32 @@ async fn create(
     Ok(super::json(&SpaceCreateResponse {
         space_id: SpaceId(space),
     }))
+}
+
+async fn home(
+    State(st): State<AppState>,
+    Path(ns): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.no_body()?;
+    Ok(super::json(
+        &crate::domain::home::settings(&st, a.session()?, ns).await?,
+    ))
+}
+
+async fn create_home(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let space_id = SpaceId(keyring::create_home(&st, caller(&a)?, a.cbor()?).await?);
+    Ok(super::json(&SpaceCreateResponse { space_id }))
+}
+
+async fn adopt(
+    State(st): State<AppState>,
+    Path(ns): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    Ok(super::json(
+        &crate::domain::home::adopt(&st, caller(&a)?, ns, a.json()?).await?,
+    ))
 }
 
 /// `GET /v1/spaces` (Session).

@@ -212,6 +212,8 @@ pub enum Mode {
     Keyring,
     /// `POST /v1/spaces` (S-10.5.1).
     SpaceCreate,
+    /// Atomically bind the first application home with the genesis.
+    HomeCreate,
 }
 
 /// Error of one attempt: a protocol error, or "a mount appeared, lock again".
@@ -685,6 +687,9 @@ pub fn append_tx(
                 e,
                 now,
             )?;
+            if mode == Mode::HomeCreate {
+                super::home::reserve(tx, &session, namespace, *space_id)?;
+            }
             // Rows (S-9.3.1 genesis effects).
             tables::space::T.put(
                 tx,
@@ -1024,7 +1029,7 @@ fn pre_steps(
         }
     }
 
-    if mode == Mode::SpaceCreate {
+    if mode != Mode::Keyring {
         let g = &req.entries[0];
         let KeyringBody::Genesis(body) = &g.entry.body else {
             return Err(ApiError::invalid(
@@ -1591,7 +1596,7 @@ fn genesis_rules(
             }
         }
         Some(p) => {
-            if mode == Mode::SpaceCreate {
+            if mode != Mode::Keyring {
                 return Err(ApiError::invalid(
                     "mounted spaces are created with POST /v1/keyring",
                 ));
@@ -2134,7 +2139,7 @@ async fn run_locked(
                 c.ctx()?.require_current(&st, tx, now)?;
                 let (response, effects) = append_tx(&st, tx, &c, &r, mode, &locked, &v, now)?;
                 match mode {
-                    Mode::SpaceCreate => receipt.json(
+                    Mode::HomeCreate | Mode::SpaceCreate => receipt.json(
                         tx,
                         &fsync_proto::api::SpaceCreateResponse {
                             space_id: SpaceId(r.entries[0].space),
@@ -2172,12 +2177,25 @@ pub async fn append_keyring(
 
 /// `POST /v1/spaces` (S-10.5.1): returns the new space's id.
 pub async fn create_space(state: &AppState, caller: Caller, body: &[u8]) -> ApiResult<[u8; 16]> {
+    create_root(state, caller, body, Mode::SpaceCreate).await
+}
+
+pub async fn create_home(state: &AppState, caller: Caller, body: &[u8]) -> ApiResult<[u8; 16]> {
+    create_root(state, caller, body, Mode::HomeCreate).await
+}
+
+async fn create_root(
+    state: &AppState,
+    caller: Caller,
+    body: &[u8],
+    mode: Mode,
+) -> ApiResult<[u8; 16]> {
     if body.len() > 8_388_608 {
         return Err(ApiError::invalid("SpaceCreate larger than 8 MiB"));
     }
     let req = Parsed::space_create(body)?;
     let space = req.entries[0].space;
-    run_locked(state, caller, req, Mode::SpaceCreate).await?;
+    run_locked(state, caller, req, mode).await?;
     Ok(space)
 }
 

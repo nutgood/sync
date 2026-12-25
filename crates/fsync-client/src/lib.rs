@@ -25,6 +25,7 @@ pub mod document;
 mod error;
 mod events;
 pub mod filesystem;
+mod home;
 mod host;
 mod inner;
 mod invites;
@@ -58,7 +59,7 @@ mod wasm_tests;
 
 use std::rc::Rc;
 
-pub use fsync_proto::api::SpacePolicy;
+pub use fsync_proto::api::{HomeRoot, HomeSettings, SpacePolicy};
 pub use fsync_proto::api::{
     InvitePublic, Me, MyInvite, NamespaceInfo, ResetInfo, SpaceUsage, Usage,
 };
@@ -631,9 +632,23 @@ impl Sync {
         expected: Confidentiality,
     ) -> Result<Space, Error> {
         let inner = &self.inner;
+        let _lookup = inner.lookup_lock.lock().await;
+        if let Some(s) = self.find_named_space(name, Some(expected)).await? {
+            return Ok(s);
+        }
+        self.create_space_with_confidentiality(name, expected).await
+    }
+
+    // The caller holds lookup_lock. A missing name is distinct from a root
+    // whose identity or name could not yet be verified.
+    async fn find_named_space(
+        &self,
+        name: &str,
+        expected: Option<Confidentiality>,
+    ) -> Result<Option<Space>, Error> {
+        let inner = &self.inner;
         let id = inner.ready_identity()?;
         let ns = inner.config.namespace.clone();
-        let _lookup = inner.lookup_lock.lock().await;
         resume_creates(inner, Some(name)).await?;
         if let Some(v) = inner
             .db
@@ -642,7 +657,12 @@ impl Sync {
             && let Some(s) = SpaceId::from_bytes(&v)
             && inner.space_cell(&s).is_some()
         {
-            return self.handle(s).require_confidentiality(expected);
+            let space = self.handle(s);
+            return Ok(Some(if let Some(mode) = expected {
+                space.require_confidentiality(mode)?
+            } else {
+                space
+            }));
         }
         let listed = sync_loop::list_and_follow(inner).await?;
         let mut matches = Vec::new();
@@ -690,18 +710,23 @@ impl Sync {
         }
         matches.sort();
         if let Some(s) = matches.first() {
-            let space = self.handle(*s).require_confidentiality(expected)?;
+            let space = self.handle(*s);
+            let space = if let Some(mode) = expected {
+                space.require_confidentiality(mode)?
+            } else {
+                space
+            };
             let mut b = WriteBatch::default();
             b.put(table::SPACE_NAME, space_name_key(&ns, name), s.0.to_vec());
             inner.db.commit(b).await?;
-            return Ok(space);
+            return Ok(Some(space));
         }
         // A root we could not check may be the requested drive. Creating a
         // second empty one here would hide the real drive behind SPACE_NAME.
         if let Some(e) = unresolved {
             return Err(e);
         }
-        self.create_space_with_confidentiality(name, expected).await
+        Ok(None)
     }
 
     /// Creates a new root space (C-18.5).
@@ -719,6 +744,15 @@ impl Sync {
         &self,
         name: &str,
         confidentiality: Confidentiality,
+    ) -> Result<Space, Error> {
+        self.create_root(name, confidentiality, false).await
+    }
+
+    async fn create_root(
+        &self,
+        name: &str,
+        confidentiality: Confidentiality,
+        home: bool,
     ) -> Result<Space, Error> {
         let inner = &self.inner;
         let id = inner.ready_identity()?;
@@ -805,6 +839,9 @@ impl Sync {
             store::epoch_key(&s, 0),
             ns.secrets.sek.expose_secret().to_vec(),
         );
+        if home {
+            b.put(table::META, store::home_create_key(&s), vec![1]);
+        }
         put_rec(&mut b, table::META, store::space_create_key(&s), &pending);
         inner.db.commit(b).await?;
         let cell = SpaceCell::new(s, rec);
@@ -1025,7 +1062,15 @@ pub(crate) async fn finish_create(
     // Step 5.
     let r = match inner
         .api
-        .space_create(pending.body.0.clone(), pending.idem.clone())
+        .space_create(
+            inner
+                .db
+                .get(table::META, &store::home_create_key(&s))
+                .await?
+                .is_some(),
+            pending.body.0.clone(),
+            pending.idem.clone(),
+        )
         .await
     {
         Ok(r) => r,
@@ -1067,6 +1112,7 @@ pub(crate) async fn finish_create(
         s.0.to_vec(),
     );
     extra.delete(table::META, store::space_create_key(&s));
+    extra.delete(table::META, store::home_create_key(&s));
     {
         let _g = cell.state.lock().await;
         outbox::enqueue(
@@ -1092,6 +1138,7 @@ async fn drop_local_space(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
     b.delete(table::SPACE, s.0.to_vec());
     b.delete(table::EPOCH_KEY, store::epoch_key(s, 0));
     b.delete(table::META, store::space_create_key(s));
+    b.delete(table::META, store::home_create_key(s));
     inner.db.commit(b).await?;
     inner.spaces.borrow_mut().remove(s);
     inner.sek_cache.borrow_mut().retain(|(x, _), _| x != s);

@@ -208,11 +208,7 @@ async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
             .await;
         (a, b)
     };
-    let a = desktop
-        .sync
-        .space_with_confidentiality(HOME, mode)
-        .await
-        .unwrap();
+    let a = desktop.sync.home(HOME, mode).await.unwrap();
     let s = a.id();
     let base = data("original file", 51_000);
     let offline = data("desktop writes offline", 4_301_788);
@@ -220,11 +216,7 @@ async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
     let n = put(&a, FILE, &base).await;
     desktop.flush().await;
     let original = n.conflicts().await.unwrap()[0].id;
-    let b = peer
-        .sync
-        .space_with_confidentiality(HOME, mode)
-        .await
-        .unwrap();
+    let b = peer.sync.home(HOME, mode).await.unwrap();
     assert_eq!(b.id(), s);
     let m = eventually(&[&peer], "initial file", || async {
         b.node(FILE).await.ok()?
@@ -252,22 +244,14 @@ async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
         server: Rc::new(server.restart(opts).await.unwrap()),
     };
     let desktop = offline_device.start(&env).await;
-    let a = desktop
-        .sync
-        .space_with_confidentiality(HOME, mode)
-        .await
-        .unwrap();
+    let a = desktop.sync.home(HOME, mode).await.unwrap();
     assert_eq!(a.id(), s);
     let n = a.node(FILE).await.unwrap().unwrap();
     assert!(n.read_all().await.unwrap() == offline);
     desktop.net.set_offline(false);
     desktop.flush().await;
     let peer = online_device.start(&env).await;
-    let b = peer
-        .sync
-        .space_with_confidentiality(HOME, mode)
-        .await
-        .unwrap();
+    let b = peer.sync.home(HOME, mode).await.unwrap();
     let m = b.node(FILE).await.unwrap().unwrap();
     eventually(&[&peer], "both edits after restart", || async {
         (m.conflicts().await.ok()?.len() == 2).then_some(())
@@ -395,11 +379,7 @@ fn plaintext_home_sign_in_cannot_unlock_a_vault() {
                 .await,
             Err(Error::KeyUnavailable)
         ));
-        let a = primary
-            .sync
-            .space_with_confidentiality(HOME, Plaintext)
-            .await
-            .unwrap();
+        let a = primary.sync.home(HOME, Plaintext).await.unwrap();
         let id = a.id();
         put(&a, FILE, b"plain content").await;
         primary.flush().await;
@@ -431,11 +411,7 @@ fn plaintext_home_sign_in_cannot_unlock_a_vault() {
         assert_eq!(primary.sync.request_plaintext_access().await.unwrap(), key);
         assert!(fresh.sync.master_key_ceremony().is_none());
         assert!(fresh.sync.plaintext_only());
-        let b = fresh
-            .sync
-            .space_with_confidentiality(HOME, Plaintext)
-            .await
-            .unwrap();
+        let b = fresh.sync.home(HOME, Plaintext).await.unwrap();
         assert_eq!(b.id(), id);
         let n = eventually(&[&fresh], "signed-in home", || async {
             b.node(FILE).await.ok()?
@@ -592,5 +568,100 @@ fn legacy_reader() {
         old(&env, dir.path(), &person.email, Some(clear.id())).await;
         check(&modern, &existing, b"legacy still works").await;
         assert!(clear.node("/wrong").await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn concurrent_first_sign_ins_bind_one_home_and_keep_it_offline() {
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("first@example.org");
+        let a = env.device(&p, "Mac", DeviceOpts::http_only()).await;
+        let b = env.device(&p, "browser", DeviceOpts::http_only()).await;
+        a.sync.sign_in_plaintext().await.unwrap();
+        b.sync.sign_in_plaintext().await.unwrap();
+        let (left, right) = tokio::join!(
+            a.sync.home(HOME, Confidentiality::Plaintext),
+            b.sync.home(HOME, Confidentiality::Plaintext)
+        );
+        let home = left.unwrap();
+        let id = home.id();
+        assert_eq!(id, right.unwrap().id());
+        assert_eq!(a.sync.spaces().await.unwrap().len(), 1);
+        let assignment = b.sync.home_settings().await.unwrap().home.unwrap();
+        assert_eq!(assignment.space_id, id);
+        assert_eq!(assignment.confidentiality, Confidentiality::Plaintext);
+        put(&home, FILE, b"offline home").await;
+        a.flush().await;
+        drop(home);
+        a.net.set_offline(true);
+        let a = a.restart(&env).await;
+        let stored = a.sync.home(HOME, Confidentiality::E2ee).await.unwrap();
+        assert_eq!(id, stored.id());
+        assert_eq!(
+            stored
+                .node(FILE)
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            b"offline home"
+        );
+    });
+}
+
+#[test]
+fn enabling_plaintext_cannot_replace_an_older_encrypted_home() {
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("older@example.org");
+        let primary = env.account(&p, "original", DeviceOpts::http_only()).await;
+        // Model the pre-extension API using its original five-field genesis.
+        let old = primary
+            .sync
+            .space_with_confidentiality(HOME, Confidentiality::E2ee)
+            .await
+            .unwrap();
+        put(&old, FILE, b"before upgrade").await;
+        primary.flush().await;
+        let fresh = env.device(&p, "fresh", DeviceOpts::http_only()).await;
+        fresh.sync.sign_in_plaintext().await.unwrap();
+        assert!(
+            fresh
+                .sync
+                .home(HOME, Confidentiality::Plaintext)
+                .await
+                .is_err()
+        );
+        let info = primary.sync.home_settings().await.unwrap();
+        assert!(info.existing && info.home.is_none());
+        let bound = primary
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        assert_eq!(old.id(), bound.id());
+        assert_eq!(bound.confidentiality().unwrap(), Confidentiality::E2ee);
+        assert!(
+            fresh
+                .sync
+                .home(HOME, Confidentiality::Plaintext)
+                .await
+                .is_err()
+        );
+        assert_eq!(primary.sync.spaces().await.unwrap().len(), 1);
+        assert_eq!(
+            primary
+                .sync
+                .home_settings()
+                .await
+                .unwrap()
+                .home
+                .unwrap()
+                .space_id,
+            old.id()
+        );
     });
 }

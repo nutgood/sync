@@ -585,12 +585,35 @@ impl Api {
 
     // ------------------------------------------------------------------ spaces
 
+    pub(crate) async fn home_settings(
+        &self,
+        namespace: &str,
+    ) -> Result<fsync_proto::api::HomeSettings, Error> {
+        self.json_resp(Req::new(Method::Get, format!("/v1/me/homes/{namespace}")))
+            .await
+    }
+
+    pub(crate) async fn adopt_home(
+        &self,
+        namespace: &str,
+        root: fsync_proto::api::HomeRoot,
+    ) -> Result<fsync_proto::api::HomeRoot, Error> {
+        self.json_resp(
+            Req::new(Method::Put, format!("/v1/me/homes/{namespace}"))
+                .json(&root)?
+                .idem(crate::retry::idempotency_key()?),
+        )
+        .await
+    }
+
     pub(crate) async fn space_create(
         &self,
+        home: bool,
         body: Vec<u8>,
         idem: String,
     ) -> Result<SpaceCreateResponse, Error> {
-        self.json_resp(Req::new(Method::Post, "/v1/spaces").cbor(body).idem(idem))
+        let endpoint = if home { "/v1/me/homes" } else { "/v1/spaces" };
+        self.json_resp(Req::new(Method::Post, endpoint).cbor(body).idem(idem))
             .await
     }
 

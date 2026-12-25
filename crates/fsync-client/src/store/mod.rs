@@ -769,6 +769,11 @@ pub fn space_create_key(s: &SpaceId) -> Vec<u8> {
     cat(&[SPACE_CREATE_PREFIX, &s.0])
 }
 
+/// A separate marker keeps the ordinary pending-create wire format compatible.
+pub fn home_create_key(s: &SpaceId) -> Vec<u8> {
+    cat(&[b"home-create\0", &s.0])
+}
+
 /// Prefix of [`space_create_key`].
 pub const SPACE_CREATE_PREFIX: &[u8] = b"space-create\0";
 
