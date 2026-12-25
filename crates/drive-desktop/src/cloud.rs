@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     disk::{child, fold, parent, usable},
-    index::{Base, Selection},
+    index::{Base, Location, Selection},
     message,
 };
 use fsync_client::{
@@ -37,6 +37,7 @@ pub struct Item {
     pub available: bool,
     pub local: bool,
     pub selected: bool,
+    pub linked: bool,
     #[serde(skip)]
     pub content_type: Option<String>,
 }
@@ -86,14 +87,46 @@ impl Cloud {
         selection: &Selection,
         bases: &BTreeMap<NodeId, Base>,
     ) -> Result<Self> {
+        Self::read_at(sync, space, selection, bases, None).await
+    }
+    pub async fn read_at(
+        sync: &Sync,
+        space: &Space,
+        selection: &Selection,
+        bases: &BTreeMap<NodeId, Base>,
+        location: Option<&Location>,
+    ) -> Result<Self> {
         require_ready(space)?;
         let listing = space.directory().await?;
+        let mut single = None;
+        let mut start = ROOT;
+        if let Some(loc) = location {
+            let mut root = listing.entry(loc.id).await?;
+            if root.deleted || root.moved_out || root.parent != Some(ROOT) {
+                return Err(message(
+                    "The linked item moved or was trashed in Drive. Return it to My drive to resume. The original is still on this Mac.",
+                ));
+            }
+            if let Some(name) = &loc.binding.only {
+                if root.kind != NodeKind::File {
+                    return Err(Error::Detached);
+                }
+                // A rename on Drive must not expand a single-file grant.
+                root.name = name.clone();
+                single = Some(root);
+            } else {
+                if root.kind != NodeKind::Folder {
+                    return Err(Error::Detached);
+                }
+                start = loc.id;
+            }
+        }
         let star = star_field(sync)?;
         let mut items = BTreeMap::new();
         let mut paths = BTreeMap::new();
         let mut blocked = BTreeSet::new();
-        let mut folders = BTreeMap::from([(String::new(), ROOT)]);
-        let mut todo = VecDeque::from([(ROOT, String::new(), ROOT, true, 0)]);
+        let mut folders = BTreeMap::from([(String::new(), start)]);
+        let mut todo = VecDeque::from([(start, String::new(), start, true, 0)]);
         while let Some((dir, folder, top, eligible, depth)) = todo.pop_front() {
             if depth > 128 {
                 return Err(message("A folder is nested more than 128 levels deep."));
@@ -101,6 +134,11 @@ impl Cloud {
             let mut children = Vec::<NodeInfo>::new();
             let mut names = BTreeMap::<String, usize>::new();
             loop {
+                if let Some(file) = single.take() {
+                    names.insert(fold(&file.name), 1);
+                    children.push(file);
+                    break;
+                }
                 let after = children.last().map(|i| (i.name.as_str(), i.id));
                 let page = listing.children(dir, after, 512).await?;
                 let count = page.len();
@@ -115,7 +153,7 @@ impl Cloud {
             }
             for row in children {
                 let path = child(&folder, &row.name);
-                let top = if dir == ROOT { row.id } else { top };
+                let top = if dir == start { row.id } else { top };
                 let kind = match row.kind {
                     NodeKind::File => "file",
                     NodeKind::Folder => "folder",
@@ -151,6 +189,7 @@ impl Cloud {
                     kind,
                     available,
                     selected,
+                    linked: false,
                     size: row.size.unwrap_or(0),
                     modified: row.mtime_ms,
                     version: row.version,

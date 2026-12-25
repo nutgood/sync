@@ -58,6 +58,7 @@ impl Setup {
             unverified: false,
             space: Some(space.id()),
             binding: Some(root.binding.clone()),
+            locations: Vec::new(),
             selection: Selection::default(),
             paused: false,
             has_primary: true,
@@ -431,5 +432,211 @@ fn folder_reviews_index_only_the_exact_subtree() {
                 sibling.as_bytes()
             );
         }
+    })
+}
+
+impl Setup {
+    fn data(&self) -> PathBuf {
+        self._tmp.path().join("Data")
+    }
+    fn preview(&self, path: &std::path::Path) -> Result<crate::disk::Candidate> {
+        let p = self.mirror.db.profile()?.unwrap();
+        let mut bindings = vec![p.binding.unwrap()];
+        bindings.extend(p.locations.into_iter().map(|l| l.binding));
+        Root::inspect_location(path, &self.data(), &bindings)
+    }
+    async fn attach(&self, path: &std::path::Path, name: &str) -> NodeId {
+        let preview = self.preview(path).unwrap();
+        crate::worker::locations::attach(
+            &self.mirror.db,
+            &self.mirror.space,
+            self.data(),
+            preview,
+            name.into(),
+            self.mac.sync.transfer(),
+        )
+        .await
+        .unwrap()
+    }
+    async fn locations(&self) -> Outcome {
+        for _ in 0..12 {
+            self.web.flush().await;
+            self.mac.flush().await;
+            let out = crate::worker::locations::scan(
+                self.mirror.db.clone(),
+                self.mac.sync.clone(),
+                self.mirror.space.clone(),
+                self.mirror.control.clone(),
+            )
+            .await
+            .unwrap();
+            if !out.more {
+                self.mac.flush().await;
+                self.web.flush().await;
+                return out;
+            }
+        }
+        panic!("external locations did not converge")
+    }
+}
+
+#[test]
+fn external_file_and_folder_are_two_way_and_do_not_duplicate_or_disclose_siblings() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        let docs = s._tmp.path().join("Documents");
+        let folder = docs.join("Project");
+        let single = docs.join("receipt.pdf");
+        fs::create_dir_all(folder.join("Art")).unwrap();
+        fs::write(folder.join("Art/logo.svg"), b"first").unwrap();
+        fs::write(folder.join(".env"), b"never copied").unwrap();
+        fs::write(&single, b"invoice").unwrap();
+        fs::write(docs.join("other.txt"), b"private").unwrap();
+        let p = s.preview(&folder).unwrap();
+        assert_eq!((p.files, p.folders, p.skipped, p.bytes), (1, 1, 1, 5));
+        assert_eq!(s.preview(&single).unwrap().files, 1);
+        let project = s.attach(&folder, "Studio").await;
+        let file = s.attach(&single, "Bill.pdf").await;
+        assert!(s.preview(&docs).is_err());
+        assert!(s.preview(&folder.join("Art")).is_err());
+        assert!(s.preview(&s.path).is_err());
+        assert!(s.preview(&s.data()).is_err());
+        assert!(s.preview(&single).is_err());
+        let out = s.locations().await;
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        assert!(!out.items.iter().any(|i| i.selected));
+        assert_eq!(out.items.len(), 4);
+        assert!(!s.path.join("Bill.pdf").exists() && !s.path.join("Studio").exists());
+        assert_eq!(s.read("/Studio/Art/logo.svg").await, b"first");
+        assert_eq!(s.read("/Bill.pdf").await, b"invoice");
+        fs::write(docs.join("tmp"), b"atomic save").unwrap();
+        fs::rename(docs.join("tmp"), &single).unwrap();
+        fs::rename(folder.join("Art"), folder.join("Shapes")).unwrap();
+        assert!(s.locations().await.issues.is_empty());
+        assert_eq!(s.read("/Studio/Shapes/logo.svg").await, b"first");
+        assert_eq!(s.read("/Bill.pdf").await, b"atomic save");
+        s.put("/Studio/Shapes/logo.svg", b"web version").await;
+        s.put("/Bill.pdf", b"paid").await;
+        s.mirror.db = Rc::new(Index::open(&s.data()).unwrap());
+        assert!(s.locations().await.issues.is_empty());
+        assert_eq!(fs::read(&single).unwrap(), b"paid");
+        assert_eq!(
+            fs::read(folder.join("Shapes/logo.svg")).unwrap(),
+            b"web version"
+        );
+        let mut p = s.mirror.db.profile().unwrap().unwrap();
+        p.locations
+            .iter_mut()
+            .find(|l| l.id == file)
+            .unwrap()
+            .paused = true;
+        s.mirror.db.configure(&p).unwrap();
+        fs::write(&single, b"not ready").unwrap();
+        s.locations().await;
+        assert_eq!(s.read("/Bill.pdf").await, b"paid");
+        s.mirror.db.stop_location(file).unwrap();
+        s.mirror.db.stop_location(project).unwrap();
+        s.locations().await;
+        assert_eq!(fs::read(&single).unwrap(), b"not ready");
+        assert_eq!(s.read("/Bill.pdf").await, b"paid");
+        assert!(!s.path.join("Bill.pdf").exists() && !s.path.join("Studio").exists());
+    })
+}
+#[test]
+fn external_safety_checks_reject_substitution_and_bind_deletion_decisions_to_one_root() {
+    run_local(async {
+        let s = Setup::new().await;
+        let folder = s._tmp.path().join("Work");
+        let file = s._tmp.path().join("solo.txt");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&file, b"before").unwrap();
+        let plan = s.preview(&file).unwrap();
+        fs::write(&file, b"after").unwrap();
+        assert!(
+            crate::worker::locations::attach(
+                &s.mirror.db,
+                &s.mirror.space,
+                s.data(),
+                plan,
+                "changed".into(),
+                s.mac.sync.transfer()
+            )
+            .await
+            .is_err()
+        );
+        fs::write(folder.join("a"), b"original").unwrap();
+        let work = s.attach(&folder, "Work").await;
+        let single = s.attach(&file, "solo.txt").await;
+        assert!(s.locations().await.issues.is_empty());
+        let moved = s._tmp.path().join("Moved");
+        fs::rename(&folder, &moved).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("trap"), b"never uploaded").unwrap();
+        s.put("/solo.txt", b"edited elsewhere").await;
+        let out = s.locations().await;
+        assert!(out.locations.contains_key(&work) && out.review.is_none());
+        assert_eq!(s.read("/Work/a").await, b"original");
+        assert!(s.other.node("/Work/trap").await.unwrap().is_none());
+        assert_eq!(fs::read(&file).unwrap(), b"edited elsewhere");
+        fs::remove_dir_all(&folder).unwrap();
+        fs::rename(&moved, &folder).unwrap();
+        fs::remove_file(folder.join("a")).unwrap();
+        fs::remove_file(&file).unwrap();
+        let r = s.locations().await.review.unwrap();
+        assert_eq!(r.location, Some(work));
+        assert_eq!(r.paths, ["Work/a"]);
+        s.mirror.control.choice_location.set(r.location);
+        s.mirror.control.choice.replace(Some((r.token, false)));
+        let second = s.locations().await.review.unwrap();
+        assert_eq!(fs::read(folder.join("a")).unwrap(), b"original");
+        assert_eq!(second.location, Some(single));
+        s.mirror.control.choice_location.set(second.location);
+        s.mirror.control.choice.replace(Some((second.token, false)));
+        s.locations().await;
+        assert_eq!(fs::read(&file).unwrap(), b"edited elsewhere");
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(folder.join("a"), &file).unwrap();
+        assert!(s.locations().await.locations.contains_key(&single));
+        assert_eq!(s.read("/solo.txt").await, b"edited elsewhere");
+        assert_eq!(fs::read(folder.join("a")).unwrap(), b"original");
+    })
+}
+#[test]
+fn external_conflict_keeps_the_local_edit_and_a_remote_root_removal_preserves_the_original() {
+    run_local(async {
+        let s = Setup::new().await;
+        let file = s._tmp.path().join("one.txt");
+        fs::write(&file, b"v1").unwrap();
+        let id = s.attach(&file, "one.txt").await;
+        s.locations().await;
+        fs::write(&file, b"local").unwrap();
+        s.put("/one.txt", b"web").await;
+        s.locations().await;
+        assert_eq!(fs::read(&file).unwrap(), b"web");
+        let saved = fs::read_dir(s._tmp.path())
+            .unwrap()
+            .filter_map(|v| v.ok())
+            .find(|v| v.file_name().to_string_lossy().contains("Mac conflict"))
+            .unwrap();
+        assert_eq!(fs::read(saved.path()).unwrap(), b"local");
+        assert!(
+            s.other
+                .node(&format!("/{}", saved.file_name().to_string_lossy()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        s.other
+            .node("/one.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let out = s.locations().await;
+        assert!(out.locations.contains_key(&id));
+        assert_eq!(fs::read(&file).unwrap(), b"web");
+        assert!(s.other.node("/one.txt").await.unwrap().is_none());
     })
 }

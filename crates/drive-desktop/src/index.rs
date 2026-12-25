@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    rc::Rc,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,10 +56,22 @@ pub struct Profile {
     pub label: String,
     pub space: Option<SpaceId>,
     pub binding: Option<Binding>,
+    #[serde(default)]
+    pub locations: Vec<Location>,
     pub selection: Selection,
     pub paused: bool,
     pub has_primary: bool,
     pub ask_before_delete: bool,
+}
+
+/// One top-level Drive item paired to its original local file or folder.
+/// The local binding never changes in response to a remote rename.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Location {
+    pub id: NodeId,
+    pub name: String,
+    pub binding: Binding,
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,7 +93,7 @@ pub struct Activity {
     pub detail: String,
 }
 
-pub struct Index(Connection);
+pub struct Index(Rc<Connection>, Option<Location>);
 impl Index {
     pub fn open(data: &Path) -> Result<Self> {
         let c = Connection::open(data.join("Drive.sqlite3"))?;
@@ -88,41 +101,105 @@ impl Index {
             PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY CHECK(id=1), json BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS files(id BLOB PRIMARY KEY, json BLOB NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS location_files(scope BLOB, id BLOB, json BLOB NOT NULL, PRIMARY KEY(scope,id)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL, kind TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,detail TEXT NOT NULL);")?;
-        Ok(Self(c))
+        Ok(Self(Rc::new(c), None))
+    }
+    pub fn scoped(&self, location: &Location) -> Rc<Self> {
+        Rc::new(Self(self.0.clone(), Some(location.clone())))
+    }
+    pub fn location(&self) -> Option<&Location> {
+        self.1.as_ref()
     }
     pub fn profile(&self) -> Result<Option<Profile>> {
         let json: Option<Vec<u8>> = self
             .0
             .query_row("SELECT json FROM profile WHERE id=1", [], |r| r.get(0))
             .optional()?;
-        json.map(|bytes| serde_json::from_slice(&bytes).map_err(Error::from))
-            .transpose()
+        let Some(bytes) = json else { return Ok(None) };
+        let mut p: Profile = serde_json::from_slice(&bytes)?;
+        if let Some(loc) = &self.1 {
+            if !p.locations.contains(loc) || loc.paused {
+                return Err(Error::Detached);
+            }
+            p.binding = Some(loc.binding.clone());
+            p.ask_before_delete = true;
+            p.selection = Selection::default();
+        } else {
+            for loc in &p.locations {
+                p.selection.set_included(loc.id, false);
+            }
+        }
+        Ok(Some(p))
     }
     pub fn configure(&self, profile: &Profile) -> Result<()> {
+        if self.1.is_some() {
+            return Err(Error::Detached);
+        }
         self.0.execute(
             "INSERT OR REPLACE INTO profile VALUES(1,?)",
             [serde_json::to_vec(profile)?],
         )?;
         Ok(())
     }
+    pub fn add_location(&self, loc: Location, initial: Option<&Base>) -> Result<()> {
+        let mut p = self.profile()?.ok_or(Error::Detached)?;
+        p.selection.set_included(loc.id, false);
+        let tx = self.0.unchecked_transaction()?;
+        if let Some(row) = initial {
+            self.scoped(&loc).set(&tx, row)?;
+        }
+        p.locations.push(loc);
+        self.configure(&p)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn stop_location(&self, id: NodeId) -> Result<()> {
+        let mut p = self.profile()?.ok_or(Error::Detached)?;
+        let pos = p
+            .locations
+            .iter()
+            .position(|loc| loc.id == id)
+            .ok_or(Error::Changed)?;
+        p.locations.remove(pos);
+        let tx = self.0.unchecked_transaction()?;
+        self.configure(&p)?;
+        tx.execute("DELETE FROM location_files WHERE scope=?", [id.as_bytes()])?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn bases(&self) -> Result<BTreeMap<NodeId, Base>> {
-        let mut rows = self.0.prepare("SELECT json FROM files")?;
+        let mut stmt;
+        let mut rows = if let Some(loc) = &self.1 {
+            stmt = self
+                .0
+                .prepare("SELECT json FROM location_files WHERE scope=?")?;
+            stmt.query([loc.id.as_bytes()])?
+        } else {
+            stmt = self.0.prepare("SELECT json FROM files")?;
+            stmt.query([])?
+        };
         let mut out = BTreeMap::new();
-        for row in rows.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-            let base: Base = serde_json::from_slice(&row?)?;
+        while let Some(row) = rows.next()? {
+            let base: Base = serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
             out.insert(base.id, base);
         }
         Ok(out)
     }
-    fn set(c: &Connection, row: &Base) -> Result<()> {
-        c.prepare_cached("INSERT OR REPLACE INTO files VALUES(?,?)")?
-            .execute(params![row.id.as_bytes(), serde_json::to_vec(row)?])?;
+    fn set(&self, c: &Connection, row: &Base) -> Result<()> {
+        let json = serde_json::to_vec(row)?;
+        if let Some(loc) = &self.1 {
+            c.prepare_cached("INSERT OR REPLACE INTO location_files VALUES(?,?,?)")?
+                .execute(params![loc.id.as_bytes(), row.id.as_bytes(), json])?;
+        } else {
+            c.prepare_cached("INSERT OR REPLACE INTO files VALUES(?,?)")?
+                .execute(params![row.id.as_bytes(), json])?;
+        }
         Ok(())
     }
     pub fn record(&self, base: &Base, action: &str) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        Self::set(&tx, base)?;
+        self.set(&tx, base)?;
         if !action.is_empty() {
             Self::log(
                 &tx,
@@ -148,7 +225,7 @@ impl Index {
                 path: format!("{new}{}", &base.path[old.len()..]),
                 ..base.clone()
             };
-            Self::set(&tx, &moved)?;
+            self.set(&tx, &moved)?;
         }
         Self::log(&tx, action, new, 0, old)?;
         tx.commit()?;
@@ -156,7 +233,13 @@ impl Index {
     }
     pub fn remove(&self, ids: &[NodeId], action: &str, path: &str, detail: &str) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        {
+        if let Some(loc) = &self.1 {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM location_files WHERE scope=? AND id=?")?;
+            for id in ids {
+                stmt.execute(params![loc.id.as_bytes(), id.as_bytes()])?;
+            }
+        } else {
             let mut stmt = tx.prepare_cached("DELETE FROM files WHERE id=?")?;
             for id in ids {
                 stmt.execute([id.as_bytes()])?;

@@ -99,8 +99,10 @@ impl Worker {
             .as_ref()
             .map(TransferJob::progress)
             .or_else(|| self.control.progress());
-        let busy =
-            self.scanning || self.refreshing || self.scheduled.is_some_and(|i| i <= Instant::now());
+        let busy = self.scanning
+            || self.refreshing
+            || self.linking
+            || self.scheduled.is_some_and(|i| i <= Instant::now());
         let state = if self.removed {
             "removed"
         } else if self.creds.requested.get() {
@@ -159,6 +161,7 @@ impl Worker {
             "hasProfile":p.is_some(),"account":account_id,"device":device,"space":space,"approval":approval,
             "folder":p.and_then(|p|p.binding.as_ref().map(|b|&b.path)),
             "binding":p.and_then(|p|p.binding.as_ref()),
+            "locations":p.map(|p|&p.locations),"locationIssues":self.location_issues,
             "selection":p.map(|p|&p.selection),"askBeforeDelete":p.is_some_and(|p|p.ask_before_delete),
             "online":status.online,"realtime":status.realtime,"paused":paused,"busy":busy,"progress":progress,"saving":self.transfer.is_some(),
             "pending":pending,"pendingBytes":status.pending_bytes,"queue":self.pending,

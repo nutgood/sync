@@ -4,9 +4,9 @@
 use crate::{
     Error, Result,
     cloud::{self, Cloud, Item, node},
-    disk::{Root, Scan, Stamp, child, conflict_name, fold, leaf, parent},
+    disk::{Root, Scan, Stamp, fold, leaf, parent},
     index::{Base, Index, Profile},
-    message, random,
+    message,
 };
 use fsync_client::{NodeId, PutOptions, Role, Space, Sync, Transfer};
 use fsync_tree::ROOT;
@@ -24,6 +24,7 @@ pub struct Review {
     pub token: String,
     pub paths: Vec<String>,
     pub count: usize,
+    pub location: Option<NodeId>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Issue {
@@ -40,6 +41,7 @@ pub struct Outcome {
     pub more: bool,
     pub waiting: bool,
     pub verified: usize,
+    pub locations: BTreeMap<NodeId, String>,
 }
 impl Outcome {
     fn warn(&mut self, path: &str, reason: &str) {
@@ -66,6 +68,7 @@ pub struct Control {
     bytes: Cell<u64>,
     missing: RefCell<Option<(String, Instant)>>,
     pub choice: RefCell<Option<(String, bool)>>,
+    pub choice_location: Cell<Option<NodeId>>,
 }
 impl Control {
     fn start(&self, path: &str, total: u64, transfer: Option<Transfer>) {
@@ -242,7 +245,13 @@ impl Mirror {
             ));
         }
         let (cloud, scan) = tokio::try_join!(
-            Cloud::read(&self.sync, &self.space, &profile.selection, &bases),
+            Cloud::read_at(
+                &self.sync,
+                &self.space,
+                &profile.selection,
+                &bases,
+                self.db.location()
+            ),
             self.root.scan()
         )?;
         let mut p = Pass {
@@ -378,13 +387,6 @@ impl Mirror {
         Ok(false)
     }
 
-    fn conflict(&self, path: &str, stamp: Stamp) -> Result<String> {
-        let suffix = hex::encode(random::<4>()?);
-        let renamed = child(parent(path), &conflict_name(leaf(path), &suffix));
-        self.root.rename(path, &renamed, stamp)?;
-        Ok(renamed)
-    }
-
     // Files removed remotely and folders released from the offline selection
     // are kept recoverable outside the scanned tree. Never unlink user data.
     fn removed(&self, p: &mut Pass) -> Result<bool> {
@@ -412,7 +414,7 @@ impl Mirror {
                         p.skip.insert(b.path.clone());
                         continue;
                     }
-                    let name = self.conflict(&b.path, stamp)?;
+                    let name = self.root.preserve_conflict(&b.path, stamp)?;
                     self.db.remove(&ids, "conflict", &name, &b.path)?;
                     p.out.warn(&name, CONFLICT);
                 } else {
@@ -451,6 +453,9 @@ impl Mirror {
         let mut roots = vec![];
         let mut ids = vec![];
         let mut key = blake3::Hasher::new();
+        if let Some(location) = self.db.location() {
+            key.update(location.id.as_bytes());
+        }
         for b in missing {
             if p.blocked(&b.path) {
                 continue;
@@ -488,8 +493,12 @@ impl Mirror {
             roots.push(b);
         }
         if roots.is_empty() {
-            self.control.missing.take();
-            self.control.choice.take();
+            if self.db.location().is_none() {
+                self.control.missing.take();
+            }
+            if self.control.choice_location.get() == self.db.location().map(|l| l.id) {
+                self.control.choice.take();
+            }
             return Ok(false);
         }
         let token = key.finalize().to_hex().to_string();
@@ -497,17 +506,22 @@ impl Mirror {
             || ids.len() >= 5
             || roots.iter().any(|b| b.stamp.folder)
             || (p.bases.len() >= 4 && ids.len() * 2 >= p.bases.len());
-        let decision = self
-            .control
-            .choice
-            .take()
-            .filter(|v| v.0 == token)
-            .map(|v| v.1);
+        let location = self.db.location().map(|l| l.id);
+        let decision = if location == self.control.choice_location.get() {
+            self.control
+                .choice
+                .take()
+                .filter(|v| v.0 == token)
+                .map(|v| v.1)
+        } else {
+            None
+        };
         if needs_review && decision.is_none() {
             p.out.review = Some(Review {
                 token,
                 paths: roots.iter().take(10).map(|b| b.path.clone()).collect(),
                 count: ids.len(),
+                location,
             });
             return Ok(false);
         }
@@ -727,7 +741,7 @@ impl Mirror {
             let prior = if let Some(s) = local
                 && (changed || separate_head)
             {
-                let name = self.conflict(path, s)?;
+                let name = self.root.preserve_conflict(path, s)?;
                 self.db.remove(&[remote.id], "conflict", &name, path)?;
                 conflict = Some(name);
                 None

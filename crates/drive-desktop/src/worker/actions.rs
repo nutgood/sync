@@ -25,12 +25,13 @@ impl Worker {
         Ok(())
     }
 
-    fn require_idle(&self) -> Result<()> {
+    pub(super) fn require_idle(&self) -> Result<()> {
         self.phase_is(&["ready"])?;
         if self.profile()?.paused {
             return Err(message("Resume sync before organizing files."));
         }
         if self.scanning
+            || self.linking
             || self.refreshing
             || self.transfer.is_some()
             || self.session()?.status().pending_batches > 0
@@ -71,6 +72,9 @@ impl Worker {
         use Command::*;
         if self.key.is_none() && !matches!(cmd, Unlock { .. }) {
             return Err(message("Unlock Drive first."));
+        }
+        if self.linking && !matches!(cmd, CancelTransfer | Activity | Library | Changed | Devices) {
+            return Err(message("Wait for the current location check to finish."));
         }
         match cmd {
             Unlock { key, label } => self.unlock(Zeroizing::new(key), label).await?,
@@ -176,10 +180,23 @@ impl Worker {
                 self.detail = None;
                 self.schedule(Duration::ZERO);
             }
-            Select { selection } => {
+            PreviewLocation { path } => {
+                self.preview_location(id, path)?;
+                return Ok(None);
+            }
+            AddLocation { token, name } => {
+                self.add_location(id, token, name)?;
+                return Ok(None);
+            }
+            PauseLocation { node, on } => self.change_location(node, Some(on))?,
+            StopLocation { node } => self.change_location(node, None)?,
+            Select { mut selection } => {
                 self.phase_is(&["ready"])?;
-                self.validate_selection(&selection)?;
                 let mut p = self.profile()?;
+                for loc in &p.locations {
+                    selection.set_included(loc.id, false);
+                }
+                self.validate_selection(&selection)?;
                 if self.scanning
                     || self.transfer.is_some()
                     || self.session()?.status().pending_batches > 0
@@ -218,6 +235,9 @@ impl Worker {
                         "The list of removed files changed. Review it again.",
                     ));
                 }
+                self.control
+                    .choice_location
+                    .set(self.review.as_ref().and_then(|v| v.location));
                 self.control.choice.replace(Some((token, trash)));
                 self.review = None;
                 self.schedule(Duration::ZERO);

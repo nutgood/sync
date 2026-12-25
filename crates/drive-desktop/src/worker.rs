@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 mod actions;
 mod devices;
+pub(crate) mod locations;
 mod status;
 mod transfers;
 mod trash;
@@ -75,6 +76,20 @@ enum Command {
     },
     Select {
         selection: Selection,
+    },
+    PreviewLocation {
+        path: PathBuf,
+    },
+    AddLocation {
+        token: String,
+        name: String,
+    },
+    PauseLocation {
+        node: NodeId,
+        on: bool,
+    },
+    StopLocation {
+        node: NodeId,
     },
     Pause {
         on: bool,
@@ -162,6 +177,8 @@ enum Notice {
     Refreshed(Result<()>),
     Transferred(u64, Result<Value>),
     CachedLibrary(u64, Result<Vec<Item>>),
+    Previewed(u64, Result<crate::disk::Candidate>),
+    Linked(u64, Result<Value>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
@@ -211,6 +228,9 @@ struct Worker {
     listing: Option<fsync_client::Directory>,
     trash_plan: Option<(fsync_client::TrashPlan, Instant)>,
     review: Option<Review>,
+    link_plan: Option<locations::Plan>,
+    linking: bool,
+    location_issues: BTreeMap<NodeId, String>,
     issues: Vec<Issue>,
     waiting: bool,
     control: Rc<Control>,
@@ -252,6 +272,9 @@ impl Worker {
             listing: None,
             trash_plan: None,
             review: None,
+            link_plan: None,
+            linking: false,
+            location_issues: BTreeMap::new(),
             issues: vec![],
             waiting: false,
             control: Rc::default(),
@@ -359,6 +382,7 @@ impl Worker {
             label: self.label.clone(),
             space: None,
             binding: None,
+            locations: Vec::new(),
             selection: Selection::default(),
             paused: false,
             has_primary: false,
@@ -511,6 +535,7 @@ impl Worker {
     }
     fn start_scan(&mut self) -> Result<()> {
         if self.scanning
+            || self.linking
             || self.refreshing
             || self.removed
             || !matches!(self.phase, "ready" | "folder")
@@ -534,17 +559,8 @@ impl Worker {
         self.scanning = true;
         tokio::task::spawn_local(async move {
             let scan = async {
-                if let Some(binding) = profile.binding {
-                    let root = Root::open(binding)?;
-                    Mirror {
-                        root,
-                        db,
-                        sync,
-                        space,
-                        control,
-                    }
-                    .run()
-                    .await
+                if profile.binding.is_some() {
+                    locations::scan(db, sync, space, control).await
                 } else {
                     let cloud =
                         Cloud::read(&sync, &space, &profile.selection, &BTreeMap::new()).await?;
@@ -618,6 +634,18 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::Previewed(id, result) => {
+                self.linking = false;
+                let reply = result.and_then(|candidate| self.location_preview(candidate));
+                respond(id, reply)?;
+            }
+            Notice::Linked(id, result) => {
+                self.linking = false;
+                self.transfer.take();
+                self.schedule(Duration::ZERO);
+                self.emit_status(true)?;
+                respond(id, result)?;
+            }
             Notice::CachedLibrary(revision, items) => {
                 if self.phase == "ready" && self.listing.is_none() && revision == self.revision {
                     match items {
@@ -662,6 +690,7 @@ impl Worker {
                 }
                 let out = result?;
                 self.issues = out.issues;
+                self.location_issues = out.locations;
                 self.verified = out.verified;
                 self.waiting = out.waiting;
                 self.review = out.review;

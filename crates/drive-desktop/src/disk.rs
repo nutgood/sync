@@ -33,6 +33,45 @@ pub struct Binding {
     pub path: PathBuf,
     inode: u64,
     marker: String,
+    #[serde(default)]
+    external: bool,
+    #[serde(default)]
+    pub only: Option<String>,
+}
+impl Binding {
+    fn private_name(&self) -> String {
+        if self.external {
+            format!(
+                "{PRIVATE}-{}",
+                self.marker.chars().take(12).collect::<String>()
+            )
+        } else {
+            PRIVATE.into()
+        }
+    }
+    pub fn selected_path(&self) -> PathBuf {
+        self.only
+            .as_ref()
+            .map_or_else(|| self.path.clone(), |name| self.path.join(name))
+    }
+}
+
+/// A read-only preview. A second inspection at confirmation must describe
+/// the same tree, including the identities of the selected directory and file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub folder: bool,
+    pub files: usize,
+    pub folders: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+    #[serde(skip)]
+    inode: u64,
+    #[serde(skip)]
+    dev: u64,
+    #[serde(skip)]
+    snapshot: [u8; 32],
 }
 
 pub fn leaf(path: &str) -> &str {
@@ -176,10 +215,11 @@ impl Stamp {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct Scan {
     pub files: BTreeMap<String, Stamp>,
     pub blocked: BTreeSet<String>,
+    pub skipped: usize,
 }
 impl Scan {
     pub fn blocked(&self, path: &str) -> bool {
@@ -243,24 +283,128 @@ impl Root {
                 "Choose an empty folder. Drive won’t merge a pre-existing folder with your account.",
             ));
         }
-        let marker = hex::encode(random::<24>()?);
-        at::mkdirat(&dir, PRIVATE, MODE)?;
-        let private = dir_at(&dir, PRIVATE)?;
+        Self::initialize(path, dir, false, None)
+    }
+    fn initialize(
+        path: PathBuf,
+        dir: File,
+        external: bool,
+        only: Option<String>,
+    ) -> Result<Arc<Self>> {
+        let binding = Binding {
+            path,
+            inode: dir.metadata()?.ino(),
+            marker: hex::encode(random::<24>()?),
+            external,
+            only,
+        };
+        let name = binding.private_name();
+        at::mkdirat(&dir, name.as_str(), MODE)?;
+        let private = dir_at(&dir, &name)?;
         at::mkdirat(&private, REMOVED, MODE)?;
         let mut f = create_at(&private, "identity")?;
-        f.write_all(marker.as_bytes())?;
+        f.write_all(binding.marker.as_bytes())?;
         f.sync_all()?;
         private.sync_all()?;
         dir.sync_all()?;
-        Self::open(Binding {
+        Self::open(binding)
+    }
+    pub fn inspect_location(path: &Path, data: &Path, others: &[Binding]) -> Result<Candidate> {
+        let path = Self::validate_location(path, data)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| usable(n))
+            .ok_or_else(|| message("Choose a regular, visible file or folder."))?;
+        // Resolve links in parent components and normalize case for volumes
+        // where two spellings can select the same place.
+        let normalized = fold(path.to_str().ok_or(Error::Detached)?);
+        if normalized.contains("/library/cloudstorage/")
+            || normalized.ends_with("/library/cloudstorage")
+            || path
+                .ancestors()
+                .filter_map(Path::file_name)
+                .any(|n| n.to_string_lossy().starts_with(PRIVATE))
+            || others.iter().any(|b| {
+                let other = fold(&b.selected_path().to_string_lossy());
+                under(&normalized, &other) || under(&other, &normalized)
+            })
+        {
+            return Err(message(
+                "Choose a location outside other synced files and folders.",
+            ));
+        }
+        let meta = path.symlink_metadata()?;
+        let folder = meta.is_dir();
+        if !folder && (!meta.is_file() || meta.nlink() != 1) {
+            return Err(message(
+                "Choose a regular file or folder. Links cannot be synced in place.",
+            ));
+        }
+        let base = if folder {
+            path.as_path()
+        } else {
+            path.parent().ok_or(Error::Detached)?
+        };
+        let dir = root_dir(base)?;
+        let id = dir.metadata()?;
+        let mut scan = Scan::default();
+        if folder {
+            if path.join(PRIVATE).join("identity").try_exists()? {
+                return Err(Error::Detached);
+            }
+            Self::scan_dir(id.dev(), &dir, "", 0, &mut scan)?;
+        } else {
+            let file = read_at(&dir, name)?;
+            if id.dev() != file.metadata()?.dev() {
+                return Err(Error::Detached);
+            }
+            scan.files
+                .insert(name.into(), Stamp::read(&file.metadata()?));
+        }
+        let files = scan.files.values().filter(|s| !s.folder).count();
+        let bytes = scan
+            .files
+            .values()
+            .filter(|s| !s.folder)
+            .map(|s| s.len)
+            .sum();
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &scan)?;
+        Ok(Candidate {
             path,
-            inode: dir.metadata()?.ino(),
-            marker,
+            folder,
+            files,
+            folders: scan.files.len() - files,
+            skipped: scan.skipped + scan.blocked.len(),
+            bytes,
+            inode: id.ino(),
+            dev: id.dev(),
+            snapshot: hash.finalize().into(),
         })
+    }
+    pub fn bind_location(candidate: &Candidate) -> Result<Arc<Self>> {
+        let mut path = candidate.path.clone();
+        let mut only = None;
+        if !candidate.folder {
+            only = Some(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or(Error::Detached)?
+                    .to_owned(),
+            );
+            path.pop();
+        }
+        let dir = root_dir(&path)?;
+        let meta = dir.metadata()?;
+        if meta.dev() != candidate.dev || meta.ino() != candidate.inode {
+            return Err(Error::Detached);
+        }
+        Self::initialize(path, dir, true, only)
     }
     pub fn open(binding: Binding) -> Result<Arc<Self>> {
         let dir = root_dir(&binding.path).map_err(|_| Error::Detached)?;
-        let private = dir_at(&dir, PRIVATE).map_err(|_| Error::Detached)?;
+        let private = dir_at(&dir, &binding.private_name()).map_err(|_| Error::Detached)?;
         let dev = dir.metadata()?.dev();
         let result = Self {
             binding,
@@ -277,7 +421,7 @@ impl Root {
         if m.ino() != self.binding.inode || m.dev() != self.dev {
             return Err(Error::Detached);
         }
-        let p = dir_at(&actual, PRIVATE).map_err(|_| Error::Detached)?;
+        let p = dir_at(&actual, &self.binding.private_name()).map_err(|_| Error::Detached)?;
         let pm = p.metadata()?;
         if pm.dev() != self.dev || pm.ino() != self.private.metadata()?.ino() {
             return Err(Error::Detached);
@@ -292,6 +436,14 @@ impl Root {
     }
     fn container(&self, path: &str) -> Result<File> {
         valid(path)?;
+        if self
+            .binding
+            .only
+            .as_deref()
+            .is_some_and(|name| path != name)
+        {
+            return Err(Error::Detached);
+        }
         let mut f = self.dir.try_clone()?;
         for part in parent(path).split('/').filter(|v| !v.is_empty()) {
             f = dir_at(&f, part)?;
@@ -341,20 +493,39 @@ impl Root {
         tokio::task::spawn_blocking(move || {
             this.check()?;
             let mut scan = Scan::default();
-            this.scan_dir(&this.dir, "", 0, &mut scan)?;
+            if let Some(name) = &this.binding.only {
+                // Never enumerate a selected file's siblings. Editors can
+                // replace a file atomically, but never substitute a directory.
+                if !this.absent(name)? {
+                    let file = this.file(name).map_err(|_| message("The selected file became a link or folder. Restore the file to resume sync."))?;
+                    scan.files.insert(name.clone(), Stamp::read(&file.metadata()?));
+                }
+            } else {
+                Self::scan_dir(this.dev, &this.dir, "", 0, &mut scan)?;
+            }
             this.check()?;
             Ok(scan)
         })
         .await?
     }
-    fn scan_dir(&self, dir: &File, path: &str, depth: u32, scan: &mut Scan) -> Result<()> {
+    fn scan_dir(dev: u64, dir: &File, path: &str, depth: u32, scan: &mut Scan) -> Result<()> {
         if depth > 128 {
             return Err(message("Drive folders may be at most 128 levels deep."));
         }
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let before = Stamp::read(&dir.metadata()?);
-        for name in list(dir)? {
+        let entries = list(dir)?;
+        if depth != 0
+            && entries
+                .iter()
+                .any(|s| s == PRIVATE || s.starts_with(".drive-local-"))
+        {
+            scan.blocked.insert(path.into());
+            return Ok(());
+        }
+        for name in entries {
             if ignored(&name) {
+                scan.skipped += 1;
                 continue;
             }
             let rel = child(path, &name);
@@ -375,14 +546,14 @@ impl Root {
             }
             let f: File = at::openat(dir, name.as_str(), FILE_FLAGS, Mode::empty())?.into();
             let m = f.metadata()?;
-            if m.dev() != self.dev || !(m.is_dir() || m.is_file() && m.nlink() == 1) {
+            if m.dev() != dev || !(m.is_dir() || m.is_file() && m.nlink() == 1) {
                 scan.blocked.insert(rel);
                 continue;
             }
             let stamp = Stamp::read(&m);
             scan.files.insert(rel.clone(), stamp);
             if stamp.folder {
-                self.scan_dir(&f, &rel, depth + 1, scan)?;
+                Self::scan_dir(dev, &f, &rel, depth + 1, scan)?;
             }
         }
         if Stamp::read(&dir.metadata()?) != before {
@@ -410,6 +581,28 @@ impl Root {
             return Err(Error::Changed);
         }
         Ok(now)
+    }
+    pub fn preserve_conflict(&self, path: &str, stamp: Stamp) -> Result<String> {
+        let suffix = hex::encode(random::<4>()?);
+        let name = conflict_name(leaf(path), &suffix);
+        let renamed = child(parent(path), &name);
+        if self.binding.only.is_some() {
+            self.check()?;
+            self.unchanged(path, stamp)?;
+            // A conflict copy is always a fresh sibling, never a destination
+            // chosen by a remote node. It is outside the single-file selection.
+            at::renameat_with(
+                &self.dir,
+                path,
+                &self.dir,
+                name.as_str(),
+                RenameFlags::NOREPLACE,
+            )?;
+            self.dir.sync_all()?;
+        } else {
+            self.rename(path, &renamed, stamp)?;
+        }
+        Ok(renamed)
     }
     pub fn recover(&self, path: &str, expected: Stamp) -> Result<String> {
         self.check()?;
