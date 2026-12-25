@@ -20,6 +20,7 @@ private struct FolderBranch: View {
                 Image(systemName: item.shareRoot ? "folder.fill.badge.person.crop" : "folder.fill")
                     .symbolRenderingMode(.hierarchical).foregroundStyle(Color.accentColor).frame(width: 18)
                 Text(item.name).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(Color(nsColor: .labelColor))
                     .fontWeight(current ? .semibold : .regular)
                 Spacer(minLength: 0)
             }
@@ -70,43 +71,44 @@ private struct Sidebar: View {
     }
 
     var body: some View {
-        List {
-            Section {
-                link(.drive)
-                link(.recent)
-                link(.favorites)
-                link(.offline)
-            }
-            let roots = model.library.folders(in: Item.root)
-            if !roots.isEmpty {
-                Section("Folders") {
-                    ForEach(roots) { item in FolderBranch(item: item) }
+        VStack(spacing: 0) {
+            List {
+                Section {
+                    link(.drive)
+                    link(.recent)
+                    link(.favorites)
+                    link(.offline)
+                }
+                let roots = model.library.folders(in: Item.root)
+                if !roots.isEmpty {
+                    Section {
+                        ForEach(roots) { item in FolderBranch(item: item) }
+                    } header: {
+                        Text("Folders").foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    }
+                }
+                Section {
+                    link(.activity, count: status.pending)
+                    link(.locations)
+                    if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
+                        link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
+                    }
+                    link(.devices)
+                    link(.trash)
+                } header: {
+                    Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                }
+                Section {
+                    if model.finder.needsApproval || model.finder.problem != nil {
+                        row("Set up Finder…", icon: "exclamationmark.triangle") { model.panel = .account }
+                    }
+                    row(model.finder.connected ? "Open in Finder" : "Offline folder", icon: "folder") {
+                        model.showInFinder()
+                    }
+                    row("Drive on the web", icon: "safari") { model.openWeb() }
                 }
             }
-            Section {
-                link(.activity, count: status.pending)
-                link(.locations)
-                if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
-                    link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
-                }
-                link(.devices)
-                link(.trash)
-            } header: {
-                Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
-            }
-            Section {
-                if model.finder.needsApproval || model.finder.problem != nil {
-                    row("Set up Finder…", icon: "exclamationmark.triangle") { model.panel = .account }
-                }
-                row(model.finder.connected ? "Open in Finder" : "Offline folder", icon: "folder") {
-                    model.showInFinder()
-                }
-                row("Drive on the web", icon: "safari") { model.openWeb() }
-            }
-        }
-        .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 188, ideal: 214, max: 310)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            .listStyle(.sidebar)
             VStack(alignment: .leading, spacing: 12) {
                 Button { model.go(.activity) } label: {
                     VStack(alignment: .leading, spacing: 5) {
@@ -124,6 +126,7 @@ private struct Sidebar: View {
                     .buttonStyle(.plain).help("Account and settings")
             }.padding(16)
         }
+        .navigationSplitViewColumnWidth(min: 188, ideal: 214, max: 310)
     }
 }
 

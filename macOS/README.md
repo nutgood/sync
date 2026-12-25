@@ -64,9 +64,15 @@ Removing a file elsewhere or making it online-only moves the local copy to **Rec
 
 Open **Devices** to check connected clients. To approve another Drive installation, start pairing there, then compare both its code and fingerprint with the request on this Mac. Approval grants full Drive access. Use the web app to review requests from other apps. Removing another device stops future access after key updates finish. That device can keep its existing copies. To disconnect this Mac, use Settings.
 
+### Folders and Finder downloads
+
+Open a folder from the table or expand it under **Folders**. Use Command–Down Arrow to open a selection, Command–Up Arrow to go up a level, or click a folder in the path above the table. **On This Mac** shows the paths to files in the offline mirror, linked locations and the Finder cache. **Some offline** means only part of a folder is available. macOS can reclaim cached file contents unless you choose **Keep Downloaded** in Finder.
+
+Sharing a folder or file on the web gives it a separate space. Drive follows these shortcuts through verified memberships and keeps access rules separate. You can edit items in a writable share and organize them within that space. Manage the shortcut itself, sharing and recovery of trashed shared items on the web. Use Finder for offline access to shared contents. The separate mirror and linked local folders stop at share boundaries.
+
 ### Scope and local data
 
-One Mac profile mirrors one personal encrypted My Drive space. Shared mounts, collaborative documents and server-readable filesystem libraries use the web app. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
+One Mac profile mirrors one personal encrypted My Drive space. Shared folders and files reachable from My Drive work in the app and Finder. Collaborative documents and server-readable filesystem libraries use the web app. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
 
 Use a dedicated local volume. Avoid nesting Drive under another sync tool. Drive skips dotfiles, temporary Office lock files and partial browser downloads. Symlinks, hard-linked files, nested mounts, unsafe names and names that collide under case or Unicode normalization can require attention. The mirror checks full directory listings and scans file metadata. Size the offline selection for the Mac’s disk, network and memory.
 
