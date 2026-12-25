@@ -138,6 +138,10 @@ fn concurrent_writes_conflict() {
 
         // Resolve keeping the loser: one head with two parents.
         let loser = h1[1].id;
+        // A user who has only seen the winning edit cannot implicitly
+        // discard another writer's head by restoring an earlier version.
+        assert!(n1.restore_if_heads(loser, &[h1[0].id]).await.is_err());
+        assert_eq!(n1.conflicts().await.unwrap().len(), 2);
         let v = n1.resolve(loser).await.expect("resolve");
         d1.flush().await;
         let heads = n1.conflicts().await.unwrap();
@@ -155,6 +159,46 @@ fn concurrent_writes_conflict() {
         .await;
         assert_eq!(n2.read_all().await.unwrap(), b"from D1");
     });
+}
+
+#[test]
+fn version_restore_checks_the_reviewed_heads_before_publishing() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let d = env
+            .account(
+                &alice,
+                "Mac",
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let s = d.sync.space("Files").await.unwrap();
+        let n = put(&s, "/Draft", b"first").await;
+        let first = n.conflicts().await.unwrap()[0].id;
+        let second = n
+            .write(PutSource::Bytes(b"second".to_vec()), Default::default())
+            .await
+            .unwrap();
+        d.flush().await;
+        assert!(n.restore_if_heads(first, &[]).await.is_err());
+        assert!(n.restore_if_heads(first, &[first]).await.is_err());
+        assert!(n.restore_if_heads(first, &[second, second]).await.is_err());
+        assert!(s.pending().await.unwrap().is_empty());
+        let restored = n.restore_if_heads(first, &[second]).await.unwrap();
+        d.flush().await;
+        assert_eq!(n.read_all().await.unwrap(), b"first");
+        let history = n.versions().await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].id, restored);
+        assert_eq!(history[0].parents, [second]);
+        assert!(n.restore_if_heads(second, &[second]).await.is_err());
+        n.delete().await.unwrap();
+        assert!(n.restore_if_heads(first, &[restored]).await.is_err());
+    })
 }
 
 /// C-20.3 E-18 `versions_at_restore`: spec 8.1/8.4 (version DAG, `at`, restore references

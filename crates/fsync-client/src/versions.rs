@@ -299,7 +299,7 @@ pub(crate) async fn heads(
 }
 
 /// Every current head's ID.
-fn head_ids(rec: &NodeRecord) -> Vec<VersionId> {
+pub(crate) fn head_ids(rec: &NodeRecord) -> Vec<VersionId> {
     rec.heads.iter().map(|h| VersionId(h.version_id)).collect()
 }
 

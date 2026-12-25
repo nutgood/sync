@@ -2105,6 +2105,39 @@ impl Node {
             .await
     }
 
+    /// Restore a version only if the complete set of current heads still
+    /// matches the versions reviewed by the caller. Ordering is irrelevant.
+    /// The check and restore share a local write transaction. Edits made
+    /// concurrently on other devices can still arrive as new conflicts.
+    pub async fn restore_if_heads(
+        &self,
+        version: VersionId,
+        expected: &[VersionId],
+    ) -> Result<VersionId, Error> {
+        let n = self.id;
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        if expected.is_empty() || expected.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::InvalidArgument(
+                "Expected distinct current versions.".into(),
+            ));
+        }
+        self.space
+            .staged(
+                format!("restore {}", version.to_hex()),
+                async |inner, _, st| {
+                    let rec = st.record(n).await?.ok_or(Error::NotFound)?;
+                    let mut current = versions::head_ids(&rec);
+                    current.sort_unstable();
+                    if !rec.listed(n) || expected != current {
+                        return Err(stale_write());
+                    }
+                    versions::restore(inner, st, n, version).await
+                },
+            )
+            .await
+    }
+
     /// Current heads, the winner first (C-10.5, spec 8.2).
     pub async fn conflicts(&self) -> Result<Vec<VersionInfo>, Error> {
         let p = self.prov().await?;
