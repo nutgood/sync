@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate";
 import office from "../src/office/engine.json" with { type: "json" };
-import { button, field, add, bytes, choose, createLink, edit, heading, open, screenshot, sync } from "./actions";
+import { button, field, add, bytes, choose, createLink, edit, heading, open, reloadDocument, screenshot, sync } from "./actions";
 import { expect, finishSetup, register, test } from "./fixtures";
 import { split } from "./split";
 import { Provider } from "./oidc-provider";
@@ -214,7 +214,7 @@ test("a private admin hostname is required for pages, assets, API access and OID
     await expect(heading(page,"Overview")).toBeVisible();
     expect(provider.lastAuthorization!.get("redirect_uri")).toBe(admin + "/admin/oidc/callback");
     const exchanges=provider.exchanges;
-    await page.reload();
+    await reloadDocument(page);
     await expect(heading(page,"Overview")).toBeVisible();
     expect(provider.exchanges).toBe(exchanges);
     await expect(page.getByRole("link",{name:"Open Drive"})).toHaveAttribute("href",app);

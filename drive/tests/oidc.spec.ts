@@ -227,7 +227,7 @@ test("OIDC remembers a device by default and can turn password protection on and
   }finally{await close();}
 });
 
-test("an older password-protected OIDC replica upgrades in place with unsent files",async({page,context})=>{
+test("an older password-protected OIDC replica upgrades in place with unsent files",async({page})=>{
   test.skip(!process.env.DRIVE_TEST_LEGACY_WEB,"Set DRIVE_TEST_LEGACY_WEB to the previous web build");
   const {drive,close}=await start({open:true});
   try {
@@ -240,15 +240,15 @@ test("an older password-protected OIDC replica upgrades in place with unsent fil
     await sync(page);
     const original=await protection(page);
     expect(original.mode).toBe("legacy");
-    await context.setOffline(true);
+    // Stop the API itself. Simulated offline mode can also prevent WebKit
+    // from reading a local File, and can miss a shared worker's requests.
+    await drive.stop();
     await add(page,"Pending.md","Saved before the upgrade");
     await page.getByRole("button",{name:/Account menu for/}).click();
     await page.getByRole("menuitem",{name:"Sign out",exact:true}).click();
     await button(page,"Sign out anyway").click();
     await page.goto("about:blank");
-    await drive.stop();
     await drive.start(false);
-    await context.setOffline(false);
 
     await page.goto(drive.origin);
     await authButton(page).click();
