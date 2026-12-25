@@ -47,27 +47,44 @@ function median(runs, field) {
 }
 
 const [, , control, sample, ...options] = process.argv;
-const [flag, output] = options;
+const [flag, output, mode, manifest] = options;
 if (!control || !sample || (options.length &&
-    (options.length !== 2 || flag !== "--html" || !output.endsWith(".html"))))
-  throw Error("Usage: node compare.mjs drive.jsonl sdk.jsonl [--html comparison.html]");
-const drive = group(await readFile(control, "utf8"));
-const sdk = group(await readFile(sample, "utf8"));
+    (flag !== "--html" || !output?.endsWith(".html") ||
+      !(options.length === 2 || (options.length === 4 && mode === "--releases" && manifest)))))
+  throw Error("Usage: node compare.mjs baseline.jsonl candidate.jsonl [--html comparison.html [--releases images.json]]");
+let releases;
+if (manifest) {
+  const data = JSON.parse(await readFile(manifest, "utf8"));
+  releases = ["before", "after"].map((key) => {
+    const pins = data[key];
+    if (!Array.isArray(pins) || pins.length !== 2 || !["sync", "drive"].every((service, i) =>
+      typeof pins[i] === "string" && pins[i].startsWith("ghcr.io/nutgood/" + service + "@") &&
+      /^sha256:[0-9a-f]{64}$/.test(pins[i].slice(pins[i].indexOf("@") + 1))))
+      throw Error("Expected pinned Sync and Drive images for " + key);
+    return pins;
+  });
+}
+const baseline = group(await readFile(control, "utf8"));
+const candidate = group(await readFile(sample, "utf8"));
 const cases = [];
 let passed = 0;
-for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
-  const a = drive.get(key);
-  const b = sdk.get(key);
+for (const key of new Set([...baseline.keys(), ...candidate.keys()])) {
+  const a = baseline.get(key);
+  const b = candidate.get(key);
   if (!a || !b || a.size !== b.size || [...a.keys()].some(t => !b.has(t)))
     throw Error("Unmatched trial in " + key);
   if ((a.values().next().value.output === "download") !== (b.values().next().value.output === "download"))
     throw Error("Run both apps with the browser download manager in " + key);
+  if (releases && [...a.values(), ...b.values()].some((r) =>
+    r.backend !== "postgres-nfs" || r.deployment !== "split" || r.profile !== "disk" || r.output))
+    throw Error("Release comparison requires split PostgreSQL and NFS samples using disk profiles");
   console.log(key + " · n=" + a.size);
   const timings = [];
   for (const field of ["uploadMs", "downloadMs"]) {
     const base = median(a, field);
     const actual = median(b, field);
-    const ok = actual * 10 <= base * 11;
+    // The SDK has a parity target. Image comparisons just report the measurements.
+    const ok = releases !== undefined || actual * 10 <= base * 11;
     if (ok) passed++;
     timings.push({ok, change: (actual / base - 1) * 100});
     const change = ((actual / base - 1) * 100).toFixed(2);
@@ -89,10 +106,12 @@ for (const key of new Set([...drive.keys(), ...sdk.keys()])) {
     });
   }
 }
-console.log(passed + "/" + drive.size * 2 + " medians within the 10% slowdown limit");
+if (!releases) {
+  console.log(passed + "/" + baseline.size * 2 + " medians within the 10% slowdown limit");
+  if (passed !== baseline.size * 2) process.exitCode = 1;
+}
 if (output) {
   // Keep the plain comparison usable with just Node and the two logs.
   const { bundle } = await import("../../demo/performance/bundle.mjs");
-  await bundle(output, "comparison", {cases, passed});
+  await bundle(output, "comparison", {cases, passed, releases});
 }
-if (passed !== drive.size * 2) process.exitCode = 1;

@@ -9,8 +9,9 @@
     ids: number[]; network: string; link: string; storage: string; deployment: string; profile: string;
     files: number; bytes: number; output?: "opfs" | "indexeddb" | "download"; local: number[][]; timings: Timing[];
   };
-  let {cases, passed}: {cases: Case[]; passed: number} = $props();
-  const labels = ["Drive", "SDK"];
+  let {cases, passed, releases}: {cases: Case[]; passed: number; releases?: string[][]} = $props();
+  const labels = $derived(releases ? ["Before", "After"] : ["Drive", "SDK"]);
+  const digest = (image: string) => image.split("@sha256:")[1].slice(0, 12);
   const captions = ["Upload to the other device", "Cold download and save"];
   const networkNames: Record<string, string> = {
     ...profiles,
@@ -18,6 +19,7 @@
   };
   const network = (name: string) => Object.hasOwn(networkNames, name) ? networkNames[name] : name;
   const storage = (name: string) => name === "sqlite-files" ? "SQLite and files" :
+    name === "postgres-nfs" ? "PostgreSQL and NFS" :
     name === "postgres-s3" ? "PostgreSQL and S3" : name;
   const mixedStorage = $derived(cases.some(c => c.storage !== cases[0].storage));
   const mixedProfiles = $derived(cases.some(c => c.deployment !== cases[0].deployment || c.profile !== cases[0].profile));
@@ -45,8 +47,15 @@
   <main class="shell">
     <div class="intro">
       <div>
-        <h1>SDK transfers</h1>
-        <p>{passed} of {2 * cases.length} upload and download medians met the 10% slowdown limit.</p>
+        {#if releases}
+          <h1>Drive release comparison</h1>
+          {#each releases as pins, i}
+            <p>{labels[i]} · Sync {digest(pins[0])} · Drive {digest(pins[1])}</p>
+          {/each}
+        {:else}
+          <h1>SDK transfers</h1>
+          <p>{passed} of {2 * cases.length} upload and download medians met the 10% slowdown limit.</p>
+        {/if}
       </div>
     </div>
     <div aria-live="polite">
@@ -71,13 +80,15 @@
             format={elapsed}
             {labels}
             tone={i ? "teal" : "blue"}
-            note={"SDK " + rate + " MB/s" + (note ? " · " + note : "")}
+            note={labels[1] + " " + rate + " MB/s" + (note ? " · " + note : "")}
           />
         {/each}
       </div>
     </div>
     <section class="panel series">
-      <div class="section-head"><h2>SDK time compared with Drive</h2></div>
+      <div class="section-head">
+        <h2>{releases ? "Change in median transfer time" : "SDK time compared with Drive"}</h2>
+      </div>
       <table class="comparison" aria-label="Change in elapsed time">
         <thead>
           <tr><th scope="col">Transfer</th><th scope="col">Upload</th><th scope="col">Download</th></tr>
@@ -110,12 +121,15 @@
         <p>
           Upload includes the local save and ends when the receiving device lists the files.
           Download includes saving.
-          {#if selected.output === "download"}
+          {#if releases}
+            Both releases save selections as ZIP files. The harness compares every saved file with the input.
+          {:else if selected.output === "download"}
             Both apps export selections as ZIP files through the browser download manager.
           {:else}
             For selections, Drive saves a ZIP and the SDK saves separate files.
           {/if}
-          The 10% check uses unrounded times for each direction. All trial times below are in milliseconds.
+          {#if !releases}The 10% check uses unrounded times for each direction.{/if}
+          All trial times below are in milliseconds.
         </p>
         <table aria-label="Trial times">
           <thead>
@@ -135,10 +149,23 @@
         </table>
       </div>
     </details>
+    {#if releases}
+      <details>
+        <summary>Image digests</summary>
+        <div class="method">
+          {#each releases as pins, i}
+            <p><strong>{labels[i]}</strong></p>
+            {#each pins as pin}<code>{pin}</code>{/each}
+          {/each}
+        </div>
+      </details>
+    {/if}
   </main>
 </div>
 
 <style>
+  code { display: block; overflow-wrap: anywhere }
+  code + p { margin-top: 1em }
   .network strong { color: var(--ink); font-size: 15px }
   .caption { margin: 10px 5px 2px }
   .miss { color: var(--loss); font-weight: 650 }

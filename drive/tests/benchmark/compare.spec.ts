@@ -127,3 +127,44 @@ test("a local report includes the paired trials and highlights a missed target o
   }
   expect(external).toEqual([]);
 });
+
+test("a release report labels both image pairs and includes slower transfers", async ({page}, info) => {
+  const pins = (hex: string) => ["sync", "drive"].map((service) =>
+    "ghcr.io/nutgood/" + service + "@sha256:" + hex.repeat(64));
+  const images = info.outputPath("images.json");
+  const before = info.outputPath("before.jsonl"), after = info.outputPath("after.jsonl");
+  const html = info.outputPath("release.html");
+  const build = () => spawnSync(process.execPath, [
+    "tests/benchmark/compare.mjs", before, after, "--html", html, "--releases", images,
+  ], {encoding: "utf8"});
+  const row = {
+    profile: "disk", deployment: "split", backend: "postgres-nfs", network: "home",
+    up: 50, down: 250, rtt: 40, localMs: 50, uploadMs: 200, downloadMs: 100,
+    sent: 2_000_000, received: 2_000_000, trial: 3, count: 24, size: 64_000,
+  };
+  writeFileSync(before, JSON.stringify(row));
+  writeFileSync(after, JSON.stringify({...row, uploadMs: 250, downloadMs: 70}));
+  writeFileSync(images, JSON.stringify({before: pins("a"), after: pins("b").reverse()}));
+  expect(build().stderr).toContain("Expected pinned Sync and Drive images");
+  expect(existsSync(html)).toBe(false);
+  writeFileSync(images, JSON.stringify({before: pins("a"), after: pins("b"), extra: "private-setting"}));
+  const result = build();
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).not.toContain("TARGET");
+  expect(readFileSync(html, "utf8")).not.toContain("private-setting");
+  await page.route(/^https?:/, route => route.abort());
+  await page.goto(pathToFileURL(html).href);
+  await expect(page.locator("h1")).toHaveText("Drive release comparison");
+  await expect(page.locator(".intro p").first()).toContainText("Before · Sync aaaaaaaaaaaa");
+  await expect(page.locator(".pair .bar-row b")).toHaveText(["200 ms", "250 ms", "100 ms", "70 ms"]);
+  await expect(page.locator(".comparison td")).toHaveText(["+25%", "−30%"]);
+  await page.getByText("Image digests", {exact: true}).click();
+  await expect(page.locator("code")).toHaveText([...pins("a"), ...pins("b")]);
+  await page.locator("summary").filter({hasText: "Individual trials"}).click();
+  await expect(page.locator(".method tbody th")).toHaveText(["Before 3", "After 3"]);
+  await expect(page.locator("main")).not.toContainText("SDK");
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({width, height: 800});
+    expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+});
