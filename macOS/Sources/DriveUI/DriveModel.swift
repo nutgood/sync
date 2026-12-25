@@ -47,6 +47,9 @@ enum Panel: Identifiable {
 @MainActor
 package final class DriveModel: ObservableObject {
     @Published var status: Status?
+    @Published private(set) var finder = FinderDomain.State()
+    private var domain: FinderDomain?
+    private var finderPreference: String { "DriveFinderOff." + (profile?.finderID ?? "") }
     @Published var library = Library()
     @Published var activity: [Activity] = []
     @Published var destination: Destination? = .drive
@@ -76,7 +79,7 @@ package final class DriveModel: ObservableObject {
         return current.selected ? current.local : status?.paused == false
     }
 
-    private var worker: Worker?
+    private(set) var worker: Worker?
     private var profile: Profile?
     private var watcher: FolderWatch?
     private var locationWatches: [String: FolderWatch] = [:]
@@ -136,6 +139,7 @@ package final class DriveModel: ObservableObject {
         service.stopped = { [weak self] error in
             guard let self, !self.closing, self.status?.phase != "disconnected" else { return }
             self.watcher = nil
+            self.domain?.stop()
             self.locationWatches = [:]
             self.watchIssues = [:]
             self.watched = nil
@@ -149,7 +153,18 @@ package final class DriveModel: ObservableObject {
     func receive(_ event: Event) {
         switch event {
         case .status(let next):
+            let wasReady = status?.ready == true
             status = next
+            // Test fixtures use the worker directly without a real Keychain
+            // profile. Only an installed app session registers a Finder domain.
+            if next.ready && !wasReady, let profile, let worker {
+                let session = FinderDomain(id: profile.finderID, worker: worker)
+                domain = session
+                session.changed = { [weak self] state in self?.finder = state }
+                if !UserDefaults.standard.bool(forKey: finderPreference) { session.connect() }
+            } else if wasReady && !next.ready {
+                domain?.stop()
+            }
             if !next.ready {
                 panel = nil
                 if next.phase != "folder" { library = Library() }
@@ -180,6 +195,15 @@ package final class DriveModel: ObservableObject {
                 }
             }
         case .library(let value):
+            if finder.connected {
+                var parents = Set<String>()
+                for row in value.items where row != library.byID[row.id] {
+                    parents.insert(row.parent)
+                    if let old = library.byID[row.id] { parents.insert(old.parent) }
+                }
+                for old in library.items where value.byID[old.id] == nil { parents.insert(old.parent) }
+                domain?.notify(parents)
+            }
             library = value
             if parent != Item.root, value.byID[parent] == nil { parent = Item.root }
             if let selected, value.byID[selected] == nil { self.selected = nil }
@@ -258,6 +282,47 @@ package final class DriveModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func enableFinder() {
+        guard let domain else { return }
+        UserDefaults.standard.removeObject(forKey: finderPreference)
+        domain.connect()
+    }
+
+    func disableFinder() {
+        guard let domain else { return }
+        Task {
+            do {
+                let kept = try await domain.remove()
+                UserDefaults.standard.set(true, forKey: finderPreference)
+                if let kept { NSWorkspace.shared.activateFileViewerSelecting([kept]) }
+            } catch {
+                self.error = error.localizedDescription
+                domain.connect()
+            }
+        }
+    }
+
+    func showInFinder(_ id: String = Item.root, reveal: Bool = false) {
+        guard finder.connected, let domain else { showFolder(); return }
+        Task {
+            do {
+                let url = try await domain.url(for: id)
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                else if !NSWorkspace.shared.open(url) { self.error = "Finder couldn’t open this item." }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func downloadInFinder(_ item: Item) {
+        guard let domain, finder.connected else { return }
+        Task {
+            do { try await domain.download(item.id) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
     func showFolder(recovered: Bool = false) {
         guard let binding = status?.binding else { return }
         do {
@@ -280,6 +345,7 @@ package final class DriveModel: ObservableObject {
         if item.folder && !reveal { go(.drive, folder: item.id); return }
         guard item.available else { openWeb(); return }
         guard item.local else {
+            if finder.connected { showInFinder(item.id, reveal: reveal); return }
             if item.file && !reveal { quickLook(item) }
             return
         }
@@ -397,7 +463,21 @@ package final class DriveModel: ObservableObject {
             error = "Finish any file copies before signing out."
             return
         }
-        guard await run("disconnect") != nil else { return }
+        if let domain, finder.enabled || finder.busy {
+            do { _ = try await domain.remove() }
+            catch {
+                self.error = "Finder couldn’t preserve downloaded files. \(error.localizedDescription)"
+                domain.connect()
+                return
+            }
+        }
+        guard await run("disconnect") != nil else {
+            if !UserDefaults.standard.bool(forKey: finderPreference) { domain?.connect() }
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: finderPreference)
+        domain = nil
+        finder = FinderDomain.State()
         await worker.waitForExit()
         self.worker = nil
         self.profile = nil
@@ -414,6 +494,8 @@ package final class DriveModel: ObservableObject {
 
     package func stop() async {
         closing = true
+        domain?.stop()
+        domain = nil
         cancelLogin()
         watcher = nil
         locationWatches = [:]

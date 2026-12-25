@@ -281,7 +281,7 @@ private struct FolderStep: View {
     @State private var choose = false
     private var mirrorAll: Bool { selection.all && selection.exceptions.isEmpty }
     var body: some View {
-        SectionTitle(title: "Set up Finder", detail: "Files you keep on this Mac work offline. Changes sync both ways. You can browse everything else in the Drive app.")
+        SectionTitle(title: "Set up Finder", detail: "Drive adds an on-demand location in Finder when the extension is enabled. Choose a separate folder for files you always want on this Mac.")
         GroupBox {
             HStack {
                 ItemIcon(name: "Drive", kind: "folder", size: 32)
@@ -312,7 +312,7 @@ private struct FolderStep: View {
                 Text("New items added from other devices will also sync to this Mac.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if count == 0 {
-                Text("Start with an empty folder. Anything you add in Finder will sync to Drive.")
+                Text("The offline folder starts empty. Anything you add there syncs to My Drive.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }

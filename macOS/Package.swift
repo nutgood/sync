@@ -19,7 +19,7 @@ let package = Package(
         .executableTarget(name: "Drive", dependencies: ["DriveKit", "DriveUI"]),
         .testTarget(name: "DriveKitTests", dependencies: ["DriveKit"]),
         .testTarget(name: "DriveProviderTests", dependencies: ["DriveKit", "DriveProvider", "FinderKit"]),
-        .testTarget(name: "DriveUITests", dependencies: ["DriveKit", "DriveUI"]),
+        .testTarget(name: "DriveUITests", dependencies: ["DriveKit", "DriveUI", "DriveProvider", "FinderKit"]),
     ],
     swiftLanguageModes: [.v5]
 )

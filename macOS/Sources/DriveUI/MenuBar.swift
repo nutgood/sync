@@ -38,7 +38,7 @@ package struct DriveMenu: View {
                 Text("Drive").font(.title3.weight(.semibold))
                 Spacer()
                 if model.status?.ready == true && model.offlineError == nil {
-                    Button { model.showFolder(); dismiss() } label: { Image(systemName: "folder") }
+                    Button { model.showInFinder(); dismiss() } label: { Image(systemName: "folder") }
                         .help("Open Finder folder").accessibilityLabel("Open Finder folder")
                     Button { model.openWeb(); dismiss() } label: { Image(systemName: "safari") }
                         .help("Open Drive on the web").accessibilityLabel("Open Drive on the web")

@@ -8,6 +8,7 @@ struct Preferences: View {
     @State private var login = SMAppService.mainApp.status
     @State private var choose = false
     @State private var disconnect = false
+    @State private var removeFinder = false
 
     var body: some View {
         Form {
@@ -24,6 +25,23 @@ struct Preferences: View {
                     Capacity(status: status)
                 }
                 Section("Finder") {
+                    Toggle("Show Drive in Finder Locations", isOn: Binding(
+                        get: { model.finder.enabled },
+                        set: { enable in if enable { model.enableFinder() } else { removeFinder = true } }
+                    )).disabled(model.finder.busy)
+                    if let problem = model.finder.problem {
+                        Label(problem, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Button("Try connecting again") { model.enableFinder() }
+                    } else if model.finder.busy {
+                        ProgressView("Connecting Finder…").controlSize(.small)
+                    } else if model.finder.connected {
+                        Button("Open Drive in Finder") { model.showInFinder() }
+                        Text("Files download when you open them. Use Download Now or Keep Downloaded in Finder to prepare for offline work.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Section("Offline folder") {
                     LabeledContent("Location") {
                         Button(Format.shortPath(status.folder ?? "")) { model.showFolder() }
                             .buttonStyle(.link).lineLimit(1).truncationMode(.middle)
@@ -82,6 +100,12 @@ struct Preferences: View {
             if model.error != nil { Section { ErrorBanner() } }
         }
         .formStyle(.grouped)
+        .alert("Remove Drive from Finder Locations?", isPresented: $removeFinder) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove Location") { model.disableFinder() }
+        } message: {
+            Text("macOS will keep downloaded files on this Mac. The offline folder, synced locations and files in Drive won’t be removed.")
+        }
         .sheet(isPresented: $choose) {
             ChooseFiles(initial: model.status?.selection ?? Selection(all: false)) { next in
                 await model.run("select", ["selection": next]) != nil

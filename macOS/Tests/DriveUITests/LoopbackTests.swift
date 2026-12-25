@@ -257,9 +257,18 @@ extension DriveUITests {
             XCTAssertEqual(try model.localURL(project).path, chosen.path)
             let brief = try XCTUnwrap(model.library.items.first { $0.path == "Projects/Brief.txt" })
             XCTAssertEqual(try model.localURL(brief).path, asset.path)
+            try Data("Updated brief".utf8).write(to: asset, options: .atomic)
+            try await waitFor("nested edit in linked folder") {
+                model.library.byID[brief.id]?.version != brief.version && model.status?.state == "synced"
+            }
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Projects").path))
             try await send("stopLocation", ["node": dirID])
             try await waitFor("stop folder") { model.status?.locations?.isEmpty == true && model.status?.state == "synced" }
+            try await exerciseFinderBridge(try XCTUnwrap(model.worker), root: base, onlineOnly: linkedID)
+            try await waitFor("Finder write from extension") {
+                model.library.byID[linkedID]?.size == 24 && model.status?.state == "synced"
+            }
+            XCTAssertEqual(try String(contentsOf: single, encoding: .utf8), "Final draft")
             try await send("pause", ["on": true])
             let movedFolder = base.appendingPathComponent("Moved Drive", isDirectory: true)
             let fm = FileManager.default

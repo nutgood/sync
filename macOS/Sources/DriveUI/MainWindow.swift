@@ -49,7 +49,7 @@ private struct Sidebar: View {
                 Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
             }
             Section {
-                row("Open in Finder", icon: "folder") { model.showFolder() }
+                row("Open in Finder", icon: "folder") { model.showInFinder() }
                 row("Drive on the web", icon: "safari") { model.openWeb() }
             }
         }
@@ -167,7 +167,7 @@ package struct AppCommands: Commands {
                 model.send("pause", ["on": model.status?.paused != true])
             }.disabled(model.status?.ready != true)
             Divider()
-            Button("Show Drive in Finder") { model.showFolder() }.keyboardShortcut("f", modifiers: [.command, .shift])
+            Button("Show Drive in Finder") { model.showInFinder() }.keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(model.status?.ready != true)
             Button("Open Drive on the Web") { model.openWeb() }.disabled(model.status?.drive == nil)
             Button("Show Activity") { model.go(.activity); openWindow(id: "drive") }.keyboardShortcut("2")

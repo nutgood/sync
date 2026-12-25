@@ -160,7 +160,7 @@ async fn run() {
             .read_all()
             .await
             .unwrap(),
-        b"Final draft"
+        b"Saved by File Provider!!"
     );
     assert!(home.node("/Private.txt").await.unwrap().is_none());
     assert_eq!(

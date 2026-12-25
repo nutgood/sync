@@ -82,15 +82,19 @@ struct FileActions: View {
     let item: Item
 
     var body: some View {
-        if item.folder || (item.file && item.local && item.available) {
+        if item.folder || (item.file && (item.local || model.finder.connected) && item.available) {
             Button { model.show(item) } label: { Label("Open", systemImage: "arrow.up.forward.square") }
         }
         if item.available && item.file {
             Button { model.quickLook(item) } label: { Label("Quick Look", systemImage: "eye") }
                 .disabled(!item.local && (model.transferring || model.status?.paused == true))
         }
-        if item.local && item.available {
+        if (item.local || model.finder.connected) && item.available {
             Button { model.show(item, reveal: true) } label: { Label("Show in Finder", systemImage: "folder") }
+        }
+        if model.finder.connected && !item.local && item.available && item.file {
+            Button { model.downloadInFinder(item) } label: { Label("Download Now in Finder", systemImage: "icloud.and.arrow.down") }
+                .disabled(model.status?.paused == true)
         }
         if !item.available {
             Button { model.openWeb() } label: { Label("Open Drive on the web", systemImage: "globe") }

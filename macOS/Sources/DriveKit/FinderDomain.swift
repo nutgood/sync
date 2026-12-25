@@ -1,0 +1,174 @@
+import FileProvider
+import FinderKit
+import Foundation
+
+/// One domain per local enrollment. Disconnecting retires the domain, so
+/// an old dataless file cannot be resolved against a different account.
+@MainActor
+package final class FinderDomain {
+    package struct State: Equatable {
+        package var enabled = false
+        package var connected = false
+        package var busy = false
+        package var problem: String?
+        package init() {}
+    }
+    package private(set) var state = State() { didSet { changed?(state) } }
+    package var changed: ((State) -> Void)?
+    private let identifier: NSFileProviderDomainIdentifier
+    private let name: String
+    private let worker: Worker
+    private var domain: NSFileProviderDomain?
+    private var manager: NSFileProviderManager?
+    private var connection: NSXPCConnection?
+    private var host: FinderHost?
+    private var binding: Task<Void, Never>?
+    private var signals: Task<Void, Never>?
+    private var requestID = UUID()
+    private var changedParents: Set<String> = []
+    private var suspended = false
+
+    package init(id: String, name: String = "Drive", worker: Worker) {
+        identifier = NSFileProviderDomainIdentifier(id)
+        self.name = name
+        self.worker = worker
+    }
+
+    package func connect() {
+        guard !state.connected, !state.busy else { return }
+        suspended = false
+        state.busy = true
+        state.problem = nil
+        let request = UUID()
+        requestID = request
+        binding = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if requestID == request { state.busy = false }
+            }
+            do {
+                let domains = try await NSFileProviderManager.domains()
+                try Task.checkCancellation()
+                let target: NSFileProviderDomain
+                if let current = domains.first(where: { $0.identifier == identifier }) {
+                    target = current
+                } else {
+                    target = NSFileProviderDomain(identifier: identifier, displayName: name)
+                    try await NSFileProviderManager.add(target)
+                }
+                try Task.checkCancellation()
+                domain = target
+                state.enabled = true
+                guard let provider = NSFileProviderManager(for: target) else {
+                    throw NSFileProviderError(.serverUnreachable)
+                }
+                manager = provider
+                guard let service = try await provider.service(named: FinderWire.service, for: .rootContainer) else {
+                    throw NSFileProviderError(.serverUnreachable)
+                }
+                let channel = try await service.fileProviderConnection()
+                try Task.checkCancellation()
+                let bridge = FinderHost(worker) { [weak channel] ticket, bytes, total in
+                    (channel?.remoteObjectProxyWithErrorHandler { _ in } as? DriveFinderHandshake)?
+                        .progress(ticket, bytes: bytes, total: total)
+                }
+                channel.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
+                channel.exportedObject = bridge
+                channel.remoteObjectInterface = NSXPCInterface(with: DriveFinderHandshake.self)
+                channel.invalidationHandler = { [weak self] in Task { @MainActor in self?.interrupted(request) } }
+                channel.interruptionHandler = { [weak channel] in channel?.invalidate() }
+                connection = channel
+                host = bridge
+                channel.resume()
+                let accepted: Bool = await withCheckedContinuation { reply in
+                    let proxy = channel.remoteObjectProxyWithErrorHandler { _ in reply.resume(returning: false) }
+                    guard let port = proxy as? DriveFinderHandshake else { reply.resume(returning: false); return }
+                    port.attach(identifier.rawValue) { reply.resume(returning: $0) }
+                }
+                try Task.checkCancellation()
+                guard accepted else { throw NSFileProviderError(.serverUnreachable) }
+                guard requestID == request else { return }
+                state.connected = true
+                notify([Item.root])
+            } catch {
+                guard requestID == request, !Task.isCancelled else { return }
+                closeChannel()
+                let error = error as NSError
+                state.problem = "Finder couldn’t connect to Drive. Check that Drive is in Applications and enabled under System Settings → Login Items & Extensions → File Providers. \(error.localizedDescription) (\(error.domain) \(error.code))"
+            }
+        }
+    }
+
+    private func interrupted(_ request: UUID) {
+        guard requestID == request, !suspended, state.connected else { return }
+        closeChannel()
+        // The system can terminate an idle extension. Rebind the same domain
+        // once, without spinning when an extension is disabled or unavailable.
+        connect()
+    }
+
+    private func closeChannel() {
+        host?.invalidate()
+        host = nil
+        connection?.invalidate()
+        connection = nil
+        state.connected = false
+        signals?.cancel()
+        signals = nil
+    }
+
+    package func stop() {
+        suspended = true
+        requestID = UUID()
+        binding?.cancel()
+        binding = nil
+        closeChannel()
+        state.busy = false
+    }
+
+    package func remove() async throws -> URL? {
+        let pending = binding
+        stop()
+        await pending?.value
+        state.busy = true
+        defer { state.busy = false }
+        let current = try await NSFileProviderManager.domains().first { $0.identifier == identifier }
+        var saved: URL?
+        if let current {
+            saved = try await NSFileProviderManager.remove(current, mode: .preserveDownloadedUserData)
+        }
+        domain = nil
+        manager = nil
+        state = State()
+        return saved
+    }
+
+    package func url(for node: String) async throws -> URL {
+        guard state.connected, let manager else { throw NSFileProviderError(.serverUnreachable) }
+        return try await manager.getUserVisibleURL(for: FinderWire.identifier(node))
+    }
+
+    package func download(_ node: String) async throws {
+        guard state.connected, let manager else { throw NSFileProviderError(.serverUnreachable) }
+        try await manager.requestDownloadForItem(withIdentifier: FinderWire.identifier(node))
+    }
+
+    package func notify(_ parents: Set<String>) {
+        guard state.connected, let manager else { return }
+        changedParents.formUnion(parents)
+        guard signals == nil else { return }
+        signals = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { signals = nil } }
+            repeat {
+                let batch = changedParents
+                changedParents.removeAll()
+                try? await manager.signalEnumerator(for: .workingSet)
+                for parent in batch {
+                    if Task.isCancelled { return }
+                    try? await manager.signalEnumerator(for: FinderWire.identifier(parent))
+                }
+            } while !changedParents.isEmpty && !Task.isCancelled
+        }
+    }
+}
