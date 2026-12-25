@@ -77,6 +77,10 @@ jobs:
           done
           python3 -m venv drill
           drill/bin/python -m pip install boto3==1.45.7
+      - name: Check shared budgets and FoundationDB transaction boundaries
+        run: |
+          cargo test --locked -p fsync-server --features foundationdb --lib --test scale -- \
+            store::foundation:: cluster::foundation:: ratelimit::
       - name: Verify signed writes, log loss, paired backup, restore and replica behavior
         shell: bash
         run: |
