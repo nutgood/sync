@@ -32,6 +32,7 @@ use crate::store::{
 pub(crate) struct ClientPages {
     inner: Weak<Inner>,
     space: SpaceId,
+    scope: Option<fsync_chunk::plaintext::Plaintext>,
 }
 
 pub(crate) fn page_error(e: Error) -> PageError {
@@ -39,10 +40,11 @@ pub(crate) fn page_error(e: Error) -> PageError {
 }
 
 impl ClientPages {
-    pub(crate) fn new(inner: &Inner, space: SpaceId) -> Self {
+    pub(crate) fn new(inner: &Inner, space: SpaceId, mode: fsync_proto::Confidentiality) -> Self {
         ClientPages {
             inner: inner.me.clone(),
             space,
+            scope: fsync_chunk::plaintext::Plaintext::scope(mode, space),
         }
     }
 
@@ -53,6 +55,10 @@ impl ClientPages {
 }
 
 impl PageStore for ClientPages {
+    fn plaintext_scope(&self) -> Option<fsync_chunk::plaintext::Plaintext> {
+        self.scope
+    }
+
     async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, PageError> {
         let inner = self
             .inner
@@ -165,7 +171,7 @@ pub(crate) async fn load_tree(
     rec: &SpaceRecord,
     keys: &EpochKeys,
 ) -> Result<VerifiedTree, Error> {
-    let store = ClientPages::new(inner, *space);
+    let store = ClientPages::new(inner, *space, keys.confidentiality);
     let tk = tree_keys(&keys.stk);
     let cache = PageCache::new(PAGE_CACHE_BYTES);
     let rows = inner.db.scan_prefix(table::TREE_OVERLAY, &space.0).await?;

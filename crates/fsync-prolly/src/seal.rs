@@ -1,7 +1,7 @@
 //! Page encryption and references (PT-3.7, PT-13 K1; spec 5.2, chunker.md C-9, C-16.3,
 //! C-16.4).
 //!
-//! A page is a spec 5.2 data chunk under the writer's DK. Pages are sealed only with
+//! An E2EE page is a spec 5.2 data chunk under the writer's DK. E2EE pages are sealed with
 //! `fsync_chunk::seal_data_chunk(&SpaceChunking, plaintext)` (through the
 //! [`PageSealer`] impl of `SpaceChunking`) and opened only with
 //! `fsync_chunk::open_data_chunk_unsized(id, ck, nonce, container)` ([`PageRef::open`]).
@@ -10,6 +10,7 @@ use core::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use fsync_chunk::plaintext::{Kind, Plaintext};
 use fsync_chunk::{ChunkError, ChunkRef, SpaceChunking};
 use fsync_crypto::secret::ChunkKey;
 use fsync_proto::ids::ChunkId;
@@ -84,13 +85,46 @@ impl PageRef {
     /// storage envelope is expanded to the original v1 page after authentication. Future envelope
     /// versions yield [`ProllyError::UnsupportedCompactVersion`].
     pub fn open(&self, container: &[u8]) -> Result<Vec<u8>, ProllyError> {
+        self.open_in(None, container)
+    }
+
+    /// Open under an explicitly authenticated profile, including compact pages.
+    pub fn open_in(
+        &self,
+        scope: Option<Plaintext>,
+        container: &[u8],
+    ) -> Result<Vec<u8>, ProllyError> {
         if container.len() as u64 > container_len(MAX_PAGE_PLAINTEXT as u64) {
             return Err(ProllyError::Integrity(self.id, "page container too large"));
         }
-        let payload =
-            fsync_chunk::open_data_chunk_unsized(&self.id, &self.ck, &self.nonce, container)
-                .map_err(|e| ProllyError::Integrity(self.id, chunk_error_reason(&e)))?;
+        let payload = match scope {
+            Some(scope) => {
+                if !self.ck.ct_eq(&ChunkKey::from_bytes([0; 32])) || self.nonce != [0; NONCE_LEN] {
+                    return Err(ProllyError::Integrity(
+                        self.id,
+                        "invalid plaintext page reference",
+                    ));
+                }
+                scope
+                    .unpack(Kind::Page, self.id, container)
+                    .map(<[u8]>::to_vec)
+            }
+            None => {
+                fsync_chunk::open_data_chunk_unsized(&self.id, &self.ck, &self.nonce, container)
+            }
+        }
+        .map_err(|e| ProllyError::Integrity(self.id, chunk_error_reason(&e)))?;
         crate::compact::expand(self.id, payload)
+    }
+
+    /// Clear pages are authenticated by the reference chain to a signed root.
+    /// Reserve the legacy key and nonce fields without assigning any key.
+    pub fn plaintext(id: ChunkId) -> Self {
+        Self {
+            id,
+            ck: ChunkKey::from_bytes([0; 32]),
+            nonce: [0; NONCE_LEN],
+        }
     }
 }
 
@@ -100,6 +134,15 @@ impl PageRef {
 pub trait PageSealer {
     /// Returns the page's reference and its container bytes.
     fn seal_page(&self, plaintext: &[u8]) -> Result<(PageRef, Vec<u8>), ProllyError>;
+}
+
+impl PageSealer for Plaintext {
+    fn seal_page(&self, plaintext: &[u8]) -> Result<(PageRef, Vec<u8>), ProllyError> {
+        let page = self
+            .pack(Kind::Page, plaintext)
+            .map_err(|e| ProllyError::Seal(chunk_error_reason(&e)))?;
+        Ok((PageRef::plaintext(page.id), page.container))
+    }
 }
 
 impl PageSealer for SpaceChunking {

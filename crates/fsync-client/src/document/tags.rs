@@ -201,7 +201,7 @@ impl Document {
         version(&self.0.space.inner, &cell, self.0.id, &current, name).await
     }
 
-    /// Name the current revision and stage its encrypted snapshot and metadata
+    /// Name the current revision and stage its snapshot and metadata
     /// in one durable batch. Empty and already-used names are rejected.
     pub async fn tag(&self, name: &str) -> Result<(), Error> {
         let field = field(name)?;
@@ -221,7 +221,7 @@ impl Document {
             ));
         }
         let mut stage = Stage::new(inner, &cell, &current.prov)?;
-        let sealed = snapshot::seal(&current.replica)?;
+        let sealed = snapshot::seal(&cell, &current.replica)?;
         let manifest = sealed.manifest_id;
         let key = sealed.key.expose_secret();
         let tag = Tag {

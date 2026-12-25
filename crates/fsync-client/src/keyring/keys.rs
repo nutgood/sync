@@ -40,6 +40,10 @@ impl core::fmt::Debug for EpochKeys {
 }
 
 impl EpochKeys {
+    pub(crate) fn plaintext(&self, space: SpaceId) -> Option<fsync_chunk::plaintext::Plaintext> {
+        fsync_chunk::plaintext::Plaintext::scope(self.confidentiality, space)
+    }
+
     /// `STK`, `DK` and the mount seed from the epoch entry (C-8.4, `MetaStk`/`MetaDk`/
     /// `MetaMountSeed` under `K_meta = SEK_e.meta_key()`).
     pub(crate) fn open(

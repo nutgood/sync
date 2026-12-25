@@ -703,6 +703,10 @@ struct PinPages<'a> {
 }
 
 impl PageStore for PinPages<'_> {
+    fn plaintext_scope(&self) -> Option<fsync_chunk::plaintext::Plaintext> {
+        self.source.plaintext_scope()
+    }
+
     async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, PageError> {
         let pages = self.source.get_pages(via, ids).await?;
         for (&id, bytes) in ids.iter().zip(&pages) {

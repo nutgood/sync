@@ -168,15 +168,29 @@ async fn open_root(
     state_hash: &[u8; 32],
 ) -> Result<CheckpointRoot, Error> {
     let obj = checkpoint_object(inner, s, manifest_id).await?;
-    checkpoint::open(
-        &keys.sek.checkpoint_key(),
-        *s,
-        keys.epoch,
-        seq,
-        &PageHash(*state_hash),
-        &obj,
-    )
-    .map_err(|e| Error::Protocol(format!("checkpoint: {e}")))
+    verified_root(keys, *s, seq, PageHash(*state_hash), *manifest_id, &obj)
+        .map_err(|e| Error::Protocol(format!("checkpoint: {e}")))
+}
+
+fn verified_root(
+    keys: &EpochKeys,
+    space: SpaceId,
+    seq: u64,
+    hash: PageHash,
+    id: ManifestId,
+    object: &[u8],
+) -> Result<CheckpointRoot, fsync_tree::TreeError> {
+    match keys.plaintext(space) {
+        Some(scope) => checkpoint::open_plaintext(scope, keys.epoch, seq, &hash, id, object),
+        None => checkpoint::open(
+            &keys.sek.checkpoint_key(),
+            space,
+            keys.epoch,
+            seq,
+            &hash,
+            object,
+        ),
+    }
 }
 
 /// A reader of the checkpoint's tree, read through the `CheckpointRoot` (PT-4.1).
@@ -188,7 +202,7 @@ fn reader(
     manifest_id: &ManifestId,
 ) -> Reader<ClientPages> {
     Reader::new(
-        ClientPages::new(inner, *s),
+        ClientPages::new(inner, *s, keys.confidentiality),
         tree_keys(&keys.stk),
         PARAMS_V1,
         cp.to_root(),
@@ -808,7 +822,7 @@ async fn base_state(inner: &Inner, cell: &SpaceCell) -> Result<TreeState<ClientP
         None => {
             let keys = any_keys(inner, cell)?;
             Ok(TreeState::initial(
-                ClientPages::new(inner, s),
+                ClientPages::new(inner, s, keys.confidentiality),
                 tree_keys(&keys.stk),
                 PageCache::new(PAGE_CACHE_BYTES),
             ))
@@ -973,12 +987,12 @@ async fn verify_entry(
         ));
     }
     let obj = checkpoint_object(inner, &s, &body.manifest_id).await?;
-    let cp = match checkpoint::open(
-        &keys.sek.checkpoint_key(),
+    let cp = match verified_root(
+        &keys,
         s,
-        e,
         body.seq,
-        &PageHash(body.state_hash.0),
+        PageHash(body.state_hash.0),
+        body.manifest_id,
         &obj,
     ) {
         Ok(cp) => cp,
@@ -1211,14 +1225,24 @@ async fn prepare(
         ));
     }
     // Step 2.
+    let scope = keys.plaintext(s);
+    let encrypted;
+    let sealer: &dyn fsync_prolly::PageSealer = match &scope {
+        Some(scope) => scope,
+        None => {
+            encrypted = chunking.get(&keys.dk);
+            &*encrypted
+        }
+    };
     let pages = if inner.config.policy.compact_pages {
-        let compact = fsync_prolly::CompactPages(chunking.get(&keys.dk));
-        t.state.seal_checkpoint_with(&compact).await
+        t.state
+            .seal_checkpoint_with(&fsync_prolly::CompactPages(sealer))
+            .await
     } else {
-        t.state.seal_checkpoint(chunking, &keys.dk).await
+        t.state.seal_checkpoint_with(sealer).await
     }
     .map_err(crate::tree::terr)?;
-    let store = ClientPages::new(inner, s);
+    let store = ClientPages::new(inner, s, keys.confidentiality);
     store
         .put_pages(&pages.pages)
         .await
@@ -1228,8 +1252,11 @@ async fn prepare(
     if let Some(f) = fake_state_hash {
         cp.state_hash = PageHash(f);
     }
-    let (manifest_id, object) =
-        checkpoint::seal(&keys.sek.checkpoint_key(), s, e, &cp).map_err(crate::tree::terr)?;
+    let (manifest_id, object) = match scope {
+        Some(scope) => checkpoint::seal_plaintext(scope, e, &cp),
+        None => checkpoint::seal(&keys.sek.checkpoint_key(), s, e, &cp),
+    }
+    .map_err(crate::tree::terr)?;
     inner
         .db
         .blob_put(BlobKind::Page, &manifest_id.0, &object)

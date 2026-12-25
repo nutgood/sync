@@ -42,6 +42,12 @@ impl LeafEdges for NoEdges {
 /// `Send` (wasm).
 #[allow(async_fn_in_trait)]
 pub trait PageStore {
+    /// The profile of the authenticated space. Legacy stores contain only
+    /// E2EE pages. A reader never infers the profile from an untrusted page.
+    fn plaintext_scope(&self) -> Option<fsync_chunk::plaintext::Plaintext> {
+        None
+    }
+
     /// Fetch ciphertexts of `ids`, all children of (edge targets of) `via`. Returns them in
     /// request order. A missing page is `StoreError::NotFound`.
     async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, StoreError>;
@@ -55,12 +61,20 @@ pub trait PageSink {
 }
 
 impl<S: PageStore + ?Sized> PageStore for &S {
+    fn plaintext_scope(&self) -> Option<fsync_chunk::plaintext::Plaintext> {
+        (**self).plaintext_scope()
+    }
+
     async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, StoreError> {
         (**self).get_pages(via, ids).await
     }
 }
 
 impl<S: PageStore + ?Sized> PageStore for Rc<S> {
+    fn plaintext_scope(&self) -> Option<fsync_chunk::plaintext::Plaintext> {
+        (**self).plaintext_scope()
+    }
+
     async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, StoreError> {
         (**self).get_pages(via, ids).await
     }
@@ -199,6 +213,10 @@ impl<S> CountingStore<S> {
 }
 
 impl<S: PageStore> PageStore for CountingStore<S> {
+    fn plaintext_scope(&self) -> Option<fsync_chunk::plaintext::Plaintext> {
+        self.inner.plaintext_scope()
+    }
+
     async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, StoreError> {
         self.calls.set(self.calls.get() + 1);
         let r = self.inner.get_pages(via, ids).await?;

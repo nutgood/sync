@@ -195,7 +195,7 @@ impl<S: PageStore> Reader<S> {
         ex: &Expect<'_>,
     ) -> Result<VerifiedPage, ProllyError> {
         // Branch plaintext holds every child's CK (PT-2.4).
-        let pt = zeroize::Zeroizing::new(r.open(ct)?);
+        let pt = zeroize::Zeroizing::new(r.open_in(self.store.plaintext_scope(), ct)?);
         verify_plaintext(&self.keys, &self.params, r.id, &pt, ex)
     }
 

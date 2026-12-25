@@ -372,7 +372,7 @@ fn cancel_cold_page_only_for_its_preview() {
     use std::cell::Cell;
 
     let (srv, a, s) = setup("pages@example.org");
-    let pages = ClientPages::new(&a.inner, s.id());
+    let pages = ClientPages::new(&a.inner, s.id(), s.confidentiality().unwrap());
     let bytes = vec![1, 2, 3];
     let id = fsync_chunk::chunk_id(&bytes);
     srv.state.borrow_mut().chunks.insert(id, bytes.clone());

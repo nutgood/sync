@@ -296,17 +296,24 @@ async fn build(
                 .retain(|k, _| !k.starts_with("fsync.document.tag."));
         }
     }
-    let chunking = fsync_chunk::SpaceChunking::new(&secrets.dk);
-    let (root_ref, pages) = fsync_tree::build::build(
-        &tree_keys(&secrets.stk),
-        PARAMS_V1,
-        Some(&*chunking),
-        &records,
-    )
-    .map_err(crate::tree::terr)?;
+    let scope = fsync_chunk::plaintext::Plaintext::scope(pview.state.confidentiality(), child);
+    let chunking;
+    let sealer: &dyn fsync_prolly::PageSealer = match &scope {
+        Some(scope) => scope,
+        None => {
+            chunking = fsync_chunk::SpaceChunking::new(&secrets.dk);
+            &*chunking
+        }
+    };
+    let (root_ref, pages) =
+        fsync_tree::build::build(&tree_keys(&secrets.stk), PARAMS_V1, Some(sealer), &records)
+            .map_err(crate::tree::terr)?;
     let cp = CheckpointRoot::from_root(0, &root_ref).map_err(crate::tree::terr)?;
-    let (cp_id, cp_obj) = checkpoint::seal(&secrets.sek.checkpoint_key(), child, 0, &cp)
-        .map_err(crate::tree::terr)?;
+    let (cp_id, cp_obj) = match scope {
+        Some(scope) => checkpoint::seal_plaintext(scope, 0, &cp),
+        None => checkpoint::seal(&secrets.sek.checkpoint_key(), child, 0, &cp),
+    }
+    .map_err(crate::tree::terr)?;
     for p in &pages {
         inner
             .db

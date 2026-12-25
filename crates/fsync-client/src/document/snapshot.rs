@@ -2,6 +2,7 @@
 //! The digest always comes from a verified tree. A historical scratch fold
 //! must never replace the current local row with an older snapshot.
 
+use fsync_chunk::plaintext::{Kind, Plaintext};
 use fsync_chunk::{chunk_id, container, edges_hash};
 use fsync_crypto::chunk::manifest_root_key;
 use fsync_crypto::secret::FileKey;
@@ -63,20 +64,26 @@ pub(super) fn persist(batch: &mut WriteBatch, space: SpaceId, node: NodeId, doc:
     );
 }
 
-/// A single, immutable encrypted object. Reusing an FK for a different
-/// export is forbidden. Promotion always seals a new object for the child.
+/// A single, immutable object. E2EE uses a fresh key for every export.
+/// Plaintext keeps an independent random wrapping token for the shared
+/// version and grant machinery. The token is not needed to read the bytes.
 pub(crate) struct Sealed {
     pub(crate) manifest_id: ManifestId,
     pub(crate) object: Vec<u8>,
     pub(crate) key: FileKey,
 }
 
-pub(crate) fn seal(replica: &Replica) -> Result<Sealed, Error> {
+pub(crate) fn seal(cell: &SpaceCell, replica: &Replica) -> Result<Sealed, Error> {
     let key = FileKey::generate()?;
-    let (root, prefix) = manifest_root_key(&key);
     let bytes = Zeroizing::new(replica.snapshot());
-    let object = container::seal(&root, &prefix, &bytes)
-        .map_err(|e| Error::Protocol(format!("document snapshot: {e}")))?;
+    let object = match Plaintext::scope(cell.confidentiality()?, cell.id) {
+        Some(scope) => scope.pack(Kind::Snapshot, &bytes).map(|s| s.container),
+        None => {
+            let (root, prefix) = manifest_root_key(&key);
+            container::seal(&root, &prefix, &bytes)
+        }
+    }
+    .map_err(|e| Error::Protocol(format!("document snapshot: {e}")))?;
     let manifest_id = ManifestId(chunk_id(&object).0);
     Ok(Sealed {
         manifest_id,
@@ -124,8 +131,20 @@ pub(super) async fn open(
             "Document object does not match its ID".into(),
         ));
     }
-    let (root, prefix) = manifest_root_key(&FileKey::from_bytes(*fk));
-    let Ok(bytes) = container::open(&root, &prefix, None, &object) else {
+    let result = match keys.plaintext(cell.id) {
+        Some(scope) => scope
+            .unpack(
+                Kind::Snapshot,
+                fsync_chunk::ChunkId(input.manifest_id),
+                &object,
+            )
+            .map(<[u8]>::to_vec),
+        None => {
+            let (root, prefix) = manifest_root_key(&FileKey::from_bytes(*fk));
+            container::open(&root, &prefix, None, &object)
+        }
+    };
+    let Ok(bytes) = result else {
         return Ok(None);
     };
     let replica = Replica::restore(&Zeroizing::new(bytes), input.state).ok();
@@ -304,7 +323,7 @@ pub(crate) async fn stage(
                 "The document snapshot was not accepted. Check the document metadata size before retrying.".into(),
             ));
         }
-        let sealed = seal(&replica)?;
+        let sealed = seal(cell, &replica)?;
         let id = sealed.manifest_id;
         let size = sealed.object.len() as u64;
         let edges = edges_hash(&[]);

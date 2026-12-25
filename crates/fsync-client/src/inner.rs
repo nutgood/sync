@@ -142,8 +142,10 @@ impl SpaceCell {
         self.view.borrow().clone()
     }
 
+    /// The last verified genesis remains authoritative for old reads even
+    /// when the device has stopped following a broken chain. New writes and
+    /// updates still require the normal fault and membership checks.
     pub(crate) fn confidentiality(&self) -> Result<fsync_proto::Confidentiality, Error> {
-        self.check_not_faulted()?;
         self.view()
             .map(|v| v.state.confidentiality())
             .ok_or(Error::KeyUnavailable)

@@ -1,6 +1,7 @@
 //! Checkpoints (spec 6.7; PT-8.1, PT-8.2, PT-8.5): the `CheckpointRoot` object named by the
 //! checkpoint keyring entry's `manifest_id`, and incremental verification.
 
+use fsync_chunk::plaintext::{Kind, Plaintext};
 use fsync_crypto::secret::{AeadKey, ChunkKey};
 use fsync_crypto::{aead, ctx, hash, suite};
 use fsync_prolly::{
@@ -187,6 +188,39 @@ pub fn seal(
     Ok(seal_inner(k_ckpt, space, epoch, cp, nonce))
 }
 
+/// Bind the clear root to its original space, epoch and signed manifest ID.
+/// Its sequence and state hash are verified identically to an E2EE root.
+pub fn seal_plaintext(
+    scope: Plaintext,
+    epoch: u32,
+    cp: &CheckpointRoot,
+) -> Result<(ManifestId, Vec<u8>), TreeError> {
+    let mut payload = epoch.to_le_bytes().to_vec();
+    payload.extend_from_slice(&cp.encode());
+    let object = scope
+        .pack(Kind::Checkpoint, &payload)
+        .map_err(|_| TreeError::CheckpointMismatch("invalid checkpoint size"))?;
+    Ok((ManifestId(object.id.0), object.container))
+}
+
+/// Independently read a server-readable root given a verified log entry.
+pub fn open_plaintext(
+    scope: Plaintext,
+    epoch: u32,
+    seq: u64,
+    state_hash: &PageHash,
+    id: ManifestId,
+    object: &[u8],
+) -> Result<CheckpointRoot, TreeError> {
+    let bytes = scope
+        .unpack(Kind::Checkpoint, ChunkId(id.0), object)
+        .map_err(|_| TreeError::CheckpointMismatch("invalid plaintext checkpoint"))?;
+    let pt = bytes
+        .strip_prefix(&epoch.to_le_bytes())
+        .ok_or(TreeError::CheckpointMismatch("wrong checkpoint epoch"))?;
+    check_root(pt, seq, state_hash)
+}
+
 /// [`seal`] with a fixed nonce, for test vectors only (PT-10.2).
 #[cfg(any(test, feature = "test-vectors"))]
 pub fn seal_with_nonce(
@@ -227,7 +261,11 @@ pub fn open(
         aead::open(k_ckpt, &nonce, &ad, &object[HEADER_LEN..])
             .map_err(|_| TreeError::CheckpointMismatch("CheckpointRoot does not open"))?,
     );
-    let cp = CheckpointRoot::decode(&pt)?;
+    check_root(&pt, seq, state_hash)
+}
+
+fn check_root(pt: &[u8], seq: u64, state_hash: &PageHash) -> Result<CheckpointRoot, TreeError> {
+    let cp = CheckpointRoot::decode(pt)?;
     if cp.seq != seq {
         return Err(TreeError::CheckpointMismatch("CheckpointRoot seq"));
     }

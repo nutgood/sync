@@ -233,7 +233,7 @@ fn a_mismatched_snapshot_never_makes_a_document_safe_to_truncate() {
                 async move |inner, cell, stage| {
                     // This is a well-formed upload and a valid signature but its
                     // encrypted image does not describe the stated document.
-                    let other = snapshot::seal(&Replica::default())?;
+                    let other = snapshot::seal(cell, &Replica::default())?;
                     let id = other.manifest_id;
                     let edges = fsync_chunk::edges_hash(&[]);
                     let mut op = plain_op(

@@ -88,19 +88,25 @@ impl Descriptor {
         from_slice(&bytes).ok()
     }
 
-    fn root(&self, k: &DedupKey) -> Root {
+    fn root(&self, k: Option<&DedupKey>) -> Result<Root, Error> {
         let mut nonce = [0; fsync_prolly::NONCE_LEN];
         nonce.copy_from_slice(&self.chunk_mac[..fsync_prolly::NONCE_LEN]);
-        Root {
+        let id = ChunkId(self.manifest.0);
+        let page = match k {
+            Some(k) => PageRef {
+                id,
+                ck: k.chunk_key(&self.chunk_mac),
+                nonce,
+            },
+            None if self.chunk_mac == [0; 32] => PageRef::plaintext(id),
+            None => return Err(invalid()),
+        };
+        Ok(Root {
             hash: self.hash,
             level: self.level,
             count: self.count,
-            page: Some(PageRef {
-                id: ChunkId(self.manifest.0),
-                ck: k.chunk_key(&self.chunk_mac),
-                nonce,
-            }),
-        }
+            page: Some(page),
+        })
     }
 }
 
@@ -155,18 +161,25 @@ impl View {
         let def = self.definition();
         let keys = stage.keys.clone();
         let tag = Hash32(keys.stk.view_name_tag(def.name(), def.version()));
-        let dk = key(&keys, def);
-        let (root, pages) =
-            build_root(&data, &tree_keys(&keys.stk), Some(&SpaceChunking::new(&dk)))?;
+        let tk = tree_keys(&keys.stk);
+        let scope = keys.plaintext(self.space.id);
+        let dk = scope.is_none().then(|| key(&keys, def));
+        let (root, pages) = match &dk {
+            Some(k) => build_root(&data, &tk, Some(&SpaceChunking::new(k)))?,
+            None => build_root(&data, &tk, scope.as_ref().map(|s| s as &dyn PageSealer))?,
+        };
         let top = pages.last().ok_or_else(invalid)?;
-        let root_plain = top.r#ref.open(&top.ciphertext).map_err(page_error)?;
+        let root_plain = top
+            .r#ref
+            .open_in(scope, &top.ciphertext)
+            .map_err(page_error)?;
         let desc = Descriptor {
             seq,
             epoch: keys.epoch,
             code_hash: self.index.code_hash,
             manifest: ManifestId(top.r#ref.id.0),
             edges_hash: EdgesHash(top.edges_hash),
-            chunk_mac: dk.chunk_mac(&root_plain),
+            chunk_mac: dk.map_or([0; 32], |k| k.chunk_mac(&root_plain)),
             hash: root.hash,
             level: root.level,
             count: root.count,
@@ -435,7 +448,11 @@ impl View {
             .ok_or(Error::KeyUnavailable)?;
         let tk = tree_keys(&keys.stk);
         let def = self.definition();
-        let root = d.root(&key(&keys, def));
+        let dk = keys
+            .plaintext(self.space.id)
+            .is_none()
+            .then(|| key(&keys, def));
+        let root = d.root(dk.as_ref())?;
         let origin = if read == ViewRead::Verify {
             let local = self.rows(snapshot).await?;
             let (expected, _) = build_root(&local, &tk, None)?;
@@ -451,7 +468,7 @@ impl View {
             ViewSource::Published
         };
         let reader = Reader::new(
-            ClientPages::new(inner, self.space.id),
+            ClientPages::new(inner, self.space.id, keys.confidentiality),
             tk,
             PARAMS_V1,
             root,

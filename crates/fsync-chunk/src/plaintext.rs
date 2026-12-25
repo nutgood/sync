@@ -33,6 +33,8 @@ pub enum Kind {
     Page = 4,
     /// A document snapshot.
     Snapshot = 5,
+    /// The root of a signed tree checkpoint.
+    Checkpoint = 6,
 }
 
 const PREFIX: usize = 2 + 4 + 16;
@@ -46,6 +48,15 @@ fn reserved(key: &ChunkKey, nonce: &[u8; 19]) -> bool {
 }
 
 impl Plaintext {
+    /// Select the physical profile from the authenticated space, never from
+    /// a header or a candidate object's contents.
+    pub fn scope(mode: fsync_proto::Confidentiality, space: SpaceId) -> Option<Self> {
+        match mode {
+            fsync_proto::Confidentiality::E2ee => None,
+            fsync_proto::Confidentiality::Plaintext => Some(Self(space)),
+        }
+    }
+
     /// A folder promotion reuses the exact signed manifest from its parent.
     /// Recover the original packing scope from that *authenticated* ID. The
     /// scope is never used to select the access policy or authorize storage.
