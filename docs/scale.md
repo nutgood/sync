@@ -117,6 +117,33 @@ The API test uses opaque random bytes. Repeated downloads read the most recent u
 
 The JSONL fields `pool_per_replica` and `requested_partitions` record the requested SQL settings. A null partition count means automatic detection. The client retains up to 1 GiB of test data, plus request buffers and the server's working set. A sustained upload run can create many times that amount in the bucket. The test deliberately leaves remote storage in place for inspection.
 
+### Measure a default account burst
+
+The throughput test above sets rate and burst limits to 50,000. Measure ordinary FoundationDB download behavior separately with two API listeners, one account, default request limits and the same disposable S3 settings. Use a fresh, unused installation prefix each time.
+
+```sh
+FSYNC_TEST_FDB_PREFIX="$(openssl rand -hex 8)" \
+  FSYNC_TEST_S3_PREFIX="account-reads/$(date +%s)-$$" \
+  FSYNC_BENCH_OUTPUT="$PWD/account-reads.jsonl" \
+  cargo test --locked --release -p fsync-server --features foundationdb --test scale \
+  -- --ignored --exact signed_account_reads --nocapture
+```
+
+Each trial reads a warm object 128 times, first with one reader, then four and eight. Each group uses a fresh account, alternates API listeners, and verifies every byte before recording the sample. The default body size is 256 KiB. Override `FSYNC_BENCH_BYTES` and `FSYNC_BENCH_TRIALS` to change the workload. The burst starts well inside the 200-request allowance. Its throughput can exceed the sustained 50 requests per second.
+
+Compare `traffic_commits / n`, `prepaid_grants / n`, `mean_budget_ms` and `p95_ms`. The first two measures are independent because a single debit can also cover multiple queued requests. The test does not cover share links, browser encryption or a remote network.
+
+Use `FSYNC_BENCH_ACCOUNT_MODE` to vary routing and initial demand.
+
+| Mode | Setup |
+| --- | --- |
+| `alternate` | Two API listeners, alternating on every request. This is the default. |
+| `random` | Four APIs, with reproducible pseudorandom routing per reader. |
+| `steady` | Four APIs with the same random routing. Schedule one request every 25 ms across all readers, up to 40 per second on average. |
+| `busy` | Four APIs with random routing. First debit 64 tokens from the account, leaving at most 136 available at the time of the debit. |
+
+Only the timed reads enter the counters. For steady traffic, check elapsed time as well as per-request latency. A late reader can fall behind its target and catch up on the next request.
+
 ### Test partition lock capacity
 
 Use a disposable, dedicated PostgreSQL instance. Set the [lock budget](postgresql.md#size-the-metadata-tables) before starting the database and leave enough free sessions for all readers plus monitoring and administration. Point `FSYNC_TEST_DATABASE_URL_FILE` at a fresh database. This test probes 64 keys in each metadata table, runs ordered scans and holds each transaction until every reader has finished its queries or the 20-second deadline expires.

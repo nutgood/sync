@@ -299,7 +299,14 @@ async fn signed_account_reads() {
         .open(std::env::var_os("FSYNC_BENCH_OUTPUT").expect("supply a fresh JSONL file"))
         .unwrap();
     let backend = "foundationdb-cluster";
-    let replicas = 2;
+    let account_mode = option("ACCOUNT_MODE", "alternate");
+    let (replicas, paced, busy) = match account_mode.as_str() {
+        "alternate" => (2, false, false),
+        "random" => (4, false, false),
+        "steady" => (4, true, false),
+        "busy" => (4, false, true),
+        _ => panic!("expected alternate, random, steady or busy"),
+    };
     let bytes: usize = option("BYTES", "262144").parse().unwrap();
     let trials: u32 = option("TRIALS", "3").parse().unwrap();
     assert!((1..=20).contains(&trials) && (1024..=4_194_304).contains(&bytes));
@@ -330,6 +337,29 @@ async fn signed_account_reads() {
             let user = Arc::new(user);
             // Let setup permits expire and restore the default burst.
             tokio::time::sleep(Duration::from_millis(750)).await;
+            if busy {
+                // Seed the real account bucket below 75% via one non-unit
+                // debit. Keep enough headroom for all 128 measured reads.
+                let api = nodes[0].srv.server().state();
+                let db = api.meta.clone();
+                let rate = api.rate.account_rate();
+                let key = format!("a:{}", hex::encode(user.account.id));
+                tokio::task::spawn_blocking(move || {
+                    let db = db.cluster_store().unwrap();
+                    let before = db.activity().traffic_grants;
+                    let id = *blake3::hash(key.as_bytes()).as_bytes();
+                    db.charge(
+                        &mut [(id, rate)],
+                        64.,
+                        fsync_server::ratelimit::Budget::Traffic,
+                        1,
+                    )
+                    .unwrap();
+                    assert_eq!(db.activity().traffic_grants - before, 1);
+                })
+                .await
+                .unwrap();
+            }
             let before = activity();
             let mut tasks = tokio::task::JoinSet::new();
             let start = Instant::now();
@@ -338,9 +368,23 @@ async fn signed_account_reads() {
                 let nodes = nodes.clone();
                 tasks.spawn(async move {
                     let mut times = Vec::new();
+                    // A repeatable pseudo-random route per lane keeps the
+                    // same replica mix when comparing builds.
+                    let mut seed = trial.wrapping_mul(86407) ^ (lane as u32).wrapping_mul(31337);
                     for index in 0..n / parallel {
+                        let replica = if replicas == 2 {
+                            (index + lane) % nodes.len()
+                        } else {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            (seed >> 30) as usize
+                        };
+                        if paced {
+                            let due = start
+                                + Duration::from_millis(25 * (index * parallel + lane) as u64);
+                            tokio::time::sleep_until(due.into()).await;
+                        }
                         let t = Instant::now();
-                        user.download(&nodes[(index + lane) % nodes.len()]).await;
+                        user.download(&nodes[replica]).await;
                         times.push(t.elapsed().as_secs_f64() * 1e3);
                     }
                     times
@@ -363,6 +407,7 @@ async fn signed_account_reads() {
             let at = |percent: usize| times[(n * percent).div_ceil(100) - 1];
             let summary = json!({
                 "backend":backend, "replicas":replicas, "work":"download", "accounts":1, "parallel":parallel,
+                "account_mode":account_mode,
                 "rate":limits.per_account_rps, "burst":limits.per_account_burst,
                 "trial":trial,"n":n,"seconds":elapsed,"data_bytes_per_op":bytes,
                 "ops_per_sec":n as f64/elapsed,"median_ms":at(50),"p95_ms":at(95),"p99_ms":at(99),
