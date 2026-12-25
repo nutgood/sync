@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { announceOpen, openSessions } from "./tabs";
+  import { announceOpen, openSessions, sessionLeases, waitForTabs } from "./tabs";
   import { onMount, untrack } from "svelte";
-  import { arriving, discard, leave, type Handoff } from "./reload";
+  import { arriving, discard, leave, reloadWindow, type Arrival, type Handoff } from "./reload";
   import { ShieldAlert } from "@lucide/svelte";
   import Auth from "./Auth.svelte";
   import { connectInWindow } from "./oidc";
@@ -33,11 +33,15 @@
   let join = $state(url.pathname.startsWith("/join/") ? url.href : null);
   url.hash = url.search = "";
   let resumePass:Handoff|undefined;
+  let unclaimed:Arrival|undefined;
+  let waiting = $state.raw<AbortController>();
+  let hidden = false;
   let restoring = $state(untrack(()=>secure && !separate && !viewing && !invite && !handoff));
   let bridge: Bridge | null = null;
   let session = $state.raw<Session | null>(null);
   let notice = $state("");
   let rejoin = $state<string>();
+  let retryAttach = $state<string>();
   let viewerError = $state("");
   let retryLink = $state("");
   let locking = $state(false);
@@ -56,6 +60,7 @@
 
   function reset(text = "", previous?:string) {
     rejoin = previous;
+    retryAttach = undefined;
     discard(resumePass);
     resumePass=undefined;
     leave("drive");
@@ -100,9 +105,32 @@
     announceOpen();
   }
 
-  async function openBrowser(pass?:Handoff, selected?:string) {
+  async function waitForUpdate(client:Bridge, pass:Arrival) {
+    if (!pass.session) return;
+    const leases=await sessionLeases(pass.session);
+    if (!leases.length || hidden) return;
+    // A release can change the worker URL. If this worker already owns
+    // the open session, resume normally. Otherwise the old worker still
+    // owns the database. Do not consume this tab's one-use handoff yet.
+    try { await client.call("describe"); return; }
+    catch (err) { if (err instanceof WorkerStartError || hidden) throw err; }
+    const controller=new AbortController();
+    waiting=controller;
+    const until=pass.leftAt+reloadWindow;
+    const timer=setTimeout(()=>controller.abort(),Math.max(0,until-Date.now()));
+    try {
+      await waitForTabs(leases,controller.signal);
+      controller.signal.throwIfAborted();
+    } finally {
+      clearTimeout(timer);
+      waiting=undefined;
+    }
+  }
+
+  async function openBrowser(pass?:Arrival, selected?:string) {
     restoring=true;
     choices=[];
+    let attaching:string|undefined;
     try {
       const available = pass || selected ? [] : await openSessions();
       if (available.length>1) {
@@ -116,12 +144,24 @@
       if (!id && !pass) return;
       const client=new Bridge({session:id});
       bridge=client;
+      if (pass) {
+        unclaimed=pass;
+        await waitForUpdate(client,pass);
+        if (hidden) return;
+        if (Date.now()>=pass.leftAt+reloadWindow) throw new Error("Reload expired.");
+        unclaimed=undefined;
+      } else attaching=id;
       const active=pass ? await client.call("resume",{handoff:pass}) : await client.call("attach");
+      attaching=undefined;
       await ready(client,active.display,active.phase,active.provider,active.emailUnverified);
+      if (pass?.session) announceOpen(pass.session);
     } catch {
+      if (hidden) return;
+      unclaimed=undefined;
       discard(pass);
       reset(pass ? "Sign in to reopen this drive. Your saved changes are still in this browser." :
         "Couldn’t connect to the open drive. Reload the other tab to check for an update.");
+      retryAttach=attaching;
     } finally { restoring=false; }
   }
 
@@ -146,7 +186,11 @@
     else discard(pass);
     if (link && secure) void view(link);
     function hide() {
-      if (session && !session.viewer && !refresh && !locking) leave("drive",resumePass);
+      hidden=true;
+      waiting?.abort();
+      // A second refresh while waiting keeps the original deadline.
+      if (unclaimed) leave("drive",unclaimed,unclaimed.leftAt);
+      else if (session && !session.viewer && !refresh && !locking) leave("drive",resumePass);
       else discard(resumePass);
       resumePass=undefined;
       bridge?.stop();
@@ -275,6 +319,14 @@
   <LinkUnavailable problem={viewerError} retry={retryLink ? () => view(retryLink) : undefined}/>
 {:else if retryLink}
   <AuthFrame><ReloadDrive path={retryLink}/></AuthFrame>
+{:else if waiting}
+  <AuthFrame>
+    <h1>Finish updating Drive</h1>
+    <p>Save your work in the other Drive tabs for this account, then reload or close them. This tab will reopen automatically.</p>
+    <div class="inline" role="status"><Spinner/>Waiting for the other tabs…</div>
+    <p>After {reloadWindow/1000} seconds, you’ll need to sign in again.</p>
+    <Button class="wide" onclick={()=>waiting?.abort()}>Return to sign in</Button>
+  </AuthFrame>
 {:else if restoring}
   <AuthFrame><div class="inline"><Spinner/>Reopening Drive…</div></AuthFrame>
 {:else if choices.length}
@@ -317,7 +369,7 @@
     </Modal>
   {/if}
 {:else}
-  <Auth {takeHandoff} bind:invite {join} {notice} {rejoin} onReady={signedIn}
+  <Auth {takeHandoff} bind:invite {join} {notice} {rejoin} {retryAttach} onReady={signedIn}
     onOpen={separate ? undefined : id=>void openBrowser(undefined,id)}/>
 {/if}
 

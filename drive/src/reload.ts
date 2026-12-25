@@ -4,9 +4,10 @@
 // Neither store has enough information by itself to unlock a replica.
 type Wrap = { key: CryptoKey; expires: number };
 export type Handoff = { id: string; iv: number[]; sealed: number[]; session?: string };
+export type Arrival = Handoff & {leftAt:number};
 type Site = "drive" | "admin";
 const storageKey = (site:Site) => "sync.reload." + site;
-const second = 1000;
+export const reloadWindow = 90_000;
 const table = "pending";
 const encoder = new TextEncoder();
 const context = (scope:string,id:string) => encoder.encode(JSON.stringify(["sync-reload-1",location.origin,scope,id]));
@@ -80,14 +81,14 @@ export function discard(handoff?:Handoff) {
 
 // Write synchronously on pagehide. There is no credential in a running tab's
 // sessionStorage to inherit via window.open. A fresh navigation never unlocks.
-export function leave(site:Site, handoff?:Handoff) {
+export function leave(site:Site, handoff?:Handoff, at=Date.now()) {
   try {
-    if (handoff) sessionStorage.setItem(storageKey(site),JSON.stringify({at:Date.now(),handoff}));
+    if (handoff) sessionStorage.setItem(storageKey(site),JSON.stringify({at,handoff}));
     else sessionStorage.removeItem(storageKey(site));
   } catch { discard(handoff); }
 }
 
-export function arriving(site:Site):Handoff | undefined {
+export function arriving(site:Site):Arrival | undefined {
   try {
     const name=storageKey(site);
     const raw=sessionStorage.getItem(name);
@@ -97,7 +98,8 @@ export function arriving(site:Site):Handoff | undefined {
     if (typeof handoff?.id!=="string" || handoff.iv?.length!==12 || !Array.isArray(handoff.sealed)) return;
     const entry=performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming|undefined;
     const elapsed=Date.now()-at;
-    if (entry?.type==="reload" && elapsed>=0 && elapsed<90*second) return handoff;
+    if (entry?.type==="reload" && Number.isFinite(at) && elapsed>=0 && elapsed<reloadWindow)
+      return {...handoff,leftAt:at};
     discard(handoff);
   } catch { /* Locked-down or damaged storage means a normal interactive login. */ }
 }

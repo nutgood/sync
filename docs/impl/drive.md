@@ -185,6 +185,14 @@ When a network blocks WebSocket upgrades, Drive switches to authenticated HTTP l
 
 ### Refreshing a tab
 
+During a Drive update, a refreshed tab may show **Finish updating Drive**.
+Save any editor drafts in the other tabs for this account, then reload or
+close those tabs. Drive reopens automatically when the old version lets go
+of the browser database. You have 90 seconds from the first reload. Refreshing
+the waiting tab keeps that deadline. If you run out of time, sign in again
+in the same profile. Leave the site's storage intact so pending changes
+remain available. Other accounts can stay open.
+
 When another tab remains open, the replacement page can rejoin the active worker. For a full restart, the worker prepares an [encrypted handoff](../../drive/src/reload.ts) for that tab. It contains the existing device unlock material and short-lived login context. This never includes the password, recovery key or an operator key. Admin uses its own handoff scoped to the current operator session.
 
 A non-extractable one-use Web Crypto key is stored in IndexedDB. The sealed payload stays in memory until the page is hidden for navigation, when it passes through tab-scoped session storage. The replacement document removes the payload immediately. Only a reload within 90 seconds can claim it. Claiming deletes the corresponding key in one read/write transaction. AES-GCM binds the payload to the client, origin, endpoint and key identifier. Unclaimed keys are bounded and swept on the next insertion. The feature requires both storage mechanisms and assumes a trusted browser and trusted application code. It does not protect a compromised origin or a copied live browser profile.

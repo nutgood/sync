@@ -16,10 +16,11 @@
   import { Bridge, WorkerStartError, message } from "./bridge";
   import type { Phase, OidcGrant } from "./types";
 
-  let {invite = $bindable(),join,notice,rejoin,onReady,onOpen,takeHandoff}: {
+  let {invite = $bindable(),join,notice,rejoin,retryAttach,onReady,onOpen,takeHandoff}: {
     invite:string; join:string | null; notice:string;
     takeHandoff:()=>URL|null;
     rejoin?:string;
+    retryAttach?:string;
     onOpen?:(id?:string)=>void;
     onReady:(client:Bridge,user:string,phase:Extract<Phase,{phase:"ready"}>,provider?:string,emailUnverified?:boolean) => Promise<void>;
   } = $props();
@@ -101,8 +102,14 @@
     let listening=true;
     const idle=()=>listening && !busy && !client && !oidc && !invite && !join &&
       !error && !settingUp && !username && !password && !extra && !handingOff;
-    const stop=observeOpen(async()=>{
+    const stop=observeOpen(async resumed=>{
       if (!idle()) return;
+      // Only a fresh tab that failed to attach to this specific worker
+      // can retry on a reload. An expired or cancelled handoff stays locked.
+      if (resumed) {
+        if (retryAttach===resumed) onOpen?.(resumed);
+        return;
+      }
       if (!rejoin) {
         if (!notice) onOpen?.();
         return;
