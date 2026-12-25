@@ -6,7 +6,7 @@
   import { date, saveBlob } from "../common";
   import type { ServerDocuments } from "../filesystem/office";
   import type { Session } from "../session";
-  import { ROOT, type Draft, type Folder, type Item, type SyncStatus } from "../types";
+  import { ROOT, type Draft, type Folder, type Item, type Space, type SyncStatus } from "../types";
   import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
@@ -22,8 +22,8 @@
   import { supported } from "./formats";
   import { View } from "./view.svelte";
 
-  let {session,status,canEdit,canShare,history,share,change,notify}:{
-    session:Session;status?:SyncStatus|null;canEdit:(file:Item)=>boolean;canShare:(file:Item)=>boolean;
+  let {session,spaces,status,canEdit,canShare,history,share,change,notify}:{
+    session:Session;spaces:Map<string,Space>;status?:SyncStatus|null;canEdit:(file:Item)=>boolean;canShare:(file:Item)=>boolean;
     history:(file:Item)=>void;share:(file:Item)=>void;change:()=>void;notify:(msg:string)=>void;
   }=$props();
   const {viewer,bridge}=untrack(()=>session);
@@ -32,6 +32,13 @@
   let host:HTMLDivElement;
   let runtime=$state.raw<Runtime>();
   let view=$state.raw<View>();
+  const homeReadable=$derived(spaces.get(session.home)?.confidentiality==="plaintext");
+  const readable=$derived(!!view && (view.server!==undefined || spaces.get(view.file.mount??view.file.space)?.confidentiality==="plaintext"));
+  let confirmCopy=$state.raw<View>();
+  function saveCopy(current:View) {
+    if (!current.server && homeReadable && !readable) confirmCopy=current;
+    else void current.editor?.copy();
+  }
   let settings=$state(false);
   let create=$state.raw<{folder:Folder;name:string;server?:ServerDocuments;source?:WriterSource;done?:()=>void}>();
   let presenting=$state(false);
@@ -200,14 +207,14 @@
     {#if view && !presenting}
       {const v=$derived(view)}
       {const edit=$derived(view.editor)}
-      <Toolbar view={v} {status} {viewer} canEdit={v.server?v.server.writable:canEdit(v.file)} settings={configure} copy={()=>importing=true}
+      <Toolbar view={v} {readable} saveCopy={()=>saveCopy(v)} {status} {viewer} canEdit={v.server?v.server.writable:canEdit(v.file)} settings={configure} copy={()=>importing=true}
         share={!v.server && canShare(v.file)?()=>close(share):undefined}
         history={viewer?undefined:versions} close={()=>close()} {present}/>
       {#if edit?.error}
         <div class="band issue" role="alert">
           <span>{edit.error}</span>
           {#if !edit.stopped}
-            <Button disabled={edit.saving} onclick={()=>edit.copy()}>{v.server?"Save a copy":"Save a copy to My drive"}</Button>
+            <Button disabled={edit.saving} onclick={()=>saveCopy(v)}>{v.server?"Save a copy":"Save a copy to My drive"}</Button>
             {#if !v.server && edit.draft && !edit.dirty}<Button disabled={edit.saving} onclick={()=>close(undefined,true)}>Keep draft and close</Button>{/if}
           {/if}
           {#if v.server}
@@ -311,11 +318,19 @@
   </div>
 </dialog>
 
-{#if importing && view?.original && view.converted && !viewer}
-  <ImportCopy {bridge} server={view.server} space={session.home} name={view.file.name} bytes={view.converted}
+{#if confirmCopy && view && confirmCopy===view}
+  <Modal title="Save a server-readable copy?" onClose={()=>confirmCopy=undefined}>
+    <p>Your host can read the new copy of <bdi>{view.file.name}</bdi> in My drive. The original stays encrypted.</p>
+    <div class="modal-actions">
+      <Button onclick={()=>confirmCopy=undefined}>Cancel</Button>
+      <Button class="primary" onclick={()=>{const editor=confirmCopy?.editor;confirmCopy=undefined;void editor?.copy();}}>Save server-readable copy</Button>
+    </div>
+  </Modal>
+{:else if importing && view?.original && view.converted && !viewer}
+  <ImportCopy {bridge} readable={homeReadable} server={view.server} space={session.home} name={view.file.name} bytes={view.converted}
     format={view.original.destination} close={()=>importing=false} open={file=>{const server=view?.server;dismiss();created(file,server);}}/>
 {:else if create}
-  <Create {bridge} {runtime} server={create.server} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
+  <Create {bridge} {runtime} readable={spaces.get(create.folder.space)?.confidentiality==="plaintext"} server={create.server} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
 {:else if discard && view?.server}

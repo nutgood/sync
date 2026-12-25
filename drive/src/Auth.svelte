@@ -1,17 +1,16 @@
 <script lang="ts">
-  import { numberedGroups, recoveryFile, restoreText } from "./recovery";
+  import { restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
   import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, macReturn, redirectToProvider, type ServerConfig } from "./oidc";
   import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
-  import { ArrowLeft, ArrowRight, Download, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
+  import { ArrowLeft, ArrowRight, Server, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
   import AuthFrame from "./ui/AuthFrame.svelte";
   import RemovedDevice from "./RemovedDevice.svelte";
   import Button from "./ui/Button.svelte";
-  import CopyButton from "./ui/CopyButton.svelte";
+  import RecoverySetup from "./RecoverySetup.svelte";
   import IconButton from "./ui/IconButton.svelte";
   import Spinner from "./ui/Spinner.svelte";
-  import { saveBlob } from "./common";
   import ReloadDrive from "./ReloadDrive.svelte";
   import { Bridge, WorkerStartError, message } from "./bridge";
   import type { Phase, OidcGrant } from "./types";
@@ -165,7 +164,7 @@
     }
   }
 
-  async function action(op: "login" | "pair" | "recover" | "confirm" | "cancelPair", answers?: [number,string][]) {
+  async function action(op: "login" | "beginPlaintext" | "beginPrimary" | "pair" | "recover" | "confirm" | "cancelPair", answers?: [number,string][]) {
     if (busy && op !== "cancelPair") return;
     if (op==="login" && oidc && !known && password!==repeat) {
       error="The browser passwords don’t match."; return;
@@ -205,6 +204,7 @@
       } else if (op === "confirm") result = await b.call("confirm",{answers:answers!});
       else if (op === "recover") result = await b.call("recover",{key:restoreText(key)});
       else if (op === "cancelPair") { result = await b.call("cancelPair"); recovering = true; }
+      else if (op==="beginPlaintext" || op==="beginPrimary") result=await b.call(op);
       else result = await b.call("pair");
       await finish(b,result,id);
     } catch (err) {
@@ -263,44 +263,29 @@
     <ReloadDrive path={join ?? (invite ? "/#setup=" + encodeURIComponent(invite) : "/")}/>
   {:else if phase?.phase === "removed" && client}
     <RemovedDevice bridge={client} {back}/>
+  {:else if phase?.phase==="storage"}
+    <div class="symbol"><Server/></div>
+    <h1>{phase.registered ? "Open your drive" : "Set up your drive"}</h1>
+    <p>Your host stores My drive in a <strong>server-readable space</strong>. The operator and anyone
+      with storage access can read its files, names and history.</p>
+    {#if phase.plaintextLogin}
+      <p>Continue as <strong><bdi>{username}</bdi></strong>. Encrypted spaces stay locked until you approve this browser.</p>
+    {/if}
+    {@render feedback()}
+    <Button class="primary wide" disabled={busy} onclick={()=>void action(phase?.phase==="storage" && phase.plaintextLogin?"beginPlaintext":"beginPrimary")}>
+      {#if busy}<Spinner/>{:else}Open server-readable drive <ArrowRight size={17}/>{/if}
+    </Button>
+    {#if phase.plaintextLogin && (phase.registered || phase.encrypted)}
+      <Button class="wide" icon={KeyRound} disabled={busy} onclick={()=>void action("beginPrimary")}>
+        {phase.registered ? "Also unlock encrypted spaces" : "Create an encrypted drive instead"}
+      </Button>
+    {/if}
+    {@render goBack()}
   {:else if backup}
     <div class="symbol"><KeyRound/></div>
     <h1>{check ? "Check your recovery key" : "Save your recovery key"}</h1>
-    {#if check}
-      <p>Enter the two groups from your saved key. Group 1 is FSMK1.</p>
-      <form onsubmit={e => {
-        e.preventDefault();
-        const data = new FormData(e.currentTarget);
-        void action("confirm",backup!.groups.map(i => [i,String(data.get("group" + (i + 1)))]));
-      }}>
-        <div class="answer-row">
-          {#each [...backup.groups].sort((a,b)=>a-b) as i (i)}
-            <label>Group {i + 1}<input type="text" name={"group" + (i + 1)} autocomplete="off" spellcheck="false" required minlength={4}
-              maxlength={4} autocapitalize="characters" placeholder="XXXX"/></label>
-          {/each}
-        </div>
-        {@render feedback()}
-        <Button type="submit" class="primary wide" disabled={busy}>
-          {#if busy}<Spinner/>{:else}Open my drive <ArrowRight size={17}/>{/if}
-        </Button>
-        <button type="button" class="text-button" onclick={() => check = false} disabled={busy}>Show key again</button>
-      </form>
-    {:else}
-      <p>Keep this key somewhere private, outside Drive. You’ll need it if you lose access to every signed-in device. {oidc?"Signing in with your provider":"Your password"} alone can’t decrypt your files.</p>
-      <div class="recovery" role="group" aria-label="Recovery key">
-        <div class="key-grid">
-          {#each numberedGroups(backup.text) as group (group.number)}
-            <span><small>Group {group.number}</small><code data-private>{group.value}</code></span>
-          {/each}
-        </div>
-      </div>
-      <div class="button-group">
-        <Button icon={Download} onclick={() => saveBlob(new Blob([recoveryFile(backup!.text)],{type:"text/plain;charset=utf-8"}),"Drive recovery key.txt")}>Save key</Button>
-        <CopyButton text={backup.text} label="Copy key"/>
-      </div>
-      {@render feedback()}
-      <Button class="primary wide" onclick={() => { check = true; error = ""; }}>I saved my key <ArrowRight size={17}/></Button>
-    {/if}
+    <RecoverySetup {backup} bind:check bind:error {busy} submit={answers=>void action("confirm",answers)}
+      protection={oidc?"Signing in with your provider":"Your password"}/>
   {:else if phase?.phase === "pairing"}
     <div class="symbol"><MonitorSmartphone/></div><h1>Approve this browser</h1>
     <p>On a trusted device, open Drive and choose <strong>Devices</strong>. Only approve if both values match.</p>

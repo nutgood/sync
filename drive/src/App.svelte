@@ -342,7 +342,7 @@
     <button class="text-button" onclick={()=>{choices=[]; separate=true;}}>Use another account</button>
   </AuthFrame>
 {:else if locking || (!session && viewing)}
-  <AuthFrame><div class="inline"><Spinner/>{locking ? "Signing out…" : "Opening encrypted link…"}</div></AuthFrame>
+  <AuthFrame><div class="inline"><Spinner/>{locking ? "Signing out…" : "Opening shared files…"}</div></AuthFrame>
 {:else if session}
   <Files {session} onLock={signOut} onRenew={() => refresh = true}/>
   {#if refresh}

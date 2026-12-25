@@ -37,25 +37,29 @@
   let alive = false;
   let shown = 32;
 
+  const encrypted = $derived(space.confidentiality==="e2ee");
   const verified = $derived(page?.source === "verified");
   const remote = $derived(verified || page?.source === "published");
   const canPublish = $derived(writable(space) && status?.online && !status.blocked);
   const title = $derived(verified ? "Verified index" : remote ? "Published index" : "Local view");
 
   function description(p: FileIndexPage) {
-    if (verified) return "The encrypted index matches the full local view.";
+    if (verified) return encrypted ? "The encrypted index matches the full local view." : "The published index matches the full local view.";
     if (remote) {
       if (published && p.publishedSeq === published.seq) {
-        return readable(published.bytes) + " encrypted · Only devices with access can read it.";
+        return readable(published.bytes) + (encrypted
+          ? " encrypted · Only devices with access can read it."
+          : " · The host can read this index.");
       }
-      return "Read " + p.pages + " encrypted " + (p.pages === 1 ? "page" : "pages") + ". Verify to compare the full index with your files.";
+      return "Read " + p.pages + (encrypted ? " encrypted " : " ") + (p.pages === 1 ? "page" : "pages") + ". Verify to compare the full index with your files.";
     }
     if (p.source === "rebuilt") return "The published index couldn’t be verified. Showing your local files.";
     if (p.source === "incompatible") return "This index was made with a different app version. Showing your local files.";
     if (p.source === "outdated") return "This space has changed since the last publication. Showing your local files.";
     if (!writable(space)) return "Only editors can publish a view for this space.";
-    if (!status?.online) return "Reconnect to publish an encrypted index of these files.";
+    if (!status?.online) return encrypted ? "Reconnect to publish an encrypted index of these files." : "Reconnect to publish an index of these files.";
     if (status.blocked) return "Resolve blocked changes in Sync details before publishing.";
+    if (!encrypted) return "Publish a server-readable index for this space.";
     return "Publish an encrypted index for devices that already have access to this space.";
   }
 

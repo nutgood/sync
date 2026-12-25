@@ -15,7 +15,15 @@ export interface Offline {
   databases: OfflineDatabase[];
 }
 export type Role = "reader" | "writer" | "admin" | "owner";
+export type Confidentiality = "e2ee" | "plaintext";
+export interface SpacePolicy {
+  home: Confidentiality;
+  allow_e2ee: boolean;
+  allow_plaintext: boolean;
+  plaintext_login: boolean;
+}
 export type Phase =
+  | { phase: "storage"; registered:boolean; encrypted:boolean; plaintextLogin:boolean }
   | { phase: "removed" }
   | { phase: "newDevice" }
   | { phase: "pairing"; code: string; fingerprint: string }
@@ -39,6 +47,7 @@ export interface Entry {
   pin?: { direct: boolean; state: PinState };
 }
 export interface Space {
+  confidentiality?: Confidentiality | null;
   id: Id;
   root: Entry | null;
   unavailable?: string | null;
@@ -52,7 +61,13 @@ export interface Space {
 export interface Item extends Entry { space: Id; hiddenByParent?: boolean; homeRoot?: boolean }
 export interface Folder { space: Id; node: Id; name: string }
 export type SyncStatus = import("../../crates/fsync-web/browser/wire").Status;
-export interface Snapshot { spaces: Space[]; status: SyncStatus | null }
+export interface Snapshot {
+  spaces: Space[];
+  status: SyncStatus | null;
+  policy?: SpacePolicy;
+  plaintextOnly?: boolean;
+  upgradePending?: boolean;
+}
 export interface Usage { used: number; reserved: number; quota: number }
 export type PairKey = "own" | "primary";
 export interface PairRequest {
@@ -183,6 +198,10 @@ export type CallMap = {
   defer: [None, void];
   link: [{url: string}, void];
   begin: [None, Phase];
+  beginPlaintext: [None, Phase];
+  beginPrimary: [None, Phase];
+  vaultSetup: [None, Phase];
+  createSpace: [{name:string; confidentiality:Confidentiality}, Id];
   forgetRemoved: [None, void];
   confirm: [{ answers: [number, string][] }, Phase];
   pair: [None, Phase];

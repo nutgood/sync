@@ -127,7 +127,7 @@ export async function register(page: Page, url: string, username = "robin") {
   return finishSetup(page);
 }
 
-export async function finishSetup(page: Page) {
+export async function finishSetup(page: Page, unlockSpaces = false) {
   const backup = page.getByRole("heading", {name:"Save your recovery key"});
   const problem = page.getByRole("alert").or(page.getByRole("heading",{name:"Drive couldn’t start"}));
   await expect(backup.or(problem)).toBeVisible();
@@ -156,6 +156,12 @@ export async function finishSetup(page: Page) {
     const n = Number((await label.innerText()).split(" ").at(-1));
     expect(n >= 2 && n <= 16).toBe(true);
     await label.locator("input").fill(groups[n - 1]);
+  }
+  if (unlockSpaces) {
+    await page.getByRole("button", { name: "Finish setup", exact: true }).click();
+    await expect(page.locator(".key-grid")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Unlock encrypted spaces", exact: true })).toHaveCount(0);
+    return key;
   }
   await page.getByRole("button", { name: "Open my drive" }).click();
   const home = page.getByRole("heading", { name: "My drive", exact: true });

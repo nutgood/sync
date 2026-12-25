@@ -9,8 +9,8 @@
   import Button from "../ui/Button.svelte";
   import Modal from "../ui/Modal.svelte";
 
-  let {bridge,server,space,name,bytes,format,close,open}:{
-    bridge:Bridge;server?:ServerDocuments;space:string;name:string;bytes:Blob;format:Destination;
+  let {bridge,readable,server,space,name,bytes,format,close,open}:{
+    bridge:Bridge;readable:boolean;server?:ServerDocuments;space:string;name:string;bytes:Blob;format:Destination;
     close:()=>void;open:(file:Item)=>void;
   }=$props();
   let title=$state(untrack(()=>name.replace(/\.[^/.]+$/,"")));
@@ -34,7 +34,7 @@
 
 <Modal title="Edit a copy" onClose={close} {busy}>
   <form onsubmit={submit}>
-    <p>Save an editable {format.toUpperCase()} copy in <bdi>{server?.folder.name??"My drive"}</bdi>. {#if server}This copy will be unencrypted on the server. {/if}The original stays unchanged. Some formatting and embedded features may differ after conversion.</p>
+    <p>Save an editable {format.toUpperCase()} copy in <bdi>{server?.folder.name??"My drive"}</bdi>. {#if server || readable}This copy will be unencrypted on the server. {/if}The original stays unchanged. Some formatting and embedded features may differ after conversion.</p>
     <label>Copy name
       <span><input bind:value={title} required disabled={busy} aria-label="Copy name"/>.{format}</span>
     </label>

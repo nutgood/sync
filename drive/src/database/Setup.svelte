@@ -72,7 +72,7 @@
 {/if}
 {#if error}<div class="notice error" role="alert">{error}</div>{/if}
 <div class="footer">
-  <small>{file?"Only the table data and approved schema sync.":create?"The schema and merge rules will be encrypted and shared with this space.":"Shared with this space"}</small>
+  <small>{file?"Only the table data and approved schema sync.":create?"The schema and merge rules will sync with this space.":"Shared with this space"}</small>
   {#if tables}
     <Button icon={Check} class="primary" disabled={busy} onclick={()=>submit({name:name.trim(),schema},file)}>{!create?"Open database":file?"Import database":"Create database"}</Button>
   {:else}

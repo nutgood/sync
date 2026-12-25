@@ -5,7 +5,7 @@ import { message, OfflineError } from "./bridge";
 import { browse, type Location, type View, titles } from "./model";
 import type { Session } from "./session";
 import type { Library } from "./filesystem/types";
-import { ROOT, type Folder, type Item, type Offline, type Space, type StagedFile, type SyncStatus, type Usage } from "./types";
+import { ROOT, type Folder, type Item, type Offline, type Space, type SpacePolicy, type StagedFile, type SyncStatus, type Usage } from "./types";
 
 // One instance per unlocked session. URLs and history carry only a page index.
 // All decrypted labels and the search term live in memory.
@@ -16,6 +16,11 @@ export class DriveState {
   libraries = $state.raw<Library[]>([]);
   library = $derived(this.libraries.find(l=>l.id===this.loc.library?.id));
   spaces = $state.raw(new Map<string,Space>());
+  storagePolicy = $state.raw<SpacePolicy>();
+  plaintextOnly = $state(false);
+  upgradePending = $state(false);
+  roots = $derived([...this.spaces.values()].filter(s=>s.owned && !s.parent && s.id!==this.session.home));
+  get home() { return this.session.home; }
   entries = $state.raw<Item[]>();
   private workerStatus = $state.raw<SyncStatus | null>(null);
   // Only a request started after the offline event can prove that Sync
@@ -100,6 +105,9 @@ export class DriveState {
           if (cancelled) return;
           const map = new Map(data.spaces.map(s => [s.id,s]));
           this.spaces = map;
+          this.storagePolicy = data.policy;
+          this.plaintextOnly = data.plaintextOnly === true;
+          this.upgradePending = data.upgradePending === true;
           if (before === statusRevision) this.workerStatus = data.status;
           if(loc.library)return;
           const offline = !viewer && loc.view === "offline" && !loc.path.length && !all

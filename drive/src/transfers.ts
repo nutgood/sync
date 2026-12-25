@@ -27,7 +27,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
 }
 
 export function writeStage(p: Pending, previous: Pending | undefined,
-  status: SyncStatus | null, paused: boolean, t: Transfers) {
+  status: SyncStatus | null, paused: boolean, t: Transfers, encrypted = true) {
   if (status?.updateRequired.includes(p.space)) return "Saved on this device · update Drive to resume sync";
   if (paused) return "Paused until you sign in";
   if (status?.online === false) return p.state === "sent"
@@ -37,7 +37,9 @@ export function writeStage(p: Pending, previous: Pending | undefined,
   if (t.delay && !t.uploading && !t.publishing) return t.delay + " · retry pending";
   switch (p.state) {
     case "sent": return "Waiting for confirmation";
-    case "uploading": return t.uploading ? "Uploading encrypted data" : "Preparing encrypted data";
+    case "uploading":
+      if (!encrypted) return t.uploading ? "Uploading data" : "Preparing data";
+      return t.uploading ? "Uploading encrypted data" : "Preparing encrypted data";
     case "ready": return t.publishing ? "Publishing change" : "Ready to publish";
     default: return "Queued on this device";
   }

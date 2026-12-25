@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Boxes, Download, FileUp, LockKeyhole } from "@lucide/svelte";
+  import { Boxes, Download, FileUp, LockKeyhole, Server } from "@lucide/svelte";
   import { message, type Bridge } from "../bridge";
   import { readable } from "../common";
   import { saveDownload } from "../content";
@@ -14,6 +14,7 @@
   let { bridge, space, changed, busy = $bindable(false) }: {
     bridge: Bridge; space: Space; changed: () => void; busy: boolean;
   } = $props();
+  const encrypted = $derived(space.confidentiality==="e2ee");
   let rows = $state.raw<RawBlob[]>();
   let error = $state("");
   let selected = $state<HTMLInputElement>();
@@ -47,7 +48,7 @@
     const file = input.files?.[0];
     input.value = "";
     if (!file || !writable(space)) return;
-    void run("Encrypting " + file.name, async () => {
+    void run((encrypted ? "Encrypting " : "Preparing ") + file.name, async () => {
       await bridge.call("putBlob", { space:space.id, name:file.name, media:file.type }, file);
       changed();
       await load();
@@ -62,7 +63,7 @@
 
 <div class="heading-row inline">
   <div>
-    <strong>Encrypted blobs</strong>
+    <strong>{encrypted ? "Encrypted blobs" : "Server-readable blobs"}</strong>
     <p>Store binary data by manifest ID, outside the file tree.</p>
   </div>
   {#if writable(space)}
@@ -89,7 +90,10 @@
       <div class="empty-state"><Boxes size={30}/><p>No blobs stored in this space.</p></div>
     {/each}
   </div>
-  <div class="foot inline"><LockKeyhole size={15}/>Blobs use this space’s encryption keys.</div>
+  <div class="foot inline">
+    {#if encrypted}<LockKeyhole size={15}/>Blobs use this space’s encryption keys.
+    {:else}<Server size={15}/>The host can read blobs stored in this space.{/if}
+  </div>
 {:else if !error}<div class="inline"><Spinner/>Reading blobs…</div>{/if}
 
 <style>

@@ -40,6 +40,8 @@
   import SharedFile from "./SharedFile.svelte";
   import ShareDialog from "./ShareDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
+  import SpaceDialog from "./SpaceDialog.svelte";
+  import VaultSetup from "./VaultSetup.svelte";
   import ServerLibrary from "./filesystem/Library.svelte";
   import SyncDialog from "./SyncDialog.svelte";
   import { needsAttention, syncSummary } from "./transfers";
@@ -56,7 +58,7 @@
   import TransferTray from "./TransferTray.svelte";
   import Spinner from "./ui/Spinner.svelte";
 
-  type Dialog = {kind:"sync" | "devices" | "developer" | "views" | "leave"}
+  type Dialog = {kind:"sync" | "createSpace" | "unlock" | "devices" | "developer" | "views" | "leave"}
     | {kind:"apps"; database?:OfflineDatabase}
     | {kind:"folder" | "note" | "markdown" | "newDocument"; folder:Folder}
     | {kind:"join"; initial?:string}
@@ -117,6 +119,11 @@
   const syncSpace = $derived(drive.current ?? rootSpace);
   const searching = $derived(!!drive.query.trim());
   const top = $derived(!loc.path.length);
+  const spaceRoot = $derived(!viewer && loc.view==="drive" && drive.roots.some(s=>s.id===loc.path[0]?.space));
+  const privateTransfers = $derived([...spaces.values()].every(space=>space.confidentiality==="e2ee"));
+  const uploadEncrypted = $derived(drive.staging.adding
+    ? spaces.get(drive.staging.adding.space)?.confidentiality==="e2ee"
+    : privateTransfers);
   const view = $derived(searching ? "search" : top ? loc.view : "drive");
   const adding = $derived.by(()=>{
     const file=drive.staging.adding;
@@ -425,7 +432,7 @@
   <LinkUnavailable problem={drive.linkError} retry={() => drive.sync()} busy={drive.checking} offline={drive.linkOffline}/>
 {:else}
   <div class={["app",{viewer,single}]}>
-    {#if !viewer}<Sidebar {drive} apps={() => show({kind:"apps"})} devices={() => show({kind:"devices"})} sync={() => show({kind:"sync"})} views={() => show({kind:"views"})}/>{/if}
+    {#if !viewer}<Sidebar {drive} createSpace={()=>show({kind:"createSpace"})} unlock={()=>show({kind:"unlock"})} apps={() => show({kind:"apps"})} devices={() => show({kind:"devices"})} sync={() => show({kind:"sync"})} views={() => show({kind:"views"})}/>{/if}
     <div class="workspace">
       <header class="topbar">
         {#if viewer}<Brand/>{:else}
@@ -452,7 +459,7 @@
               <RefreshCw size={17}/>
             </IconButton>
           {:else}
-          {#if viewer}<Privacy/>{:else}
+          {#if viewer}<Privacy profile={rootSpace?.confidentiality}/>{:else}
             <button aria-label="Sync details" aria-describedby="sync-status" title={statusMessage}
               class={["sync-state",{red:needsAttention(status),offline:status?.online===false}]}
               onclick={() => show({kind:"sync"})}>
@@ -482,11 +489,13 @@
                 office={(server,file)=>void office(w=>file?w.open(server.item(file),false,server):w.start(server.folder,"",server))}/>
             {/key}
           {:else}
-          {#if !top && !searching}
+          {#if !top && !searching && (!spaceRoot || loc.path.length > 1)}
             <div class="crumbs">
-              <button onclick={() => drive.go(loc.view)}>{viewer ? rootSpace?.root?.name || "Shared files" : titles[loc.view]}</button>
+              {#if !spaceRoot}
+                <button onclick={() => drive.go(loc.view)}>{viewer ? rootSpace?.root?.name || "Shared files" : titles[loc.view]}</button>
+              {/if}
               {#each loc.path.slice(0,-1) as part,i}
-                <span class="inline"><ChevronRight size={14}/><button onclick={() => drive.go(loc.view,loc.path.slice(0,i+1))}>{part.name}</button></span>
+                <span class="inline">{#if i || !spaceRoot}<ChevronRight size={14}/>{/if}<button onclick={() => drive.go(loc.view,loc.path.slice(0,i+1))}>{part.name}</button></span>
               {/each}
               <ChevronRight size={14}/>
             </div>
@@ -602,7 +611,7 @@
             <Library {grid} {bridge} {view} {spaces} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}
               {adding} prepared={drive.progress.done}/>
           {:else if view!=="offline" || !drive.offline?.databases.length}
-            <Empty {view} first={top && view === "drive" && !viewer} canWrite={canWrite && !job} add={() => picker?.click()}
+            <Empty {view} encrypted={rootSpace?.confidentiality==="e2ee"} first={top && view === "drive" && !viewer} canWrite={canWrite && !job} add={() => picker?.click()}
               samples={() => transfer(samples)} join={() => show({kind:"join"})}/>
           {/if}
           {/if}
@@ -646,8 +655,10 @@
         {/if}
       </Menu>
     {/if}
-    {#if dialog?.kind === "devices"}<DeviceDialog {...act} {account}/>
-    {:else if dialog?.kind === "sync" && syncSpace}<SyncDialog {...act} space={syncSpace} {status} paused={drive.paused} summary={statusMessage} traffic={$transfers}/>
+    {#if dialog?.kind === "createSpace"}<SpaceDialog {...act} {drive} unlock={()=>show({kind:"unlock"})}/>
+    {:else if dialog?.kind === "unlock"}<VaultSetup {...act}/>
+    {:else if dialog?.kind === "devices"}<DeviceDialog {...act} {account}/>
+    {:else if dialog?.kind === "sync" && syncSpace}<SyncDialog {...act} {spaces} space={syncSpace} {status} paused={drive.paused} summary={statusMessage} traffic={$transfers}/>
     {:else if dialog?.kind === "apps" && appSpace}
       {#key appSpace.id}<AppData {...act} space={appSpace} selection={dialog.database} {status}/>{/key}
     {:else if dialog?.kind === "developer" && syncSpace}
@@ -685,12 +696,12 @@
         history={viewer ? undefined : () => {if (dialog?.kind === "preview") show({kind:"versions",file:dialog.file});}}/>
     {/if}
     {#if Office}
-      <Office bind:this={workspace} {session} {status} {canEdit} {canShare}
+      <Office bind:this={workspace} {spaces} {session} {status} {canEdit} {canShare}
         history={file=>show({kind:"versions",file})} share={file=>show({kind:"share",file})}
         change={act.changed} notify={success}/>
     {/if}
     {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
-    <TransferTray {job} file={drive.staging.file} {queued} {saving} progress={drive.progress}
+    <TransferTray {job} {uploadEncrypted} {privateTransfers} file={drive.staging.file} {queued} {saving} progress={drive.progress}
       download={drive.downloadProgress} {status} traffic={$transfers} paused={drive.paused}
       details={!viewer && syncSpace && !dialog ? () => show({kind:"sync"}) : undefined}/>
     {#if !job && !queued && toast}

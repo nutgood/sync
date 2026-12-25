@@ -144,7 +144,7 @@
     <Setup {api} {...setup} {busy} create={creating} bind:edited cancel={()=>navigate("leave")}
       submit={(d,file)=>start(d,creating,file)}/>
   {:else}
-    <div class="scope inline"><LockKeyhole size={15}/><span>End-to-end encrypted in <bdi>{space.root?.name ?? "this space"}</bdi></span>{#if reader}<b>View only</b>{/if}</div>
+    <div class="scope inline"><LockKeyhole size={15}/><span>{space.confidentiality==="plaintext"?"Server-readable":"End-to-end encrypted"} in <bdi>{space.root?.name ?? "this space"}</bdi></span>{#if reader}<b>View only</b>{/if}</div>
     {#if !loaded && busy}<Spinner/>
     {:else}
       {#if !reader || list.some(d=>isTrip(d.schema))}
@@ -184,7 +184,7 @@
       {:else}
         <p class="empty-state">{reader?"No databases have been shared here.":"Create your own tables and merge rules, or bring a local SQLite file."}</p>
       {/if}
-      <div class="privacy-foot inline"><ShieldCheck size={16}/>SQL runs in this browser. Changes and the schema you approve are encrypted before syncing.</div>
+      <div class="privacy-foot inline"><ShieldCheck size={16}/>SQL runs in this browser. {space.confidentiality==="plaintext"?"Your host can read synced changes and the schema you approve.":"Changes and the schema you approve are encrypted before syncing."}</div>
     {/if}
   {/if}
 </Modal>

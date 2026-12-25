@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Database, HardDriveDownload, Server, LockKeyholeOpen } from "@lucide/svelte";
+  import { Database, HardDriveDownload, Server, LockKeyhole, LockKeyholeOpen, Plus } from "@lucide/svelte";
   import { Clock3, Cloud, HardDrive, MonitorSmartphone, Star, Trash2, UsersRound, X } from "@lucide/svelte";
   import { readable } from "./common";
   import { ListFilter } from "@lucide/svelte";
@@ -9,7 +9,9 @@
   import IconButton from "./ui/IconButton.svelte";
   import Privacy from "./ui/Privacy.svelte";
 
-  let {drive,devices,sync,views,apps}: {drive:DriveState; apps:()=>void; devices:()=>void; sync:()=>void; views:()=>void} = $props();
+  let {drive,devices,sync,views,apps,createSpace,unlock}: {drive:DriveState; createSpace:()=>void; unlock:()=>void; apps:()=>void; devices:()=>void; sync:()=>void; views:()=>void} = $props();
+  const selectedRoot = $derived(drive.loc.path[0]?.space);
+  const activeRoot = $derived(!drive.library && drive.loc.view==="drive" && drive.roots.some(s=>s.id===selectedRoot));
   const links = [
     {view:"drive",icon:HardDrive}, {view:"recent",icon:Clock3}, {view:"starred",icon:Star},
     {view:"offline",icon:HardDriveDownload}, {view:"shared",icon:UsersRound}, {view:"trash",icon:Trash2},
@@ -24,12 +26,37 @@
   </div>
   <nav aria-label="Drive">
     {#each links as link}
-      <button aria-current={!drive.library && !drive.query.trim() && link.view === drive.loc.view ? "page" : undefined}
+      <button aria-current={!drive.library && !activeRoot && !drive.query.trim() && link.view === drive.loc.view ? "page" : undefined}
         onclick={() => drive.go(link.view)}>
         <link.icon size={19}/>{titles[link.view]}
         {#if link.view === "shared" && drive.invitation}<i class="dot"></i>{/if}
       </button>
     {/each}
+    {#if drive.storagePolicy?.allow_plaintext || drive.roots.length}
+      <hr/>
+      <div class="space-head">
+        <span>Spaces</span>
+        <IconButton label="New space" onclick={createSpace}><Plus size={16}/></IconButton>
+      </div>
+      {#each drive.roots as space (space.id)}
+        {#if space.root}
+          <button class="server-link" aria-current={activeRoot && space.id===selectedRoot ? "page":undefined}
+            title={space.root.name + (space.confidentiality==="plaintext"?" · Server-readable":" · End-to-end encrypted")}
+            onclick={()=>{if(space.root)drive.go("drive",[{space:space.id,node:space.root.id,name:space.root.name}]);}}>
+            {#if space.confidentiality==="plaintext"}<Server size={17}/>{:else}<LockKeyhole size={17}/>{/if}
+            <bdi>{space.root.name}</bdi>
+          </button>
+        {/if}
+      {/each}
+      {#if drive.plaintextOnly && drive.storagePolicy?.allow_e2ee}
+        <button onclick={unlock}>
+          <LockKeyhole size={17}/>{drive.upgradePending?"Review approval":"Unlock encrypted spaces"}
+        </button>
+      {/if}
+      {#if !drive.roots.length && !drive.plaintextOnly}
+        <button onclick={createSpace}><Plus size={17}/>Add a space</button>
+      {/if}
+    {/if}
     {#if drive.libraries.length}
       <hr/>
       <span class="server-heading">Server libraries</span>
@@ -64,12 +91,13 @@
         <span>Checking space…</span>
       {/if}
     </button>
-    <Privacy/>
+    <Privacy profile={drive.current?.confidentiality}/>
     {/if}
   </div>
 </aside>
 
 <style>
+  .space-head { display:flex; align-items:center; justify-content:space-between; padding:0 8px 2px 17px; font-size:12px; font-weight:600; color:#697893 }
   .server-heading { padding:1px 17px 3px; color:#697893; font-size:12px; font-weight:600 }
   .server-link { min-width:0 }
   .server-link bdi { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }

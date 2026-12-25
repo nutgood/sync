@@ -11,8 +11,8 @@
   import Progress from "./Progress.svelte";
   import type { Runtime } from "./runtime.svelte";
 
-  let {bridge,server,folder,close,open,runtime,source,initialName}:{
-    bridge:Bridge;server?:ServerDocuments;folder:Folder;runtime?:Runtime;source?:WriterSource;initialName:string;close:()=>void;open:(file:Item)=>void;
+  let {bridge,readable,server,folder,close,open,runtime,source,initialName}:{
+    bridge:Bridge;readable:boolean;server?:ServerDocuments;folder:Folder;runtime?:Runtime;source?:WriterSource;initialName:string;close:()=>void;open:(file:Item)=>void;
   }=$props();
   const types=[
     {ext:"odt",label:"Document",icon:FileText},
@@ -62,12 +62,11 @@
     <label>Name<input data-focus required bind:value={name} placeholder="File name" disabled={busy}/></label>
     {#if source}
       <p>Text and formatting are copied. Fields and list items appear as text at the end.</p>
+    {/if}
+    {#if server || readable}
+      <p>Anyone with access to the server storage can read this new OpenDocument file in <bdi>{folder.name}</bdi>.</p>
     {:else}
-      {#if server}
-        <p>Saved as a regular OpenDocument file in <bdi>{folder.name}</bdi>. Anyone with server access to this folder can read it.</p>
-      {:else}
       <p>Saved as an encrypted OpenDocument file in <bdi>{folder.name}</bdi>.</p>
-      {/if}
     {/if}
     {#if runtime?.phase}
       <Progress {runtime}/>

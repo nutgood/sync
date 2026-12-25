@@ -25,7 +25,7 @@
       (traffic.retryAt > Date.now() ? ". Retry after " + clock(traffic.retryAt) + "." : ". Sync will retry automatically.");
     if (traffic.publishing) return "Waiting for the server to confirm a signed change.";
     if (active) return active + (active === 1 ? " active request" : " active requests");
-    if (traffic.preparing) return "Encrypting this file on your device. Keep a Drive tab open until it’s saved.";
+    if (traffic.preparing) return "Preparing this file on your device. Keep a Drive tab open until it’s saved.";
     if (count) return "Changes are saved locally and will publish in order.";
     if (traffic.checking) return "Comparing your copy with the server…";
     return status.realtime ? "Listening for changes from other devices." : "Checking periodically while live updates reconnect.";
@@ -75,7 +75,7 @@
       <div><dt>Last server response</dt><dd title={new Date(traffic.lastContact).toLocaleString()}>{clock(traffic.lastContact)}</dd></div>
     {/if}
   </dl>
-  <p class="caption">This session, across all spaces. Rates cover the last five seconds of encrypted file and app data. Uploads count once acknowledged.</p>
+  <p class="caption">This session, across all spaces. Rates cover the last five seconds of file and app data. Uploads count once acknowledged.</p>
 </section>
 
 <style>

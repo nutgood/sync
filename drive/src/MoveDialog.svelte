@@ -40,7 +40,7 @@
 </script>
 
 <Modal title={files.length > 1 ? "Move " + files.length + " items" : "Move " + files[0].name} busy={task.busy} onClose={close}>
-  <p>Choose a destination in this drive. Shared folders have separate encryption keys and can’t be used as destinations here.</p>
+  <p>Choose a folder in this space. Shared folders belong to separate spaces.</p>
   <div class="folder-picker">
     <div class="inline">
       {#if path.length}

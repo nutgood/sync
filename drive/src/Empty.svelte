@@ -4,8 +4,8 @@
   import type { View } from "./model";
   import Button from "./ui/Button.svelte";
 
-  let {view, first, canWrite, add, samples, join}: {
-    view: View | "search"; first: boolean; canWrite: boolean; add: () => void; samples: () => void; join: () => void;
+  let {view, first, encrypted, canWrite, add, samples, join}: {
+    view: View | "search"; first: boolean; encrypted: boolean; canWrite: boolean; add: () => void; samples: () => void; join: () => void;
   } = $props();
 
   const emptyViews = {
@@ -27,7 +27,11 @@
       <span class="art-front"><CloudUpload size={32} strokeWidth={1.8}/></span>
     </div>
     <h2>Your drive is ready</h2>
-    <p>Drop files or folders here. Your browser encrypts<br class="wide-only"/> everything before it leaves this device.</p>
+    {#if encrypted}
+      <p>Drop files or folders here. Your browser encrypts<br class="wide-only"/> everything before it leaves this device.</p>
+    {:else}
+      <p>Drop files or folders here. The host can read<br class="wide-only"/> files, names and history in this space.</p>
+    {/if}
     <div class="button-group">
       <Button class="primary" icon={CloudUpload} onclick={add}>Upload files</Button>
       <Button icon={FilePlus2} onclick={samples}>Add sample files</Button>

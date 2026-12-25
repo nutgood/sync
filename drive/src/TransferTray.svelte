@@ -6,8 +6,8 @@
   import type { SyncStatus } from "./types";
 
   type Progress = {done:number; total:number};
-  let { job, file, queued, progress, download, saving, status, traffic, paused, details }: {
-    job:string; file:string; queued:number; progress:Progress; download:Progress; saving:boolean;
+  let { job, file, uploadEncrypted, privateTransfers, queued, progress, download, saving, status, traffic, paused, details }: {
+    job:string; file:string; uploadEncrypted:boolean; privateTransfers:boolean; queued:number; progress:Progress; download:Progress; saving:boolean;
     status:SyncStatus | null; traffic:Transfers; paused:boolean; details?:()=>void;
   } = $props();
   const uploading = $derived(Boolean(status?.online && status.pending && status.bytes &&
@@ -38,13 +38,13 @@
     {#if queued}
       <div class="task">
         <div class="line" role="status">
-          <LockKeyhole size={16}/><strong class="single-line">{file || "Reading selection…"}</strong>
+          {#if uploadEncrypted}<LockKeyhole size={16}/>{:else}<CloudUpload size={16}/>{/if}<strong class="single-line">{file || "Reading selection…"}</strong>
           {#if queued>1}<small>+{queued-1} queued</small>{/if}
         </div>
-        {@render amount(progress,progress.total && progress.done>=progress.total ? "Saving locally" : "Encrypting on device","")}
+        {@render amount(progress,progress.total && progress.done>=progress.total ? "Saving locally" : uploadEncrypted ? "Encrypting on device" : "Preparing on device","")}
         {#if traffic.uploading && !(showNetwork && uploading)}
           <div class="info">
-            <span>Uploading encrypted data</span>
+            <span>{privateTransfers ? "Uploading encrypted data" : "Uploading data"}</span>
             <span>{traffic.upRate ? readable(traffic.upRate)+"/s" : "Measuring…"}</span>
           </div>
         {/if}

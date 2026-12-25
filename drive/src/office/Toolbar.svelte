@@ -8,8 +8,8 @@
   import Spinner from "../ui/Spinner.svelte";
   import type { View } from "./view.svelte";
 
-  let {view,status,viewer,canEdit,settings,share,history,close,present,copy}: {
-    view:View;status?:SyncStatus|null;viewer:boolean;canEdit:boolean;settings:()=>void;
+  let {view,readable,saveCopy,status,viewer,canEdit,settings,share,history,close,present,copy}: {
+    view:View;readable:boolean;saveCopy:()=>void;status?:SyncStatus|null;viewer:boolean;canEdit:boolean;settings:()=>void;
     share?:(()=>void);history?:(()=>void);close:()=>void;present:()=>void;copy:()=>void;
   }=$props();
   const editor=$derived(view.editor);
@@ -55,12 +55,12 @@
   <div class="info">
     <h2 title={view.file.name}><bdi>{view.file.name}</bdi></h2>
     <div class="meta">
-      {#if busy || view.preparing}<Spinner size={12}/>{:else if statusText==="Saved"}<Check size={13}/>{:else if view.server}<LockKeyholeOpen size={12}/>{:else}<LockKeyhole size={12}/>{/if}
+      {#if busy || view.preparing}<Spinner size={12}/>{:else if statusText==="Saved"}<Check size={13}/>{:else if readable}<LockKeyholeOpen size={12}/>{:else}<LockKeyhole size={12}/>{/if}
       <span aria-live="polite">{statusText}</span>
       {#if view.full}<strong>{view.app}</strong>{:else if allowed && active && !editor && runtime.ready}
         <strong class="ready">{view.app} ready</strong>
       {/if}
-      {#if view.server}<span class="host-label">Unencrypted on server</span>
+      {#if readable}<span class="host-label">{view.server?"Unencrypted on server":"Server-readable"}</span>
       {:else}<span class="privacy-note">End-to-end encrypted</span>{/if}
     </div>
   </div>
@@ -105,7 +105,7 @@
               {/if}
               <button type="button" disabled={busy} onclick={()=>action(settings)}><MonitorDown size={16}/>Office settings</button>
             {/if}
-            <button type="button" disabled={busy} onclick={()=>action(()=>editor.copy())}><ArrowDownToLine size={16}/>{view.server?"Save a copy":"Save a copy to My drive"}</button>
+            <button type="button" disabled={busy} onclick={()=>action(saveCopy)}><ArrowDownToLine size={16}/>{view.server?"Save a copy":"Save a copy to My drive"}</button>
           {/if}
         </div>
       {/if}

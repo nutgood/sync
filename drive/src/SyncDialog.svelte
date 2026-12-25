@@ -14,8 +14,8 @@
   import type { Checkpoint, Pending, Space, SyncStatus } from "./types";
   import type { SheetProps } from "./content";
 
-  let { bridge, close, space, status, changed, success, paused, summary, traffic }: SheetProps & {
-    space: Space; status: SyncStatus | null; paused: boolean; summary: string; traffic: Transfers;
+  let { bridge, close, space, spaces, status, changed, success, paused, summary, traffic }: SheetProps & {
+    space: Space; spaces: Map<string,Space>; status: SyncStatus | null; paused: boolean; summary: string; traffic: Transfers;
   } = $props();
   let queue = $state.raw<Pending[]>();
   let cancel = $state.raw<Pending>();
@@ -48,7 +48,7 @@
       case "rate_limited": return "Waiting for the server";
       case null: {
         const previous = queue?.find(other => !other.recoveryOnly && other.space === p.space && other.intent < p.intent);
-        return writeStage(p, previous, status, paused, traffic);
+        return writeStage(p, previous, status, paused, traffic, spaces.get(p.space)?.confidentiality==="e2ee");
       }
       default: return "Couldn’t sync this change";
     }

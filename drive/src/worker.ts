@@ -507,7 +507,7 @@ function lane({request, preview, stream, libraryEdit}: Packet) {
 // Local outbox changes must reach other tabs even while the server is
 // unreachable. A later network acknowledgement may update the same row.
 const changes = new Set<RequestData["op"]>([
-  "saveOffice","publishPreview","mkdir","upload","relocate","star","trash","discardTrash","pin","restore","cancel","retry","accept",
+  "createSpace","confirm","wait","saveOffice","publishPreview","mkdir","upload","relocate","star","trash","discardTrash","pin","restore","cancel","retry","accept",
   "editDocument","createDocument","restoreDocument","tagDocument","complete","setRole",
   "removeLink","removeMember","grantService","runService","removeService","revokeService",
 ]);
@@ -555,7 +555,7 @@ connections.listen(ready,(client,data) => {
       const value = op === "sync"
         ? await (syncing ??= meter.check(() => handle(client,data)).finally(() => { syncing = undefined; }))
         : await handle(client,data,controller?.signal);
-      if (profile && ["login","confirm","begin","wait","recover"].includes(op) && value?.phase==="ready") {
+      if (profile && ["login","confirm","begin","beginPlaintext","beginPrimary","wait","recover"].includes(op) && value?.phase==="ready") {
         const {display,provider,emailUnverified}=profile;
         active = {phase:value,display,provider,emailUnverified};
       }
