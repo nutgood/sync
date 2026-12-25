@@ -1,0 +1,465 @@
+//! Owner replay. A server list of recipients never authorizes key release.
+//! Apply signed mutations in order and compare keyring changes with independently
+//! verified Sync state. Commit events and the local pin as one durable batch.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Graph {
+    pub cut: u64,
+    pub initialized: bool,
+    pub head: Option<Head>,
+    pub enrollment: Option<Enrollment>,
+    pub epochs: BTreeMap<SpaceId, Epoch>,
+    pub policies: BTreeMap<RefId, (Hash32, Policy)>,
+    pub albums: BTreeMap<RefId, (Hash32, Collection)>,
+    pub objects: BTreeMap<RefId, Statement>,
+    pub links: BTreeMap<RefId, (Hash32, Link)>,
+    pub attributes: BTreeMap<RefId, Hash32>,
+    pub direct: BTreeMap<RefId, (Hash32, Direct)>,
+    pub certificates: BTreeMap<SpaceId, (Hash32, Certificate)>,
+    pub trash: BTreeMap<RefId, (Endpoint, Hash32, Statement)>,
+    pub retired: BTreeSet<(u8, RefId)>,
+}
+
+impl Graph {
+    pub fn policy(&self) -> Head {
+        self.head.clone().unwrap_or(Head::ZERO)
+    }
+    pub fn revision(&self, object: &Endpoint) -> Result<&Statement, Error> {
+        self.objects
+            .get(&object.id)
+            .filter(|s| s.action.revision().is_some_and(|r| r.object == *object))
+            .ok_or_else(|| service(ErrorCode::Gone))
+    }
+    pub fn audience(&self, collection: &Endpoint) -> Result<&Epoch, Error> {
+        let album = self
+            .albums
+            .get(&collection.id)
+            .filter(|(_, a)| a.endpoint == *collection)
+            .ok_or_else(|| service(ErrorCode::Gone))?;
+        self.epochs.get(&album.1.audience.space).ok_or_else(changed)
+    }
+    pub fn path(&self, path: &Path) -> Result<(&Endpoint, &Epoch), Error> {
+        match path.kind {
+            Recipient::Link => {
+                let (_, l) = self.links.get(&path.id).ok_or(Error::NotFound)?;
+                let (_, p) = self.policies.get(&l.key.policy).ok_or(Error::NotFound)?;
+                if p.access != Access::ReadCurrent {
+                    return Err(Error::NotFound);
+                }
+                Ok((&l.key.object, self.audience(&l.key.collection)?))
+            }
+            Recipient::Direct => {
+                let (_, d) = self.direct.get(&path.id).ok_or(Error::NotFound)?;
+                Ok((
+                    &d.object,
+                    self.epochs.get(&d.audience.space).ok_or_else(changed)?,
+                ))
+            }
+        }
+    }
+    pub fn grants(&self, object: &Endpoint) -> Result<Vec<(Path, Epoch)>, Error> {
+        let mut paths = Vec::new();
+        for (id, (_, l)) in &self.links {
+            if l.key.object == *object
+                && self.albums.contains_key(&l.key.collection.id)
+                && self
+                    .policies
+                    .get(&l.key.policy)
+                    .is_some_and(|(_, p)| p.access == Access::ReadCurrent)
+            {
+                let path = Path {
+                    kind: Recipient::Link,
+                    id: *id,
+                };
+                paths.push((path, self.audience(&l.key.collection)?.clone()));
+            }
+        }
+        for (id, (_, d)) in &self.direct {
+            if d.object == *object {
+                paths.push((
+                    Path {
+                        kind: Recipient::Direct,
+                        id: *id,
+                    },
+                    self.epochs
+                        .get(&d.audience.space)
+                        .ok_or_else(changed)?
+                        .clone(),
+                ));
+            }
+        }
+        Ok(paths)
+    }
+    fn bind(&mut self, e: &Epoch) -> Result<(), Error> {
+        if self
+            .epochs
+            .insert(e.space, e.clone())
+            .is_some_and(|prior| prior != *e)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn fresh(&mut self, kind: u8, id: RefId) -> Result<(), Error> {
+        if !self.retired.insert((kind, id)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn apply(&mut self, s: Statement) -> Result<(), Error> {
+        let hash = s.digest();
+        if s.policy != self.policy() || (self.cut == 0) != matches!(s.action, Action::Enroll(_)) {
+            return Err(invalid());
+        }
+        match &s.action {
+            Action::Enroll(e) => {
+                self.bind(&e.source)?;
+                self.enrollment = Some(e.clone());
+            }
+            Action::Declare(p) => {
+                self.fresh(1, p.id)?;
+                self.policies.insert(p.id, (hash, p.clone()));
+            }
+            Action::Withdraw(id) => {
+                self.policies.remove(id).ok_or_else(invalid)?;
+            }
+            Action::Collect(c) => {
+                self.fresh(2, c.endpoint.id)?;
+                self.bind(&c.audience)?;
+                self.albums.insert(c.endpoint.id, (hash, c.clone()));
+            }
+            Action::DeleteCollection(c) => {
+                let (_, a) = self.albums.remove(&c.id).ok_or_else(invalid)?;
+                if a.endpoint != *c {
+                    return Err(invalid());
+                }
+            }
+            Action::Create(r) => {
+                self.fresh(3, r.object.id)?;
+                self.objects.insert(r.object.id, s.clone());
+            }
+            Action::Update(r) => {
+                let old = self.revision(&r.object)?;
+                if old.digest() != r.previous {
+                    return Err(invalid());
+                }
+                if let Some(d) = &r.distribution {
+                    if !d.rotate {
+                        let prev = old
+                            .action
+                            .revision()
+                            .and_then(|v| v.distribution.as_ref())
+                            .ok_or_else(invalid)?;
+                        if prev.generation != d.generation
+                            || prev.root != d.root
+                            || old.policy != s.policy
+                        {
+                            return Err(invalid());
+                        }
+                    } else {
+                        self.fresh(6, d.generation)?;
+                    }
+                }
+                self.objects.insert(r.object.id, s.clone());
+            }
+            Action::Trash(t) => {
+                if self.revision(&t.object)?.digest() != t.revision {
+                    return Err(invalid());
+                }
+                let revision = self.objects.remove(&t.object.id).ok_or_else(invalid)?;
+                self.trash
+                    .insert(t.object.id, (t.object.clone(), hash, revision));
+            }
+            Action::Restore(r) => {
+                let id = r.revision.object.id;
+                let (ep, trash, _) = self.trash.remove(&id).ok_or_else(invalid)?;
+                if trash != r.tombstone
+                    || ep.incarnation.checked_add(1) != Some(r.revision.object.incarnation)
+                {
+                    return Err(invalid());
+                }
+                self.objects.insert(id, s.clone());
+            }
+            Action::Purge(t) => {
+                if self
+                    .trash
+                    .remove(&t.object.id)
+                    .is_none_or(|(ep, _, rev)| ep != t.object || rev.digest() != t.revision)
+                {
+                    return Err(invalid());
+                }
+            }
+            Action::Link(l) => {
+                self.fresh(4, l.key.id)?;
+                let (digest, p) = self.policies.get(&l.key.policy).ok_or_else(invalid)?;
+                if *digest != l.policy_hash
+                    || self.revision(&l.key.object)?.digest() != l.revision
+                    || self.audience(&l.key.collection)? != &l.audience
+                    || !p.accepts(&l.attributes.public)
+                {
+                    return Err(invalid());
+                }
+                self.links.insert(l.key.id, (hash, l.clone()));
+                self.attributes.insert(l.key.id, hash);
+            }
+            Action::Unlink(k) => {
+                let (_, l) = self.links.remove(&k.id).ok_or_else(invalid)?;
+                if l.key != *k {
+                    return Err(invalid());
+                }
+                self.attributes.remove(&k.id);
+            }
+            Action::Annotate(a) => {
+                let (_, l) = self.links.get_mut(&a.key.id).ok_or_else(invalid)?;
+                if l.key != a.key
+                    || self.attributes.insert(a.key.id, hash) != Some(a.previous)
+                    || !self
+                        .policies
+                        .get(&a.key.policy)
+                        .is_some_and(|(_, p)| p.accepts(&a.attributes.public))
+                {
+                    return Err(invalid());
+                }
+                l.attributes = a.attributes.clone();
+            }
+            Action::Grant(g) => {
+                self.fresh(5, g.id)?;
+                self.bind(&g.audience)?;
+                if self.revision(&g.object)?.digest() != g.revision {
+                    return Err(invalid());
+                }
+                self.direct.insert(g.id, (hash, g.clone()));
+            }
+            Action::Revoke(r) => {
+                let (_, d) = self.direct.remove(&r.id).ok_or_else(invalid)?;
+                if d.object != r.object {
+                    return Err(invalid());
+                }
+            }
+            Action::Certify(c) => {
+                self.bind(&c.audience)?;
+                self.certificates
+                    .insert(c.audience.space, (hash, c.clone()));
+            }
+            Action::Refresh(r) => {
+                let (object, e) = self.path(&r.path)?;
+                if object != &r.object
+                    || e != &r.audience
+                    || self.revision(object)?.digest() != r.revision
+                {
+                    return Err(invalid());
+                }
+            }
+            Action::Checkpoint(c) => {
+                if c.cut != self.cut {
+                    return Err(invalid());
+                }
+            }
+        }
+        if s.action.controls_access() {
+            self.head = Some(s.policy.advance(hash).ok_or_else(invalid)?);
+        }
+        Ok(())
+    }
+}
+
+impl Library {
+    async fn verify_epoch(&self, e: &Epoch) -> Result<(), Error> {
+        if self
+            .inner
+            .space_cell(&e.space)
+            .and_then(|c| c.view())
+            .is_none_or(|v| v.state.len() < e.length)
+        {
+            self.epoch(e.space, true).await?;
+        }
+        self.check_epoch(e)
+    }
+
+    async fn replay(&mut self, event: Change) -> Result<(), Error> {
+        match event {
+            Change::Operation(raw) => {
+                let op: Signed = from_slice(&raw.0).map_err(|_| invalid())?;
+                let s = &op.statement;
+                self.verify(
+                    &op,
+                    !matches!(s.action, Action::Annotate(_) | Action::Unlink(_)),
+                )
+                .await?;
+                let epoch = match &s.action {
+                    Action::Enroll(e) => {
+                        if self.scope.enrollment != s.digest()
+                            || e.readable != self.readable()
+                            || e.namespace != self.inner.config.namespace
+                            || e.instance != self.inner.api.api_base()?
+                        {
+                            return Err(invalid());
+                        }
+                        Some(&e.source)
+                    }
+                    Action::Collect(c) => Some(&c.audience),
+                    Action::Grant(g) => Some(&g.audience),
+                    Action::Certify(c) => Some(&c.audience),
+                    Action::Link(l) => Some(&l.audience),
+                    Action::Refresh(r) => Some(&r.audience),
+                    Action::Annotate(a) => Some(&a.audience),
+                    _ => None,
+                };
+                if let Some(e) = epoch {
+                    self.verify_epoch(e).await?;
+                }
+                if let Some(r) = s.action.revision()
+                    && !r.matches_profile(self.readable())
+                {
+                    return Err(invalid());
+                }
+                if s.author.account != self.scope.owner {
+                    let (collection, admin) = match &s.action {
+                        Action::Annotate(a) => (&a.key.collection, false),
+                        Action::Unlink(k) => (&k.collection, true),
+                        _ => return Err(invalid()),
+                    };
+                    let e = self.graph.audience(collection)?;
+                    let v = self.view(e.space)?;
+                    let m = v
+                        .state
+                        .member_at(e.length, &MemberId::from(s.author.account))
+                        .ok_or_else(invalid)?;
+                    if (admin && !m.role.is_admin())
+                        || !m.role.can_write()
+                        || s.author.chain_length < m.chain_len
+                    {
+                        return Err(invalid());
+                    }
+                    let chain = self.chain(s.author.account, s.author.chain_length).await?;
+                    if !chain.device_held_key(&s.author.device, &m.key_id, m.key_gen) {
+                        return Err(invalid());
+                    }
+                }
+                self.graph.apply(op.statement)?;
+            }
+            Change::Keyring(e) => {
+                self.verify_epoch(&e).await?;
+                let previous = self.graph.epochs.get(&e.space).ok_or_else(invalid)?;
+                if e.length <= previous.length || e.epoch < previous.epoch {
+                    return Err(invalid());
+                }
+                self.graph.head = Some(
+                    self.graph
+                        .policy()
+                        .advance(e.digest())
+                        .ok_or_else(invalid)?,
+                );
+                self.graph.certificates.remove(&e.space);
+                self.graph.epochs.insert(e.space, e);
+            }
+            Change::Closed(_) => {
+                // Never accept an operator hint alone as authenticated deletion.
+                // Keep the last verified pin and the author's local draft.
+                return Err(Error::KeyUnavailable);
+            }
+        }
+        self.graph.cut = self.graph.cut.checked_add(1).ok_or_else(invalid)?;
+        Ok(())
+    }
+
+    async fn load_journal(&mut self) -> Result<(), Error> {
+        let prefix = self.local(b'j')?;
+        let end = store::prefix_end(&prefix);
+        let pin = self
+            .inner
+            .db
+            .get_rec::<Receipt>(table::META, &self.local(b'p')?)
+            .await?;
+        while self.graph.cut < pin.as_ref().map_or(0, |p| p.cut) {
+            let start = [&prefix[..], &(self.graph.cut + 1).to_be_bytes()].concat();
+            let page = self
+                .inner
+                .db
+                .scan(table::META, &start, end.as_deref(), 64)
+                .await?;
+            if page.is_empty() {
+                return Err(invalid());
+            }
+            for (k, b) in page {
+                if k != [&prefix[..], &(self.graph.cut + 1).to_be_bytes()].concat() {
+                    return Err(invalid());
+                }
+                self.replay(from_slice(&b).map_err(|_| invalid())?).await?;
+            }
+        }
+        if let Some(pin) = pin
+            && (self.graph.policy() != pin.policy
+                || self.graph.cut != pin.cut
+                || pin.record != self.scope.enrollment)
+        {
+            return Err(invalid());
+        }
+        self.graph.initialized = true;
+        Ok(())
+    }
+
+    /// Refresh the publisher's signed graph in bounded pages. A rollback,
+    /// unexpected account or unverifiable keyring stops before key release.
+    pub async fn refresh(&mut self) -> Result<Head, Error> {
+        if self.inner.ready_identity()?.account_id() != self.scope.owner {
+            return Err(Error::NotFound);
+        }
+        self.supported(false)?;
+        let result = self.refresh_owner().await;
+        if result.is_err() {
+            self.graph = Graph::default();
+        }
+        result
+    }
+
+    async fn refresh_owner(&mut self) -> Result<Head, Error> {
+        if !self.graph.initialized {
+            self.load_journal().await?;
+        }
+        let prefix = self.local(b'j')?;
+        loop {
+            let q = History {
+                library: self.scope.library,
+                after: self.graph.cut,
+                budget: 1_048_576,
+            };
+            let page: Journal = self.request("history", &q).await?;
+            if page.cut < self.graph.cut
+                || (page.changes.is_empty() && page.cut != self.graph.cut)
+                || page.changes.len() as u64 > page.cut - self.graph.cut
+            {
+                return Err(invalid());
+            }
+            let mut batch = WriteBatch::default();
+            for change in page.changes {
+                let bytes = change.to_cbor();
+                self.replay(change).await?;
+                batch.put(
+                    table::META,
+                    [&prefix[..], &self.graph.cut.to_be_bytes()].concat(),
+                    bytes,
+                );
+            }
+            let end = page.cut == self.graph.cut;
+            if end && page.policy != self.graph.policy() {
+                return Err(invalid());
+            }
+            if self.graph.cut != q.after {
+                let pin = Receipt {
+                    operation: RefId::default(),
+                    record: self.scope.enrollment,
+                    cut: self.graph.cut,
+                    policy: self.graph.policy(),
+                    existing: None,
+                };
+                store::put_rec(&mut batch, table::META, self.local(b'p')?, &pin);
+                self.inner.db.commit(batch).await?;
+            }
+            if end {
+                return Ok(page.policy);
+            }
+        }
+    }
+}

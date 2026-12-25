@@ -11,6 +11,7 @@ mod machines;
 mod membership;
 mod pins;
 mod realtime;
+mod references;
 mod sharing;
 mod spaces;
 mod sqlite;

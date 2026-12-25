@@ -42,6 +42,7 @@ pub mod metadata;
 mod objects;
 mod outbox;
 mod pins;
+pub mod references;
 mod retry;
 mod session;
 pub mod store;

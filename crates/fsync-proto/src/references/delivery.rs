@@ -270,3 +270,15 @@ record! {
         path: Option<Evidence>,
     }
 }
+
+record! {
+    /// Publisher-side durable operation. This container is never sent to the server.
+    Staged {
+        /// First-phase mutation without reader keys.
+        operation: Signed,
+        /// Second-phase wrapped descriptor key for this edition.
+        wrap: Option<Bytes>,
+        /// Independently resumable sealed path envelopes.
+        openings: Vec<Opening>,
+    }
+}

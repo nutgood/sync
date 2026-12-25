@@ -344,6 +344,32 @@ fn next_limit(bytes: u64, ms: u64) -> u64 {
     (bytes.saturating_mul(12_000) / ms.max(1)).clamp(1 << 20, GROUP_BYTES)
 }
 
+/// Prepare an immutable manifest for a separate reference transaction. Keep
+/// the caller's staging hold alive, and never create a visible space file.
+pub(crate) async fn reference_media(
+    inner: &Inner,
+    cell: &SpaceCell,
+    obj: &super::Chunked,
+) -> Result<(), Error> {
+    let target = Target::of(cell);
+    let ids: Vec<_> = obj.order.iter().map(|c| c.0).collect();
+    let mut groups = Groups {
+        next: 0,
+        held: have(inner, &target, &ids).await?,
+    };
+    while let Some((_, _, group)) = groups.take(&obj.order, GROUP_BYTES) {
+        put_local_group(inner, &target, group.into_iter().map(|c| (c, [0; 32]))).await?;
+    }
+    register_edges(
+        inner,
+        &target,
+        &obj.manifest_id,
+        &obj.edges,
+        &obj.edges_hash,
+    )
+    .await
+}
+
 async fn put_local_group(
     inner: &Inner,
     t: &Target,
