@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{
-    CheckpointInfo, Checkpoints, Lease, ObjectionInfo, Page, Role, SpaceSummary,
+    CheckpointInfo, Checkpoints, Lease, ObjectionInfo, Page, Role, SpacePage, SpaceSummary,
 };
 use fsync_proto::ids::{AccountId, EntryHash, Hash32, Head, ManifestId, SpaceId};
 use fsync_proto::log::log_record_bytes;
@@ -15,8 +15,8 @@ use crate::auth::{Principal, SessionCtx};
 use crate::clock::Ms;
 use crate::domain::commit::{record_position, retry_secs};
 use crate::domain::state::{
-    Need, SpaceAuth, authorize_space, mark_space_tree_deleted, space_tree, space_visible_to_device,
-    wire_time,
+    Need, SpaceAuth, authorize_space, mark_space_tree_deleted, space_keys, space_tree,
+    space_visible_to_device, wire_time,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::http::Pagination;
@@ -46,7 +46,7 @@ pub fn summary(a: &SpaceAuth) -> ApiResult<SpaceSummary> {
     let h = a
         .head
         .as_ref()
-        .ok_or_else(|| ApiError::internal("space without head"))?;
+        .ok_or_else(|| ApiError::internal("space without head").space_id(a.space_id))?;
     Ok(SpaceSummary {
         space_id: SpaceId(a.space_id),
         namespace: a.space.namespace.clone(),
@@ -85,6 +85,18 @@ pub async fn list_spaces(
     namespace: Option<String>,
     page: Pagination,
 ) -> ApiResult<Page<SpaceSummary>> {
+    Ok(list_space_page(state, session, namespace, page, false)
+        .await?
+        .page)
+}
+
+pub(crate) async fn list_space_page(
+    state: &AppState,
+    session: &SessionCtx,
+    namespace: Option<String>,
+    page: Pagination,
+    partial: bool,
+) -> ApiResult<SpacePage> {
     let after = match &page.after {
         Some(a) => Some(crate::http::parse_hex::<16>(a, "after")?),
         None => None,
@@ -111,9 +123,16 @@ pub async fn list_spaces(
             if let Some(c) = &cursor {
                 r = r.with_start(std::ops::Bound::Excluded(c.as_slice()));
             }
-            let keys = tables::account_space::T.scan_keys(tx, r, 1000, Dir::Asc)?;
-            for k in &keys {
-                let sid = tables::account_space::decode_key(k)?.space_id;
+            // Fetch visibility and head rows in batches. Keep the normal
+            // authorization path and the same snapshot for the whole page.
+            let window = (page.limit + 1).clamp(64, 1000);
+            let keys = tables::account_space::T.scan_keys(tx, r, window, Dir::Asc)?;
+            let ids = keys
+                .iter()
+                .map(|k| tables::account_space::decode_key(k).map(|k| k.space_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            tx.prefetch(&mut ids.iter().flat_map(|id| space_keys(id, &s.account_id)))?;
+            for sid in ids {
                 let Some(row) =
                     space_visible_to_device(&chain, tx, &s.account_id, &s.device_id, &sid, now)?
                 else {
@@ -123,12 +142,19 @@ pub async fn list_spaces(
                     continue;
                 }
                 let a = authorize_space(&st.chains, tx, &p, sid, Need::Read, now)?;
-                out.push((hex::encode(sid), summary(&a)?));
+                // Never hide an authorization or storage failure. A missing
+                // head after successful authorization is local to this space.
+                let item = if partial && a.head.is_none() {
+                    Err(SpaceId(sid))
+                } else {
+                    Ok(summary(&a)?)
+                };
+                out.push((hex::encode(sid), item));
                 if out.len() > page.limit {
                     break 'outer;
                 }
             }
-            if keys.len() < 1000 {
+            if keys.len() < window {
                 break;
             }
             cursor = keys.last().cloned();
@@ -140,7 +166,27 @@ pub async fn list_spaces(
         after: None,
         limit: page.limit,
     };
-    Ok(pg.page(rows))
+    let Page { items, next } = pg.page(rows);
+    let mut result = SpacePage {
+        page: Page {
+            items: Vec::with_capacity(items.len()),
+            next,
+        },
+        unavailable: Vec::new(),
+    };
+    for item in items {
+        match item {
+            Ok(space) => result.page.items.push(space),
+            Err(id) => result.unavailable.push(id),
+        }
+    }
+    if !result.unavailable.is_empty() {
+        tracing::warn!(
+            count = result.unavailable.len(),
+            "space listing encountered missing log heads"
+        );
+    }
+    Ok(result)
 }
 
 /// `GET /v1/spaces/{id}/keyring` (S-10.5.4): raw entries `n > after` (from 0 when absent),

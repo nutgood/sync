@@ -1987,7 +1987,13 @@ than the caller's device, namespace fetch kick. Response 200 `{space_id}`. Error
 **S-10.5.2 `GET /v1/spaces`** — Auth: Session. Query `namespace` (optional filter),
 `after`, `limit`. Iterate `account_space[A, *]`; include a space iff active, the device
 holds the membership key, and (machine) not expired. Response `Page<SpaceSummary>`
-(S-10.5.3), cursor = space_id hex.
+(S-10.5.3), cursor = space_id hex. A background client may request
+`partial=true`. If an authorized space has no log head, return its ID in
+the optional top-level `unavailable` array instead of a summary. These
+IDs count toward the limit and advance the same cursor, so a page with
+empty `items` may still have `next`. Preserve local state for those IDs and
+retry separately. Authorization and store errors still fail the request.
+The default remains strict for operations requiring a complete inventory.
 
 **S-10.5.3 `GET /v1/spaces/{space_id}`** — Auth: Session or Link, Read. Response
 `SpaceSummary{space_id, namespace, owner, parent, role, checkpointer, seq, head,

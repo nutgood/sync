@@ -1040,6 +1040,19 @@ pub struct SpaceSummary {
     pub region: String,
 }
 
+/// A page from `GET /v1/spaces`. Background sync can request a partial
+/// page so an unavailable space does not look like lost membership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacePage {
+    /// Readable spaces and the cursor across both groups.
+    #[serde(flatten)]
+    pub page: Page<SpaceSummary>,
+    /// Authorized spaces whose log position is unavailable. Returned
+    /// only for `partial=true`. Each entry counts toward the page limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<SpaceId>,
+}
+
 /// A space in `KeyringAppendResponse`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyringPosition {

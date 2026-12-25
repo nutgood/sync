@@ -62,7 +62,14 @@ async fn list(
     let q = super::query_map(&uri)?;
     let page = super::Pagination::from_query(&q)?;
     let ns = q.get("namespace").cloned();
-    Ok(super::json(&spaces::list_spaces(&st, s, ns, page).await?))
+    let partial = match q.get("partial").map(String::as_str) {
+        Some("true") => true,
+        None | Some("false") => false,
+        _ => return Err(ApiError::invalid("partial must be true or false")),
+    };
+    Ok(super::json(
+        &spaces::list_space_page(&st, s, ns, page, partial).await?,
+    ))
 }
 
 /// `GET /v1/spaces/{space_id}` (Session or Link).

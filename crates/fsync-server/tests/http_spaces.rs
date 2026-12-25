@@ -37,6 +37,56 @@ async fn keyring(h: &H, s: &Sess, body: Vec<u8>) -> common::R {
     h.scbor(s, "/v1/keyring", body).await
 }
 
+/// A missing log head must neither hide the rest of a device's spaces nor
+/// leak the affected space to an account that is not a member.
+#[tokio::test]
+async fn partial_listing_preserves_cursors_and_requires_authorization() {
+    use fsync_server::store::tables::space_head;
+    let h = H::start().await;
+    let (a, s) = person(&h, "owner@example.org").await;
+    let (_, other) = person(&h, "other@example.org").await;
+    let mut spaces = Vec::new();
+    for _ in 0..3 {
+        spaces.push(create(&h, &a, &s, &[]).await);
+    }
+    spaces.sort_by_key(|sp| sp.id);
+    let missing = spaces[1].id;
+    fsync_server::run_write(h.srv.server().state().meta.clone(), move |tx| {
+        space_head::T.delete(tx, &space_head::key(&missing))
+    })
+    .await
+    .unwrap();
+    h.sget(&s, "/v1/spaces").await.expect(500, "internal");
+    h.sget(&s, "/v1/spaces?partial=maybe")
+        .await
+        .expect(400, "invalid_request");
+    let first = h.sget(&s, "/v1/spaces?limit=1&partial=true").await.ok();
+    assert_eq!(first["items"][0]["space_id"], spaces[0].hex());
+    assert!(first.get("unavailable").is_none());
+    let path = |id: &str| format!("/v1/spaces?after={id}&limit=1&partial=true");
+    let middle = h
+        .sget(&s, &path(first["next"].as_str().unwrap()))
+        .await
+        .ok();
+    assert_eq!(middle["items"], serde_json::json!([]));
+    assert_eq!(middle["unavailable"], serde_json::json!([spaces[1].hex()]));
+    assert_eq!(middle["next"], spaces[1].hex());
+    let last = h
+        .sget(&s, &path(middle["next"].as_str().unwrap()))
+        .await
+        .ok();
+    assert_eq!(last["items"][0]["space_id"], spaces[2].hex());
+    assert!(last.get("next").is_none());
+    for (session, path) in [
+        (&other, "/v1/spaces?partial=true"),
+        (&s, "/v1/spaces?namespace=org.other.app&partial=true"),
+    ] {
+        let page = h.sget(session, path).await.ok();
+        assert_eq!(page["items"], serde_json::json!([]));
+        assert!(page.get("unavailable").is_none());
+    }
+}
+
 /// spec 6.1 / server.md S-10.5.1: the space id is derived from the genesis bytes, the
 /// space is listed and readable, and a resend of the same two entries is idempotent.
 #[tokio::test]
