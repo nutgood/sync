@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFile, writeFile, rename, symlink } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { action, add, button, bytes, dialog, field, newFolder, open, sync } from "./actions";
@@ -195,9 +196,27 @@ test("return from SSO, recover, restart offline and reconnect without another lo
     await host.stop();
     await writeFile(join(path, "Offline.txt"), "Edited without the server");
     app = new Desktop(host.data);
-    await app.unlock(macKey);
-    await expect.poll(() => app.status?.phase).toBe("ready");
-    await expect.poll(() => app.items.some(i => i.path === "Shared.txt" && i.local)).toBe(true);
+    // Simulate a connection that accepts requests but never replies.
+    // Cached files must appear before the first remote check completes.
+    const held = new Set<Socket>();
+    const endpoint = new URL(host.origin);
+    const slow = createServer(socket => {
+      held.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => held.delete(socket));
+    });
+    slow.listen(Number(endpoint.port), "127.0.0.1");
+    await once(slow, "listening");
+    try {
+      await app.unlock(macKey);
+      await expect.poll(() => app.status?.phase).toBe("ready");
+      await expect.poll(() => app.items.some(i => i.path === "Shared.txt" && i.local), { timeout: 5000 }).toBe(true);
+    } finally {
+      const closed = once(slow, "close");
+      slow.close();
+      for (const socket of held) socket.destroy();
+      await closed;
+    }
     await expect.poll(() => app.status?.pending).toBeGreaterThan(0);
     await expect.poll(() => app.status?.state).toBe("offline");
     await expect(app.send("disconnect")).rejects.toThrow(/pending changes/);

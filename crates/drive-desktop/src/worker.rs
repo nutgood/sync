@@ -141,7 +141,7 @@ enum Notice {
     Usage(u64, u64),
     Refreshed(Result<()>),
     Transferred(u64, Result<Value>),
-    PausedLibrary(Result<Vec<Item>>),
+    CachedLibrary(u64, Result<Vec<Item>>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
@@ -432,21 +432,28 @@ impl Worker {
             }));
         }
         self.activity()?;
-        if profile.paused {
-            // Browsing a paused replica should not trigger a local write,
-            // folder reconciliation or network access.
+        if profile.binding.is_some() && self.listing.is_none() {
+            // Show the last verified directory without waiting for the
+            // server or a large Finder reconciliation. The live listing
+            // always supersedes this read-only view.
             let tx = self.tx.clone();
             let home = self.space()?.clone();
             let bases = self.db.bases()?;
+            let revision = self.revision;
             tokio::task::spawn_local(async move {
                 let cached = Cloud::read(&sync, &home, &profile.selection, &bases);
                 let items = match tokio::time::timeout(Duration::from_secs(4), cached).await {
-                    Ok(result) => result.map(|cloud| cloud.items.into_values().collect()),
+                    Ok(result) => result.map(|cloud| {
+                        let mut items: Vec<_> = cloud.items.into_values().collect();
+                        items.sort_by(|a, b| a.path.cmp(&b.path));
+                        items
+                    }),
                     Err(_) => Err(message("Resume sync to refresh the file list.")),
                 };
-                let _ = tx.send(Notice::PausedLibrary(items));
+                let _ = tx.send(Notice::CachedLibrary(revision, items));
             });
-        } else {
+        }
+        if !profile.paused {
             self.refresh(false)?;
             self.schedule(Duration::ZERO);
         }
@@ -584,11 +591,17 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
-            Notice::PausedLibrary(items) => {
-                if self.phase == "ready" && self.profile()?.paused {
-                    self.items = items?;
-                    self.revision += 1;
-                    self.library()?;
+            Notice::CachedLibrary(revision, items) => {
+                if self.phase == "ready" && self.listing.is_none() && revision == self.revision {
+                    match items {
+                        Ok(items) => {
+                            self.items = items;
+                            self.revision += 1;
+                            self.library()?;
+                        }
+                        Err(error) if self.profile()?.paused => return Err(error),
+                        Err(_) => {} // The live scan will report any persistent error.
+                    }
                 }
             }
             Notice::Transferred(id, result) => {
