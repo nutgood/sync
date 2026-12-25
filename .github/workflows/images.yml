@@ -127,6 +127,9 @@ jobs:
           fi
           ./drive.sh test-compose tests/compose-postgres.smoke.ts tests/compose-cluster.smoke.ts
           deploy/images/test-upgrade.sh
+      - name: Check notices for Drive's installed browser dependencies
+        if: matrix.arch == 'amd64'
+        run: python3 scripts/test-package-notices.py
       - name: Save tested images
         if: github.event_name != 'pull_request'
         run: deploy/images/export.sh ${{ matrix.arch }} dist

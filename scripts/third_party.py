@@ -65,6 +65,10 @@ def licenses(package, path):
     if not docs and package in MIT:
         terms = Path(__file__).with_name("drive-MIT.txt").read_text()
         docs["MIT"] = terms.replace("@ATTRIBUTION@", MIT[package]).strip()
+    if not docs and package == "saxes 6.0.0":
+        # npm omits the license, including the notices inherited from sax.
+        # https://github.com/lddubeau/saxes/blob/211fa0ebec9b628affc09219199639887174bfc3/LICENSE
+        docs["LICENSE"] = (ROOT / "scripts/notices/saxes-6.0.0.txt").read_text().strip()
     if not docs:
         raise ValueError(f"Missing notices for {package}")
     return docs
