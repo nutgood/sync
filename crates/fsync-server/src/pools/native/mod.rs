@@ -1,5 +1,8 @@
 //! A space's immutable objects remain its recovery copy. This module
 //! publishes an independent tree and imports external edits through Sync.
+mod adoption;
+pub(super) use adoption::check_imports;
+pub(crate) use adoption::review;
 pub(crate) mod protected;
 mod receipts;
 mod reconcile;
@@ -54,6 +57,25 @@ fn require_plain(tx: &mut dyn ReadTx, space: &Space, auth: &SpaceAuth) -> ApiRes
         return Err(ApiError::invalid("a native plaintext space is required"));
     }
     Ok(())
+}
+
+fn require_primary(
+    st: &AppState,
+    tx: &mut dyn ReadTx,
+    who: &Principal,
+    owner: Account,
+) -> ApiResult<()> {
+    if let Principal::Session { session, .. } = who
+        && st
+            .chains
+            .load(tx, &owner)?
+            .is_some_and(|c| c.is_primary_holder(&fsync_proto::ids::DeviceId(session.device_id)))
+    {
+        return Ok(());
+    }
+    Err(ApiError::invalid(
+        "Approve access on the owner's primary device.",
+    ))
 }
 
 fn granted(
@@ -155,6 +177,7 @@ pub(super) fn report(
         reason: state.reason,
         writer: state.writer,
         can_activate: false,
+        import: None,
     })
 }
 
@@ -184,6 +207,10 @@ pub(crate) async fn status(
             result.can_activate = st.chains.load(tx, &auth.space.owner)?.is_some_and(|c| {
                 c.is_primary_holder(&fsync_proto::ids::DeviceId(session.device_id))
             });
+            if result.can_activate {
+                result.import =
+                    adoption::proposal(&st, tx, &space, auth.space.owner)?.map(|s| s.name.clone());
+            }
         }
         Ok(result)
     })
@@ -212,12 +239,15 @@ pub(crate) async fn prepare(
     st: &AppState,
     principal: Principal,
     space: Space,
+    importing: bool,
 ) -> ApiResult<PublisherOffer> {
     let ctx = st.clone();
     let who = principal.clone();
     let (owner, ns, prior, placement) = run_read(st.meta.clone(), move |tx| {
         let auth = authorize_space(&ctx.chains, tx, &who, space, Need::Owner, ctx.now_ms())?;
         require_plain(tx, &space, &auth)?;
+        require_primary(&ctx, tx, &who, auth.space.owner)?;
+        adoption::require_review(&ctx, tx, &space, &auth, importing)?;
         let old = reusable(&ctx, tx, &space, auth.space.owner)?;
         Ok::<_, ApiError>((
             auth.space.owner,
@@ -250,6 +280,8 @@ pub(crate) async fn prepare(
         )?;
         require_plain(tx, &space, &auth)?;
         let mut state = get::<State>(tx, STATE, &space)?.unwrap_or_default();
+        require_primary(&ctx, tx, &principal, auth.space.owner)?;
+        adoption::require_review(&ctx, tx, &space, &auth, importing)?;
         if state.placement != placement {
             return Err(ApiError::invalid("storage changed during review"));
         }
@@ -272,9 +304,20 @@ pub(crate) async fn activate(
     st: &AppState,
     principal: Principal,
     space: Space,
-    writer: AccountId,
-    placement: u64,
+    approved: fsync_proto::native::Activate,
 ) -> ApiResult<StorageStatus> {
+    let fsync_proto::native::Activate {
+        writer,
+        placement,
+        import,
+    } = approved;
+    if let Some(plan) = &import
+        && review(st, principal.clone(), space).await? != *plan
+    {
+        return Err(ApiError::invalid(
+            "The source changed. Review the import again.",
+        ));
+    }
     let ctx = st.clone();
     let who = principal.clone();
     let scheduled = st.now_ms();
@@ -291,7 +334,13 @@ pub(crate) async fn activate(
                 "grant the dedicated native writer direct write access first",
             ));
         }
+        require_primary(&ctx, tx, &who, auth.space.owner)?;
+        let source = adoption::require_review(&ctx, tx, &space, &auth, import.is_some())?;
+        if let (Some(source), Some(plan)) = (source, import.as_ref()) {
+            adoption::pin(tx, source, plan)?;
+        }
         if !state.enabled || state.lease.is_none() {
+            state.reason = None;
             state.enabled = true;
             state.schedule(tx, &space, Some(scheduled))?;
         }
@@ -334,6 +383,7 @@ pub(super) fn detach(
         ..State::default()
     };
     fresh.schedule(tx, space, None)?;
+    adoption::detach(tx, space)?;
     clear_index(tx, space)?;
     Ok(())
 }

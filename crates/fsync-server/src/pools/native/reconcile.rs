@@ -491,6 +491,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
     }
     let tree = Tree::open(lease).await?;
     let disk = tree.scan().await?;
+    lease.accept(&tree, &disk).await?;
     let previous = lease.history().await?;
     let space = replica::resume(lease).await?;
     let view = View::load(&space).await?;

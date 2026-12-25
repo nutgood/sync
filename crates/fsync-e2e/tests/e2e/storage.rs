@@ -1460,6 +1460,25 @@ mod native_peer {
                 .unwrap();
             Self::Bucket(Box::new(store), cfg.prefix.clone())
         }
+        // Keep the source entirely outside the publisher's private prefix.
+        pub fn independent(&self, id: SpaceId) -> (Self, String) {
+            match self {
+                Self::Disk(root) => {
+                    let sibling = root.parent().unwrap().with_file_name("existing");
+                    let path = sibling.join(format!("{id}/files"));
+                    fs::create_dir_all(path.join("Reports")).unwrap();
+                    (
+                        Self::Disk(sibling),
+                        path.canonicalize().unwrap().to_str().unwrap().into(),
+                    )
+                }
+                Self::Bucket(s, prefix) => {
+                    let sibling = format!("{prefix}-existing");
+                    let path = format!("{sibling}/spaces/{id}/files");
+                    (Self::Bucket(s.clone(), sibling), path)
+                }
+            }
+        }
         pub async fn read(&self, id: SpaceId, path: &str) -> Option<Vec<u8>> {
             match self {
                 Self::Disk(root) => match fs::read(root.join(format!("{id}/files/{path}"))) {
@@ -1586,7 +1605,7 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     opts.initial_offset_ms = env.server.clock.offset_ms();
     let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
     let env = TestEnv {
-        server: Rc::new(server.restart(opts).await.unwrap()),
+        server: Rc::new(server.restart(opts.clone()).await.unwrap()),
     };
     let peer = stopped.start(&env).await;
     let b = peer
@@ -1657,6 +1676,119 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     assert!(detached.writer.is_none());
     assert_eq!(std::fs::read(&archive).unwrap(), check);
     assert_eq!(fresh.read_all().await.unwrap(), check);
+    drop((fresh, a, b));
+    drop(peer.stop().await);
+    native_import(env, desktop, opts, external).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn native_import(
+    env: TestEnv,
+    desktop: fsync_e2e::TestDevice,
+    mut opts: TestOptions,
+    external: native_peer::Volume,
+) {
+    use fsync_client::Publication;
+    use std::fs;
+    let space = desktop
+        .sync
+        .create_space_with_confidentiality("Import", Confidentiality::Plaintext)
+        .await
+        .unwrap();
+    let id = space.id();
+    let (source, root) = external.independent(id);
+    let path = "Reports/May.txt";
+    source.write(id, path, Some(b"first".to_vec())).await;
+    let config = opts.config.as_ref().unwrap().storage_file.clone().unwrap();
+    let pristine = fs::read_to_string(&config).unwrap();
+    let assigned = format!(
+        "{pristine}\n[imports.{id}]\nname='Archive'\nowner='{}'\npool='library'\nroot={root:?}\n",
+        desktop.account()
+    );
+    fs::write(&config, assigned).unwrap();
+    drop(space);
+    let stopped = desktop.stop().await;
+    opts.initial_offset_ms = env.server.clock.offset_ms();
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+    let env = TestEnv {
+        server: Rc::new(server.restart(opts.clone()).await.unwrap()),
+    };
+    let desktop = stopped.start(&env).await;
+    let space = desktop.sync.space_by_id(id).await.unwrap();
+    let status = space.storage_status().await.unwrap();
+    assert_eq!(status.import.as_deref(), Some("Archive"));
+    assert!(space.enable_native().await.is_err());
+    assert!(space.machine_members().unwrap().is_empty());
+    let plan = space.review_native().await.unwrap();
+    assert_eq!((plan.files, plan.folders, plan.bytes), (1, 1, 5));
+    assert_eq!(plan, space.review_native().await.unwrap());
+    assert!(space.list("/").await.unwrap().is_empty());
+    // Same byte count and paths. The revision must also match.
+    source.write(id, path, Some(b"later".to_vec())).await;
+    assert!(space.adopt_native(plan).await.is_err());
+    assert!(space.machine_members().unwrap().is_empty());
+    assert_eq!(
+        space.storage_status().await.unwrap().state,
+        Publication::AwaitingApproval
+    );
+    let reviewed = space.review_native().await.unwrap();
+    let result = space.adopt_native(reviewed).await.unwrap();
+    assert_eq!(result.state, Publication::Pending);
+    // Simulate another writer between the grant and the first publication.
+    source.write(id, path, Some(b"accepted".to_vec())).await;
+    let stale = native_scan(&env, &space).await;
+    assert_eq!(stale.state, Publication::AwaitingApproval);
+    assert!(stale.reason.unwrap().contains("Review"));
+    assert!(space.list("/").await.unwrap().is_empty());
+    assert_eq!(source.read(id, path).await.unwrap(), b"accepted");
+    let plan = space.review_native().await.unwrap();
+    assert_eq!(plan.bytes, 8);
+    space.adopt_native(plan).await.unwrap();
+    assert_eq!(space.machine_members().unwrap().len(), 1);
+    published(&env, &space).await;
+    desktop.flush().await;
+    assert_eq!(
+        space
+            .node("/Reports/May.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap(),
+        b"accepted"
+    );
+    assert!(external.read(id, path).await.is_none());
+    assert!(space.storage_status().await.unwrap().import.is_none());
+    drop(space);
+    let stopped = desktop.stop().await;
+    opts.initial_offset_ms = env.server.clock.offset_ms();
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+    let env = TestEnv {
+        server: Rc::new(server.restart(opts.clone()).await.unwrap()),
+    };
+    let desktop = stopped.start(&env).await;
+    let space = desktop.sync.space_by_id(id).await.unwrap();
+    put(&space, "/Reports/June.txt", b"new file").await;
+    desktop.flush().await;
+    published(&env, &space).await;
+    assert_eq!(
+        source.read(id, "Reports/June.txt").await.unwrap(),
+        b"new file"
+    );
+    assert!(external.read(id, "Reports/June.txt").await.is_none());
+    // Omission must never fall back to an empty default root after approval.
+    fs::write(config, pristine).unwrap();
+    drop(space);
+    drop(desktop.stop().await);
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+    let error = server
+        .restart(opts)
+        .await
+        .err()
+        .expect("missing import must stop startup");
+    assert!(error.to_string().contains("imported root"), "{error}");
+    assert_eq!(source.read(id, path).await.unwrap(), b"accepted");
 }
 
 #[cfg(target_os = "linux")]

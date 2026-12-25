@@ -155,6 +155,7 @@ pub struct Pools {
     names: BTreeMap<String, PoolInfo>,
     defaults: Defaults,
     configured: BTreeMap<Account, Defaults>,
+    imports: BTreeMap<Space, config::Import>,
 }
 
 impl Pools {
@@ -185,6 +186,9 @@ impl Pools {
                     medium: driver.medium(),
                 },
             );
+        }
+        for (id, import) in &settings.imports {
+            pools.imports.insert(config::space(id)?, import.clone());
         }
         pools.validate(cfg.spaces, &pools.defaults)?;
         for (name, tenant) in &settings.tenants {
@@ -221,6 +225,7 @@ impl Pools {
     ) -> Result<Self, StorageOpenError> {
         let settings = config::Settings::load(cfg)?;
         let mut pools = Self::from_settings(cfg, &settings)?;
+        native::check_imports(db.clone(), &pools.imports).await?;
         // Removing a configured pool could strand live or retired generations.
         // Do this check even when the operator accidentally omitted the file.
         let pinned = run_read(db.clone(), |tx| {

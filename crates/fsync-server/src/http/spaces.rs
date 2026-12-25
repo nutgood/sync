@@ -28,6 +28,10 @@ pub fn routes() -> Router<AppState> {
             "/v1/spaces/{space_id}/storage",
             get(storage).post(prepare).put(activate),
         )
+        .route(
+            "/v1/spaces/{space_id}/storage/import",
+            get(review).post(prepare_import),
+        )
         .route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)))
         .route(
             "/v1/spaces/{space_id}/storage/inventory",
@@ -145,6 +149,32 @@ async fn storage(
     ))
 }
 
+async fn review(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::review(&st, a.principal, id).await?,
+    ))
+}
+
+async fn prepare_import(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::prepare(&st, a.principal, id, true).await?,
+    ))
+}
+
 async fn prepare(
     State(st): State<AppState>,
     Path(space): Path<String>,
@@ -154,7 +184,7 @@ async fn prepare(
     a.no_body()?;
     let id = super::parse_hex::<16>(&space, "space_id")?;
     Ok(super::json(
-        &crate::pools::native::prepare(&st, a.principal, id).await?,
+        &crate::pools::native::prepare(&st, a.principal, id, false).await?,
     ))
 }
 
@@ -167,7 +197,7 @@ async fn activate(
     let id = super::parse_hex::<16>(&space, "space_id")?;
     let body = a.json::<fsync_proto::native::Activate>()?;
     Ok(super::json(
-        &crate::pools::native::activate(&st, a.principal, id, body.writer, body.placement).await?,
+        &crate::pools::native::activate(&st, a.principal, id, body).await?,
     ))
 }
 

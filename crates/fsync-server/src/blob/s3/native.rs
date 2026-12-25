@@ -201,6 +201,7 @@ impl Keys {
     pub async fn open(
         store: S3BlobStore,
         known: Option<&str>,
+        source: Option<&str>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
         let wire = store.native.clone().ok_or(Failure::Unsupported)?;
@@ -210,7 +211,10 @@ impl Keys {
         if known.is_some_and(|k| k != identity) {
             return Err(Failure::Identity);
         }
-        let files = store.prefix.clone().join("files");
+        let files = match source {
+            Some(prefix) => Path::parse(prefix).map_err(|_| Failure::Unsupported)?,
+            None => store.prefix.clone().join("files"),
+        };
         let dirs = store.prefix.clone().join("directories");
         let keys = Self {
             scratch,
@@ -220,7 +224,7 @@ impl Keys {
             dirs,
             identity,
         };
-        if known.is_none() && !keys.scan().await?.is_empty() {
+        if source.is_none() && known.is_none() && !keys.scan().await?.is_empty() {
             return Err(Failure::Identity);
         }
         Ok(keys)

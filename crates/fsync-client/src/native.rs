@@ -19,11 +19,52 @@ impl Space {
         self.checked_storage(self.inner.api.storage_status(self.id).await?)
     }
 
+    /// Inspect the configured source without importing it. Present the
+    /// returned label, counts, byte total and external write access for review.
+    pub async fn review_native(&self) -> Result<crate::ImportPlan, Error> {
+        if self.confidentiality()? != Confidentiality::Plaintext {
+            return Err(Error::InvalidArgument(
+                "Import needs a plaintext space.".into(),
+            ));
+        }
+        let plan = self.inner.api.review_native(self.id).await?;
+        if plan.space_id != self.id || plan.name.is_empty() || plan.ticket.len() != 64 {
+            return Err(Error::Protocol("invalid native import review".into()));
+        }
+        Ok(plan)
+    }
+
+    /// Approve the reviewed import and enable ongoing two-way updates.
+    /// Pass the original, unmodified review. A changed source requires
+    /// another review and explicit approval.
+    pub async fn adopt_native(&self, plan: crate::ImportPlan) -> Result<StorageStatus, Error> {
+        if plan.space_id != self.id || !self.list("/").await?.is_empty() {
+            return Err(Error::InvalidArgument(
+                "Import into the reviewed empty space.".into(),
+            ));
+        }
+        // A stale dialog should not even register a writer. The server
+        // independently rechecks the submitted plan and first listing.
+        if self.review_native().await? != plan {
+            return Err(Error::InvalidArgument(
+                "The source changed. Review the import again.".into(),
+            ));
+        }
+        self.authorize_native(Some(plan)).await
+    }
+
     /// Authorize a distinct, long-lived writer for ordinary files on the
     /// assigned pool. Requires explicit owner consent, on a primary device.
     /// External reads and writes use the disk or bucket ACL. To discontinue
     /// access, revoke the registered machine in the owner's service list.
     pub async fn enable_native(&self) -> Result<StorageStatus, Error> {
+        self.authorize_native(None).await
+    }
+
+    async fn authorize_native(
+        &self,
+        import: Option<crate::ImportPlan>,
+    ) -> Result<StorageStatus, Error> {
         let owner = self.inner.ready_identity()?.account_id();
         if self.confidentiality()? != Confidentiality::Plaintext
             || self
@@ -44,7 +85,16 @@ impl Space {
                 "No native writer is available for this space.".into(),
             ));
         }
-        let offer = self.inner.api.publisher_offer(self.id).await?;
+        if status.import.as_deref() != import.as_ref().map(|plan| plan.name.as_str()) {
+            return Err(Error::InvalidArgument(
+                "Review the import before enabling access.".into(),
+            ));
+        }
+        let offer = self
+            .inner
+            .api
+            .publisher_offer(self.id, import.is_some())
+            .await?;
         let registration = MachineRegistration::from_bytes(&offer.registration.0)?;
         let writer = registration.account_id();
         let label = format!("Native files · {}", self.id);
@@ -83,7 +133,7 @@ impl Space {
         let status = self.checked_storage(
             self.inner
                 .api
-                .activate_publisher(self.id, writer, offer.placement)
+                .activate_publisher(self.id, writer, offer.placement, import)
                 .await?,
         )?;
         if status.layout != Layout::Native || status.writer != Some(writer) {

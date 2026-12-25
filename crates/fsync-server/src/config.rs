@@ -55,6 +55,10 @@ pub struct Config {
     pub filesystem_spaces_file: Option<PathBuf>,
     /// Server-only configuration of immutable storage pools and new-space defaults.
     pub storage_file: Option<PathBuf>,
+    /// Host-side service files, such as OIDC secrets, which may never
+    /// be inside an imported directory. Supplied by the embedding server.
+    #[serde(skip)]
+    pub private_paths: Vec<PathBuf>,
     /// Refuse to start on an unmounted local directory in NFS deployments.
     pub require_nfs: bool,
     pub database: crate::store::DatabaseConfig,
@@ -94,6 +98,7 @@ impl Default for Config {
             spaces: Default::default(),
             filesystem_spaces_file: None,
             storage_file: None,
+            private_paths: Vec::new(),
             require_nfs: false,
             database: Default::default(),
             foundationdb: Default::default(),

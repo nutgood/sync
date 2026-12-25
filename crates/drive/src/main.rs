@@ -308,6 +308,20 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     cfg.filesystem_spaces_file =
         std::env::var_os(fsync_server::config::ENV_FILESYSTEM_SPACES).map(Into::into);
     cfg.replica_name = cli.replica_name.clone();
+    if key.is_some() {
+        cfg.private_paths
+            .extend(cli.admin_token_file.iter().cloned());
+    }
+    for name in [
+        "FSYNC_OIDC_CLIENT_SECRET_FILE",
+        "FSYNC_OIDC_CA_FILE",
+        "FSYNC_ADMIN_OIDC_CLIENT_SECRET_FILE",
+        "FSYNC_ADMIN_OIDC_CA_FILE",
+    ] {
+        if let Some(path) = std::env::var_os(name).filter(|p| !p.is_empty()) {
+            cfg.private_paths.push(path.into());
+        }
+    }
     cfg.uploads.apply_env(|k| std::env::var(k).ok())?;
     cfg.apply_space_policy(|k| std::env::var(k).ok())?;
     cfg.realtime.apply_env(|k| std::env::var(k).ok())?;

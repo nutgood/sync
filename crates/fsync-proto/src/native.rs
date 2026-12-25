@@ -59,6 +59,29 @@ pub struct StorageStatus {
     pub writer: Option<AccountId>,
     /// The caller owns the space and can approve access to a plaintext tree.
     pub can_activate: bool,
+    /// Operator's label for an existing tree. Only the primary owner
+    /// receives this field, and only before approving the initial import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<String>,
+}
+
+/// A read-only listing, bound to the exact source, space and entry revisions.
+/// The ticket carries no authority without the owner's authenticated grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPlan {
+    /// Destination.
+    pub space_id: SpaceId,
+    /// Public display label supplied by the operator.
+    pub name: String,
+    /// Regular files to add.
+    pub files: u64,
+    /// Directories to add, excluding the root.
+    pub folders: u64,
+    /// Total size of regular files in bytes.
+    pub bytes: u64,
+    /// Opaque identifier of the reviewed listing.
+    pub ticket: String,
 }
 
 /// Public part of a dedicated service identity. Never a private key or a session.
@@ -82,6 +105,9 @@ pub struct Activate {
     pub placement: u64,
     /// Must match both the prepared registration and the space's keyring.
     pub writer: AccountId,
+    /// Required for existing data and forbidden for an ordinary empty root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportPlan>,
 }
 
 /// A current encrypted file. Both values are already part of the signed

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Read, Write},
+    path::{Path, PathBuf},
 };
 
 impl From<Fault> for Failure {
@@ -49,6 +50,34 @@ fn subdir(parent: &File, name: &str, initialize: bool) -> Checked<File> {
     }
 }
 
+fn same_mount(private: &File, public: &File) -> Checked<()> {
+    let mount = |file: &File| {
+        fs::statx(file, "", AtFlags::EMPTY_PATH, fs::StatxFlags::MNT_ID)
+            .map_err(|_| Failure::Identity)
+    };
+    let a = mount(private)?;
+    let b = mount(public)?;
+    if a.stx_mask & b.stx_mask & fs::StatxFlags::MNT_ID.bits() == 0 || a.stx_mnt_id != b.stx_mnt_id
+    {
+        return Err(Failure::Identity);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_source(private: &Path, public: &Path) -> Checked<()> {
+    same_mount(&paths::root(private)?, &paths::root(public)?)
+}
+
+fn public_root(dir: &File, source: Option<&Path>, create: bool) -> Checked<File> {
+    if let Some(source) = source {
+        let root = paths::root(source).map_err(|_| Failure::Identity)?;
+        same_mount(dir, &root)?;
+        Ok(root)
+    } else {
+        subdir(dir, "files", create)
+    }
+}
+
 fn digest(file: &File) -> Checked<Digest> {
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;
@@ -69,6 +98,7 @@ pub(crate) struct Files {
     disk: Disk,
     space: [u8; 16],
     root: File,
+    source: Option<PathBuf>,
     work: File,
     _guard: File,
     pub identity: String,
@@ -79,6 +109,7 @@ impl Files {
         disk: Disk,
         space: [u8; 16],
         known: Option<&str>,
+        source: Option<&str>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
         let dir = disk
@@ -93,14 +124,19 @@ impl Files {
         .map_err(|_| Failure::Unavailable)?
         .into();
         guard.try_lock().map_err(|_| Failure::Lease)?;
-        let root = subdir(&dir, "files", known.is_none())?;
+        let source = source.map(PathBuf::from);
+        let root = public_root(&dir, source.as_deref(), known.is_none())?;
         let work = subdir(&dir, "publication", known.is_none())?;
         let identity = Stamp::require(&root)?.identity;
         if known.is_some_and(|s| s != identity) {
             return Err(Failure::Identity);
         }
-        // No automatic adoption of content present at first attach.
-        if known.is_none() && paths::list(&root)? != (Vec::new(), 0) {
+        // Only reviewed imports may start with existing files. Never
+        // replay an intent from an earlier placement into another tree.
+        if known.is_none()
+            && (paths::list(&work)? != (Vec::new(), 0)
+                || source.is_none() && paths::list(&root)? != (Vec::new(), 0))
+        {
             return Err(Failure::Identity);
         }
         let files = Self {
@@ -108,11 +144,14 @@ impl Files {
             disk,
             space,
             root,
+            source,
             work,
             _guard: guard,
             identity,
         };
-        files.recover()?;
+        if known.is_some() {
+            files.recover()?;
+        }
         Ok(files)
     }
 
@@ -121,7 +160,7 @@ impl Files {
             .disk
             .native_root(&self.space, false)
             .map_err(|_| Failure::Identity)?;
-        let actual = subdir(&dir, "files", false)?;
+        let actual = public_root(&dir, self.source.as_deref(), false)?;
         let work = subdir(&dir, "publication", false)?;
         if Stamp::require(&actual)?.identity != self.identity
             || !Stamp::require(&work)?.matches_identity(&Stamp::require(&self.work)?)
@@ -386,7 +425,14 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Disk, Files) {
         let temp = tempfile::tempdir().unwrap();
         let disk = Disk::disposable(temp.path().to_owned());
-        let files = Files::open(disk.clone(), [9; 16], None, tempfile::tempdir().unwrap()).unwrap();
+        let files = Files::open(
+            disk.clone(),
+            [9; 16],
+            None,
+            None,
+            tempfile::tempdir().unwrap(),
+        )
+        .unwrap();
         (temp, disk, files)
     }
 
@@ -412,6 +458,7 @@ mod tests {
                 disk.clone(),
                 [9; 16],
                 Some(&f.identity),
+                None,
                 tempfile::tempdir().unwrap()
             ),
             Err(Failure::Lease)
@@ -447,7 +494,13 @@ mod tests {
         let known = f.identity.clone();
         drop(f);
         assert!(matches!(
-            Files::open(disk, [9; 16], Some(&known), tempfile::tempdir().unwrap()),
+            Files::open(
+                disk,
+                [9; 16],
+                Some(&known),
+                None,
+                tempfile::tempdir().unwrap()
+            ),
             Err(Failure::Identity)
         ));
     }
@@ -475,7 +528,14 @@ mod tests {
             }
             let known = f.identity.clone();
             drop(f);
-            let f = Files::open(disk, [9; 16], Some(&known), tempfile::tempdir().unwrap()).unwrap();
+            let f = Files::open(
+                disk,
+                [9; 16],
+                Some(&known),
+                None,
+                tempfile::tempdir().unwrap(),
+            )
+            .unwrap();
             let scan = f.scan().unwrap();
             let path = if concurrent {
                 assert_eq!(scan.len(), 2);

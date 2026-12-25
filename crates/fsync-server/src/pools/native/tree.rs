@@ -177,35 +177,56 @@ impl Tree {
     }
 
     pub async fn open(lease: &work::Lease) -> Checked<Self> {
+        let source = lease.import.as_ref().map(|i| i.root.as_str());
+        let tree = Self::open_at(&lease.st, lease.target, lease.root.as_deref(), source).await?;
+        if lease.pending.is_none() {
+            lease.bind(tree.identity().to_owned()).await?;
+        }
+        Ok(tree)
+    }
+
+    pub fn identity(&self) -> &str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => &f.identity,
+            Self::S3(k) => &k.identity,
+        }
+    }
+
+    pub async fn open_at(
+        st: &AppState,
+        target: Target,
+        known: Option<&str>,
+        source: Option<&str>,
+    ) -> Checked<Self> {
         let scratch = tempfile::Builder::new()
-            .prefix(&format!("native-{}-", hex::encode(lease.space)))
-            .tempdir_in(lease.st.cfg.tmp_dir())?;
-        let pool = lease
-            .st
+            .prefix(&format!("native-{}-", hex::encode(target.space)))
+            .tempdir_in(st.cfg.tmp_dir())?;
+        let pool = st
             .pools
             .backends
-            .get(&lease.target.pool)
+            .get(&target.pool)
             .ok_or(Failure::Identity)?;
         match pool {
             #[cfg(target_os = "linux")]
             Backend::Disk(disk) => {
                 let files = crate::filesystem::native::Files::open(
                     disk.clone(),
-                    lease.space,
-                    lease.root.as_deref(),
+                    target.space,
+                    known,
+                    source,
                     scratch,
                 )?;
-                lease.bind(files.identity.clone()).await?;
                 Ok(Self::Disk(files))
             }
             Backend::S3(s3) => {
                 let keys = crate::blob::s3::native::Keys::open(
-                    s3.for_space(&lease.space),
-                    lease.root.as_deref(),
+                    s3.for_space(&target.space),
+                    known,
+                    source,
                     scratch,
                 )
                 .await?;
-                lease.bind(keys.identity.clone()).await?;
                 Ok(Self::S3(Box::new(keys)))
             }
         }

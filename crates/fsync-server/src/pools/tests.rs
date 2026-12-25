@@ -208,3 +208,43 @@ plaintext = { pool = "b" }"#,
     .await
     .unwrap();
 }
+
+#[test]
+fn import_roots_are_distinct_from_private_data_and_from_each_other() {
+    let (tmp, mut cfg, _) = fixture();
+    let dir = tmp.path();
+    let public = dir.join("public");
+    fs::create_dir_all(public.join("inside")).unwrap();
+    fs::create_dir_all(dir.join("a/sub")).unwrap();
+    fs::create_dir(&cfg.data_dir).unwrap();
+    std::os::unix::fs::symlink(&public, dir.join("alias")).unwrap();
+    let import = |byte, root: &std::path::Path| {
+        format!(
+            "[imports.{}]\nname = 'Reports'\nowner = '{}'\npool = 'a'\nroot = {root:?}\n",
+            hex::encode([byte; 16]),
+            hex::encode([4; 32]),
+        )
+    };
+    let good = import(1, &public);
+    configure(&cfg, &good);
+    config::Settings::load(&cfg).unwrap();
+    for bad in [
+        import(1, &cfg.data_dir),
+        import(1, &dir.join("alias")),
+        import(1, &dir.join("a/sub")),
+        import(1, &dir.join("b")),
+        import(1, dir),
+        import(0, &public),
+        import(2, &dir.join("missing")),
+        good.clone() + &import(2, &public),
+        good.clone() + &import(2, &public.join("inside")),
+    ] {
+        configure(&cfg, &bad);
+        assert!(config::Settings::load(&cfg).is_err(), "{bad}");
+    }
+    configure(&cfg, &good);
+    let secret = public.join("private");
+    fs::write(&secret, "fixture").unwrap();
+    cfg.private_paths.push(secret);
+    assert!(config::Settings::load(&cfg).is_err());
+}

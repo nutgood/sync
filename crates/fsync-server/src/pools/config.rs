@@ -2,7 +2,7 @@
 //! mapping to mounts, endpoints and credential files stays on the server.
 use super::*;
 use crate::blob::S3Config;
-use fsync_proto::ids::AccountId;
+use fsync_proto::ids::{AccountId, SpaceId};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize, Default)]
@@ -15,6 +15,38 @@ pub(super) struct Settings {
     pub tenants: BTreeMap<String, Tenant>,
     #[serde(default)]
     pub users: BTreeMap<String, Defaults>,
+    #[serde(default)]
+    pub imports: BTreeMap<String, Import>,
+}
+
+/// The operator explicitly pairs a public root with one owner and one
+/// space. The owner sees the label, never the host path or S3 credentials.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Import {
+    pub name: String,
+    pub owner: String,
+    pub pool: String,
+    pub root: String,
+}
+
+pub(super) fn space(value: &str) -> Result<Space, StoreError> {
+    SpaceId::from_hex(value)
+        .filter(|id| !id.is_zero() && id.to_hex() == value)
+        .map(|id| id.0)
+        .ok_or_else(|| invalid("expected a lowercase, nonzero 32-digit Sync space ID"))
+}
+
+impl Import {
+    pub fn fingerprint(&self, space: &Space) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new_derive_key("sync native import location 1");
+        hash.update(space);
+        for part in [&self.owner, &self.pool, &self.root] {
+            hash.update(&(part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        *hash.finalize().as_bytes()
+    }
 }
 
 #[derive(Deserialize)]
@@ -160,6 +192,119 @@ impl Settings {
                 }
             }
         }
+        if settings.imports.len() > 1024 {
+            return Err(invalid("configure at most 1024 imported roots"));
+        }
+        if !settings.imports.is_empty() {
+            settings.validate_imports(cfg, paths, buckets)?;
+        }
         Ok(settings)
+    }
+
+    fn validate_imports<'a>(
+        &'a self,
+        cfg: &Config,
+        mut paths: Vec<PathBuf>,
+        buckets: Vec<&'a S3Config>,
+    ) -> Result<(), StoreError> {
+        let mut prefixes = Vec::new();
+        for b in buckets {
+            prefixes.push((&b.bucket, Path::new(&b.prefix)));
+            for file in [
+                &b.ca_file,
+                &b.access_key_id_file,
+                &b.secret_access_key_file,
+                &b.session_token_file,
+                &b.web_identity_token_file,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                paths.push(
+                    file.canonicalize()
+                        .map_err(|_| invalid("check S3 credential paths"))?,
+                );
+            }
+        }
+        for file in [
+            &cfg.storage_file,
+            &cfg.filesystem_spaces_file,
+            &cfg.metrics.token_file,
+            &cfg.database.url_file,
+            &cfg.database.ca_file,
+            &cfg.foundationdb.cluster_file,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(
+                file.canonicalize()
+                    .map_err(|_| invalid("check storage and service file paths"))?,
+            );
+        }
+        for file in &cfg.private_paths {
+            paths.push(
+                file.canonicalize()
+                    .map_err(|_| invalid("check private service paths"))?,
+            );
+        }
+        if let Some(path) = &cfg.mail.dir {
+            paths.push(
+                path.canonicalize()
+                    .or_else(|_| std::path::absolute(path))
+                    .map_err(|_| invalid("check the mail directory"))?,
+            );
+        }
+        for (id, source) in &self.imports {
+            space(id)?;
+            account(&source.owner)?;
+            if source.name.trim().is_empty()
+                || source.name.len() > 128
+                || source.name.chars().any(char::is_control)
+            {
+                return Err(invalid("supply a short display name for the imported root"));
+            }
+            let root = Path::new(&source.root);
+            match self
+                .pools
+                .get(&source.pool)
+                .ok_or_else(|| invalid("unknown import pool"))?
+            {
+                Driver::Filesystem { root: private, .. } => {
+                    if !root.is_absolute()
+                        || !root.is_dir()
+                        || root.canonicalize().as_deref().ok() != Some(root)
+                        || paths.iter().any(|p| !separate(root, p))
+                    {
+                        return Err(invalid(
+                            "import an existing, separate absolute directory without symlinks or legacy library mappings",
+                        ));
+                    }
+                    #[cfg(target_os = "linux")]
+                    crate::filesystem::native::check_source(private, root).map_err(|_| {
+                        invalid(
+                            "an imported directory and its private pool must use the same mount",
+                        )
+                    })?;
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = private;
+                    paths.push(root.to_owned());
+                }
+                Driver::S3 { config } => {
+                    let mut external = config.clone();
+                    external.prefix.clone_from(&source.root);
+                    external.validate()?;
+                    if prefixes.iter().any(|(bucket, prefix)| {
+                        **bucket == config.bucket && !separate(prefix, root)
+                    }) {
+                        return Err(invalid(
+                            "each imported prefix must be separate from private storage and other imports",
+                        ));
+                    }
+                    prefixes.push((&config.bucket, root));
+                }
+            }
+        }
+        Ok(())
     }
 }

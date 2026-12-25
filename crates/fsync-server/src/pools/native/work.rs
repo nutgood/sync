@@ -55,6 +55,9 @@ pub(super) struct Lease {
     pub writer: Option<AccountId>,
     pub root: Option<String>,
     pub target: Target,
+    pub import: Option<config::Import>,
+    pub pending: Option<fsync_proto::native::ImportPlan>,
+    pub placement: u64,
     token: [u8; 16],
 }
 
@@ -100,6 +103,20 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
             state.schedule(tx, &space, Some(now + 60_000))?;
             continue;
         }
+        let pinned = adoption::binding(tx, &space)?;
+        let import = if let Some(binding) = &pinned {
+            let Some(source) = st.pools.imports.get(&space).filter(|s| {
+                binding.matches(&space, s) && s.pool == place.pool && state.writer.is_some()
+            }) else {
+                state.lease = None;
+                state.reason = Some(Failure::Identity.reason().into());
+                state.schedule(tx, &space, Some(now + RETRY_MS))?;
+                continue;
+            };
+            Some(source.clone())
+        } else {
+            None
+        };
         let token = crate::ids::random_bytes().map_err(|_| invalid("lease unavailable"))?;
         state.lease = Some(token);
         state.schedule(tx, &space, Some(now + LEASE_MS))?;
@@ -112,6 +129,9 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
             root: state.root,
             token,
             target: place.target(space),
+            import,
+            pending: pinned.and_then(|b| b.pending),
+            placement: state.placement,
         }));
     }
     Ok(None)
@@ -135,6 +155,14 @@ impl Lease {
             .is_some_and(|p| p.layout == Layout::Native && p.target(*space) == self.target)
         {
             return Ok(None);
+        }
+        if state.placement != self.placement {
+            return Ok(None);
+        }
+        match (adoption::binding(tx, space)?, &self.import) {
+            (None, None) => {}
+            (Some(b), Some(source)) if b.matches(space, source) => {}
+            _ => return Ok(None),
         }
         match state.writer {
             Some(id)

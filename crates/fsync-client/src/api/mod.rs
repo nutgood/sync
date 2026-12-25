@@ -626,12 +626,22 @@ impl Api {
             .await
     }
 
+    pub(crate) async fn review_native(&self, id: SpaceId) -> Result<crate::ImportPlan, Error> {
+        self.json_resp(Req::new(
+            Method::Get,
+            format!("/v1/spaces/{id}/storage/import"),
+        ))
+        .await
+    }
+
     pub(crate) async fn publisher_offer(
         &self,
         id: SpaceId,
+        import: bool,
     ) -> Result<fsync_proto::native::PublisherOffer, Error> {
+        let suffix = if import { "/import" } else { "" };
         self.json_resp(
-            Req::new(Method::Post, format!("/v1/spaces/{id}/storage"))
+            Req::new(Method::Post, format!("/v1/spaces/{id}/storage{suffix}"))
                 .idem(crate::retry::idempotency_key()?),
         )
         .await
@@ -642,10 +652,15 @@ impl Api {
         id: SpaceId,
         writer: AccountId,
         placement: u64,
+        import: Option<crate::ImportPlan>,
     ) -> Result<fsync_proto::native::StorageStatus, Error> {
         self.json_resp(
             Req::new(Method::Put, format!("/v1/spaces/{id}/storage"))
-                .json(&fsync_proto::native::Activate { writer, placement })?
+                .json(&fsync_proto::native::Activate {
+                    writer,
+                    placement,
+                    import,
+                })?
                 .idem(crate::retry::idempotency_key()?),
         )
         .await

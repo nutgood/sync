@@ -94,7 +94,7 @@ impl Stamp {
     }
 }
 
-fn root(path: &Path) -> Result<File> {
+pub(super) fn root(path: &Path) -> Result<File> {
     Ok(fs::openat2(
         fs::CWD,
         path,

@@ -35,7 +35,7 @@ pub mod live;
 mod log;
 pub mod machine;
 mod native;
-pub use fsync_proto::native::{Layout, Publication, StorageStatus};
+pub use fsync_proto::native::{ImportPlan, Layout, Publication, StorageStatus};
 mod membership;
 mod meta;
 pub mod metadata;
