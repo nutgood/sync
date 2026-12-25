@@ -23,8 +23,8 @@ struct SettingsView: View {
                             } else { Text("\(fileSize(used)) used") }
                         }.font(.subheadline)
                     }
-                    NavigationLink("Devices", systemImage: "iphone.and.arrow.forward") { DevicesView() }
-                    NavigationLink("Trash", systemImage: "trash") { TrashView() }
+                    NavigationLink { DevicesView() } label: { Label("Devices", systemImage: "iphone.and.arrow.forward") }
+                    NavigationLink { TrashView() } label: { Label("Trash", systemImage: "trash") }
                 }
                 if let mode = status.storage?.confidentiality {
                     Section("My Drive") {

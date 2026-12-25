@@ -28,6 +28,13 @@ xcodebuild -project iOS/Drive.xcodeproj -scheme Drive -configuration "$config" \
 app="$derived/Build/Products/$config-$sdk/Drive.app"
 test -x "$app/Drive"
 xcrun vtool -show-build "$app/Drive"
+if [[ $config == Release ]]; then
+    xcrun strip -S -x "$app/Drive"
+    if LC_ALL=C grep -aFq "$HOME/" "$app/Drive"; then
+        echo "Unexpected build path in Drive" >&2
+        exit 1
+    fi
+fi
 if [[ "$sdk" == iphonesimulator ]]; then
     codesign --force --sign - --timestamp=none "$app"
     codesign --verify --strict "$app"

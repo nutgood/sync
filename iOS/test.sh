@@ -11,7 +11,13 @@ case "${1:-both}" in
     duo|iphone) phones=("$1") ;;
     *) echo "Usage: $0 [both|iphone|duo]" >&2; exit 1 ;;
 esac
-DRIVE_IOS_TEST=1 ./iOS/build.sh simulator
+(
+    if [[ -n ${DRIVE_IOS_RUSTUP_HOME:-} ]]; then
+        export RUSTUP_HOME="$DRIVE_IOS_RUSTUP_HOME"
+        export RUSTUP_TOOLCHAIN="${DRIVE_IOS_RUSTUP_TOOLCHAIN:?}"
+    fi
+    DRIVE_IOS_TEST=1 ./iOS/build.sh simulator
+)
 export DRIVE_IOS_APP="$PWD/iOS/build/Build/Products/Debug-iphonesimulator/Drive.app"
 cargo build --locked -j "$JOBS" -p drive
 export DRIVE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/drive"

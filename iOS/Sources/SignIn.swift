@@ -204,7 +204,9 @@ struct SignIn: View {
     private func authorize() async {
         guard let start = await drive.run("beginOidc")?.url, let url = URL(string: start) else { return }
         do {
-            let result = try await browser.authenticate(using: url, callback: .customScheme("org.fsync.drive.ios"))
+            let result = try await browser.authenticate(
+                using: url, callback: .customScheme("org.fsync.drive.ios"), additionalHeaderFields: [:]
+            )
             await drive.run("finishOidc", ["callback": result.absoluteString])
         } catch let auth as ASWebAuthenticationSessionError where auth.code == .canceledLogin {
             return
