@@ -34,6 +34,7 @@ jobs:
       - name: Test storage and transaction boundaries
         run: |
           python3 scripts/test-plan-capacity.py
+          cargo test --locked -p fsync-client --lib
           cargo test --locked -p fsync-server --lib --test store_sqlite --test http_filesystem \
             --test storage_http --test storage_hardening --test garbage_collection \
             --test storage_workers --test storage_e2e --test storage_shared
@@ -125,6 +126,7 @@ jobs:
             export DRIVE_BROWSER_PATH
           fi
           ./drive.sh test-compose tests/compose-postgres.smoke.ts tests/compose-cluster.smoke.ts
+          deploy/images/test-upgrade.sh
       - name: Save tested images
         if: github.event_name != 'pull_request'
         run: deploy/images/export.sh ${{ matrix.arch }} dist

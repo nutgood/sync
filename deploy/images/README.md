@@ -65,7 +65,7 @@ Verify downloads on a connected machine before transferring them to an offline n
 
 ## Reproduce the build
 
-The publication job waits for native image tests on both architectures, the Compose and Helm render checks, the storage tests and the [PostgreSQL file recovery drills](../../docs/scale.md#check-file-safety-when-replication-stalls).
+Publication waits for native image tests on both architectures, Compose and Helm checks, client and storage tests, [PostgreSQL recovery drills](../../docs/scale.md#check-file-safety-when-replication-stalls) and FoundationDB conformance, failure and restore tests. On amd64 it also verifies browser recovery against the combined image.
 
 Run from the repository root with Bash, Docker Buildx, curl and gzip. No registry credentials are required to build locally.
 
@@ -73,6 +73,23 @@ Run from the repository root with Bash, Docker Buildx, curl and gzip. No registr
 REVISION=$(git rev-parse HEAD) docker buildx bake -f deploy/images/docker-bake.hcl --load
 deploy/images/check.sh
 deploy/images/export.sh "$(docker image inspect --format '{{.Architecture}}' sync-ci/sync:local)" dist
+```
+
+To repeat the browser checks on a Linux amd64 host with Node 24 and Docker
+Buildx, use the
+following commands after building the images. The test extracts the previous
+Drive static files by image digest. For an offline run, set
+`DRIVE_TEST_ROLLBACK_WEB` to an absolute path containing the verified
+9f555ee Drive assets. The test also exports the local `proof-binary`
+target to exercise retention after 91 simulated days. It checks the
+server revision before and after retrying an unconfirmed upload in both
+browser versions. The temporary host runs only during tests. The rollback
+test uses a space on tree engine 1.
+After an owner enables tree engine 2, every client needs to support it.
+
+```sh
+(cd drive && npm ci && ./node_modules/.bin/playwright install chromium)
+deploy/images/test-upgrade.sh
 ```
 
 When publishing a fork, the workflow uses its own repository owner and the job's short-lived token. Check [package visibility and access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) for each package. A public repository may still have private packages. Use read-only registry credentials for restricted packages. Keep credentials out of chart values, source and image layers.

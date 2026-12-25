@@ -91,6 +91,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       -p drive --bin drive --features foundationdb -- -C strip=symbols \
     && cp target/release/drive /src/drive-bin
 
+# Test-only host with an isolated clock and temporary data. Export it
+# separately so neither the binary nor the controls enter runtime images.
+FROM combined-build AS proof-build
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    host=$(DRIVE_EMBED_WEB=/src/drive/dist ./drive.sh proof-host) \
+    && cp "$host" /src/drive-proof
+
+FROM scratch AS proof-binary
+COPY --from=proof-build --chmod=0755 /src/drive-proof /drive-proof
+
 # The API image has only the operator UI. No browser SDK, WASM or Drive assets.
 FROM native AS api-build
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \

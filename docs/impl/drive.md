@@ -8,7 +8,8 @@ data. Use a host you trust to serve the code that handles your keys.
 
 ## Upgrading an encrypted space
 
-Update Sync, Drive, SDK clients and service accounts together. Close old
+Update every Sync replica before serving the new Drive build. Update SDK
+clients and service accounts before enabling new features. Close old
 tabs after pending changes finish. The first permanent deletion or
 publication of a new file preview by the owner enables tree engine 2 for
 that space. The SDK also exposes `Space::enable_tree_v2()` to the owner.
@@ -16,6 +17,16 @@ This signed change is one-way. It preserves other engine requirements.
 Version 1 clients cannot continue syncing the upgraded space. Update them
 in place and keep their local storage until pending work is recovered.
 Reading a file without publishing a preview leaves the policy alone.
+
+If an old tab still has an upload in progress, keep its browser profile
+and reload at the same address. Choose **Review changes** or open
+**Sync details**. A draft whose
+destination was permanently removed stays available for export while
+unrelated files sync. If the device was away long enough for the original
+log entry to expire, it can sometimes verify the exact change from the
+remaining history. When it cannot, compare the local export with the
+current version before applying it again. **Retry sync** leaves these
+recovery copies alone.
 
 For a file whose preview predates the upgrade, Drive also checks the
 previous encrypted preview stream. It requires the same file version and
@@ -135,7 +146,12 @@ Cached, pending and pinned Sync objects already contain authenticated ciphertext
 
 Drive commits groups of pending containers in strict IndexedDB transactions. Only durable groups can enter an early upload. A storage failure leaves the file unpublished. The download cache writes verified data and the corresponding size records in the same transaction. Drive can still save the file if that optional cache runs out of room.
 
-Drive opens older, locally wrapped objects without a database rewrite. Use a rollback build that can read both formats, such as `8aeb4e6`. This matters even when the server has no database migration. An older browser build may be unable to open pending files. Finish syncing or export any unsent work before reverting further. Keep the compatible build and the browser profile available for recovery.
+Drive opens older, locally wrapped objects without a database rewrite.
+A rollback build must support both local formats and the space's current
+tree engine. The pre-upgrade build `9f555ee` can read both local formats
+but only supports tree engine 1. Once a space uses engine 2, roll forward
+or use a compatible engine 2 build. Keep the browser profile and export
+unsent work before any rollback.
 
 The worker keeps the short-lived login token in memory. A signed device challenge can renew an unlocked session during the host's 30-day device proof window. A fresh sign-in challenge prompts for a local account password or opens a provider sign-in window. Signing out stops the worker and leaves the encrypted local replica on that browser. Web Locks permit a single writer per account and browser profile.
 
@@ -283,6 +299,18 @@ Drive enables the [compact page extension](drive-storage.md). The generic Sync c
 ## Verification beyond the browser
 
 Run `./drive.sh proof-web` for the [browser recovery test](../../drive/tests/checkpoint.proof.ts). A [test-only host](../../crates/drive/src/browser_proof.rs) uses the same HTTP router as the normal server. Playwright sends commands over the child process's stdin. The host checks the signed checkpoint against the head, advances an isolated clock by 91 days and calls the normal maintenance workers. It checks both the first retained sequence and the physical absence of log records. A fresh browser then recovers, compares a 1 MiB file with its original bytes and makes a new edit. After reopening, the profile must show the retained checkpoint and the next revision.
+
+The second test closes a tab before its upload reaches the server, then
+delivers the saved request once. Another device verifies the file, adds
+an unrelated write and signs a snapshot. After the same 91-day cleanup,
+the returning browser can export its draft but cannot prove which revision
+accepted it. **Retry sync** must leave the server revision unchanged.
+Set `DRIVE_TEST_ROLLBACK_WEB` to the absolute path of the verified
+`9f555ee` web assets to repeat the retry and export with that older
+client. The test checks that an unrelated upload advances the revision
+exactly once and that reopening the new build still returns the original
+bytes. The [image checks](../../deploy/images/test-upgrade.sh) exercise
+this variant automatically.
 
 Run these commands from the repository root with the
 [build prerequisites](../../drive/INSTALL.md#host-prerequisites-and-commands).

@@ -152,13 +152,19 @@ case "${1:-}" in
         exec cargo test --locked -p fsync-e2e --test e2e -- \
             drive_checkpoint_proof returning_device_released_checkpoint --nocapture --test-threads=1
         ;;
-    proof-web)
-        [[ $# == 1 ]] || die 'Usage: drive.sh proof-web'
+    proof-web|proof-host)
+        [[ $# == 1 ]] || die "Usage: drive.sh $1"
         check_rust
-        build_web
+        features=()
+        if [[ $1 == proof-web ]]; then
+            build_web
+        else
+            # CI reuses the native driver's cached build and embedded app.
+            features=(--features foundationdb)
+        fi
         # Run a private test process with a controllable clock. Cargo reports
         # the actual path even when the target directory has moved.
-        host=$(cargo test --locked --release --no-run -p drive --message-format=json | node -e '
+        host=$(cargo test --locked --release --no-run -p drive "${features[@]}" --message-format=json | node -e '
             const lines = require("node:readline").createInterface({input:process.stdin, crlfDelay:Infinity});
             lines.on("line", line => {
                 const msg = JSON.parse(line);
@@ -168,6 +174,7 @@ case "${1:-}" in
             });
         ')
         [[ -x "$host" ]] || die 'Missing Drive test executable.'
+        if [[ $1 == proof-host ]]; then printf '%s\n' "$host"; exit 0; fi
         export DRIVE_PROOF_HOST="$host"
         cd drive
         ensure_browser

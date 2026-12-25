@@ -4,6 +4,7 @@ use super::*;
 use fsync_server::{
     DAY, Dir, KeyRange, MetaStore, OffsetClock, StoreError, run_read, store::tables,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -53,9 +54,26 @@ async fn checkpoint_host() {
         .await
         .unwrap()
         .unwrap();
-    // Playwright launches the test executable from drive/.
-    let web = assets(Some(std::path::Path::new("dist")), &[], Site::Combined).unwrap();
-    let app = drive_router(&server, id, web, Sites::load(&cli, &origin).unwrap());
+    // The image pipeline embeds the same assets as the combined image.
+    // Local proof-web runs from drive/ with the freshly built dist.
+    let web_dir = EMBEDDED.is_empty().then_some(std::path::Path::new("dist"));
+    let web = assets(web_dir, EMBEDDED, Site::Combined).unwrap();
+    // Browser automation cannot see every fetch from a SharedWorker.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let app = drive_router(&server, id, web, Sites::load(&cli, &origin).unwrap()).layer(
+        middleware::from_fn(move |req: axum::extract::Request, next: middleware::Next| {
+            let count = count.clone();
+            async move {
+                if req.method() == axum::http::Method::GET
+                    && req.uri().path().ends_with("/checkpoints")
+                {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                next.run(req).await
+            }
+        }),
+    );
     let (stop, end) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.serve_router(app, listener, async {
         let _ = end.await;
@@ -67,10 +85,25 @@ async fn checkpoint_host() {
         assert!(seq > 0 && oldest == 1 && !empty);
         clock.advance(Duration::from_millis(91 * DAY as u64));
         workers.run_all_once().await.unwrap();
-        assert_eq!(position(meta).await, (seq, seq + 1, true));
+        assert_eq!(position(meta.clone()).await, (seq, seq + 1, true));
+        reads.store(0, Ordering::Relaxed);
         println!("PROOF_TRUNCATED {seq}");
         // EOF also shuts down the host if the browser runner goes away.
-        let _ = input.next_line().await;
+        while let Some(cmd) = input.next_line().await.unwrap() {
+            if cmd == "reads" {
+                println!("PROOF_READS {}", reads.load(Ordering::Relaxed));
+                continue;
+            }
+            assert_eq!(cmd, "revision");
+            let revision = run_read(meta.clone(), |tx| {
+                let heads = tables::space_head::T.scan(tx, KeyRange::all(), 2, Dir::Asc)?;
+                assert_eq!(heads.len(), 1);
+                Ok::<_, StoreError>(heads[0].1.seq)
+            })
+            .await
+            .unwrap();
+            println!("PROOF_REVISION {revision}");
+        }
     }
     let _ = stop.send(());
     task.await.unwrap().unwrap();
