@@ -174,6 +174,25 @@ async fn create(h: &H, a: &Acct, s: &Sess, others: &[(&Acct, Role)]) -> Sp {
     sp
 }
 
+/// The account notification can reach a replica after the HTTP response,
+/// even after a new subscription's ACK. Register first and check that
+/// notification explicitly before expecting space events on this socket.
+async fn create_with_owner_socket(writer: &H, reader: &H, a: &Acct, s: &Sess) -> (Sp, Ws) {
+    let mut socket = Ws::login(reader, s).await;
+    // WELCOME is queued before the connection joins the account bus.
+    socket.send(3, Frame::Ping).await;
+    let pong = socket.recv().await;
+    assert_eq!((pong.id, pong.frame.type_str()), (3, "PONG"));
+    let sp = create(writer, a, s, &[]).await;
+    let frame = socket.recv().await.frame;
+    let Frame::Notify(note) = frame else {
+        panic!("expected space notification, got {}", frame.type_str())
+    };
+    assert_eq!(note.kind, "space_added");
+    assert_eq!(note.r#ref, sp.hex());
+    (sp, socket)
+}
+
 async fn commit(h: &H, s: &Sess, sp: &mut Sp, a: &Acct, node: u8) -> Vec<u8> {
     let b = sp.batch(a, vec![tree_op(node, sp.cur_epoch())]);
     h.scbor(s, &format!("/v1/spaces/{}/log", sp.hex()), b.clone())
@@ -928,7 +947,6 @@ async fn resume_spaces(writer: &H, reader: &H, n: usize) {
     use fsync_server::store::tables::position;
     use storage_util::{NS, r, seed_space};
     let (a, s) = person(writer, "subscriber@example.org").await;
-    let mut sp = create(writer, &a, &s, &[]).await;
     let mut spaces = Vec::with_capacity(n);
     for _ in 1..n {
         spaces.push(SubscribeSpace {
@@ -937,7 +955,7 @@ async fn resume_spaces(writer: &H, reader: &H, n: usize) {
             keyring_n: 1,
         });
     }
-    let mut ws = Ws::login(reader, &s).await;
+    let (mut sp, mut ws) = create_with_owner_socket(writer, reader, &a, &s).await;
     spaces.push(SubscribeSpace {
         space_id: SpaceId(sp.id),
         seq: 1,
@@ -1007,15 +1025,7 @@ async fn live_cluster_realtime_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
     let (a, s) = person(&writer, "owner@example.org").await;
     let (b, bs) = person(&writer, "editor@example.org").await;
-    // Register before creation. The outbox can deliver the owner's
-    // independent notification on either side of the HTTP response.
-    let mut wa = Ws::login(&writer, &s).await;
-    let mut sp = create(&writer, &a, &s, &[]).await;
-    let Frame::Notify(note) = wa.recv().await.frame else {
-        panic!("missing local space notification")
-    };
-    assert_eq!(note.kind, "space_added");
-    assert_eq!(note.r#ref, sp.hex());
+    let (mut sp, mut wa) = create_with_owner_socket(&writer, &writer, &a, &s).await;
     let mut wb = Ws::login(&reader, &bs).await;
     let add = sp.add_member(record(&b, Role::Writer, false), &a, None);
     writer
@@ -1165,13 +1175,14 @@ async fn membership_refresh_queues_without_losing_subscribers() {
     let (writer, reader) = H::cluster_pair().await;
     let (a, s) = person(&writer, "owner@example.org").await;
     let (b, _) = person(&writer, "new-member@example.org").await;
-    let mut space = create(&writer, &a, &s, &[]).await;
-    let mut sockets = Vec::new();
-    for _ in 0..96 {
-        let mut socket = Ws::login(&reader, &s).await;
+    let (mut space, owner) = create_with_owner_socket(&writer, &reader, &a, &s).await;
+    let mut sockets = vec![owner];
+    for _ in 1..96 {
+        sockets.push(Ws::login(&reader, &s).await);
+    }
+    for socket in &mut sockets {
         let ack = socket.subscribe(1, &space, 0, space.len() - 1).await;
         assert!(is_ack(&ack, 1));
-        sockets.push(socket);
     }
     let db = &reader.srv.server().state().meta;
     let reads = db.slots(Work::Read).unwrap();
@@ -1183,7 +1194,7 @@ async fn membership_refresh_queues_without_losing_subscribers() {
         .scbor(
             &s,
             "/v1/keyring",
-            keyring_append(vec![add], vec![], vec![], None),
+            keyring_append(vec![add.clone()], vec![], vec![], None),
         )
         .await
         .ok();
@@ -1192,8 +1203,14 @@ async fn membership_refresh_queues_without_losing_subscribers() {
         assert!(db.slots(lane).unwrap().try_acquire_owned().is_ok());
     }
     drop(busy);
-    for socket in &mut sockets {
-        assert!(matches!(socket.recv().await.frame, Frame::Keyring(_)));
+    for (index, socket) in sockets.iter_mut().enumerate() {
+        let frame = socket.recv().await.frame;
+        let Frame::Keyring(k) = frame else {
+            panic!("socket {index}: expected KEYRING, got {}", frame.type_str())
+        };
+        assert_eq!(k.space_id, SpaceId(space.id));
+        assert_eq!(k.entries.len(), 1);
+        assert_eq!(k.entries[0].to_cbor(), add);
     }
     let batch = space.batch(&a, vec![tree_op(1, space.cur_epoch())]);
     writer
@@ -1204,9 +1221,10 @@ async fn membership_refresh_queues_without_losing_subscribers() {
         )
         .await
         .ok();
-    for socket in &mut sockets {
-        let Frame::Batches(got) = socket.recv().await.frame else {
-            panic!("subscription lost")
+    for (index, socket) in sockets.iter_mut().enumerate() {
+        let frame = socket.recv().await.frame;
+        let Frame::Batches(got) = frame else {
+            panic!("socket {index}: expected BATCHES, got {}", frame.type_str())
         };
         assert_eq!(got.records[0].batch.to_cbor(), batch);
     }
