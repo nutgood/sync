@@ -121,3 +121,27 @@ tests:
         exp_alerts:
           - exp_labels: { job: sync, instance: api-a, severity: warning }
             exp_annotations: { summary: Over 20% of FoundationDB write attempts on api-a encounter conflicts }
+  - name: Mean object upload time weights each group equally across API servers
+    interval: 1m
+    input_series:
+      - series: 'fsync_object_upload_groups_total{job="sync",instance="api-a"}'
+        values: '0+60x5 300x5'
+      - series: 'fsync_object_upload_groups_total{job="sync",instance="api-b"}'
+        values: '0+180x5 900x5'
+      - series: 'fsync_object_upload_seconds_total{job="sync",instance="api-a",step="put"}'
+        values: '0+15x5 75x5'
+      - series: 'fsync_object_upload_seconds_total{job="sync",instance="api-b",step="put"}'
+        values: '0+105x5 525x5'
+      - series: 'fsync_object_upload_seconds_total{job="sync",instance="api-a",step="wait"}'
+        values: '0+30x5 150x5'
+    promql_expr_test:
+      - expr: &group_time 'sum by (step) (rate(fsync_object_upload_seconds_total{job="sync"}[5m])) / ignoring(step) group_left() (sum(rate(fsync_object_upload_groups_total{job="sync"}[5m])) > 0)'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{step="put"}'
+            value: 0.5
+          - labels: '{step="wait"}'
+            value: 0.125
+      - expr: *group_time
+        eval_time: 10m
+        exp_samples: []
