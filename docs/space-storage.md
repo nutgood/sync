@@ -401,6 +401,36 @@ that the old client refuses to read or write an unsupported space even
 when it holds the same membership key. It requires that commit in local
 history. Test credentials and storage are temporary.
 
+### Desktop and external writer demo
+
+With the same prerequisites, run `python3 scripts/demo-space-storage.py`
+on macOS or Linux. On a Mac, the following variant runs the signed helper
+from the app bundle. It does not register a Finder location, use the login
+Keychain or need a production account.
+
+```sh
+./macOS/build.sh
+python3 scripts/demo-space-storage.py \
+  --desktop macOS/build/Drive.app/Contents/Helpers/drive-desktop
+```
+
+The script builds Drive, starts a fresh RustFS container on loopback and
+creates a disposable user. Only the test harness and the server receive
+bucket credentials. The desktop signs in through Drive, recovers its
+keys and opens a protected document. The test lists the vault's S3 keys,
+checks the stored bytes for the sample name and text, and independently
+verifies and opens the protected representation.
+
+The test kills the API, edits `Reports/April.txt` in the offline folder and
+quits the desktop with the edit still queued. A second writer changes that
+key directly in S3. The API restarts and imports the change before the
+desktop reconnects. The desktop downloads both competing versions from
+history, compares their bytes and restores its own edit. The test reads
+back the ordinary key, the offline copy and the SDK result, then repeats
+the entire conflict and recovery cycle. A passing run prints both passes
+and exits successfully. The container, network and temporary files are
+removed on exit.
+
 ### Conformance results
 
 [Recorded cases](impl/benchmarks/storage-conformance.csv) cover both

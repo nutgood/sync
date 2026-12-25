@@ -30,6 +30,60 @@ fn native_mac_finder() {
     });
 }
 
+#[path = "native_storage.rs"]
+mod storage;
+
+fn isolated(binary: &str) -> Command {
+    let mut command = Command::new(env::var_os(binary).expect("test executable"));
+    // Never inherit a developer or deployment identity provider, public
+    // endpoint, admin secret, storage path, or external database.
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(|s| {
+            s.starts_with("DRIVE_") || s.starts_with("FSYNC_") || s.starts_with("AWS_")
+        }) {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+async fn signup(
+    base: &Path,
+    api: &str,
+    invite: &str,
+) -> (fsync_client::Sync, &'static str, String, String) {
+    let site = Site::discover(api, None).await.unwrap();
+    assert_eq!(site.api, api);
+    let user = "studio";
+    let password = hex::encode(random::<20>().unwrap());
+    let salt = serde_json::to_vec(&["drive-v1", "login", &site.salt, user, ""]).unwrap();
+    let grant: Grant = request(
+        api,
+        "login",
+        Some(json!({
+            "username": user, "credential": *derive(&password, &salt), "invite":invite
+        })),
+    )
+    .await
+    .unwrap();
+    let identity = client::Credentials::default();
+    identity.set(grant.token, grant.lifetime);
+    let owner = client::open(
+        &base.join("Owner"),
+        api,
+        "First device",
+        &random().unwrap(),
+        identity,
+        client::Network::default(),
+    )
+    .await
+    .unwrap();
+    owner.sign_up().await.unwrap();
+    let key = owner.master_key_ceremony().unwrap();
+    fsync_e2e::env::confirm_ceremony(&owner).await;
+    (owner, user, password, key.text.clone())
+}
+
 async fn run(finder: bool) {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
@@ -40,17 +94,7 @@ async fn run(finder: bool) {
         r#"<meta name="sync-api" content="">"#,
     )
     .unwrap();
-    let mut command = Command::new(env::var_os("DRIVE_BIN").expect("DRIVE_BIN"));
-    // Never inherit a developer or deployment identity provider, public
-    // endpoint, admin secret, storage path, or external database.
-    for (key, _) in env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|s| s.starts_with("DRIVE_") || s.starts_with("FSYNC_"))
-        {
-            command.env_remove(key);
-        }
-    }
+    let mut command = isolated("DRIVE_BIN");
     let mut server = command
         .arg("--data")
         .arg(base.join("server"))
@@ -70,35 +114,7 @@ async fn run(finder: bool) {
             break (address.to_owned(), code.to_owned());
         }
     };
-    let site = Site::discover(&api, None).await.unwrap();
-    assert_eq!(site.api, api);
-    let user = "studio";
-    let password = hex::encode(random::<20>().unwrap());
-    let salt = serde_json::to_vec(&["drive-v1", "login", &site.salt, user, ""]).unwrap();
-    let grant: Grant = request(
-        &api,
-        "login",
-        Some(json!({
-            "username": user, "credential": *derive(&password, &salt), "invite":invite
-        })),
-    )
-    .await
-    .unwrap();
-    let identity = client::Credentials::default();
-    identity.set(grant.token, grant.lifetime);
-    let owner = client::open(
-        &base.join("Owner"),
-        &api,
-        "First device",
-        &random().unwrap(),
-        identity,
-        client::Network::default(),
-    )
-    .await
-    .unwrap();
-    owner.sign_up().await.unwrap();
-    let key = owner.master_key_ceremony().unwrap();
-    fsync_e2e::env::confirm_ceremony(&owner).await;
+    let (owner, user, password, key) = signup(&base, &api, &invite).await;
     let home = owner.space(client::HOME).await.unwrap();
     for name in ["/Design", "/Archive", "/Trip photos"] {
         home.mkdir(name).await.unwrap();
@@ -193,7 +209,7 @@ async fn run(finder: bool) {
     fs::write(
         &fixture,
         serde_json::to_vec(&json!({
-            "drive": api, "user": user, "password": password, "recovery": key.text,
+            "drive": api, "user": user, "password": password, "recovery": key,
         }))
         .unwrap(),
     )

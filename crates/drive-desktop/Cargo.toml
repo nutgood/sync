@@ -32,3 +32,7 @@ unicode-normalization = "0.1"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
 fsync-e2e = { path = "../fsync-e2e" }
 tempfile.workspace = true
+fsync-server = { workspace = true, features = ["testing"] }
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
+toml.workspace = true
+futures.workspace = true
