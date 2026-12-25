@@ -35,7 +35,7 @@ concurrency:
 jobs:
   mac:
     name: Build and test Drive.app
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
