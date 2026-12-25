@@ -25,6 +25,32 @@ pub(crate) struct Receipts {
     pub events: Vec<Event>,
 }
 
+/// The verifier matched our signed batch at this device position. An
+/// orphan pointer must not prevent the rest of the log from advancing,
+/// or accidentally confirm a different write in a restored profile.
+pub(crate) async fn matching_intent(
+    inner: &Inner,
+    b: &mut WriteBatch,
+    s: &SpaceId,
+    device_seq: u64,
+    id: u64,
+) -> Result<Option<Intent>, Error> {
+    let row = inner
+        .db
+        .get_rec::<Intent>(table::OUTBOX, &outbox_key(s, id))
+        .await?;
+    if let Some(intent) = row
+        && intent
+            .signed
+            .as_ref()
+            .is_some_and(|sent| sent.device_seq == device_seq)
+    {
+        return Ok(Some(intent));
+    }
+    b.delete(table::OWN_BATCH, own_batch_key(s, device_seq));
+    Ok(None)
+}
+
 pub(crate) fn record_version(b: &mut WriteBatch, s: &SpaceId, seq: u64, op: &DecodedOp) {
     if let Some(v) = &op.version {
         b.put(

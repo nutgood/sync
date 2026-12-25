@@ -258,9 +258,9 @@ fn needs_validation(intent: &Intent) -> bool {
         })
 }
 
-/// A soft delete or a move to another space may still be resolved. Only
-/// skip the write when the verified tree proves a permanent deletion, or
-/// when a missing parent was itself a local create parked for that reason.
+/// A soft delete or a move to another space leaves a record and may
+/// still be resolved. When there is no record, the creator is missing
+/// even if its local recovery row has already been discarded.
 async fn unreachable(
     inner: &Inner,
     space: &SpaceId,
@@ -290,23 +290,22 @@ async fn unreachable(
                 return Ok(DESTINATION_DISCARDED);
             }
         }
-    } else if let Some(parent) = intents(inner, space).await?.iter().find(|row| {
+        return Ok(DESTINATION_UNREACHABLE);
+    }
+    let discarded = intents(inner, space).await?.iter().any(|row| {
         row.id < intent
+            && row.blocked.as_deref() == Some(DESTINATION_DISCARDED)
             && recovery_only(row)
             && row.ops.iter().any(|op| {
                 matches!(crate::tree::plain_input(op),
                     Some(Input::Tree(TreeOp::Create { node: created, .. })) if created == node)
             })
-    }) {
-        return Ok(
-            if parent.blocked.as_deref() == Some(DESTINATION_DISCARDED) {
-                DESTINATION_DISCARDED
-            } else {
-                DEPENDENCY_UNAVAILABLE
-            },
-        );
-    }
-    Ok(DESTINATION_UNREACHABLE)
+    });
+    Ok(if discarded {
+        DESTINATION_DISCARDED
+    } else {
+        DEPENDENCY_UNAVAILABLE
+    })
 }
 
 /// Replay just this intent. Later queued restores must not make an earlier write look safe.

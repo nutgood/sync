@@ -437,6 +437,7 @@ struct Extension {
 
 struct OwnWrite {
     id: u64,
+    device_seq: u64,
     seq: u64,
     ops: Vec<crate::log::apply::DecodedOp>,
 }
@@ -499,14 +500,14 @@ impl OwnWrite {
         b: &mut WriteBatch,
         receipts: &mut Receipts,
     ) -> Result<(), Error> {
-        let intent = inner
-            .db
-            .get_rec::<Intent>(table::OUTBOX, &outbox_key(&s, self.id))
-            .await?
-            .ok_or_else(|| Error::Protocol("missing outbox entry for verified batch".into()))?;
         for op in &self.ops {
             crate::log::receipts::record_version(b, &s, self.seq, op);
         }
+        let Some(intent) =
+            crate::log::receipts::matching_intent(inner, b, &s, self.device_seq, self.id).await?
+        else {
+            return Ok(());
+        };
         if self.visible(tree, &intent).await? {
             receipts.confirm(inner, b, s, &intent, self.seq).await?;
         } else {
@@ -579,6 +580,7 @@ async fn skipped_prefix(
             let ops = decode_extension(inner, &s, view, &record)?;
             extension.own = Some(OwnWrite {
                 id: intent.id,
+                device_seq: record.batch.device_seq,
                 seq,
                 ops,
             });
@@ -628,7 +630,12 @@ async fn verify_replacement_head(
                 Outcome::Verified(record) => {
                     let ops = decode_extension(inner, &s, view, &record)?;
                     if let Some(id) = record.own_intent {
-                        own = Some(OwnWrite { id, seq, ops });
+                        own = Some(OwnWrite {
+                            id,
+                            device_seq: record.batch.device_seq,
+                            seq,
+                            ops,
+                        });
                     }
                     ctx.advance(&record);
                 }

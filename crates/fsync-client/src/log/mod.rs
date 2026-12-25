@@ -18,7 +18,7 @@ use crate::host::WriteBatch;
 use crate::inner::{Inner, SpaceCell, SpaceState, SpaceStatus};
 use crate::keyring::keys::Deriver;
 use crate::log::verify::{GroupCtx, Outcome, Stop, VerifiedRecord, verify_record};
-use crate::store::{Intent, SpaceRecord, dev_seq_key, outbox_key, put_rec, seq_key, table};
+use crate::store::{Intent, SpaceRecord, dev_seq_key, put_rec, seq_key, table};
 
 /// What [`apply_records`] achieved.
 #[derive(Debug, PartialEq, Eq)]
@@ -240,7 +240,9 @@ async fn commit_group(
             .before_batch(inner, cell, &mut tree.state, v.seq, epoch)
             .await?;
         let own_intent: Option<Intent> = match v.own_intent {
-            Some(id) => inner.db.get_rec(table::OUTBOX, &outbox_key(&s, id)).await?,
+            Some(id) => {
+                receipts::matching_intent(inner, &mut b, &s, v.batch.device_seq, id).await?
+            }
             None => None,
         };
         let mut conflict = false;

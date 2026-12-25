@@ -138,9 +138,14 @@ pub(crate) async fn reconcile(
             let ops = decode_extension(inner, &s, &view, &record)?;
             crate::log::ensure_tree(inner, cell, &mut st).await?;
             let tree = st.tree.as_ref().ok_or(Error::KeyUnavailable)?;
-            OwnWrite { id, seq, ops }
-                .settle(inner, s, tree, &mut b, &mut receipts)
-                .await?;
+            OwnWrite {
+                id,
+                device_seq: sent.device_seq,
+                seq,
+                ops,
+            }
+            .settle(inner, s, tree, &mut b, &mut receipts)
+            .await?;
         }
     }
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
