@@ -3,6 +3,7 @@
 
 pub(crate) mod apply;
 pub(crate) mod build;
+pub(crate) mod receipts;
 pub(crate) mod verify;
 
 use fsync_proto::codec::Encode;
@@ -17,10 +18,7 @@ use crate::host::WriteBatch;
 use crate::inner::{Inner, SpaceCell, SpaceState, SpaceStatus};
 use crate::keyring::keys::Deriver;
 use crate::log::verify::{GroupCtx, Outcome, Stop, VerifiedRecord, verify_record};
-use crate::store::{
-    Intent, SpaceRecord, dev_seq_key, outbox_key, own_batch_key, pending_obj_key, put_rec, seq_key,
-    table, version_idx_key, version_idx_value, version_key,
-};
+use crate::store::{Intent, SpaceRecord, dev_seq_key, outbox_key, put_rec, seq_key, table};
 
 /// What [`apply_records`] achieved.
 #[derive(Debug, PartialEq, Eq)]
@@ -226,10 +224,7 @@ async fn commit_group(
 ) -> Result<(), Error> {
     let s: SpaceId = cell.id;
     let mut b = WriteBatch::default();
-    let mut events = Vec::new();
-    let mut committed = Vec::new();
-    // C-10.2 step 4: `Pending` blobs of committed jobs become `Cache` blobs after the commit.
-    let mut moved_blobs = Vec::new();
+    let mut receipts = receipts::Receipts::default();
     let mut vnodes = std::collections::BTreeSet::new();
     // Take the in-memory tree until the commit succeeds. A page, document
     // or KV failure must not leave a partially applied group in memory.
@@ -268,7 +263,7 @@ async fn commit_group(
                 )
                 .await?;
             if let Some(event) = event {
-                events.push(event);
+                receipts.events.push(event);
             }
             // The server acknowledges a signed batch, not its effect. A
             // concurrent promotion can hide a valid update in the old tree.
@@ -288,20 +283,9 @@ async fn commit_group(
             {
                 conflict = true;
             }
-            if let Some(vr) = &op.version {
-                b.put(
-                    table::VERSION,
-                    version_key(&s, &vr.node_id, v.seq, op.index),
-                    vr.to_cbor(),
-                );
-                b.put(
-                    table::VERSION_IDX,
-                    version_idx_key(&s, &vr.version_id),
-                    version_idx_value(&vr.node_id, v.seq, op.index),
-                );
-            }
+            receipts::record_version(&mut b, &s, v.seq, op);
             if let Some(e) = &op.event {
-                events.push(e.clone());
+                receipts.events.push(e.clone());
             }
         }
         b.put(table::LOG_HEAD, seq_key(&s, v.seq), v.head.0.to_vec());
@@ -313,57 +297,12 @@ async fn commit_group(
         for k in &v.anchors_done {
             b.delete(table::ANCHOR_CHECK, k.clone());
         }
-        if let Some(mut intent) = own_intent {
-            b.delete(table::OWN_BATCH, own_batch_key(&s, v.batch.device_seq));
+        if let Some(intent) = own_intent {
             if conflict {
-                // Keep all local version records and pending chunks of this
-                // transaction together until the user explicitly discards it.
-                // Clearing the signature prevents cancellation from rolling
-                // back the device counter of an already verified append.
-                let code = crate::outbox::WRITE_CONFLICT;
-                intent.signed = None;
-                intent.state = crate::store::IntentState::Blocked;
-                intent.blocked = Some(code.into());
-                put_rec(&mut b, table::OUTBOX, outbox_key(&s, intent.id), &intent);
-                events.push(Event::WriteBlocked {
-                    space: s,
-                    intent: intent.id,
-                    code: fsync_proto::ErrorCode::Other(code.into()),
-                });
-                continue;
+                receipts.retain(&mut b, s, intent, crate::outbox::WRITE_CONFLICT);
+            } else {
+                receipts.confirm(inner, &mut b, s, &intent, v.seq).await?;
             }
-            for op in ops {
-                if let Some(vr) = &op.version {
-                    b.delete(
-                        table::VERSION,
-                        version_key(
-                            &s,
-                            &vr.node_id,
-                            crate::objects::local_seq(intent.id),
-                            op.index,
-                        ),
-                    );
-                }
-            }
-            b.delete(table::OUTBOX, outbox_key(&s, intent.id));
-            if intent.ops.iter().any(|op| op.kind == "doc") {
-                b.delete(table::DOCUMENT_DRAFT, outbox_key(&s, intent.id));
-            }
-            for m in &intent.uploads {
-                let key = pending_obj_key(&s, m);
-                if let Some(j) = inner
-                    .db
-                    .get_rec::<crate::store::UploadJob>(table::PENDING_OBJ, &key)
-                    .await?
-                {
-                    // Keep the manifest even for files larger than the entire cache.
-                    let fits = j.chunks.iter().map(|c| c.1).sum::<u64>()
-                        <= inner.config.policy.cache_limit_bytes;
-                    moved_blobs.extend(j.chunks.iter().map(|c| (c.0, fits || c.0.0 == m.0)));
-                }
-                b.delete(table::PENDING_OBJ, key);
-            }
-            committed.push((intent.id, v.seq));
         }
     }
     documents.persist(&mut b, s);
@@ -375,7 +314,7 @@ async fn commit_group(
         if let Ok(Some(r)) = tree.state.record(n).await
             && r.in_conflict()
         {
-            events.push(Event::Conflict { space: s, node: n });
+            receipts.events.push(Event::Conflict { space: s, node: n });
         }
     }
     tree.persist_dirty(&s, &mut b);
@@ -388,25 +327,7 @@ async fn commit_group(
     *cell.rec.borrow_mut() = rec;
     inner.live.committed(inner, s, &ctx.dev_seqs);
     crate::tree::invalidate(cell);
-    // One scan of the remaining jobs for every committed chunk (not one per chunk).
-    crate::objects::upload::pending_to_cache(inner, &moved_blobs).await?;
-    if !committed.is_empty()
-        || events
-            .iter()
-            .any(|e| matches!(e, Event::WriteBlocked { .. }))
-    {
-        crate::outbox::refresh_counts(inner).await?;
-    }
-    for e in events {
-        inner.emit(e);
-    }
-    for (intent, at) in committed {
-        inner.emit(Event::WriteCommitted {
-            space: s,
-            intent,
-            seq: at,
-        });
-    }
+    receipts.finish(inner, s).await?;
     inner.emit(Event::SpaceUpdated { space: s, seq });
     inner.wake(crate::inner::Wake::Outbox(s));
     Ok(())
