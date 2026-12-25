@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Guard the comparison against missing trials, mixed link settings and incomplete copies."""
+import csv
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+
+bench = runpy.run_path(str(Path(__file__).with_name("benchmark-space-storage.py")))
+
+
+def fixture(layout="native", mode="plaintext"):
+    row = dict(
+        network="home", up=50, down=250, rtt=40, trial=1,
+        backend="sqlite-files", deployment="split", profile="disk",
+        layout=layout, confidentiality=mode, mb=10, objectBytes=10_500_000,
+        sent=10_600_000, received=10_600_000, publicBytes=0, feedbackMs=7,
+        uploadMs=2000, downloadMs=500, localMs=120,
+    )
+    if layout == "native":
+        row.update(publishedMs=2200, publicBytes=10_000_000 if mode == "plaintext" else 10_600_000)
+    return row
+
+
+class StorageMeasurements(unittest.TestCase):
+    def test_use_decimal_units_and_include_both_copies(self):
+        r = bench["sample"](fixture())
+        self.assertEqual((r["bytes"], r["count"]), (10_000_000, 1))
+        self.assertEqual((r["peerMBps"], r["saveMBps"]), (5.0, 20.0))
+        self.assertEqual(r["storageRatio"], 2.05)
+        self.assertEqual(bench["sample"](fixture(mode="e2ee"))["storageRatio"], 2.11)
+        self.assertEqual(bench["sample"](fixture("managed"))["storageRatio"], 1.05)
+
+    def test_file_group_is_one_verified_selection(self):
+        group = fixture("managed")
+        for key in ["mb", "feedbackMs"]:
+            del group[key]
+        r = bench["sample"](dict(group, count=24, size=64_000))
+        self.assertEqual((r["bytes"], r["count"], r["feedbackMs"]), (1_536_000, 24, None))
+        with self.assertRaises(ValueError):
+            bench["sample"](dict(group, count=23, size=64_000))
+
+    def test_incomplete_or_incomparable(self):
+        for changes in [
+            dict(received=9_999_999), dict(objectBytes=100), dict(publishedMs=None),
+            dict(publicBytes=10_000_001), dict(confidentiality="e2ee"), dict(count=24),
+            dict(layout="managed"), dict(up=1000), dict(profile="memory"), dict(trial=True),
+            dict(uploadMs=0), dict(localMs=2500), dict(feedbackMs=-1), dict(sent=float("inf")),
+            dict(downloadMs=float("nan")), dict(deployment="combined"), dict(mb=2),
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                bench["sample"](fixture() | changes)
+
+    def test_require_each_mode_layout_and_trial_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw.jsonl"
+            csv_path = Path(tmp) / "transfers.csv"
+            rows = [json.dumps(fixture(layout, mode)) for mode in bench["MODES"] for layout in bench["LAYOUTS"]]
+
+            def export(lines, trials=1):
+                path.write_text("\n".join(lines))
+                bench["export"]([path], csv_path, ["home"], [10_000_000], trials)
+
+            for lines, trials in [(rows[:-1], 1), (rows + rows, 1), (rows, 2)]:
+                with self.assertRaises(ValueError):
+                    export(lines, trials)
+                self.assertFalse(csv_path.exists())
+            export(rows)
+            with csv_path.open() as result:
+                self.assertEqual(len(list(csv.DictReader(result))), 4)
+            with self.assertRaises(FileExistsError):
+                export(rows)
+
+
+if __name__ == "__main__":
+    unittest.main()

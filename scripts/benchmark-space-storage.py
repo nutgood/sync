@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Compare both confidentiality modes on managed and native local storage.
+
+Requires Linux, the release drive and drive-web binaries, built web assets,
+and Playwright Chromium. Uses fresh profiles, loopback servers and temporary
+SQLite databases. Defaults to 1 MB plus 24 small files on the local link.
+--full adds 10, 100 and 1,000 MB and four shaped links.
+"""
+import argparse
+import csv
+from itertools import product
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVE = ROOT / "drive"
+LINKS = {
+    "local": (0, 0, 0), "fiber": (1000, 1000, 10), "remote": (200, 200, 150),
+    "home": (50, 250, 40), "mobile": (10, 40, 90),
+}
+LAYOUTS = ("managed", "native")
+MODES = ("e2ee", "plaintext")
+FIELDS = (
+    "network", "up", "down", "rtt", "layout", "confidentiality", "trial",
+    "count", "bytes", "feedbackMs", "localMs", "uploadMs", "downloadMs",
+    "publishedMs", "sent", "received", "objectBytes", "publicBytes",
+    "peerMBps", "saveMBps", "storageRatio",
+)
+
+
+def sample(r):
+    """Validate one verified measurement. All rates use decimal units."""
+    required = {"trial", "rtt", "up", "down", "uploadMs", "downloadMs", "localMs",
+                "sent", "received", "objectBytes", "publicBytes"}
+    if "mb" in r:
+        if "count" in r or "size" in r:
+            raise ValueError("Ambiguous workload")
+        required.update(("mb", "feedbackMs"))
+    else:
+        required.update(("count", "size"))
+    if r.get("layout") == "native":
+        required.add("publishedMs")
+    if any(type(r.get(k)) is not int or r[k] < 0 for k in required):
+        raise ValueError("Missing or invalid measurement")
+    if r["trial"] < 1 or r["localMs"] > r["uploadMs"] or r.get("feedbackMs", 0) > r["localMs"]:
+        raise ValueError("Unexpected trial or visibility times")
+    mode, layout, link = r["confidentiality"], r["layout"], r["network"]
+    if (mode not in MODES or layout not in LAYOUTS or link not in LINKS or
+            (r["up"], r["down"], r["rtt"]) != LINKS[link] or
+            (r["backend"], r["deployment"], r["profile"]) != ("sqlite-files", "split", "disk")):
+        raise ValueError("Unexpected profile or link")
+    if "mb" in r:
+        if r["mb"] not in (1, 10, 100, 1000):
+            raise ValueError("Unexpected file size")
+        count, size = 1, r["mb"] * 1_000_000
+    else:
+        count, size = r["count"], r["size"]
+        if (count, size) != (24, 64_000):
+            raise ValueError("Unexpected selection")
+    total = size * count
+    if (min(r["uploadMs"], r["downloadMs"], r["localMs"], total) <= 0 or
+            min(r["sent"], r["received"], r["objectBytes"]) < total):
+        raise ValueError("Missing timing or incomplete transfer")
+    if layout == "native":
+        if (r["publishedMs"] <= 0 or r["publicBytes"] < total or
+                (mode == "e2ee" and r["publicBytes"] == total) or
+                (mode == "plaintext" and r["publicBytes"] != total)):
+            raise ValueError("Missing native publication")
+    elif r["publicBytes"] or r.get("publishedMs") is not None:
+        raise ValueError("Unexpected projection for managed storage")
+    return {**{k: r.get(k) for k in FIELDS}, "count": count, "bytes": total,
+            "peerMBps": round(total / (1000 * r["uploadMs"]), 3),
+            "saveMBps": round(total / (1000 * r["downloadMs"]), 3),
+            "storageRatio": round((r["objectBytes"] + r["publicBytes"]) / total, 6)}
+
+
+def export(paths, output, links, workloads, trials):
+    rows = {}
+    for path in paths:
+        for line in path.read_text().splitlines():
+            r = sample(json.loads(line))
+            key = (r["network"], r["layout"], r["confidentiality"], r["trial"], r["bytes"])
+            if key in rows:
+                raise ValueError(f"Duplicate sample {key}")
+            rows[key] = r
+    keys = list(product(links, LAYOUTS, MODES, range(1, trials + 1), workloads))
+    if set(keys) != set(rows):
+        raise ValueError(f"Missing or unexpected samples: {set(keys) ^ set(rows)}")
+    with output.open("x", newline="") as f:
+        writer = csv.DictWriter(f, FIELDS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows[key] for key in keys)
+
+
+def run(args, tmp, mode, layout, trial, links, sizes):
+    path = args.out / f"{mode}-{layout}-{trial}.jsonl"
+    # Do not inherit a deployment, bucket, data directory or test environment.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DRIVE_", "FSYNC_", "AWS_"))}
+    if "DRIVE_BROWSER_PATH" in os.environ:
+        env["DRIVE_BROWSER_PATH"] = os.environ["DRIVE_BROWSER_PATH"]
+    env.update(
+        DRIVE_BIN=str(args.bin_dir / "drive"), DRIVE_BENCH_WEB_BIN=str(args.bin_dir / "drive-web"),
+        DRIVE_BENCH_WEB=str(args.web), FSYNC_TEST_PROFILE=mode, DRIVE_BENCH_LAYOUT=layout,
+        DRIVE_SELECTION_BENCH="1", DRIVE_TRANSFER_BENCH="1", DRIVE_BENCH_FIRST=str(trial),
+        DRIVE_BENCH_NETWORKS=",".join(links), DRIVE_BENCH_MB=",".join(map(str, sizes)),
+        DRIVE_BENCH_FILES=str(tmp / "inputs"), DRIVE_BENCH_REPORT=str(path),
+        DRIVE_BENCH_PROFILE="disk",
+    )
+    subprocess.run(
+        ["node_modules/.bin/playwright", "test", "--workers=1", "--output", tmp / "test",
+         "tests/transfer-bench.spec.ts", "tests/selection-bench.spec.ts"],
+        check=True, cwd=DRIVE, env=env,
+    )
+    return path
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("out", type=Path, help="New directory to create for JSONL and CSV measurements")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--trials", type=int, default=1)
+    p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
+    p.add_argument("--web", type=Path, default=DRIVE / "dist-drive")
+    args = p.parse_args()
+    if not 1 <= args.trials <= 100:
+        p.error("Use 1 to 100 trials")
+    args.out = args.out.resolve()
+    args.web = args.web.resolve(strict=True)
+    args.bin_dir = args.bin_dir.resolve(strict=True)
+    for path in (args.bin_dir / "drive", args.bin_dir / "drive-web", args.web / "index.html",
+                 DRIVE / "dist-admin/index.html", DRIVE / "node_modules/.bin/playwright"):
+        if not path.is_file():
+            p.error(f"Build or install {path} first")
+    links = list(LINKS) if args.full else ["local"]
+    sizes = [1, 10, 100, 1000] if args.full else [1]
+    args.out.mkdir(parents=True)
+    paths = []
+    for trial in range(1, args.trials + 1):
+        pairs = list(product(LAYOUTS, MODES))
+        if trial % 2 == 0:
+            pairs.reverse()
+        with tempfile.TemporaryDirectory(prefix="drive-measure-") as tmp:
+            for layout, mode in pairs:
+                paths.append(run(args, Path(tmp), mode, layout, trial, links, sizes))
+    workloads = [24 * 64_000] + [n * 1_000_000 for n in sizes]
+    export(paths, args.out / "transfers.csv", links, workloads, args.trials)
+    print(args.out / "transfers.csv")
+
+
+if __name__ == "__main__":
+    main()

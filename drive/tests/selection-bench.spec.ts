@@ -44,13 +44,15 @@ for (const network of enabled ? networks : []) {
       catch(e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
     }
     const names=paths.map(path=>basename(path));
-    const { link, app, setup, backend, deployment, cleanup } = await transferHost(benchmarkStorage(networks.length * repeat));
+    const { link, app, setup, backend, deployment, cleanup, storage } = await transferHost(benchmarkStorage(networks.length * repeat));
     try {
       await register(page,setup,"river");
       await pair(page,peer,app,"river");
+      await storage?.prepare(page);
       link.profile(network);
       const up=link.up.bytes;
       const start=performance.now();
+      storage?.start(count,start);
       await field(page,"Select files to upload").setInputFiles(paths);
       await listed(page,names);
       const localMs=Math.round(performance.now()-start);
@@ -70,7 +72,7 @@ for (const network of enabled ? networks : []) {
       expect(sent).toBeGreaterThanOrEqual(size*count);
       expect(received).toBeGreaterThanOrEqual(size*count);
       const output = env.DRIVE_BENCH_OUTPUT === "download" ? "download" : undefined;
-      const result=JSON.stringify({backend,deployment,profile,network,...profiles[network],output,trial,count,size,localMs,uploadMs,downloadMs,sent,received});
+      const result=JSON.stringify({...await storage?.sample(paths,size),backend,deployment,profile,network,...profiles[network],output,trial,count,size,localMs,uploadMs,downloadMs,sent,received});
       console.log("SELECTION",result);
       if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
     } finally {

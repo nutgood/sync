@@ -33,10 +33,11 @@ for (const network of enabled ? networks : []) {
     test.setTimeout(suiteTimeout(network, sizes, repeat));
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
     await mkdir(directory,{recursive:true});
-    const { link, app, setup, backend, deployment, cleanup } = await transferHost(benchmarkStorage(networks.length));
+    const { link, app, setup, backend, deployment, cleanup, storage } = await transferHost(benchmarkStorage(networks.length));
     try {
       await register(page,setup,"river");
       await pair(page,peer,app,"river");
+      await storage?.prepare(page);
       link.profile(network);
       for (let trial=first; trial<first+repeat; trial++) for (const mb of sizes) {
         const timeout = transferTimeout(network, mb);
@@ -62,6 +63,7 @@ for (const network of enabled ? networks : []) {
         },name);
         const up = link.up.bytes;
         const start = performance.now();
+        storage?.start(1,start);
         await field(page,"Select files to upload").setInputFiles(path);
         const observe = (p:Page) => p.waitForFunction(label =>
           [...document.querySelectorAll("button")].some(el=>el.getAttribute("aria-label")===label)
@@ -91,7 +93,7 @@ for (const network of enabled ? networks : []) {
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const result = JSON.stringify({
-          backend,deployment,profile,network,...profiles[network],output: downloadManager ? "download" : undefined,
+          ...await storage?.sample([path],size),backend,deployment,profile,network,...profiles[network],output: downloadManager ? "download" : undefined,
           mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received,
           ...change?.report(),
         });

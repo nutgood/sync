@@ -1,5 +1,8 @@
 # Performance samples
 
+See [Space transfers](space-transfers.md) for the managed and native
+storage comparison, raw folder timings and reproduction steps.
+
 The [offline report](../../../drive/demo/performance/Performance.svelte)
 reads 23 CSV files in this directory. It works directly from disk, with
 no Sync account or network connection. From the project root, run these
