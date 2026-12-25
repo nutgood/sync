@@ -479,6 +479,12 @@ pub struct Limits {
     /// Absence selects the original single-manifest endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_batch: Option<u16>,
+    /// Opt-in disclosed graph feature level. Omitted unless indexing is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_refs: Option<u16>,
+    /// Whether the same version also permits current-read grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_ref_grants: Option<u16>,
     /// Smallest pack (informative).
     pub min_pack_bytes: u64,
 }

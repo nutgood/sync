@@ -38,6 +38,14 @@ pub enum ErrorCode {
     BadDeviceSeq,
     /// 409 `head_conflict`.
     HeadConflict,
+    /// 409 policy_changed.
+    PolicyChanged,
+    /// 409 revision_conflict.
+    RevisionConflict,
+    /// 410 gone.
+    Gone,
+    /// 410 cursor_expired.
+    CursorExpired,
     /// 409 `chain_conflict`.
     ChainConflict,
     /// 409 `lease_held`.
@@ -84,6 +92,10 @@ const CODES: &[(ErrorCode, &str, u16)] = &[
     (ErrorCode::StaleKeyring, "stale_keyring", 409),
     (ErrorCode::BadDeviceSeq, "bad_device_seq", 409),
     (ErrorCode::HeadConflict, "head_conflict", 409),
+    (ErrorCode::PolicyChanged, "policy_changed", 409),
+    (ErrorCode::RevisionConflict, "revision_conflict", 409),
+    (ErrorCode::Gone, "gone", 410),
+    (ErrorCode::CursorExpired, "cursor_expired", 410),
     (ErrorCode::ChainConflict, "chain_conflict", 409),
     (ErrorCode::LeaseHeld, "lease_held", 409),
     (ErrorCode::InviteUsed, "invite_used", 409),

@@ -157,6 +157,8 @@ define_tables! {
     // Purge reverse indexes, removed with their corresponding source rows.
     ReservationBySpace = 70, "reservation_by_space", Map;
     LinkTokenBySpace = 71, "link_token_by_space", Map;
+    // Optional shared object graph, delivery and reverse indexes.
+    Reference = 72, "reference", Map;
 }
 
 /// Maximum rows per scan (server.md S-3.1: `limit` in 1..=10_000).
@@ -956,7 +958,7 @@ mod tests {
     /// `ALL` in id order, counter tables exactly the ones marked Counter.
     #[test]
     fn table_catalogue() {
-        assert_eq!(Table::ALL.len(), 71);
+        assert_eq!(Table::ALL.len(), 72);
         let mut names = HashSet::new();
         for (i, t) in Table::ALL.iter().enumerate() {
             assert_eq!(usize::from(t.id()), i + 1);
@@ -969,7 +971,7 @@ mod tests {
             );
         }
         assert_eq!(Table::from_id(0), None);
-        assert_eq!(Table::from_id(72), None);
+        assert_eq!(Table::from_id(73), None);
         let counters: Vec<&str> = Table::ALL
             .iter()
             .filter(|t| t.kind() == TableKind::Counter)

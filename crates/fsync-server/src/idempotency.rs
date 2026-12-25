@@ -83,6 +83,9 @@ pub fn applies(method: &Method, path: &str) -> bool {
     if !path.starts_with("/v1/")
         || path.starts_with("/v1/sessions")
         || path.starts_with("/v1/filesystem/")
+        // Signed operations have their own receipts. Never replay a filtered
+        // result or payload without checking the current graph and membership.
+        || path.starts_with("/v1/references/")
     {
         return false;
     }

@@ -9,6 +9,7 @@ pub mod manifests;
 pub(crate) mod objects;
 pub(crate) mod plaintext;
 pub mod quota;
+pub mod references;
 pub mod refs;
 pub mod retention;
 pub mod spaces;

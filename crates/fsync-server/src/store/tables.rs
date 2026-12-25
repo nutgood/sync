@@ -1157,6 +1157,13 @@ tables! {
     idem_expiry: IdemExpiry, map(Empty), [at_ms: ms, scope: str, idem_key: str];
 }
 
+/// Disclosed graph and its signed history.
+pub mod reference {
+    use super::*;
+    pub const TABLE: Table = Table::Reference;
+    pub const T: RawTable = RawTable::new(TABLE);
+}
+
 /// Secondary time indexes and per-table backfill cursors.
 pub mod due {
     use super::*;
@@ -1258,6 +1265,7 @@ mod tests {
             (idem_expiry::T.table, TableKind::Map),
             (medge_rev::T.table, TableKind::Counter),
             (log_head::T.table, TableKind::Map),
+            (reference::T.table, TableKind::Map),
         ];
         assert_eq!(handles.len(), Table::ALL.len());
         let mut seen = std::collections::HashSet::new();

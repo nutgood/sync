@@ -51,6 +51,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Default for new spaces only. Existing installations remain encrypted.
     pub spaces: fsync_proto::api::SpacePolicy,
+    /// Accept explicitly approved server-indexed relations.
+    pub shared_refs: bool,
+    /// Additionally allow references to convey current read access.
+    pub shared_ref_grants: bool,
     /// Explicit mapping for optional server-readable directories.
     pub filesystem_spaces_file: Option<PathBuf>,
     /// Server-only configuration of immutable storage pools and new-space defaults.
@@ -96,6 +100,8 @@ impl Default for Config {
             public_url: "http://127.0.0.1:8080".into(),
             data_dir: PathBuf::from("./data"),
             spaces: Default::default(),
+            shared_refs: false,
+            shared_ref_grants: false,
             filesystem_spaces_file: None,
             storage_file: None,
             private_paths: Vec::new(),
@@ -851,6 +857,8 @@ impl Config {
             };
         }
         for (var, field) in [
+            ("FSYNC_SHARED_REFS", &mut self.shared_refs),
+            ("FSYNC_SHARED_REF_GRANTS", &mut self.shared_ref_grants),
             ("FSYNC_ALLOW_E2EE", &mut self.spaces.allow_e2ee),
             ("FSYNC_ALLOW_PLAINTEXT", &mut self.spaces.allow_plaintext),
             ("FSYNC_PLAINTEXT_LOGIN", &mut self.spaces.plaintext_login),
@@ -866,6 +874,11 @@ impl Config {
     }
 
     fn validate_space_policy(&self) -> Result<(), ConfigError> {
+        if self.shared_ref_grants && !self.shared_refs {
+            return Err(invalid(
+                "FSYNC_SHARED_REF_GRANTS requires FSYNC_SHARED_REFS",
+            ));
+        }
         if !self.spaces.valid() {
             return Err(invalid(
                 "The home profile must be allowed and plaintext login requires plaintext spaces",

@@ -219,6 +219,14 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
             failure.get_or_insert(e);
         }
     };
+    if state.cfg.shared_refs {
+        record(
+            crate::store::run_write(db.clone(), move |tx| {
+                Ok(crate::domain::references::cleanup_page(tx, now, 128)? as u64)
+            })
+            .await,
+        );
+    }
     record(
         expire(db, tables::session::T, now, |tx, k, s| {
             let th = tables::session::decode_key(k)?.token_hash;

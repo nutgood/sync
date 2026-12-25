@@ -13,6 +13,7 @@ pub mod keyring;
 pub mod log;
 pub mod namespaces;
 pub mod realtime;
+pub mod references;
 pub mod sessions;
 pub mod spaces;
 pub mod storage;
@@ -53,6 +54,7 @@ pub fn router(state: AppState) -> Router {
         .merge(log::routes())
         .merge(invites::routes())
         .merge(storage::routes())
+        .merge(references::routes())
         .merge(realtime::routes());
     #[cfg(target_os = "linux")]
     {

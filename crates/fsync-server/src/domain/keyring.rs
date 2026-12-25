@@ -875,6 +875,7 @@ pub fn append_tx(
         head.keyring_hash = w.state.head_hash().0;
         head.epoch = w.state.current_epoch().unwrap_or(0);
         tables::space_head::T.put(tx, &k, &head)?;
+        super::references::keyring_changed(tx, *space, Some(&head))?;
     }
 
     // Step 7: membership propagation (S-9.3.2).

@@ -1,0 +1,379 @@
+//! Shared-refs/1 over real, MAC-authenticated HTTP sessions. These server-side
+//! cases use opaque descriptor fixtures. SDK tests exercise the actual keys.
+mod common;
+mod support;
+
+use common::{Acct, H, R, Sess};
+use fsync_proto::{
+    Bytes, Decode, Encode, from_slice,
+    ids::{AccountId, DeviceId, Hash32, LibraryId, MemberId, RefId, SpaceId},
+    keyring::Role,
+    references::*,
+};
+use fsync_server::{Config, domain::references::cleanup_page, run_write, testing::TestOptions};
+use support::{NS, Sp, keyring_append, space_create};
+
+const ID: LibraryId = LibraryId([1; 16]);
+const REL: RefId = RefId([2; 16]);
+const COMMIT: &str = "/v1/references/commit";
+const HISTORY: &str = "/v1/references/history";
+
+fn result<T: Decode>(r: R) -> T {
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(r.headers["cache-control"], "private, no-store");
+    from_slice(&r.body).unwrap()
+}
+
+fn epoch(space: &Sp) -> Epoch {
+    Epoch {
+        space: SpaceId(space.id),
+        length: space.len(),
+        epoch: space.epoch.unwrap(),
+        hash: Hash32(space.hash),
+    }
+}
+
+fn collection(i: u8) -> Endpoint {
+    Endpoint {
+        id: RefId([i; 16]),
+        incarnation: 1,
+    }
+}
+fn photo(incarnation: u64) -> Endpoint {
+    Endpoint {
+        id: RefId([7; 16]),
+        incarnation,
+    }
+}
+fn rev(n: u64) -> Revision {
+    Revision {
+        object: photo(n),
+        previous: Hash32::default(),
+        media: None,
+        descriptor: Bytes(vec![1; 80]),
+        recovery: Bytes(vec![9; fsync_crypto::wrap::KEM_WRAP_LEN]),
+        distribution: None,
+    }
+}
+fn attrs() -> Attributes {
+    Attributes {
+        body: Bytes::default(),
+        public: vec![],
+    }
+}
+
+async fn scope(h: &H, owner: &Acct, session: &Sess, others: &[(&Acct, Role)]) -> Sp {
+    let (mut sp, g) = Sp::genesis(owner, others);
+    let e = sp.epoch(owner, false);
+    h.scbor(session, "/v1/spaces", space_create(&g, &e))
+        .await
+        .ok();
+    sp
+}
+
+struct Graph {
+    h: H,
+    owner: Acct,
+    session: Sess,
+    reader: Acct,
+    other: Sess,
+    album: Sp,
+    head: Head,
+    policy: Hash32,
+    revision: Hash32,
+    serial: u64,
+}
+
+impl Graph {
+    async fn start(mut options: TestOptions) -> Self {
+        let cfg = options.config.get_or_insert_with(Config::default);
+        cfg.shared_refs = true;
+        let h = H::start_with(options).await;
+        let owner = h.create_person("owner@example.org").await;
+        let session = h.session(&owner).await;
+        let reader = h.create_person("reader@example.org").await;
+        let other = h.session(&reader).await;
+        let source = scope(&h, &owner, &session, &[]).await;
+        let album = scope(&h, &owner, &session, &[(&reader, Role::Reader)]).await;
+        let mut g = Self {
+            h,
+            owner,
+            session,
+            reader,
+            other,
+            album,
+            head: Head::ZERO,
+            policy: Hash32::default(),
+            revision: Hash32::default(),
+            serial: 0,
+        };
+        g.commit(Action::Enroll(Enrollment {
+            instance: g.h.url(""),
+            namespace: NS.into(),
+            source: epoch(&source),
+            readable: false,
+            retention_ms: 60_000,
+            migration: Hash32([91; 32]),
+        }))
+        .await;
+        g.policy = g
+            .commit(Action::Declare(Policy {
+                id: REL,
+                access: Access::Index,
+                fields: vec![],
+            }))
+            .await
+            .record;
+        g.revision = g.commit(Action::Create(rev(1))).await.record;
+        g.create_album(3).await;
+        g
+    }
+    async fn create_album(&mut self, i: u8) {
+        self.commit(Action::Collect(Collection {
+            endpoint: collection(i),
+            audience: epoch(&self.album),
+            metadata: Bytes::default(),
+        }))
+        .await;
+    }
+    fn sign(&mut self, action: Action) -> Signed {
+        self.serial += 1;
+        Statement {
+            minimum: VERSION,
+            library: ID,
+            author: Author {
+                account: AccountId(self.owner.id),
+                device: DeviceId(self.owner.dev.id),
+            },
+            operation: RefId((self.serial as u128).to_be_bytes()),
+            policy: self.head.clone(),
+            expires_ms: self.h.now_ms() as u64 + 1_800_000,
+            action,
+        }
+        .sign(&self.owner.dev.sig)
+        .unwrap()
+    }
+    async fn send(&self, op: &Signed) -> R {
+        self.h.scbor(&self.session, COMMIT, op.to_cbor()).await
+    }
+    async fn commit(&mut self, action: Action) -> Receipt {
+        let op = self.sign(action);
+        let r: Receipt = result(self.send(&op).await);
+        self.head = r.policy.clone();
+        assert_eq!(r.record, op.statement.digest());
+        r
+    }
+    async fn reject(&mut self, action: Action, code: &str) {
+        let op = self.sign(action);
+        let r = self.send(&op).await;
+        assert_eq!(r.code(), code, "{:?}", r.json());
+    }
+    fn link(&self, link: u8, album: u8, incarnation: u64) -> Link {
+        Link {
+            key: LinkKey {
+                id: RefId([link; 16]),
+                policy: REL,
+                collection: collection(album),
+                object: photo(incarnation),
+            },
+            policy_hash: self.policy,
+            audience: epoch(&self.album),
+            revision: self.revision,
+            attributes: attrs(),
+            delivery: None,
+        }
+    }
+    fn life(&self, n: u64) -> Lifecycle {
+        Lifecycle {
+            object: photo(n),
+            revision: self.revision,
+        }
+    }
+    async fn cleanup(&self, limit: usize) -> usize {
+        let now = self.h.now_ms();
+        run_write(self.h.srv.server().state().meta.clone(), move |tx| {
+            cleanup_page(tx, now, limit)
+        })
+        .await
+        .unwrap()
+    }
+    async fn history(&self) -> Journal {
+        result(
+            self.h
+                .scbor(
+                    &self.session,
+                    HISTORY,
+                    History {
+                        library: ID,
+                        after: 0,
+                        budget: 1_048_576,
+                    }
+                    .to_cbor(),
+                )
+                .await,
+        )
+    }
+}
+
+#[tokio::test]
+async fn default_install_cannot_enroll() {
+    let h = H::start().await;
+    let acct = h.create_person("owner@example.org").await;
+    let s = h.session(&acct).await;
+    h.scbor(&s, COMMIT, vec![]).await.expect(404, "not_found");
+    let mut cfg = Config::default();
+    assert!(
+        cfg.apply_space_policy(|k| (k == "FSYNC_SHARED_REF_GRANTS").then(|| "true".into()))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn only_approved_disclosure_is_indexed() {
+    let mut g = Graph::start(TestOptions::default()).await;
+    let mut add = g.link(8, 3, 1);
+    add.attributes.public.push(Value {
+        field: RefId([42; 16]),
+        value: 10,
+    });
+    g.reject(Action::Link(add), "invalid_request").await;
+    g.reject(
+        Action::Declare(Policy {
+            id: RefId([9; 16]),
+            access: Access::ReadCurrent,
+            fields: vec![],
+        }),
+        "not_found",
+    )
+    .await;
+    let first = g.link(8, 3, 1);
+    let op = g.sign(Action::Link(first.clone()));
+    g.h.scbor(&g.other, COMMIT, op.to_cbor())
+        .await
+        .expect(401, "unauthorized");
+    let accepted: Receipt = result(g.send(&op).await);
+    g.head = accepted.policy.clone();
+    assert_eq!(result::<Receipt>(g.send(&op).await), accepted);
+    let duplicate = g.commit(Action::Link(g.link(9, 3, 1))).await;
+    assert_eq!(duplicate.existing, Some(first.key.id));
+    assert_eq!(duplicate.cut, accepted.cut);
+    let mut changed = op.statement.clone();
+    changed.expires_ms += 1;
+    let replay = changed.sign(&g.owner.dev.sig).unwrap();
+    g.send(&replay).await.expect(409, "revision_conflict");
+    let history = History {
+        library: ID,
+        after: 0,
+        budget: 1_048_576,
+    };
+    g.h.scbor(&g.other, HISTORY, history.to_cbor())
+        .await
+        .expect(404, "not_found");
+    g.commit(Action::Unlink(first.key.clone())).await;
+    g.reject(Action::Link(first), "revision_conflict").await;
+    assert_eq!(g.history().await.changes.len(), 6);
+}
+
+async fn interrupted_cascade(mut g: Graph) {
+    for i in 4..=6 {
+        g.create_album(i).await;
+    }
+    for i in 3..=6 {
+        g.commit(Action::Link(g.link(10 + i, i, 1))).await;
+    }
+    let stale = g.sign(Action::Link(g.link(30, 3, 1)));
+    let deleted = g.commit(Action::Trash(g.life(1))).await;
+    g.send(&stale).await.expect(409, "policy_changed");
+    g.reject(Action::Unlink(g.link(13, 3, 1).key), "gone").await;
+    assert_eq!(g.cleanup(1).await, 1);
+    g.revision = g
+        .commit(Action::Restore(Restore {
+            tombstone: deleted.record,
+            revision: rev(2),
+        }))
+        .await
+        .record;
+    g.reject(Action::Link(g.link(30, 3, 1)), "gone").await;
+    let current = g.link(31, 3, 2);
+    g.commit(Action::Link(current.clone())).await;
+    for _ in 0..6 {
+        assert!(g.cleanup(1).await <= 1);
+    }
+    let dup = g.commit(Action::Link(g.link(32, 3, 2))).await;
+    assert_eq!(dup.existing, Some(current.key.id));
+    g.commit(Action::DeleteCollection(collection(3))).await;
+    g.reject(Action::Link(g.link(33, 3, 2)), "gone").await;
+    g.commit(Action::Link(g.link(34, 4, 2))).await;
+    g.commit(Action::Withdraw(REL)).await;
+    g.reject(Action::Link(g.link(35, 5, 2)), "gone").await;
+    let tombstone = g.commit(Action::Trash(g.life(2))).await.record;
+    g.reject(Action::Purge(g.life(2)), "invalid_request").await;
+    g.h.advance_secs(61);
+    g.reject(
+        Action::Restore(Restore {
+            tombstone,
+            revision: rev(3),
+        }),
+        "gone",
+    )
+    .await;
+    g.commit(Action::Purge(g.life(2))).await;
+    g.reject(Action::Create(rev(1)), "revision_conflict").await;
+}
+
+#[tokio::test]
+async fn retired_lifetime_cannot_affect_restored_copy() {
+    interrupted_cascade(Graph::start(TestOptions::default()).await).await;
+}
+
+#[tokio::test]
+async fn keyring_and_authority_history_advance_together() {
+    let mut g = Graph::start(TestOptions::default()).await;
+    let pending = g.sign(Action::Link(g.link(9, 3, 1)));
+    let rm = g.album.remove_member(MemberId(g.reader.id), &g.owner);
+    let rotate = g.album.epoch(&g.owner, true);
+    g.h.scbor(
+        &g.session,
+        "/v1/keyring",
+        keyring_append(vec![rm, rotate], vec![], vec![], None),
+    )
+    .await
+    .ok();
+    let history = g.history().await;
+    assert_eq!(
+        history.changes.last(),
+        Some(&Change::Keyring(epoch(&g.album)))
+    );
+    assert_eq!(
+        history.policy,
+        g.head.advance(epoch(&g.album).digest()).unwrap()
+    );
+    g.send(&pending).await.expect(409, "policy_changed");
+    g.head = history.policy;
+    let mut same = pending.statement.clone();
+    same.policy = g.head.clone();
+    g.send(&same.sign(&g.owner.dev.sig).unwrap())
+        .await
+        .expect(409, "policy_changed");
+    let mut edit = rev(1);
+    edit.previous = g.revision;
+    let before = g.head.clone();
+    g.revision = g.commit(Action::Update(edit.clone())).await.record;
+    assert_eq!(g.head, before);
+    g.reject(Action::Update(edit), "revision_conflict").await;
+    g.commit(Action::Link(g.link(10, 3, 1))).await;
+}
+
+#[tokio::test]
+async fn concurrent_delete_and_link_serialize() {
+    let mut g = Graph::start(TestOptions::default()).await;
+    let remove = g.sign(Action::Trash(g.life(1)));
+    let add = g.sign(Action::Link(g.link(8, 3, 1)));
+    let (a, b) = tokio::join!(g.send(&remove), g.send(&add));
+    assert!(matches!((a.status, b.status), (200, 409) | (409, 200)));
+    g.head = g.history().await.policy;
+    if a.status == 409 {
+        g.commit(Action::Trash(g.life(1))).await;
+    }
+    g.reject(Action::Link(g.link(9, 3, 1)), "gone").await;
+}

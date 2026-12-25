@@ -1,0 +1,315 @@
+//! Opt-in, server-visible relationships. The index is a projection of signed
+//! commands. An obsolete index entry is never an authorization decision.
+mod cleanup;
+mod db;
+mod mutate;
+pub use cleanup::page as cleanup_page;
+
+use self::db::*;
+use super::state::{Need, SpaceAuth, authorize_space};
+use crate::{
+    auth::Principal,
+    clock::Ms,
+    error::{ApiError, ApiResult},
+    state::AppState,
+    store::{Dir, KeyRange, ReadTx, StoreError, WriteTx, tables},
+};
+use fsync_proto::{
+    Bytes, Decode, Encode, ErrorCode,
+    ids::{AccountId, Hash32, LibraryId, RefId, SpaceId},
+    references::*,
+};
+
+fn gone() -> ApiError {
+    ApiError::new(ErrorCode::Gone)
+}
+fn changed() -> ApiError {
+    ApiError::new(ErrorCode::PolicyChanged)
+}
+fn conflict() -> ApiError {
+    ApiError::new(ErrorCode::RevisionConflict)
+}
+
+fn head(space: SpaceId, h: &tables::HeadRow) -> Epoch {
+    Epoch {
+        space,
+        length: h.keyring_len,
+        hash: Hash32(h.keyring_hash),
+        epoch: h.epoch,
+    }
+}
+
+fn space_epoch(s: &SpaceAuth) -> ApiResult<Epoch> {
+    Ok(head(
+        SpaceId(s.space_id),
+        s.head.as_ref().ok_or_else(changed)?,
+    ))
+}
+
+/// Called even when a serving process temporarily disables new shared requests.
+/// A membership write can never bypass the control log for an enrolled audience.
+pub(crate) fn keyring_changed(
+    tx: &mut (impl WriteTx + ?Sized),
+    space: [u8; 16],
+    h: Option<&tables::HeadRow>,
+) -> DbResult<()> {
+    let space = SpaceId(space);
+    let Some(id) = cbor::<LibraryId>(tx, origin(space))? else {
+        return Ok(());
+    };
+    let mut lib: Library = load(tx, key(LIBRARY, id))?.ok_or_else(bad)?;
+    let (change, hash) = match h {
+        Some(row) => {
+            let epoch = head(space, row);
+            let digest = epoch.digest();
+            (Change::Keyring(epoch), digest)
+        }
+        None => (Change::Closed(space), Change::closed_digest(space)),
+    };
+    lib.append(tx, id, change, Some(hash))
+}
+
+struct Request<'a> {
+    state: &'a AppState,
+    principal: &'a Principal,
+    id: LibraryId,
+    now: Ms,
+}
+
+impl Request<'_> {
+    fn account(&self) -> ApiResult<AccountId> {
+        match self.principal {
+            Principal::Session { session, .. } if session.expires_ms > self.now => {
+                Ok(AccountId(session.account_id))
+            }
+            _ => Err(ApiError::unauthorized()),
+        }
+    }
+
+    fn auth(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        space: SpaceId,
+        need: Need,
+    ) -> ApiResult<SpaceAuth> {
+        self.account()?;
+        authorize_space(
+            &self.state.chains,
+            tx,
+            self.principal,
+            space.0,
+            need,
+            self.now,
+        )
+    }
+
+    fn library(&self, tx: &mut (impl ReadTx + ?Sized)) -> ApiResult<Library> {
+        let lib: Library = load(tx, key(LIBRARY, self.id))?.ok_or_else(ApiError::not_found)?;
+        let row = tables::space::T
+            .get(tx, &tables::space::key(&lib.source.0))?
+            .filter(|s| s.status == "active")
+            .ok_or_else(ApiError::not_found)?;
+        if row.owner != lib.owner.0
+            || row.namespace != lib.namespace
+            || lib.readable != (row.confidentiality == fsync_proto::Confidentiality::Plaintext)
+        {
+            return Err(changed());
+        }
+        Ok(lib)
+    }
+
+    fn owner(&self, tx: &mut (impl ReadTx + ?Sized), lib: &Library) -> ApiResult<()> {
+        if self.account()? != lib.owner {
+            return Err(ApiError::not_found());
+        }
+        self.auth(tx, lib.source, Need::Owner)?;
+        Ok(())
+    }
+
+    fn enroll(&self, tx: &mut dyn WriteTx, plan: &Enrollment) -> ApiResult<Library> {
+        if tx.get(T, key(LIBRARY, self.id).as_slice())?.is_some()
+            || tx.get(T, origin(plan.source.space).as_slice())?.is_some()
+        {
+            return Err(conflict());
+        }
+        let source = self.auth(tx, plan.source.space, Need::Owner)?;
+        if plan.instance != self.state.cfg.public_url
+            || plan.namespace != source.space.namespace
+            || plan.readable
+                != (source.space.confidentiality == fsync_proto::Confidentiality::Plaintext)
+            || plan.source != space_epoch(&source)?
+        {
+            return Err(changed());
+        }
+        put_cbor(tx, origin(plan.source.space), &self.id)?;
+        Ok(Library {
+            owner: self.account()?,
+            source: plan.source.space,
+            namespace: plan.namespace.clone(),
+            readable: plan.readable,
+            retention: plan.retention_ms,
+            sequence: 0,
+            digest: Hash32::default(),
+            cut: 0,
+            checkpoint: None,
+        })
+    }
+
+    // A v1 library has one common administrative owner. One current device must
+    // hold both grants. Never infer share authority from object write access.
+    fn bind(&self, tx: &mut dyn WriteTx, lib: &Library, expected: &Epoch) -> ApiResult<()> {
+        let auth = self.auth(tx, expected.space, Need::Owner)?;
+        if auth.space.owner != lib.owner.0
+            || auth.space.namespace != lib.namespace
+            || (auth.space.confidentiality == fsync_proto::Confidentiality::Plaintext)
+                != lib.readable
+            || space_epoch(&auth)? != *expected
+        {
+            return Err(changed());
+        }
+        match cbor::<LibraryId>(tx, origin(expected.space))? {
+            None => put_cbor(tx, origin(expected.space), &self.id)?,
+            Some(id) if id != self.id => return Err(conflict()),
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn verify(&self, tx: &mut (impl ReadTx + ?Sized), op: &Signed) -> ApiResult<()> {
+        let account = self.account()?;
+        let author = &op.statement.author;
+        if author.account != account
+            || !matches!(self.principal, Principal::Session{session,..} if session.device_id == author.device.0)
+        {
+            return Err(ApiError::unauthorized());
+        }
+        let chain = self
+            .state
+            .chains
+            .load(tx, &account.0)?
+            .ok_or_else(ApiError::unauthorized)?;
+        if !chain.device_current(&author.device)
+            || !chain
+                .device(&author.device)
+                .is_some_and(|d| op.verify(&d.dsig_public))
+        {
+            return Err(ApiError::invalid("invalid shared reference statement"));
+        }
+        Ok(())
+    }
+}
+
+/// Replays return only the original receipt, never cached payload or keys.
+pub fn commit(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    principal: &Principal,
+    op: &Signed,
+) -> ApiResult<Receipt> {
+    let s = &op.statement;
+    let id = s.library;
+    let req = Request {
+        state,
+        principal,
+        id,
+        now: state.now_ms(),
+    };
+    if !state.cfg.shared_refs || (s.action.needs_grants() && !state.cfg.shared_ref_grants) {
+        return Err(ApiError::not_found());
+    }
+    req.verify(tx, op)?;
+    let dedup = key(RECEIPT, id).id(&s.author.account.0).id(&s.operation.0);
+    let record = s.digest();
+    if let Some(saved) = cbor::<Receipt>(tx, dedup.clone())? {
+        return if record == saved.record {
+            Ok(saved)
+        } else {
+            Err(conflict())
+        };
+    }
+    if s.expires_ms <= req.now.max(0) as u64 {
+        return Err(changed());
+    }
+    let mut lib = match &s.action {
+        Action::Enroll(e) => req.enroll(tx, e)?,
+        _ => req.library(tx)?,
+    };
+    // A collection writer may annotate and an admin may unlink. All other actions
+    // require the source owner, with separate audience approval on every grant.
+    if !matches!(s.action, Action::Annotate(_) | Action::Unlink(_)) {
+        req.owner(tx, &lib)?;
+    } else {
+        req.collection_rights(tx, &lib, &s.action)?;
+    }
+    if lib.head() != s.policy {
+        return Err(changed());
+    }
+    let existing = req.apply(tx, &mut lib, &s.action, record)?;
+    if existing.is_none() {
+        lib.append(
+            tx,
+            id,
+            Change::Operation(Bytes(op.to_cbor())),
+            s.action.controls_access().then_some(record),
+        )?;
+    }
+    let result = Receipt {
+        operation: s.operation,
+        record,
+        policy: lib.head(),
+        cut: lib.cut,
+        existing,
+    };
+    put_cbor(tx, dedup, &result)?;
+    Ok(result)
+}
+
+/// Full signed history belongs to the owner. A filtered reader uses the feed.
+pub fn history(
+    state: &AppState,
+    tx: &mut dyn ReadTx,
+    principal: &Principal,
+    q: &History,
+) -> ApiResult<Journal> {
+    if !state.cfg.shared_refs {
+        return Err(ApiError::not_found());
+    }
+    let req = Request {
+        state,
+        principal,
+        id: q.library,
+        now: state.now_ms(),
+    };
+    let lib = req.library(tx)?;
+    req.owner(tx, &lib)?;
+    if q.after > lib.cut || q.budget < 256 {
+        return Err(ApiError::invalid("invalid reference history range"));
+    }
+    let prefix = key(EVENT, q.library);
+    let start = event_key(q.library, q.after);
+    let mut upper = Vec::new();
+    let range = KeyRange::prefix(prefix.as_slice(), &mut upper)
+        .with_start(std::ops::Bound::Excluded(start.as_slice()));
+    let budget = (q.budget as usize).min(1_048_576) - 128;
+    let rows = tx.scan_capped(T, range, 256, Dir::Asc, budget)?;
+    let mut changes = Vec::new();
+    let mut bytes = 0;
+    for (key, value) in rows {
+        if bytes + value.len() > budget {
+            break;
+        }
+        if key != event_key(q.library, q.after + changes.len() as u64 + 1).as_slice() {
+            return Err(bad().into());
+        }
+        bytes += value.len();
+        changes.push(decode(&value)?);
+    }
+    if changes.is_empty() && q.after != lib.cut {
+        return Err(ApiError::new(ErrorCode::BatchTooLarge));
+    }
+    Ok(Journal {
+        cut: lib.cut,
+        policy: lib.head(),
+        changes,
+    })
+}

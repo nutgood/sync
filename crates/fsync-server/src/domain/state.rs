@@ -482,6 +482,7 @@ pub fn mark_space_tree_deleted(
             continue;
         }
         super::home::release(tx, &row, &s)?;
+        super::references::keyring_changed(tx, s, None)?;
         row.status = "deleted".into();
         row.deleted_ms = Some(now);
         tables::space::T.put(tx, &k, &row)?;

@@ -64,3 +64,46 @@ record! {
         chunk: crate::ids::ChunkId,
     }
 }
+
+variants! {
+    /// One committed event, returned in full only to the library owner.
+    Change {
+        /// Canonical signed action, including both approval scopes where needed.
+        1 => Operation(Bytes),
+        /// Authenticated keyring change, independently verified against Sync.
+        2 => Keyring(Epoch),
+        /// Terminal origin or audience deletion.
+        3 => Closed(SpaceId),
+    }
+}
+
+record! {
+    /// Owner-only history request. The first event follows the given cut.
+    History {
+        /// Target library.
+        library: LibraryId,
+        /// Last event already applied.
+        after: u64,
+        /// Maximum encoded response bytes.
+        budget: u32,
+    }
+}
+
+record! {
+    /// Owner-only page at a consistent cut.
+    Journal {
+        /// Maximum change number visible at the time of the read.
+        cut: u64,
+        /// Corresponding policy head.
+        policy: Head,
+        /// Ordered events starting immediately after the requested cut.
+        changes: Vec<Change>,
+    }
+}
+
+impl Change {
+    /// The control-log input for a verified terminal space deletion.
+    pub fn closed_digest(space: SpaceId) -> Hash32 {
+        Hash32(hash::hash(ctx::REF_RECORD, &[b"closed", space.as_ref()]))
+    }
+}
