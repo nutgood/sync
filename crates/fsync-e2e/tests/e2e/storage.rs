@@ -239,13 +239,10 @@ fn managed_external() {
     })
     .unwrap();
     let database = DatabaseConfig {
-        url_file: Some(
-            std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
-                .unwrap()
-                .into(),
-        ),
+        url_file: std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").map(Into::into),
         ..Default::default()
     };
+    assert!(database.enabled() || s3.as_ref().is_some_and(|s| s.sqlite));
     let opts = TestOptions {
         config: Some(Config {
             s3,

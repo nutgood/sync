@@ -246,6 +246,52 @@ async fn interrupted_first_attach_only_resumes_at_original_destination() {
 }
 
 #[test]
+fn local_s3_metadata_requires_explicit_consent_and_a_fresh_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        data_dir: temp.path().to_owned(),
+        s3: Some(config()),
+        ..Default::default()
+    };
+    assert!(cfg.validate_metadata().is_err());
+    S3Config::apply_env(&mut cfg.s3, |k| {
+        (k == "FSYNC_S3_SQLITE").then(|| "true".into())
+    })
+    .unwrap();
+    cfg.validate_metadata().unwrap();
+    cfg.cluster = true;
+    assert!(cfg.validate_metadata().is_err());
+    cfg.cluster = false;
+    cfg.database.url = Some("host=localhost dbname=sync".into());
+    assert!(cfg.validate_metadata().is_err());
+    cfg.database = DatabaseConfig::default();
+    std::fs::write(cfg.meta_path(), b"existing").unwrap();
+    assert!(volume::check_scratch(&cfg).is_err());
+    std::fs::remove_file(cfg.meta_path()).unwrap();
+    volume::check_scratch(&cfg).unwrap();
+    std::fs::write(cfg.meta_path(), b"paired").unwrap();
+    volume::check_scratch(&cfg).unwrap();
+    cfg.s3.as_mut().unwrap().sqlite = false;
+    assert!(volume::check_scratch(&cfg).is_err());
+    assert_eq!(std::fs::read(cfg.meta_path()).unwrap(), b"paired");
+}
+
+#[tokio::test]
+async fn copied_sqlite_metadata_cannot_fall_back_to_empty_file_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: temp.path().to_owned(),
+        ..Default::default()
+    };
+    let db = Arc::new(SqliteStore::open(cfg.meta_path()).unwrap());
+    S3BlobStore::attach(&config(), db, Arc::new(InMemory::new()))
+        .await
+        .unwrap();
+    assert!(crate::open_metadata(&cfg).await.is_err());
+    assert!(!cfg.blobs_dir().exists());
+}
+
+#[test]
 fn scratch_directory_cannot_import_a_file_backend() {
     let temp = tempfile::tempdir().unwrap();
     let cfg = Config {

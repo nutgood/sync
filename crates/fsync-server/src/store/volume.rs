@@ -87,11 +87,24 @@ pub fn verify_volume(cfg: &Config, db: &dyn MetaStore) -> Result<(), StoreError>
     })
 }
 
-/// Never import local accounts or reuse a file backend's paths in S3 mode.
+/// A SQLite installation keeps its metadata here. A PostgreSQL or FoundationDB
+/// installation only uses it as scratch. Never reinterpret one as the other.
 pub(crate) fn check_scratch(cfg: &Config) -> Result<(), StoreError> {
     let dir = &cfg.data_dir;
     check_sqlite(dir)?;
-    for path in [cfg.meta_path(), cfg.blobs_dir(), dir.join("drive.sqlite3")] {
+    let local = cfg.s3.as_ref().is_some_and(|s3| s3.sqlite);
+    let expected: &[u8] = if local { b"sqlite-s3-v1\n" } else { b"" };
+    let guard = dir.join("s3-scratch");
+    let existing = guard.try_exists().map_err(io)?;
+    if existing && fs::read(&guard).map_err(io)? != expected {
+        return Err(error(
+            "Different S3 metadata backend for this data directory",
+        ));
+    }
+    if cfg.meta_path().try_exists().map_err(io)? && !(local && existing) {
+        return Err(error("Refusing to attach existing file metadata to S3"));
+    }
+    for path in [cfg.blobs_dir(), dir.join("drive.sqlite3")] {
         if path.try_exists().map_err(io)? {
             return Err(error("use a fresh, private scratch directory for S3"));
         }
@@ -104,13 +117,29 @@ pub(crate) fn check_scratch(cfg: &Config) -> Result<(), StoreError> {
     {
         return Err(error("S3 scratch space must not be shared over NFS"));
     }
-    let guard = dir.join("s3-scratch");
-    if !guard.try_exists().map_err(io)? {
-        fs::File::create_new(guard)
-            .and_then(|f| f.sync_all())
-            .map_err(io)?;
+    if !existing {
+        let mut marker = fs::File::create_new(guard).map_err(io)?;
+        marker.write_all(expected).map_err(io)?;
+        marker.sync_all().map_err(io)?;
+        #[cfg(unix)]
+        fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
     }
     Ok(())
+}
+
+/// A copied database can outlive the S3 directory marker. Never start a
+/// local file store or migrate a remote installation over those rows.
+pub(crate) fn file_sqlite(cfg: &Config) -> Result<SqliteStore, StoreError> {
+    let db = SqliteStore::open(cfg.meta_path())?;
+    db.read(&mut |tx| {
+        if tx.get(Table::Host, ID)?.is_some() {
+            return Err(error(
+                "SQLite metadata is paired with another storage backend",
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(db)
 }
 
 pub(crate) fn check_sqlite(dir: &Path) -> Result<(), StoreError> {
@@ -188,7 +217,7 @@ pub(crate) fn attach(cfg: &Config, db: &PostgresStore, migrate: bool) -> Result<
         if !cfg.meta_path().is_file() {
             return Err(error("missing source meta.sqlite3"));
         }
-        Some(SqliteStore::open(cfg.meta_path())?)
+        Some(file_sqlite(cfg)?)
     } else {
         if cfg.meta_path().try_exists().map_err(io)?
             || (cfg.blobs_dir().try_exists().map_err(io)?

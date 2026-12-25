@@ -50,16 +50,20 @@ def run():
             ),
         )
         s3 = provision_s3(tmp, container)
-        for backend in ("disk", "s3"):
+        for metadata, backend in (("sqlite", "s3"), ("postgres", "disk"), ("postgres", "s3")):
             for mode in ("e2ee", "plaintext"):
-                name = f"storage_{backend}_{mode}"
-                docker("exec", db, "createdb", "-U", "postgres", name)
-                uri = tmp / name
-                uri.write_text(f"postgresql://postgres:{password}@127.0.0.1:{port}/{name}?sslmode=disable\n")
-                env = dict(clean, FSYNC_TEST_DATABASE_URL_FILE=str(uri), FSYNC_TEST_PROFILE=mode)
+                name = f"storage_{metadata}_{backend}_{mode}"
+                env = dict(clean, FSYNC_TEST_PROFILE=mode)
+                if metadata == "postgres":
+                    docker("exec", db, "createdb", "-U", "postgres", name)
+                    uri = tmp / name
+                    uri.write_text(f"postgresql://postgres:{password}@127.0.0.1:{port}/{name}?sslmode=disable\n")
+                    env["FSYNC_TEST_DATABASE_URL_FILE"] = str(uri)
+                else:
+                    env["FSYNC_TEST_S3_SQLITE"] = "true"
                 if backend == "s3":
                     env.update(s3, FSYNC_TEST_S3_PREFIX=name)
-                print(f"managed / PostgreSQL 19 / {backend} / {mode}", flush=True)
+                print(f"managed / {metadata} / {backend} / {mode}", flush=True)
                 subprocess.run(
                     [executable, "--ignored", "--exact", "storage::managed_external", "--nocapture"],
                     env=env, check=True,

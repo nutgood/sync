@@ -798,12 +798,21 @@ impl Config {
                 ));
             }
         }
-        if self.s3.is_some()
-            && (self.require_nfs || !(self.database.enabled() || self.foundationdb.enabled()))
-        {
-            return Err(Backend(
-                "S3 requires PostgreSQL or FoundationDB with local scratch space".into(),
-            ));
+        if let Some(s3) = &self.s3 {
+            if self.require_nfs {
+                return Err(Backend("S3 needs a private local data directory".into()));
+            }
+            let external = self.database.enabled() || self.foundationdb.enabled();
+            if s3.sqlite && (external || self.cluster) {
+                return Err(Backend(
+                    "FSYNC_S3_SQLITE requires one server with local SQLite metadata".into(),
+                ));
+            }
+            if !s3.sqlite && !external {
+                return Err(Backend(
+                    "Choose PostgreSQL or FoundationDB, or set FSYNC_S3_SQLITE=true for a new single-server installation".into(),
+                ));
+            }
         }
         Ok(())
     }

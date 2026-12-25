@@ -1,8 +1,8 @@
 # S3-compatible storage
 
-Use this profile when the encrypted file store should outlive the API machine. Choose a metadata database first. The examples below use PostgreSQL on durable storage. For a new distributed installation, follow the [FoundationDB guide](foundationdb.md) with the same bucket requirements. The object store holds opaque ciphertext and a random installation marker. Each API process has its own **private local scratch directory** for upload spools and temporary files. Keep OIDC and operator credentials outside that directory. Never start two processes on the same scratch directory.
+Use this profile when the file store should outlive the API machine. Choose a metadata database first. The examples below use PostgreSQL on durable storage. For a new distributed installation, follow the [FoundationDB guide](foundationdb.md) with the same bucket requirements. The object store holds immutable objects and a random installation marker. Objects in the default E2EE profile are opaque to the server. Plaintext spaces contain readable bytes. Restrict access to the bucket and its backups in both profiles. Each API process has its own **private local scratch directory** for upload spools and temporary files. Keep OIDC and operator credentials outside that directory. Never start two processes on the same scratch directory.
 
-For a small host, use [SQLite or PostgreSQL with files](postgresql.md). A shared file server has its own [NFS profile](nfs.md). To run multiple APIs, set up [cluster mode](replicas.md) with either database and this object store.
+For a small host, use [SQLite or PostgreSQL with files](postgresql.md). A shared file server has its own [NFS profile](nfs.md). To run multiple APIs, set up [cluster mode](replicas.md) with PostgreSQL or FoundationDB and this object store.
 
 ## Start a new installation
 
@@ -33,7 +33,9 @@ Supply these settings to the Sync or combined server and its operator commands. 
 | `FSYNC_S3_BULK_DELETE` | Defaults to `true`. Sync runs up to eight [DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html) requests at once, each with up to 64 distinct keys. Set `false` for endpoints that support only individual DELETE requests. |
 | `FSYNC_S3_ALLOW_HTTP=true` | Test-only option for an HTTP endpoint on loopback. |
 
-A partial S3 configuration fails startup. SQLite, `FSYNC_REQUIRE_NFS`, existing file volumes and in-place `migrate-postgres` are incompatible with this profile. A new empty prefix cannot recover an existing file-backed deployment. Do not copy a directory of chunk files into a bucket. The database records the physical key for every shared object.
+For **one server with SQLite**, set `FSYNC_S3_SQLITE=true`, omit external database settings and use a fresh, durable local data directory. This choice is explicit so a missing database URL cannot create a replacement SQLite installation. Keep the entire directory, including `meta.sqlite3` and `s3-scratch`, across upgrades. Stop the server before copying it for backup, or take a consistent SQLite backup and retain the marker. Restore the directory and corresponding bucket objects together. Do not use an ephemeral container filesystem for this profile. Clustering requires a shared metadata database.
+
+A partial S3 configuration fails startup. `FSYNC_REQUIRE_NFS`, existing file volumes and in-place `migrate-postgres` are incompatible with this profile. A new empty prefix cannot recover an existing file-backed deployment. Do not copy a directory of chunk files into a bucket. The database records the physical key for every shared object.
 
 ## Failure and recovery
 

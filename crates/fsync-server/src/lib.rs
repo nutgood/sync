@@ -330,6 +330,9 @@ async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
         if let Some(s3) = &cfg.s3 {
             s3.validate()?;
             store::volume::check_scratch(&cfg)?;
+            if s3.sqlite {
+                return Ok(Arc::new(SqliteStore::open(cfg.meta_path())?));
+            }
             #[cfg(feature = "foundationdb")]
             if cfg.foundationdb.enabled() {
                 return Ok(Arc::new(store::FoundationStore::open(&cfg.foundationdb)?));
@@ -352,7 +355,7 @@ async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
             Ok(Arc::new(db))
         } else {
             store::volume::check_sqlite(&cfg.data_dir)?;
-            Ok(Arc::new(SqliteStore::open(cfg.meta_path())?))
+            Ok(Arc::new(store::volume::file_sqlite(&cfg)?))
         }
     })
     .await

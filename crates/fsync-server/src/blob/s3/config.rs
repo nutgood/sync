@@ -23,6 +23,9 @@ pub enum S3Auth {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct S3Config {
+    /// Explicit opt-in for a single durable local metadata file. An omitted
+    /// database credential must never create a replacement installation.
+    pub sqlite: bool,
     pub bucket: String,
     pub prefix: String,
     pub region: String,
@@ -43,6 +46,7 @@ pub struct S3Config {
 impl Default for S3Config {
     fn default() -> Self {
         Self {
+            sqlite: false,
             bucket: String::new(),
             prefix: "sync".into(),
             region: "us-east-1".into(),
@@ -64,6 +68,7 @@ impl Default for S3Config {
 impl std::fmt::Debug for S3Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3Config")
+            .field("sqlite", &self.sqlite)
             .field("auth", &self.auth)
             .field("custom_endpoint", &self.endpoint.is_some())
             .field("custom_ca", &self.ca_file.is_some())
@@ -91,6 +96,9 @@ impl S3Config {
         };
         if let Some(bucket) = val("FSYNC_S3_BUCKET") {
             cfg.bucket = bucket;
+        }
+        if let Some(v) = val("FSYNC_S3_SQLITE") {
+            cfg.sqlite = v.parse().map_err(|_| invalid("invalid FSYNC_S3_SQLITE"))?;
         }
         if let Some(region) = val("FSYNC_S3_REGION") {
             cfg.region = region;
