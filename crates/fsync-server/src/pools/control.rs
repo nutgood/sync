@@ -31,6 +31,7 @@ pub struct OperatorSpace {
     pub created_ms: Ms,
     pub home: bool,
     pub assignment: Option<Assignment>,
+    pub publication: Option<fsync_proto::native::StorageStatus>,
     pub operation: Option<moves::Progress>,
 }
 
@@ -47,8 +48,16 @@ pub struct OperatorPage {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Change {
-    Review { destination: Option<Assignment> },
+    Review {
+        destination: Option<Assignment>,
+    },
     Start,
+    /// Explicitly leave the old external files where they are. Requires
+    /// acknowledging both sides of the replication boundary.
+    Disconnect {
+        head: u64,
+        published: Option<u64>,
+    },
     Pause,
     Resume,
     Dismiss,
@@ -83,6 +92,7 @@ impl Pools {
         policy: SpacePolicy,
         owner: Account,
         after: Option<Space>,
+        now: Ms,
     ) -> Result<OperatorPage> {
         check_account(tx, &owner)?;
         const PAGE: usize = 48;
@@ -114,6 +124,7 @@ impl Pools {
             None
         };
         let mut homes = BTreeMap::new();
+        let chains = crate::domain::state::ChainCache::default();
         for space in ids {
             if let Some(row) = t::space::T.get(tx, &t::space::key(&space))?
                 && row.owner == owner
@@ -123,6 +134,18 @@ impl Pools {
                     let key = crate::domain::home::key(&owner, &row.namespace);
                     homes.insert(row.namespace.clone(), tx.get(Table::Host, &key)?);
                 }
+                let assignment = get::<Assignment>(tx, BINDING, &space)?;
+                let publication = if assignment
+                    .as_ref()
+                    .is_some_and(|a| a.layout == Layout::Native)
+                {
+                    let head = t::space_head::T
+                        .get(tx, &t::space_head::key(&space))?
+                        .map_or(0, |h| h.seq);
+                    Some(native::report(&chains, tx, space, &row, head, now)?)
+                } else {
+                    None
+                };
                 spaces.push(OperatorSpace {
                     home: homes[&row.namespace].as_deref() == Some(space.as_slice()),
                     id: hex::encode(space),
@@ -130,7 +153,8 @@ impl Pools {
                     parent: row.parent.map(hex::encode),
                     created_ms: row.created_ms,
                     confidentiality: row.confidentiality,
-                    assignment: get(tx, BINDING, &space)?,
+                    assignment,
+                    publication,
                     operation: get::<Job>(tx, moves::JOB, &space)?.map(|job| job.progress),
                 });
             }
@@ -206,11 +230,6 @@ impl Pools {
                     return Err(ControlError::Stale);
                 }
                 if let Some(dest) = destination {
-                    if current.as_ref().is_some_and(|a| a.layout == Layout::Native) {
-                        return Err(ControlError::Invalid(
-                            "Detach the native tree before moving the storage pool.",
-                        ));
-                    }
                     if !self.names.contains_key(&dest.pool) {
                         return Err(ControlError::Invalid("Select a configured pool."));
                     }
@@ -231,7 +250,9 @@ impl Pools {
                     "Measure usage"
                 }
             }
-            Change::Start if status == Stage::Ready && current == job.progress.source => {
+            Change::Start | Change::Disconnect { .. }
+                if status == Stage::Ready && current == job.progress.source =>
+            {
                 let dest = job
                     .progress
                     .destination
@@ -240,11 +261,27 @@ impl Pools {
                 if !self.names.contains_key(&dest.pool) {
                     return Err(ControlError::Stale);
                 }
+                let native_source = current.as_ref().is_some_and(|a| a.layout == Layout::Native);
+                match cmd {
+                    Change::Disconnect { head, published } if native_source => {
+                        native::detach(tx, &space, *head, *published, now)?
+                    }
+                    Change::Start if !native_source => {}
+                    _ => {
+                        return Err(ControlError::Invalid(
+                            "Review the native copy and confirm disconnection before moving.",
+                        ));
+                    }
+                }
                 // New allocations go straight to the new pool. A previously
                 // authorized upload must recheck this binding before commit.
                 put(tx, BINDING, &space, dest)?;
                 job.begin();
-                "Start move"
+                if native_source {
+                    "Disconnect native files and start move"
+                } else {
+                    "Start move"
+                }
             }
             Change::Pause if status == Stage::Copying => {
                 job.progress.stage = Stage::Paused;

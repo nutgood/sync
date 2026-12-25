@@ -641,10 +641,11 @@ impl Api {
         &self,
         id: SpaceId,
         writer: AccountId,
+        placement: u64,
     ) -> Result<fsync_proto::native::StorageStatus, Error> {
         self.json_resp(
             Req::new(Method::Put, format!("/v1/spaces/{id}/storage"))
-                .json(&fsync_proto::native::Activate { writer })?
+                .json(&fsync_proto::native::Activate { writer, placement })?
                 .idem(crate::retry::idempotency_key()?),
         )
         .await

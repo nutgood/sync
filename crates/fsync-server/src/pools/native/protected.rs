@@ -11,8 +11,8 @@ use std::io::{Seek, Write};
 use tree::{Checked, Digest, Failure, Revision, Staged, Tree};
 use work::Lease;
 
-const INDEX: &[u8] = b"native/index/1/";
-const ITEM: &[u8] = b"native/opaque/1/";
+pub(super) const INDEX: &[u8] = b"native/index/1/";
+pub(super) const ITEM: &[u8] = b"native/opaque/1/";
 
 #[derive(Serialize, Deserialize)]
 struct Index {

@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     AppState, Ms,
     auth::Principal,
-    domain::state::{Need, SpaceAuth, authorize_space},
+    domain::state::{ChainCache, Need, SpaceAuth, authorize_space},
     store::tables::{self as t, AccountKind, AccountStatus},
 };
 use fsync_proto::{
@@ -26,6 +26,8 @@ const STATE: &[u8] = b"native/status/1/";
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    placement: u64,
     writer: Option<AccountId>,
     enabled: bool,
     #[serde(default)]
@@ -55,15 +57,19 @@ fn require_plain(tx: &mut dyn ReadTx, space: &Space, auth: &SpaceAuth) -> ApiRes
 }
 
 fn granted(
+    chains: &ChainCache,
     tx: &mut dyn ReadTx,
     space: &Space,
     owner: Account,
     writer: Account,
     now: Ms,
 ) -> Result<bool, StoreError> {
-    if !t::account::T
-        .get(tx, &t::account::key(&owner))?
-        .is_some_and(|a| a.status == AccountStatus::Active && a.kind == AccountKind::Person)
+    if !chains
+        .load(tx, &owner)?
+        .is_some_and(|c| c.machine_registered(&AccountId(writer)))
+        || !t::account::T
+            .get(tx, &t::account::key(&owner))?
+            .is_some_and(|a| a.status == AccountStatus::Active && a.kind == AccountKind::Person)
         || !t::account::T
             .get(tx, &t::account::key(&writer))?
             .is_some_and(|a| {
@@ -84,6 +90,74 @@ fn granted(
         }))
 }
 
+// Revocation in the owner chain takes effect even if the client that
+// revoked the service has not yet removed its space membership.
+fn revoked(
+    chains: &ChainCache,
+    tx: &mut dyn ReadTx,
+    owner: Account,
+    writer: AccountId,
+) -> Result<bool, StoreError> {
+    Ok(chains.load(tx, &owner)?.is_some_and(|chain| {
+        chain
+            .machines()
+            .any(|(id, machine)| *id == writer && machine.revoked_n.is_some())
+    }))
+}
+
+pub(super) fn report(
+    chains: &ChainCache,
+    tx: &mut dyn ReadTx,
+    space: Space,
+    row: &t::SpaceRow,
+    head: u64,
+    now: Ms,
+) -> Result<StorageStatus, StoreError> {
+    let layout = layout(tx, &space)?;
+    let native = layout == Layout::Native;
+    let mut state = if native {
+        get::<State>(tx, STATE, &space)?.unwrap_or_default()
+    } else {
+        State::default()
+    };
+    let plain = row.confidentiality == Confidentiality::Plaintext;
+    if let Some(writer) = state.writer
+        && revoked(chains, tx, row.owner, writer)?
+    {
+        state.writer = None;
+    }
+    let publication = if !native {
+        Publication::Managed
+    } else if plain && !state.enabled {
+        Publication::AwaitingApproval
+    } else if plain
+        && !match state.writer {
+            Some(id) => granted(chains, tx, &space, row.owner, id.0, now)?,
+            None => false,
+        }
+    {
+        Publication::Paused
+    } else if state.reason.is_some() {
+        Publication::Failed
+    } else if state.published == Some(head) {
+        Publication::Published
+    } else {
+        Publication::Pending
+    };
+    Ok(StorageStatus {
+        space_id: SpaceId(space),
+        confidentiality: row.confidentiality,
+        layout,
+        head,
+        published: state.published,
+        checked_ms: state.checked_ms,
+        state: publication,
+        reason: state.reason,
+        writer: state.writer,
+        can_activate: false,
+    })
+}
+
 pub(crate) async fn status(
     st: &AppState,
     principal: Principal,
@@ -93,45 +167,43 @@ pub(crate) async fn status(
     run_read(st.meta.clone(), move |tx| {
         let now = st.now_ms();
         let auth = authorize_space(&st.chains, tx, &principal, space, Need::Read, now)?;
-        let layout = layout(tx, &space)?;
-        let confidentiality = auth.space.confidentiality;
-        let head = auth.head.map_or(0, |h| h.seq);
-        let state = get::<State>(tx, STATE, &space)?.unwrap_or_default();
-        let native = layout == Layout::Native;
-        let plain = confidentiality == Confidentiality::Plaintext;
-        let can_activate = native && plain && !state.enabled && auth.role == "owner";
-        let publication = if !native {
-            Publication::Managed
-        } else if plain && !state.enabled {
-            Publication::AwaitingApproval
-        } else if plain
-            && !match state.writer {
-                Some(id) => granted(tx, &space, auth.space.owner, id.0, now)?,
-                None => false,
-            }
+        let mut result = report(
+            &st.chains,
+            tx,
+            space,
+            &auth.space,
+            auth.head.map_or(0, |h| h.seq),
+            now,
+        )?;
+        if matches!(
+            result.state,
+            Publication::AwaitingApproval | Publication::Paused
+        ) && auth.role == "owner"
+            && let Principal::Session { session, .. } = &principal
         {
-            Publication::Paused
-        } else if state.reason.is_some() {
-            Publication::Failed
-        } else if state.published == Some(head) {
-            Publication::Published
-        } else {
-            Publication::Pending
-        };
-        Ok(StorageStatus {
-            space_id: SpaceId(space),
-            confidentiality,
-            layout,
-            head,
-            published: state.published,
-            checked_ms: state.checked_ms,
-            state: publication,
-            reason: state.reason,
-            writer: state.writer,
-            can_activate,
-        })
+            result.can_activate = st.chains.load(tx, &auth.space.owner)?.is_some_and(|c| {
+                c.is_primary_holder(&fsync_proto::ids::DeviceId(session.device_id))
+            });
+        }
+        Ok(result)
     })
     .await
+}
+
+fn reusable(
+    st: &AppState,
+    tx: &mut dyn ReadTx,
+    space: &Space,
+    owner: Account,
+) -> Result<Option<replica::Identity>, StoreError> {
+    let Some(saved) = get::<replica::Identity>(tx, IDENTITY, space)? else {
+        return Ok(None);
+    };
+    if revoked(&st.chains, tx, owner, saved.writer)? {
+        Ok(None)
+    } else {
+        Ok(Some(saved))
+    }
 }
 
 /// Generation never holds a transaction open. Concurrent prepares all return
@@ -143,18 +215,22 @@ pub(crate) async fn prepare(
 ) -> ApiResult<PublisherOffer> {
     let ctx = st.clone();
     let who = principal.clone();
-    let (owner, ns, prior) = run_read(st.meta.clone(), move |tx| {
+    let (owner, ns, prior, placement) = run_read(st.meta.clone(), move |tx| {
         let auth = authorize_space(&ctx.chains, tx, &who, space, Need::Owner, ctx.now_ms())?;
         require_plain(tx, &space, &auth)?;
-        let old = get::<replica::Identity>(tx, IDENTITY, &space)?;
+        let old = reusable(&ctx, tx, &space, auth.space.owner)?;
         Ok::<_, ApiError>((
             auth.space.owner,
             auth.space.namespace,
             old.map(|i| i.registration),
+            get::<State>(tx, STATE, &space)?
+                .unwrap_or_default()
+                .placement,
         ))
     })
     .await?;
     let offer = move |bytes| PublisherOffer {
+        placement,
         space_id: SpaceId(space),
         registration: B64(bytes),
     };
@@ -173,15 +249,20 @@ pub(crate) async fn prepare(
             ctx.now_ms(),
         )?;
         require_plain(tx, &space, &auth)?;
-        if let Some(saved) = get::<replica::Identity>(tx, IDENTITY, &space)? {
+        let mut state = get::<State>(tx, STATE, &space)?.unwrap_or_default();
+        if state.placement != placement {
+            return Err(ApiError::invalid("storage changed during review"));
+        }
+        if let Some(saved) = reusable(&ctx, tx, &space, owner)? {
             return Ok(offer(saved.registration));
         }
         put(tx, IDENTITY, &space, &proposed)?;
-        let state = State {
-            writer: Some(proposed.writer),
-            ..Default::default()
-        };
-        put(tx, STATE, &space, &state)?;
+        // Keep the root identity and publication receipts. Never replay the
+        // old service's credentials, local state or unsent work as its replacement.
+        state.writer = Some(proposed.writer);
+        state.enabled = false;
+        state.lease = None;
+        state.schedule(tx, &space, None)?;
         Ok(offer(proposed.registration.clone()))
     })
     .await
@@ -192,6 +273,7 @@ pub(crate) async fn activate(
     principal: Principal,
     space: Space,
     writer: AccountId,
+    placement: u64,
 ) -> ApiResult<StorageStatus> {
     let ctx = st.clone();
     let who = principal.clone();
@@ -201,12 +283,15 @@ pub(crate) async fn activate(
         let auth = authorize_space(&ctx.chains, tx, &who, space, Need::Owner, now)?;
         require_plain(tx, &space, &auth)?;
         let mut state = get::<State>(tx, STATE, &space)?.unwrap_or_default();
-        if state.writer != Some(writer) || !granted(tx, &space, auth.space.owner, writer.0, now)? {
+        if state.placement != placement
+            || state.writer != Some(writer)
+            || !granted(&ctx.chains, tx, &space, auth.space.owner, writer.0, now)?
+        {
             return Err(ApiError::invalid(
                 "grant the dedicated native writer direct write access first",
             ));
         }
-        if !state.enabled {
+        if !state.enabled || state.lease.is_none() {
             state.enabled = true;
             state.schedule(tx, &space, Some(scheduled))?;
         }
@@ -215,4 +300,49 @@ pub(crate) async fn activate(
     .await?;
     st.kicks.kick(crate::Worker::NativeFiles);
     status(st, principal, space).await
+}
+
+/// A layout move is metadata-only for an existing pool. Keep the verified
+/// Sync log and all ordinary files intact. Old path baselines and approvals
+/// belong exclusively to the old root. A new plaintext target must ask again.
+pub(super) fn detach(
+    tx: &mut dyn WriteTx,
+    space: &Space,
+    reviewed_head: u64,
+    reviewed_publication: Option<u64>,
+    now: Ms,
+) -> Result<(), ControlError> {
+    let old = get::<State>(tx, STATE, space)?.unwrap_or_default();
+    let head = t::space_head::T
+        .get(tx, &t::space_head::key(space))?
+        .map_or(0, |h| h.seq);
+    if head != reviewed_head || old.published != reviewed_publication {
+        return Err(ControlError::Stale);
+    }
+    if old.lease.is_some() && old.due.is_some_and(|until| until > now) {
+        return Err(ControlError::Invalid(
+            "A scan is running. Wait for it to finish, then confirm again.",
+        ));
+    }
+    let mut fresh = State {
+        placement: old
+            .placement
+            .checked_add(1)
+            .ok_or_else(|| invalid("placement overflow"))?,
+        writer: old.writer,
+        due: old.due,
+        ..State::default()
+    };
+    fresh.schedule(tx, space, None)?;
+    clear_index(tx, space)?;
+    Ok(())
+}
+
+fn clear_index(tx: &mut dyn WriteTx, space: &Space) -> Result<(), StoreError> {
+    tx.delete(Table::Host, &[protected::INDEX, space].concat())?;
+    for kind in [protected::ITEM, receipts::RECEIPT] {
+        let prefix = [kind, space].concat();
+        tx.delete_range(Table::Host, KeyRange::prefix(&prefix, &mut Vec::new()))?;
+    }
+    Ok(())
 }

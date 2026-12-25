@@ -167,7 +167,7 @@ async fn activate(
     let id = super::parse_hex::<16>(&space, "space_id")?;
     let body = a.json::<fsync_proto::native::Activate>()?;
     Ok(super::json(
-        &crate::pools::native::activate(&st, a.principal, id, body.writer).await?,
+        &crate::pools::native::activate(&st, a.principal, id, body.writer, body.placement).await?,
     ))
 }
 

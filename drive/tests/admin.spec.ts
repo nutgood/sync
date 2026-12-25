@@ -320,11 +320,16 @@ test("an operator can review and verify a space move and set future assignments"
     await expect(section).toBeVisible();
     await button(page,"Storage defaults").click();
     await page.getByRole("combobox",{name:"Server-readable spaces"}).selectOption("archive");
+    await page.getByRole("combobox",{name:"Server-readable layout"}).selectOption("native");
     await screenshot(page,"admin-defaults");
     await button(page,"Save defaults").click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     const configured=await list();
-    expect(configured.overrides.plaintext.pool).toBe("archive");
+    expect(configured.overrides.plaintext).toMatchObject({pool:"archive",layout:"native"});
+    await button(page,"Storage defaults").click();
+    await expect(page.getByRole("combobox",{name:"Server-readable layout"})).toHaveValue("native");
+    await button(page,"Save defaults").click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
     expect(configured.spaces[0].assignment.pool).toBe("studio");
     const conflict=await request.patch(endpoint,{headers,data:{previous:before.overrides,next:before.overrides}});
     expect(conflict.status()).toBe(409);
@@ -352,6 +357,48 @@ test("an operator can review and verify a space move and set future assignments"
     expect(readdirSync(join(root,"archive","spaces",space,"objects")).length).toBeGreaterThan(0);
     await button(page,"Close").click();
     await screenshot(page,"admin-spaces",section);
+    // Switch layouts in place without migrating any chunks. Review an
+    // explicit disconnect before returning to managed storage.
+    await section.getByRole("button",{name:/Manage storage for/}).click();
+    const poolSelect=page.getByRole("combobox",{name:"Destination pool"});
+    const layoutSelect=page.getByRole("combobox",{name:"Destination layout"});
+    await poolSelect.selectOption("archive");
+    await expect(button(page,"Review move")).toBeDisabled();
+    await layoutSelect.selectOption("native");
+    await button(page,"Review move").click();
+    await button(page,"Start move").click();
+    await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
+    const native=(await list()).spaces[0];
+    expect(native.id).toBe(space);
+    expect(native.assignment).toEqual({pool:"archive",layout:"native"});
+    expect(native.operation.copied_bytes).toBe(0);
+    await owner.reload();
+    const status=owner.locator(".publication button");
+    if(native.confidentiality==="plaintext") {
+      await expect(status).toContainText("Review access");
+      await status.click();
+      await button(owner,"Allow external access").click();
+    } else {
+      await sync(owner);
+    }
+    await expect(status).toContainText("Published",{timeout:35_000});
+    await button(page,"Refresh status").click();
+    await expect(page.getByText("Published",{exact:true})).toBeVisible();
+    const ordinary=join(root,"archive","spaces",space,"files");
+    const published=readdirSync(ordinary);
+    expect(published).toHaveLength(1);
+    expect(published[0]).toMatch(native.confidentiality==="plaintext" ? /^Project report\.pdf$/ : /^[0-9a-f]+\.fsync$/);
+    await poolSelect.selectOption("archive");
+    await layoutSelect.selectOption("managed");
+    await button(page,"Review move").click();
+    await expect(button(page,"Disconnect and move")).toBeDisabled();
+    await screenshot(page,"admin-native");
+    await page.getByRole("checkbox",{name:/checked the external files/}).check();
+    await button(page,"Disconnect and move").click();
+    await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
+    expect((await list()).spaces[0].assignment).toEqual({pool:"archive",layout:"managed"});
+    expect(readdirSync(ordinary)).toEqual(published);
+    await button(page,"Close").click();
     await page.setViewportSize({width:390,height:844});
     await section.scrollIntoViewIfNeeded();
     await expect(section).toBeVisible();

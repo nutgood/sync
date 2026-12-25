@@ -112,7 +112,9 @@ async fn setup(count: u8, corrupt: bool) -> (TestServer, TestOptions, tempfile::
 async fn progress(st: &AppState) -> Progress {
     let state = st.clone();
     run_read(st.meta.clone(), move |tx| {
-        let mut page = state.pools.account(tx, state.cfg.spaces, OWNER, None)?;
+        let mut page = state
+            .pools
+            .account(tx, state.cfg.spaces, OWNER, None, state.now_ms())?;
         assert_eq!(page.spaces.len(), 1);
         Ok::<_, ControlError>(page.spaces.remove(0).operation.unwrap())
     })

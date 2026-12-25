@@ -80,8 +80,12 @@ impl Space {
                 self.flush().await?;
             }
         }
-        let status =
-            self.checked_storage(self.inner.api.activate_publisher(self.id, writer).await?)?;
+        let status = self.checked_storage(
+            self.inner
+                .api
+                .activate_publisher(self.id, writer, offer.placement)
+                .await?,
+        )?;
         if status.layout != Layout::Native || status.writer != Some(writer) {
             return Err(Error::Protocol(
                 "native writer changed during activation".into(),

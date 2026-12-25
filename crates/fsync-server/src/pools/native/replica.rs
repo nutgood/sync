@@ -193,7 +193,8 @@ pub(super) async fn resume(lease: &work::Lease) -> tree::Checked<fsync_client::S
         st.cfg
             .data_dir
             .join("native-replicas")
-            .join(hex::encode(id)),
+            .join(hex::encode(id))
+            .join(hex::encode(writer.0)),
     )
     .map_err(|_| Failure::Unavailable)?;
     if store

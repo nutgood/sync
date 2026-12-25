@@ -198,7 +198,12 @@ async fn inspect_checkpoint(
     assert!(found > 0);
 }
 
-async fn relocate(st: &AppState, space: SpaceId, destination: &str) {
+async fn relocate(
+    st: &AppState,
+    space: SpaceId,
+    destination: &str,
+    layout: fsync_server::pools::Layout,
+) {
     use fsync_server::{
         Worker, Workers,
         pools::{Assignment, Change, ControlError, Layout, Stage},
@@ -217,7 +222,9 @@ async fn relocate(st: &AppState, space: SpaceId, destination: &str) {
     let page = || {
         let st = st.clone();
         run_read(st.meta.clone(), move |tx| {
-            let page = st.pools.account(tx, st.cfg.spaces, owner, None)?;
+            let page = st
+                .pools
+                .account(tx, st.cfg.spaces, owner, None, st.now_ms())?;
             Ok::<_, ControlError>(
                 page.spaces
                     .into_iter()
@@ -235,7 +242,7 @@ async fn relocate(st: &AppState, space: SpaceId, destination: &str) {
     };
     let dest = Assignment {
         pool: destination.into(),
-        layout: Layout::Managed,
+        layout,
     };
     let current = page().await.unwrap();
     send(
@@ -252,9 +259,40 @@ async fn relocate(st: &AppState, space: SpaceId, destination: &str) {
     assert_eq!(preview.assignment, current.assignment);
     let review = preview.operation.unwrap();
     assert_eq!(review.stage, Stage::Ready);
-    assert_eq!(review.planned_bytes, review.reviewed_bytes);
-    assert!(review.planned_bytes > 4_000_000);
-    send(Change::Start, Some(review.revision)).await.unwrap();
+    if current
+        .assignment
+        .as_ref()
+        .is_some_and(|a| a.pool == destination)
+    {
+        assert_eq!(review.planned_bytes, 0);
+    } else {
+        assert_eq!(review.planned_bytes, review.reviewed_bytes);
+        if current.publication.is_none() && layout == Layout::Managed {
+            assert!(review.planned_bytes > 4_000_000);
+        }
+    }
+    let action = if let Some(visible) = preview.publication {
+        // A legacy move request cannot silently disconnect an external tree.
+        assert!(matches!(
+            send(Change::Start, Some(review.revision.clone())).await,
+            Err(ControlError::Invalid(_))
+        ));
+        let stale = Change::Disconnect {
+            head: visible.head + 1,
+            published: visible.published,
+        };
+        assert!(matches!(
+            send(stale, Some(review.revision.clone())).await,
+            Err(ControlError::Stale)
+        ));
+        Change::Disconnect {
+            head: visible.head,
+            published: visible.published,
+        }
+    } else {
+        Change::Start
+    };
+    send(action, Some(review.revision)).await.unwrap();
     workers.run(Worker::StorageMoves).await.unwrap();
     let after = page().await.unwrap();
     assert_eq!(after.assignment, Some(dest));
@@ -385,7 +423,7 @@ async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
     let st = env.server.server().state();
     if st.cfg.storage_file.is_some() {
         for target in ["archive", "library"] {
-            relocate(st, s, target).await;
+            relocate(st, s, target, fsync_server::pools::Layout::Managed).await;
             inspect_checkpoint(st, mode, s, cp.clone()).await;
             for (head, bytes) in heads.iter().zip([&offline, &web]) {
                 inspect(st, mode, s, head.seq.unwrap(), head.id, bytes).await;
@@ -1145,7 +1183,15 @@ fn native_approval() {
             .unwrap();
         assert_eq!(a.storage_status().await.unwrap().writer, Some(id));
         device.sync.machines().revoke(id).await.unwrap();
-        assert_eq!(a.storage_status().await.unwrap().state, Publication::Paused);
+        let revoked = a.storage_status().await.unwrap();
+        assert_eq!(revoked.state, Publication::Paused);
+        assert!(revoked.can_activate);
+        assert!(revoked.writer.is_none());
+        let renewed = a.enable_native().await.unwrap().writer.unwrap();
+        assert_ne!(id, renewed);
+        let ready = published(&env, &a).await;
+        assert_eq!(ready.writer, Some(renewed));
+        assert_eq!(a.machine_members().unwrap()[0].account_id, renewed);
     });
 }
 
@@ -1156,16 +1202,18 @@ async fn native_scan(env: &TestEnv, space: &fsync_client::Space) -> fsync_client
     let _ = space.storage_status().await.unwrap();
     env.advance(std::time::Duration::from_secs(11));
     let workers = Workers::new(env.server.server().state().clone());
-    assert_eq!(
-        workers
-            .run(Worker::NativeFiles)
-            .await
-            .unwrap()
-            .count(Worker::NativeFiles),
-        1,
-        "expected a due scan"
-    );
-    space.storage_status().await.unwrap()
+    // Another space (for instance the encrypted vault) may also be due.
+    let count = workers
+        .run(Worker::NativeFiles)
+        .await
+        .unwrap()
+        .count(Worker::NativeFiles);
+    assert!(count > 0, "expected a due scan");
+    let checked = space.storage_status().await.unwrap();
+    if checked.state == fsync_client::Publication::Published {
+        assert!(checked.checked_ms.is_some_and(|t| t > 0));
+    }
+    checked
 }
 
 async fn published(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::StorageStatus {
@@ -1486,7 +1534,7 @@ async fn native_conformance(mut opts: TestOptions) {
     assert!(external.read(s, "Reports/Office.txt").await.is_none());
     drop((n, m, doc, a, b));
     let stopped = peer.stop().await;
-    drop(desktop.stop().await);
+    let saved_primary = desktop.stop().await;
     opts.initial_offset_ms = env.server.clock.offset_ms();
     let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
     let env = TestEnv {
@@ -1519,6 +1567,48 @@ async fn native_conformance(mut opts: TestOptions) {
     published(&env, &b).await;
     peer.flush().await;
     assert!(b.node(&format!("/{moved}")).await.unwrap().is_none());
+    let check = b"visible only after approving the new destination";
+    let fresh = put(&b, "/Keep.txt", check).await;
+    peer.flush().await;
+    published(&env, &b).await;
+    let st = env.server.server().state();
+    use fsync_server::pools::Layout;
+    relocate(st, s, "archive", Layout::Native).await;
+    let archive = temp
+        .path()
+        .join("archive/spaces")
+        .join(s.to_hex())
+        .join("files/Keep.txt");
+    assert_eq!(
+        b.storage_status().await.unwrap().state,
+        fsync_client::Publication::AwaitingApproval
+    );
+    assert!(!archive.exists());
+    assert!(!b.storage_status().await.unwrap().can_activate);
+    assert!(b.enable_native().await.is_err());
+    let desktop = saved_primary.start(&env).await;
+    let a = desktop
+        .sync
+        .home(HOME, Confidentiality::Plaintext)
+        .await
+        .unwrap();
+    assert!(a.storage_status().await.unwrap().can_activate);
+    assert_eq!(a.enable_native().await.unwrap().writer, Some(writer));
+    published(&env, &b).await;
+    assert_eq!(std::fs::read(&archive).unwrap(), check);
+    assert_eq!(external.read(s, "Keep.txt").await.unwrap(), check);
+    external
+        .write(s, "Keep.txt", Some(b"detached".to_vec()))
+        .await;
+    published(&env, &b).await;
+    peer.flush().await;
+    assert_eq!(fresh.read_all().await.unwrap(), check);
+    relocate(st, s, "archive", Layout::Managed).await;
+    let detached = b.storage_status().await.unwrap();
+    assert_eq!(detached.state, fsync_client::Publication::Managed);
+    assert!(detached.writer.is_none());
+    assert_eq!(std::fs::read(&archive).unwrap(), check);
+    assert_eq!(fresh.read_all().await.unwrap(), check);
 }
 
 #[cfg(target_os = "linux")]
@@ -1637,6 +1727,28 @@ async fn native_vault(mut opts: TestOptions) {
     let n = a.node(FILE).await.unwrap().unwrap();
     assert_eq!(n.protected_filename().unwrap(), name);
     assert!(n.read_all().await.unwrap() == bytes);
+    relocate(
+        env.server.server().state(),
+        id,
+        "archive",
+        fsync_server::pools::Layout::Native,
+    )
+    .await;
+    assert_eq!(
+        a.storage_status().await.unwrap().state,
+        Publication::Pending
+    );
+    owner.flush().await;
+    let latest = published(&env, &a).await;
+    assert!(latest.writer.is_none());
+    let fresh = temp
+        .path()
+        .join("archive/spaces")
+        .join(id.to_hex())
+        .join("files")
+        .join(&name);
+    assert!(std::fs::read(fresh).unwrap() == sealed);
+    assert!(external.read(id, &name).await.unwrap() == sealed);
 }
 
 #[cfg(target_os = "linux")]

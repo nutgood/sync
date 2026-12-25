@@ -19,11 +19,11 @@
   const title=$derived(plain ? "External files" : "Protected files");
   const phase=$derived(status?.state);
   const ready=$derived(online && !stale && phase==="published");
-  const approval=$derived(phase==="awaiting_approval" && status?.can_activate);
+  const approval=$derived((phase==="awaiting_approval" || phase==="paused") && status?.can_activate);
   const label=$derived(!online || stale ? "Last known status" :
     ready ? "Published" : phase==="failed" ? "Retrying" :
-    phase==="paused" ? "Paused" : phase==="pending" ? "Publication pending" :
-    approval ? "Review access" : "Owner approval needed");
+    phase==="paused" ? (approval ? "Paused · Review access" : "Paused") : phase==="pending" ? "Publication pending" :
+    approval ? "Review access" : space.role==="owner" ? "Primary device needed" : "Owner approval needed");
 
   // Recheck on reconnect, on returning to a tab and after a local write.
   // Only native spaces need a regular publication check.
@@ -90,6 +90,7 @@
       <div class="details">
         <strong><bdi>{space.root?.name || "My Drive"}</bdi></strong>
         {#if approval}
+          {#if phase==="paused"}<p>Publication is paused. Approving will {status.writer ? "restore the writer’s access" : "create a replacement writer"}. Files edited while paused will be checked again.</p>{/if}
           <p>Drive will publish regular files and folders in their original format. Anyone with access to the folder or bucket can read them, even outside Drive.</p>
           <p>External edits, renames and deletions will sync back here. A dedicated service account will have write access to this space and its history until you revoke it under Service accounts.</p>
           <p>Cloud documents and app data stay in Sync. Turning off access later leaves existing external copies in place.</p>
@@ -105,7 +106,11 @@
           {:else if phase==="paused"}
             <p>External changes are paused. The owner can check the writer in Service accounts.</p>
           {:else if phase==="awaiting_approval"}
-            <p>The space owner must approve external access first.</p>
+            {#if space.role==="owner"}
+              <p>To approve the external writer, open this space on the device that set up your Drive or another device with your primary key. You can still use your files here.</p>
+            {:else}
+              <p>The space owner must approve external access first.</p>
+            {/if}
           {:else if phase==="failed"}
             <p role="alert">{status.reason || "The last check failed."} The server will retry automatically.</p>
           {/if}

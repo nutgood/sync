@@ -64,6 +64,9 @@ pub struct StorageStatus {
 /// Public part of a dedicated service identity. Never a private key or a session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PublisherOffer {
+    /// Opaque placement revision. An in-flight approval cannot authorize
+    /// publication on a different disk or bucket after a pool move.
+    pub placement: u64,
     /// Requested space.
     pub space_id: SpaceId,
     /// Self-signed machine registration.
@@ -74,6 +77,9 @@ pub struct PublisherOffer {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Activate {
+    /// Opaque placement revision. An in-flight approval cannot authorize
+    /// publication on a different disk or bucket after a pool move.
+    pub placement: u64,
     /// Must match both the prepared registration and the space's keyring.
     pub writer: AccountId,
 }

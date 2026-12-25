@@ -90,7 +90,7 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
         };
         let allowed = match state.writer {
             Some(writer) if info.confidentiality == Confidentiality::Plaintext => {
-                granted(tx, &space, info.owner, writer.0, now)?
+                granted(&st.chains, tx, &space, info.owner, writer.0, now)?
             }
             None if info.confidentiality == Confidentiality::E2ee => true,
             _ => false,
@@ -139,7 +139,7 @@ impl Lease {
         match state.writer {
             Some(id)
                 if info.confidentiality == Confidentiality::Plaintext
-                    && granted(tx, space, info.owner, id.0, now)? => {}
+                    && granted(&self.st.chains, tx, space, info.owner, id.0, now)? => {}
             None if info.confidentiality == Confidentiality::E2ee => {}
             _ => return Ok(None),
         }

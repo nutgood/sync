@@ -5,7 +5,7 @@ use fsync_client::{NodeId, VersionId};
 use tree::{Checked, Digest, Failure, Revision};
 use work::Lease;
 
-const RECEIPT: &[u8] = b"native/path/1/";
+pub(super) const RECEIPT: &[u8] = b"native/path/1/";
 pub(super) type History = BTreeMap<String, Receipt>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
