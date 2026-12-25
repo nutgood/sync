@@ -88,7 +88,7 @@ export const encryptedSamples = rows("encrypted", 144);
 export const recoverySamples = rows("recovery", 9);
 export const studies = [
   {key: "libraries", label: "Native files", title: "Native library transfers", note: "Drive in Chromium · Ordinary files on a Linux host"},
-  {key: "encrypted", label: "Encrypted files", title: "Encrypted transfers by storage", note: "Two paired browsers · Four self-hosted configurations"},
+  {key: "encrypted", label: "Encrypted files", title: "Encrypted transfers by storage", note: "Release d5b6b36 · Paired browsers · Four storage configurations"},
   {key: "clusters", label: "Cluster API", title: "Cluster throughput and latency", note: "Two APIs · Shared object store · One physical test host"},
   {key: "bursts", label: "One account", title: "FoundationDB account limits", note: "One signed session · 128 verified reads · S3 storage"},
   {key: "reconnects", label: "Reconnects", title: "Time to resume sync", note: "Two API replicas · Five timed trials · One physical host"},

@@ -109,7 +109,7 @@ instances on the same host. Each instance has a pool of twelve.
 
 ## Hosting
 
-The five hosting views measure different parts of a deployment. Use the
+The six hosting views measure different parts of a deployment. Use the
 [scale guide](../../scale.md) for setup, environment variables and safety
 checks. The [CSV exporter](../../../drive/demo/performance/record.py)
 rejects missing or duplicate samples and emits only the columns used in the
@@ -122,11 +122,10 @@ profiles, and a combined API and Drive server on one Ryzen 9 9950X host.
 The link simulator shares its limit across connections in each direction.
 It adds delay only between the browsers and Sync. Storage and database
 traffic remain local to the host. Other tests shared the machine during
-parts of the runs. The encrypted uncapped and gigabit results use a
-complete second pass with builds and recovery drills stopped. In the
-original pass the 1 GB uncapped FoundationDB upload took a median 18.6 s.
-The same build took 12.7 s in the second pass. Use these measurements to
-identify bottlenecks and remeasure on the target installation.
+parts of the runs. In an [earlier study on `8f036ca`](https://github.com/nutgood/sync/blob/d5b6b36dbd593d7268d901f232c55eda934b29d8/docs/impl/benchmarks/encrypted.csv),
+an uncapped 1 GB upload on FoundationDB took a median 18.6 s with
+builds and recovery drills running and 12.7 s after stopping them.
+Remeasure on the target installation.
 
 - **Native files** compares `32b364c` with `8f036ca` on a local Linux
   directory with managed history. The earlier path sends one part at a
@@ -136,8 +135,10 @@ identify bottlenecks and remeasure on the target installation.
   trial for the earlier build used a new browser after a test interruption.
   A native upload ends when the published file is visible in Drive. The
   test checks the file on disk and the copy saved by the browser.
-- **Encrypted files** uses `8f036ca` and two paired profiles. The four
-  configurations are SQLite with local files, PostgreSQL 19 with an NFS 4.1
+- **Encrypted files** uses the [published Linux amd64 image](https://github.com/nutgood/sync/actions/runs/51738844411)
+  for `d5b6b36` and two paired profiles. The image index is
+  `ghcr.io/nutgood/sync-host@sha256:dc7a2e38011ddec5b88c52eb7202023998b88b6576d06dbaf15aebb1f0f500c6`.
+  The configurations are SQLite with local files, PostgreSQL 19 with an NFS 4.1
   export, PostgreSQL 19 with S3, and FoundationDB 7.4.8 with S3. The NFS
   export used Ganesha with a disk-backed volume. The S3 tests used RustFS
   over TLS. These runs use one API per deployment. The FoundationDB
@@ -145,7 +146,11 @@ identify bottlenecks and remeasure on the target installation.
   of the four configurations rotates between trials. Paired browsers start
   fresh for each configuration, trial and link. Within one run the file
   sizes increase from 1 MB to 1 GB. Each new upload is unique within its
-  account. Upload timing ends when the peer can open the file.
+  account. Upload timing ends when the peer can open the file. The
+  runner stopped between groups after 64 transfers. The export keeps
+  the first complete group for each configuration, trial and link,
+  excluding duplicate attempts during the restart. All 144 transfers
+  include verification of the saved file.
 - Feedback measures the first file card after the browser's change event.
   Local and peer times both start at selection. These intervals overlap.
   Download timing starts at the menu action and includes saving the file.
