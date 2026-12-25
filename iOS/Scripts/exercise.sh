@@ -32,6 +32,13 @@ while (( SECONDS < end )); do
                 last=$name
             fi
             ;;
+        "media "*)
+            if [[ ! -f "$cache/measured" ]]; then
+                [[ "$progress" =~ ^media\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || exit 1
+                echo "$DRIVE_PHONE playback bytes before seek, after seek, total: $progress"
+                touch "$cache/measured"
+            fi
+            ;;
         "failed "*) echo "$progress" >&2; exit 1 ;;
         restart)
             sim terminate "$id"

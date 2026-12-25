@@ -1,4 +1,5 @@
 #if DRIVE_TEST && targetEnvironment(simulator)
+import AVFoundation
 import Foundation
 
 /// Built only by the simulator test configuration. The harness writes one
@@ -6,11 +7,15 @@ import Foundation
 @MainActor enum Simulation {
     private struct Fixture: Decodable {
         var drive, user, password, recovery: String
+        var movie: Bool
     }
     private enum Failure: Error { case check }
     private static let cache = URL.cachesDirectory
     private static let fm = FileManager.default
     private static var stage = "startup"
+    static weak var player: AVPlayer?
+    static var mediaBytes = 0
+    static var didReadTail = false
 
     static func exercise(_ app: DriveStore) async {
         guard ProcessInfo.processInfo.environment["DRIVE_SIMULATION"] == "1" else { return }
@@ -146,6 +151,9 @@ import Foundation
         try await shot("readable")
         try await show(.preview(try item("Studio/Survey.txt")), in: studio, app: app, named: "preview")
         app.trails[.files] = []
+        if f.movie {
+            try await play(try item("Motion.mp4"), app: app)
+        }
         app.area = .starred
         try await shot("starred")
         app.area = .offline
@@ -156,6 +164,28 @@ import Foundation
         try await shot("activity")
         app.area = .settings
         try await shot("account")
+    }
+
+    private static func play(_ movie: Item, app: DriveStore) async throws {
+        stage = "media preview"
+        guard !movie.local, movie.size > 20_000_000 else { throw Failure.check }
+        app.presentation = FilePresentation(panel: .preview(movie), parent: Item.root)
+        try await wait("first frame") {
+            player?.currentItem?.status == .readyToPlay && (player?.currentTime().seconds ?? 0) > 0.3
+        }
+        let before = mediaBytes
+        guard before > 0 && before < movie.size / 2 else { throw Failure.check }
+        stage = "media seek"
+        guard let player else { throw Failure.check }
+        let position = CMTime(seconds: 152, preferredTimescale: 600)
+        await player.seek(to: position, toleranceBefore: .zero, toleranceAfter: .zero)
+        try await wait("after seek") { player.currentTime().seconds > 152.3 && didReadTail }
+        try await shot("player")
+        guard mediaBytes < movie.size && app.library.byID[movie.id]?.local == false else { throw Failure.check }
+        try record("media \(before) \(mediaBytes) \(movie.size)")
+        try await wait("media measurement") { fm.fileExists(atPath: cache.appendingPathComponent("measured").path) }
+        app.presentation = nil
+        try await Task.sleep(for: .milliseconds(700))
     }
 
     private static func relaunch(_ app: DriveStore) async throws {

@@ -141,6 +141,16 @@ async fn run(client: FixtureClient) {
     for name in ["/Design", "/Archive", "/Trip photos"] {
         home.mkdir(name).await.unwrap();
     }
+    let movie = matches!(client, FixtureClient::Phone)
+        .then(|| env::var_os("DRIVE_IOS_MEDIA"))
+        .flatten();
+    if let Some(path) = &movie {
+        let bytes = fs::read(path).expect("iOS generated test movie");
+        assert!((20_000_000..128_000_000).contains(&bytes.len()));
+        home.put("/Motion.mp4", PutSource::Bytes(bytes), Default::default())
+            .await
+            .unwrap();
+    }
     let mut data = vec![0u8; 32 * 1024 * 1024 + 47];
     getrandom::fill(&mut data).unwrap();
     let original = blake3::hash(&data);
@@ -231,7 +241,7 @@ async fn run(client: FixtureClient) {
     fs::write(
         &fixture,
         serde_json::to_vec(&json!({
-            "drive": api, "user": user, "password": password, "recovery": key,
+            "drive": api, "user": user, "password": password, "recovery": key, "movie": movie.is_some(),
         }))
         .unwrap(),
     )

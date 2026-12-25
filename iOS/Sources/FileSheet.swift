@@ -123,6 +123,16 @@ struct ItemDetails: View {
 struct Preview: View {
     let item: Item
     var version: String?
+
+    var body: some View {
+        if version == nil && item.mediaType != nil { MediaPreview(item: item) }
+        else { DownloadPreview(item: item, version: version) }
+    }
+}
+
+struct DownloadPreview: View {
+    let item: Item
+    var version: String?
     @Environment(DriveStore.self) private var drive
     @Environment(\.dismiss) private var dismiss
     @State private var copy: PreparedFile?
