@@ -107,6 +107,13 @@ extension DriveUITests {
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Itinerary.txt").path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
             XCTAssertNotEqual(model.library.workerRevision, beforeMove)
+            model.show(try XCTUnwrap(model.library.byID[itinerary.id]))
+            try await waitFor("online-only preview") { model.preview != nil && model.saving == nil }
+            let previewURL = try XCTUnwrap(model.preview)
+            XCTAssertEqual(try String(contentsOf: previewURL, encoding: .utf8), "Updated on the first device")
+            model.clearPreview()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: previewURL.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
             try await send("moveToTrash", ["node": itinerary.id, "revision": model.library.workerRevision])
             try await waitFor("move to Trash") {
                 model.library.byID[itinerary.id] == nil && model.status?.state == "synced"

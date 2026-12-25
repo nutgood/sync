@@ -89,10 +89,10 @@ package final class DriveModel: ObservableObject {
         error = nil
         disconnected = false
         do {
-            let profile = try Profile.open()
+            let (profile, key) = try Profile.open()
             self.profile = profile
             let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/drive-desktop")
-            try await connect(executable: binary, directory: profile.directory, key: profile.key)
+            try await connect(executable: binary, directory: profile.directory, key: key)
         } catch {
             await stop()
             offlineError = error.localizedDescription
@@ -222,7 +222,7 @@ package final class DriveModel: ObservableObject {
         if item.folder && !reveal { go(.drive, folder: item.id); return }
         guard item.available else { openWeb(); return }
         guard item.local, let root = status?.root else {
-            if item.file { save(item) }
+            if item.file && !reveal { quickLook(item) }
             return
         }
         do {
@@ -234,10 +234,14 @@ package final class DriveModel: ObservableObject {
 
     func quickLook(_ item: Item) {
         guard item.available, item.file, let root = status?.root else { return }
+        guard item.local || saving == nil else { return }
+        guard item.local || status?.paused == false else {
+            error = "Resume sync to preview online-only files."
+            return
+        }
         do {
             clearPreview()
             if item.local { preview = try FinderFiles.existing(item.path, under: root); return }
-            guard saving == nil else { return }
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             quickLookDirectory = directory
@@ -247,6 +251,7 @@ package final class DriveModel: ObservableObject {
                 defer { saving = nil }
                 guard await run("download", ["node": item.id, "destination": dest.path], quiet: true) != nil,
                       !closing, quickLookDirectory == directory else {
+                    if quickLookDirectory == directory { quickLookDirectory = nil }
                     try? FileManager.default.removeItem(at: directory)
                     return
                 }

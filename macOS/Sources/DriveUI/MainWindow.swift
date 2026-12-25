@@ -129,12 +129,7 @@ package struct MainWindow: View {
             } else { SetupView() }
         }
         .frame(minWidth: 780, minHeight: 550)
-        .alert("Disconnect this Mac?", isPresented: $model.disconnectPrompt) {
-            Button("Cancel", role: .cancel) {}
-            Button("Disconnect", role: .destructive) { Task { await model.disconnect() } }
-        } message: {
-            Text("Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder.")
-        }
+        .disconnectAlert($model.disconnectPrompt, model: model)
     }
 }
 

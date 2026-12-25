@@ -6,7 +6,8 @@ import SwiftUI
 struct Preferences: View {
     @EnvironmentObject var model: DriveModel
     @State private var login = SMAppService.mainApp.status
-    @Environment(\.openWindow) private var openWindow
+    @State private var choose = false
+    @State private var disconnect = false
 
     var body: some View {
         Form {
@@ -38,11 +39,7 @@ struct Preferences: View {
                             model.send("locate", ["path": folder.path])
                         }
                     }
-                    Button("Choose files and folders…") {
-                        openWindow(id: "drive")
-                        NSApp.activate(ignoringOtherApps: true)
-                        model.panel = .choose
-                    }
+                    Button("Choose files and folders…") { choose = true }
                     Toggle("Ask before moving Finder deletions to Drive Trash", isOn: Binding(
                         get: { status.askBeforeDelete }, set: { model.send("askBeforeDelete", ["on": $0]) }
                     ))
@@ -77,20 +74,33 @@ struct Preferences: View {
                     HStack {
                         Button("Open Drive on the web") { model.openWeb() }
                         Spacer()
-                        Button("Disconnect…", role: .destructive) {
-                            model.panel = nil
-                            openWindow(id: "drive")
-                            NSApp.activate(ignoringOtherApps: true)
-                            model.disconnectPrompt = true
-                        }
+                        Button("Disconnect…", role: .destructive) { disconnect = true }
                     }
                 }
             }
             if model.error != nil { Section { ErrorBanner() } }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $choose) {
+            ChooseFiles(initial: model.status?.selection ?? Selection(all: false)) { next in
+                await model.run("select", ["selection": next]) != nil
+            }
+        }
+        .disconnectAlert($disconnect, model: model)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             login = SMAppService.mainApp.status
+        }
+    }
+}
+
+extension View {
+    @MainActor
+    func disconnectAlert(_ shown: Binding<Bool>, model: DriveModel) -> some View {
+        alert("Disconnect this Mac?", isPresented: shown) {
+            Button("Cancel", role: .cancel) {}
+            Button("Disconnect", role: .destructive) { Task { await model.disconnect() } }
+        } message: {
+            Text("Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder.")
         }
     }
 }

@@ -8,9 +8,9 @@ package struct Profile {
     private let root: URL
     private let id: UUID
     package let directory: URL
-    package let key: Data
-
-    package static func open() throws -> Profile {
+    // Keep the wrapping key out of the long-lived view model. Only the
+    // unlock call needs the copy read from the login Keychain.
+    package static func open() throws -> (profile: Profile, key: Data) {
         let fm = FileManager.default
         let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                  appropriateFor: nil, create: true)
@@ -55,7 +55,7 @@ package struct Profile {
             key = secret
         }
         let directory = root.appendingPathComponent(id.uuidString, isDirectory: true)
-        return Profile(root: root, id: id, directory: directory, key: key)
+        return (Profile(root: root, id: id, directory: directory), key)
     }
 
     private static func query(_ id: UUID) -> [CFString: Any] {

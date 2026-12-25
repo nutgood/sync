@@ -276,6 +276,7 @@ private struct FolderStep: View {
     @State private var folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Drive", isDirectory: true)
     @State private var selection = Selection(all: false)
     @State private var choose = false
+    private var mirrorAll: Bool { selection.all && selection.exceptions.isEmpty }
     var body: some View {
         SectionTitle(title: "Set up Finder", detail: "Files you keep on this Mac work offline. Changes sync both ways. You can browse everything else in the Drive app.")
         GroupBox {
@@ -295,15 +296,19 @@ private struct FolderStep: View {
             }.padding(7)
         }
         Picker("Files to keep on this Mac", selection: Binding(
-            get: { selection.all },
+            get: { mirrorAll },
             set: { selection = Selection(all: $0) }
         )) {
             Text("Choose what to keep").tag(false)
             Text("All files and new folders").tag(true)
         }.pickerStyle(.radioGroup)
-        if !selection.all {
-            Button(selection.exceptions.isEmpty ? "Choose files and folders…" : "Edit selection (\(selection.exceptions.count))…") { choose = true }
-            if selection.exceptions.isEmpty {
+        if !mirrorAll {
+            let count = model.library.roots.filter { selection.includes($0.id) }.count
+            Button(count == 0 ? "Choose files and folders…" : "Edit selection (\(count))…") { choose = true }
+            if selection.all {
+                Text("New items added from other devices will also sync to this Mac.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if count == 0 {
                 Text("Start with an empty folder. Anything you add in Finder will sync to Drive.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
