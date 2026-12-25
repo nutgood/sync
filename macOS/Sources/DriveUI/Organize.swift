@@ -62,9 +62,9 @@ struct Organize: View {
             }
             switch action {
             case .rename:
-                TextField("New name", text: $name).controlSize(.large).focused($focused)
+                TextField("New name", text: $name).autocorrectionDisabled().controlSize(.large).focused($focused)
             case .move:
-                TextField("Find a destination", text: $query)
+                TextField("Find a destination", text: $query).autocorrectionDisabled()
                 List(selection: $destination) {
                     Label("My Drive", systemImage: "externaldrive.fill").tag(Item.root)
                     ForEach(choices) { folder in

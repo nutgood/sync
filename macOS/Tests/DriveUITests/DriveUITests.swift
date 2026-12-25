@@ -74,17 +74,19 @@ final class DriveUITests: XCTestCase {
         let brief = try XCTUnwrap(connected.library.byID["7"])
         try await render(Organize(item: brief, action: .move, revision: connected.library.workerRevision)
             .environmentObject(connected), name: "move", width: 490, height: 430)
-        try await render(MainWindow().environmentObject(connected).environment(\.colorScheme, .dark),
-                         name: "dark", width: 1020, height: 648)
+        try await render(MainWindow().environmentObject(connected),
+                         name: "dark", width: 1020, height: 648, appearance: .darkAqua)
     }
 
-    func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat) async throws {
+    func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat,
+                               appearance: NSAppearance.Name = .aqua) async throws {
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         let host = NSHostingView(rootView: content.frame(width: width, height: height)
             .background(Color(nsColor: .windowBackgroundColor)))
         let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable, .closable],
                               backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = NSAppearance(named: appearance)
+        host.appearance = window.appearance
         window.isReleasedWhenClosed = false
         window.title = "Drive"
         window.contentView = host
@@ -97,6 +99,7 @@ final class DriveUITests: XCTestCase {
         window.displayIfNeeded()
         try await Task.sleep(for: .milliseconds(400))
         host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), appearance)
         XCTAssertGreaterThanOrEqual(host.bounds.width, width - 2)
         guard let folder = ProcessInfo.processInfo.environment["DRIVE_SNAPSHOT_DIR"] else { return }
         let destination = URL(fileURLWithPath: folder).appendingPathComponent(name + ".png")

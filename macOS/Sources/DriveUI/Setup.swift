@@ -152,6 +152,7 @@ private struct ServerStep: View {
         DisclosureGroup("Advanced", isExpanded: $advanced) {
             VStack(alignment: .leading, spacing: 6) {
                 TextField("Sync API address", text: $api, prompt: Text(verbatim: "https://sync.example.org"))
+                    .autocorrectionDisabled()
                 Text("Optional. Drive usually finds the Sync API automatically.").font(.caption).foregroundStyle(.secondary)
             }.padding(.top, 6)
         }

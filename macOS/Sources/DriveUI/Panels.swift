@@ -20,7 +20,7 @@ struct ChooseFiles: View {
         let count = roots.filter { selection.includes($0.id) }.count
         VStack(alignment: .leading, spacing: 14) {
             SectionTitle(title: "Keep on this Mac", detail: "Choose top-level files and folders to sync with Finder. A folder includes everything inside it.")
-            TextField("Find files and folders", text: $search).textFieldStyle(.roundedBorder)
+            TextField("Find files and folders", text: $search).autocorrectionDisabled().textFieldStyle(.roundedBorder)
             HStack {
                 Text("\(count) of \(roots.count) selected").foregroundStyle(.secondary)
                 Spacer()
@@ -113,7 +113,7 @@ private struct NewFolder: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SectionTitle(title: "New folder", detail: "In \(model.current?.path ?? "My Drive")")
-            TextField("Folder name", text: $name).controlSize(.large).focused($focused)
+            TextField("Folder name", text: $name).autocorrectionDisabled().controlSize(.large).focused($focused)
             ErrorBanner()
             HStack {
                 Spacer()
