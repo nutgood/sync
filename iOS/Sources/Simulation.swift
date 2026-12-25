@@ -153,6 +153,9 @@ import UIKit
             (try? item("Studio/Survey.txt").parent) == studio && app.status?.state == "synced"
         }
         try await shot("files")
+        app.simulateLargeText = true
+        try await shot("large-text")
+        app.simulateLargeText = false
         app.trails[.files] = [.folder(studio)]
         try await shot("readable")
         try await show(.preview(try item("Studio/Survey.txt")), in: studio, app: app, named: "preview")

@@ -89,6 +89,7 @@ struct DevicesView: View {
             }
         }
         .navigationTitle("Devices")
+        .toolbarTitleDisplayMode(.inline)
         .task(id: drive.status?.enrollmentRevision) { await load() }
         .refreshable { await load() }
         .sheet(item: $selection) { request in
@@ -186,6 +187,7 @@ struct TrashView: View {
             else if rows.isEmpty { ContentUnavailableView("Trash is empty", systemImage: "trash") }
         }
         .navigationTitle("Trash")
+        .toolbarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
         .toolbar {

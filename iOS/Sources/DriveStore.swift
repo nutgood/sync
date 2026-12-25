@@ -43,6 +43,7 @@ final class DriveStore {
     var trails: [Area: [BrowserRoute]] = [:]
     #if DRIVE_TEST && targetEnvironment(simulator)
     var simulateCompact = false
+    var simulateLargeText = false
     #endif
     var searches: [Area: String] = [:]
     var error: String?

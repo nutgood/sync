@@ -68,8 +68,10 @@ Run `./iOS/test.sh both` for iPhone 17 Pro and iPhone Duo with the two
 27.2 runtimes installed. Use `all` to also exercise the regular-width
 layout on iPad mini. The tablet test also switches between the sidebar
 and compact tabs while a nested folder is open. All three runs navigate
-to Activity, Devices, Trash and Storage, then return to the same folder. Each test creates a temporary simulator and removes
-it on exit. The test uses an isolated local server and a second SDK
+to Activity, Devices, Trash and Storage, then return to the same folder.
+The harness captures the native My Drive navigation bar and list headers
+at the default text size and at the first accessibility text size. Each
+test creates a temporary simulator and removes it on exit. The test uses an isolated local server and a second SDK
 client. It checks sign-in, subfolders, collaborative edits, a move, a copy
 across confidentiality modes, relaunch and offline reading. The test driver
 is compiled only for the test configuration on Simulator. The Duo check

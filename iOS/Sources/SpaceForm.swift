@@ -155,6 +155,7 @@ struct StorageView: View {
             else { Button("Refresh", systemImage: "arrow.clockwise") { Task { await load() } } }
         }
         .navigationTitle("Storage")
+        .toolbarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
     }

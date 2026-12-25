@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 struct DriveBrowser: View {
     @Environment(DriveStore.self) private var drive
     @Environment(\.horizontalSizeClass) private var width
+    #if DRIVE_TEST && targetEnvironment(simulator)
+    @Environment(\.dynamicTypeSize) private var textSize
+    #endif
 
     private var regular: Bool {
         #if DRIVE_TEST && targetEnvironment(simulator)
@@ -28,6 +31,9 @@ struct DriveBrowser: View {
                 .tabBarMinimizeBehavior(.onScrollDown)
             }
         }
+        #if DRIVE_TEST && targetEnvironment(simulator)
+        .environment(\.dynamicTypeSize, store.simulateLargeText ? .accessibility1 : textSize)
+        #endif
         .sheet(item: $store.presentation) { request in
             FileSheet(panel: request.panel, parent: request.parent)
         }
@@ -196,6 +202,8 @@ struct FileList: View {
             }
         }
         .listStyle(.plain)
+        .listSectionSpacing(.compact)
+        .contentMargins(.top, 0, for: .scrollContent)
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
         .toolbarTitleDisplayMode(root ? .inlineLarge : .inline)
