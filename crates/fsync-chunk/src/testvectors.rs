@@ -677,3 +677,47 @@ fn manifest_json_readable() {
         }
     }
 }
+
+/// Independent readers can use the exact bytes of both clear container types.
+/// The larger case fixes every returned segment at a non-aligned boundary.
+#[test]
+fn plaintext_storage_vectors() {
+    use crate::plaintext::{Plaintext, SegmentIndex};
+    use fsync_proto::ids::SpaceId;
+    let space = Plaintext(SpaceId([0x42; 16]));
+    let small = b"one server-readable chunk";
+    let mut samples = Vec::new();
+    for data in [small.to_vec(), vec![0x4a; 65533]] {
+        let (r, file) = space.data(&data).unwrap();
+        let mut index = SegmentIndex::default();
+        index.add(&r, &file).unwrap();
+        let m = Manifest {
+            size: data.len() as u64,
+            content: Content::Chunks(vec![r]),
+            media_type: None,
+        };
+        let root = space.manifest(&m, &index).unwrap();
+        let read = space
+            .read_manifest(ManifestId(root.id.0), &root.container)
+            .unwrap();
+        assert_eq!(read, m);
+        let Content::Chunks(refs) = read.content else {
+            panic!("chunk reference")
+        };
+        assert_eq!(space.read_data(&refs[0], &file.container).unwrap(), &data);
+        samples.push(json!({
+            "length": data.len(),
+            "contents": if data.len() == small.len() { "one server-readable chunk" } else { "J repeated 65533 times" },
+            "data_id": hex::encode(file.id.0),
+            "data_container": (data.len() == small.len()).then(|| hex::encode(file.container)),
+            "manifest_id": hex::encode(root.id.0),
+            "manifest_container": hex::encode(root.container),
+        }));
+    }
+    check_or_write(
+        "plaintext-storage.json",
+        &json!({
+            "space": space.0.to_hex(), "cases": samples,
+        }),
+    );
+}

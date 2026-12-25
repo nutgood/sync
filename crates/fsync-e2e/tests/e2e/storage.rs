@@ -184,23 +184,30 @@ async fn inspect_checkpoint(
 }
 
 async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
-    opts.config
-        .get_or_insert_with(Default::default)
-        .spaces
-        .allow_plaintext = true;
+    let policy = &mut opts.config.get_or_insert_with(Default::default).spaces;
+    policy.allow_plaintext = true;
+    policy.home = mode;
+    policy.plaintext_login = mode == Confidentiality::Plaintext;
     let env = TestEnv::start(opts.clone()).await;
     let person = env.person("reader@example.org");
-    let desktop = env
-        .account(&person, "Offline", DeviceOpts::http_only())
-        .await;
-    let peer = env
-        .second_device(
-            &desktop,
-            "Online",
-            DeviceOpts::http_only(),
-            KeyChoice::Primary,
-        )
-        .await;
+    let (desktop, peer) = if mode == Confidentiality::Plaintext {
+        let a = env
+            .device(&person, "Offline", DeviceOpts::http_only())
+            .await;
+        let b = env.device(&person, "Online", DeviceOpts::http_only()).await;
+        let account = a.sync.sign_in_plaintext().await.unwrap();
+        assert_eq!(account, b.sync.sign_in_plaintext().await.unwrap());
+        assert!(a.sync.plaintext_only() && b.sync.plaintext_only());
+        (a, b)
+    } else {
+        let a = env
+            .account(&person, "Offline", DeviceOpts::http_only())
+            .await;
+        let b = env
+            .second_device(&a, "Online", DeviceOpts::http_only(), KeyChoice::Primary)
+            .await;
+        (a, b)
+    };
     let a = desktop
         .sync
         .space_with_confidentiality(HOME, mode)
@@ -354,4 +361,236 @@ fn managed_external() {
         _ => panic!("set the test profile explicitly"),
     };
     run_local(conformance(opts, mode));
+}
+
+fn plaintext_login_options() -> TestOptions {
+    let mut cfg = Config::default();
+    cfg.spaces.home = Confidentiality::Plaintext;
+    cfg.spaces.allow_plaintext = true;
+    cfg.spaces.plaintext_login = true;
+    TestOptions {
+        config: Some(cfg),
+        ..Default::default()
+    }
+}
+
+/// Only the account's server-readable key is shared after sign-in on a new
+/// device. Exercise both entry paths, local restart, isolation and revocation.
+#[test]
+fn plaintext_home_sign_in_cannot_unlock_a_vault() {
+    use Confidentiality::{E2ee, Plaintext};
+    use fsync_client::{AccountStatus, Error};
+    use fsync_e2e::env::confirm_ceremony;
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let person = env.person("subscriber@example.org");
+        let primary = env.device(&person, "first", DeviceOpts::http_only()).await;
+        assert_eq!(primary.sync.space_policy().unwrap().home, Plaintext);
+        let account = primary.sync.sign_in_plaintext().await.expect("sign in");
+        assert!(primary.sync.plaintext_only());
+        assert!(matches!(
+            primary
+                .sync
+                .create_space_with_confidentiality("vault", E2ee)
+                .await,
+            Err(Error::KeyUnavailable)
+        ));
+        let a = primary
+            .sync
+            .space_with_confidentiality(HOME, Plaintext)
+            .await
+            .unwrap();
+        let id = a.id();
+        put(&a, FILE, b"plain content").await;
+        primary.flush().await;
+        drop(a);
+        let primary = primary.restart(&env).await;
+        assert!(primary.sync.plaintext_only());
+        confirm_ceremony(&primary.sync).await;
+        assert!(!primary.sync.plaintext_only());
+        let vault = primary
+            .sync
+            .create_space_with_confidentiality("vault", E2ee)
+            .await
+            .unwrap();
+        put(&vault, FILE, b"vault content").await;
+        primary.flush().await;
+
+        let fresh = env
+            .device(&person, "new browser", DeviceOpts::http_only())
+            .await;
+        assert_eq!(
+            fresh
+                .sync
+                .sign_in_plaintext()
+                .await
+                .expect("new OIDC device"),
+            account
+        );
+        let key = fresh.sync.request_plaintext_access().await.unwrap();
+        assert_eq!(primary.sync.request_plaintext_access().await.unwrap(), key);
+        assert!(fresh.sync.master_key_ceremony().is_none());
+        assert!(fresh.sync.plaintext_only());
+        let b = fresh
+            .sync
+            .space_with_confidentiality(HOME, Plaintext)
+            .await
+            .unwrap();
+        assert_eq!(b.id(), id);
+        let n = eventually(&[&fresh], "signed-in home", || async {
+            b.node(FILE).await.ok()?
+        })
+        .await;
+        assert_eq!(n.read_all().await.unwrap(), b"plain content");
+        n.write(
+            PutSource::Bytes(b"another device".to_vec()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        fresh.flush().await;
+        drop((b, n));
+        let fresh = fresh.restart(&env).await;
+        assert!(fresh.sync.plaintext_only());
+        assert!(matches!(
+            fresh.sync.space_by_id(vault.id()).await,
+            Err(Error::KeyUnavailable | Error::NotFound)
+        ));
+        assert!(
+            fresh
+                .sync
+                .create_space_with_confidentiality("secret", E2ee)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            vault
+                .node(FILE)
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            b"vault content"
+        );
+
+        let other = env
+            .device(
+                &env.person("other@example.org"),
+                "unrelated",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        assert_ne!(other.sync.sign_in_plaintext().await.unwrap(), account);
+        assert_ne!(other.sync.request_plaintext_access().await.unwrap(), key);
+        assert!(other.sync.space_by_id(id).await.is_err());
+        let AccountStatus::Ready { device_id, .. } = fresh.sync.account_status() else {
+            panic!("expected enrolled device")
+        };
+        primary
+            .sync
+            .devices()
+            .revoke(device_id)
+            .await
+            .expect("revoke plaintext session");
+        assert!(fresh.sync.request_plaintext_access().await.is_err());
+        assert_eq!(primary.sync.request_plaintext_access().await.unwrap(), key);
+        let a = primary.sync.space_by_id(id).await.unwrap();
+        eventually(
+            &[&primary],
+            "fresh edit preserved after revocation",
+            || async {
+                (a.node(FILE).await.ok()??.read_all().await.ok()? == b"another device")
+                    .then_some(())
+            },
+        )
+        .await;
+    });
+}
+
+#[test]
+fn legacy_operator_never_enrolls_a_plaintext_signer() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let p = env.person("subscriber@example.org");
+        let d = env.device(&p, "first", DeviceOpts::http_only()).await;
+        assert!(!d.sync.space_policy().unwrap().plaintext_login);
+        assert!(d.sync.sign_in_plaintext().await.is_err());
+        assert!(matches!(
+            d.sync.account_status(),
+            fsync_client::AccountStatus::NoAccount
+        ));
+    });
+}
+
+#[test]
+#[ignore = "run scripts/test-storage-compat.sh to build the pinned legacy SDK"]
+fn legacy_reader() {
+    use fsync_e2e::env::TestDevice;
+    use std::{fs, path::Path};
+    use tokio::process::Command;
+
+    async fn old(env: &TestEnv, dir: &Path, email: &str, plain: Option<SpaceId>) {
+        fs::write(dir.join("token"), env.server.issue_id_token(email)).unwrap();
+        let mut cmd = Command::new(std::env::var_os("FSYNC_LEGACY_READER").unwrap());
+        cmd.current_dir(dir)
+            .env("TEST_ORIGIN", &env.server.url)
+            .env_remove("TEST_PLAINTEXT");
+        if let Some(id) = plain {
+            cmd.env("TEST_PLAINTEXT", id.to_hex());
+        }
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            cmd.kill_on_drop(true).status(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.success(), "released client failed with {status}");
+    }
+    async fn check(d: &TestDevice, space: &fsync_client::Space, data: &[u8]) {
+        eventually(&[d], "legacy and current client converge", || async {
+            (space.node("/private").await.ok()??.read_all().await.ok()? == data).then_some(())
+        })
+        .await;
+    }
+
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        // Use the same primary membership key in both spaces. This exercises
+        // the old decoder itself, beyond refusal for lack of a new login grant.
+        let mut opts = plaintext_login_options();
+        opts.config.as_mut().unwrap().spaces.plaintext_login = false;
+        let env = TestEnv::start(opts).await;
+        let person = env.person("legacy@example.org");
+        old(&env, dir.path(), &person.email, None).await;
+        let modern = env
+            .device(&person, "updated client", DeviceOpts::http_only())
+            .await;
+        let recovery = dir.path().join("recovery");
+        modern
+            .sync
+            .recover(&fs::read_to_string(&recovery).unwrap())
+            .await
+            .unwrap();
+        fs::remove_file(recovery).unwrap();
+        let existing = modern
+            .sync
+            .space_with_confidentiality("original", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        check(&modern, &existing, b"from original client").await;
+        put(&existing, "/private", b"from updated client").await;
+        let clear = modern
+            .sync
+            .create_space_with_confidentiality("public", Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        put(&clear, "/public", b"server readable").await;
+        modern.flush().await;
+        old(&env, dir.path(), &person.email, Some(clear.id())).await;
+        check(&modern, &existing, b"legacy still works").await;
+        assert!(clear.node("/wrong").await.unwrap().is_none());
+    });
 }
