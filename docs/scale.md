@@ -16,6 +16,25 @@ For each file-size class, multiply the number of retained files by its measured 
 
 A useful lower bound for steady cleanup throughput is retired objects per day divided by 86,400. A backlog can only shrink when successful deletion outpaces new retirements. Measure the object store itself including recovery from transient failures. The metadata retirement worker and the physical deletion worker do different jobs.
 
+## Estimate a mix of file sizes
+
+Use `scripts/plan-capacity.py` from the repository root with Python 3. It reads the [recorded metadata samples](impl/benchmarks/README.md#what-is-estimated) and aggregate counts. It needs no credentials, database connection or access to your files. This example models 30 PB split between 27 million media files and three billion smaller files.
+
+```sh
+python3 scripts/plan-capacity.py --files 1GB=27000000 --files 1MB=3000000000 \
+  --accounts 300000 --pg-partitions 4 --restore-hours 48
+```
+
+The JSON result projects 29.1 billion objects including manifests, 88 TB for a single copy of PostgreSQL metadata or 56.7 TB for a single copy in FoundationDB. A 48-hour full restore to empty storage would require at least 174 GB/s of payload throughput and roughly 168,000 objects/s on average. This assumes perfect concurrency and excludes metadata work, overhead and retries. Test the restore path before committing to a recovery time.
+
+- Use `--files` once per size in your histogram. Sizes are decimal, from 100 kB through 1 GB. Count retained versions as separate files. The model assumes distinct encrypted chunks and one manifest object per file. Native server-readable libraries have a different catalog and storage layout.
+- Set `--retained-batches` to your signed log count after compaction. The default is one per file. Accounts default to one per 100 GB. The `--copies` multiplier applies only to metadata. The restore rates cover one copy.
+- `uniform_partition_lower_bound` checks the largest estimated PostgreSQL relation and the number of out-of-line values against the [PostgreSQL 19 limits](https://www.postgresql.org/docs/19/limits.html). It assumes even key distribution and full utilization, so use this as a lower bound for the model. Real layouts need headroom. The example's four partitions illustrate the input. Only powers of two up to 256 are supported.
+- `--largest-space-batches` checks whether one space would exhaust the identifier range on its own. Signed batch keys for that space share a prefix. More partitions cannot separate them. With the sample payloads on PostgreSQL 19, one batch used one out-of-line value and an account used five. Compression and record shape matter. Validate the actual [partition sizes and locks](postgresql.md#size-the-metadata-tables).
+- At 30 PB of 100 kB files, retaining one batch per file alone implies 300 billion out-of-line values. The uniform lower bound is already 70 partitions. Revisit checkpoint frequency, skew, failure recovery and the choice of backend well before this point.
+
+For a single file size and immediate estimates at 1–30 PB, choose **Capacity** in the [offline report](impl/benchmarks/README.md). The sample measurements show storage cost per record. Neither tool establishes that a specific deployment can serve that workload.
+
 ## Measure PostgreSQL space
 
 The sample uses the real PostgreSQL map and counter definitions in a temporary, randomly named schema. It generates synthetic binary keys and opaque values with sizes measured from Drive uploads. It does not read application data or write bucket objects. Use a dedicated UTF-8 database with schema creation rights. Provide its connection URI in a private file readable by the test user.
@@ -25,7 +44,7 @@ export FSYNC_TEST_DATABASE_URL_FILE=/private/benchmark-uri
 python3 -m venv "$HOME/.cache/sync-bench"
 "$HOME/.cache/sync-bench/bin/python" -m pip install 'psycopg[binary]>=3.2,<4'
 "$HOME/.cache/sync-bench/bin/python" scripts/benchmark-metadata.py \
-    --chunks 1000000 --files 100000 --accounts 10000 \
+    --chunks 1000000 --files 500000 --accounts 25000 \
     --owners 1000 --fanout 776 --output sizes.json
 ```
 
