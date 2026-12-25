@@ -109,6 +109,11 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     await app.unlock(key);
     expect(app.status?.phase).toBe("ready");
     expect(app.status?.paused).toBe(true);
+    await expect.poll(() => app.items.find(i => i.id === node)?.starred).toBe(true);
+    const moved = join(host.data, "Moved folder");
+    await rename(folder, moved);
+    await expect(app.send("locate", { path: host.data })).rejects.toThrow();
+    await app.send("locate", { path: moved });
     await app.send("pause", { on: false });
     await expect(open(page, "Mix.bin")).toBeVisible({ timeout: 30_000 });
     await expect(open(page, "Studio.bin")).toHaveCount(0);
@@ -124,7 +129,7 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     await expect(app.send("download", { node, destination })).rejects.toThrow(/already exists/);
     await expect.poll(() => app.status?.detail || app.status?.state).toBe("synced");
     await app.send("disconnect");
-    expect((await readFile(join(folder, "Mix.bin"))).equals(body)).toBe(true);
+    expect((await readFile(join(moved, "Mix.bin"))).equals(body)).toBe(true);
   } finally {
     await app.stop();
     await host.cleanup();

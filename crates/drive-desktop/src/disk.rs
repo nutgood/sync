@@ -180,7 +180,7 @@ pub struct Root {
 }
 
 impl Root {
-    pub fn create(path: &Path, data: &Path) -> Result<Arc<Self>> {
+    fn validate_location(path: &Path, data: &Path) -> Result<PathBuf> {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(message("Choose a dedicated Drive folder."));
         }
@@ -193,6 +193,24 @@ impl Root {
         if path.starts_with(&data) || data.starts_with(&path) {
             return Err(message("Choose a folder outside Drive’s application data."));
         }
+        if parent
+            .ancestors()
+            .any(|p| p.join(PRIVATE).join("identity").exists())
+        {
+            return Err(message("Choose a folder outside other Drive folders."));
+        }
+        Ok(path)
+    }
+    pub fn locate(binding: &Binding, path: &Path, data: &Path) -> Result<Binding> {
+        let candidate = Binding {
+            path: Self::validate_location(path, data)?,
+            ..binding.clone()
+        };
+        Self::open(candidate.clone())?;
+        Ok(candidate)
+    }
+    pub fn create(path: &Path, data: &Path) -> Result<Arc<Self>> {
+        let path = Self::validate_location(path, data)?;
         if !path.try_exists()? {
             fs::DirBuilder::new().mode(0o700).create(&path)?
         }
@@ -605,6 +623,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let path = t.path().join("Drive");
         let drive = Root::create(&path, data.path()).unwrap();
+        assert!(Root::create(&path.join("Nested"), data.path()).is_err());
         fs::write(path.join("a"), b"A").unwrap();
         fs::write(path.join("b"), b"B").unwrap();
         assert!(Root::create(&path, data.path()).is_err());
@@ -612,5 +631,20 @@ mod tests {
         assert!(drive.rename("a", "b", a).is_err());
         assert_eq!(fs::read(path.join("b")).unwrap(), b"B");
         assert!(drive.file("a/../b").is_err());
+    }
+    #[test]
+    fn locate_only_accepts_the_original_moved_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let path = t.path().join("Drive");
+        let original = Root::create(&path, data.path()).unwrap();
+        let moved = t.path().join("My Drive");
+        fs::rename(&path, &moved).unwrap();
+        let other = Root::create(&path, data.path()).unwrap();
+        assert!(Root::locate(&original.binding, &path, data.path()).is_err());
+        assert!(Root::locate(&other.binding, &moved, data.path()).is_err());
+        let found = Root::locate(&original.binding, &moved, data.path()).unwrap();
+        assert_eq!(found.path, moved.canonicalize().unwrap());
+        assert_eq!(found.marker, original.binding.marker);
     }
 }

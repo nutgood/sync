@@ -27,6 +27,17 @@ struct Preferences: View {
                         Button(Format.shortPath(status.folder ?? "")) { model.showFolder() }
                             .buttonStyle(.link).lineLimit(1).truncationMode(.middle)
                     }
+                    Button("Locate moved folder…") {
+                        let dialog = NSOpenPanel()
+                        dialog.message = "Select the original Drive folder you moved or renamed on this disk."
+                        dialog.canChooseFiles = false
+                        dialog.canChooseDirectories = true
+                        dialog.canCreateDirectories = false
+                        dialog.prompt = "Reconnect"
+                        if dialog.runModal() == .OK, let folder = dialog.url {
+                            model.send("locate", ["path": folder.path])
+                        }
+                    }
                     Button("Choose files and folders…") {
                         openWindow(id: "drive")
                         NSApp.activate(ignoringOtherApps: true)

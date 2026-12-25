@@ -57,6 +57,9 @@ enum Command {
         path: PathBuf,
         selection: Selection,
     },
+    Locate {
+        path: PathBuf,
+    },
     Select {
         selection: Selection,
     },
@@ -118,6 +121,7 @@ enum Notice {
     Usage(u64, u64),
     Refreshed(Result<()>),
     Downloaded(u64, Result<Value>),
+    PausedLibrary(Result<Vec<Item>>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
@@ -380,6 +384,7 @@ impl Worker {
         self.detail = None;
         self.network.pause(profile.paused);
         if self.runner.is_none() {
+            let sync = sync.clone();
             let mut events = sync.events();
             let tx = self.tx.clone();
             self.runner = Some(tokio::task::spawn_local(async move {
@@ -396,10 +401,25 @@ impl Worker {
                 }
             }));
         }
-        if !profile.paused {
+        self.activity()?;
+        if profile.paused {
+            // Browsing a paused replica should not trigger a local write,
+            // folder reconciliation or network access.
+            let tx = self.tx.clone();
+            let home = self.space()?.clone();
+            let bases = self.db.bases()?;
+            tokio::task::spawn_local(async move {
+                let cached = Cloud::read(&sync, &home, &profile.selection, &bases);
+                let items = match tokio::time::timeout(Duration::from_secs(4), cached).await {
+                    Ok(result) => result.map(|cloud| cloud.items.into_values().collect()),
+                    Err(_) => Err(message("Resume sync to refresh the file list.")),
+                };
+                let _ = tx.send(Notice::PausedLibrary(items));
+            });
+        } else {
             self.refresh(false)?;
+            self.schedule(Duration::ZERO);
         }
-        self.schedule(Duration::ZERO);
         Ok(())
     }
     fn refresh(&mut self, retry: bool) -> Result<()> {
@@ -532,6 +552,12 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::PausedLibrary(items) => {
+                if self.phase == "ready" && self.profile()?.paused {
+                    self.items = items?;
+                    self.library()?;
+                }
+            }
             Notice::Downloaded(id, result) => {
                 self.download = None;
                 self.emit_status(true)?;

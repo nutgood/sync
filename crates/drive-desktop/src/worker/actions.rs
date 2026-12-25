@@ -127,6 +127,18 @@ impl Worker {
                 self.detail = None;
                 self.schedule(Duration::ZERO);
             }
+            Locate { path } => {
+                self.phase_is(&["ready"])?;
+                let mut p = self.profile()?;
+                if self.scanning {
+                    return Err(message("Wait for the current folder check and try again."));
+                }
+                let original = p.binding.as_ref().ok_or(Error::Detached)?;
+                p.binding = Some(Root::locate(original, &path, &self.data)?);
+                self.db.configure(&p)?;
+                self.detail = None;
+                self.schedule(Duration::ZERO);
+            }
             Select { selection } => {
                 self.phase_is(&["ready"])?;
                 self.validate_selection(&selection)?;
@@ -148,6 +160,7 @@ impl Worker {
                 self.control.stop.set(on);
                 self.network.pause(on);
                 if !on {
+                    self.detail = None;
                     self.schedule(Duration::ZERO);
                     self.refresh(false)?;
                 }
