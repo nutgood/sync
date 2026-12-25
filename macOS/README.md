@@ -19,6 +19,8 @@ Use **Settings** to change the selection, start Drive at login, request confirma
 
 ### Sync a file or folder where it already lives
 
+![Synced locations including a paused external disk](../docs/impl/drive/mac-locations.png)
+
 Choose **Synced locations → Add file or folder** in the sidebar or **Sync in place** in Settings. Review the original path, item count, skipped entries and size. Pick a new name in My Drive and choose **Start Syncing**. You can add several locations, one at a time. Selecting a file syncs just that file, even when another app replaces it during a save. Selecting a folder includes new files and folders added on either device. Neither creates a second copy in the regular Drive folder.
 
 Use the location menu to pause it, reveal the original or stop syncing while keeping both copies. The linked root must stay at the top level of My Drive. Losing a disk, replacing a folder or moving the linked root to Trash suspends that location. Restore the original location to reconnect it. Drive asks before applying local deletions to the cloud. A simultaneous edit leaves a conflict copy next to the original. For a single-file location that extra copy stays local.
