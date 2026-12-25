@@ -300,19 +300,20 @@ test("two tabs share one OIDC grant, with no provider visit on attach or refresh
   } finally {await close();}
 });
 
-test("only an explicit desktop authorization can offer a Mac callback",async({page})=>{
+for (const [platform,id] of [["Mac","mac"], ["iOS","ios"]]) test("only an explicit native authorization can return to Drive for "+platform,async({page})=>{
   const {drive,provider,close}=await start({only:true,open:true});
   try {
     const base=drive.origin+"/drive/oidc/callback?";
-    const link=page.getByRole("link",{name:"Open Drive for Mac"});
-    for (const query of ["state=web&code=test","state=drive-mac-v1.&code=test",
-                         "state=drive-mac-v1.test&code=a&code=b","state=drive-mac-v1.test&code=a&iss=wrong"]) {
+    const link=page.getByRole("link",{name:"Open Drive for "+platform});
+    const prefix="drive-"+id+"-v1.";
+    for (const query of ["state=web&code=test","state="+prefix+"&code=test",
+                         "state="+prefix+"test&code=a&code=b","state="+prefix+"test&code=a&iss=wrong"]) {
       await page.goto(base+query);
       await expect(page.getByRole("alert")).toContainText("expired");
       await expect(link).toHaveCount(0);
     }
-    await page.goto(base+"state=drive-mac-v1.test&code=first%2Bsecond&target=untrusted");
-    await expect(link).toHaveAttribute("href","org.fsync.drive.mac://login/callback?state=drive-mac-v1.test&code=first%2Bsecond");
+    await page.goto(base+"state="+prefix+"test&code=first%2Bsecond&target=untrusted");
+    await expect(link).toHaveAttribute("href","org.fsync.drive."+id+"://login/callback?state="+prefix+"test&code=first%2Bsecond");
     expect(new URL(page.url()).search).toBe("");
     await button(page,"Sign in here instead").click();
     await expect(authButton(page)).toBeVisible();

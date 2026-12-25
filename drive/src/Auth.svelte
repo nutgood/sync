@@ -1,7 +1,7 @@
 <script lang="ts">
   import { restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
-  import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, macReturn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
   import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Server, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
@@ -33,7 +33,7 @@
   let repeat=$state("");
   let loading=$state(true);
   let returned=$state(false);
-  let macCallback=$state<string>();
+  let appCallback=$state.raw<ReturnType<typeof nativeReturn>>();
   let popup=$state.raw<AbortController>();
   const setup = $derived(!!invite);
   const showSetup=$derived(options?.local || provider?.registration==="invite");
@@ -86,7 +86,7 @@
       }
       options=await configuration();
       if (url) {
-        if (options.oidc && (macCallback=macReturn(url.searchParams,options.oidc.issuer))) return;
+        if (options.oidc && (appCallback=nativeReturn(url.searchParams,options.oidc.issuer))) return;
         const grant=await finishSignIn(url.searchParams);
         if (grant) await prepare(grant);
         else returned=true;
@@ -247,12 +247,12 @@
 <AuthFrame>
   {#if loading}
     <p class="inline"><Spinner/>Connecting to Drive…</p>
-  {:else if macCallback}
+  {:else if appCallback}
     <div class="symbol"><MonitorSmartphone/></div>
-    <h1>Continue on your Mac</h1>
-    <p>Only open the app if you started signing in from Drive for Mac on this computer.</p>
-    <a class="button primary wide" href={macCallback} rel="noreferrer">Open Drive for Mac</a>
-    <button type="button" class="text-button" onclick={()=>{macCallback=undefined;}}>Sign in here instead</button>
+    <h1>{appCallback.platform==="Mac" ? "Continue on your Mac" : "Return to Drive"}</h1>
+    <p>Only open the app if you started signing in from Drive for {appCallback.platform} on this device.</p>
+    <a class="button primary wide" href={appCallback.href} rel="noreferrer">Open Drive for {appCallback.platform}</a>
+    <button type="button" class="text-button" onclick={()=>{appCallback=undefined;}}>Sign in here instead</button>
   {:else if returned}
     <h1>Return to Drive</h1><p>Go back to the original window to continue.</p>
   {:else if !options}

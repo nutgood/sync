@@ -1,5 +1,5 @@
 //! First-party Drive sign-in. The app keeps the secret binding in memory.
-//! Neither the Mac URL handler nor a browser redirect receives a Drive grant.
+//! Neither the native URL handler nor a browser redirect receives a Drive grant.
 use crate::{Error, Result, message};
 use reqwest::{Client, Method, StatusCode, redirect};
 use ring::pbkdf2;
@@ -12,10 +12,16 @@ use std::{
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "ios")]
+const CALLBACK: &str = "org.fsync.drive.ios://login/callback";
+#[cfg(target_os = "ios")]
+const NATIVE_STATE: &str = "drive-ios-v1.";
+#[cfg(not(target_os = "ios"))]
 const CALLBACK: &str = "org.fsync.drive.mac://login/callback";
-const MAC_STATE: &str = "drive-mac-v1.";
+#[cfg(not(target_os = "ios"))]
+const NATIVE_STATE: &str = "drive-mac-v1.";
 const INVALID: &str = "Enter a Drive address such as https://drive.example.org.";
-const WRONG: &str = "This sign-in doesn’t match this Mac. Start again from Drive for Mac.";
+const WRONG: &str = "This sign-in doesn’t match this device. Start again from the Drive app.";
 
 fn parse(s: &str) -> Result<Url> {
     let url = Url::parse(s).map_err(|_| message(INVALID))?;
@@ -216,13 +222,13 @@ impl Site {
             ));
         }
         // Wrap the opaque server state so the callback page can distinguish
-        // desktop requests from an expired web login. The entire value is
+        // app requests from an expired web login. The entire value is
         // checked here on return. Only the original state is sent to Sync.
         let query: Vec<_> = url
             .query_pairs()
             .map(|(k, v)| {
                 let value = if k == "state" {
-                    format!("{MAC_STATE}{v}")
+                    format!("{NATIVE_STATE}{v}")
                 } else {
                     v.into_owned()
                 };
@@ -319,7 +325,10 @@ impl Attempt {
                 return Err(err());
             }
         }
-        if query.get("state").and_then(|s| s.strip_prefix(MAC_STATE)) != Some(&self.state)
+        if query
+            .get("state")
+            .and_then(|s| s.strip_prefix(NATIVE_STATE))
+            != Some(&self.state)
             || query.get("code").is_none_or(|v| v.is_empty())
             || query.get("iss").is_some_and(|v| v != issuer)
         {
@@ -371,7 +380,7 @@ mod tests {
             created: Instant::now(),
         };
         let valid =
-            format!("{CALLBACK}?code=hello%2Bworld&state={MAC_STATE}s&iss=https%3A%2F%2Ftest");
+            format!("{CALLBACK}?code=hello%2Bworld&state={NATIVE_STATE}s&iss=https%3A%2F%2Ftest");
         assert_eq!(
             a.reply(&valid, "https://test").unwrap()["code"],
             "hello+world"
@@ -387,7 +396,7 @@ mod tests {
         }
         assert!(a.reply(&valid, "https://wrong").is_err());
         assert!(
-            a.reply(&valid.replace(MAC_STATE, ""), "https://test")
+            a.reply(&valid.replace(NATIVE_STATE, ""), "https://test")
                 .is_err()
         );
         assert!(
