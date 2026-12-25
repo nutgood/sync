@@ -5,12 +5,16 @@ import { add, button, bytes, createLink, field, heading, open, reloadDocument, s
 import { inspectWorker, expect, Instance, password, register, test } from "./fixtures";
 
 const fallback=process.env.DRIVE_TEST_ROLLBACK_WEB;
-for (const rollback of fallback ? [false,true] : [false]) test(
-  rollback ? "a rollback can finish this build's encrypted offline upload" :
-  "a refresh resumes a pending upload without issuing new login credentials", async ({ page, context, drive, browser }) => {
+const legacy=process.env.DRIVE_TEST_PREVIOUS_WEB;
+const deployed=process.env.DRIVE_TEST_DEPLOYED_WEB;
+const cases=[
+  {name:"a refresh resumes a pending upload without issuing new login credentials",from:legacy,to:undefined,format:legacy?1:2},
+  ...(deployed ? [{name:"an upgrade resumes an offline upload from the deployed v2 browser store",from:deployed,to:undefined,format:2}] : []),
+  ...(fallback ? [{name:"a rollback can finish this build's encrypted offline upload",from:undefined,to:fallback,format:2}] : []),
+];
+for (const {name,from:previous,to,format} of cases) test(name,async ({ page, context, drive, browser }) => {
   // Stage a real offline file and replace the UI at the same origin,
   // preserving the browser device, its IndexedDB and the open session.
-  const previous=rollback ? undefined : process.env.DRIVE_TEST_PREVIOUS_WEB;
   if(previous){
     await drive.stop();
     await drive.start(false,previous);
@@ -51,10 +55,10 @@ for (const rollback of fallback ? [false,true] : [false]) test(
       });
     } finally {db.close();}
   },marker);
-  expect([...new Set(storage)]).toEqual([previous?1:2]);
-  if(previous || rollback){
+  expect([...new Set(storage)]).toEqual([format]);
+  if(previous || to){
     await drive.stop();
-    await drive.start(false,rollback ? fallback : undefined);
+    await drive.start(false,to);
   }
   await page.reload();
   await expect(open(page,"Pending.bin")).toBeVisible();

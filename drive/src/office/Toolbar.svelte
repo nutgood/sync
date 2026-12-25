@@ -2,6 +2,7 @@
   import { ArrowDownToLine, Check, Download, Ellipsis, FileDown, FilePenLine, FileSpreadsheet, FileText, History,
     LockKeyhole, LockKeyholeOpen, MonitorDown, Pencil, Play, Presentation, Save, Share2, X } from "@lucide/svelte";
   import type { SyncStatus } from "../types";
+  import { target } from "../model";
   import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
@@ -24,6 +25,7 @@
   let more:HTMLDivElement;
   const statusText=$derived.by(()=>{
     if(view.working) return view.working;
+    if(!view.server && status?.updateRequired.includes(target(view.file).space)) return "Update Drive to resume sync";
     if(!editor && view.reading && !view.basic && !view.pdf) return "Opening…";
     if(!editor && view.preparing) return "Preparing full layout…";
     if(!editor) return view.pdf?"Full layout":view.basic?.readonly||view.original?"Read only":"Text preview";

@@ -42,7 +42,8 @@
   let recent=$state(start.recovered?"This database already had data. Opened the existing copy without importing or overwriting anything.":"");
   let listed=$state(start.listed??true);
   let confirming=$state(false);
-  const readOnly=$derived(reader||snapshot.needsPublication);
+  const updateRequired=$derived(status?.updateRequired.includes(api.space));
+  const readOnly=$derived(reader||!!updateRequired||snapshot.needsPublication);
   let migrating=$state(false);
   let query=$state(trip?tripQuery:preview(start.tables[0]));
   let result=$state.raw<Query>();
@@ -198,8 +199,9 @@
     <span>{snapshot.rows.toLocaleString()} {snapshot.rows===1?"row":"rows"} · {snapshot.transactions.toLocaleString()} {snapshot.transactions===1?"transaction":"transactions"} · v{descriptor.schema.version}</span>
   </div>
   <div class="actions inline">
-    <span class={["status inline",{offline:offline||snapshot.blockedCount>0}]}>
-      {#if offline}<CloudOff size={15}/>Offline
+    <span class={["status inline",{offline:updateRequired||offline||snapshot.blockedCount>0}]}>
+      {#if updateRequired}<CircleAlert size={15}/>Update Drive to resume sync
+      {:else if offline}<CloudOff size={15}/>Offline
       {:else if snapshot.blockedCount}<CircleAlert size={15}/>Private drafts
       {:else if snapshot.pending}<LockKeyhole size={14}/>{snapshot.pending} pending
       {:else if reader}<LockKeyhole size={14}/>View only

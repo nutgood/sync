@@ -1,14 +1,14 @@
 <script lang="ts">
   import { ArrowDown, ArrowUp, Check, CloudOff, CircleAlert, RefreshCw, Radio } from "@lucide/svelte";
   import { readable } from "./common";
-  import type { Transfers } from "./transfers";
+  import { needsAttention, type Transfers } from "./transfers";
   import type { SyncStatus } from "./types";
 
   let { status, summary, traffic, paused }: {
     status: SyncStatus | null; summary: string; traffic: Transfers; paused: boolean;
   } = $props();
 
-  const caution = $derived(!!(paused || status?.faults || status?.blocked || !status?.online));
+  const caution = $derived(paused || needsAttention(status) || !status?.online);
   const count = $derived(status?.pending ?? 0);
   const active = $derived(traffic.uploading + traffic.downloading + traffic.publishing);
   const latest = $derived(Math.max(traffic.lastCheck, traffic.lastCommit));
@@ -18,6 +18,8 @@
     if (!status) return "Opening the local copy…";
     if (status.faults) return "Verification stopped in " + status.faults + (status.faults === 1 ? " space." : " spaces.");
     if (status.blocked) return status.blocked + (status.blocked === 1 ? " change needs review." : " changes need review.");
+    const updates = status.updateRequired.length;
+    if (updates) return "Sync is paused in " + updates + (updates === 1 ? " space." : " spaces.");
     if (!status.online) return "Changes stay on this device until the server responds.";
     if (traffic.delay && count && !active) return traffic.delay +
       (traffic.retryAt > Date.now() ? ". Retry after " + clock(traffic.retryAt) + "." : ". Sync will retry automatically.");

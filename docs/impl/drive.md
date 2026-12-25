@@ -18,6 +18,13 @@ Version 1 clients cannot continue syncing the upgraded space. Update them
 in place and keep their local storage until pending work is recovered.
 Reading a file without publishing a preview leaves the policy alone.
 
+When **Update Drive** appears, open **Sync details** or **Review update**.
+Export any pending files you want to keep separately. Save your work,
+close the other Drive tabs and select **Reload Drive** at the same address.
+If the warning persists, the host may still serve an older build. Clients
+released before this warning was added can still display **Synced** while
+an upgraded space is paused. Reload those tabs even if they appear current.
+
 If an old tab still has an upload in progress, keep its browser profile
 and reload at the same address. Choose **Review changes** or open
 **Sync details**. A draft whose destination was permanently removed

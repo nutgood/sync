@@ -42,7 +42,7 @@
   import Sidebar from "./Sidebar.svelte";
   import ServerLibrary from "./filesystem/Library.svelte";
   import SyncDialog from "./SyncDialog.svelte";
-  import { syncSummary } from "./transfers";
+  import { needsAttention, syncSummary } from "./transfers";
   import TrashDialog from "./TrashDialog.svelte";
   import EmptyTrashDialog from "./EmptyTrashDialog.svelte";
   import VersionList from "./VersionList.svelte";
@@ -454,10 +454,10 @@
           {:else}
           {#if viewer}<Privacy/>{:else}
             <button aria-label="Sync details" aria-describedby="sync-status" title={statusMessage}
-              class={["sync-state",{red:status?.faults || status?.blocked,offline:status?.online===false}]}
+              class={["sync-state",{red:needsAttention(status),offline:status?.online===false}]}
               onclick={() => show({kind:"sync"})}>
               {#if !status?.online || drive.paused}<CloudOff size={19}/>
-              {:else if status?.blocked || status?.faults}<CircleAlert size={18}/>
+              {:else if needsAttention(status)}<CircleAlert size={18}/>
               {:else if status?.pending || $transfers.preparing || $transfers.uploading || $transfers.downloading || $transfers.publishing || $transfers.checking}<Spinner size={17}/>{:else}<CloudCheck size={20}/>{/if}
               <span id="sync-status">{statusMessage}</span>
             </button>
@@ -534,6 +534,8 @@
             <div class="notice error banner" role="alert">
               <span>{drive.error || drive.reading}</span>
               {#if drive.error}<IconButton label="Dismiss error" onclick={() => drive.error = ""}><X size={16}/></IconButton>
+              {:else if syncSpace && status?.updateRequired.includes(here.space)}
+                <Button class="small" onclick={() => show({kind:"sync"})}>Review update</Button>
               {:else}<Button class="small" onclick={() => drive.sync()}>Retry</Button>{/if}
             </div>
           {:else if drive.syncWarning}

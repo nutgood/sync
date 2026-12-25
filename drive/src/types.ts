@@ -51,9 +51,7 @@ export interface Space {
 }
 export interface Item extends Entry { space: Id; hiddenByParent?: boolean; homeRoot?: boolean }
 export interface Folder { space: Id; node: Id; name: string }
-export interface SyncStatus {
-  online: boolean; realtime: boolean; pending: number; bytes: number; blocked: number; faults: number;
-}
+export type SyncStatus = import("../../crates/fsync-web/browser/wire").Status;
 export interface Snapshot { spaces: Space[]; status: SyncStatus | null }
 export interface Usage { used: number; reserved: number; quota: number }
 export type PairKey = "own" | "primary";

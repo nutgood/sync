@@ -11,7 +11,7 @@
     status:SyncStatus | null; traffic:Transfers; paused:boolean; details?:()=>void;
   } = $props();
   const uploading = $derived(Boolean(status?.online && status.pending && status.bytes &&
-    !status.blocked && !paused && details));
+    !status.blocked && (!status.updateRequired.length || traffic.uploading) && !paused && details));
   // Avoid flashing a second panel for tiny transfers.
   let showNetwork = $state(false);
   $effect(() => {

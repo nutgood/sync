@@ -63,6 +63,8 @@ fn public_error(err: Error) -> JsValue {
         Error::Server { code, .. } => format!("Sync server returned {}", code.as_str()),
         Error::Tamper(_) | Error::SpaceFaulted(_) =>
             "Verification failed. Sync stopped for this drive. Keep this browser's data and contact your host.".into(),
+        Error::UnsupportedEngine =>
+            "Update Drive to resume sync. Keep this browser’s data and reload your Drive tabs.".into(),
         Error::InvalidArgument(reason) => reason,
         Error::VersionGone => "This version is no longer available. Older files in Trash may be missing after a checkpoint recovery.".into(),
         Error::Offline => {

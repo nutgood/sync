@@ -24,6 +24,9 @@
   let loadNumber = 0;
   let persistence = $state("Checking…");
   const task = new DialogTask();
+  const tabs = $derived(bridge.tabs);
+  const updates = $derived(status?.updateRequired.length ?? 0);
+  const needsUpdate = $derived(status?.updateRequired.includes(space.id));
 
   function pendingReason(p: Pending) {
     switch (p.blocked) {
@@ -135,8 +138,30 @@
     </div>
   {:else}
     <SyncActivity {summary} {traffic} {status} {paused}/>
+    {#if updates}
+      <div class="notice" role="alert">
+        {#if updates === 1}
+          {needsUpdate ? "This space" : "Another space"} needs a newer version of Drive.
+        {:else}
+          {updates} spaces need a newer version of Drive{needsUpdate ? ", including this one" : ""}.
+        {/if}
+        {#if $tabs > 1}
+          Save your work and close the other Drive {$tabs === 2 ? "tab" : "tabs"} before reloading this one.
+        {:else}
+          Save your work and reload this tab.
+        {/if}
+        Keep your browser data.
+        If the warning remains, ask your host to update Drive.
+      </div>
+    {/if}
     <div class="section-line"><h3>On this device</h3>
-      <Button icon={RotateCw} class="small" disabled={task.busy || paused || !!traffic.checking} onclick={() => task.run(retry)}>Retry sync</Button>
+      {#if updates && $tabs === 1}
+        <Button icon={RotateCw} class="small" disabled={task.busy} onclick={() => location.reload()}>Reload Drive</Button>
+      {:else if updates}
+        <span>{$tabs} tabs open</span>
+      {:else}
+        <Button icon={RotateCw} class="small" disabled={task.busy || paused || !!traffic.checking} onclick={() => task.run(retry)}>Retry sync</Button>
+      {/if}
     </div>
     <p>Persistent storage · {persistence}</p>
     {#if persistence === "Unknown" || persistence === "Not granted"}
@@ -150,7 +175,7 @@
           <strong><bdi>{p.label.replace(/^write /,"Save ").replace(/^upload /,"Upload ").replace(/^mkdir /,"Create folder ")}</bdi></strong>
           <p>{pendingReason(p)}{p.bytes && !p.recoveryOnly ? " · " + readable(p.bytes) + " remaining" : ""}</p>
           {#if p.recoveryOnly}<p>Other changes can still sync.</p>{/if}
-          {#if p.staged && p.blocked}<p>Export a copy before discarding this change.</p>{/if}
+          {#if p.staged && (p.blocked || status?.updateRequired.includes(p.space))}<p>Export a copy before discarding this change.</p>{/if}
         </div>
         <div class="button-group">
           <PendingExport {bridge} {task} {p}/>

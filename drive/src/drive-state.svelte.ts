@@ -59,6 +59,7 @@ export class DriveState {
     // a slow, paginated search on every event can starve it indefinitely.
     let listing = false;
     let dirty = false;
+    let statusRevision = 0;
     let nextRefresh = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
@@ -94,11 +95,12 @@ export class DriveState {
       let cancelled = false;
       void (async () => {
         try {
+          const before = statusRevision;
           const data = await bridge.call("spaces");
           if (cancelled) return;
           const map = new Map(data.spaces.map(s => [s.id,s]));
           this.spaces = map;
-          this.workerStatus = data.status;
+          if (before === statusRevision) this.workerStatus = data.status;
           if(loc.library)return;
           const offline = !viewer && loc.view === "offline" && !loc.path.length && !all
             ? await bridge.call("offline") : undefined;
@@ -158,6 +160,10 @@ export class DriveState {
             void this.sync();
             break;
           case "status":
+            // A policy update can pause a space without changing the file log.
+            // Reload the affected listing and ignore any older in-flight status.
+            statusRevision++;
+            if (e.status.updateRequired.join() !== (this.workerStatus?.updateRequired.join() ?? "")) invalidate();
             this.workerStatus = e.status;
             if (!e.status.blocked) this.reviewed = false;
             if (e.status.online) this.syncWarning = "";

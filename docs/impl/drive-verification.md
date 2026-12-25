@@ -49,13 +49,54 @@ WebKit needs an active network interface even when all traffic stays on loopback
 
 ### Optional browser checks
 
-- Set `DRIVE_TEST_PREVIOUS_WEB` to an older web bundle to test pending uploads across a storage upgrade. For the reverse direction, set `DRIVE_TEST_ROLLBACK_WEB` to a compatible fallback bundle. The [refresh tests](../../drive/tests/refresh.spec.ts) then stage unsent data, replace the UI on the same origin and verify the finished file on a second device. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
+- Set `DRIVE_TEST_PREVIOUS_WEB` to a bundle that writes version 1 blob records to test pending uploads across a storage upgrade. Set `DRIVE_TEST_DEPLOYED_WEB` to a build that already writes version 2 records to test a UI upgrade with the same storage format. For the reverse direction, set `DRIVE_TEST_ROLLBACK_WEB` to a compatible fallback bundle. The [refresh tests](../../drive/tests/refresh.spec.ts) stage unsent data, replace the UI on the same origin and verify the finished file on a second device. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
 - Two tests also exercise a server outage with an upload visible in two tabs and a tree upgrade on a second device while the first has a pending file. For these, the older interface comes from `DRIVE_TEST_ROLLBACK_WEB` or, if unset, `DRIVE_TEST_PREVIOUS_WEB`. Without either setting, they run across a restart of the current release. Only the first test needs a browser with shared workers.
 - For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test direct vendor downloads. The combined and split deployments each download a full suite into a fresh Chromium profile. The [split test](../../drive/tests/origins.spec.ts) starts typing during installation, switches to Writer and verifies the saved text after a reload without fetching the components again.
 - Set `DRIVE_TEST_SOFFICE` to the path of the LibreOffice executable alongside `DRIVE_TEST_OFFICE_DIR` to generate the full set of import fixtures. Without the executable or a prepared `DRIVE_TEST_IMPORT_DIR`, the conversion test uses a single RTF file.
 - For playback, install FFmpeg with libvpx and libx264. Codec support also depends on the browser. Set `DRIVE_TEST_WEBM` to the absolute path of a disposable seekable WebM larger than 128 MiB to use it for both encrypted and Linux filesystem playback. Set `DRIVE_TEST_MEDIA_PAUSE_MS=180000` to seek after a three-minute pause.
 - On Linux, set `DRIVE_TEST_HANDOVER=1` to include a bandwidth drop during a native library upload and download. This adds several minutes.
 - Run the [transfer benchmarks](drive-transfers.md) separately to compare the time until the name appears, the local save, peer visibility and a verified cold download.
+
+### Check for paused spaces across a client upgrade
+
+The [version-change test](../../drive/tests/version-change.spec.ts) checks
+two idle tabs and a third tab with an offline draft. All three must notice
+a signed policy change, including when the outbox is empty. The test exports
+the draft, reloads the compatible reader and compares the file on a different
+device. It needs shared workers. The [service check](../../drive/tests/service-client.spec.ts)
+also exercises an older unattended client. It must identify the paused grant,
+refuse to list stale files and recover with the same private replica.
+
+Use a disposable copy of the current UI with its supported tree version
+limited to 1. This lets an ordinary **Empty trash** operation on the current
+client exercise the update warning on the other devices. An actual old
+release may predate the warning. Run these commands from the repository
+root at the revision under test. Never deploy the test bundle.
+
+```sh
+(
+  set -eu
+  fixture=$(mktemp -d)
+  trap 'rm -rf -- "$fixture"' EXIT
+  git archive HEAD Cargo.toml Cargo.lock LICENSE.md crates drive drive.sh | tar -xf - -C "$fixture"
+  (
+    cd "$fixture"
+    python3 - <<'PY'
+from pathlib import Path
+source = Path("crates/fsync-client/src/log/apply.rs")
+text = source.read_text()
+version = "pub(crate) const ENGINE_VERSION: u32 = fsync_tree::ENGINE_VERSION;"
+assert text.count(version) == 1
+source.write_text(text.replace(version, "pub(crate) const ENGINE_VERSION: u32 = 1;"))
+PY
+    CARGO_TARGET_DIR="$fixture/target" ./drive.sh build-web
+    CARGO_TARGET_DIR="$fixture/target" cargo build --locked -p fsync-client-native --bin fsync-service
+  )
+  export DRIVE_TEST_OLDER_READER="$fixture/drive/dist"
+  export DRIVE_TEST_OLDER_SERVICE="$fixture/target/debug/fsync-service"
+  ./drive.sh test tests/version-change.spec.ts tests/service-client.spec.ts
+)
+```
 
 ## Exercise PostgreSQL
 

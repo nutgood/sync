@@ -44,14 +44,16 @@
   let active = false;
   const latest = $derived(doc.state);
   const visible = $derived(preview?.state ?? latest);
-  const editable = $derived(canEdit && !preview && !task.busy);
+  const updateRequired = $derived(status?.updateRequired.includes(doc.address.space));
+  const editable = $derived(canEdit && !updateRequired && !preview && !task.busy);
   const selected = $derived(selection.start !== selection.end);
   const online = $derived(!!status?.online && !!status.realtime);
   const stateText = $derived(doc.failure ? (doc.dirty ? "Save interrupted" : "Document unavailable") :
+    updateRequired ? "Update Drive to resume sync" :
     !canEdit ? "View only" : doc.saving || doc.dirty ? "Saving…" :
     !status?.online ? "Offline · Saved locally" : status.pending ? "Saved locally" : "Synced");
 
-  const show = $derived(canEdit && !!latest && !preview && online && foreground);
+  const show = $derived(canEdit && !updateRequired && !!latest && !preview && online && foreground);
   $effect(() => {
     if (!show) return;
     const channel = liveCursor({
