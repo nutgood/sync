@@ -154,6 +154,7 @@ struct StatusLabel: View {
 }
 
 struct TransferRow: View {
+    @EnvironmentObject private var model: DriveModel
     let progress: Transfer
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -163,6 +164,10 @@ struct TransferRow: View {
                 Text((progress.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Text(progress.fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                if model.status?.saving == true {
+                    Button { model.send("cancelDownload") } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).accessibilityLabel("Cancel download").help("Cancel download")
+                }
             }
             ProgressView(value: progress.fraction)
             Text("\(Format.bytes(progress.bytes)) of \(Format.bytes(progress.total))")

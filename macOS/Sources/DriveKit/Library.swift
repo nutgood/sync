@@ -133,6 +133,7 @@ package struct Status: Decodable {
     package let lastGood, used, quota: UInt64?
     package let approval: Approval?
     package let progress: Transfer?
+    package let saving: Bool?
     package let issues: [Issue]
     package let queue: [PendingChange]
     package let review: Review?
@@ -177,6 +178,7 @@ package struct Status: Decodable {
 
 package struct Reply: Decodable {
     package let url, node: String?
+    package let cancelled: Bool?
     package let versions: [Version]?
     package let items: [Trashed]?
     package let bytes: UInt64?

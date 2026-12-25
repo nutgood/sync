@@ -145,7 +145,10 @@ package final class DriveModel: ObservableObject {
         guard let worker, !closing else { return nil }
         if !quiet { inFlight += 1 }
         defer { if !quiet { inFlight -= 1 } }
-        do { return try await worker.call(action, fields) }
+        do {
+            let result = try await worker.call(action, fields)
+            return result.cancelled == true ? nil : result
+        }
         catch {
             if !closing { self.error = error.localizedDescription }
             return nil

@@ -18,7 +18,7 @@ type Status = {
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
 type Item = { id: string; path: string; local: boolean; starred: boolean; top: string };
-type Reply = { url?: string; versions?: { id: string }[]; bytes?: number };
+type Reply = { url?: string; versions?: { id: string }[]; bytes?: number; cancelled?: boolean };
 const all = { all: true, exceptions: [] };
 
 class Desktop {
@@ -115,8 +115,13 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     const version = (await app.send("history", { node })).versions?.[0]?.id;
     expect(typeof version).toBe("string");
     const destination = join(host.data, "export.bin");
+    const transfer = app.send("download", { node, destination, version });
+    await app.send("cancelDownload");
+    expect((await transfer).cancelled).toBe(true);
+    await expect(readFile(destination)).rejects.toThrow(/ENOENT/);
     await app.send("download", { node, destination, version });
     expect((await readFile(destination)).equals(body)).toBe(true);
+    await expect(app.send("download", { node, destination })).rejects.toThrow(/already exists/);
     await expect.poll(() => app.status?.detail || app.status?.state).toBe("synced");
     await app.send("disconnect");
     expect((await readFile(join(folder, "Mix.bin"))).equals(body)).toBe(true);

@@ -238,7 +238,15 @@ struct BrowserView: View {
                 if let name = model.importing ?? model.saving {
                     ProgressView().controlSize(.mini)
                     Text(name).lineLimit(1).truncationMode(.middle)
-                } else if let status = model.status {
+                    if model.status?.saving == true {
+                        if let active = model.status?.progress {
+                            ProgressView(value: active.fraction).controlSize(.small).frame(width: 80)
+                        }
+                        Button { model.send("cancelDownload") } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).help("Cancel download").accessibilityLabel("Cancel download")
+                    }
+                }
+                if let status = model.status {
                     if status.pending > 0 { Text("\(status.pending) pending") }
                     Speeds(status: status)
                 }

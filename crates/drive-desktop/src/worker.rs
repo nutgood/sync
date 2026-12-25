@@ -89,6 +89,7 @@ enum Command {
         destination: PathBuf,
         version: Option<fsync_client::VersionId>,
     },
+    CancelDownload,
     History {
         node: NodeId,
     },
@@ -116,8 +117,25 @@ enum Notice {
     Scanned(Result<Outcome>),
     Usage(u64, u64),
     Refreshed(Result<()>),
+    Downloaded(u64, Result<Value>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
+
+struct DownloadJob {
+    path: String,
+    total: Rc<std::cell::Cell<u64>>,
+    transfer: fsync_client::Transfer,
+}
+impl DownloadJob {
+    fn progress(&self) -> crate::mirror::Progress {
+        crate::mirror::Progress {
+            direction: "download",
+            path: self.path.clone(),
+            total: self.total.get(),
+            bytes: self.transfer.progress().delivered_bytes,
+        }
+    }
+}
 
 struct Worker {
     data: PathBuf,
@@ -133,6 +151,7 @@ struct Worker {
     network: Network,
     runner: Option<JoinHandle<()>>,
     pairing: Option<JoinHandle<()>>,
+    download: Option<DownloadJob>,
     phase: &'static str,
     detail: Option<String>,
     removed: bool,
@@ -169,6 +188,7 @@ impl Worker {
             network: Network::default(),
             runner: None,
             pairing: None,
+            download: None,
             phase: "starting",
             detail: None,
             removed: false,
@@ -464,6 +484,7 @@ impl Worker {
                 Event::DeviceRemoved => {
                     self.removed = true;
                     self.phase = "removed";
+                    self.cancel_download();
                     self.control.stop.set(true);
                     self.network.pause(true);
                     self.items.clear();
@@ -511,6 +532,11 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::Downloaded(id, result) => {
+                self.download = None;
+                self.emit_status(true)?;
+                respond(id, result)?;
+            }
             Notice::Scanned(result) => {
                 self.scanning = false;
                 self.control.stop.set(false);
@@ -559,6 +585,7 @@ impl Worker {
     }
     async fn shut_down(&mut self) {
         self.control.stop.set(true);
+        self.cancel_download();
         if let Some(h) = self.pairing.take() {
             h.abort()
         }
@@ -581,6 +608,13 @@ fn output(record: Value) -> io::Result<()> {
     let mut handle = io::stdout().lock();
     handle.write_all(&line)?;
     handle.flush()
+}
+
+fn respond(id: u64, reply: Result<Value>) -> io::Result<()> {
+    output(match reply {
+        Ok(value) => json!({"id":id,"result":value}),
+        Err(e) => json!({"id":id,"error":e.public()}),
+    })
 }
 
 /// Run an isolated user session until the app closes its input pipe.
@@ -638,12 +672,9 @@ pub async fn serve(data: PathBuf) -> io::Result<()> {
                 match serde_json::from_str::<Envelope>(&line){
                     Ok(Envelope{id,command})=>{
                         drop(line);
-                        let reply=worker.handle(command).await;
+                        let reply=worker.handle(id,command).await;
                         worker.emit_status(true)?;
-                        output(match reply{
-                            Ok(value)=>json!({"id":id,"result":value}),
-                            Err(e)=>json!({"id":id,"error":e.public()})
-                        })?;
+                        if let Some(result)=reply.transpose() {respond(id,result)?;}
                     },
                     Err(_)=>{
                         let id=serde_json::from_str::<Value>(&line).ok().and_then(|v|v["id"].as_u64()).unwrap_or(0);
