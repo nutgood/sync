@@ -182,6 +182,56 @@ pub struct Read {
     pub length: u32,
 }
 
+/// Read-only preflight for a legacy library. Blockers cannot be carried
+/// into a normal space by attaching the live directory alone.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationReview {
+    /// Visible regular files.
+    pub files: u64,
+    /// Visible directories excluding the root.
+    pub folders: u64,
+    /// Logical size of visible files.
+    pub bytes: u64,
+    /// Explicit read-only grants.
+    pub readers: u64,
+    /// Explicit write grants.
+    pub editors: u64,
+    /// Retained prior versions, excluding current file snapshots.
+    pub versions: u64,
+    /// Top-level entries in Trash.
+    pub trash: u64,
+    /// Pending uploads across all devices.
+    pub uploads: u64,
+    /// Recovery, deferred cleanup and capture work.
+    pub pending: u64,
+    /// Items excluded from the current library, including ignored directories.
+    pub ignored: u64,
+    /// Unrepresentable files or names.
+    pub unsupported: u64,
+    /// Listing and catalog disagree. Wait for reconciliation.
+    pub changed: bool,
+}
+
+impl MigrationReview {
+    /// A clean result still requires a backup and an explicit import.
+    pub fn blocked(&self) -> bool {
+        self.changed
+            || [
+                self.readers,
+                self.editors,
+                self.versions,
+                self.trash,
+                self.uploads,
+                self.pending,
+                self.ignored,
+                self.unsupported,
+            ]
+            .into_iter()
+            .any(|n| n != 0)
+    }
+}
+
 /// Storage accounting for the owner. Sizes describe logical bytes. Available
 /// capacity also depends on the mount, snapshots and other applications.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -263,6 +313,8 @@ pub enum SkipReason {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
+    /// Report blockers to importing this library as a native space. Owner only.
+    ReviewMigration,
     /// Request storage and retention information. Owner only.
     Usage,
     /// List incomplete upload reservations for this device.
@@ -386,6 +438,7 @@ impl Action {
                 | Self::UploadStatus { .. }
                 | Self::UploadChecksums { .. }
                 | Self::Uploads
+                | Self::ReviewMigration
                 | Self::Usage
         )
     }
@@ -395,6 +448,13 @@ impl Action {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Reply {
+    /// Library migration preflight. Never includes paths or account IDs.
+    Migration {
+        /// Summary from the active library.
+        review: MigrationReview,
+        /// Whether a directory-only import would strand data or access.
+        blocked: bool,
+    },
     /// Storage statistics visible to the owner.
     Usage {
         /// Usage and limits for this space.

@@ -2593,3 +2593,61 @@ fn grouped_parts_commit_only_the_contiguous_window_and_survive_reopen() {
         b"abcdefghij"
     );
 }
+
+#[test]
+fn migration_reports_legacy_blockers_without_mutating_the_source_or_index() {
+    use fsync_proto::filesystem::{Access, Action};
+    assert!(!Action::ReviewMigration.mutates());
+    for role in [Access::Reader, Access::Editor] {
+        assert!(super::authorize(role, &Action::ReviewMigration).is_err());
+    }
+    super::authorize(Access::Owner, &Action::ReviewMigration).unwrap();
+    let (temp, cfg) = setup();
+    let d = temp.path();
+    let root = d.join("photos");
+    let cfg = format!(
+        "{cfg}\nreaders=['{}']\neditors=['{}']\n",
+        "11".repeat(32),
+        "12".repeat(32)
+    );
+    let db = open(d, &cfg, ManualClock::new(50)).unwrap();
+    fs::write(root.join("existing"), b"original").unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    fs::write(root.join("folder/keep"), b"kept").unwrap();
+    fs::write(root.join("remove"), b"removed").unwrap();
+    let folder = db.scan_children(0).unwrap()[0];
+    db.scan(folder).unwrap();
+    fs::write(root.join("existing"), b"changed").unwrap();
+    db.scan(0).unwrap();
+    db.delete(db.named(0, "remove").unwrap().unwrap().entry.target())
+        .unwrap();
+    db.begin(&[2; 48], 0, "incoming".into(), 123, None, None)
+        .unwrap();
+    fs::write(root.join(".DS_Store"), b"ignored").unwrap();
+    symlink(d, root.join("link")).unwrap();
+    let cursor = db.cursor().unwrap();
+    let changes = db.db.total_changes();
+    let Reply::Migration { review, blocked } = db.review_migration().unwrap() else {
+        panic!()
+    };
+    assert!(blocked);
+    assert_eq!((review.files, review.folders, review.bytes), (2, 1, 11));
+    assert_eq!(
+        (review.readers, review.editors, review.uploads, review.trash),
+        (1, 1, 1, 1)
+    );
+    assert!(review.versions >= 1);
+    assert_eq!((review.ignored, review.unsupported), (1, 1));
+    assert!(!review.changed, "{review:?}");
+    fs::write(root.join("different"), b"unindexed").unwrap();
+    let Reply::Migration { review, blocked } = db.review_migration().unwrap() else {
+        panic!()
+    };
+    assert!(blocked && review.changed);
+    assert_eq!(db.cursor().unwrap(), cursor);
+    assert_eq!(db.db.total_changes(), changes);
+    assert!(db.named(0, "different").unwrap().is_none());
+    assert_eq!(fs::read(root.join("existing")).unwrap(), b"changed");
+    assert_eq!(fs::read(root.join(".DS_Store")).unwrap(), b"ignored");
+    assert!(root.join("link").is_symlink());
+}

@@ -287,6 +287,9 @@ impl Mount {
         request: Action,
         ticket: Option<Ticket>,
     ) -> ApiResult<Reply> {
+        if matches!(request, Action::ReviewMigration) {
+            return self.review_migration(state, session).await;
+        }
         if let Action::List {
             parent,
             trash: false,

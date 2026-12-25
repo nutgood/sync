@@ -7,6 +7,7 @@
   import Modal from "../ui/Modal.svelte";
   import Spinner from "../ui/Spinner.svelte";
   import Storage from "./Storage.svelte";
+  import Migration from "./Migration.svelte";
   import { reason,target,validate } from "./client";
   import type { Browser } from "./browser.svelte";
   import type { Dialog } from "./dialogs";
@@ -23,6 +24,7 @@
   const buttons={info:"Done",empty:"Delete permanently",folder:"Create folder",note:"Save file",delete:"Move to trash",
     purge:"Delete forever",rename:"Rename",move:"Move here",restore:"Restore",versions:"Done",preview:"Done"};
   const danger=$derived(["delete","purge","empty"].includes(dialog.kind));
+  let migration=$state(false);
   let name=$state(untrack(()=>file?.name??(dialog.kind==="note"?"Untitled.md":"")));
   let text=$state("");
   let error=$state("");
@@ -102,17 +104,21 @@
   {/if}
 {/snippet}
 
-<Modal title={restore?"Restore version?":titles[dialog.kind]} onClose={close} {busy}
+<Modal title={migration?"Library migration":restore?"Restore version?":titles[dialog.kind]} onClose={close} {busy}
   class={dialog.kind==="note"||dialog.kind==="versions"||dialog.kind==="info"?"library-wide":""}>
   <form onsubmit={submit}>
     {#if dialog.kind==="info"}
       <div class="host"><Server size={22}/><strong><bdi>{library.name}</bdi></strong><span class="view-only">{library.access}</span></div>
+      {#if migration && library.access==="owner"}
+        <Migration client={browser.api}/>
+      {:else}
       <p>This folder is shared with applications on the host. Anyone with access on the server can read the original files and file names.</p>
       <p>{library.history==="full"
         ?"The server saves a copy of each file version it observes. Changes between scans may be missed."
         :"Sync keeps previous versions when you replace files here. Deletions go to library trash. Changes made in other apps may have no saved copy."}</p>
       <p>Up to {library.keep} earlier {library.keep===1?"version":"versions"} per file. {#if library.trashDays}Trash is cleared after {library.trashDays} {library.trashDays===1?"day":"days"}.{/if} Files in this library require an online connection.</p>
       {#if library.access==="owner"}<Storage client={browser.api}/>{/if}
+      {/if}
     {:else if dialog.kind==="folder" || dialog.kind==="rename" || dialog.kind==="note"}
       <label>{dialog.kind==="folder"?"Folder name":dialog.kind==="note"?"File name":"Name"}
         <input required data-focus bind:value={name} autocomplete="off"/>
@@ -169,6 +175,9 @@
     <div class="modal-actions">
       {#if restore}<Button disabled={busy} onclick={()=>{restore=undefined;error="";}}>Back</Button>
       {:else if dialog.kind!=="versions" && dialog.kind!=="info"}<Button disabled={busy} onclick={close}>Cancel</Button>{/if}
+      {#if dialog.kind==="info" && library.access==="owner"}
+        <Button onclick={()=>migration=!migration}>{migration ? "Back to storage" : "Check migration"}</Button>
+      {/if}
       <Button type="submit" class={danger?"danger":"primary"} icon={danger?Trash2:undefined}
         disabled={busy || (dialog.kind==="move" && (folder===undefined || folder===file?.parent))}>
         {#if busy}<Spinner size={15}/>{/if}{restore?"Restore version":buttons[dialog.kind]}

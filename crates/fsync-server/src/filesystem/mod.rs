@@ -8,6 +8,7 @@ mod checks;
 pub(crate) mod config;
 mod error;
 mod journal;
+mod migration;
 pub(crate) mod native;
 mod operations;
 mod paths;
@@ -176,6 +177,16 @@ impl Mount {
         session: &SessionCtx,
         f: impl FnOnce(&Catalog) -> Result<T> + Send + 'static,
     ) -> ApiResult<T> {
+        self.with_slot(state, session, move |slot| f(slot.get()?))
+            .await
+    }
+
+    async fn with_slot<T: Send + 'static>(
+        &self,
+        state: &AppState,
+        session: &SessionCtx,
+        f: impl FnOnce(&mut Slot) -> Result<T> + Send + 'static,
+    ) -> ApiResult<T> {
         let queued = Instant::now();
         let mut slot =
             tokio::time::timeout(Duration::from_secs(5), self.catalog.clone().lock_owned())
@@ -184,7 +195,7 @@ impl Mount {
         if queued.elapsed() >= Duration::from_millis(100) || state.now_ms() >= session.expires_ms {
             crate::auth::session::lookup_session(state, session.token_hash).await?;
         }
-        tokio::task::spawn_blocking(move || f(slot.get()?))
+        tokio::task::spawn_blocking(move || f(&mut slot))
             .await
             .map_err(ApiError::internal)?
             .map_err(Into::into)
@@ -195,7 +206,7 @@ fn authorize(access: Access, action: &Action) -> ApiResult<()> {
     use Action::*;
     match action {
         List { .. } | Changes { .. } | Versions { .. } => Ok(()),
-        Usage | Purge { .. } | EmptyTrash { .. } if access != Access::Owner => {
+        ReviewMigration | Usage | Purge { .. } | EmptyTrash { .. } if access != Access::Owner => {
             Err(ApiError::new(ErrorCode::NotAdmin))
         }
         _ if access == Access::Reader => Err(ApiError::new(ErrorCode::NotWriter)),
@@ -219,6 +230,7 @@ impl Catalog {
         }
         use Action::*;
         Ok(match action {
+            ReviewMigration => return self.review_migration(),
             Usage => Reply::Usage {
                 usage: self.usage()?,
             },

@@ -691,3 +691,28 @@ test("native video starts and seeks without downloading the entire file",async({
     await expect(page.locator("video")).toHaveCount(0);
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
+
+test("library migration reports ignored files before the owner disconnects",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-review-"));
+  try {
+    const root=await configure(page,drive,base);
+    const ignored=join(root,".DS_Store");
+    await writeFile(ignored,"private metadata");
+    await button(page,"Library storage").click();
+    await expect(dialog(page).getByText("Version history")).toBeVisible();
+    await button(page,"Check migration").click();
+    const check=page.getByRole("region",{name:"Migration check"});
+    await expect(check).toContainText("Keep this library connected");
+    await expect(check).toContainText("Ignored files or folders · 1");
+    await expect(check).not.toContainText(".DS_Store");
+    await expect(check).not.toContainText(root);
+    expect(await readFile(ignored,"utf8")).toBe("private metadata");
+    await screenshot(page,"library-review");
+    await rm(ignored);
+    await button(page,"Check migration again").click();
+    await expect(check).toContainText("No migration blockers found");
+    await button(page,"Back to storage").click();
+    await button(page,"Done").click();
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+  } finally { await rm(base,{force:true,recursive:true}); }
+});

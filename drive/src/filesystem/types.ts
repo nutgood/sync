@@ -12,6 +12,11 @@ export type Version = { version:number; size:number; modified:number };
 export type Crumb = Pick<NativeEntry,"node"|"name">;
 export type Location = { id:string; path:Crumb[]; trash:boolean };
 export type Range = {target:Target; offset:number; length:number; version?:number};
+export type MigrationReview={
+  files:number; folders:number; bytes:number; readers:number; editors:number;
+  versions:number; trash:number; uploads:number; pending:number; ignored:number;
+  unsupported:number; changed:boolean;
+};
 export type Usage={
   files:number;bytes:number;trashItems:number;trashBytes:number;trashDays:number|null;
   historyBytes:number;maxHistoryBytes:number|null;pendingFiles:number;stagedBytes:number;
@@ -23,7 +28,7 @@ export type PendingUpload={
 };
 export type SkipNotice={name:string;reason:"unavailable"|"ignored"|"unsupported"};
 export type Action =
-  | {op:"usage"|"uploads"}
+  | {op:"usage"|"uploads"|"reviewMigration"}
   | {op:"uploadChecksums";upload:string;offset:number;through:number}
   | {op:"list";parent:number;trash?:boolean;after?:number}
   | {op:"changes";after:number}
@@ -39,6 +44,7 @@ export type Page={kind:"page";revision:number;entries:NativeEntry[];next:number|
 export type Response =
   | Page
   | {kind:"usage";usage:Usage}
+  | {kind:"migration";review:MigrationReview;blocked:boolean}
   | {kind:"uploads";uploads:PendingUpload[]}
   | {kind:"checksums";checksums:string[]}
   | {kind:"changes";reset:boolean;revision:number;more:boolean;changes:{node:number;revision:number;from:number|null;to:number|null;purged:boolean}[]}

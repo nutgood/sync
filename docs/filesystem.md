@@ -112,6 +112,41 @@ Back up the **public root, private state (including `space.id`) and local index 
 
 The index binds the library ID, owner, exported root identity and private marker. A changed root inode, missing marker or change in reported birth time can make a restored library unavailable. Use compatible kernels and mount options on failover hosts. Never delete or hand-edit the marker to force adoption. A file-by-file copy to a new filesystem can be attached as a **new** library with a fresh ID, state and index. This imports the live files only. Preserve the old set separately for history and recovery.
 
+## Check a library before migration
+
+In Drive open the library, then **Library storage → Check migration**.
+Only the owner can run this read-only check. It compares the mounted tree
+with the current catalog and reports totals. It does not reconcile files,
+expire uploads, replay intents or disclose host paths and other account IDs.
+Normal background work continues. If the index changes, wait for a full
+scan to settle and check again.
+
+Keep serving the original library whenever the check reports a blocker.
+
+* An ordinary directory cannot transfer read and write grants, previous
+  versions or Trash into a new space. Preserve the old library and its
+  configuration, local index and private state together. Avoid clearing
+  history or deleting Trash just to get a clean report.
+* Complete uploads and recovery work first. Review ignored directories
+  and unsupported files separately. Attaching the same root could expose
+  entries that the old library deliberately excluded.
+* A clean report covers the live files at the time of the scan. It neither
+  detaches the export nor authorizes a new space.
+
+For a clean cutover, pause writers, take a paired backup, repeat the check,
+stop serving the legacy mapping and follow the [reviewed import procedure](space-storage.md#attach-an-existing-directory-or-s3-prefix).
+Do not start both paths against the same directory. Validate the destination
+and an outside reader before resuming writes. To retain an existing library
+with blockers, keep it connected and import an independent, reviewed copy of
+selected current files into a different root.
+
+Clients can send the non-mutating `reviewMigration` action via
+`sync.filesystem(id)?.action(Action::ReviewMigration).await?`. The `migration`
+reply contains `blocked` and a `review` with counts of files, folders,
+bytes, readers, editors, earlier versions, Trash, uploads, pending work,
+ignored entries and unsupported entries, plus a `changed` flag. A failed
+or interrupted check cannot establish readiness.
+
 ## Client integration
 
 Discover grants with `Sync::filesystem_spaces()` and open a library with `Sync::filesystem(id)`. See the [Rust client](../crates/fsync-client/src/filesystem.rs) and [typed actions and responses](../crates/fsync-proto/src/filesystem.rs). The HTTP routes use the same signed session as the rest of the API.
