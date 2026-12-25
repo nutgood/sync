@@ -103,6 +103,38 @@ Provider credentials and physical paths stay on the API host. Readiness
 checks include all configured pools. Test the exact mount or object-store
 implementation with disposable data before entrusting it with real data.
 
+## Moving a space
+
+In **Sync admin → Users**, open the owner and find **Space storage**.
+Each row shows the namespace, stable space ID, profile and pool. **Storage
+defaults** overrides selected fields for future spaces. A stale form is
+rejected if another administrator saved a change first. The audit log
+records the operator and the affected account.
+
+1. Choose an existing space and select **Measure usage** for an inventory.
+   This counts staged objects and history. Account quota also includes
+   log and keyring bytes. An inventory is a measurement taken over time.
+2. Select another pool and **Review move**. Check the estimate and that
+   both pools have adequate headroom. The review copies no bytes.
+3. **Start move** changes the assignment for new uploads. Old objects
+   stay readable. Sync checks each source and reads back the entire new
+   generation before switching the reference in metadata. The same
+   transaction records progress and schedules retirement of the old key.
+   The managed layout and the signed profile, IDs and permissions stay
+   the same. Referenced chunks belonging to a different space stay there.
+4. **Pause move** stops background copying while new writes continue
+   at the destination. **Resume move** retries a failed page after repair.
+   After a crash another worker can take over an expired five-minute lease.
+   A failed check leaves the live generation alone. To reverse a completed
+   move, review a new move back to the original named pool.
+
+The operation requires enabled workers. A copied generation is retained at
+its original location for seven days before automatic cleanup. Preserve the
+entire set for any older backup. Keep registered pools configured and available
+even after a move. The original default store can be a source. Destinations
+must be named pools. For an account migrating from an unconfigured server,
+first add an empty pool without assigning any defaults.
+
 ## Application API
 
 Call `sync.space_policy()?` before presenting the choice. A host that implements

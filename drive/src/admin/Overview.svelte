@@ -45,7 +45,7 @@
     {#if slices.length}
       <div class="op-storage">
         <div class="op-ring">
-          <svg viewBox="0 0 120 120" role="img" aria-label="Share of encrypted storage by namespace">
+          <svg viewBox="0 0 120 120" role="img" aria-label="Share of storage by namespace">
             <circle cx="60" cy="60" r="50" fill="none" stroke="#eef1f7" stroke-width="13"/>
             {#each slices as slice}
               {#if slice.size}

@@ -7,6 +7,7 @@
   import Spinner from "../ui/Spinner.svelte";
   import Modal from "../ui/Modal.svelte";
   import Avatar from "./Avatar.svelte";
+  import Storage from "./Storage.svelte";
 
   type Prompt={title:string;description:string;confirm:string;change:Change;danger?:boolean};
   let {api,summary,refresh,inform,id,section}:Controls & {id:string;section:Section}=$props();
@@ -76,7 +77,7 @@
               confirm:"End sessions",danger:true,change:{action:"endSessions"}}}>End sessions</Button>
             <Button icon={Ban} class="red" onclick={()=>prompt={
               title:"Suspend account",description:person?
-                "Stop sign-in and disconnect every device and owned service. Shared copies and encrypted files remain intact. This action is reversible." :
+                "Stop sign-in and disconnect every device and owned service. Shared copies and stored files remain intact. This action is reversible." :
                 "Disconnect the service and prevent it from signing in. Access already granted by its owner will resume if you restore it.",
               confirm:"Confirm suspension",danger:true,change:{action:"suspend"}}}>Suspend</Button>
           {/if}
@@ -123,9 +124,13 @@
           </tr>
         {/each}</tbody>
       </table></div>
-      <div class="op-footer"><span>Shared spaces count toward their owner’s storage. Names and contents stay encrypted.</span></div>
+      <div class="op-footer"><span>Shared spaces count toward their owner’s storage.</span></div>
     {:else}<div class="op-empty">No active namespaces for this account.</div>{/if}
   </section>
+
+  {#if person&&!locked}
+    {#key id}<Storage {api} {id} {inform}/>{/key}
+  {/if}
 
   {#if data.libraries?.length}
     <section class="op-panel">

@@ -4,6 +4,7 @@
 mod actions;
 mod directory;
 mod journal;
+mod placement;
 mod sessions;
 mod sso;
 
@@ -138,6 +139,11 @@ pub fn router(
         .route("/replicas", get(replicas))
         .route("/users", get(directory::list))
         .route("/users/{id}", get(directory::detail).patch(actions::update))
+        .route(
+            "/users/{id}/storage",
+            get(placement::list).patch(placement::defaults),
+        )
+        .route("/users/{id}/storage/{space}", post(placement::change))
         .route("/invitations", get(actions::invites).post(actions::invite))
         .route("/invitations/{id}", delete(actions::revoke_invite))
         .route("/audit", get(journal::list))

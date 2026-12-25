@@ -1,0 +1,300 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { ArrowRight, Check, ChevronLeft, ChevronRight, Database, FolderTree, HardDrive, House, LockKeyhole, Server, Settings2 } from "@lucide/svelte";
+  import { binarySize, short } from "../common";
+  import { count, errorText, timestamp, type AdminApi } from "./api";
+  import Button from "../ui/Button.svelte";
+  import Modal from "../ui/Modal.svelte";
+  import Spinner from "../ui/Spinner.svelte";
+
+  type Profile="e2ee"|"plaintext";
+  type Assignment={pool:string;layout:"managed"};
+  type Defaults={home:Profile|null;e2ee:Assignment|null;plaintext:Assignment|null};
+  type Operation={
+    revision:string;stage:"reviewing"|"ready"|"copying"|"paused"|"failed"|"complete";
+    source:Assignment|null;destination:Assignment|null;
+    reviewed_bytes:number;reviewed_objects:number;inherited_bytes:number;planned_bytes:number;
+    copied_objects:number;copied_bytes:number;updated_ms:number;problem:string|null;
+  };
+  type Space={
+    id:string;namespace:string;confidentiality:Profile;home:boolean;parent:string|null;
+    created_ms:number;assignment:Assignment|null;operation:Operation|null;
+  };
+  type Page={
+    pools:{name:string;medium:"nfs"|"smb"|"s3"|"local"}[];
+    policy:{allow_e2ee:boolean;allow_plaintext:boolean};
+    inherited:Defaults;overrides:Defaults;workers:boolean;
+    spaces:Space[];next:string|null;
+  };
+  type Command="review"|"dismiss"|"start"|"pause"|"resume";
+  let {api,id,inform}:{api:AdminApi;id:string;inform:(text:string)=>void}=$props();
+  let page=$state.raw<Page>();
+  let cursors=$state<string[]>([""]);
+  let problem=$state("");
+  let issue=$state("");
+  let busy=$state(false);
+  let configuring=$state(false);
+  let selected=$state("");
+  let destination=$state("");
+  let previous=$state.raw<Defaults>();
+  let draft=$state({home:"",e2ee:"",plaintext:""});
+  let generation=0;
+  let timer:ReturnType<typeof setTimeout>;
+  let disposed=false;
+  const current=$derived(page?.spaces.find(s=>s.id===selected));
+  const options=$derived(page?.pools.filter(p=>p.name!==current?.assignment?.pool)??[]);
+  const path=$derived("/users/"+id+"/storage");
+  const medium={local:"Local disk",s3:"S3",nfs:"NFS",smb:"SMB"};
+  const stage={reviewing:"Measuring",ready:"Ready for review",copying:"Moving",failed:"Needs attention",paused:"Paused",complete:"Complete"};
+  const name=(p:Assignment|null)=>p?.pool??"Default store";
+  const label=(s:Space)=>s.home?"Home":s.parent?"Shared folder":"Space";
+  const assignment=(pool:string):Assignment|null=>pool?{pool,layout:"managed"}:null;
+  const mode=(profile:Profile|null)=>profile==="plaintext"?"Server-readable":"End-to-end encrypted";
+
+  async function load(index=cursors.length-1,after=cursors[index]) {
+    const request=++generation;
+    clearTimeout(timer);
+    try {
+      const next=await api.request<Page>(path+(after?"?after="+after:""));
+      if (disposed||request!==generation) return;
+      problem="";
+      page=next;
+      cursors=[...cursors.slice(0,index),after];
+      if (selected&&!next.spaces.some(s=>s.id===selected)) close();
+      if(next.spaces.some(s=>s.operation?.stage==="reviewing"||s.operation?.stage==="copying")) {
+        timer=setTimeout(()=>void load(),1500);
+      }
+    } catch(e) {
+      if (!disposed&&request===generation) problem=errorText(e);
+    }
+  }
+  onMount(()=>{
+    void load();
+    return ()=>{disposed=true; clearTimeout(timer);};
+  });
+  function close() { configuring=false;selected="";destination="";issue=""; }
+  function configure() {
+    if(!page) return;
+    previous=page.overrides;
+    draft={home:previous.home??"",e2ee:previous.e2ee?.pool??"",plaintext:previous.plaintext?.pool??""};
+    configuring=true;
+    issue="";
+  }
+  async function submit(action:Command|"save"|"measure") {
+    if (busy||!page) return;
+    busy=true;
+    issue="";
+    clearTimeout(timer);
+    generation++;
+    try {
+      if(action==="save") {
+        const next={home:draft.home||null,e2ee:assignment(draft.e2ee),plaintext:assignment(draft.plaintext)};
+        await api.request(path,"PATCH",{previous,next});
+        close();
+        inform("Defaults saved for new spaces");
+      } else if(current) {
+        const change=action==="review"||action==="measure"
+          ? {action:"review",destination:action==="measure"?null:assignment(destination)} : {action};
+        await api.request(path+"/"+current.id,"POST",{change,revision:current.operation?.revision??null});
+        if(action==="start") inform("Moving to "+current.operation?.destination?.pool);
+        if(action==="dismiss") destination="";
+      }
+      await load();
+    } catch(e) {
+      issue=errorText(e);
+      await load();
+    } finally { busy=false; }
+  }
+</script>
+
+<section class="op-panel" aria-label="Space storage">
+  <div class="op-panel-head"><h2><HardDrive size={18}/>Space storage</h2>
+    {#if page?.pools.length}
+      <Button icon={Settings2} onclick={configure}>Storage defaults</Button>
+    {/if}
+  </div>
+  {#if problem}<div class="op-error" role="alert">{problem}<Button onclick={()=>void load()}>Retry</Button></div>{/if}
+  {#if page}
+    {#if page.spaces.length}
+      <div class="storage-list">
+        {#each page.spaces as s (s.id)}
+          {const op=$derived(s.operation)}
+          <button class="space-row" onclick={()=>{selected=s.id;destination="";issue="";}} aria-label={"Manage storage for "+s.namespace+" "+label(s)+" "+short(s.id)}>
+            <span class="space-icon">{#if s.home}<House size={18}/>{:else if s.parent}<FolderTree size={18}/>{:else}<Database size={18}/>{/if}</span>
+            <span class="name"><strong>{s.namespace}</strong><small>{label(s)} · {short(s.id)}</small></span>
+            <span class={["visibility",{readable:s.confidentiality==="plaintext"}]}>
+              {#if s.confidentiality==="plaintext"}<Server size={14}/>{:else}<LockKeyhole size={14}/>{/if}
+              {mode(s.confidentiality)}
+            </span>
+            <span class="location"><strong>{name(s.assignment)}</strong>
+              {#if op&&op.stage!=="complete"}<small class={{attention:op.stage==="failed"}}>{stage[op.stage]}</small>
+              {:else if op}<small>{binarySize(op.reviewed_bytes)} measured</small>
+              {:else}<small>Managed</small>{/if}
+            </span>
+            <ChevronRight size={16}/>
+          </button>
+        {/each}
+      </div>
+    {:else}<div class="op-empty">No active spaces on this page.</div>{/if}
+    <div class="op-footer">
+      <span>Choose a space to measure stored objects{page.pools.length?" or review a move":""}.</span>
+      {#if cursors.length>1||page.next}<div class="op-actions">
+        <Button icon={ChevronLeft} disabled={cursors.length<2} onclick={()=>void load(cursors.length-2)}>Previous</Button>
+        <Button icon={ChevronRight} disabled={!page.next} onclick={()=>{if(page?.next) void load(cursors.length,page.next);}}>Next</Button>
+      </div>{/if}
+    </div>
+  {:else if !problem}<div class="op-loading"><Spinner/>Loading spaces…</div>{/if}
+</section>
+
+{#if page&&configuring}
+  <Modal title="Storage defaults" onClose={close} {busy}>
+    <form class="storage-form" onsubmit={e=>{e.preventDefault();void submit("save");}}>
+      <p>Choose where new spaces for this account will be stored. Existing spaces keep their settings.</p>
+      <label>New home
+        <select bind:value={draft.home} disabled={busy}>
+          <option value="">Inherit · {mode(page.inherited.home)}</option>
+          {#if page.policy.allow_e2ee}<option value="e2ee">End-to-end encrypted</option>{/if}
+          {#if page.policy.allow_plaintext}<option value="plaintext">Server-readable</option>{/if}
+        </select>
+      </label>
+      {#each ["e2ee","plaintext"] as key}
+        {const profile=$derived(key as Profile)}
+        {#if profile==="e2ee"?page.policy.allow_e2ee:page.policy.allow_plaintext}
+          <label>{mode(profile)} spaces
+            <select bind:value={draft[profile]} disabled={busy}>
+              <option value="">Inherit · {name(page.inherited[profile])}</option>
+              {#each page.pools as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}</option>{/each}
+            </select>
+          </label>
+        {/if}
+      {/each}
+      {#if draft.home==="plaintext"}
+        <p class="op-warning">The host can read file names, contents and history in new server-readable homes.</p>
+      {/if}
+      {#if issue||problem}<div role="alert" class="op-error">{issue||problem}</div>{/if}
+      <div class="modal-actions"><Button disabled={busy} onclick={close}>Cancel</Button>
+        <Button type="submit" class="primary" disabled={busy}>Save defaults</Button></div>
+    </form>
+  </Modal>
+{:else if current&&page}
+  {const op=$derived(current.operation)}
+  <Modal title="Manage storage" onClose={close} {busy}>
+    <div class="storage-form">
+      <div class="identity">
+        <div><strong>{current.namespace}</strong><span class={["op-status",{warn:current.confidentiality==="plaintext"}]}>{mode(current.confidentiality)}</span></div>
+        <small>{label(current)} · {timestamp(current.created_ms)}</small>
+        <code>{current.id}</code>
+      </div>
+      {#if op}
+        <div class="report" aria-live="polite">
+          <div class="op-flex"><strong>{op.stage==="complete"?(op.destination?"Move complete":"Usage measured"):stage[op.stage]}</strong>
+            {#if op.stage==="reviewing"||op.stage==="copying"}<Spinner/>{:else if op.stage==="complete"}<Check size={17} color="#087a5a"/>{/if}
+          </div>
+          {#if op.destination}
+            <div class="route"><span>{name(op.source)}</span><ArrowRight size={15}/><span>{name(op.destination)}</span></div>
+          {/if}
+          <dl>
+            <div><dt>Referenced objects</dt><dd>{count(op.reviewed_objects)} · {binarySize(op.reviewed_bytes)}</dd></div>
+            {#if op.inherited_bytes}
+              <div><dt>Retained in original pool</dt><dd>{binarySize(op.inherited_bytes)}</dd></div>
+            {/if}
+            {#if op.destination}
+              <div><dt>Estimated transfer</dt><dd>{binarySize(op.planned_bytes)}</dd></div>
+              {#if op.stage!=="reviewing"&&op.stage!=="ready"}
+                <div><dt>Copied and verified</dt><dd>{binarySize(op.copied_bytes)}</dd></div>
+              {/if}
+            {/if}
+          </dl>
+          {#if op.stage==="copying"&&op.planned_bytes}
+            <progress aria-label="Estimated transfer progress" value={Math.min(op.copied_bytes,op.planned_bytes)} max={op.planned_bytes}></progress>
+          {/if}
+          {#if op.problem}<p class="op-warning">{op.problem} Check the affected storage and resume when ready.</p>{/if}
+          {#if op.inherited_bytes}<small>Shared objects follow the space that owns them.</small>{/if}
+          <small>{timestamp(op.updated_ms)}</small>
+        </div>
+      {:else}
+        <div class="op-flex"><span>Storage pool</span><strong>{name(current.assignment)}</strong></div>
+      {/if}
+      {#if !page.workers}
+        <p class="op-warning">Enable background workers to measure or move this space.</p>
+      {/if}
+      {#if op?.stage==="ready"}
+        <p>Starting the move sends new uploads to <b>{name(op.destination)}</b> immediately. Sync verifies each copy before switching reads and keeps the previous objects for seven days.</p>
+        <p>Access, privacy and the space ID stay the same. Keep both pools online until cleanup finishes.</p>
+      {:else if op?.stage==="copying"||op?.stage==="paused"||op?.stage==="failed"}
+        <p>New uploads go to <b>{name(op.destination)}</b>. Pausing stops the background copies. Keep both pools online.</p>
+      {:else if op?.stage!=="reviewing"}
+        {#if options.length}
+          <label>Destination pool
+            <select bind:value={destination} disabled={busy||!page.workers}>
+              <option value="">Choose a destination</option>
+              {#each options as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}</option>{/each}
+            </select>
+          </label>
+          <p>Review the estimated transfer before starting. You can keep using the space during the move.</p>
+        {:else}
+          <p>Measure the stored objects referenced by this space. This includes history and staged uploads. Account quotas also cover signed records.</p>
+        {/if}
+      {/if}
+      {#if issue||problem}<div role="alert" class="op-error">{issue||problem}</div>{/if}
+      <div class="modal-actions">
+        {#if op?.stage==="ready"||op?.stage==="reviewing"}
+          <Button disabled={busy} onclick={()=>submit("dismiss")}>Discard review</Button>
+          {#if op.stage==="ready"}<Button class="primary" disabled={busy||!page.workers} onclick={()=>submit("start")}>Start move</Button>{/if}
+        {:else if op?.stage==="copying"}
+          <Button disabled={busy} onclick={()=>submit("pause")}>Pause move</Button>
+          <Button class="primary" disabled={busy} onclick={close}>Close</Button>
+        {:else if op?.stage==="failed"||op?.stage==="paused"}
+          <Button disabled={busy} onclick={close}>Close</Button>
+          <Button class="primary" disabled={busy||!page.workers} onclick={()=>submit("resume")}>Resume move</Button>
+        {:else}
+          <Button disabled={busy||!page.workers} onclick={()=>submit("measure")}>Measure usage</Button>
+          {#if options.length}
+            <Button class="primary" disabled={busy||!destination||!page.workers} onclick={()=>submit("review")}>Review move</Button>
+          {:else}
+            <Button class="primary" disabled={busy} onclick={close}>Close</Button>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  </Modal>
+{/if}
+
+<style>
+  .storage-list { padding:0 20px }
+  .space-row { display:grid; align-items:center; width:100%; gap:14px; text-align:left; grid-template-columns:34px minmax(120px,1fr) minmax(160px,.8fr) minmax(120px,.6fr) 16px; padding:16px 2px; color:var(--ink); font-size:13px; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+  .space-row:last-child { border-bottom:0 }
+  .space-row:hover .name strong,.space-row:focus-visible .name strong { color:var(--blue) }
+  .space-icon { background:#edf3ff; color:var(--blue); width:34px; height:34px; border-radius:10px; display:grid; place-items:center }
+  .name,.location { display:grid; gap:4px }
+  .visibility,.route { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:520; color:#326555 }
+  .visibility.readable,.attention { color:#916018 }
+  .visibility :global(svg),.route :global(svg) { flex:none }
+  small,.storage-form p { color:var(--muted); line-height:1.5 }
+  small { font-size:12px }
+  .storage-form,.storage-form label,.identity,.report,dl { display:grid; gap:14px; min-width:0 }
+  .storage-form { font-size:14px; color:var(--ink); overflow-wrap:anywhere }
+  .storage-form label { gap:6px; font-size:13px }
+  .storage-form .op-warning { color:#87510f; margin:0 }
+  .identity { gap:5px }
+  .identity>div { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap }
+  .identity code { font-size:12px; user-select:all }
+  .report { background:#f6f8fb; border:1px solid var(--line); border-radius:13px; padding:15px; gap:10px }
+  .route { color:var(--blue); font-size:14px; gap:9px }
+  dl { gap:7px; font-size:13px }
+  dl>div { display:flex; gap:12px; justify-content:space-between }
+  dd { text-align:right; font-variant-numeric:tabular-nums }
+  progress { width:100%; height:6px; accent-color:var(--blue) }
+  @media(max-width:1020px) {
+    .space-row { grid-template-columns:32px minmax(0,1fr) minmax(0,.6fr) 16px; gap:8px 10px }
+    .visibility { grid-column:2/4; grid-row:2 }
+    .location { text-align:right }
+  }
+  @media(max-width:490px) {
+    .storage-list { padding:0 14px }
+    .space-row { grid-template-columns:minmax(0,1fr) minmax(0,.8fr) 16px }
+    .space-icon { display:none }
+    .visibility { grid-column:1/3 }
+    .modal-actions { flex-wrap:wrap }
+  }
+</style>

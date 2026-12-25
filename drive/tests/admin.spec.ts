@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { credentials, diagnose, expect, Instance, register, test } from "./fixtures";
-import { action, add, button, field, heading, newFolder, reloadDocument, screenshot, sync } from "./actions";
+import { action, add, button, bytes, field, heading, newFolder, reloadDocument, screenshot, sync } from "./actions";
 import type { Detail, StorageSample, Summary, UserPage } from "../src/admin/api";
 
 const auth = (token:string) => ({Authorization:"Bearer "+token});
@@ -270,5 +271,103 @@ test("admin manages per-user namespaces, quotas, invitations, services and devic
     await owner.close();
     await guest.close();
     await drive.cleanup();
+  }
+});
+
+test("an operator can review and verify a space move and set future assignments",async({browser,page,request})=>{
+  test.skip(process.platform!=="linux","Named disk stores require Linux");
+  test.setTimeout(120_000);
+  const {drive,key}=instance();
+  const owner=await browser.newPage();
+  const root=mkdtempSync(join(tmpdir(),"space-move-"));
+  try{
+    const file=join(root,"private.toml");
+    const pools=["studio","archive"];
+    const storage=pools.map(pool=>{
+      const path=join(root,pool);
+      mkdirSync(path);
+      return "[pools."+pool+"]\ndriver = \"filesystem\"\nmount = \"local\"\nroot = "+JSON.stringify(path)+"\n";
+    }).join("\n");
+    writeFileSync(file,"[defaults]\ne2ee = {pool=\"studio\"}\nplaintext = {pool=\"studio\"}\n"+storage);
+    drive.environment.FSYNC_STORAGE_FILE=file;
+    drive.environment.FSYNC_ALLOW_PLAINTEXT="true";
+    await drive.start();
+    diagnose(page);
+    await register(owner,drive.setup,"studio");
+    const sample=randomBytes(930_000);
+    await add(owner,"Project report.pdf",sample,"application/pdf");
+    await sync(owner);
+    await admin(page,drive,key);
+    const api=drive.origin+"/admin/api";
+    const headers=auth(await session(request,drive,key));
+    const users:UserPage=await (await request.get(api+"/users?kind=person",{headers})).json();
+    const id=users.users[0].id;
+    const endpoint=api+"/users/"+id+"/storage";
+    expect((await request.get(endpoint)).status()).toBe(401);
+    const list=async()=>(await request.get(endpoint,{headers})).json();
+    const before=await list();
+    expect(JSON.stringify(before)).not.toContain(root);
+    expect(JSON.stringify(before)).not.toContain("Project report");
+    expect(before.spaces).toHaveLength(1);
+    expect(before.spaces[0]).toMatchObject({assignment:{pool:"studio",layout:"managed"},home:true});
+    const space=before.spaces[0].id;
+    const cmd=endpoint+"/"+space;
+    expect((await request.post(cmd,{headers,data:{change:{action:"review",destination:{pool:"arbitrary"}}}})).status()).toBe(400);
+    expect((await request.post(cmd,{headers,data:{change:{action:"start"}}})).status()).toBe(409);
+    expect((await request.post(cmd,{headers,data:{change:{action:"review",destination:{pool:"archive",confidentiality:"plaintext"}}}})).status()).toBe(422);
+    await page.goto(drive.origin+"/admin/#users/"+id);
+    const section=page.getByRole("region",{name:"Space storage"});
+    await expect(section).toBeVisible();
+    await button(page,"Storage defaults").click();
+    await page.getByRole("combobox",{name:"Server-readable spaces"}).selectOption("archive");
+    await screenshot(page,"admin-defaults");
+    await button(page,"Save defaults").click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    const configured=await list();
+    expect(configured.overrides.plaintext.pool).toBe("archive");
+    expect(configured.spaces[0].assignment.pool).toBe("studio");
+    const conflict=await request.patch(endpoint,{headers,data:{previous:before.overrides,next:before.overrides}});
+    expect(conflict.status()).toBe(409);
+    await section.getByRole("button",{name:/Manage storage for/}).click();
+    await button(page,"Measure usage").click();
+    await expect(page.getByText("Usage measured",{exact:true})).toBeVisible();
+    expect((await list()).spaces[0].operation.reviewed_bytes).toBeGreaterThan(sample.length);
+    await page.getByRole("combobox",{name:"Destination pool"}).selectOption("archive");
+    await button(page,"Review move").click();
+    await expect(button(page,"Start move")).toBeVisible();
+    await screenshot(page,"admin-review");
+    const preview=(await list()).spaces[0];
+    expect(preview.assignment.pool).toBe("studio");
+    expect(preview.operation.stage).toBe("ready");
+    expect(preview.operation.planned_bytes).toBeGreaterThan(sample.length);
+    expect(readdirSync(join(root,"archive"))).toHaveLength(1); // Only its private marker.
+    await button(page,"Start move").click();
+    await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
+    await screenshot(page,"admin-moved");
+    const moved=(await list()).spaces[0];
+    expect(moved.id).toBe(space);
+    expect(moved.confidentiality).toBe(before.spaces[0].confidentiality);
+    expect(moved.assignment.pool).toBe("archive");
+    expect(moved.operation.copied_bytes).toBe(preview.operation.planned_bytes);
+    expect(readdirSync(join(root,"archive","spaces",space,"objects")).length).toBeGreaterThan(0);
+    await button(page,"Close").click();
+    await screenshot(page,"admin-spaces",section);
+    await page.setViewportSize({width:390,height:844});
+    await section.scrollIntoViewIfNeeded();
+    await expect(section).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    const audit=await (await request.get(api+"/audit",{headers})).text();
+    expect(audit).toContain("Updated storage defaults");
+    expect(audit).toContain("Start move");
+    expect(audit).not.toContain(root);
+    await drive.stop();
+    await drive.start();
+    await owner.reload();
+    const copy=await bytes(owner,()=>action(owner,"Project report.pdf","Download"));
+    expect(copy.data.equals(sample)).toBe(true);
+  } finally {
+    await owner.close();
+    await drive.cleanup();
+    rmSync(root,{recursive:true,force:true});
   }
 });
