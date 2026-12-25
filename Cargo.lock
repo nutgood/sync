@@ -1164,6 +1164,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "drive-ios"
+version = "0.1.0"
+dependencies = [
+ "drive-desktop",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "drive-web"
 version = "0.1.0"
 dependencies = [

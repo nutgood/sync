@@ -38,12 +38,12 @@ impl Worker {
     pub(super) fn library(&self) -> Result<()> {
         let total = self.items.len();
         if total == 0 {
-            output(
+            self.output(
                 json!({"event":"library","first":true,"last":true,"items":[],"revision":self.revision}),
             )?
         }
         for (n, batch) in self.items.chunks(512).enumerate() {
-            output(
+            self.output(
                 json!({"event":"library","first":n==0,"last":(n+1)*512>=total,
                 "items":batch,"revision":self.revision}),
             )?;
@@ -51,7 +51,7 @@ impl Worker {
         Ok(())
     }
     pub(super) fn activity(&self) -> Result<()> {
-        output(json!({"event":"activity","items":self.db.activity()?}))?;
+        self.output(json!({"event":"activity","items":self.db.activity()?}))?;
         Ok(())
     }
     pub(super) async fn maintenance(&mut self) -> Result<()> {
@@ -190,7 +190,7 @@ impl Worker {
         });
         if force || self.prev != next {
             self.prev = next;
-            output(self.prev.clone())?;
+            self.output(self.prev.clone())?;
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 [package]
 name = "drive-desktop"
-description = "Drive for Mac file sync and native client worker"
+description = "Native Drive file sync and client worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))'.dependencies]
 fsync-client.workspace = true
 fsync-client-native.workspace = true
 fsync-tree.workspace = true

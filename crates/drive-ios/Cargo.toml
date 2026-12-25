@@ -1,0 +1,26 @@
+[package]
+name = "drive-ios"
+description = "Private in-process Drive worker for SwiftUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+# The only exception is the exported symbol name on the iOS C entry point.
+[lints.rust]
+unsafe_code = "deny"
+
+[target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "linux"))'.dependencies]
+drive-desktop = { path = "../drive-desktop" }
+tokio.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { version = "1.1", features = ["net"] }
+
+[dev-dependencies]
+tempfile.workspace = true

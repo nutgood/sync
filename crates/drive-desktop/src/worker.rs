@@ -1,5 +1,5 @@
-//! One signed, bundled child process per account. The pipes are inherited
-//! from Swift. There is no TCP control socket, login secret in argv, or web UI.
+//! One private command channel per account. No TCP listener, login secrets
+//! in process arguments or network-facing control interface.
 use crate::{
     Error, Result,
     auth::{Attempt, Login, Site},
@@ -15,6 +15,7 @@ use fsync_client::{AccountStatus, EnrollmentOutcome, Event, KeyChoice, NodeId, S
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{self, File},
     io::{self, BufRead, Write},
@@ -251,6 +252,7 @@ impl TransferJob {
 }
 
 struct Worker {
+    output: RefCell<Box<dyn Write>>,
     data: PathBuf,
     db: Rc<Index>,
     tx: Sender,
@@ -297,9 +299,10 @@ struct Worker {
     done: bool,
 }
 impl Worker {
-    fn new(data: PathBuf, tx: Sender) -> Result<Self> {
+    fn new(data: PathBuf, tx: Sender, output: Box<dyn Write>) -> Result<Self> {
         let db = Rc::new(Index::open(&data)?);
         Ok(Self {
+            output: RefCell::new(output),
             data,
             db,
             tx,
@@ -752,7 +755,7 @@ impl Worker {
                 // A slow network request can finish after logout, a pool
                 // change or a shortcut being repointed.
                 let checked = self.storage_target(node, Some(space)).and(result);
-                respond(id, checked)?;
+                self.respond(id, checked)?;
             }
             Notice::Finder(id, ticket, write, result) => {
                 let job = self.finder_jobs.remove(&ticket);
@@ -768,19 +771,19 @@ impl Worker {
                 if let Some(job) = job {
                     self.finder_completed(job, &data);
                 }
-                respond(id, Ok(json!({"finder":data})))?;
+                self.respond(id, Ok(json!({"finder":data})))?;
             }
             Notice::Previewed(id, result) => {
                 self.linking = false;
                 let reply = result.and_then(|candidate| self.location_preview(candidate));
-                respond(id, reply)?;
+                self.respond(id, reply)?;
             }
             Notice::Linked(id, result) => {
                 self.linking = false;
                 self.transfer.take();
                 self.schedule(Duration::ZERO);
                 self.emit_status(true)?;
-                respond(id, result)?;
+                self.respond(id, result)?;
             }
             Notice::CachedLibrary(revision, items) => {
                 if self.phase == "ready" && self.listing.is_none() && revision == self.revision {
@@ -811,7 +814,7 @@ impl Worker {
                     }
                 }
                 self.emit_status(true)?;
-                respond(id, result)?;
+                self.respond(id, result)?;
             }
             Notice::Scanned(result) => {
                 self.scanning = false;
@@ -886,25 +889,35 @@ impl Worker {
             h.abort()
         }
     }
+
+    fn output(&self, record: Value) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
+        let mut handle = self.output.borrow_mut();
+        handle.write_all(&line)?;
+        handle.flush()
+    }
+
+    fn respond(&self, id: u64, reply: Result<Value>) -> io::Result<()> {
+        self.output(match reply {
+            Ok(value) => json!({"id":id,"result":value}),
+            Err(e) => json!({"id":id,"error":e.public()}),
+        })
+    }
 }
 
-fn output(record: Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(&record)?;
-    line.push(b'\n');
-    let mut handle = io::stdout().lock();
-    handle.write_all(&line)?;
-    handle.flush()
-}
-
-fn respond(id: u64, reply: Result<Value>) -> io::Result<()> {
-    output(match reply {
-        Ok(value) => json!({"id":id,"result":value}),
-        Err(e) => json!({"id":id,"error":e.public()}),
-    })
-}
-
-/// Run an isolated user session until the app closes its input pipe.
+/// Run an isolated desktop session over the inherited process pipes.
 pub async fn serve(data: PathBuf) -> io::Result<()> {
+    serve_connection(data, io::BufReader::new(io::stdin()), io::stdout()).await
+}
+
+/// Run on a local Tokio task set. The input must reach EOF (or be shut
+/// down by the owner) when the session ends to release the reader thread.
+pub async fn serve_connection(
+    data: PathBuf,
+    mut src: impl BufRead + Send + 'static,
+    output: impl Write + 'static,
+) -> io::Result<()> {
     if !data.is_absolute() {
         return Err(io::Error::other("Use an absolute application directory"));
     }
@@ -924,14 +937,12 @@ pub async fn serve(data: PathBuf) -> io::Result<()> {
     lock.try_lock()
         .map_err(|_| io::Error::other("Drive is already running"))?;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut worker =
-        Worker::new(data, tx).map_err(|_| io::Error::other("Could not open Drive data"))?;
+    let mut worker = Worker::new(data, tx, Box::new(output))
+        .map_err(|_| io::Error::other("Could not open Drive data"))?;
     let (sender, mut commands) = mpsc::channel(32);
-    // A blocking stdin thread can be abandoned on worker shutdown even if
-    // the app has not closed the pipe yet. Never echo a request to stderr.
+    // Read complete, bounded commands off the worker. Never echo request data.
     std::thread::spawn(move || {
         use io::Read;
-        let mut src = io::stdin().lock();
         loop {
             let mut line = Zeroizing::new(String::new());
             if src
@@ -960,11 +971,11 @@ pub async fn serve(data: PathBuf) -> io::Result<()> {
                         drop(line);
                         let reply=worker.handle(id,command).await;
                         worker.emit_status(true)?;
-                        if let Some(result)=reply.transpose() {respond(id,result)?;}
+                        if let Some(result)=reply.transpose() {worker.respond(id,result)?;}
                     },
                     Err(_)=>{
                         let id=serde_json::from_str::<Value>(&line).ok().and_then(|v|v["id"].as_u64()).unwrap_or(0);
-                        output(json!({"id":id,"error":"Unknown Drive command. Update the Mac app."}))?;
+                        worker.output(json!({"id":id,"error":"Unknown Drive command. Update the app."}))?;
                     }
                 }
             },

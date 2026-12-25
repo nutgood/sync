@@ -1,6 +1,6 @@
-//! Drive for Mac. The desktop UI owns one worker over anonymous pipes. Only
-//! the worker opens the encrypted replica or talks to the Sync protocol.
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+//! Native Drive worker. Swift sends commands over anonymous pipes (macOS)
+//! or a private socket pair (iOS). The worker owns the local replica.
+#![cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
 #![forbid(unsafe_code)]
 
 mod auth;
@@ -14,7 +14,7 @@ mod mirror;
 mod mounts;
 mod worker;
 
-pub use worker::serve;
+pub use worker::{serve, serve_connection};
 
 use std::io;
 
