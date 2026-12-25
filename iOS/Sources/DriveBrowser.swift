@@ -215,7 +215,8 @@ struct FileList: View {
                 if item.folder {
                     drive.searches[area] = ""
                     drive.trails[area, default: []].append(item.id)
-                } else { panel = .preview(item) }
+                } else if item.document && item.writable { panel = .edit(item) }
+                else { panel = .preview(item) }
             } label: {
                 FileLabel(item: item, showPath: !query.isEmpty || (root && area == .starred))
                     .contentShape(Rectangle())
@@ -232,6 +233,9 @@ struct FileList: View {
 
     @ViewBuilder private func operations(_ item: Item) -> some View {
         if item.file && item.available {
+            if item.canEditText {
+                Button("Edit text", systemImage: "square.and.pencil") { panel = .edit(item) }
+            }
             Button("Preview and share", systemImage: "eye") { panel = .preview(item) }
         }
         if item.available { star(item) }

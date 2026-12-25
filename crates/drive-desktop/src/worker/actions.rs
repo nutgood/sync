@@ -363,6 +363,8 @@ impl Worker {
                 }
                 self.schedule(Duration::ZERO);
             }
+            OpenText { node, version } => return Ok(Some(self.open_text(node, version).await?)),
+            SaveText { node, token, text } => self.save_text(node, token, text).await?,
             CreateDocument { parent, name } => {
                 self.phase_is(&["ready"])?;
                 if self.profile()?.paused {

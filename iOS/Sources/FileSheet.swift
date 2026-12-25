@@ -3,12 +3,13 @@ import QuickLook
 
 enum FilePanel: Identifiable {
     case folder, document
-    case preview(Item), details(Item), rename(Item, UInt64)
+    case preview(Item), edit(Item), details(Item), rename(Item, UInt64)
     var id: String {
         switch self {
         case .folder: "folder"
         case .document: "document"
         case .preview(let item): "preview-" + item.id
+        case .edit(let item): "edit-" + item.id
         case .details(let item): "details-" + item.id
         case .rename(let item, _): "rename-" + item.id
         }
@@ -22,6 +23,8 @@ struct FileSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saving = false
+    @State private var edited = false
+    @State private var discard = false
     @FocusState private var focus: Bool
 
     var body: some View {
@@ -34,15 +37,21 @@ struct FileSheet: View {
                     prompt("Rename", field: "Name").onAppear { name = item.name }
                 case .details(let item): ItemDetails(item: item)
                 case .preview(let item): Preview(item: item)
+                case .edit(let item): DocumentEditor(item: item, edited: $edited, saving: $saving)
                 }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", systemImage: "xmark") { dismiss() }.disabled(saving)
+                    Button("Close", systemImage: "xmark") {
+                        if edited { discard = true } else { dismiss() }
+                    }.disabled(saving)
                 }
             }
         }
-        .interactiveDismissDisabled(saving)
+        .interactiveDismissDisabled(saving || edited)
+        .confirmationDialog("Discard your edits?", isPresented: $discard, titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { dismiss() }
+        }
         .driveErrors()
     }
 

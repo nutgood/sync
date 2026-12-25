@@ -42,7 +42,7 @@ type Reply = {
   };
   plan?: {space_id: string; name: string; files: number; folders: number; bytes: number; ticket: string};
   code?: string; fingerprint?: string; backup?: string; groups?: number[];
-  node?: string;
+  node?: string; token?: string; text?: string;
   finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; refetch?: boolean; anchor?: string; bytes?: number };
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
   items?: { id: string; name: string }[]; snapshot?: string;
@@ -597,6 +597,78 @@ for (const shared of [false, true]) {
     }
   });
 }
+
+test("native text edits merge concurrent document changes and keep a replaced file intact", async ({ page }) => {
+  const host = server("FILES");
+  const phone = new Desktop(host.data);
+  const root = "0".repeat(32);
+  const editor = page.getByRole("textbox", { name: "Document text" });
+  const item = (path: string) => phone.items.find(i => i.path === path);
+  try {
+    await host.start(true, assets);
+    await register(page, host.setup);
+    await button(page, "More upload options").click();
+    await choose(page, "Collaborative document");
+    await field(page, "Document name").fill("Survey");
+    await button(page, "Create document").click();
+    await editor.fill("Initial notes");
+    await button(page, "Done").click();
+    await sync(page);
+    await phone.unlock(randomBytes(32).toString("hex"));
+    await phone.send("inspect", {drive: host.origin});
+    await phone.send("password", {username: "robin", password});
+    await openHome(phone);
+    await approveMac(phone, page);
+    await phone.send("configure", {path:join(host.data, "Offline"),selection:{all:false,exceptions:[]}});
+    await expect.poll(() => item("Survey.txt")?.version).toBeTruthy();
+    const doc = item("Survey.txt")!;
+    const draft = await phone.send("openText", {node:doc.id,version:doc.version});
+    expect(draft.text).toBe("Initial notes");
+    await open(page, "Survey").click();
+    await editor.click();
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.insertText("New ");
+    await expect(editor).toHaveText("New Initial notes");
+    await button(page, "Done").click();
+    await sync(page);
+    await expect.poll(() => item("Survey.txt")?.version).not.toBe(doc.version);
+    const save = {node:doc.id,token:draft.token,text:"Initial notes today"};
+    await phone.send("saveText", save);
+    await expect(phone.send("saveText", save)).rejects.toThrow(/changed/);
+    await open(page, "Survey").click();
+    await expect(editor).toHaveText("New Initial notes today");
+    await button(page, "Done").click();
+    const source = join(host.data,"Plans.txt");
+    await writeFile(source, "\uFEFFHello\r\n");
+    await phone.send("upload",{parent:root,source});
+    await expect.poll(() => item("Plans.txt")?.version).toBeTruthy();
+    const plans = item("Plans.txt")!;
+    const original = await phone.send("openText",{node:plans.id,version:plans.version});
+    expect(original.text).toBe("Hello\n");
+    await expect(phone.send("saveText",{node:doc.id,token:original.token,text:"Unexpected"})).rejects.toThrow(/changed/);
+    await phone.send("saveText",{node:plans.id,token:original.token,text:"Hello world\n"});
+    await expect.poll(() => item("Plans.txt")?.version).not.toBe(plans.version);
+    const current = item("Plans.txt")!;
+    const next = await phone.send("openText",{node:plans.id,version:current.version});
+    expect(next.text).toBe("Hello world\n");
+    await expect(open(page, "Plans.txt")).toBeVisible();
+    await expect(async () => {
+      const file = await bytes(page, () => action(page,"Plans.txt","Download"));
+      expect(file.data.toString()).toBe("\uFEFFHello world\r\n");
+    }).toPass({timeout:20_000});
+    const choosing = page.waitForEvent("filechooser");
+    await action(page,"Plans.txt","Upload new version");
+    await (await choosing).setFiles({name:"Plans.txt",mimeType:"text/plain",buffer:Buffer.from("Web revision")});
+    await sync(page);
+    await expect.poll(() => item("Plans.txt")?.version).not.toBe(current.version);
+    await expect(phone.send("saveText",{node:plans.id,token:next.token,text:"Old edit"})).rejects.toThrow(/changed/);
+    const after = await bytes(page, () => action(page,"Plans.txt","Download"));
+    expect(after.data.toString()).toBe("Web revision");
+  } finally {
+    await phone.stop();
+    await host.cleanup();
+  }
+});
 
 test("Finder text saves merge with the rich web document after restart", async ({ page }) => {
   const host = server("FILES");

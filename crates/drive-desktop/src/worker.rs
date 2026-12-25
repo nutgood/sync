@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 mod actions;
 mod activity;
 mod devices;
+mod editor;
 pub(crate) mod locations;
 mod spaces;
 mod status;
@@ -144,6 +145,15 @@ enum Command {
     Star {
         node: NodeId,
         on: bool,
+    },
+    OpenText {
+        node: NodeId,
+        version: fsync_client::VersionId,
+    },
+    SaveText {
+        node: NodeId,
+        token: String,
+        text: String,
     },
     CreateDocument {
         parent: NodeId,
@@ -268,6 +278,7 @@ struct Worker {
     pairing: Option<JoinHandle<()>>,
     pair_ticket: u64,
     transfer: Option<TransferJob>,
+    editor: Option<editor::Draft>,
     finder: Option<crate::finder::Finder>,
     finder_jobs: BTreeMap<String, activity::FinderJob>,
     recorded: BTreeMap<NodeId, (&'static str, Instant)>,
@@ -320,6 +331,7 @@ impl Worker {
             pairing: None,
             pair_ticket: 0,
             transfer: None,
+            editor: None,
             finder: None,
             finder_jobs: BTreeMap::new(),
             recorded: BTreeMap::new(),

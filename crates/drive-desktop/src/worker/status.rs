@@ -57,6 +57,7 @@ impl Worker {
     pub(super) async fn maintenance(&mut self) -> Result<()> {
         if self.creds.requested.get() && !self.removed && self.phase != "login" {
             self.phase = "login";
+            self.editor = None;
             self.cancel_transfer();
             self.cancel_finder();
             self.control.stop.set(true);

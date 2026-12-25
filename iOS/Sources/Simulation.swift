@@ -88,6 +88,12 @@ import Foundation
         stage = "download"
         let note = try await app.fetch(launch)
         guard try String(contentsOf: note.url, encoding: .utf8) == "Book studio" else { throw Failure.check }
+        stage = "document"
+        guard let revision = launch.version else { throw Failure.check }
+        let draft = try await app.request("openText", ["node": launch.id, "version": revision])
+        guard let token = draft.token, draft.text == "Book studio" else { throw Failure.check }
+        _ = try await app.request("saveText", ["node": launch.id, "token": token, "text": "Book studio on Friday"])
+        try await wait("document save") { app.library.byID[launch.id]?.version != revision }
         app.trails[.files] = []
         try await wait("settled") { app.status?.state == "synced" }
         stage = "pin"

@@ -308,7 +308,7 @@ package struct Reply: Decodable {
     package let url, node: String?
     package let backup, code, fingerprint: String?
     package let groups: [Int]?
-    package let token, name: String?
+    package let token, name, text: String?
     #if os(macOS)
     package let selection: LocationPreview?
     #endif

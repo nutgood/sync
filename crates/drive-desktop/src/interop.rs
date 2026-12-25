@@ -241,6 +241,7 @@ async fn run(client: FixtureClient) {
             .unwrap();
         assert!(result.success(), "iOS test failed");
         owner.flush().await.unwrap();
+        check_document(&home).await;
         for (path, expected) in [
             ("/Survey.txt", "Recorded on the phone"),
             ("/Design/Colors.txt", "Cobalt and sky"),
@@ -284,27 +285,7 @@ async fn run(client: FixtureClient) {
         .unwrap();
     assert!(result.success(), "the SwiftUI integration test failed");
     owner.flush().await.unwrap();
-    let collaborative = home
-        .node("/Shared project/Research/Launch plan")
-        .await
-        .unwrap()
-        .expect("shared document must retain its original path")
-        .document()
-        .await
-        .unwrap()
-        .read()
-        .await
-        .unwrap();
-    assert_eq!(collaborative.text(), "Book studio on Friday");
-    assert_eq!(collaborative.fields["owner"], "Robin");
-    assert_eq!(collaborative.items, ["Draft"]);
-    assert!(
-        collaborative
-            .runs
-            .iter()
-            .any(|run| run.text.contains("Book")
-                && run.styles.contains(&fsync_client::document::Style::Bold))
-    );
+    check_document(&home).await;
     let from_mac = home
         .node("/From Finder.bin")
         .await
@@ -368,4 +349,28 @@ async fn run(client: FixtureClient) {
     );
     owner.shutdown();
     server.kill().await.unwrap();
+}
+
+async fn check_document(home: &fsync_client::Space) {
+    let collaborative = home
+        .node("/Shared project/Research/Launch plan")
+        .await
+        .unwrap()
+        .expect("shared document must retain its original path")
+        .document()
+        .await
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    assert_eq!(collaborative.text(), "Book studio on Friday");
+    assert_eq!(collaborative.fields["owner"], "Robin");
+    assert_eq!(collaborative.items, ["Draft"]);
+    assert!(
+        collaborative
+            .runs
+            .iter()
+            .any(|run| run.text.contains("Book")
+                && run.styles.contains(&fsync_client::document::Style::Bold))
+    );
 }
