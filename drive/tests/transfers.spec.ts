@@ -4,9 +4,22 @@ import { writeFile } from "node:fs/promises";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
+import type { Page } from "@playwright/test";
 import { inspectWorker, expect, Instance, register, test } from "./fixtures";
 import type { Duplex } from "node:stream";
 import { forwardUpgrade, loopbackPort } from "./ports";
+
+async function disconnectForUpload(page: Page, drive: Instance) {
+  const context = page.context();
+  // WebKit's offline emulation makes even a local Blob.arrayBuffer() throw
+  // NotReadableError. Stop the test API so local file reads still work.
+  if (context.browser()?.browserType().name() === "webkit") {
+    await drive.stop();
+    return () => drive.start(false);
+  }
+  await context.setOffline(true);
+  return () => context.setOffline(false);
+}
 
 test("sync details measure encrypted reads and distinguish local changes from a running upload", async ({ drive, page, browser }) => {
   await register(page, drive.setup);
@@ -28,14 +41,14 @@ test("sync details measure encrypted reads and distinguish local changes from a 
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await screenshot(peer, "transfer-download");
     await button(peer, "Close").click();
-    await peer.context().setOffline(true);
+    const reconnect = await disconnectForUpload(peer, drive);
     await add(peer,"offline.txt","pending");
     await button(peer,"Sync details").click();
     await expect(panel.getByRole("status")).toHaveText("Offline");
     await expect(peer.locator("#sync-status")).toHaveText("Offline");
     await expect(dialog(peer)).toContainText("waiting for connection");
     await screenshot(peer, "transfer-offline");
-    await peer.context().setOffline(false);
+    await reconnect();
     await button(peer,"Retry sync").click();
     await expect(dialog(peer)).toContainText("No pending changes");
     await expect(open(page,"offline.txt")).toBeVisible();
@@ -218,7 +231,7 @@ test("small siblings share a pending upload with separate exports, and naming er
   try {
     await pair(page,peer,drive.origin,"coast");
     await sync(page);
-    await page.context().setOffline(true);
+    const reconnect = await disconnectForUpload(page, drive);
     const writes = await page.workers()[0].evaluateHandle(()=>{
       const groups:number[] = [];
       const host = Reflect.get(globalThis,"syncHost");
@@ -245,7 +258,7 @@ test("small siblings share a pending upload with separate exports, and naming er
     await expect(dialog(page)).toContainText("Discard all 3 files");
     await button(page,"Keep").click();
     await button(page,"Close").click();
-    await page.context().setOffline(false);
+    await reconnect();
     await sync(page);
     await expect(open(peer,"Empty.txt")).toBeVisible();
     await select.setInputFiles([file("North.txt","fresh"),file("West.txt","duplicate"),file("South.txt","last")]);
@@ -259,7 +272,6 @@ test("small siblings share a pending upload with separate exports, and naming er
     expect(west.data.toString()).toBe("two");
     await expect(page.getByRole("alert")).toHaveCount(0);
   } finally {
-    await page.context().setOffline(false);
     await peer.close();
   }
 });
