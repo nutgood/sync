@@ -40,4 +40,5 @@ __pycache__/
 /macOS/.build/
 /macOS/.swiftpm/
 /macOS/build/
+/iOS/build/
 xcuserdata/

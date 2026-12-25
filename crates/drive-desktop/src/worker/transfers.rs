@@ -129,11 +129,16 @@ impl Worker {
         self.can_transfer()?;
         // The picker supplied one source. Never enumerate its containing
         // directory or pin the remote folder to make that file available.
-        let folder = self
-            .items
-            .iter()
-            .find(|i| i.id == parent && i.folder() && i.available && !i.selected)
-            .ok_or(Error::Changed)?;
+        let folder = if parent == fsync_tree::ROOT {
+            ""
+        } else {
+            &self
+                .items
+                .iter()
+                .find(|i| i.id == parent && i.folder() && i.available)
+                .ok_or(Error::Changed)?
+                .path
+        };
         let (name, stamp, source) = import_file(&source, &self.data)?;
         let folded = fold(&name);
         if self
@@ -146,7 +151,7 @@ impl Worker {
             ));
         }
         let target = self.target(parent, true)?;
-        let path = child(&folder.path, &name);
+        let path = child(folder, &name);
         let opts = crate::mirror::options(&path, stamp, None);
         let job = TransferJob {
             upload: true,

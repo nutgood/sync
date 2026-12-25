@@ -1,0 +1,317 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct DriveBrowser: View {
+    @Environment(DriveStore.self) private var drive
+    @Environment(\.horizontalSizeClass) private var width
+
+    var body: some View {
+        @Bindable var store = drive
+        if width == .regular {
+            NavigationSplitView {
+                List(selection: Binding<Area?>(get: { drive.area }, set: { if let area = $0 { drive.area = area } })) {
+                    Section {
+                        ForEach(Area.allCases) { area in
+                            Label(area.rawValue, systemImage: area.icon).tag(area)
+                        }
+                    } footer: {
+                        if let status = drive.status { AccountBadge(status: status) }
+                    }
+                }
+                .navigationTitle("Drive")
+                .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
+            } detail: {
+                section(drive.area).id(drive.area)
+            }
+            .navigationSplitViewStyle(.balanced)
+        } else {
+            TabView(selection: $store.area) {
+                ForEach(Area.allCases) { area in
+                    Tab(area == .files ? "Files" : area.rawValue, systemImage: area.icon, value: area) {
+                        section(area)
+                    }
+                }
+            }
+            .tabBarMinimizeBehavior(.onScrollDown)
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ area: Area) -> some View {
+        switch area {
+        case .files, .starred, .offline:
+            NavigationStack(path: Binding(
+                get: { drive.trails[area] ?? [] }, set: { drive.trails[area] = $0 }
+            )) {
+                FileList(area: area, parent: Item.root)
+                    .navigationDestination(for: String.self) { id in
+                        FileList(area: area, parent: id)
+                    }
+            }
+        case .activity:
+            NavigationStack { ActivityView() }
+        case .settings:
+            NavigationStack { SettingsView() }
+        }
+    }
+}
+
+private struct AccountBadge: View {
+    let status: Status
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let name = status.name { Text(name).font(.subheadline.weight(.medium)).foregroundStyle(.primary) }
+            if let host = status.host { Text(host) }
+            if let used = status.used, let quota = status.quota, quota > 0 {
+                ProgressView(value: Double(min(used, quota)), total: Double(quota))
+                Text("\(fileSize(used)) of \(fileSize(quota))")
+            }
+        }.padding(.top).lineLimit(1)
+    }
+}
+
+struct FileList: View {
+    let area: Area
+    let parent: String
+    @Environment(DriveStore.self) private var drive
+    @State private var panel: FilePanel?
+    @State private var importing = false
+    @State private var pendingTrash: Item?
+    @State private var release: Item?
+    @State private var order = Sort.name
+    @State private var selectedRevision: UInt64 = 0
+
+    private enum Sort: String, CaseIterable {
+        case name = "Name"
+        case recent = "Last modified"
+        case size = "Size"
+    }
+
+    private var folder: Item? { drive.library.byID[parent] }
+    private var root: Bool { parent == Item.root }
+    private var query: String { (drive.searches[area] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var title: String { folder?.name ?? area.rawValue }
+    private var canAdd: Bool {
+        drive.status?.paused != true && query.isEmpty &&
+            (root ? area == .files : folder?.writable == true)
+    }
+
+    private var visible: [Item] {
+        let library = drive.library
+        var items = query.isEmpty ? library.contents(parent) : library.search(query)
+        if area == .starred && (root || !query.isEmpty) { items = items.filter(\.starred) }
+        if area == .offline {
+            let ids = library.offlineIDs(materialized: [])
+            items = items.filter { ids.contains($0.id) }
+        }
+        return items.sorted { a, b in
+            switch order {
+            case .recent where a.modified != b.modified: return (a.modified ?? 0) > (b.modified ?? 0)
+            case .size where a.size != b.size: return a.size > b.size
+            default: return Item.ordered(a, b)
+            }
+        }
+    }
+
+    var body: some View {
+        let items = visible
+        List {
+            if let status = drive.status {
+                Section {
+                    SyncHeader(status: status, privacy: drive.privacy(of: parent))
+                }.listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
+                    .listRowSeparator(.hidden)
+            }
+            if items.isEmpty {
+                emptyView.listRowSeparator(.hidden)
+            } else {
+                ForEach(items) { item in
+                    row(item).contextMenu { operations(item) }
+                        .swipeActions(edge: .leading) { star(item) }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if item.canOrganize { trash(item) }
+                        }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(root ? .large : .inline)
+        .searchable(text: Binding(get: { drive.searches[area] ?? "" }, set: { drive.searches[area] = $0 }),
+                    prompt: area == .files ? "Search Drive" : "Search \(area.rawValue)")
+        .refreshable { await drive.refresh() }
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Sort by", selection: $order) {
+                        ForEach(Sort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }
+                    }
+                    Button("Refresh", systemImage: "arrow.clockwise") { drive.resume() }
+                } label: {
+                    Label("Sort and refresh", systemImage: "arrow.up.arrow.down")
+                }
+                if canAdd {
+                    Menu {
+                        Button("Upload files", systemImage: "arrow.up.doc") { importing = true }
+                            .disabled(drive.transferring)
+                        Button("New folder", systemImage: "folder.badge.plus") { panel = .folder }
+                        Button("New document", systemImage: "doc.badge.plus") { panel = .document }
+                    } label: {
+                        Label("Add to \(title)", systemImage: "plus")
+                    }
+                }
+            }
+        }
+        .sheet(item: $panel) { selected in
+            FileSheet(panel: selected, parent: parent)
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            do {
+                let files = try result.get()
+                Task { await drive.upload(files, to: parent) }
+            } catch { drive.error = error.localizedDescription }
+        }
+        .confirmationDialog("Move “\(pendingTrash?.name ?? "")” to Trash?", isPresented: show($pendingTrash), titleVisibility: .visible) {
+            if let item = pendingTrash {
+                Button("Move to Trash", role: .destructive) {
+                    drive.send("moveToTrash", ["node": item.id, "revision": selectedRevision])
+                }
+            }
+        }
+        .confirmationDialog("Remove offline copy of “\(release?.name ?? "")”?", isPresented: show($release), titleVisibility: .visible) {
+            if let item = release {
+                Button("Remove download", role: .destructive) { drive.keep(item.id, offline: false) }
+            }
+        } message: { Text("It stays in Drive and can be downloaded again.") }
+    }
+
+    private func show(_ item: Binding<Item?>) -> Binding<Bool> {
+        Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+    }
+
+    private var emptyView: some View {
+        Group {
+            if !query.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else if root && area == .offline {
+                ContentUnavailableView("No offline files", systemImage: "arrow.down.circle",
+                    description: Text("Open the menu on a file or folder in My Drive and choose Keep Offline."))
+            } else if root && area == .starred {
+                ContentUnavailableView("No stars yet", systemImage: "star",
+                    description: Text("Swipe right on a file or folder to find it here."))
+            } else if drive.status?.busy == true {
+                HStack { Spacer(); ProgressView(); Spacer() }.padding()
+            } else {
+                ContentUnavailableView("No files here", systemImage: "folder",
+                    description: canAdd ? Text("Tap + to upload a file or create a folder.") : nil)
+            }
+        }
+        .padding(.vertical, 32)
+    }
+
+    private func row(_ item: Item) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                if item.folder {
+                    drive.searches[area] = ""
+                    drive.trails[area, default: []].append(item.id)
+                } else { panel = .preview(item) }
+            } label: {
+                FileLabel(item: item, showPath: !query.isEmpty || (root && area == .starred))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!item.available)
+            Menu { operations(item) } label: {
+                Image(systemName: "ellipsis").font(.headline)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("More actions for \(item.name)")
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 8))
+    }
+
+    @ViewBuilder private func operations(_ item: Item) -> some View {
+        if item.file && item.available {
+            Button("Preview and share", systemImage: "eye") { panel = .preview(item) }
+        }
+        if item.available { star(item) }
+        if item.topLevel && item.share == nil && item.available {
+            if item.selected {
+                Button("Remove download", systemImage: "minus.circle") { release = item }
+            } else {
+                Button("Keep Offline", systemImage: "arrow.down.circle") { drive.keep(item.id, offline: true) }
+            }
+        }
+        if item.canOrganize {
+            Button("Rename", systemImage: "pencil") { panel = .rename(item, drive.library.workerRevision) }
+        }
+        Button("Details", systemImage: "info.circle") { panel = .details(item) }
+        if item.canOrganize { Divider(); trash(item) }
+    }
+
+    private func star(_ item: Item) -> some View {
+        Button(item.starred ? "Remove star" : "Star", systemImage: item.starred ? "star.slash" : "star") {
+            drive.send("star", ["node": item.id, "on": !item.starred])
+        }.tint(.orange)
+    }
+
+    private func trash(_ item: Item) -> some View {
+        Button("Move to Trash", systemImage: "trash", role: .destructive) {
+            selectedRevision = drive.library.workerRevision
+            pendingTrash = item
+        }
+    }
+}
+
+struct FileLabel: View {
+    let item: Item
+    var showPath = false
+    var body: some View {
+        HStack(spacing: 14) {
+            FileIcon(item: item)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Text(item.name).lineLimit(1).truncationMode(.middle)
+                    if item.starred { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange).accessibilityLabel("Starred") }
+                }
+                HStack(spacing: 6) {
+                    if !item.available { Text("Unavailable") }
+                    else if item.conflict { Label("Conflict", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                    else if item.local && item.selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Offline") }
+                    else if item.selected { Image(systemName: "arrow.down.circle").accessibilityLabel("Downloading") }
+                    if showPath && !item.location.isEmpty { Text(item.location).lineLimit(1).truncationMode(.middle) }
+                    else if item.shareRoot { Text(item.ownedSpace ? "Space" : "Shared") }
+                    else if item.document { Text("Collaborative document") }
+                    else if item.knownSize { Text(fileSize(item.size)) }
+                    if let date = item.date, !showPath { Text(date.formatted(date: .abbreviated, time: .omitted)) }
+                }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }.padding(.vertical, 5).accessibilityElement(children: .combine)
+    }
+}
+
+struct FileIcon: View {
+    let item: Item
+    var body: some View {
+        let (icon, color) = style
+        Image(systemName: icon).font(.title2.weight(.medium)).foregroundStyle(color)
+            .frame(width: 42, height: 42).background(color.opacity(0.11), in: .rect(cornerRadius: 12))
+            .accessibilityHidden(true)
+    }
+
+    private var style: (String, Color) {
+        if item.folder { return (item.shareRoot ? "folder.badge.person.crop" : "folder.fill", .driveBlue) }
+        if item.document { return ("doc.text.fill", .indigo) }
+        switch (item.name as NSString).pathExtension.lowercased() {
+        case "pdf": return ("doc.richtext.fill", .red)
+        case "csv", "xlsx", "xls", "ods": return ("tablecells.fill", .green)
+        case "png", "jpg", "heic", "jpeg", "gif", "webp": return ("photo.fill", .purple)
+        case "mov", "mp4", "mkv", "m4v": return ("film.fill", .pink)
+        case "mp3", "m4a", "flac", "wav": return ("waveform", .orange)
+        case "ppt", "pptx", "odp": return ("rectangle.on.rectangle.angled.fill", .orange)
+        case "zip", "tar", "gz": return ("doc.zipper", .brown)
+        default: return ("doc.text", .teal)
+        }
+    }
+}
