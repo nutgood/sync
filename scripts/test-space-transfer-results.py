@@ -42,6 +42,24 @@ class StorageMeasurements(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench["sample"](dict(group, count=23, size=64_000))
 
+    def test_resume_only_requests_missing_cells(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows"
+            args = (path, "plaintext", "native", 1, ("home", "mobile"), (10, 1000))
+            plan = bench["pending"]
+            self.assertEqual(plan(*args), {(0, 10, 1000): ["home", "mobile"]})
+            row = json.dumps(fixture()) + "\n"
+            path.write_text(row)
+            self.assertEqual(plan(*args), {(0, 1000): ["home"], (0, 10, 1000): ["mobile"]})
+            for invalid in (row + row, row.rstrip(), json.dumps(fixture("managed")) + "\n"):
+                path.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    plan(*args)
+            path.unlink()
+            path.symlink_to(Path(tmp) / "unrelated")
+            with self.assertRaises(ValueError):
+                plan(*args)
+
     def test_incomplete_or_incomparable(self):
         for changes in [
             dict(received=9_999_999), dict(objectBytes=100), dict(publishedMs=None),

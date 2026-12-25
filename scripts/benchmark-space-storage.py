@@ -8,6 +8,7 @@ SQLite databases. Defaults to 1 MB plus 24 small files on the local link.
 """
 import argparse
 import csv
+from collections import defaultdict
 from itertools import product
 import json
 import os
@@ -95,8 +96,40 @@ def export(paths, output, links, workloads, trials):
         writer.writerows(rows[key] for key in keys)
 
 
+def pending(path, mode, layout, trial, links, sizes):
+    """Resume only verified rows. Group links needing the same workloads."""
+    remaining = set(product(links, (0, *sizes)))  # 0 denotes the small selection.
+    if path.is_symlink():
+        raise ValueError(f"Refusing linked report {path}")
+    if path.exists():
+        content = path.read_bytes()
+        if content and not content.endswith(b"\n"):
+            raise ValueError(f"Truncated report {path}")
+        for line in content.splitlines():
+            raw = json.loads(line)
+            row = sample(raw)
+            cell = row["network"], raw.get("mb", 0)
+            if ((row["confidentiality"], row["layout"], row["trial"]) != (mode, layout, trial)
+                    or cell not in remaining):
+                raise ValueError(f"Unexpected or duplicate sample in {path}: {cell}")
+            remaining.remove(cell)
+    groups = defaultdict(list)
+    for link in links:
+        todo = tuple(n for n in (0, *sizes) if (link, n) in remaining)
+        if todo:
+            groups[todo].append(link)
+    return groups
+
+
 def run(args, tmp, mode, layout, trial, links, sizes):
     path = args.out / f"{mode}-{layout}-{trial}.jsonl"
+    for workloads, networks in pending(path, mode, layout, trial, links, sizes).items():
+        measure(args, tmp, mode, layout, trial, networks, workloads, path)
+    return path
+
+
+def measure(args, tmp, mode, layout, trial, links, workloads, path):
+    sizes = [n for n in workloads if n]
     # Do not inherit a deployment, bucket, data directory or test environment.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DRIVE_", "FSYNC_", "AWS_"))}
     if "DRIVE_BROWSER_PATH" in os.environ:
@@ -104,7 +137,8 @@ def run(args, tmp, mode, layout, trial, links, sizes):
     env.update(
         DRIVE_BIN=str(args.bin_dir / "drive"), DRIVE_BENCH_WEB_BIN=str(args.bin_dir / "drive-web"),
         DRIVE_BENCH_WEB=str(args.web), FSYNC_TEST_PROFILE=mode, DRIVE_BENCH_LAYOUT=layout,
-        DRIVE_SELECTION_BENCH="1", DRIVE_TRANSFER_BENCH="1", DRIVE_BENCH_FIRST=str(trial),
+        DRIVE_SELECTION_BENCH=str(int(0 in workloads)), DRIVE_TRANSFER_BENCH=str(int(bool(sizes))),
+        DRIVE_BENCH_FIRST=str(trial),
         DRIVE_BENCH_NETWORKS=",".join(links), DRIVE_BENCH_MB=",".join(map(str, sizes)),
         DRIVE_BENCH_FILES=str(tmp / "inputs"), DRIVE_BENCH_REPORT=str(path),
         DRIVE_BENCH_PROFILE="disk",
@@ -114,13 +148,14 @@ def run(args, tmp, mode, layout, trial, links, sizes):
          "tests/transfer-bench.spec.ts", "tests/selection-bench.spec.ts"],
         check=True, cwd=DRIVE, env=env,
     )
-    return path
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path, help="New directory to create for JSONL and CSV measurements")
     p.add_argument("--full", action="store_true")
+    p.add_argument("--resume", action="store_true",
+                   help="Continue an interrupted run using the same builds, profiles and --trials")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     p.add_argument("--web", type=Path, default=DRIVE / "dist-drive")
@@ -136,7 +171,15 @@ def main():
             p.error(f"Build or install {path} first")
     links = list(LINKS) if args.full else ["local"]
     sizes = [1, 10, 100, 1000] if args.full else [1]
-    args.out.mkdir(parents=True)
+    if args.resume:
+        if not args.out.is_dir() or (args.out / "transfers.csv").exists():
+            p.error("Resume requires an unfinished report directory")
+        names = {f"{mode}-{layout}-{trial}.jsonl"
+                 for mode, layout, trial in product(MODES, LAYOUTS, range(1, args.trials + 1))}
+        if any(path.name not in names for path in args.out.iterdir()):
+            p.error("Unexpected entries in the report directory")
+    else:
+        args.out.mkdir(parents=True)
     paths = []
     for trial in range(1, args.trials + 1):
         pairs = list(product(LAYOUTS, MODES))

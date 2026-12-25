@@ -13,6 +13,11 @@ python3 scripts/benchmark-space-storage.py /tmp/drive-smoke
 python3 scripts/benchmark-space-storage.py /tmp/drive-full --full --trials 3
 ```
 
+After an interruption, repeat the command with `--resume`, the same builds,
+link profiles and trial count. The runner checks each saved measurement and
+runs only the missing combinations. It rejects incomplete lines, duplicate
+measurements, unexpected files and directories with a finished CSV.
+
 The short run has eight verified measurements. Each full trial has 100.
 For each layout and confidentiality mode the runner starts disposable Sync
 and Drive processes on different loopback origins. Two Chromium profiles
