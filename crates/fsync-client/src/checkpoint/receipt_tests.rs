@@ -523,3 +523,58 @@ fn dangling_own_pointer_does_not_prevent_retained_log_replay() {
 fn a_later_save_of_an_existing_file_survives_an_expired_parent_version() {
     sent_across_checkpoint(History::LaterEdit, false);
 }
+
+#[test]
+fn keeping_a_recovery_copy_publishes_it_independently_of_the_expired_upload() {
+    let trial = Trial::start(History::LaterEdit, false);
+    trial.reconnect();
+    let before = trial.resume();
+    block_on(async {
+        let id = trial.id;
+        let client = trial.open();
+        let space = client.space_by_id(id).await.unwrap();
+        let file = space.node("/draft").await.unwrap().unwrap();
+        let local = file
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|v| v.seq.is_none())
+            .unwrap();
+        assert!(!local.is_head);
+        assert_eq!(
+            file.at(local.id).await.unwrap().read_all().await.unwrap(),
+            [3]
+        );
+        let restored = file.restore(local.id).await.unwrap();
+        // The old job can be discarded, even before the new one is sent.
+        let pending = client.pending_writes().await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending[0].1.recovery_only);
+        assert_eq!(pending[1].1.staged_files, 1);
+        client
+            .discard_pending_write(id, trial.intent)
+            .await
+            .unwrap();
+        drop((client, space, file));
+        let reopened = trial.open();
+        reopened.flush().await.unwrap();
+        assert!(reopened.pending_writes().await.unwrap().is_empty());
+        assert_eq!(trial.srv.log_len(&id), before + 1);
+        trial.peer.flush().await.unwrap();
+        let remote = trial
+            .peer
+            .space_by_id(id)
+            .await
+            .unwrap()
+            .node("/draft")
+            .await
+            .unwrap()
+            .unwrap();
+        let versions = remote.conflicts().await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].id, restored);
+        assert_eq!(versions[0].parents.len(), 2);
+        assert_eq!(remote.read_all().await.unwrap(), [3]);
+    });
+}

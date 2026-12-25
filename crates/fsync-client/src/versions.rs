@@ -304,7 +304,7 @@ fn head_ids(rec: &NodeRecord) -> Vec<VersionId> {
 }
 
 /// `restore(v)` (C-10.5, spec 8.3): a version op with `parents` = every current head and the
-/// content of `v` (only refcounts change, no upload).
+/// content of `v`. Published versions need only a reference.
 pub(crate) async fn restore(
     inner: &Inner,
     stage: &mut Stage,
@@ -316,7 +316,7 @@ pub(crate) async fn restore(
         return Err(Error::VersionGone);
     }
     let m = material(inner, &stage.space, &stage.state, node, v).await?;
-    stage.version_op(node, head_ids(&rec), &m).await
+    stage.restore_version(inner, node, head_ids(&rec), m).await
 }
 
 /// `resolve(keep)` (C-10.5): `keep` MUST be a head; restore with `parents` = every head.
@@ -458,6 +458,6 @@ async fn restore_content(
         return Err(Error::VersionGone);
     };
     let m = material(inner, &stage.space, &stage.state, node, r.version_id).await?;
-    stage.version_op(node, vec![tomb], &m).await?;
+    stage.restore_version(inner, node, vec![tomb], m).await?;
     Ok(())
 }

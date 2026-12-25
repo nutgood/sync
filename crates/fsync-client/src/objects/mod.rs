@@ -386,29 +386,9 @@ impl Stage {
             obj.edges_hash = fsync_chunk::edges_hash(&e);
             obj.edges = e;
         }
-        let node_tag = self.node_tag(&node);
-        self.holds.push(obj.hold);
-        self.uploads.push(UploadJob {
-            edges: obj.edges.clone(),
-            chunks: obj.order.clone(),
-            locality: node_tag.0,
-            uploaded: 0,
-            edges_done: false,
-            edges_hash: obj.edges_hash,
-            manifest_id: obj.manifest_id,
-        });
-        self.pending_bytes += obj.order.iter().map(|c| c.1).sum::<u64>();
-        let mtime = opts.mtime_ms.unwrap_or_else(|| inner.now_ms());
-        let m = Material {
-            version_id: VersionId::default(),
-            manifest_id: obj.manifest_id,
-            edges_hash: obj.edges_hash,
-            fk: obj.fk,
-            name: name.to_string(),
-            size: obj.size,
-            mtime: i64::try_from(mtime).unwrap_or(i64::MAX),
-            media_type,
-        };
+        let mtime =
+            i64::try_from(opts.mtime_ms.unwrap_or_else(|| inner.now_ms())).unwrap_or(i64::MAX);
+        let m = self.stage_upload(node, obj, name.to_string(), mtime, media_type);
         let v = self.version_op(node, parents, &m).await?;
         for (f, val) in opts.meta {
             self.meta(node, &f, Some(val.to_bytes())).await?;
@@ -416,8 +396,65 @@ impl Stage {
         Ok(v)
     }
 
+    fn stage_upload(
+        &mut self,
+        node: NodeId,
+        obj: Chunked,
+        name: String,
+        mtime: i64,
+        media_type: String,
+    ) -> Material {
+        self.pending_bytes += obj.order.iter().map(|c| c.1).sum::<u64>();
+        self.holds.push(obj.hold);
+        self.uploads.push(UploadJob {
+            edges: obj.edges,
+            chunks: obj.order,
+            locality: self.node_tag(&node).0,
+            uploaded: 0,
+            edges_done: false,
+            edges_hash: obj.edges_hash,
+            manifest_id: obj.manifest_id,
+        });
+        Material {
+            version_id: VersionId::default(),
+            manifest_id: obj.manifest_id,
+            edges_hash: obj.edges_hash,
+            fk: obj.fk,
+            name,
+            size: obj.size,
+            mtime,
+            media_type,
+        }
+    }
+
+    /// A recovered draft can outlive the upload reservation and its server
+    /// manifest. Give the user's explicit restore its own durable job and
+    /// fresh manifest. Discarding either intent must leave the other readable.
+    pub(crate) async fn restore_version(
+        &mut self,
+        inner: &Inner,
+        node: NodeId,
+        parents: Vec<VersionId>,
+        mut m: Material,
+    ) -> Result<VersionId, Error> {
+        if inner
+            .db
+            .get(
+                table::PENDING_OBJ,
+                &pending_obj_key(&self.space, &m.manifest_id),
+            )
+            .await?
+            .is_some()
+        {
+            let cell = inner.space_cell(&self.space).ok_or(Error::NotFound)?;
+            let obj = copy_material(inner, &cell, &self.keys, &m).await?;
+            m = self.stage_upload(node, obj, m.name, m.mtime, m.media_type);
+        }
+        self.version_op(node, parents, &m).await
+    }
+
     /// A `version` op (C-10.3) of `m` with `parents`, plus its local record.
-    pub(crate) async fn version_op(
+    async fn version_op(
         &mut self,
         node: NodeId,
         mut parents: Vec<VersionId>,
@@ -672,25 +709,32 @@ pub(crate) async fn rechunk(
         mtime: 0,
         media_type: media_type.to_string(),
     };
-    let opened = crate::objects::read::open_object(inner, &cell.id, cell.base(), &m).await?;
-    let mut r = crate::objects::read::Reader::new(cell.id, cell.base(), opened, (0, old.size));
-    let mut plain: Vec<u8> = Vec::new();
-    if let Some(b) = r.inline() {
-        plain.extend_from_slice(b);
-    }
+    let new = copy_material(inner, cell, keys, &m).await?;
+    drop(old.hold);
+    reap(inner).await?;
+    Ok(new)
+}
+
+/// Stream a local object through the same checked reader and bounded writer
+/// as an ordinary put. Data chunks can deduplicate across both jobs.
+async fn copy_material(
+    inner: &Inner,
+    cell: &SpaceCell,
+    keys: &EpochKeys,
+    m: &Material,
+) -> Result<Chunked, Error> {
+    let opened = read::open_object(inner, &cell.id, cell.base(), m).await?;
+    let mut r = read::Reader::new(cell.id, cell.base(), opened, (0, m.size));
     let mut sink = ChunkSink::new(inner, cell, &keys.dk, None)?;
-    if !plain.is_empty() {
-        sink.write(&plain).await?;
+    if let Some(bytes) = r.inline() {
+        sink.write(bytes).await?;
     }
     while !r.done() {
         for piece in r.next_group(inner).await? {
             sink.write(&piece).await?;
         }
     }
-    let new = sink.finish(media_type, None).await?;
-    drop(old.hold);
-    reap(inner).await?;
-    Ok(new)
+    sink.finish(&m.media_type, None).await
 }
 
 fn chunk_err(e: fsync_chunk::ChunkError) -> Error {

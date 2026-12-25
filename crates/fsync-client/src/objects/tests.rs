@@ -502,6 +502,8 @@ fn versions_restore_delete_undelete() {
     );
     // Restore: a new head with the old content and the current head as parent.
     let r = block_on(n.restore(v1)).unwrap();
+    // A published version needs only a reference, even when available locally.
+    assert_eq!(block_on(s.pending()).unwrap()[0].staged_files, 0);
     assert_eq!(block_on(n.read_all()).unwrap(), b"one");
     block_on(a.flush()).unwrap();
     assert_eq!(block_on(n.conflicts()).unwrap()[0].id, r);
@@ -1299,6 +1301,44 @@ fn upload_dedup_and_cancel() {
         .unwrap()
         .is_empty()
     );
+}
+
+#[test]
+fn cancelling_a_local_restore_preserves_the_original_shared_chunks() {
+    use crate::host::BlobKind;
+    let (srv, a, s) = setup("local-restore@example.org");
+    let n = put(&s, "/draft", vec![1]);
+    block_on(a.flush()).unwrap();
+    let peer = crate::testing::flows::second_device(&srv, &a, "local-restore@example.org");
+    let bytes = data(27, 1_300_000);
+    block_on(async {
+        let local = n
+            .write(PutSource::Bytes(bytes.clone()), PutOptions::default())
+            .await
+            .unwrap();
+        let pending = || a.inner.db.blob_list(BlobKind::Pending);
+        let mut original = pending().await.unwrap();
+        original.sort();
+        assert!(original.len() > 1);
+        let copy = n.restore(local).await.unwrap();
+        assert_ne!(local, copy);
+        // Each version needs its own manifest. Data chunks deduplicate.
+        assert_eq!(pending().await.unwrap().len(), original.len() + 1);
+        let jobs = s.pending().await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        s.cancel_pending(jobs[1].intent).await.unwrap();
+        let mut left = pending().await.unwrap();
+        left.sort();
+        assert_eq!(left, original);
+        assert_eq!(n.read_all().await.unwrap(), bytes);
+        a.flush().await.unwrap();
+        assert!(pending().await.unwrap().is_empty());
+        peer.flush().await.unwrap();
+        let space = peer.space_by_id(s.id()).await.unwrap();
+        let file = space.node("/draft").await.unwrap().unwrap();
+        assert_eq!(file.conflicts().await.unwrap()[0].id, local);
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+    });
 }
 
 /// C-16.4 / C-17.4: `quota_exceeded` on the reservation blocks the intent and emits

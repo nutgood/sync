@@ -1862,10 +1862,13 @@ u32le(0))`.
 
 ### C-10.5 Restore, resolve, delete, undelete
 
-- `restore(v)`: version op with `parents` = every current head, `manifest_id`, `edges_hash`,
-  `fk`, name/mtime/size/media type of `v` (spec 8.3; only refcounts change). If the server
-  rejects with `missing_chunk` the intent is dropped and the call's background result is
-  `VersionGone` (`WriteBlocked` event with that code).
+- `restore(v)` creates a version whose parents are every current head. For a published
+  version it reuses the manifest, edges, file key and metadata of `v` (spec 8.3). A
+  `missing_chunk` rejection drops that reference and emits `WriteBlocked`.
+  A local upload can outlive its server reservation. When the source still has a
+  pending upload job, the client streams its verified bytes into a fresh manifest
+  under the current epoch, keeping the original metadata. Each job owns a separate
+  reference to any shared chunks. Discarding one leaves the other intact.
 - `resolve(keep)`: `keep` MUST be a head; same as restore with `parents` = every head.
 - `delete()`: if the node has at least one head, a `tombstone` op with `parents` = every
   head; then, always, a `tree` delete op (prolly-tree.md PT-7.4). A node without versions
