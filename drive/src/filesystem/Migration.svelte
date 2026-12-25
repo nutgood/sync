@@ -37,7 +37,7 @@
     </div>
     <p>{review.files.toLocaleString()} files · {review.folders.toLocaleString()} folders · {readable(review.bytes)}</p>
     {#if blocked}
-      <p>Importing the current files into a Sync space would leave these items behind.</p>
+      <p>Resolve these issues before importing the current files into a Sync space.</p>
       <ul>
         {#if review.readers || review.editors}
           <li>Access grants · {review.readers} read-only, {review.editors} write</li>
@@ -50,6 +50,7 @@
         {#if review.unsupported}<li>Unsupported files or folders · {review.unsupported.toLocaleString()}</li>{/if}
         {#if review.changed}<li>Files that differ from the index. Let the server rescan them.</li>{/if}
       </ul>
+      {#if review.ignored}<p>Files hidden by library rules could become visible in the new space.</p>{/if}
       <p>Finish pending work and have the operator preserve any grants, history and Trash. Check again before switching.</p>
     {:else}
       <p>Ask the operator to pause writes and back up the files, private state and index together. Recheck before disconnecting this library and reviewing the import in an empty server-readable space.</p>
