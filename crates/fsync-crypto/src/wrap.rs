@@ -130,6 +130,26 @@ pub enum KemWrapAd {
         /// Generation of the wrapped primary key.
         generation: u32,
     },
+    /// 0x0B owner recovery of one shared descriptor key.
+    ReferenceRecovery {
+        /// Digest of the canonical purpose-specific binding.
+        binding: [u8; 32],
+    },
+    /// 0x0C owner recovery of one distribution key.
+    ReferenceGenerationRecovery {
+        /// Digest of the canonical purpose-specific binding.
+        binding: [u8; 32],
+    },
+    /// 0x0D current-only descriptor key to an approved audience.
+    ReferenceCurrent {
+        /// Digest of the canonical purpose-specific binding.
+        binding: [u8; 32],
+    },
+    /// 0x0E distribution key to an approved audience.
+    ReferenceGeneration {
+        /// Digest of the canonical purpose-specific binding.
+        binding: [u8; 32],
+    },
 }
 
 impl KemWrapAd {
@@ -146,11 +166,19 @@ impl KemWrapAd {
             KemWrapAd::AccountKeyToPrimary { .. } => 0x08,
             KemWrapAd::InviteMacKeyToAdmin { .. } => 0x09,
             KemWrapAd::AccountKeyToMaster { .. } => 0x0A,
+            KemWrapAd::ReferenceRecovery { .. } => 0x0B,
+            KemWrapAd::ReferenceGenerationRecovery { .. } => 0x0C,
+            KemWrapAd::ReferenceCurrent { .. } => 0x0D,
+            KemWrapAd::ReferenceGeneration { .. } => 0x0E,
         }
     }
 
     fn fields(&self, out: &mut Vec<u8>) {
         match *self {
+            KemWrapAd::ReferenceRecovery { binding }
+            | KemWrapAd::ReferenceGenerationRecovery { binding }
+            | KemWrapAd::ReferenceCurrent { binding }
+            | KemWrapAd::ReferenceGeneration { binding } => out.extend_from_slice(&binding),
             KemWrapAd::EpochKeyToMember {
                 space_id,
                 epoch,
@@ -309,6 +337,16 @@ pub enum SymWrapAd {
         /// Break epoch `e`.
         epoch: u32,
     },
+    /// 0x17 dedicated audience seed under its epoch key.
+    ReferenceAudience {
+        /// Digest of the canonical purpose-specific binding.
+        binding: [u8; 32],
+    },
+    /// 0x18 one descriptor key under an object distribution key.
+    ReferenceRevision {
+        /// Digest of the canonical purpose-specific binding.
+        binding: [u8; 32],
+    },
 }
 
 impl SymWrapAd {
@@ -321,6 +359,8 @@ impl SymWrapAd {
             SymWrapAd::MetaMountSeed { .. } => 0x14,
             SymWrapAd::History { .. } => 0x15,
             SymWrapAd::Bridge { .. } => 0x16,
+            SymWrapAd::ReferenceAudience { .. } => 0x17,
+            SymWrapAd::ReferenceRevision { .. } => 0x18,
         }
     }
 
@@ -331,6 +371,9 @@ impl SymWrapAd {
         out.push(SUITE_1.id());
         out.push(self.purpose());
         match *self {
+            SymWrapAd::ReferenceAudience { binding } | SymWrapAd::ReferenceRevision { binding } => {
+                out.extend_from_slice(&binding)
+            }
             SymWrapAd::FileKey {
                 space_id,
                 epoch,
@@ -566,6 +609,18 @@ pub(crate) mod tests {
                 key_id: k,
                 generation: 3,
             },
+            KemWrapAd::ReferenceRecovery {
+                binding: [0x59; 32],
+            },
+            KemWrapAd::ReferenceGenerationRecovery {
+                binding: [0x59; 32],
+            },
+            KemWrapAd::ReferenceCurrent {
+                binding: [0x59; 32],
+            },
+            KemWrapAd::ReferenceGeneration {
+                binding: [0x59; 32],
+            },
         ]
     }
 
@@ -597,6 +652,12 @@ pub(crate) mod tests {
                 space_id: s,
                 epoch: 7,
             },
+            SymWrapAd::ReferenceAudience {
+                binding: [0x59; 32],
+            },
+            SymWrapAd::ReferenceRevision {
+                binding: [0x59; 32],
+            },
         ]
     }
 
@@ -607,7 +668,7 @@ pub(crate) mod tests {
         let kp = KemKeyPair::from_seed(&KeySeed::from_bytes([1; 32]));
         let fp = kp.public_key().fingerprint();
         let ads = all_kem_ads();
-        let field_lens = [88, 52, 68, 88, 52, 68, 84, 72, 100, 68];
+        let field_lens = [88, 52, 68, 88, 52, 68, 84, 72, 100, 68, 32, 32, 32, 32];
         for (i, ad) in ads.iter().enumerate() {
             let b = ad.to_bytes(kp.public_key());
             assert_eq!(ad.purpose(), i as u8 + 1);
@@ -637,6 +698,10 @@ pub(crate) mod tests {
             let r = &b[ctx::SYM_WRAP_AD.len()..];
             assert_eq!(r[0], 1);
             assert_eq!(r[1], 0x11 + i as u8);
+            if i >= 6 {
+                assert_eq!(&r[2..], &[0x59; 32]);
+                continue;
+            }
             assert_eq!(&r[2..18], &[0x11; 16]);
             assert_eq!(&r[18..22], &7u32.to_be_bytes());
             assert_eq!(r.len(), if i == 0 { 54 } else { 22 });
