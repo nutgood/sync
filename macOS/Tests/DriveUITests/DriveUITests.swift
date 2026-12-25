@@ -65,7 +65,7 @@ final class DriveUITests: XCTestCase {
 
     func testDriveWindow() async throws {
         _ = NSApplication.shared
-        try await render(MainWindow().environmentObject(try example()), name: "browser", width: 1020, height: 648)
+        try await renderWindow(MainWindow().environmentObject(try example()), name: "browser", width: 1020, height: 648)
     }
 
     func testFinderSettings() async throws {
@@ -87,14 +87,14 @@ final class DriveUITests: XCTestCase {
 
     func testDriveWindowDark() async throws {
         _ = NSApplication.shared
-        try await render(MainWindow().environmentObject(try example()),
+        try await renderWindow(MainWindow().environmentObject(try example()),
                          name: "dark", width: 1020, height: 648, appearance: .darkAqua)
     }
 
     func testWindowSizes() async throws {
         _ = NSApplication.shared
-        try await render(MainWindow().environmentObject(try example()), name: "compact", width: 780, height: 550)
-        try await render(MainWindow().environmentObject(try example()), name: "wide", width: 1280, height: 760)
+        try await renderWindow(MainWindow().environmentObject(try example()), name: "compact", width: 780, height: 550)
+        try await renderWindow(MainWindow().environmentObject(try example()), name: "wide", width: 1280, height: 760)
     }
 
     func testMenu() async throws {
@@ -119,8 +119,8 @@ final class DriveUITests: XCTestCase {
         XCTAssertFalse(link.folder)
         XCTAssertEqual(link.url.path, "/Users/Alex/Projects/Studio/Budget.xlsx")
         model.go(.locations)
-        try await render(MainWindow().environmentObject(model), name: "locations", width: 1020, height: 648)
-        try await render(MainWindow().environmentObject(model), name: "locations-dark", width: 830, height: 600, appearance: .darkAqua)
+        try await renderWindow(MainWindow().environmentObject(model), name: "locations", width: 1020, height: 648)
+        try await renderWindow(MainWindow().environmentObject(model), name: "locations-dark", width: 830, height: 600, appearance: .darkAqua)
         let preview = try decode(["path": "/Users/Alex/Documents/Contracts", "folder": true, "files": 32,
                                   "folders": 4, "skipped": 0, "bytes": 12342102] as [String: Any], as: LocationPreview.self)
         try await render(LocationSheet(selection: preview, token: "example", name: "Contracts")
@@ -129,7 +129,7 @@ final class DriveUITests: XCTestCase {
 
     func testConnectionForm() async throws {
         _ = NSApplication.shared
-        try await render(MainWindow().environmentObject(try example(phase: "server")), name: "setup", width: 858, height: 556)
+        try await renderWindow(MainWindow().environmentObject(try example(phase: "server")), name: "setup", width: 858, height: 556)
     }
 
     func testOfflineSelection() async throws {
@@ -165,13 +165,24 @@ final class DriveUITests: XCTestCase {
                          name: "pair-dark", width: 518, height: 260, appearance: .darkAqua)
     }
 
+    func renderWindow<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat,
+                                     appearance: NSAppearance.Name = .aqua) async throws {
+        try await render(content, name: name, width: width, height: height,
+                         appearance: appearance, includeFrame: true)
+    }
+
     func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat,
-                               appearance: NSAppearance.Name = .aqua) async throws {
+                               appearance: NSAppearance.Name = .aqua, includeFrame: Bool = false) async throws {
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
-        let host = NSHostingView(rootView: content.frame(width: width, height: height)
+        let host = NSHostingView(rootView: content.environment(\.controlActiveState, .key)
+            .frame(width: width, height: height)
             .background(Color(nsColor: .windowBackgroundColor)))
-        let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable, .closable],
+        // Let SwiftUI install the same title, search field and toolbar items
+        // as the app's Window scene. Keep panels and menus content-only.
+        host.sceneBridgingOptions = includeFrame ? [.title, .toolbars] : []
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
+        window.toolbarStyle = .unified
         window.appearance = NSAppearance(named: appearance)
         host.appearance = window.appearance
         window.isReleasedWhenClosed = false
@@ -185,10 +196,19 @@ final class DriveUITests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(host.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), appearance)
         XCTAssertGreaterThanOrEqual(host.bounds.width, width - 2)
+        XCTAssertFalse(window.isVisible)
+        let capture: NSView = includeFrame ? try XCTUnwrap(host.superview) : host
+        if includeFrame {
+            XCTAssertGreaterThan(capture.bounds.height, host.bounds.height)
+            if name == "browser" || name == "dark" {
+                XCTAssertFalse(try XCTUnwrap(window.toolbar).items.isEmpty)
+            }
+        }
         guard let folder = ProcessInfo.processInfo.environment["DRIVE_SNAPSHOT_DIR"] else { return }
         let destination = URL(fileURLWithPath: folder).appendingPathComponent(name + ".png")
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let bitmap = try XCTUnwrap(capture.bitmapImageRepForCachingDisplay(in: capture.bounds))
+        capture.cacheDisplay(in: capture.bounds, to: bitmap)
+        XCTAssertFalse(window.isVisible)
         let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         XCTAssertGreaterThan(data.count, 2000)
         try data.write(to: destination)

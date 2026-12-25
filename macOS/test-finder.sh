@@ -12,11 +12,12 @@ source macOS/scripts/build-common.sh
 drive_mac_sdk
 export DRIVE_SIGN_IDENTITY=-
 jobs=${JOBS:-6}
-export CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)"
+CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)"
+export CARGO_TARGET_DIR
 export DRIVE_BIN="$CARGO_TARGET_DIR/debug/drive"
 cargo build --locked -p drive -j "$jobs"
-swift build --package-path macOS --sdk "$SDKROOT" -j "$jobs" --product FinderProbe
-bin=$(swift build --package-path macOS --sdk "$SDKROOT" --show-bin-path)
+drive_mac_swift build -j "$jobs" --product FinderProbe
+bin=$(drive_mac_swift build --show-bin-path)
 stage=$(mktemp -d "$CARGO_TARGET_DIR/drive-probe.XXXXXXXX")
 app="$stage/FinderProbe.app"
 contents="$app/Contents"

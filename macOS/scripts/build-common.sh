@@ -12,16 +12,32 @@ drive_mac_sdk() {
     printf 'Building with macOS SDK %s for macOS %s or later\n' "$sdk" "$MACOSX_DEPLOYMENT_TARGET"
 }
 
+# Pass the SDK path through to Clang at link time. SwiftPM's --sdk by
+# itself can stamp the deployment target as the SDK in LC_BUILD_VERSION.
+drive_mac_swift() {
+    local action=$1
+    shift
+    swift "$action" --package-path macOS --sdk "$SDKROOT" \
+        -Xswiftc -Xclang-linker -Xswiftc -isysroot \
+        -Xswiftc -Xclang-linker -Xswiftc "$SDKROOT" "$@"
+}
+
 # Validate the actual load commands. A plist alone does not select the SDK
 # that controls AppKit and SwiftUI behavior.
 drive_mac_verify_target() {
-    xcrun vtool -show-build "$1" | awk '
+    local selected
+    selected=$(xcrun --sdk macosx --show-sdk-version)
+    xcrun vtool -show-build "$1" | awk -v expected="$selected" '
+        function normalize(v, a) {
+            split(v, a, /\./)
+            return a[1] "." (a[2] + 0) "." (a[3] + 0)
+        }
         $1 == "platform" { mac = ($2 == "MACOS") }
         $1 == "minos" { minimum = $2 }
         $1 == "sdk" { sdk = $2 }
         END {
-            print "Mach-O deployment target", minimum, "SDK", sdk
-            if (!mac || minimum !~ /^27\.0(\.0)?$/ || sdk + 0 < 27) exit 1
+            print "Mach-O deployment target", minimum, "SDK", sdk, "(selected " expected ")"
+            if (!mac || minimum !~ /^27\.0(\.0)?$/ || sdk + 0 < 27 || normalize(sdk) != normalize(expected)) exit 1
         }'
 }
 

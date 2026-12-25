@@ -160,10 +160,8 @@ async fn run(finder: bool) {
         .join("../../macOS")
         .canonicalize()
         .unwrap();
-    let result = Command::new("swift")
-        .args(["test", "--package-path"])
-        .arg(package)
-        .args(["-j", "6", "--filter", "DriveUITests.testLoopbackDrive"])
+    let result = Command::new(package.join("test.sh"))
+        .arg("--loopback")
         .env("DRIVE_MAC_FIXTURE", &fixture)
         .kill_on_drop(true)
         .status()

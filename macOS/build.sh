@@ -12,9 +12,9 @@ export CARGO_TARGET_DIR
 source macOS/scripts/build-common.sh
 drive_mac_sdk
 drive_mac_cargo drive-desktop
-swift build --package-path macOS --sdk "$SDKROOT" --configuration release -j "$jobs" --product Drive
-swift build --package-path macOS --sdk "$SDKROOT" --configuration release -j "$jobs" --product DriveFileProvider
-swift_bin=$(swift build --package-path macOS --sdk "$SDKROOT" --configuration release --show-bin-path)
+drive_mac_swift build --configuration release -j "$jobs" --product Drive
+drive_mac_swift build --configuration release -j "$jobs" --product DriveFileProvider
+swift_bin=$(drive_mac_swift build --configuration release --show-bin-path)
 stage=$(mktemp -d "$out/.pack.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/install/Drive.app"

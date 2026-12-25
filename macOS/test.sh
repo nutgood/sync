@@ -7,6 +7,11 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 source macOS/scripts/build-common.sh
 drive_mac_sdk
 jobs=${JOBS:-6}
+if [[ ${1:-} == --loopback ]]; then
+    : "${DRIVE_MAC_FIXTURE:?requires the native_mac_roundtrip fixture}"
+    drive_mac_swift test -j "$jobs" --filter DriveUITests.testLoopbackDrive
+    exit 0
+fi
 mkdir -p "${CARGO_TARGET_DIR:-target}"
 target_dir=$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)
 export CARGO_TARGET_DIR="$target_dir"
@@ -17,6 +22,18 @@ export DRIVE_DESKTOP_BIN="${DRIVE_DESKTOP_BIN:-$target_dir/debug/drive-desktop}"
 export DRIVE_BIN="$target_dir/debug/drive"
 unset DRIVE_MAC_FIXTURE
 cargo test --locked -j "$jobs" -p drive-desktop
-swift build --package-path macOS --sdk "$SDKROOT" -j "$jobs" --product DriveFileProvider
-swift test --package-path macOS --sdk "$SDKROOT" -j "$jobs" --skip testLoopbackDrive
+drive_mac_swift build -j "$jobs" --product DriveFileProvider
+drive_mac_swift test -j "$jobs" --skip testLoopbackDrive
+test_bin=$(drive_mac_swift build --show-bin-path)
+bundles=0
+for test_bundle in "$test_bin"/*.xctest/Contents/MacOS/*; do
+    if [[ -f "$test_bundle" && -x "$test_bundle" ]]; then
+        drive_mac_verify_target "$test_bundle"
+        bundles=$((bundles + 1))
+    fi
+done
+if [[ $bundles == 0 ]]; then
+    echo "Missing macOS test bundle for SDK verification" >&2
+    exit 1
+fi
 cargo test --locked -j "$jobs" -p drive-desktop --lib native_mac_roundtrip -- --ignored --nocapture
