@@ -128,6 +128,7 @@ package struct Status: Decodable {
     package let name, drive, api, provider, detail: String?
     package let unverified, local, hasProfile: Bool
     package let account, device, space, folder: String?
+    package let binding: FolderIdentity?
     package let selection: Selection?
     package let busy, paused, askBeforeDelete, realtime, online: Bool
     package let uploadRate, downloadRate, pendingBytes: UInt64

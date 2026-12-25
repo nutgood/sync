@@ -59,6 +59,9 @@ extension DriveUITests {
             try await waitFor("first sync") {
                 model.status?.state == "synced" && model.library.items.contains { $0.local && $0.name == "Reference.bin" }
             }
+            let binding = try XCTUnwrap(model.status?.binding)
+            XCTAssertEqual(try binding.checkedRoot().path, folder.path)
+            XCTAssertEqual(try binding.checkedRoot(recovered: true).lastPathComponent, "Recovered")
             let reference = try Data(contentsOf: base.appendingPathComponent("original.bin"))
             let referenceURL = folder.appendingPathComponent("Reference.bin")
             XCTAssertTrue(try Data(contentsOf: referenceURL) == reference)
@@ -153,8 +156,20 @@ extension DriveUITests {
             }
             XCTAssertEqual(try String(contentsOf: importSource, encoding: .utf8), "From the Mac picker")
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
+            try await send("pause", ["on": true])
+            let movedFolder = base.appendingPathComponent("Moved Drive", isDirectory: true)
+            let fm = FileManager.default
+            try fm.moveItem(at: folder, to: movedFolder)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try binding.checkedRoot())
+            model.importFiles([importSource])
+            XCTAssertTrue(model.error?.contains("Reconnect") == true)
+            XCTAssertTrue(try fm.contentsOfDirectory(atPath: folder.path).isEmpty)
+            model.error = nil
+            try await send("locate", ["path": movedFolder.path])
+            XCTAssertEqual(try model.status?.binding?.checkedRoot().path, movedFolder.path)
             try await send("disconnect")
-            XCTAssertTrue(try Data(contentsOf: finderURL) == reference)
+            XCTAssertTrue(try Data(contentsOf: movedFolder.appendingPathComponent("From Finder.bin")) == reference)
             await model.stop()
         } catch {
             await model.stop()

@@ -404,3 +404,32 @@ fn case_only_renames_preserve_file_and_folder_identity() {
         );
     })
 }
+
+#[test]
+fn folder_reviews_index_only_the_exact_subtree() {
+    run_local(async {
+        let s = Setup::new().await;
+        for folder in ["Photos", "Photos.2025", "Photos2", "Photos old"] {
+            fs::create_dir(s.path.join(folder)).unwrap();
+            fs::write(s.path.join(folder).join("Name"), folder).unwrap();
+        }
+        fs::create_dir(s.path.join("Photos/June")).unwrap();
+        fs::write(s.path.join("Photos/June/4.jpg"), b"June").unwrap();
+        s.settle().await;
+        fs::remove_dir_all(s.path.join("Photos")).unwrap();
+        let review = s.settle().await.review.unwrap();
+        assert_eq!(review.paths, ["Photos"]);
+        assert_eq!(review.count, 4);
+        s.mirror.control.choice.replace(Some((review.token, true)));
+        s.settle().await;
+        assert!(s.other.node("/Photos").await.unwrap().is_none());
+        let bases = s.mirror.db.bases().unwrap();
+        assert_eq!(bases.len(), 6);
+        for sibling in ["Photos.2025", "Photos2", "Photos old"] {
+            assert_eq!(
+                s.read(&format!("/{sibling}/Name")).await,
+                sibling.as_bytes()
+            );
+        }
+    })
+}

@@ -157,6 +157,7 @@ impl Worker {
             "local":self.site.as_ref().is_some_and(|s|s.local),"provider":self.site.as_ref().and_then(|s|s.provider.as_ref()),
             "hasProfile":p.is_some(),"account":account_id,"device":device,"space":space,"approval":approval,
             "folder":p.and_then(|p|p.binding.as_ref().map(|b|&b.path)),
+            "binding":p.and_then(|p|p.binding.as_ref()),
             "selection":p.map(|p|&p.selection),"askBeforeDelete":p.is_some_and(|p|p.ask_before_delete),
             "online":status.online,"realtime":status.realtime,"paused":paused,"busy":busy,"progress":progress,"saving":self.transfer.is_some(),
             "pending":pending,"pendingBytes":status.pending_bytes,"queue":self.pending,

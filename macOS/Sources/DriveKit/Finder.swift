@@ -84,6 +84,40 @@ package final class FolderWatch {
     }
 }
 
+/// The same path can refer to a new directory after a move or disk change.
+/// Verify the worker's saved identity before opening or copying Finder files.
+package struct FolderIdentity: Decodable, Sendable {
+    let path: String
+    let inode: UInt64
+    let marker: String
+
+    package func checkedRoot(recovered: Bool = false) throws -> URL {
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        let folder = root.appendingPathComponent(".drive-local", isDirectory: true)
+        let identity = folder.appendingPathComponent("identity")
+        let missing = DriveError.message("Reconnect the original Drive folder using Locate moved folder in Settings.")
+        func metadata(_ url: URL, _ type: FileAttributeType) throws -> [FileAttributeKey: Any] {
+            guard let result = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  result[.type] as? FileAttributeType == type else { throw missing }
+            return result
+        }
+        let info = try metadata(root, .typeDirectory)
+        guard (info[.systemFileNumber] as? NSNumber)?.uint64Value == inode else { throw missing }
+        _ = try metadata(folder, .typeDirectory)
+        let file = try metadata(identity, .typeRegular)
+        guard file[.referenceCount] as? Int == 1, marker.utf8.count == 48,
+              let handle = try? FileHandle(forReadingFrom: identity) else { throw missing }
+        defer { try? handle.close() }
+        guard try handle.read(upToCount: 49) == Data(marker.utf8) else { throw missing }
+        if recovered {
+            let result = folder.appendingPathComponent("Recovered", isDirectory: true)
+            _ = try metadata(result, .typeDirectory)
+            return result
+        }
+        return root
+    }
+}
+
 package enum FinderFiles {
     private static let missing = DriveError.message("This file moved or changed. Sync Drive and try again.")
 

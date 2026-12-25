@@ -216,27 +216,29 @@ package final class DriveModel: ObservableObject {
     }
 
     func showFolder(recovered: Bool = false) {
-        guard let root = status?.root else { return }
-        let folder = recovered ? root.appendingPathComponent(".drive-local/Recovered", isDirectory: true) : root
-        if !NSWorkspace.shared.open(folder) { error = "The Drive folder is unavailable. Reconnect its disk and try again." }
+        guard let binding = status?.binding else { return }
+        do {
+            let folder = try binding.checkedRoot(recovered: recovered)
+            if !NSWorkspace.shared.open(folder) { error = "The Drive folder is unavailable. Reconnect its disk and try again." }
+        } catch { self.error = error.localizedDescription }
     }
 
     func show(_ item: Item, reveal: Bool = false) {
         if item.folder && !reveal { go(.drive, folder: item.id); return }
         guard item.available else { openWeb(); return }
-        guard item.local, let root = status?.root else {
+        guard item.local, let binding = status?.binding else {
             if item.file && !reveal { quickLook(item) }
             return
         }
         do {
-            let url = try FinderFiles.existing(item.path, under: root)
+            let url = try FinderFiles.existing(item.path, under: binding.checkedRoot())
             if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             else if !NSWorkspace.shared.open(url) { error = "No app could open this file. Try Show in Finder." }
         } catch { self.error = error.localizedDescription }
     }
 
     func quickLook(_ item: Item) {
-        guard item.available, item.file, let root = status?.root else { return }
+        guard item.available, item.file, let binding = status?.binding else { return }
         guard item.local || !transferring else { return }
         guard item.local || status?.paused == false else {
             error = "Resume sync to preview online-only files."
@@ -244,7 +246,7 @@ package final class DriveModel: ObservableObject {
         }
         do {
             clearPreview()
-            if item.local { preview = try FinderFiles.existing(item.path, under: root); return }
+            if item.local { preview = try FinderFiles.existing(item.path, under: binding.checkedRoot()); return }
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             quickLookDirectory = directory
@@ -296,7 +298,7 @@ package final class DriveModel: ObservableObject {
     }
 
     func importFiles(_ urls: [URL]) {
-        guard canImport, let root = status?.root, !urls.isEmpty else { return }
+        guard canImport, let binding = status?.binding, !urls.isEmpty else { return }
         if let duplicate = urls.first(where: { url in
             library.contents(parent).contains { $0.name.caseInsensitiveCompare(url.lastPathComponent) == .orderedSame }
         }) {
@@ -319,6 +321,7 @@ package final class DriveModel: ObservableObject {
             return
         }
         do {
+            let root = try binding.checkedRoot()
             let folder = try current.map { try FinderFiles.existing($0.path, under: root) } ?? root
             importing = urls[0].lastPathComponent
             Task {
@@ -326,7 +329,10 @@ package final class DriveModel: ObservableObject {
                 for source in urls {
                     importing = source.lastPathComponent
                     do {
-                        _ = try await Task.detached(priority: .utility) { try FinderFiles.copy(source, into: folder) }.value
+                        _ = try await Task.detached(priority: .utility) {
+                            _ = try binding.checkedRoot()
+                            return try FinderFiles.copy(source, into: folder)
+                        }.value
                     } catch { self.error = error.localizedDescription; return }
                 }
             }
