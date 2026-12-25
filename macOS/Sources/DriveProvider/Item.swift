@@ -29,7 +29,7 @@ final class ProviderItem: NSObject, NSFileProviderItem {
         if !record.readOnly {
             if record.folder { result.insert(.allowsAddingSubItems) }
             else { result.insert(.allowsWriting) }
-            if record.id != FinderWire.root {
+            if record.id != FinderWire.root && record.shareRoot != true {
                 result.formUnion([.allowsDeleting, .allowsRenaming, .allowsReparenting])
             }
         }

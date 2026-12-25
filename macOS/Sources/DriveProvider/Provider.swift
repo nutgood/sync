@@ -19,6 +19,11 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
 
     public func invalidate() { link.invalidate() }
 
+    public func materializedItemsDidChange(completionHandler: @escaping @Sendable () -> Void) {
+        link.signalDownloads()
+        completionHandler()
+    }
+
     public func supportedServiceSources(for itemIdentifier: NSFileProviderItemIdentifier,
         completionHandler: @escaping ([NSFileProviderServiceSource]?, Error?) -> Void) -> Progress {
         completionHandler(itemIdentifier == .rootContainer ? [link] : [], nil)

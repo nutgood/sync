@@ -7,6 +7,7 @@ import Foundation
 package protocol DriveFinderHost {
     func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void)
     func cancel(_ ticket: String)
+    func materializedItemsChanged()
 }
 
 @objc(DriveFinderHandshake)
@@ -50,6 +51,7 @@ package struct FinderRecord: Codable, Equatable, Sendable {
     package let metadata: String
     package let pinned: Bool
     package let readOnly: Bool
+    package let shareRoot: Bool?
 }
 
 package struct FinderQuery: Codable, Sendable {

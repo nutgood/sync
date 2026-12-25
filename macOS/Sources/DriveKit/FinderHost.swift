@@ -11,9 +11,16 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
     private var active = true
     private let progress: @Sendable (String, Int64, Int64) -> Void
 
-    package init(_ worker: Worker, progress: @escaping @Sendable (String, Int64, Int64) -> Void = { _, _, _ in }) {
+    private let changed: @Sendable () -> Void
+    package init(_ worker: Worker, changed: @escaping @Sendable () -> Void = {},
+                 progress: @escaping @Sendable (String, Int64, Int64) -> Void = { _, _, _ in }) {
         self.worker = worker
         self.progress = progress
+        self.changed = changed
+    }
+
+    package func materializedItemsChanged() {
+        if lock.withLock({ active }) { changed() }
     }
 
     package func invalidate() {

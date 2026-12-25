@@ -26,6 +26,7 @@ package final class FinderDomain {
         package var registered: Bool { userEnabled != nil }
         package var needsApproval: Bool { userEnabled == false }
         package var channelReady = false
+        package var materialized = Set<String>()
         package var connected: Bool { userEnabled == true && channelReady }
         package var busy = false
         package var problem: String?
@@ -47,6 +48,9 @@ package final class FinderDomain {
     private var suspended = false
     private var changes: AnyCancellable?
     private var recheck = false
+    private var downloads = FinderDownloads()
+    private var checking: Task<Void, Never>?
+    private var needsCheck = false
 
     package init(id: String, name: String = "Drive", worker: Worker) {
         identifier = NSFileProviderDomainIdentifier(id)
@@ -116,7 +120,12 @@ package final class FinderDomain {
                 let channel = try await service.fileProviderConnection()
                 try Task.checkCancellation()
                 let relay = ProgressChannel(channel)
-                let bridge = FinderHost(worker) { ticket, bytes, total in
+                let bridge = FinderHost(worker, changed: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.requestID == request else { return }
+                        self.refreshDownloads()
+                    }
+                }) { ticket, bytes, total in
                     relay.report(ticket, bytes, total)
                 }
                 channel.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
@@ -136,6 +145,7 @@ package final class FinderDomain {
                 guard accepted else { throw NSFileProviderError(.serverUnreachable) }
                 guard requestID == request else { return }
                 state.channelReady = true
+                refreshDownloads()
                 notify([Item.root])
             } catch {
                 guard requestID == request, !Task.isCancelled else { return }
@@ -163,7 +173,10 @@ package final class FinderDomain {
                 let current = try await registeredDomain()
                 guard request == requestID, !suspended, !state.busy else { return }
                 let enabled = current?.userEnabled
-                guard enabled != state.userEnabled else { return }
+                guard enabled != state.userEnabled else {
+                    refreshDownloads()
+                    return
+                }
                 closeChannel()
                 domain = current
                 state.userEnabled = enabled
@@ -188,6 +201,11 @@ package final class FinderDomain {
         host = nil
         connection?.invalidate()
         connection = nil
+        checking?.cancel()
+        checking = nil
+        needsCheck = false
+        downloads = FinderDownloads()
+        state.materialized.removeAll()
         state.channelReady = false
         manager = nil
         signals?.cancel()
@@ -230,6 +248,36 @@ package final class FinderDomain {
     package func download(_ node: String) async throws {
         guard state.connected, let manager else { throw NSFileProviderError(.serverUnreachable) }
         try await manager.requestDownloadForItem(withIdentifier: FinderWire.identifier(node))
+        refreshDownloads()
+    }
+
+    /// Use the system index, never open an item to find out if it is local.
+    private func refreshDownloads() {
+        guard state.connected, let manager else { return }
+        needsCheck = true
+        guard checking == nil else { return }
+        let id = requestID
+        checking = Task { [weak self] in
+            guard let self else { return }
+            defer { if requestID == id { checking = nil } }
+            var retries = 0
+            while needsCheck, requestID == id, !Task.isCancelled {
+                needsCheck = false
+                var next = downloads
+                do {
+                    try await next.refresh(manager.enumeratorForMaterializedItems())
+                    guard !Task.isCancelled, requestID == id, state.connected else { return }
+                    downloads = next
+                    if state.materialized != next.identifiers { state.materialized = next.identifiers }
+                    retries = 0
+                } catch {
+                    guard !Task.isCancelled, requestID == id, retries < 2 else { return }
+                    retries += 1
+                    needsCheck = true
+                    try? await Task.sleep(for: .seconds(retries))
+                }
+            }
+        }
     }
 
     package func notify(_ parents: Set<String>) {

@@ -27,6 +27,7 @@ private final class ExampleHost: NSObject, DriveFinderHost {
         } catch { reply(Data(#"{"fault":"unavailable"}"#.utf8)) }
     }
     func cancel(_ ticket: String) {}
+    func materializedItemsChanged() {}
 }
 
 final class ProviderTests: XCTestCase {
@@ -74,5 +75,76 @@ final class ProviderTests: XCTestCase {
         let upload = try await ProviderFiles.save(FinderQuery("write", node: id), from: url,
                                                    link: link, progress: Progress(totalUnitCount: 1))
         XCTAssertEqual(upload.record, file.record)
+    }
+}
+
+/// Exercise the reversed File Provider protocol with no user domain. The
+/// enumerator supplies IDs only. A scan must never request file contents.
+private final class LocalFiles: NSObject, NSFileProviderEnumerator {
+    let sample: ProviderItem
+    var initial = true
+    var evict = false
+    var stale = false
+    var failed = false
+    var pages = 0
+    var invalidated = 0
+    let first = NSFileProviderSyncAnchor(Data([1]))
+    let second = NSFileProviderSyncAnchor(Data([2]))
+
+    init(_ item: ProviderItem) { sample = item }
+    func invalidate() { invalidated += 1 }
+    func currentSyncAnchor(completionHandler: @escaping @Sendable (NSFileProviderSyncAnchor?) -> Void) {
+        completionHandler(first)
+    }
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        pages += 1
+        if failed { observer.finishEnumeratingWithError(CocoaError(.fileReadUnknown)); return }
+        if page.rawValue.isEmpty {
+            observer.finishEnumerating(upTo: NSFileProviderPage(Data([9])))
+        } else {
+            XCTAssertEqual(page.rawValue, Data([9]))
+            if initial { observer.didEnumerate([sample]) }
+            observer.finishEnumerating(upTo: nil)
+        }
+    }
+    func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        if stale || failed {
+            stale = false
+            observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
+        } else if anchor == first {
+            observer.finishEnumeratingChanges(upTo: second, moreComing: false)
+        } else {
+            if evict { observer.didDeleteItems(withIdentifiers: [sample.itemIdentifier]) }
+            else { observer.didUpdate([sample]) }
+            observer.finishEnumeratingChanges(upTo: second, moreComing: false)
+        }
+    }
+}
+
+extension ProviderTests {
+    func testFinderDownloadsFollowOpenEvictionAndExpiredAnchors() async throws {
+        let local = LocalFiles(ProviderItem(try sampleRecord()))
+        var downloads = FinderDownloads()
+        try await downloads.refresh(local)
+        XCTAssertEqual(downloads.identifiers, [id])
+        XCTAssertEqual(local.pages, 2)
+        local.evict = true
+        try await downloads.refresh(local)
+        XCTAssertTrue(downloads.identifiers.isEmpty)
+        local.evict = false
+        try await downloads.refresh(local)
+        XCTAssertEqual(downloads.identifiers, [id])
+        XCTAssertEqual(local.pages, 2)
+        local.failed = true
+        do {
+            try await downloads.refresh(local)
+            XCTFail("Partial state was accepted")
+        } catch { XCTAssertEqual(downloads.identifiers, [id]) }
+        local.failed = false
+        local.initial = false
+        local.stale = true
+        try await downloads.refresh(local)
+        XCTAssertTrue(downloads.identifiers.isEmpty)
+        XCTAssertEqual(local.invalidated, 5)
     }
 }

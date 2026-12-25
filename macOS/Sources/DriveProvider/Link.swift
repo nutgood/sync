@@ -75,6 +75,12 @@ final class ProviderLink: NSObject, NSFileProviderServiceSource, NSXPCListenerDe
         }
     }
 
+    func signalDownloads() {
+        let channel = lock.withLock { connection }
+        let host = channel?.remoteObjectProxyWithErrorHandler { _ in } as? DriveFinderHost
+        host?.materializedItemsChanged()
+    }
+
     func invalidate() {
         listener.invalidate()
         let old = lock.withLock {
