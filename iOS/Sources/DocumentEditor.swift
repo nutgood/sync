@@ -3,7 +3,7 @@ import SwiftUI
 extension Item {
     var canEditText: Bool {
         guard writable, !conflict, version != nil else { return false }
-        return document || (file && size <= 131_072 &&
+        return (document && size <= 131_072) || (file && size <= 131_072 &&
             ["txt", "md", "markdown", "csv", "tsv"].contains((name as NSString).pathExtension.lowercased()))
     }
 }
@@ -63,7 +63,13 @@ struct DocumentEditor: View {
                     }
                 }
             } else if let failure {
-                ContentUnavailableView("Can’t edit text", systemImage: "doc", description: Text(failure))
+                ContentUnavailableView {
+                    Label("Can’t edit text", systemImage: "doc")
+                } description: {
+                    Text(failure)
+                } actions: {
+                    NavigationLink("Preview and share") { Preview(item: item) }
+                }
             } else { ProgressView("Opening editor…") }
         }
         .navigationTitle(item.name)

@@ -38,7 +38,14 @@ fn decode(bytes: Vec<u8>) -> Result<(String, bool, bool)> {
     if bom {
         text.remove(0);
     }
-    let crlf = text.contains("\r\n");
+    // Normalize only a uniform Windows file. Converting every newline on
+    // save would also rewrite untouched lines of a mixed-ending file.
+    let crlf = text.contains("\r\n")
+        && text.as_bytes().iter().enumerate().all(|(i, b)| match b {
+            b'\n' => i > 0 && text.as_bytes()[i - 1] == b'\r',
+            b'\r' => text.as_bytes().get(i + 1) == Some(&b'\n'),
+            _ => true,
+        });
     if crlf {
         text = text.replace("\r\n", "\n");
     }
@@ -185,6 +192,12 @@ mod tests {
             decode("🌳\n".as_bytes().to_vec()).unwrap(),
             ("🌳\n".into(), false, false)
         );
+        for mixed in ["a\r\nb\n", "\na\r\n", "a\rb\r\n", "a\r\nb\r"] {
+            assert_eq!(
+                decode(mixed.as_bytes().to_vec()).unwrap(),
+                (mixed.into(), false, false)
+            );
+        }
         assert!(decode(vec![255]).is_err());
         assert!(decode(vec![0]).is_err());
         assert!(decode(vec![b'a'; LIMIT + 1]).is_err());
