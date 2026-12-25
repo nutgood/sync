@@ -235,26 +235,27 @@ pub async fn authenticate_session_headers(
     state: &AppState,
     parts: &Parts,
 ) -> ApiResult<PendingSession> {
-    match session_from_headers(state, parts).await {
-        Ok(p) => {
-            state
-                .limits()
-                .request(
-                    &format!("a:{}", hex::encode(p.ctx.account_id)),
-                    state.rate.account_rate(),
-                )
-                .await?;
-            Ok(p)
-        }
-        Err(e) => {
+    let result = state
+        .stages
+        .session
+        .measure(session_from_headers(state, parts))
+        .await;
+    let (key, rate) = match &result {
+        Ok(p) => (
+            format!("a:{}", hex::encode(p.ctx.account_id)),
+            state.rate.account_rate(),
+        ),
+        Err(_) => {
             let ip = client_ip(state, &parts.headers, &parts.extensions);
-            state
-                .limits()
-                .request(&format!("p:{ip}"), state.rate.ip_rate())
-                .await?;
-            Err(e)
+            (format!("p:{ip}"), state.rate.ip_rate())
         }
-    }
+    };
+    state
+        .stages
+        .request_budget
+        .measure(state.limits().request(&key, rate))
+        .await?;
+    result
 }
 
 /// The link bearer's `(space_id, link_id, token_hash)` if the link is valid (S-7.4).

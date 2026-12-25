@@ -1,7 +1,10 @@
 //! Per-process measurements for a private monitoring network. Scrapes never
 //! check out a database connection, probe storage, or run on the API router.
 mod exposition;
+mod stages;
 mod traffic;
+
+pub use stages::{StageActivity, Stages};
 
 use std::convert::Infallible;
 use std::io;

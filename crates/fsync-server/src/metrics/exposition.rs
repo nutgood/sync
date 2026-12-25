@@ -139,6 +139,37 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
         }
     }
 
+    let stages = state.stages.activity();
+    family(
+        &mut out,
+        "api_stage_operations_total",
+        "counter",
+        "Completed attempts at each API stage, including errors.",
+    );
+    for s in &stages {
+        writeln!(
+            out,
+            "fsync_api_stage_operations_total{{step=\"{}\"}} {}",
+            s.step, s.operations
+        )
+        .unwrap();
+    }
+    family(
+        &mut out,
+        "api_stage_seconds_total",
+        "counter",
+        "Cumulative API stage duration. Concurrent operations overlap.",
+    );
+    for s in stages {
+        writeln!(
+            out,
+            "fsync_api_stage_seconds_total{{step=\"{}\"}} {}",
+            s.step,
+            seconds(s.elapsed_us)
+        )
+        .unwrap();
+    }
+
     let rt = state.realtime.activity();
     metric!(
         gauge,

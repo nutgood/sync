@@ -171,6 +171,13 @@ async fn signed_api_load() {
                         .collect::<Vec<_>>()
                 };
                 let initial = transfers();
+                let api_timings = || {
+                    nodes
+                        .iter()
+                        .map(|h| h.srv.server().state().stages.activity())
+                        .collect::<Vec<_>>()
+                };
+                let before_stages = api_timings();
                 let before = metrics();
                 let start = Instant::now();
                 let end = start + Duration::from_secs(seconds);
@@ -263,7 +270,8 @@ async fn signed_api_load() {
                     "trial":trial,"work":label,"n":count,"seconds":duration,
                     "ops_per_sec":count as f64/duration,"data_bytes_per_op":body,"chunks_per_file":chunks,
                     "median_ms":at(50),"p95_ms":at(95),"p99_ms":at(99),
-                    "database":{"before":before,"after":metrics()}
+                    "database":{"before":before,"after":metrics()},
+                    "stages":{"before":before_stages,"after":api_timings()}
                 });
                 println!("{summary}");
                 writeln!(output, "{summary}").unwrap();

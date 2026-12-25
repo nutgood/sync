@@ -113,6 +113,7 @@ async fn separate_listener_serves_aggregate_data_only_to_the_collector() {
             StatusCode::NOT_FOUND
         );
     }
+    state.stages.object.measure(std::future::ready(())).await;
     let sample = client.get(&url).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(sample.status(), StatusCode::OK);
     assert_eq!(sample.headers()[header::CACHE_CONTROL], "no-store");
@@ -125,6 +126,8 @@ async fn separate_listener_serves_aggregate_data_only_to_the_collector() {
     let report = sample.text().await.unwrap();
     assert!(report.contains("fsync_admitted 1\n"));
     assert!(report.contains("fsync_uploads_active 0\n"));
+    assert!(report.contains("fsync_api_stage_operations_total{step=\"object_read\"} 1\n"));
+    assert!(report.contains("fsync_api_stage_seconds_total{step=\"session_lookup\"} 0\n"));
     assert!(!report.contains("fsync_postgres_"));
     assert!(!report.contains(TOKEN) && !report.contains(host.origin()));
     state.coordination.stop();

@@ -458,11 +458,14 @@ async fn read(
         chunks: req.chunks.iter().map(|c| c.chunk_id.0).collect(),
     };
     let st2 = st.clone();
-    let plan = run_read(st.meta.clone(), move |tx| {
-        let now = st2.now_ms();
-        authorize_read(&st2, tx, &p, space, &target, now)
-    })
-    .await?;
+    let plan = st
+        .stages
+        .authorize
+        .measure(run_read(st.meta.clone(), move |tx| {
+            let now = st2.now_ms();
+            authorize_read(&st2, tx, &p, space, &target, now)
+        }))
+        .await?;
     // Segment ranges (SI-26): only when bounds are given; the whole chunk otherwise.
     let mut ranges = Vec::with_capacity(plan.chunks.len());
     let mut content_len = 0u64;
@@ -485,6 +488,7 @@ async fn read(
     }
     let blobs = st.blobs.clone();
     // Overlap a few immutable range reads, preserving the wire order.
+    let stages = st.stages.clone();
     // Slow clients can occupy a read-ahead permit but cannot stall peers.
     let extra = st.read_ahead.clone().try_acquire_owned().ok();
     let depth = if extra.is_some() { 4 } else { 1 };
@@ -492,9 +496,11 @@ async fn read(
         .map(move |(prefix, object, start, len)| {
             let _permit = &extra;
             let blobs = blobs.clone();
+            let stages = stages.clone();
             async move {
-                let content = blobs
-                    .get_range(object, start, len)
+                let content = stages
+                    .object
+                    .measure(blobs.get_range(object, start, len))
                     .await
                     .map_err(std::io::Error::other);
                 futures_util::stream::iter([Ok::<Bytes, std::io::Error>(prefix), content])

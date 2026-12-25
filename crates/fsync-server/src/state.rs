@@ -20,6 +20,7 @@ use crate::domain::state::{ChainCache, KeyringCache};
 use crate::hub::{Hub, KillSelector, Notify, NotifyKind, SpaceEvent};
 use crate::idempotency::IdemLocks;
 use crate::mail::{Email, Mailer};
+pub use crate::metrics::{StageActivity, Stages};
 use crate::nsmanifest::{ManifestFetcher, MeteringKeys};
 use crate::oidc_dev::DevIssuer;
 use crate::ratelimit::RateLimiter;
@@ -46,6 +47,8 @@ pub struct AppInner {
     pub chunk_locks: ChunkLocks,
     /// Admission of upload bodies to this process's scratch disk.
     pub uploads: crate::http::storage::Uploads,
+    /// Process-wide request stage timings, with no principal or object identifiers.
+    pub stages: Arc<Stages>,
     /// Limits and use of this process's realtime connections.
     pub realtime: crate::http::realtime::Realtime,
     /// Bounded scratch for file staging and optional parallel read-ahead.

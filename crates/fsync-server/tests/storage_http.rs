@@ -543,10 +543,24 @@ async fn read_authorization_and_ranges_spec_10_3() {
     let (stray, si) = chunk(4, 10);
     upload(&h, &s, &space, &[&c1, &c2, &m, &stray]).await;
     register(&h, &s, &space, &mi, &[i1, i2]).await;
+    let counts = || {
+        h.srv
+            .server()
+            .state()
+            .stages
+            .activity()
+            .map(|s| s.operations)
+    };
+    let before = counts();
     let req = json!({"manifest_id": hex::encode(mi), "chunks": [{"chunk_id": hex::encode(i2)}]});
     read_raw(&h, &s, &space, &req)
         .await
         .expect(404, "not_found");
+    let denied = counts();
+    assert_eq!(
+        denied,
+        [before[0] + 1, before[1] + 1, before[2] + 1, before[3]]
+    );
     make_live(&h, a.id, space, mi).await;
     let r = read_raw(&h, &s, &space, &req).await;
     assert_eq!(r.status, 200);
@@ -555,6 +569,9 @@ async fn read_authorization_and_ranges_spec_10_3() {
         Some("application/cbor-seq")
     );
     assert_eq!(decode_reads(&r.body), vec![(i2, c2.clone())]);
+    let success = counts();
+    assert_eq!(success[2], denied[2] + 1);
+    assert_eq!(success[3], denied[3] + 1);
     // The manifest's own chunk, whole and in request order, plus segment ranges.
     let req = json!({"manifest_id": hex::encode(mi), "chunks": [
         {"chunk_id": hex::encode(mi)},
