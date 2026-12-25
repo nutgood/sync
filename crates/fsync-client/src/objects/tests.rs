@@ -670,10 +670,13 @@ fn trash_late_signed_edits_and_creates_can_be_restored_or_discarded_again() {
             block_on(target.delete()).unwrap();
             let plan = block_on(s.plan_trash(&[target.id()])).unwrap();
             block_on(s.discard_trash(plan)).unwrap();
+            let trash = || block_on(block_on(s.directory()).unwrap().trash_roots()).unwrap();
+            assert!(trash().is_empty());
             block_on(b.flush()).unwrap();
             block_on(a.flush()).unwrap();
             let node = block_on(s.node_by_id(late.id())).unwrap().unwrap();
             let entry = block_on(block_on(s.directory()).unwrap().entry(late.id())).unwrap();
+            assert_eq!(trash(), vec![entry.clone()]);
             assert!(!entry.discarded());
             assert!(!block_on(node.versions()).unwrap().is_empty());
             let plan = block_on(s.plan_trash(&[late.id()])).unwrap();
@@ -688,6 +691,7 @@ fn trash_late_signed_edits_and_creates_can_be_restored_or_discarded_again() {
             } else {
                 block_on(s.discard_trash(plan)).unwrap();
                 assert!(block_on(node.versions()).unwrap().is_empty());
+                assert!(trash().is_empty());
             }
         }
     }

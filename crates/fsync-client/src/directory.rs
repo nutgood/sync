@@ -141,6 +141,57 @@ impl Directory {
             .map(|(id, r)| NodeInfo::new(id, r))
             .collect())
     }
+
+    /// Entries available for restore or permanent removal in this space.
+    /// A late write into a permanently removed folder can still be recovered.
+    /// Never descend into another space or include already discarded entries.
+    pub async fn trash_roots(&self) -> Result<Vec<NodeInfo>, Error> {
+        let mut after = None;
+        let mut trash = Vec::new();
+        let mut removed = HashSet::new();
+        loop {
+            let rows = self.records(after, 512).await?;
+            let done = rows.len() < 512;
+            for row in rows {
+                after = Some(row.id);
+                if row.id == ROOT || row.moved_out {
+                    continue;
+                }
+                if row.discarded() {
+                    if row.kind == NodeKind::Folder {
+                        removed.insert(row.id);
+                    }
+                } else if row.deleted {
+                    trash.push(row);
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        // Scan the same immutable snapshot again only if parents are missing.
+        // Retaining every live file here would make an empty Trash expensive.
+        if !removed.is_empty() {
+            let mut after = None;
+            loop {
+                let rows = self.records(after, 512).await?;
+                let done = rows.len() < 512;
+                for row in rows {
+                    after = Some(row.id);
+                    if !row.deleted
+                        && !row.moved_out
+                        && row.parent.is_some_and(|p| removed.contains(&p))
+                    {
+                        trash.push(row);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(trash)
+    }
 }
 
 impl Space {
