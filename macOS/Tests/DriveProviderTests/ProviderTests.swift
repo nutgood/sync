@@ -6,7 +6,7 @@ import Foundation
 import XCTest
 
 private let id = String(repeating: "a", count: 32)
-private func record() throws -> FinderRecord {
+private func sampleRecord() throws -> FinderRecord {
     let fields: [String: Any] = ["id": id, "parent": FinderWire.root, "name": "Online.txt",
         "folder": false, "size": 12, "version": "v1", "metadata": "meta", "pinned": false, "readOnly": false]
     return try JSONDecoder().decode(FinderRecord.self, from: JSONSerialization.data(withJSONObject: fields))
@@ -22,7 +22,7 @@ private final class ExampleHost: NSObject, DriveFinderHost {
             } else if query.writesBytes {
                 guard let file, try file.readToEnd() == Data("From the web".utf8) else { throw DriveError.protocolError }
             }
-            let item = try JSONEncoder().encode(record())
+            let item = try JSONEncoder().encode(sampleRecord())
             reply(Data("{\"item\":".utf8) + item + Data("}".utf8))
         } catch { reply(Data(#"{"fault":"unavailable"}"#.utf8)) }
     }
@@ -31,7 +31,7 @@ private final class ExampleHost: NSObject, DriveFinderHost {
 
 final class ProviderTests: XCTestCase {
     func testMetadata() throws {
-        let item = ProviderItem(try record())
+        let item = ProviderItem(try sampleRecord())
         XCTAssertEqual(item.itemIdentifier.rawValue, id)
         XCTAssertEqual(item.parentItemIdentifier, .rootContainer)
         XCTAssertEqual(item.itemVersion.contentVersion, Data("v1".utf8))

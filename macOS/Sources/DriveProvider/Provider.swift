@@ -27,7 +27,8 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
 
     public func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                            request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
-        try ProviderEnumerator(containerItemIdentifier, link: link)
+        if containerItemIdentifier == .trashContainer { throw CocoaError(.featureUnsupported) }
+        return try ProviderEnumerator(containerItemIdentifier, link: link)
     }
 
     public func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
@@ -37,7 +38,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                 let query = FinderQuery("item", node: try FinderWire.node(identifier))
                 let reply = try await link.send(query, file: nil, progress: progress)
                 completionHandler(ProviderItem(try reply.requireItem()), nil)
-            } catch { completionHandler(nil, error) }
+            } catch { completionHandler(nil, FinderWire.failure(error)) }
         }
     }
 
@@ -51,7 +52,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                 let (url, item) = try await ProviderFiles.fetch(
                     identifier, version: version, to: directory, link: link, progress: progress)
                 completionHandler(url, item, nil)
-            } catch { completionHandler(nil, nil, error) }
+            } catch { completionHandler(nil, nil, FinderWire.failure(error)) }
         }
     }
 
@@ -69,7 +70,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                 }
                 let item = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
                 completionHandler(item, [], false, nil)
-            } catch { completionHandler(nil, fields, false, error) }
+            } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
         }
     }
 
@@ -89,7 +90,25 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                     var query = FinderQuery("write", node: id)
                     query.version = try ProviderFiles.token(baseVersion.contentVersion)
                     query.metadata = meta
-                    result = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
+                    do {
+                        result = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
+                    } catch let error as NSFileProviderError where error.code == .versionNoLongerAvailable {
+                        if options.contains(.failOnConflict) { throw NSFileProviderError(.localVersionConflictingWithServer) }
+                        // Preserve the user's bytes as a sibling before asking
+                        // File Provider to fetch the newer version of the original.
+                        let current = try await link.request(FinderQuery("item", node: id)).requireItem()
+                        var copy = FinderQuery("create")
+                        copy.folder = false
+                        copy.parent = current.parent
+                        let filename = current.name as NSString
+                        let suffix = filename.pathExtension
+                        let base = filename.deletingPathExtension.prefix(38)
+                        let tag = UUID().uuidString.prefix(8)
+                        copy.name = "\(base) (Mac conflict \(tag))" + (suffix.isEmpty ? "" : "." + suffix.prefix(12))
+                        _ = try await ProviderFiles.save(copy, from: url, link: link, progress: progress)
+                        completionHandler(ProviderItem(current), [], true, nil)
+                        return
+                    }
                     // Let the system retry a combined save/rename with the
                     // version returned by the conditional content write.
                     remaining = moved
@@ -104,7 +123,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                     result = ProviderItem(try value.requireItem())
                 }
                 completionHandler(result, remaining, false, nil)
-            } catch { completionHandler(nil, fields, false, error) }
+            } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
         }
     }
 
@@ -117,7 +136,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                 query.metadata = try ProviderFiles.token(baseVersion.metadataVersion)
                 _ = try await link.send(query, file: nil, progress: progress)
                 completionHandler(nil)
-            } catch { completionHandler(error) }
+            } catch { completionHandler(FinderWire.failure(error)) }
         }
     }
 
@@ -143,7 +162,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                     }
                 }
                 completionHandler(nil)
-            } catch { completionHandler(error) }
+            } catch { completionHandler(FinderWire.failure(error)) }
         }
     }
 
@@ -169,7 +188,7 @@ private extension Progress {
 enum ProviderFiles {
     static func token(_ data: Data) throws -> String {
         guard let value = String(data: data, encoding: .utf8), !value.isEmpty else {
-            throw NSFileProviderError(.versionOutOfDate)
+            throw NSFileProviderError(.versionNoLongerAvailable)
         }
         return value
     }
@@ -187,7 +206,7 @@ enum ProviderFiles {
             try Task.checkCancellation()
             let record = try reply.requireItem()
             guard record.id == query.node, query.version == nil || query.version == record.version,
-                  try handle.seekToEnd() == record.size else { throw NSFileProviderError(.versionOutOfDate) }
+                  try handle.seekToEnd() == record.size else { throw NSFileProviderError(.versionNoLongerAvailable) }
             try handle.synchronize()
             return (url, ProviderItem(record))
         } catch {

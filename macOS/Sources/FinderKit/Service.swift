@@ -16,6 +16,12 @@ package protocol DriveFinderHandshake {
 }
 
 package enum FinderWire {
+    package static func failure(_ error: Error) -> Error {
+        if error is CancellationError { return CocoaError(.userCancelled) }
+        let code = (error as NSError).domain
+        if code == NSCocoaErrorDomain || code == NSFileProviderErrorDomain { return error }
+        return NSFileProviderError(.serverUnreachable)
+    }
     package static let service = NSFileProviderServiceName("org.fsync.drive.mac.session")
     package static let root = String(repeating: "0", count: 32)
     package static func identifier(_ value: String) -> NSFileProviderItemIdentifier {
@@ -74,7 +80,7 @@ package struct FinderReply: Codable, Sendable {
         case "missing": throw NSFileProviderError(.noSuchItem)
         case "page": throw NSFileProviderError(.pageExpired)
         case "anchor": throw NSFileProviderError(.syncAnchorExpired)
-        case "stale": throw NSFileProviderError(.versionOutOfDate)
+        case "stale": throw NSFileProviderError(.versionNoLongerAvailable)
         case "account": throw NSFileProviderError(.notAuthenticated)
         case "collision": throw NSFileProviderError(.filenameCollision)
         case "quota": throw NSFileProviderError(.insufficientQuota)

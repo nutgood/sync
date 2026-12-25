@@ -20,7 +20,8 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
             do {
                 var query = FinderQuery("page")
                 query.parent = container
-                if page != .initialPageSortedByName && page != .initialPageSortedByDate {
+                if page.rawValue != NSFileProviderPage.initialPageSortedByName as Data,
+                   page.rawValue != NSFileProviderPage.initialPageSortedByDate as Data {
                     guard let value = String(data: page.rawValue, encoding: .utf8) else { throw NSFileProviderError(.pageExpired) }
                     query.cursor = value
                 }
@@ -29,7 +30,7 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 let items = (result.items ?? []).map(ProviderItem.init)
                 observer.didEnumerate(items)
                 observer.finishEnumerating(upTo: result.cursor.map { NSFileProviderPage(Data($0.utf8)) })
-            } catch { observer.finishEnumeratingWithError(error) }
+            } catch { observer.finishEnumeratingWithError(FinderWire.failure(error)) }
         }
     }
 
@@ -57,7 +58,7 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 }
                 if let items = result.items, !items.isEmpty { observer.didUpdate(items.map(ProviderItem.init)) }
                 observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(next.utf8)), moreComing: result.more == true)
-            } catch { observer.finishEnumeratingWithError(error) }
+            } catch { observer.finishEnumeratingWithError(FinderWire.failure(error)) }
         }
     }
 }

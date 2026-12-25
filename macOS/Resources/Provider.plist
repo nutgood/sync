@@ -17,6 +17,7 @@
         <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
         <key>NSExtensionPrincipalClass</key><string>DriveFileProvider</string>
         <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
+        <key>NSExtensionFileProviderSupportsFailingUploadOnConflict</key><true/>
         <key>NSExtensionFileProviderAllowsContextualMenuDownloadEntry</key><true/>
         <key>NSExtensionFileProviderActions</key>
         <array>
