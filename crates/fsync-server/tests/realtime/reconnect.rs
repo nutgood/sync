@@ -24,12 +24,22 @@ fn conflicts(writer: &H, reader: &H) -> u64 {
         .sum()
 }
 
+fn report_backend(writer: &H) {
+    let backend = if writer.srv.server().state().meta.postgres().is_some() {
+        "postgres"
+    } else {
+        "foundationdb"
+    };
+    println!("REPLICAS database={backend}");
+}
+
 /// Measure the authenticated inventory read that precedes a subscription.
 /// Seed at one replica and compare every ID returned through the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "reconnect inventory with disposable PostgreSQL or FoundationDB and S3"]
 async fn list_spaces_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
+    report_backend(&writer);
     let (owner, session) = person(&writer, "inventory@example.org").await;
     let mut expected = Vec::new();
     for _ in 0..1_000 {
@@ -137,12 +147,7 @@ async fn subscribe_while_appending_across_replicas() {
 #[ignore = "reconnect benchmark with disposable PostgreSQL or FoundationDB and S3"]
 async fn subscribe_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
-    let backend = if writer.srv.server().state().meta.postgres().is_some() {
-        "postgres"
-    } else {
-        "foundationdb"
-    };
-    println!("REPLICAS database={backend}");
+    report_backend(&writer);
     let (owner, session) = person(&writer, "owner@example.org").await;
     let mut clients = vec![(owner, session)];
     for i in 1..8 {
