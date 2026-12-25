@@ -7,33 +7,42 @@ struct DriveBrowser: View {
 
     var body: some View {
         @Bindable var store = drive
-        if width == .regular {
-            NavigationSplitView {
-                List(selection: Binding<Area?>(get: { drive.area }, set: { if let area = $0 { drive.area = area } })) {
-                    Section {
-                        ForEach(Area.allCases) { area in
-                            Label(area.rawValue, systemImage: area.icon).tag(area)
+        ZStack {
+            if width == .regular {
+                expanded
+            } else {
+                TabView(selection: $store.area) {
+                    ForEach(Area.allCases) { area in
+                        Tab(area == .files ? "Files" : area.rawValue, systemImage: area.icon, value: area) {
+                            section(area)
                         }
-                    } footer: {
-                        if let status = drive.status { AccountBadge(status: status) }
                     }
                 }
-                .navigationTitle("Drive")
-                .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
-            } detail: {
-                section(drive.area).id(drive.area)
+                .tabBarMinimizeBehavior(.onScrollDown)
             }
-            .navigationSplitViewStyle(.balanced)
-        } else {
-            TabView(selection: $store.area) {
-                ForEach(Area.allCases) { area in
-                    Tab(area == .files ? "Files" : area.rawValue, systemImage: area.icon, value: area) {
-                        section(area)
-                    }
-                }
-            }
-            .tabBarMinimizeBehavior(.onScrollDown)
         }
+        .sheet(item: $store.presentation) { request in
+            FileSheet(panel: request.panel, parent: request.parent)
+        }
+    }
+
+    private var expanded: some View {
+        NavigationSplitView {
+            List(selection: Binding<Area?>(get: { drive.area }, set: { if let area = $0 { drive.area = area } })) {
+                Section {
+                    ForEach(Area.allCases) { area in
+                        Label(area.rawValue, systemImage: area.icon).tag(area)
+                    }
+                } footer: {
+                    if let status = drive.status { AccountBadge(status: status) }
+                }
+            }
+            .navigationTitle("Drive")
+            .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
+        } detail: {
+            section(drive.area).id(drive.area)
+        }
+        .navigationSplitViewStyle(.balanced)
     }
 
     @ViewBuilder
@@ -74,7 +83,6 @@ struct FileList: View {
     let area: Area
     let parent: String
     @Environment(DriveStore.self) private var drive
-    @State private var panel: FilePanel?
     @State private var importing = false
     @State private var pendingTrash: Item?
     @State private var release: Item?
@@ -154,20 +162,17 @@ struct FileList: View {
                     Menu {
                         Button("Upload files", systemImage: "arrow.up.doc") { importing = true }
                             .disabled(drive.transferring)
-                        Button("New folder", systemImage: "folder.badge.plus") { panel = .folder }
-                        Button("New document", systemImage: "doc.badge.plus") { panel = .document }
+                        Button("New folder", systemImage: "folder.badge.plus") { present(.folder) }
+                        Button("New document", systemImage: "doc.badge.plus") { present(.document) }
                         if root, drive.status?.storage?.choices.isEmpty == false {
                             Divider()
-                            Button("New space", systemImage: "square.stack.3d.up.badge.plus") { panel = .space }
+                            Button("New space", systemImage: "square.stack.3d.up.badge.plus") { present(.space) }
                         }
                     } label: {
                         Label("Add to \(title)", systemImage: "plus")
                     }
                 }
             }
-        }
-        .sheet(item: $panel) { selected in
-            FileSheet(panel: selected, parent: parent)
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             do {
@@ -187,6 +192,10 @@ struct FileList: View {
                 Button("Remove download", role: .destructive) { drive.keep(item.id, offline: false) }
             }
         } message: { Text("It stays in Drive and can be downloaded again.") }
+    }
+
+    private func present(_ panel: FilePanel) {
+        drive.presentation = FilePresentation(panel: panel, parent: parent)
     }
 
     private func show(_ item: Binding<Item?>) -> Binding<Bool> {
@@ -219,8 +228,8 @@ struct FileList: View {
                 if item.folder {
                     drive.searches[area] = ""
                     drive.trails[area, default: []].append(item.id)
-                } else if item.document && item.canEditText { panel = .edit(item) }
-                else { panel = .preview(item) }
+                } else if item.document && item.canEditText { present(.edit(item)) }
+                else { present(.preview(item)) }
             } label: {
                 FileLabel(item: item, showPath: !query.isEmpty || (root && area == .starred))
                     .contentShape(Rectangle())
@@ -238,11 +247,11 @@ struct FileList: View {
     @ViewBuilder private func operations(_ item: Item) -> some View {
         if item.file && item.available {
             if item.canEditText {
-                Button("Edit text", systemImage: "square.and.pencil") { panel = .edit(item) }
+                Button("Edit text", systemImage: "square.and.pencil") { present(.edit(item)) }
             }
-            Button("Preview and share", systemImage: "eye") { panel = .preview(item) }
+            Button("Preview and share", systemImage: "eye") { present(.preview(item)) }
             if item.version != nil && !item.conflict {
-                Button("Copy to space", systemImage: "doc.on.doc") { panel = .copy(item) }
+                Button("Copy to space", systemImage: "doc.on.doc") { present(.copy(item)) }
             }
         }
         if item.available { star(item) }
@@ -254,9 +263,10 @@ struct FileList: View {
             }
         }
         if item.canOrganize {
-            Button("Rename", systemImage: "pencil") { panel = .rename(item, drive.library.workerRevision) }
+            Button("Move", systemImage: "folder") { present(.move(item, drive.library.workerRevision)) }
+            Button("Rename", systemImage: "pencil") { present(.rename(item, drive.library.workerRevision)) }
         }
-        Button("Details", systemImage: "info.circle") { panel = .details(item) }
+        Button("Details", systemImage: "info.circle") { present(.details(item)) }
         if item.canOrganize { Divider(); trash(item) }
     }
 

@@ -83,6 +83,22 @@ package struct Library {
         folders[parent] ?? []
     }
 
+    /// Follow the same space boundary as the worker. Build the exclusion by
+    /// node ID so renames and display name adjustments cannot hide a cycle.
+    package func destinations(for item: Item, matching query: String = "") -> [Item] {
+        guard item.canOrganize else { return [] }
+        var exclude: Set<String> = []
+        var pending = item.folder ? [item.id] : []
+        while let id = pending.popLast() {
+            guard exclude.insert(id).inserted else { continue }
+            pending.append(contentsOf: folders(in: id).map(\.id))
+        }
+        return items.filter {
+            $0.folder && $0.writable && $0.share == item.share && !exclude.contains($0.id) &&
+                (query.isEmpty || $0.path.localizedStandardContains(query))
+        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
     /// Show the path to each local file without inferring that an enumerated
     /// folder, or any of the file’s siblings, has been downloaded.
     package func offlineIDs(materialized: Set<String>) -> Set<String> {

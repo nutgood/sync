@@ -33,6 +33,7 @@ final class DriveStore {
     var transferring = false
     private(set) var profile: Profile?
     var area: Area = .files
+    var presentation: FilePresentation?
     var trails: [Area: [String]] = [:]
     var searches: [Area: String] = [:]
     var error: String?
@@ -85,6 +86,7 @@ final class DriveStore {
                 trails = [:]
                 searches = [:]
                 area = .files
+                presentation = nil
             }
             if value.ready && previous?.ready != true {
                 Task { await self.refresh() }
@@ -149,6 +151,7 @@ final class DriveStore {
         searches = [:]
         trails = [:]
         area = .files
+        presentation = nil
     }
 
     func disconnect() async {

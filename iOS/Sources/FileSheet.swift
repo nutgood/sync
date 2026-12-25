@@ -1,21 +1,18 @@
 import SwiftUI
 import QuickLook
 
-enum FilePanel: Identifiable {
+/// Keep the selected item, revision and parent attached to a single sheet
+/// while the phone expands or collapses its navigation hierarchy.
+struct FilePresentation: Identifiable {
+    let id = UUID()
+    let panel: FilePanel
+    let parent: String
+}
+
+enum FilePanel {
     case folder, document, space, copy(Item)
     case preview(Item), edit(Item), details(Item), rename(Item, UInt64)
-    var id: String {
-        switch self {
-        case .folder: "folder"
-        case .document: "document"
-        case .space: "space"
-        case .copy(let item): "copy-" + item.id
-        case .preview(let item): "preview-" + item.id
-        case .edit(let item): "edit-" + item.id
-        case .details(let item): "details-" + item.id
-        case .rename(let item, _): "rename-" + item.id
-        }
-    }
+    case move(Item, UInt64)
 }
 
 struct FileSheet: View {
@@ -37,6 +34,8 @@ struct FileSheet: View {
                 case .document: prompt("New document", field: "Document name")
                 case .rename(let item, _):
                     prompt("Rename", field: "Name").onAppear { name = item.name }
+                case .move(let item, let revision):
+                    MoveFile(item: item, revision: revision, saving: $saving)
                 case .details(let item): ItemDetails(item: item)
                 case .preview(let item): Preview(item: item)
                 case .edit(let item): DocumentEditor(item: item, edited: $edited, saving: $saving)

@@ -22,10 +22,7 @@ struct Organize: View {
 
     private var stale: Bool { model.library.workerRevision != revision }
     private var choices: [Item] {
-        model.library.items.filter {
-            $0.folder && $0.writable && $0.share == item.share && $0.id != item.id && !$0.path.hasPrefix(item.path + "/") &&
-            (query.isEmpty || $0.path.localizedStandardContains(query))
-        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        model.library.destinations(for: item, matching: query)
     }
     private var valid: Bool {
         if model.blocked || stale || model.status?.paused == true { return false }

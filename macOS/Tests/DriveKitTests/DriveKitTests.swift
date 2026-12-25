@@ -90,6 +90,29 @@ final class DriveKitTests: XCTestCase {
         XCTAssertEqual(library.roots.count, 1)
     }
 
+    func testMoveChoicesRespectAncestorIdentityAndSpace() throws {
+        func folder(_ id: String, parent: String = Item.root, share: String? = nil,
+                    readOnly: Bool = false, available: Bool = true) throws -> Item {
+            var fields: [String: Any] = [
+                "id": id, "top": id, "parent": parent, "path": id, "kind": "folder", "size": 0,
+                "conflict": false, "local": false, "starred": false, "selected": false,
+                "available": available, "readOnly": readOnly
+            ]
+            fields["share"] = share
+            return try JSONDecoder().decode(Item.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let source = try folder("Photos")
+        let root = try folder("Team", share: "Team")
+        let sub = try folder("Launch", parent: "Team", share: "Team")
+        let library = try Library([source, folder("Child", parent: "Photos"), folder("Nested", parent: "Child"),
+                                   folder("Album"), folder("Old", readOnly: true),
+                                   folder("Unavailable", available: false), root, sub])
+        XCTAssertEqual(library.destinations(for: source).map(\.id), ["Album"])
+        XCTAssertTrue(library.destinations(for: source, matching: "Team").isEmpty)
+        XCTAssertTrue(library.destinations(for: root).isEmpty)
+        XCTAssertEqual(library.destinations(for: sub).map(\.id), ["Team"])
+    }
+
     func testFinderPathsAndCopies() throws {
         let files = FileManager.default
         let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
