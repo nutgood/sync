@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { credentials, diagnose, expect, Instance, register, test } from "./fixtures";
-import { action, add, button, field, heading, newFolder, screenshot, sync } from "./actions";
+import { action, add, button, field, heading, newFolder, reloadDocument, screenshot, sync } from "./actions";
 import type { Detail, StorageSample, Summary, UserPage } from "../src/admin/api";
 
 const auth = (token:string) => ({Authorization:"Bearer "+token});
@@ -38,6 +38,19 @@ test("admin is opt-in and the public probes expose no account data",async ({driv
   expect((await request.post(drive.origin+"/admin/api/login")).status()).toBe(404);
   expect((await request.get(drive.origin+"/admin/api/summary")).status()).toBe(404);
   expect((await request.get(drive.origin+"/admin/api/storage")).status()).toBe(404);
+});
+
+test("a fresh visit in the same tab leaves admin locked",async({page})=>{
+  const {drive,key}=instance();
+  try {
+    await drive.start();
+    await admin(page,drive,key);
+    await page.goto(drive.origin+"/admin/?visit=new#users");
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+    await reloadDocument(page);
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+    await expect(heading(page,"Users")).toHaveCount(0);
+  } finally { await drive.cleanup(); }
 });
 
 test("operator login is separate, short lived, origin pinned and revocable",async({request,page})=>{
@@ -94,11 +107,11 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
     await expect(page.getByText(/^SQLite 3\./)).toBeVisible();
     const persisted=await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage,document.cookie]));
     expect(persisted.includes(key)).toBe(false);
-    await page.reload();
+    await reloadDocument(page);
     await expect(heading(page,"Instance")).toBeVisible();
     await expect(bar).toBeVisible();
     await button(page,"Sign out").click();
-    await page.reload();
+    await reloadDocument(page);
     await expect(heading(page,"Administrator sign-in")).toBeVisible();
     expect((await request.delete(api+"/session",{headers})).status()).toBe(204);
     expect((await request.get(api+"/users",{headers})).status()).toBe(401);

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { add, button, bytes, createLink, field, heading, open, signOut, sync } from "./actions";
+import { add, button, bytes, createLink, field, heading, open, reloadDocument, signOut, sync } from "./actions";
 import { inspectWorker, expect, Instance, password, register, test } from "./fixtures";
 
 const fallback=process.env.DRIVE_TEST_ROLLBACK_WEB;
@@ -145,11 +145,11 @@ test("an admin refresh rechecks server-side revocation before showing account da
     await button(page,"Sign in to admin").click();
     const {session}=await (await response).json();
     await expect(heading(page,"Users")).toBeVisible();
-    await page.reload();
+    await reloadDocument(page);
     await expect(heading(page,"Users")).toBeVisible();
     const end=await request.delete(host.origin+"/admin/api/session",{headers:{Authorization:"Bearer "+session}});
     expect(end.status()).toBe(204);
-    await page.reload();
+    await reloadDocument(page);
     await expect(heading(page,"Administrator sign-in")).toBeVisible();
     await expect(heading(page,"Users")).toHaveCount(0);
   } finally { await host.cleanup(); }

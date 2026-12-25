@@ -9,6 +9,15 @@ export const open = (page: Page,name: string) => button(page,"Open " + name);
 export const heading = (page: Page,name: string) => page.getByRole("heading",{name,exact:true});
 export const choose = (page: Page,name: string) => page.getByRole("menuitem",{name,exact:true}).click();
 
+// Firefox automation can turn page.reload() on a hash route into a fresh
+// navigation. The app intentionally handles these two visits differently.
+export async function reloadDocument(page: Page) {
+  await Promise.all([page.waitForEvent("load"),page.evaluate(()=>location.reload())]);
+  const type = await page.evaluate(()=>
+    (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type);
+  expect(type).toBe("reload");
+}
+
 export async function action(page: Page, name: string, option: string) {
   await button(page,"More actions for " + name).click();
   await choose(page,option);

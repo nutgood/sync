@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, Instance, test } from "./fixtures";
-import { button, field, heading, screenshot } from "./actions";
+import { button, field, heading, reloadDocument, screenshot } from "./actions";
 import { Provider } from "./oidc-provider";
 
 const auth=(token:string)=>({Authorization:"Bearer "+token});
@@ -80,12 +80,12 @@ test("a dedicated identity provider grants admin access without enabling Drive O
     await expect(heading(page,"Audit log")).toBeVisible();
     await expect(page.getByRole("table")).toContainText("Signed out");
     const exchanges=p.exchanges;
-    await page.reload();
+    await reloadDocument(page);
     await expect(heading(page,"Audit log")).toBeVisible();
     await expect(page.getByRole("table")).toContainText(p.email+" · OIDC ");
     expect(p.exchanges).toBe(exchanges);
     await button(page,"Sign out").click();
-    await page.reload();
+    await reloadDocument(page);
     await expect(signIn(page)).toBeEnabled();
     // The original setup invitation and the Drive account directory are untouched.
     const proof=await begin(request,d);
