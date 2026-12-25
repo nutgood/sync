@@ -14,7 +14,7 @@ import { recoveryFile } from "../src/recovery";
 test.skip(!process.env.DRIVE_DESKTOP_BIN, "Set DRIVE_DESKTOP_BIN to test the bundled Mac helper.");
 const assets = resolve(process.env.DRIVE_DESKTOP_WEB || "dist");
 type Status = {
-  phase: string; state: string; name: string; paused: boolean; online: boolean;
+  phase: string; state: string; name: string; paused: boolean; online: boolean; pending: number;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
 type Item = { id: string; path: string; parent: string; local: boolean; starred: boolean; top: string };
@@ -140,10 +140,11 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
   }
 });
 
-test("return from system browser SSO and enroll with a downloaded recovery file", async ({ browser, page }) => {
+test("return from SSO, recover, restart offline and reconnect without another login", async ({ browser, page }) => {
   const provider = new Provider();
   const host = new Instance();
-  const app = new Desktop(host.data);
+  let app = new Desktop(host.data);
+  const macKey = randomBytes(32).toString("hex");
   const system = await browser.newPage();
   try {
     await provider.start();
@@ -155,7 +156,7 @@ test("return from system browser SSO and enroll with a downloaded recovery file"
     const key = await finishSetup(page);
     await add(page, "Shared.txt", "Created after SSO");
     await sync(page);
-    await app.unlock(randomBytes(32).toString("hex"));
+    await app.unlock(macKey);
     await app.send("inspect", { drive: host.origin });
     const { url } = await app.send("beginOidc");
     await system.goto(url!);
@@ -173,6 +174,30 @@ test("return from system browser SSO and enroll with a downloaded recovery file"
     const path = join(host.data, "Drive");
     await app.send("configure", { path, selection: all });
     await expect.poll(() => readFile(join(path, "Shared.txt"), "utf8").catch(() => app.status?.detail)).toBe("Created after SSO");
+    await expect.poll(() => app.status?.state).toBe("synced");
+    const exchanges = provider.exchanges;
+    await app.stop();
+    await host.stop();
+    await writeFile(join(path, "Offline.txt"), "Edited without the server");
+    app = new Desktop(host.data);
+    await app.unlock(macKey);
+    await expect.poll(() => app.status?.phase).toBe("ready");
+    await expect.poll(() => app.items.some(i => i.path === "Shared.txt" && i.local)).toBe(true);
+    await expect.poll(() => app.status?.pending).toBeGreaterThan(0);
+    await expect.poll(() => app.status?.state).toBe("offline");
+    await expect(app.send("disconnect")).rejects.toThrow(/pending changes/);
+    await app.stop();
+    app = new Desktop(host.data);
+    await app.unlock(macKey);
+    await expect.poll(() => app.status?.pending).toBeGreaterThan(0);
+    await host.start(false, assets);
+    await app.send("refresh");
+    await expect.poll(() => app.status?.state, { timeout: 30_000 }).toBe("synced");
+    await page.reload();
+    await expect(open(page, "Offline.txt")).toBeVisible();
+    const received = await bytes(page, () => action(page, "Offline.txt", "Download"));
+    expect(received.data.toString()).toBe("Edited without the server");
+    expect(provider.exchanges).toBe(exchanges);
   } finally {
     await system.close();
     await app.stop();
