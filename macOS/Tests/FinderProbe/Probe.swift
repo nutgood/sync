@@ -45,7 +45,7 @@ struct Probe {
             if let failure { throw failure }
         } catch {
             let info = error as NSError
-            print("Finder probe failed: \(info.domain) \(info.code) \(info.localizedDescription)")
+            print("Finder probe failed: \(FinderDomain.diagnostic(error)) \(info.localizedDescription)")
             exit(1)
         }
     }
@@ -104,7 +104,7 @@ struct Probe {
             let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
             guard expected.isSubset(of: Set(names)) else { throw DriveError.message("Incomplete root listing") }
             var info = stat()
-            guard lstat(largeURL.path, &info) == 0, info.st_blocks == 0 || info.st_flags & SF_DATALESS != 0 else {
+            guard lstat(largeURL.path, &info) == 0, info.st_blocks == 0 || info.st_flags & UInt32(SF_DATALESS) != 0 else {
                 throw DriveError.message("Listing hydrated the large file unexpectedly")
             }
             guard try String(contentsOf: noteURL, encoding: .utf8) == "Updated on the first device" else {
@@ -117,10 +117,10 @@ struct Probe {
             let deadline = ContinuousClock.now + .seconds(35)
             var info = stat()
             repeat {
-                if lstat(largeURL.path, &info) == 0, info.st_flags & SF_DATALESS == 0, info.st_blocks > 0 { break }
+                if lstat(largeURL.path, &info) == 0, info.st_flags & UInt32(SF_DATALESS) == 0, info.st_blocks > 0 { break }
                 try await Task.sleep(for: .milliseconds(300))
             } while ContinuousClock.now < deadline
-            guard info.st_blocks > 0, info.st_flags & SF_DATALESS == 0,
+            guard info.st_blocks > 0, info.st_flags & UInt32(SF_DATALESS) == 0,
                   try Data(contentsOf: largeURL) == Data(contentsOf: base.appendingPathComponent("original.bin")) else {
                 throw DriveError.message("Download Now did not materialize the original bytes")
             }

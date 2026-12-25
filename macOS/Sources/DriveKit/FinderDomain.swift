@@ -45,6 +45,17 @@ package final class FinderDomain {
         self.worker = worker
     }
 
+    /// Keep system error codes for support without logging paths or XPC objects.
+    package static func diagnostic(_ error: Error) -> String {
+        var current: NSError? = error as NSError
+        var codes: [String] = []
+        while let cause = current, codes.count < 5 {
+            codes.append("\(cause.domain) \(cause.code)")
+            current = cause.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return codes.joined(separator: " → ")
+    }
+
     package func connect() {
         guard !state.connected, !state.busy else { return }
         suspended = false
@@ -105,7 +116,7 @@ package final class FinderDomain {
                 guard requestID == request, !Task.isCancelled else { return }
                 closeChannel()
                 let error = error as NSError
-                state.problem = "Finder couldn’t connect to Drive. Check that Drive is in Applications and enabled under System Settings → Login Items & Extensions → File Providers. \(error.localizedDescription) (\(error.domain) \(error.code))"
+                state.problem = "Finder couldn’t connect to Drive. Check that Drive is in Applications and enabled under System Settings → General → Login Items & Extensions → File Providers. \(error.localizedDescription) (\(Self.diagnostic(error)))"
             }
         }
     }
