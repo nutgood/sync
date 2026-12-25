@@ -90,7 +90,7 @@ extension Status {
         switch state {
         case "synced": return .green
         case "syncing", "checking": return .accentColor
-        case "paused", "offline": return .secondary
+        case "paused", "offline": return Color(nsColor: .secondaryLabelColor)
         default: return .orange
         }
     }
@@ -149,7 +149,8 @@ struct StatusLabel: View {
     let status: Status
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: status.symbol).symbolRenderingMode(.monochrome).foregroundStyle(status.color)
+            Image(systemName: status.symbol).symbolRenderingMode(.monochrome)
+                .frame(width: 16).foregroundStyle(status.color)
             Text(status.headline).fontWeight(.medium).lineLimit(1).foregroundStyle(Color(nsColor: .labelColor))
         }
         .accessibilityElement(children: .combine)

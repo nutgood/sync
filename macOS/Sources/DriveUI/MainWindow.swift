@@ -5,13 +5,13 @@ import SwiftUI
 private struct Sidebar: View {
     @EnvironmentObject private var model: DriveModel
     let status: Status
-    private func link(_ tab: Destination, count: Int = 0) -> some View {
-        let current = model.tab == tab
-        return Button { model.go(tab) } label: {
+    private func row(_ title: String, icon: String, current: Bool = false, count: Int = 0,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: tab.icon).symbolRenderingMode(.monochrome).frame(width: 18)
+                Image(systemName: icon).symbolRenderingMode(.monochrome).frame(width: 18)
                     .foregroundStyle(current ? Color.accentColor : Color(nsColor: .labelColor).opacity(0.72))
-                Text(tab.rawValue).fontWeight(current ? .semibold : .regular)
+                Text(title).fontWeight(current ? .semibold : .regular)
                     .foregroundStyle(Color(nsColor: .labelColor))
                 Spacer(minLength: 0)
                 if count > 0 {
@@ -23,6 +23,10 @@ private struct Sidebar: View {
             .background(current ? Color.accentColor.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
         }.buttonStyle(.plain).accessibilityAddTraits(current ? .isSelected : [])
             .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
+    }
+
+    private func link(_ tab: Destination, count: Int = 0) -> some View {
+        row(tab.rawValue, icon: tab.icon, current: model.tab == tab, count: count) { model.go(tab) }
     }
 
     var body: some View {
@@ -43,14 +47,9 @@ private struct Sidebar: View {
                 Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
             }
             Section {
-                Button { model.showFolder() } label: {
-                    Label("Open in Finder", systemImage: "folder").foregroundStyle(Color(nsColor: .labelColor))
-                }
-                Button { model.openWeb() } label: {
-                    Label("Drive on the web", systemImage: "safari").foregroundStyle(Color(nsColor: .labelColor))
-                }
+                row("Open in Finder", icon: "folder") { model.showFolder() }
+                row("Drive on the web", icon: "safari") { model.openWeb() }
             }
-            .buttonStyle(.plain)
         }
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 188, ideal: 214, max: 310)
