@@ -84,7 +84,66 @@ test("empty trash counts nested files, respects cancel and survives a refresh an
   } finally { await other.close(); }
 });
 
-test("a blocked upload survives a second device's tree upgrade", async({drive,page,context,browser})=>{
+test("a permanently deleted destination keeps its offline draft without holding up another file", async({drive,page,context,browser})=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"harbour");
+  const peer = await browser.newPage();
+  try {
+    await pair(page,peer,drive.origin,"harbour");
+    const name = "Survey notes.bin";
+    const draft = randomBytes(420_000);
+    await add(page,name,"before");
+    await sync(page);
+    await sync(peer);
+    const route = "**/chunks?reservation=*";
+    let blocked = 0;
+    await context.route(route,request => {
+      blocked++;
+      return request.abort("failed");
+    });
+    const choosing = page.waitForEvent("filechooser");
+    await action(page,name,"Upload new version");
+    await (await choosing).setFiles({name,mimeType:"application/octet-stream",buffer:draft});
+    await expect.poll(() => blocked).toBeGreaterThan(0);
+    await add(page,"Itinerary.txt","crossing at 11");
+
+    await remove(peer,name);
+    await sync(peer);
+    await button(peer,"Trash").click();
+    await button(peer,"Empty trash").click();
+    await confirm(peer).click();
+    await expect(heading(peer,"Trash is empty")).toBeVisible();
+    await button(peer,"My drive").click();
+    await context.unroute(route);
+    await button(page,"Sync now").click();
+    await expect(button(page,"Sync now")).toBeEnabled();
+    await expect(page.getByRole("alert")).toContainText("One change needs review.");
+    await sync(peer);
+    await expect(open(peer,name)).toHaveCount(0);
+    const delivered = await bytes(peer,()=>action(peer,"Itinerary.txt","Download"));
+    expect(delivered.data.toString()).toBe("crossing at 11");
+
+    await page.reload();
+    await expect(open(page,"Itinerary.txt")).toBeVisible();
+    await button(page,"Review changes").click();
+    await expect(dialog(page)).toContainText("Save " + name);
+    await expect(dialog(page)).toContainText("This file or its folder was permanently deleted");
+    await expect(dialog(page)).toContainText("Other changes can still sync.");
+    await screenshot(page,"offline-draft-recovery");
+    const recovered = await bytes(page,()=>button(page,"Export").click());
+    expect(recovered.data.equals(draft)).toBe(true);
+    await button(page,"Discard").click();
+    await button(page,"Discard change").click();
+    await expect(dialog(page)).toContainText("No pending changes");
+    await button(page,"Close").click();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally {
+    await peer.close();
+  }
+});
+
+for (const stayOpen of [false, true]) test("a blocked upload survives a second device's tree upgrade" +
+  (stayOpen ? " while the original tab keeps writing" : " after a reload"), async({drive,page,context,browser})=>{
   const previous = process.env.DRIVE_TEST_ROLLBACK_WEB ?? process.env.DRIVE_TEST_PREVIOUS_WEB;
   if(previous){
     await drive.stop();
@@ -130,14 +189,45 @@ test("a blocked upload survives a second device's tree upgrade", async({drive,pa
     await sync(peer);
     await expect(open(peer,name)).toHaveCount(0);
 
+    const later = "Survey appendix.bin";
+    const appendix = randomBytes(360_000);
+    if (stayOpen) {
+      // The previous build can publish a file but cannot verify the new
+      // engine's log. Keep its tab alive while the first POST completes,
+      // then reload with a second local write still in the queue.
+      let accepted = 0;
+      context.on("response", response => {
+        if (response.ok() && response.request().method() === "POST"
+          && new URL(response.url()).pathname.endsWith("/log")) accepted++;
+      });
+      await context.unroute(route);
+      await add(page,later,appendix,"application/octet-stream");
+      await button(page,"Sync now").click();
+      await expect.poll(() => accepted, {timeout: 30_000}).toBeGreaterThan(0);
+      if (previous) {
+        await button(page,"Sync details").click();
+        await expect(dialog(page).getByRole("button",{name:"Export",exact:true})).toHaveCount(2);
+      }
+    }
     await page.reload();
     await expect(open(page,name)).toBeVisible();
-    await context.unroute(route);
+    if (!stayOpen) await context.unroute(route);
     await sync(page);
     await sync(peer);
-    await expect(open(peer,name)).toBeVisible();
-    const copy = await bytes(peer,()=>action(peer,name,"Download"));
-    expect(copy.data.equals(original)).toBe(true);
+    await button(page,"Sync details").click();
+    await expect(dialog(page)).toContainText("No pending changes");
+    await button(page,"Close").click();
+    const files = new Map([[name,original]]);
+    if (stayOpen) files.set(later,appendix);
+    for (const [file,contents] of files) {
+      await expect(open(peer,file)).toHaveCount(1);
+      const copy = await bytes(peer,()=>action(peer,file,"Download"));
+      expect(copy.data.equals(contents)).toBe(true);
+      await action(peer,file,"Version history");
+      await expect(dialog(peer)).toContainText("Current version");
+      await expect(dialog(peer).locator(".activity-row")).toHaveCount(1);
+      await button(peer,"Close").click();
+    }
     await button(page,"Trash").click();
     await expect(heading(page,"Trash is empty")).toBeVisible();
     expect(logins).toBe(1);

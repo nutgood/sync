@@ -240,8 +240,7 @@ impl Drive {
                         Event::MasterBlobFetched => {
                             json!({"type":"alert","message":"A device started account recovery."})
                         }
-                        Event::WriteBlocked { .. } => json!({"type":"alert","message":
-                            "A change couldn’t sync. Open Sync details to review it."}),
+                        Event::WriteBlocked { .. } => json!({"type":"writeBlocked"}),
                         Event::ResetStarted { .. } => {
                             json!({"type":"alert","message":"Account reset requested."})
                         }

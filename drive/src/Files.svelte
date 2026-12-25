@@ -164,6 +164,7 @@
     dialog = value;
     drive.drawer = false;
     if (value.kind === "devices") drive.pairing = false;
+    if (value.kind === "sync" && status?.blocked) drive.reviewed = true;
     if (value.kind === "share" || value.kind === "join") drive.invitation = false;
   }
   const close = () => dialog = null;
@@ -539,6 +540,12 @@
             <div class="notice error banner" role="alert">
               <span>{drive.syncWarning}</span>
               <IconButton label="Dismiss error" onclick={() => drive.syncWarning = ""}><X size={16}/></IconButton>
+            </div>
+          {/if}
+          {#if !viewer && !drive.reviewed && status?.blocked && syncSpace}
+            <div class="notice banner" role="alert">
+              <span>{status.blocked === 1 ? "One change needs review." : `${status.blocked} changes need review.`} Saved on this device.</span>
+              <button class="text-button" onclick={() => show({kind:"sync"})}>Review changes</button>
             </div>
           {/if}
           {#if drive.linkOffline}

@@ -33,9 +33,11 @@
       case "quota_exceeded": return "The owner’s storage is full";
       case "destination_unreachable": case "not_found": return "Destination moved or deleted";
       case "destination_discarded": return "This file or its folder was permanently deleted";
+      case "confirmation_expired": return "Older sync history expired before this change could be verified. Check the current file before applying it again";
       case "document_conflict": return "The document or its base revision is unavailable";
       case "restore_expired": return "This item was permanently deleted before the restore could sync";
-      case "write_conflict": return "This change could not be applied. Export a copy to keep it";
+      case "dependency_unavailable": return "This change needs an earlier file or folder that could not sync";
+      case "write_conflict": return "The server received this change, but it could not be verified in the current version";
       case "history_changed": return "Membership changed without sharing history. Export this change before discarding it";
       case "key_not_held": case "stale_keyring": return "Waiting for a new encryption key";
       case "batch_too_large": return "Change exceeds the server’s size limit";
@@ -145,7 +147,7 @@
     {#each queue ?? [] as p (p.space + p.intent)}
       <div class="activity-row">
         <div>
-          <strong><bdi>{p.label}</bdi></strong>
+          <strong><bdi>{p.label.replace(/^write /,"Save ").replace(/^upload /,"Upload ").replace(/^mkdir /,"Create folder ")}</bdi></strong>
           <p>{pendingReason(p)}{p.bytes && !p.recoveryOnly ? " · " + readable(p.bytes) + " remaining" : ""}</p>
           {#if p.recoveryOnly}<p>Other changes can still sync.</p>{/if}
           {#if p.staged && p.blocked}<p>Export a copy before discarding this change.</p>{/if}

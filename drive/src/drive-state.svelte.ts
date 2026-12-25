@@ -27,6 +27,9 @@ export class DriveState {
   usage = $state.raw<Usage>();
   offline = $state.raw<Offline>();
   error = $state("");
+  // A review is separate from unrelated operation and connection errors.
+  // Show unresolved changes again after reload or when a new one is blocked.
+  reviewed = $state(false);
   // A later successful sync can clear its own outage notice. User operations
   // and verification failures still need attention after reconnecting.
   syncWarning = $state("");
@@ -156,8 +159,10 @@ export class DriveState {
             break;
           case "status":
             this.workerStatus = e.status;
+            if (!e.status.blocked) this.reviewed = false;
             if (e.status.online) this.syncWarning = "";
             break;
+          case "writeBlocked": this.reviewed = false; break;
           case "alert": this.error = e.message; break;
           case "enrollment": this.pairing = true; break;
           case "staging": this.staging = e; break;
