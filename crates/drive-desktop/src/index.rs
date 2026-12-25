@@ -10,6 +10,7 @@ use fsync_client::{NodeId, SpaceId, VersionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     rc::Rc,
@@ -93,7 +94,9 @@ pub struct Activity {
     pub detail: String,
 }
 
-pub struct Index(Rc<Connection>, Option<Location>);
+/// All scopes publish to one history. The dirty flag coalesces changes
+/// during a long scan without polling SQLite or waiting for it to finish.
+pub struct Index(Rc<Connection>, Option<Location>, Rc<Cell<bool>>);
 impl Index {
     pub fn open(data: &Path) -> Result<Self> {
         let c = Connection::open(data.join("Drive.sqlite3"))?;
@@ -103,10 +106,10 @@ impl Index {
             CREATE TABLE IF NOT EXISTS files(id BLOB PRIMARY KEY, json BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS location_files(scope BLOB, id BLOB, json BLOB NOT NULL, PRIMARY KEY(scope,id)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL, kind TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,detail TEXT NOT NULL);")?;
-        Ok(Self(Rc::new(c), None))
+        Ok(Self(Rc::new(c), None, Rc::default()))
     }
     pub fn scoped(&self, location: &Location) -> Rc<Self> {
-        Rc::new(Self(self.0.clone(), Some(location.clone())))
+        Rc::new(Self(self.0.clone(), Some(location.clone()), self.2.clone()))
     }
     pub fn location(&self) -> Option<&Location> {
         self.1.as_ref()
@@ -201,7 +204,7 @@ impl Index {
         let tx = self.0.unchecked_transaction()?;
         self.set(&tx, base)?;
         if !action.is_empty() {
-            Self::log(
+            self.log(
                 &tx,
                 action,
                 &base.path,
@@ -227,7 +230,7 @@ impl Index {
             };
             self.set(&tx, &moved)?;
         }
-        Self::log(&tx, action, new, 0, old)?;
+        self.log(&tx, action, new, 0, old)?;
         tx.commit()?;
         Ok(())
     }
@@ -246,12 +249,12 @@ impl Index {
             }
         }
         if !action.is_empty() {
-            Self::log(&tx, action, path, 0, detail)?
+            self.log(&tx, action, path, 0, detail)?
         }
         tx.commit()?;
         Ok(())
     }
-    fn log(c: &Connection, kind: &str, path: &str, bytes: u64, detail: &str) -> Result<()> {
+    fn log(&self, c: &Connection, kind: &str, path: &str, bytes: u64, detail: &str) -> Result<()> {
         c.execute(
             "INSERT INTO activity(time,kind,path,bytes,detail) VALUES(?,?,?,?,?)",
             params![now_ms() as i64, kind, path, bytes as i64, detail],
@@ -260,39 +263,57 @@ impl Index {
             "DELETE FROM activity WHERE id <= (SELECT max(id)-100 FROM activity)",
             [],
         )?;
+        self.2.set(true);
         Ok(())
+    }
+    pub fn activity_changed(&self) -> bool {
+        self.2.get()
     }
     pub fn activity(&self) -> Result<Vec<Activity>> {
         let mut s = self.0.prepare_cached(
             "SELECT id,time,kind,path,bytes,detail FROM activity ORDER BY id DESC LIMIT 100",
         )?;
-        Ok(s.query_map([], |r| {
-            Ok(Activity {
-                id: r.get(0)?,
-                time: r.get(1)?,
-                kind: r.get(2)?,
-                path: r.get(3)?,
-                bytes: r.get(4)?,
-                detail: r.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = s
+            .query_map([], |r| {
+                Ok(Activity {
+                    id: r.get(0)?,
+                    time: r.get(1)?,
+                    kind: r.get(2)?,
+                    path: r.get(3)?,
+                    bytes: r.get(4)?,
+                    detail: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.2.set(false);
+        Ok(rows)
     }
     pub fn clear_activity(&self) -> Result<()> {
         self.0.execute("DELETE FROM activity", [])?;
         Ok(())
     }
-    pub fn imported(&self, path: &str, bytes: u64) -> Result<()> {
-        Self::log(&self.0, "upload", path, bytes, "")
+    pub fn events(&self, entries: &[(&str, &str, u64, &str)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.unchecked_transaction()?;
+        for &(kind, path, bytes, detail) in entries {
+            self.log(&tx, kind, path, bytes, detail)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     /// This mirror has one space and does not discard staged writes. Wait
     /// for an empty verified outbox, including after an offline restart,
     /// before reporting that Finder uploads have reached Drive.
     pub fn uploads_confirmed(&self) -> Result<()> {
-        self.0.execute(
+        if self.0.execute(
             "UPDATE activity SET kind='uploaded' WHERE kind='upload'",
             [],
-        )?;
+        )? > 0
+        {
+            self.2.set(true);
+        }
         Ok(())
     }
 }

@@ -322,6 +322,10 @@ extension DriveUITests {
             try await send("stopLocation", ["node": dirID])
             try await waitFor("stop folder") { model.status?.locations?.isEmpty == true && model.status?.state == "synced" }
             try await exerciseFinderBridge(try XCTUnwrap(model.worker), root: base, onlineOnly: linkedID)
+            try await waitFor("live Finder activity") {
+                model.activity.contains { $0.path == "Outline.txt" && $0.kind == "download" && $0.detail == "Finder" } &&
+                model.activity.contains { $0.path == "Outline.txt" && $0.kind == "uploaded" && $0.detail == "Finder" }
+            }
             try await waitFor("Finder write from extension") {
                 model.library.byID[linkedID]?.size == 24 &&
                     model.library.items.contains { $0.name.hasPrefix("New title (Mac conflict ") } &&

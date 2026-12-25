@@ -4,8 +4,8 @@ use fsync_tree::ROOT;
 
 impl Worker {
     pub(super) fn cancel_finder(&mut self) {
-        for transfer in self.finder_jobs.values() {
-            transfer.cancel();
+        for job in self.finder_jobs.values() {
+            job.transfer.cancel();
         }
         self.finder = None;
     }
@@ -288,7 +288,7 @@ impl Worker {
             }
             CancelFinder { ticket } => {
                 if let Some(job) = self.finder_jobs.get(&ticket) {
-                    job.cancel();
+                    job.transfer.cancel();
                 }
             }
             Finder {
@@ -316,7 +316,13 @@ impl Worker {
                 }
                 let finder = self.finder.clone().ok_or(Error::Detached)?;
                 let transfer = sync.transfer();
-                self.finder_jobs.insert(ticket.clone(), transfer.clone());
+                let job = activity::FinderJob::new(
+                    &self.items,
+                    &query,
+                    file.as_deref(),
+                    transfer.clone(),
+                );
+                self.finder_jobs.insert(ticket.clone(), job);
                 let tx = self.tx.clone();
                 tokio::task::spawn_local(async move {
                     let changes = query.changes_tree();

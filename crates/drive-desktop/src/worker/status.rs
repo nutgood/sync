@@ -70,6 +70,9 @@ impl Worker {
         if !matches!(self.phase, "folder" | "ready") {
             return Ok(());
         }
+        if self.db.activity_changed() {
+            self.activity()?;
+        }
         self.start_scan()?;
         if let (Some(s), Some(home)) = (&self.conn, &self.home) {
             let status = s.status();
@@ -100,6 +103,11 @@ impl Worker {
             .transfer
             .as_ref()
             .map(TransferJob::progress)
+            .or_else(|| {
+                self.finder_jobs
+                    .values()
+                    .find_map(activity::FinderJob::progress)
+            })
             .or_else(|| self.control.progress());
         let busy = self.scanning
             || self.refreshing

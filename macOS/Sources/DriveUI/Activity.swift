@@ -5,8 +5,16 @@ private extension Activity {
     var summary: String {
         switch kind {
         case "upload": return "Saved on this Mac"
-        case "uploaded": return "Uploaded"
-        case "download": return "Downloaded"
+        case "uploaded": return detail == "Finder" ? "Uploaded from Finder" : "Uploaded"
+        case "download": return detail == "Finder" ? "Downloaded in Finder" : "Downloaded"
+        case "exported": return "Saved a copy"
+        case "added": return "Added to Drive"
+        case "updated": return "Updated in Drive"
+        case "noLongerVisible": return "No longer in My Drive"
+        case "starred": return "Added to Starred"
+        case "unstarred": return "Removed from Starred"
+        case "pinned": return "Keep downloaded in Finder"
+        case "unpinned": return "Stopped keeping downloaded in Finder"
         case "moved": return "Moved in Finder"
         case "receivedMove": return "Moved in Drive"
         case "released": return "Made online only"
@@ -22,6 +30,14 @@ private extension Activity {
         switch kind {
         case "upload", "uploaded": return "arrow.up.circle"
         case "download": return "arrow.down.circle"
+        case "exported": return "square.and.arrow.down"
+        case "added": return "plus.circle"
+        case "updated": return "square.and.pencil"
+        case "noLongerVisible": return "minus.circle"
+        case "starred": return "star.fill"
+        case "unstarred": return "star"
+        case "pinned": return "pin"
+        case "unpinned": return "pin.slash"
         case "moved", "receivedMove": return "arrow.turn.down.right"
         case "released": return "icloud"
         case "removed", "restored": return "arrow.uturn.backward.circle"
@@ -43,8 +59,12 @@ struct ActivityRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text((event.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
                 HStack(spacing: 5) {
-                    Text(event.summary).lineLimit(1)
+                    Text(event.summary).lineLimit(1).layoutPriority(1)
                     if !compact && event.bytes > 0 { Text("· " + Format.bytes(UInt64(event.bytes))) }
+                    if !compact && event.path.contains("/") {
+                        Text("· " + (event.path as NSString).deletingLastPathComponent)
+                            .lineLimit(1).truncationMode(.head)
+                    }
                 }.font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
@@ -126,7 +146,7 @@ struct ActivityView: View {
                     }
                 }
                 if !model.activity.isEmpty {
-                    Section("Recent activity on this Mac") {
+                    Section("Recent activity") {
                         ForEach(model.activity) { entry in ActivityRow(event: entry) }
                     }
                 }
@@ -134,7 +154,7 @@ struct ActivityView: View {
             .listStyle(.inset)
             .overlay {
                 if model.activity.isEmpty && status.queue.isEmpty {
-                    ContentUnavailableView("No transfers yet", systemImage: "arrow.up.arrow.down",
+                    ContentUnavailableView("No recent activity", systemImage: "arrow.up.arrow.down",
                                            description: Text("Changes made in Finder and Drive will appear here."))
                 }
             }
@@ -145,6 +165,7 @@ struct ActivityView: View {
                 Button("Clear activity") { model.send("clearActivity") }.disabled(model.activity.isEmpty)
             }.padding(14)
         }
+        .onAppear { if model.worker != nil && status.ready { model.send("activity") } }
     }
 }
 

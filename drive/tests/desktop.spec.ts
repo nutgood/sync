@@ -52,6 +52,7 @@ class Desktop {
   private pending = new Map<number, { ok: (value: Reply) => void; fail: (error: Error) => void }>();
   status?: Status;
   items: Item[] = [];
+  activity: { id: number; path: string; kind: string; bytes: number; detail: string }[] = [];
   revision = 0;
   constructor(data: string) {
     this.proc = spawn(resolve(process.env.DRIVE_DESKTOP_BIN!), [join(data, "mac")], {
@@ -60,6 +61,7 @@ class Desktop {
     createInterface({ input: this.proc.stdout }).on("line", line => {
       const msg = JSON.parse(line);
       if (msg.event === "status") this.status = msg;
+      if (msg.event === "activity") this.activity = msg.items;
       if (msg.event === "library") {
         this.items = [...(msg.first ? [] : this.items), ...msg.items];
         this.revision = msg.revision;
@@ -499,6 +501,10 @@ for (const shared of [false, true]) {
       expect(await listing(empty)).toEqual([]);
       const research = await check("Projects/Research", projects);
       await check("Projects/Research/Notes.txt", research, false);
+      await mac.send("clearActivity");
+      expect(mac.activity).toEqual([]);
+      await listing(research);
+      expect(mac.activity).toEqual([]);
       await newFolder(page, "Today");
       await sync(page);
       const today = await check("Projects/Research/Today", research);
@@ -506,21 +512,29 @@ for (const shared of [false, true]) {
       await add(page, "Sample.txt", "sample");
       await sync(page);
       const sample = await check("Projects/Research/Today/Sample.txt", today, false);
+      const relative = "Projects/Research/Today/Sample.txt";
+      await expect.poll(() => mac.activity.some(e => e.kind === "added" && e.path === relative)).toBe(true);
       const file = join(host.data, "From Finder.txt");
       const found = (await listing(today)).find(i => i.id === sample)!;
       expect((await request({ op: "fetch", node: sample, version: found.version }, file)).bytes).toBe(6);
       expect(await readFile(file, "utf8")).toBe("sample");
+      expect(mac.activity[0]).toMatchObject({ kind: "download", path: relative, bytes: 6, detail: "Finder" });
       await writeFile(file, "Saved from Finder");
       const edited = await request({ op: "write", node: sample, version: found.version, metadata: found.metadata }, file);
       expect(edited.item?.id).toBe(sample);
       expect(edited.item?.version).not.toBe(found.version);
+      const saveID = mac.activity[0].id;
+      expect(mac.activity[0]).toMatchObject({ kind: "upload", path: relative, bytes: 17, detail: "Finder" });
       expect((await request({ op: "write", node: sample, version: found.version }, file)).fault).toBe("stale");
+      expect(mac.activity.filter(e => e.path === relative && e.kind.startsWith("upload"))).toHaveLength(1);
       const nested = await request({ op: "create", parent: projects, name: "From Finder", folder: true });
+      expect(mac.activity[0]).toMatchObject({ kind: "created", path: "Projects/From Finder" });
       expect(nested.item?.parent).toBe(projects);
       const nestedID = await check("Projects/From Finder", projects);
       expect(nestedID).toBe(nested.item?.id);
       const { bytes: count } = await mac.send("download", { node: sample, destination: join(host.data, "Copy.txt") });
       expect(count).toBe(17);
+      expect(mac.activity[0]).toMatchObject({ kind: "exported", path: relative, bytes: 17 });
       expect(await readFile(join(host.data, "Copy.txt"), "utf8")).toBe("Saved from Finder");
       if (shared) {
         const entry = (await listing(root)).find(i => i.id === projects)!;
@@ -530,10 +544,19 @@ for (const shared of [false, true]) {
       }
       await mac.send("createFolder", { parent: nestedID, name: "More" });
       const more = await check("Projects/From Finder/More", nestedID);
+      await expect.poll(() => mac.activity.find(e => e.id === saveID)?.kind).toBe("uploaded");
       await mac.stop();
       mac = new Desktop(host.data);
       await mac.unlock(secret);
       expect(await check("Projects/From Finder/More", nestedID)).toBe(more);
+      expect(mac.activity.find(e => e.id === saveID)?.kind).toBe("uploaded");
+      expect(mac.activity.filter(e => e.path === relative).map(e => e.kind)).toEqual(["exported", "uploaded", "download", "added"]);
+      await mac.send("clearActivity");
+      expect(mac.activity).toEqual([]);
+      await mac.send("refresh");
+      await expect.poll(() => mac.status?.state).toBe("synced");
+      await mac.send("activity");
+      expect(mac.activity).toEqual([]);
       expect(await check("Projects/Research/Today/Sample.txt", today, false)).toBe(sample);
       await expect(readFile(join(path, "Projects/Research/Today/Sample.txt"))).rejects.toThrow(/ENOENT/);
     } finally {

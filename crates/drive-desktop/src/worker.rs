@@ -27,6 +27,7 @@ use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 use zeroize::Zeroizing;
 
 mod actions;
+mod activity;
 mod devices;
 pub(crate) mod locations;
 mod status;
@@ -230,7 +231,8 @@ struct Worker {
     pairing: Option<JoinHandle<()>>,
     transfer: Option<TransferJob>,
     finder: Option<crate::finder::Finder>,
-    finder_jobs: BTreeMap<String, fsync_client::Transfer>,
+    finder_jobs: BTreeMap<String, activity::FinderJob>,
+    recorded: BTreeMap<NodeId, (&'static str, Instant)>,
     phase: &'static str,
     detail: Option<String>,
     removed: bool,
@@ -278,6 +280,7 @@ impl Worker {
             transfer: None,
             finder: None,
             finder_jobs: BTreeMap::new(),
+            recorded: BTreeMap::new(),
             phase: "starting",
             detail: None,
             removed: false,
@@ -660,7 +663,7 @@ impl Worker {
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
             Notice::Finder(id, ticket, write, result) => {
-                self.finder_jobs.remove(&ticket);
+                let job = self.finder_jobs.remove(&ticket);
                 if write {
                     self.schedule(Duration::ZERO);
                 }
@@ -670,6 +673,9 @@ impl Worker {
                 } else {
                     crate::finder::fault("account")
                 };
+                if let Some(job) = job {
+                    self.finder_completed(job, &data);
+                }
                 respond(id, Ok(json!({"finder":data})))?;
             }
             Notice::Previewed(id, result) => {
@@ -701,14 +707,15 @@ impl Worker {
             Notice::Transferred(id, result) => {
                 let job = self.transfer.take();
                 if let Some(job) = job
-                    && job.upload
-                    && result.as_ref().is_ok_and(|r| r.get("node").is_some())
+                    && let Ok(reply) = &result
+                    && let Some(bytes) = reply["bytes"].as_u64()
                 {
-                    self.schedule(Duration::ZERO);
-                    // The SDK already committed this write. A log failure
-                    // must not prompt a second upload of the same bytes.
-                    if let Err(e) = self.db.imported(&job.path, job.total.get()) {
-                        self.detail = Some(e.public());
+                    if job.upload {
+                        self.schedule(Duration::ZERO);
+                        let node = serde_json::from_value(reply["node"].clone()).ok();
+                        self.completed("upload", &job.path, bytes, "Drive", node);
+                    } else {
+                        self.completed("exported", &job.path, bytes, "Drive", None);
                     }
                 }
                 self.emit_status(true)?;
@@ -752,6 +759,9 @@ impl Worker {
                         self.last_good = Some(now_ms());
                     }
                 }
+                if self.items != out.items && out.listing.is_some() {
+                    self.online_changes(&out.items);
+                }
                 self.listing = out.listing;
                 self.mounts = out.mounts;
                 if self.items != out.items {
@@ -759,7 +769,9 @@ impl Worker {
                     self.revision += 1;
                     self.library()?;
                 }
-                self.activity()?;
+                if self.db.activity_changed() {
+                    self.activity()?;
+                }
             }
         }
         Ok(())
