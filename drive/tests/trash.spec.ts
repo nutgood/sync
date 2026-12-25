@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
-import { expect, Instance, register, test } from "./fixtures";
+import { expect, inspectWorker, Instance, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, field, heading, newFolder, open, pair, screenshot, sync } from "./actions";
 
 const confirm = (page:Page,name="Empty trash") => dialog(page).getByRole("button",{name,exact:true});
@@ -82,6 +82,68 @@ test("empty trash counts nested files, respects cancel and survives a refresh an
       expect(result.data.toString()).toBe("same contents");
     }
   } finally { await other.close(); }
+});
+
+test("a blocked upload survives a second device's tree upgrade", async({drive,page,context,browser})=>{
+  const previous = process.env.DRIVE_TEST_ROLLBACK_WEB ?? process.env.DRIVE_TEST_PREVIOUS_WEB;
+  if(previous){
+    await drive.stop();
+    await drive.start(false,previous);
+  }
+  const user = "horizon";
+  let logins = 0;
+  context.on("request", request => {
+    if (new URL(request.url()).pathname === "/v1/identity/login") logins++;
+  });
+  await inspectWorker(page);
+  await register(page,previous ? drive.invite() : drive.setup,user);
+  const peer = await browser.newPage();
+  try {
+    await pair(page,peer,drive.origin,user);
+    const original = randomBytes(750_000);
+    const name = "Pending survey.bin";
+    // The worker can keep a connection even when the tab reports
+    // offline. Block the actual ciphertext request and observe it.
+    const route = "**/chunks?reservation=*";
+    let blocked = 0;
+    await context.route(route,request => {
+      blocked++;
+      return request.abort("failed");
+    });
+    await add(page,name,original,"application/octet-stream");
+    await expect.poll(() => blocked).toBeGreaterThan(0);
+
+    // Update the peer first, retaining both profiles and the same origin.
+    // Emptying Trash signs the new minimum tree version for this space.
+    await drive.stop();
+    await drive.start(false);
+    await peer.reload();
+    await expect(heading(peer,"My drive")).toBeVisible();
+    await add(peer,"Obsolete.txt","temporary");
+    await remove(peer,"Obsolete.txt");
+    await sync(peer);
+    await button(peer,"Trash").click();
+    await button(peer,"Empty trash").click();
+    await confirm(peer).click();
+    await expect(heading(peer,"Trash is empty")).toBeVisible();
+    await button(peer,"My drive").click();
+    await sync(peer);
+    await expect(open(peer,name)).toHaveCount(0);
+
+    await page.reload();
+    await expect(open(page,name)).toBeVisible();
+    await context.unroute(route);
+    await sync(page);
+    await sync(peer);
+    await expect(open(peer,name)).toBeVisible();
+    const copy = await bytes(peer,()=>action(peer,name,"Download"));
+    expect(copy.data.equals(original)).toBe(true);
+    await button(page,"Trash").click();
+    await expect(heading(page,"Trash is empty")).toBeVisible();
+    expect(logins).toBe(1);
+  } finally {
+    await peer.close();
+  }
 });
 
 test("emptying trash keeps a shared space reachable and its link revocable",async({drive,page,browser})=>{

@@ -74,6 +74,41 @@ for (const rollback of fallback ? [false,true] : [false]) test(
   await expect(open(page,"Pending.bin")).toHaveCount(0);
 });
 
+test("a shared worker can reopen a file staged while the server was stopped",async({drive,page,context,browser})=>{
+  const previous = process.env.DRIVE_TEST_ROLLBACK_WEB ?? process.env.DRIVE_TEST_PREVIOUS_WEB;
+  test.skip(!await page.evaluate(()=>"SharedWorker" in window),"Requires a shared writer");
+  if(previous){
+    await drive.stop();
+    await drive.start(false,previous);
+  }
+  await register(page,previous ? drive.invite() : drive.setup,"sierra");
+  const second = await context.newPage();
+  await second.goto(drive.origin);
+  await expect(heading(second,"My drive")).toBeVisible();
+
+  // Stop the actual server. Browser offline emulation may leave a
+  // shared worker online. Keep the second tab open to see the change.
+  const name = "Rainfall.bin";
+  const data = randomBytes(900_000);
+  await drive.stop();
+  await add(page,name,data,"application/octet-stream");
+  await expect(open(second,name)).toBeVisible();
+  await page.close();
+  await drive.start(false);
+  await second.reload();
+  await expect(heading(second,"My drive")).toBeVisible();
+  await expect(button(second,"Sign in")).toHaveCount(0);
+  await expect(open(second,name)).toBeVisible();
+  await sync(second);
+  const link = await createLink(second,name);
+  const guest = await browser.newPage();
+  try {
+    await guest.goto(link);
+    const result = await bytes(guest,()=>button(guest,"Download").click());
+    expect(result.data.equals(data)).toBe(true);
+  } finally { await guest.close(); }
+});
+
 test("a consumed reload handoff cannot reopen a Drive twice", async ({ page, drive })=>{
   await page.addInitScript(()=>{
     const saved=sessionStorage.getItem("sync.reload.drive");
