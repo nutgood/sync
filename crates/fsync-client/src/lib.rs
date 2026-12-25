@@ -20,6 +20,7 @@ mod checkpoint;
 #[cfg(test)]
 mod checkpoint_tests;
 mod config;
+mod copy;
 mod directory;
 pub mod document;
 mod error;

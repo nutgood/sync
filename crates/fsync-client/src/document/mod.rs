@@ -234,6 +234,51 @@ impl Document {
         Ok((revision(&current.record), current.replica.content().clone()))
     }
 
+    /// Copy the current text, formatting, fields and list into a new
+    /// document with independent history. Nothing in the target is created
+    /// until both the revision and the requested confidentiality match.
+    pub async fn copy_to(
+        &self,
+        expected: [u8; 32],
+        folder: &Node,
+        name: &str,
+        destination: crate::Confidentiality,
+    ) -> Result<Document, Error> {
+        use fsync_proto::{
+            codec::Bytes,
+            op::{OpPlain, PayloadBody},
+        };
+        let space = folder.space().require_confidentiality(destination)?;
+        let replica = {
+            let cell = self.0.space.cell()?;
+            let mut st = cell.state.lock().await;
+            let current = self.current(&cell, &mut st).await?;
+            if revision(&current.record) != expected {
+                return Err(crate::stale_write());
+            }
+            current.replica
+        };
+        // Never hold two different spaces' locks. The fresh insertions and
+        // the create operation publish as one outbox entry.
+        let id = space
+            .staged(format!("Copy document {name}"), async |_, _, stage| {
+                let node = create(stage, folder.id, name, false).await?;
+                let (_, updates) = replica.fresh_copy(stage.device, None).map_err(engine)?;
+                for update in updates {
+                    stage
+                        .push(objects::plain_op(
+                            &OpPlain::Doc,
+                            &PayloadBody::Doc(Bytes(update)),
+                            Some(node),
+                        ))
+                        .await?;
+                }
+                Ok(node)
+            })
+            .await?;
+        Ok(Document(space.node_handle(id)))
+    }
+
     /// Recover the exact revision an external editor originally received.
     /// A stale or unrelated frontier fails rather than selecting a newer base.
     pub async fn read_at(&self, frontier: &Frontier) -> Result<Content, Error> {

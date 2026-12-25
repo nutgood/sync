@@ -750,3 +750,115 @@ fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
         .await;
     });
 }
+
+#[test]
+fn copy_between_profiles_is_explicit_version_bound_and_independent() {
+    use fsync_client::{
+        Confidentiality::{E2ee, Plaintext},
+        document::{Edit, Style},
+    };
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let owner = env
+            .account(
+                &env.person("editor@example.org"),
+                "Editor",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let a = owner.sync.home(HOME, Plaintext).await.unwrap();
+        let b = owner
+            .sync
+            .create_space_with_confidentiality("vault", E2ee)
+            .await
+            .unwrap();
+        for (src, dst) in [(&a, &b), (&b, &a)] {
+            let source = src.confidentiality().unwrap();
+            let destination = dst.confidentiality().unwrap();
+            let folder = dst.node_by_id(fsync_tree::ROOT).await.unwrap().unwrap();
+            let old = put(src, "/Original.bin", b"outdated text").await;
+            let stale = old.read_snapshot().await.unwrap().0.version.unwrap();
+            let payload = data("cover many pieces", 4_297_674);
+            let file = put(src, "/Original.bin", &payload).await;
+            let version = file.read_snapshot().await.unwrap().0.version.unwrap();
+            assert!(
+                file.copy_file_to(stale, &folder, "Copy.bin", destination)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                file.copy_file_to(version, &folder, "Copy.bin", source)
+                    .await
+                    .is_err()
+            );
+            assert!(dst.node("/Copy.bin").await.unwrap().is_none());
+            let copy = file
+                .copy_file_to(version, &folder, "Copy.bin", destination)
+                .await
+                .unwrap();
+            assert_ne!(copy.id(), file.id());
+            assert!(
+                file.copy_file_to(version, &folder, "Copy.bin", destination)
+                    .await
+                    .is_err()
+            );
+            let original = src.doc("/Agenda").await.unwrap();
+            let (stale, _) = original.read_revision().await.unwrap();
+            original
+                .edit(&[
+                    Edit::Splice {
+                        at: 0,
+                        delete: 0,
+                        insert: "Plan".into(),
+                    },
+                    Edit::Format {
+                        start: 0,
+                        end: 4,
+                        style: Style::Bold,
+                        enabled: true,
+                    },
+                    Edit::Field {
+                        key: "owner".into(),
+                        value: Some("Robin".into()),
+                    },
+                    Edit::InsertItem {
+                        at: 0,
+                        value: "Draft".into(),
+                    },
+                ])
+                .await
+                .unwrap();
+            let (revision, base) = original.read_revision().await.unwrap();
+            assert!(
+                original
+                    .copy_to(stale, &folder, "New agenda", destination)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                original
+                    .copy_to(revision, &folder, "New agenda", source)
+                    .await
+                    .is_err()
+            );
+            let copied = original
+                .copy_to(revision, &folder, "New agenda", destination)
+                .await
+                .unwrap();
+            let saved = copied.read().await.unwrap();
+            assert_eq!(saved.runs, base.runs);
+            assert_eq!(saved.fields, base.fields);
+            assert_eq!(saved.items, base.items);
+            assert_ne!(saved.frontier, base.frontier);
+            copied
+                .edit_text_at(&saved.frontier, "New plan")
+                .await
+                .unwrap();
+            owner.flush().await;
+            assert!(copy.read_all().await.unwrap() == payload);
+            assert_eq!(copied.read().await.unwrap().text(), "New plan");
+            assert_eq!(original.read().await.unwrap(), base);
+            assert_eq!(copy.versions().await.unwrap().len(), 1);
+        }
+    });
+}
