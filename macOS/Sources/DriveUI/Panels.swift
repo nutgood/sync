@@ -178,7 +178,7 @@ private struct VersionList: View {
                     }
                     Spacer()
                     Button("Save a copy…") { model.save(item, version: version) }
-                        .disabled(model.saving != nil || model.status?.paused == true)
+                        .disabled(model.transferring || model.status?.paused == true)
                 }.padding(.vertical, 5)
             }
             .overlay {

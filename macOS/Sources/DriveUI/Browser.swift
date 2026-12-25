@@ -56,7 +56,7 @@ private struct Trail: View {
             if let selected = model.chosen {
                 if selected.file && selected.available {
                     Button { model.quickLook(selected) } label: { Label("Quick Look", systemImage: "eye") }
-                        .help("Quick Look (Space)").disabled(model.saving != nil)
+                        .help("Quick Look (Space)").disabled(!selected.local && (model.transferring || model.status?.paused == true))
                 }
                 Menu { FileActions(item: selected) } label: { Label("Actions", systemImage: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).fixedSize().help("File actions")
@@ -85,7 +85,7 @@ struct FileActions: View {
         }
         if item.available && item.file {
             Button { model.quickLook(item) } label: { Label("Quick Look", systemImage: "eye") }
-                .disabled(model.saving != nil || (!item.local && model.status?.paused == true))
+                .disabled(!item.local && (model.transferring || model.status?.paused == true))
         }
         if item.local && item.available {
             Button { model.show(item, reveal: true) } label: { Label("Show in Finder", systemImage: "folder") }
@@ -106,7 +106,7 @@ struct FileActions: View {
         if item.file && item.available {
             Divider()
             Button { model.save(item) } label: { Label("Download a copy…", systemImage: "arrow.down.to.line") }
-                .disabled(model.saving != nil || model.status?.paused == true)
+                .disabled(model.transferring || model.status?.paused == true)
             Button { model.panel = .history(item) } label: { Label("Version history…", systemImage: "clock.arrow.circlepath") }
         }
         if item.available && !item.conflict {
@@ -252,8 +252,8 @@ struct BrowserView: View {
                         if let active = model.status?.progress {
                             ProgressView(value: active.fraction).controlSize(.small).frame(width: 80)
                         }
-                        Button { model.send("cancelDownload") } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).help("Cancel download").accessibilityLabel("Cancel download")
+                        Button { model.send("cancelTransfer") } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).help("Cancel transfer").accessibilityLabel("Cancel transfer")
                     }
                 }
                 if let status = model.status {

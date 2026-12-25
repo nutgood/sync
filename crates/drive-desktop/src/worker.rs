@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 mod actions;
 mod status;
+mod transfers;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
@@ -97,12 +98,16 @@ enum Command {
         node: NodeId,
         revision: u64,
     },
+    Upload {
+        parent: NodeId,
+        source: PathBuf,
+    },
     Download {
         node: NodeId,
         destination: PathBuf,
         version: Option<fsync_client::VersionId>,
     },
-    CancelDownload,
+    CancelTransfer,
     History {
         node: NodeId,
     },
@@ -130,23 +135,29 @@ enum Notice {
     Scanned(Result<Outcome>),
     Usage(u64, u64),
     Refreshed(Result<()>),
-    Downloaded(u64, Result<Value>),
+    Transferred(u64, Result<Value>),
     PausedLibrary(Result<Vec<Item>>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
-struct DownloadJob {
+struct TransferJob {
+    upload: bool,
     path: String,
     total: Rc<std::cell::Cell<u64>>,
     transfer: fsync_client::Transfer,
 }
-impl DownloadJob {
+impl TransferJob {
     fn progress(&self) -> crate::mirror::Progress {
+        let counters = self.transfer.progress();
         crate::mirror::Progress {
-            direction: "download",
+            direction: if self.upload { "upload" } else { "download" },
             path: self.path.clone(),
             total: self.total.get(),
-            bytes: self.transfer.progress().delivered_bytes,
+            bytes: if self.upload {
+                counters.prepared_bytes
+            } else {
+                counters.delivered_bytes
+            },
         }
     }
 }
@@ -165,7 +176,7 @@ struct Worker {
     network: Network,
     runner: Option<JoinHandle<()>>,
     pairing: Option<JoinHandle<()>>,
-    download: Option<DownloadJob>,
+    transfer: Option<TransferJob>,
     phase: &'static str,
     detail: Option<String>,
     removed: bool,
@@ -204,7 +215,7 @@ impl Worker {
             network: Network::default(),
             runner: None,
             pairing: None,
-            download: None,
+            transfer: None,
             phase: "starting",
             detail: None,
             removed: false,
@@ -518,7 +529,7 @@ impl Worker {
                 Event::DeviceRemoved => {
                     self.removed = true;
                     self.phase = "removed";
-                    self.cancel_download();
+                    self.cancel_transfer();
                     self.control.stop.set(true);
                     self.network.pause(true);
                     self.items.clear();
@@ -575,8 +586,19 @@ impl Worker {
                     self.library()?;
                 }
             }
-            Notice::Downloaded(id, result) => {
-                self.download = None;
+            Notice::Transferred(id, result) => {
+                let job = self.transfer.take();
+                if let Some(job) = job
+                    && job.upload
+                    && result.as_ref().is_ok_and(|r| r.get("node").is_some())
+                {
+                    self.schedule(Duration::ZERO);
+                    // The SDK already committed this write. A log failure
+                    // must not prompt a second upload of the same bytes.
+                    if let Err(e) = self.db.imported(&job.path, job.total.get()) {
+                        self.detail = Some(e.public());
+                    }
+                }
                 self.emit_status(true)?;
                 respond(id, result)?;
             }
@@ -630,7 +652,7 @@ impl Worker {
     }
     async fn shut_down(&mut self) {
         self.control.stop.set(true);
-        self.cancel_download();
+        self.cancel_transfer();
         if let Some(h) = self.pairing.take() {
             h.abort()
         }

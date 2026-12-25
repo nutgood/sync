@@ -1,0 +1,148 @@
+//! Interactive transfers run alongside the Finder mirror. Never hold the
+//! command loop while waiting for file bytes, so pause and cancel still work.
+use super::*;
+use crate::disk::{child, fold, import_file, leaf};
+use fsync_client::{VersionId, VersionKind};
+use fsync_client_native::{FileMode, save_file};
+use std::cell::Cell;
+
+impl Worker {
+    pub(super) fn cancel_transfer(&self) {
+        if let Some(job) = &self.transfer {
+            job.transfer.cancel();
+        }
+    }
+
+    fn can_transfer(&self) -> Result<()> {
+        self.phase_is(&["ready"])?;
+        if self.profile()?.paused {
+            return Err(message("Resume sync to transfer files."));
+        }
+        if self.transfer.is_some() {
+            return Err(message("Wait for the current transfer or cancel it first."));
+        }
+        Ok(())
+    }
+
+    fn transfer(
+        &mut self,
+        id: u64,
+        job: TransferJob,
+        work: impl Future<Output = std::result::Result<Value, fsync_client::Error>> + 'static,
+    ) {
+        let tx = self.tx.clone();
+        let handle = job.transfer.clone();
+        self.transfer = Some(job);
+        tokio::task::spawn_local(async move {
+            let result = match handle.run(work).await {
+                Ok(value) => Ok(value),
+                Err(fsync_client::Error::Host(fsync_client::HostError::Cancelled)) => {
+                    Ok(json!({"cancelled":true}))
+                }
+                Err(e) => Err(Error::Sync(e)),
+            };
+            let _ = tx.send(Notice::Transferred(id, result));
+        });
+    }
+
+    pub(super) fn upload(&mut self, id: u64, parent: NodeId, source: PathBuf) -> Result<()> {
+        self.can_transfer()?;
+        // The picker supplied one source. Never enumerate its containing
+        // directory or pin the remote folder to make that file available.
+        let folder = self
+            .items
+            .iter()
+            .find(|i| i.id == parent && i.folder() && i.available && !i.selected)
+            .ok_or(Error::Changed)?;
+        let (name, stamp, source) = import_file(&source, &self.data)?;
+        let folded = fold(&name);
+        if self
+            .items
+            .iter()
+            .any(|i| i.parent == parent && fold(leaf(&i.path)) == folded)
+        {
+            return Err(message(
+                "An item with this name already exists in the folder.",
+            ));
+        }
+        let space = self.space()?.clone();
+        let path = child(&folder.path, &name);
+        let opts = crate::mirror::options(&path, stamp, None);
+        let job = TransferJob {
+            upload: true,
+            path,
+            total: Rc::new(Cell::new(stamp.len)),
+            transfer: self.session()?.transfer(),
+        };
+        self.transfer(id, job, async move {
+            let dir = get_node(space, parent).await?;
+            let file = dir.create_file_streaming(&name, source, opts).await?;
+            Ok(json!({"node":file.id(), "bytes":stamp.len}))
+        });
+        Ok(())
+    }
+
+    pub(super) fn download(
+        &mut self,
+        id: u64,
+        node: NodeId,
+        destination: PathBuf,
+        version: Option<VersionId>,
+    ) -> Result<()> {
+        self.can_transfer()?;
+        let parent = destination
+            .parent()
+            .ok_or(Error::Detached)?
+            .canonicalize()?;
+        if !destination.is_absolute() || parent.starts_with(self.data.canonicalize()?) {
+            return Err(message(
+                "Choose a new filename outside Drive’s application data.",
+            ));
+        }
+        if destination.try_exists()? {
+            return Err(message(
+                "A file already exists there. Choose a new name for your copy.",
+            ));
+        }
+        let item = self
+            .items
+            .iter()
+            .find(|i| i.id == node && i.file())
+            .ok_or(Error::Changed)?;
+        let space = self.space()?.clone();
+        let total = Rc::new(Cell::new(item.size));
+        let job = TransferJob {
+            upload: false,
+            path: item.path.clone(),
+            transfer: self.session()?.transfer(),
+            total: total.clone(),
+        };
+        self.transfer(id, job, async move {
+            let n = get_node(space, node).await?;
+            let stream = if let Some(v) = version {
+                let view = n.at(v).await?;
+                if let VersionKind::Content { size, .. } = &view.info.kind {
+                    total.set(*size);
+                }
+                view.read(None)
+            } else {
+                let (metadata, stream) = n.read_snapshot().await?;
+                total.set(metadata.size.unwrap_or(0));
+                stream
+            };
+            let bytes = save_file(stream, destination, FileMode::CreateNew).await?;
+            Ok(json!({"bytes":bytes}))
+        });
+        Ok(())
+    }
+}
+
+async fn get_node(
+    space: Space,
+    id: NodeId,
+) -> std::result::Result<fsync_client::Node, fsync_client::Error> {
+    space
+        .node_by_id(id)
+        .await?
+        .ok_or(fsync_client::Error::NotFound)
+}

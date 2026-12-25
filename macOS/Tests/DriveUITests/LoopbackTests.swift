@@ -124,6 +124,18 @@ extension DriveUITests {
             try await waitFor("restore from Trash") {
                 model.library.byID[itinerary.id]?.path == "Archive/Route.txt" && model.status?.state == "synced"
             }
+            model.go(.drive, folder: archive.id)
+            XCTAssertTrue(model.canImport)
+            let importSource = base.appendingPathComponent("Upload.txt")
+            try Data("From the Mac picker".utf8).write(to: importSource)
+            model.importFiles([importSource])
+            model.go(.drive)
+            try await waitFor("online-only upload") {
+                model.library.items.contains { $0.path == "Archive/Upload.txt" && !$0.local } &&
+                !model.transferring && model.status?.state == "synced"
+            }
+            XCTAssertEqual(try String(contentsOf: importSource, encoding: .utf8), "From the Mac picker")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
             try await send("disconnect")
             XCTAssertTrue(try Data(contentsOf: finderURL) == reference)
             await model.stop()

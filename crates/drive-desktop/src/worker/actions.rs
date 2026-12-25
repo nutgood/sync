@@ -1,10 +1,10 @@
 use super::*;
 use fsync_client::{MetaValue, VersionKind};
-use fsync_client_native::{FileMode, save_file};
+
 use fsync_tree::ROOT;
 
 impl Worker {
-    fn phase_is(&self, allowed: &[&str]) -> Result<()> {
+    pub(super) fn phase_is(&self, allowed: &[&str]) -> Result<()> {
         if !allowed.contains(&self.phase) {
             return Err(message("This action is no longer available."));
         }
@@ -38,7 +38,11 @@ impl Worker {
         if self.profile()?.paused {
             return Err(message("Resume sync before organizing files."));
         }
-        if self.scanning || self.refreshing || self.session()?.status().pending_batches > 0 {
+        if self.scanning
+            || self.refreshing
+            || self.transfer.is_some()
+            || self.session()?.status().pending_batches > 0
+        {
             return Err(message("Let pending changes finish syncing and try again."));
         }
         if self.revision != revision {
@@ -57,13 +61,7 @@ impl Worker {
         Ok((item, self.listing.as_ref().ok_or(Error::Changed)?))
     }
 
-    pub(super) fn cancel_download(&self) {
-        if let Some(job) = &self.download {
-            job.transfer.cancel();
-        }
-    }
-
-    // A long export must never stop the command or event loop. None means
+    // A file transfer must never stop the command or event loop. None means
     // completion will arrive asynchronously with the original request ID.
     pub(super) async fn handle(&mut self, id: u64, cmd: Command) -> Result<Option<Value>> {
         use Command::*;
@@ -174,7 +172,10 @@ impl Worker {
                 self.phase_is(&["ready"])?;
                 self.validate_selection(&selection)?;
                 let mut p = self.profile()?;
-                if self.scanning || self.session()?.status().pending_batches > 0 {
+                if self.scanning
+                    || self.transfer.is_some()
+                    || self.session()?.status().pending_batches > 0
+                {
                     return Err(message(
                         "Wait until the current changes finish syncing, then try again.",
                     ));
@@ -311,79 +312,19 @@ impl Worker {
                 }
                 self.schedule(Duration::ZERO);
             }
+            Upload { parent, source } => {
+                self.upload(id, parent, source)?;
+                return Ok(None);
+            }
             Download {
                 node,
                 destination,
                 version,
             } => {
-                self.phase_is(&["ready"])?;
-                if self.profile()?.paused {
-                    return Err(message("Resume sync to download a copy."));
-                }
-                if self.download.is_some() {
-                    return Err(message("Wait for the current download or cancel it first."));
-                }
-                let parent = destination
-                    .parent()
-                    .ok_or(Error::Detached)?
-                    .canonicalize()?;
-                if !destination.is_absolute() || parent.starts_with(self.data.canonicalize()?) {
-                    return Err(message(
-                        "Choose a new filename outside Drive’s application data.",
-                    ));
-                }
-                if destination.try_exists()? {
-                    return Err(message(
-                        "A file already exists there. Choose a new name for your copy.",
-                    ));
-                }
-                let item = self
-                    .items
-                    .iter()
-                    .find(|i| i.id == node && i.file())
-                    .ok_or(Error::Changed)?;
-                let space = self.space()?.clone();
-                let transfer = self.session()?.transfer();
-                let tx = self.tx.clone();
-                let total = Rc::new(std::cell::Cell::new(item.size));
-                self.download = Some(DownloadJob {
-                    path: item.path.clone(),
-                    transfer: transfer.clone(),
-                    total: total.clone(),
-                });
-                tokio::task::spawn_local(async move {
-                    let result = transfer
-                        .run(async {
-                            let n = space
-                                .node_by_id(node)
-                                .await?
-                                .ok_or(fsync_client::Error::NotFound)?;
-                            let stream = if let Some(v) = version {
-                                let view = n.at(v).await?;
-                                if let VersionKind::Content { size, .. } = &view.info.kind {
-                                    total.set(*size);
-                                }
-                                view.read(None)
-                            } else {
-                                let (metadata, stream) = n.read_snapshot().await?;
-                                total.set(metadata.size.unwrap_or(0));
-                                stream
-                            };
-                            save_file(stream, destination, FileMode::CreateNew).await
-                        })
-                        .await;
-                    let result = match result {
-                        Ok(bytes) => Ok(json!({"bytes":bytes})),
-                        Err(fsync_client::Error::Host(fsync_client::HostError::Cancelled)) => {
-                            Ok(json!({"cancelled":true}))
-                        }
-                        Err(e) => Err(Error::Sync(e)),
-                    };
-                    let _ = tx.send(Notice::Downloaded(id, result));
-                });
+                self.download(id, node, destination, version)?;
                 return Ok(None);
             }
-            CancelDownload => self.cancel_download(),
+            CancelTransfer => self.cancel_transfer(),
             History { node } => {
                 let n = cloud::node(self.space()?, node).await?;
                 let history:Vec<_>=n.versions().await?.into_iter().filter_map(|v|{
@@ -418,9 +359,9 @@ impl Worker {
                 self.schedule(Duration::ZERO);
             }
             Disconnect => {
-                if self.download.is_some() {
+                if self.transfer.is_some() {
                     return Err(message(
-                        "Finish or cancel your download before disconnecting.",
+                        "Finish or cancel your transfer before disconnecting.",
                     ));
                 }
                 if !self.removed

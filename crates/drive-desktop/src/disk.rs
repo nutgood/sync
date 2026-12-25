@@ -117,6 +117,29 @@ fn read_at(dir: &File, name: &str) -> Result<File> {
     Ok(f)
 }
 
+/// Open an explicit file-picker selection. Stream the original descriptor so
+/// replacing the filename during a transfer cannot switch the source.
+pub fn import_file(path: &Path, data: &Path) -> Result<(String, Stamp, PutSource)> {
+    let invalid = || message("Choose a regular file outside Drive’s application data.");
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|n| usable(n))
+        .ok_or_else(invalid)?;
+    let parent = path
+        .parent()
+        .filter(|p| p.is_absolute())
+        .ok_or_else(invalid)?
+        .canonicalize()?;
+    if parent.starts_with(data.canonicalize()?) {
+        return Err(invalid());
+    }
+    let file = read_at(&root_dir(&parent)?, name).map_err(|_| invalid())?;
+    let stamp = Stamp::read(&file.metadata()?);
+    let (source, _) = Upload::source(file, stamp);
+    Ok((name.to_owned(), stamp, source))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     pub folder: bool,
@@ -410,15 +433,7 @@ impl Root {
         if Stamp::read(&file.metadata()?) != stamp {
             return Err(Error::Changed);
         }
-        let digest = Digest::default();
-        let source = Upload {
-            file: tokio::fs::File::from_std(file),
-            stamp,
-            bytes: 0,
-            hash: blake3::Hasher::new(),
-            digest: digest.clone(),
-        };
-        Ok((PutSource::reader(source), digest))
+        Ok(Upload::source(file, stamp))
     }
     pub async fn digest(&self, path: &str, stamp: Stamp) -> Result<[u8; 32]> {
         let file = self.file(path)?;
@@ -554,6 +569,19 @@ struct Upload {
     bytes: u64,
     hash: blake3::Hasher,
     digest: Digest,
+}
+impl Upload {
+    fn source(file: File, stamp: Stamp) -> (PutSource, Digest) {
+        let digest = Digest::default();
+        let source = Self {
+            file: tokio::fs::File::from_std(file),
+            stamp,
+            bytes: 0,
+            hash: blake3::Hasher::new(),
+            digest: digest.clone(),
+        };
+        (PutSource::reader(source), digest)
+    }
 }
 impl ByteSource for Upload {
     fn size_hint(&self) -> Option<u64> {

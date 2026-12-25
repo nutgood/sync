@@ -153,6 +153,16 @@ async fn run() {
     assert_eq!(from_mac.len(), 32 * 1024 * 1024 + 47);
     assert_eq!(blake3::hash(&from_mac), original);
     assert_eq!(
+        home.node("/Archive/Upload.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap(),
+        b"From the Mac picker"
+    );
+    assert_eq!(
         home.node("/Field notes.md")
             .await
             .unwrap()

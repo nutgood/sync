@@ -107,12 +107,9 @@ package enum FinderFiles {
         return url
     }
 
-    /// Stage a copy under a hidden name on the destination volume. A failed
-    /// copy never becomes visible to the worker. Never overwrite a local edit.
-    package static func copy(_ source: URL, into directory: URL) throws -> URL {
-        let fm = FileManager.default
+    package static func validateFile(_ source: URL) throws {
         let name = source.lastPathComponent
-        guard source.isFileURL, directory.isFileURL, !name.isEmpty, !name.hasPrefix("."),
+        guard source.isFileURL, !name.isEmpty, name.utf8.count <= 255, !name.hasPrefix("."),
               !name.hasPrefix("~$"), !name.contains(":"), !name.contains("\\"),
               !name.hasSuffix(".download"), !name.hasSuffix(".crdownload"),
               name.rangeOfCharacter(from: .controlCharacters) == nil
@@ -121,6 +118,15 @@ package enum FinderFiles {
         guard properties.isRegularFile == true, properties.isSymbolicLink != true, properties.isAliasFile != true else {
             throw DriveError.message("Choose regular files to import. Copy folders into Drive using Finder.")
         }
+    }
+
+    /// Stage a copy under a hidden name on the destination volume. A failed
+    /// copy never becomes visible to the worker. Never overwrite a local edit.
+    package static func copy(_ source: URL, into directory: URL) throws -> URL {
+        try validateFile(source)
+        guard directory.isFileURL else { throw missing }
+        let fm = FileManager.default
+        let name = source.lastPathComponent
         let target = directory.appendingPathComponent(name)
         let staging = directory.appendingPathComponent(".drive-import-" + UUID().uuidString)
         guard !fm.fileExists(atPath: target.path) else {

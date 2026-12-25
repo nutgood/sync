@@ -835,7 +835,7 @@ impl Mirror {
     }
 }
 
-fn options(path: &str, stamp: Stamp, media: Option<String>) -> PutOptions {
+pub(crate) fn options(path: &str, stamp: Stamp, media: Option<String>) -> PutOptions {
     let media_type = media.or_else(|| {
         let t = match leaf(path).rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "txt" => "text/plain",

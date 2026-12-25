@@ -199,6 +199,9 @@ impl Index {
         self.0.execute("DELETE FROM activity", [])?;
         Ok(())
     }
+    pub fn imported(&self, path: &str, bytes: u64) -> Result<()> {
+        Self::log(&self.0, "upload", path, bytes, "")
+    }
     /// This mirror has one space and does not discard staged writes. Wait
     /// for an empty verified outbox, including after an offline restart,
     /// before reporting that Finder uploads have reached Drive.

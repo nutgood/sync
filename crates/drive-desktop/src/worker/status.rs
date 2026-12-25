@@ -57,7 +57,7 @@ impl Worker {
     pub(super) async fn maintenance(&mut self) -> Result<()> {
         if self.creds.requested.get() && !self.removed && self.phase != "login" {
             self.phase = "login";
-            self.cancel_download();
+            self.cancel_transfer();
             self.control.stop.set(true);
             self.detail = Some("Sign in again to resume sync. This Mac keeps its files.".into());
             self.items.clear();
@@ -95,9 +95,9 @@ impl Worker {
             .is_some_and(|s| status.update_required.contains(&s.id()));
         let paused = p.is_some_and(|p| p.paused);
         let progress = self
-            .download
+            .transfer
             .as_ref()
-            .map(DownloadJob::progress)
+            .map(TransferJob::progress)
             .or_else(|| self.control.progress());
         let busy =
             self.scanning || self.refreshing || self.scheduled.is_some_and(|i| i <= Instant::now());
@@ -158,7 +158,7 @@ impl Worker {
             "hasProfile":p.is_some(),"account":account_id,"device":device,"space":space,"approval":approval,
             "folder":p.and_then(|p|p.binding.as_ref().map(|b|&b.path)),
             "selection":p.map(|p|&p.selection),"askBeforeDelete":p.is_some_and(|p|p.ask_before_delete),
-            "online":status.online,"realtime":status.realtime,"paused":paused,"busy":busy,"progress":progress,"saving":self.download.is_some(),
+            "online":status.online,"realtime":status.realtime,"paused":paused,"busy":busy,"progress":progress,"saving":self.transfer.is_some(),
             "pending":pending,"pendingBytes":status.pending_bytes,"queue":self.pending,
             "uploadRate":upload,"downloadRate":download,"verified":self.verified,"lastGood":self.last_good,
             "review":self.review,"issues":self.issues,"used":self.usage.map(|(used,_)|used),"quota":self.usage.map(|(_,quota)|quota),

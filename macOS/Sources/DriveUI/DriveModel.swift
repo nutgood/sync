@@ -65,9 +65,12 @@ package final class DriveModel: ObservableObject {
     var tab: Destination { destination ?? .drive }
     var current: Item? { library.byID[parent] }
     var chosen: Item? { selected.flatMap { library.byID[$0] } }
+    var transferring: Bool { importing != nil || saving != nil }
     var canImport: Bool {
-        guard status?.ready == true, tab == .drive, search.isEmpty, importing == nil else { return false }
-        return parent == Item.root || (current?.local == true && current?.selected == true && current?.available == true)
+        guard status?.ready == true, tab == .drive, search.isEmpty, !transferring else { return false }
+        if parent == Item.root { return true }
+        guard let current, current.available, current.folder else { return false }
+        return current.selected ? current.local : status?.paused == false
     }
 
     private var worker: Worker?
@@ -234,7 +237,7 @@ package final class DriveModel: ObservableObject {
 
     func quickLook(_ item: Item) {
         guard item.available, item.file, let root = status?.root else { return }
-        guard item.local || saving == nil else { return }
+        guard item.local || !transferring else { return }
         guard item.local || status?.paused == false else {
             error = "Resume sync to preview online-only files."
             return
@@ -267,7 +270,7 @@ package final class DriveModel: ObservableObject {
     }
 
     func save(_ item: Item, version: Version? = nil) {
-        guard saving == nil else { return }
+        guard !transferring else { return }
         let dialog = NSSavePanel()
         dialog.title = version == nil ? "Download a copy" : "Save version"
         dialog.nameFieldStringValue = item.name
@@ -294,6 +297,27 @@ package final class DriveModel: ObservableObject {
 
     func importFiles(_ urls: [URL]) {
         guard canImport, let root = status?.root, !urls.isEmpty else { return }
+        if let duplicate = urls.first(where: { url in
+            library.contents(parent).contains { $0.name.caseInsensitiveCompare(url.lastPathComponent) == .orderedSame }
+        }) {
+            error = "“\(duplicate.lastPathComponent)” already exists in Drive. Rename the copy before adding it."
+            return
+        }
+        // Capture the folder ID now. Navigating during a batch must never
+        // redirect the remaining files or pin a large online-only folder.
+        if let target = current, !target.selected {
+            importing = urls[0].lastPathComponent
+            Task {
+                defer { importing = nil }
+                for source in urls {
+                    do { try FinderFiles.validateFile(source) }
+                    catch { self.error = error.localizedDescription; return }
+                    importing = source.lastPathComponent
+                    guard await run("upload", ["parent": target.id, "source": source.path], quiet: true) != nil else { return }
+                }
+            }
+            return
+        }
         do {
             let folder = try current.map { try FinderFiles.existing($0.path, under: root) } ?? root
             importing = urls[0].lastPathComponent

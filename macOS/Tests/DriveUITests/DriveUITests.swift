@@ -71,6 +71,11 @@ final class DriveUITests: XCTestCase {
         try await render(MainWindow().environmentObject(try example(phase: "server")), name: "setup", width: 858, height: 556)
         try await render(ChooseFiles(initial: connected.status!.selection!) { _ in true }
             .environmentObject(connected), name: "folders", width: 505, height: 544)
+        let brief = try XCTUnwrap(connected.library.byID["7"])
+        try await render(Organize(item: brief, action: .move, revision: connected.library.workerRevision)
+            .environmentObject(connected), name: "move", width: 490, height: 430)
+        try await render(MainWindow().environmentObject(connected).environment(\.colorScheme, .dark),
+                         name: "dark", width: 1020, height: 648)
     }
 
     func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat) async throws {

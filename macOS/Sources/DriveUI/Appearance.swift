@@ -165,8 +165,8 @@ struct TransferRow: View {
                 Spacer()
                 Text(progress.fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
                 if model.status?.saving == true {
-                    Button { model.send("cancelDownload") } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.borderless).accessibilityLabel("Cancel download").help("Cancel download")
+                    Button { model.send("cancelTransfer") } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).accessibilityLabel("Cancel transfer").help("Cancel transfer")
                 }
             }
             ProgressView(value: progress.fraction)

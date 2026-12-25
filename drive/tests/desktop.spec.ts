@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFile, writeFile, rename } from "node:fs/promises";
+import { readFile, writeFile, rename, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { action, add, button, bytes, dialog, field, newFolder, open, sync } from "./actions";
@@ -17,8 +17,8 @@ type Status = {
   phase: string; state: string; name: string; paused: boolean; online: boolean;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
-type Item = { id: string; path: string; parent:string; local: boolean; starred: boolean; top: string };
-type Reply = { url?: string; versions?: { id: string }[]; bytes?: number; cancelled?: boolean; items?: { id:string; name:string }[] };
+type Item = { id: string; path: string; parent: string; local: boolean; starred: boolean; top: string };
+type Reply = { url?: string; versions?: { id: string }[]; bytes?: number; cancelled?: boolean; items?: { id: string; name: string }[] };
 const all = { all: true, exceptions: [] };
 
 class Desktop {
@@ -125,7 +125,7 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     expect(typeof version).toBe("string");
     const destination = join(host.data, "export.bin");
     const transfer = app.send("download", { node, destination, version });
-    await app.send("cancelDownload");
+    await app.send("cancelTransfer");
     expect((await transfer).cancelled).toBe(true);
     await expect(readFile(destination)).rejects.toThrow(/ENOENT/);
     await app.send("download", { node, destination, version });
@@ -216,10 +216,29 @@ test("organize online-only files, reject stale operations and restore from Drive
     expect((await mac.send("trash")).items?.some(i => i.id === item.id && i.name === "Final.txt")).toBe(true);
     await mac.send("restore", { node: item.id });
     expect((await settled("Recordings/Final.txt")).id).toBe(item.id);
-    await mac.send("select", { selection: { all: false, exceptions: [folder.id] } });
-    await expect.poll(() => readFile(join(path, "Recordings/Final.txt"), "utf8").catch(() => mac.status?.detail)).toBe("first take");
+    const source = join(host.data, "Outtakes.bin");
+    const payload = randomBytes(9 * 1024 * 1024 + 5);
+    await writeFile(source, payload);
+    const link = join(host.data, "Alias.bin");
+    await symlink(source, link);
+    await expect(mac.send("upload", { parent: folder.id, source: link })).rejects.toThrow(/regular file/);
+    const interrupted = mac.send("upload", { parent: folder.id, source });
+    await mac.send("cancelTransfer");
+    expect((await interrupted).cancelled).toBe(true);
+    const upload = await mac.send("upload", { parent: folder.id, source });
+    expect(upload.bytes).toBe(payload.length);
+    expect((await settled("Recordings/Outtakes.bin")).local).toBe(false);
+    await expect(mac.send("upload", { parent: folder.id, source })).rejects.toThrow(/already exists/);
+    expect((await readFile(source)).equals(payload)).toBe(true);
+    await expect(readFile(join(path, "Recordings/Outtakes.bin"))).rejects.toThrow(/ENOENT/);
     await open(page, "Recordings").click();
     await expect(open(page, "Final.txt")).toBeVisible();
+    await expect(open(page, "Outtakes.bin")).toBeVisible();
+    const download = await bytes(page, () => action(page, "Outtakes.bin", "Download"));
+    expect(download.data.equals(payload)).toBe(true);
+    await mac.send("select", { selection: { all: false, exceptions: [folder.id] } });
+    await expect.poll(() => readFile(join(path, "Recordings/Final.txt"), "utf8").catch(() => mac.status?.detail)).toBe("first take");
+    await expect.poll(() => readFile(join(path, "Recordings/Outtakes.bin")).then(b => b.equals(payload), () => false)).toBe(true);
   } finally {
     await mac.stop();
     await host.cleanup();
