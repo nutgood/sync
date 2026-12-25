@@ -196,4 +196,14 @@ impl Index {
         self.0.execute("DELETE FROM activity", [])?;
         Ok(())
     }
+    /// This mirror has one space and does not discard staged writes. Wait
+    /// for an empty verified outbox, including after an offline restart,
+    /// before reporting that Finder uploads have reached Drive.
+    pub fn uploads_confirmed(&self) -> Result<()> {
+        self.0.execute(
+            "UPDATE activity SET kind='uploaded' WHERE kind='upload'",
+            [],
+        )?;
+        Ok(())
+    }
 }

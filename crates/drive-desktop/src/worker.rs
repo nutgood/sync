@@ -539,8 +539,12 @@ impl Worker {
                     if status.online
                         && status.pending_batches == 0
                         && status.blocked.is_empty()
+                        && status.faulted.is_empty()
                         && self.phase == "ready"
                     {
+                        if self.space()?.pending().await?.is_empty() {
+                            self.db.uploads_confirmed()?;
+                        }
                         self.last_good = Some(now_ms());
                     }
                 }
