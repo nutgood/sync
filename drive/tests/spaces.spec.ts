@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { action, add, button, bytes, dialog, field, heading, open, sync } from "./actions";
+import { action, add, button, bytes, choose, dialog, field, heading, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, Instance, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
@@ -116,4 +116,70 @@ test("a readable OIDC session stays separate from an encrypted vault until expli
     await button(fresh, "My drive").first().click();
     await expect(open(fresh, "Shared.txt")).toBeVisible();
   } finally { await other.close(); await close(); }
+});
+
+test("copying across spaces requires an explicit destination and keeps independent files and documents", async ({page}) => {
+  const { drive, close } = await host();
+  try {
+    await readable(page, drive.origin);
+    await button(page, "Unlock encrypted spaces").click();
+    await finishSetup(page, true);
+    await create(page, "Vault", true);
+    const original = "Trail map and meeting point";
+    await add(page, "Itinerary.txt", original);
+    await sync(page);
+    await screenshot(page, "mixed-vault");
+    const copyOutside = async () => {
+      await action(page, "Itinerary.txt", "Make a copy");
+      await expect(button(page, "Copy here")).toBeEnabled();
+      await dialog(page).locator("select").selectOption({label:"My drive · Server-readable"});
+      await expect(dialog(page)).toContainText("host can read this copy");
+      await field(page, "Copy name").fill("Trip plan.txt");
+      await expect(button(page, "Create server-readable copy")).toBeEnabled();
+    };
+    await copyOutside();
+    await button(page, "Cancel").click();
+    await button(page, "My drive").first().click();
+    await expect(open(page, "Trip plan.txt")).toHaveCount(0);
+    await button(page, "Vault").click();
+    await copyOutside();
+    await screenshot(page, "mixed-copy");
+    await button(page, "Create server-readable copy").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await sync(page);
+    await expect(open(page, "Itinerary.txt")).toBeVisible();
+    await button(page, "My drive").first().click();
+    await expect(open(page, "Trip plan.txt")).toBeVisible();
+    const download = await bytes(page, () => action(page, "Trip plan.txt", "Download"));
+    expect(download.data.toString()).toBe(original);
+
+    const editor = page.getByRole("textbox", {name:"Document text"});
+    await button(page, "More upload options").click();
+    await choose(page, "Collaborative document");
+    await field(page, "Document name").fill("Journal");
+    await button(page, "Create document").click();
+    await editor.fill("First day");
+    await button(page, "Done").click();
+    await sync(page);
+    await action(page, "Journal", "Make a copy");
+    await dialog(page).locator("select").selectOption({label:"Vault · End-to-end encrypted"});
+    await expect(dialog(page)).not.toContainText("host can read this copy");
+    await button(page, "Copy here").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await sync(page);
+    await button(page, "Vault").click();
+    await open(page, "Copy of Journal").click();
+    await expect(editor).toHaveText("First day");
+    await editor.fill("Private entry");
+    await button(page, "Done").click();
+    await sync(page);
+    await page.reload();
+    await button(page, "My drive").first().click();
+    await open(page, "Journal").click();
+    await expect(editor).toHaveText("First day");
+    await button(page, "Done").click();
+    await button(page, "Vault").click();
+    await open(page, "Copy of Journal").click();
+    await expect(editor).toHaveText("Private entry");
+  } finally { await close(); }
 });

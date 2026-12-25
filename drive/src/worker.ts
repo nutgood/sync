@@ -507,7 +507,7 @@ function lane({request, preview, stream, libraryEdit}: Packet) {
 // Local outbox changes must reach other tabs even while the server is
 // unreachable. A later network acknowledgement may update the same row.
 const changes = new Set<RequestData["op"]>([
-  "createSpace","confirm","wait","saveOffice","publishPreview","mkdir","upload","relocate","star","trash","discardTrash","pin","restore","cancel","retry","accept",
+  "createSpace","confirm","wait","saveOffice","publishPreview","mkdir","upload","copyEntry","relocate","star","trash","discardTrash","pin","restore","cancel","retry","accept",
   "editDocument","createDocument","restoreDocument","tagDocument","complete","setRole",
   "removeLink","removeMember","grantService","runService","removeService","revokeService",
 ]);

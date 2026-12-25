@@ -22,7 +22,8 @@ export function materialize(entry: Entry, space: Id, spaces: Map<Id, Space>): It
   const mounted = entry.mount && spaces.get(entry.mount)?.root;
   if (mounted) {
     return { ...entry, space, kind: mounted.kind, size: mounted.size, media: mounted.media,
-      modified: mounted.modified, version: mounted.version, conflict: mounted.conflict, pin: mounted.pin };
+      modified: mounted.modified, version: mounted.version, documentRevision: mounted.documentRevision,
+      conflict: mounted.conflict, pin: mounted.pin };
   }
   return { ...entry, space };
 }

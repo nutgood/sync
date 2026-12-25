@@ -527,6 +527,15 @@ enum Command {
         version: Option<VersionId>,
         range: Option<(u64, u64)>,
     },
+    CopyEntry {
+        space: SpaceId,
+        node: NodeId,
+        revision: VersionId,
+        destination: SpaceId,
+        parent: NodeId,
+        name: String,
+        confidentiality: fsync_client::Confidentiality,
+    },
     Relocate {
         space: SpaceId,
         node: NodeId,
@@ -1115,6 +1124,37 @@ impl Drive {
             } => {
                 self.download(space, node, version, range, &transfer)
                     .await?
+            }
+            CopyEntry {
+                space,
+                node,
+                revision,
+                destination,
+                parent,
+                name,
+                confidentiality,
+            } => {
+                let source = self.node(space, node).await?;
+                let folder = self.node(destination, parent).await?;
+                let result = match source.kind().await?.0 {
+                    fsync_client::NodeKind::File => source
+                        .copy_file_to(revision, &folder, &name, confidentiality)
+                        .await?
+                        .id(),
+                    fsync_client::NodeKind::Document => source
+                        .document()
+                        .await?
+                        .copy_to(revision.0, &folder, &name, confidentiality)
+                        .await?
+                        .node()
+                        .id(),
+                    _ => {
+                        return Err(Error::InvalidArgument(
+                            "Select a file or document to copy.".into(),
+                        ));
+                    }
+                };
+                return Ok(json!(result));
             }
             Relocate {
                 space,

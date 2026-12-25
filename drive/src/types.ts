@@ -43,6 +43,7 @@ export interface Entry {
   media: string | null;
   conflict: boolean;
   version: Id | null;
+  documentRevision?: Id | null;
   starred: boolean;
   pin?: { direct: boolean; state: PinState };
 }
@@ -262,6 +263,7 @@ export type CallMap = {
   upload: [InSpace & { parent: Id; name: string; media?: string; modified?: number; replace?: [Id, Id] }, Id];
   read: [Target & { version?: Id; downloadSize?: number; range?: [number, number] }, Blob];
   readZip: [{items: (Target & {size:number})[]}, Blob[]];
+  copyEntry: [Target & {revision:Id; destination:Id; parent:Id; name:string; confidentiality:Confidentiality}, Id];
   relocate: [Target & { parent: Id; name: string }, void];
   star: [Target & { on: boolean }, void];
   pin: [Target & { on: boolean }, PinInfo | null];

@@ -5,7 +5,7 @@
   import { CircleCheck, CircleMinus, HardDriveDownload } from "@lucide/svelte";
   import { Bot, NotebookPen, PanelsTopLeft, SquareTerminal } from "@lucide/svelte";
   import {
-    ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Download, FilePenLine,
+    ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Copy, Download, FilePenLine,
     FilePlus2, FileText, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Info, LogOut, MailOpen,
     Menu as Burger, UserRoundPlus, MonitorSmartphone, RefreshCw, RotateCcw, Search, Share2, Star, StarOff, Trash2, Upload, X,
   } from "@lucide/svelte";
@@ -63,7 +63,7 @@
     | {kind:"folder" | "note" | "markdown" | "newDocument"; folder:Folder}
     | {kind:"join"; initial?:string}
     | {kind:"machines"; file?:Item}
-    | {kind:"preview" | "document" | "versions" | "share" | "rename" | "info"; file:Item}
+    | {kind:"preview" | "document" | "versions" | "share" | "rename" | "info" | "copy"; file:Item}
     | {kind:"trash" | "move"; files:Item[]}
     | {kind:"discard"; files:Item[]; all:boolean; other:boolean};
   type Popover = {at:MenuAnchor} & ({kind:"user" | "upload"} | {kind:"file"; file:Item});
@@ -406,6 +406,9 @@
     {#if !viewer && f.kind === "file"}
       <Option icon={History} action={() => show({kind:"versions",file:f})}>Version history</Option>
     {/if}
+    {#if !viewer && !f.conflict && (f.version || f.documentRevision) && (f.kind==="file" || f.kind==="document")}
+      <Option icon={Copy} disabled={!!job} action={() => show({kind:"copy",file:f})}>Make a copy</Option>
+    {/if}
     {#if canManage(f)}
       <hr/>
       <Option icon={FilePenLine} action={() => show({kind:"rename",file:f})}>Rename</Option>
@@ -683,7 +686,8 @@
     {:else if dialog?.kind === "note"}<Editor {...act} folder={dialog.folder} {home}/>
     {:else if dialog?.kind === "markdown"}<Editor {...act} folder={dialog.folder} {home} startName="Untitled.md"/>
     {:else if dialog?.kind === "rename"}<NameDialog {...act} folder={here} file={dialog.file}/>
-    {:else if dialog?.kind === "move"}<MoveDialog {...act} files={dialog.files} rootName={spaces.get(dialog.files[0].space)?.root?.name || "Shared folder"}/>
+    {:else if dialog?.kind === "move"}<MoveDialog {...act} files={dialog.files} {spaces} {home}/>
+    {:else if dialog?.kind === "copy"}<MoveDialog {...act} files={[dialog.file]} {spaces} {home} copy/>
     {:else if dialog?.kind === "trash"}<TrashDialog {...act} files={dialog.files}/>
     {:else if dialog?.kind === "discard"}<EmptyTrashDialog {...act} files={dialog.files} all={dialog.all} other={dialog.other}/>
     {:else if dialog?.kind === "info"}<Details file={dialog.file} {spaces} {close}/>
