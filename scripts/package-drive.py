@@ -5,31 +5,15 @@ import argparse
 import gzip
 import hashlib
 import io
-import json
 import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
 
-from third_party import ROOT, render_notices, run, rust_packages
+from third_party import ROOT, render_notices, run, rust_packages, web_packages
 
-WEB = ROOT / "drive"
 MACHINES = {"x86_64": 62, "aarch64": 183}
 BINARIES = ("drive", "fsync", "fsync-service")
-
-
-def web_packages():
-    packages = json.loads((WEB / "package-lock.json").read_text())["packages"]
-    for name, info in packages.items():
-        # PDF.js declares native optional canvas bindings for Node. No
-        # platform binary or Node canvas adapter ships in the web build.
-        if not name or info.get("dev") or name.startswith("node_modules/@napi-rs/canvas"):
-            continue
-        path = WEB / name
-        pkg = json.loads((path / "package.json").read_text())
-        if pkg["version"] != info["version"]:
-            raise ValueError(f"Run npm ci in drive to restore {name}")
-        yield (("npm ", pkg["name"], pkg["version"]), (pkg["license"], path))
 
 
 def inventory(arch, clients):

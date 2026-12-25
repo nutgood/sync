@@ -20,11 +20,31 @@ MIT = {
     "serde_columnar_derive 0.3.7": "Copyright (c) 2022 Leonzhao",
     "is-reference 3.0.3": "Author: Rich Harris",
     "locate-character 3.0.0": "Author: Rich Harris",
+    # Both framework crates point to the workspace license and omit it
+    # from their archives. Use its MIT option and the workspace author.
+    # https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+    "objc2-core-foundation 0.3.2": "Author: Mads Marquart",
+    "objc2-system-configuration 0.3.2": "Author: Mads Marquart",
 }
 
 
 def run(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+
+
+def web_packages():
+    web = ROOT / "drive"
+    packages = json.loads((web / "package-lock.json").read_text())["packages"]
+    for name, info in packages.items():
+        # PDF.js declares native optional canvas bindings for Node. No
+        # platform binary or Node canvas adapter ships in the web build.
+        if not name or info.get("dev") or name.startswith("node_modules/@napi-rs/canvas"):
+            continue
+        path = web / name
+        pkg = json.loads((path / "package.json").read_text())
+        if pkg["version"] != info["version"]:
+            raise ValueError(f"Run npm ci in drive to restore {name}")
+        yield (("npm ", pkg["name"], pkg["version"]), (pkg["license"], path))
 
 
 def rust_packages(package, target, *features):
