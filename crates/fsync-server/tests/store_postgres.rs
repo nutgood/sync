@@ -762,6 +762,7 @@ async fn position_updates_allow_distinct_devices_and_exclude_truncation() {
         const T: Table = Table::Position;
         let key = position::key(&[1; 16], &[2; 16]);
         let independent = position::key(&[1; 16], &[3; 16]);
+        let same_device = position::key(&[9; 16], &[2; 16]);
         let prefix = position::prefix1(&[1; 16]);
         let conflicts = |result| assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
         for batched in [false, true] {
@@ -772,7 +773,8 @@ async fn position_updates_allow_distinct_devices_and_exclude_truncation() {
                 tx.put(T, &key, b"first")?;
                 other.write(&mut |other| {
                     other.prefetch_for_update(&mut std::iter::once((T, independent.clone())))?;
-                    other.put(T, &independent, b"second")
+                    other.put(T, &independent, b"second")?;
+                    other.put(T, &same_device, b"independent")
                 })?;
                 conflicts(other.write(&mut |tx| tx.delete(T, &key)));
                 conflicts(other.write(&mut |tx| tx.get(T, &key).map(drop)));
@@ -815,8 +817,11 @@ async fn position_updates_allow_distinct_devices_and_exclude_truncation() {
             })
             .unwrap();
         }
-        db.write(&mut |tx| tx.delete_range(T, KeyRange::prefix(&prefix, &mut vec![])))
-            .unwrap();
+        db.write(&mut |tx| {
+            tx.delete(T, &same_device)?;
+            tx.delete_range(T, KeyRange::prefix(&prefix, &mut vec![]))
+        })
+        .unwrap();
     })
     .await
     .unwrap();

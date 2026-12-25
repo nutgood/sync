@@ -2207,8 +2207,9 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
   and `keyring_n < keyring_len` else `invalid_request` (+`space_id`). On failure: one
   `REJECT` and no subscription changes. Validate the full message before recording any
   positions (S-9.7.1). Open receivers before the final head read and recheck the session,
-  membership and head in each write of up to 256 positions. A transaction conflict
-  halves the page on retry. A successful full page doubles the next page up to 256.
+  membership and head in each write of up to 256 positions. A commit conflict
+  halves the page on retry. A lock wait keeps the original page. A successful
+  full page doubles the next page up to 256.
   If a later page fails, earlier positions are still valid observations. Discard all
   pending receivers. On success, reply `ACK {}` (SI-7, CL-2), install the subscriptions
   and send any

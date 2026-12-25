@@ -8,7 +8,8 @@
 //!   a change. This covers absent keys and zero counters too. Reverse
 //!   links use shared chunk intent and an exclusive space for point writes
 //!   with an exclusive chunk for reads. Device positions take shared space
-//!   intent and a device lock, with exclusive space access for scans.
+//!   intent and a lock on the full position, with exclusive space access
+//!   for scans.
 //! * Lock the entire predicate of a scan, even if it is empty or limited.
 //!   A range wholly inside one prefix has the same lock as every key it
 //!   can contain. Anything broader locks the logical table exclusively.
@@ -60,20 +61,24 @@ pub(super) fn ensure_guards(conn: &mut super::pool::Connection) -> Result<()> {
 const SLOTS: i32 = 1 << 20;
 
 // On composite indexes keep the many shared prefix intents separate from
-// the exclusive guards on the second component (a space or device).
+// the exclusive guards on the space or on the full position key.
 const SECONDARY_GUARD: i64 = 1 << 31;
 
 fn physical(key: i64) -> i32 {
     let table = (key >> 32) as u8;
     let hash = key as u32 ^ u32::from(table).wrapping_mul(0x9e3779b9);
-    let offset = if (table == Table::ChunkSpace.id() || table == Table::Position.id())
-        && key & SECONDARY_GUARD == 0
+    // A reconnect reads three metadata rows for every position. Keep
+    // those reads separate from writes to unrelated position keys.
+    let (offset, width) = if table == Table::Position.id() && key & SECONDARY_GUARD != 0 {
+        (3 * SLOTS / 4, SLOTS / 4)
+    } else if table == Table::Position.id()
+        || (table == Table::ChunkSpace.id() && key & SECONDARY_GUARD == 0)
     {
-        SLOTS / 2
+        (SLOTS / 2, SLOTS / 4)
     } else {
-        0
+        (0, SLOTS / 2)
     };
-    offset + (hash % (SLOTS / 2) as u32) as i32 + 1
+    offset + (hash % width as u32) as i32 + 1
 }
 
 /// Queue contending requests before checkout so a single owner cannot
@@ -148,6 +153,10 @@ fn key_lock(table: Table, key: &[u8]) -> i64 {
         }
         _ => key,
     };
+    hashed_guard(table, key)
+}
+
+fn hashed_guard(table: Table, key: &[u8]) -> i64 {
     let hash = blake3::hash(key);
     // A collision only adds contention. Zero is reserved for the table.
     let mut slot = u32::from_be_bytes(hash.as_bytes()[..4].try_into().unwrap());
@@ -268,16 +277,15 @@ impl Locks {
                 need(key_lock(table, &key[32..]) | SECONDARY_GUARD, true),
             ];
         }
-        // Positions are indexed by (space, device). Different devices may
-        // update a shared space concurrently. Point accesses to the same
-        // device meet at its guard. Any range scan takes exclusive access
-        // to the space prefix, including scans used by log truncation.
+        // Lock the full (space, device) position. A service account can
+        // update independent spaces while other devices update this one.
+        // A truncation scan excludes all position writes for its space.
         if let Access::Key(Table::Position, key, write) = access
             && key.len() == 32
         {
             return [
                 need(slot, false),
-                need(key_lock(table, &key[16..]) | SECONDARY_GUARD, write),
+                need(hashed_guard(table, key) | SECONDARY_GUARD, write),
             ];
         }
         [

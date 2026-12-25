@@ -334,8 +334,9 @@ struct PendingSub {
 const POSITION_PAGE: usize = 256;
 
 // Every head read during an optimistic write adds a possible conflict with
-// a concurrent append. After a known rollback, halve the prefix on each
-// retry. The normal retry budget lets a busy page narrow to one space.
+// a concurrent append. Halve the prefix after a commit conflict. An
+// earlier conflict acquiring locks retries the original page, since the
+// store can queue for those same locks before the next callback.
 fn position_prefix(len: usize, attempt: u32) -> usize {
     len.checked_shr(attempt).unwrap_or_default().max(1).min(len)
 }
@@ -933,11 +934,10 @@ impl Conn {
             let st = self.st.clone();
             let caller = self.caller();
             let group = part.to_vec();
-            let mut attempt = 0;
+            let mut commit_attempts = 0;
             let _turn = self.share.subscribe_turn().await;
             let starts = run_write(self.st.meta.clone(), move |tx| {
-                let group = &group[..position_prefix(group.len(), attempt)];
-                attempt += 1;
+                let group = &group[..position_prefix(group.len(), commit_attempts)];
                 let now = st.now_ms();
                 let starts = validate_positions(tx, &st, &caller, group, now)?;
                 let session = caller.ctx()?;
@@ -958,6 +958,7 @@ impl Conn {
                     )
                     .map_err(|e| ApiError::from(e).space_id(s.space_id.0))?;
                 }
+                commit_attempts += 1;
                 Ok::<_, ApiError>(starts)
             })
             .await?;

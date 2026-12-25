@@ -288,7 +288,10 @@ impl Transaction<'_> {
         // The write callback has not begun, so even a timeout before the
         // first lock is a conflict, not an ambiguous commit. Loss of the
         // admission epoch still interrupts the operation.
-        let result = driver.wait_with_timeout(budget, StoreError::Conflict, async {
+        // Allow time to receive a database cancellation and roll back a
+        // clean intent wait without discarding a usable pool connection.
+        let grace = Duration::from_millis(100);
+        let result = driver.wait_with_timeout(budget + grace, StoreError::Conflict, async {
             match acquire.await {
                 Err(e)
                     if matches!(
