@@ -6,7 +6,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Ignore the checkout's .env and any existing project or origin settings.
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_URL \
-    FSYNC_FDB_PREFIX SYNC_LIBRARY_CONFIG SYNC_LIBRARY_INDEX SYNC_LIBRARY_ROOT \
+    FSYNC_ALLOW_E2EE FSYNC_ALLOW_PLAINTEXT FSYNC_HOME_CONFIDENTIALITY FSYNC_PLAINTEXT_LOGIN \
+    SYNC_POOL_CONFIG_DIR SYNC_POOL_ROOT FSYNC_FDB_PREFIX SYNC_LIBRARY_CONFIG SYNC_LIBRARY_INDEX SYNC_LIBRARY_ROOT \
     SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
     FSYNC_S3_ENDPOINT FSYNC_PUBLIC_URL SYNC_PG_MAX_CONNECTIONS SYNC_PG_LOCKS_PER_TX \
     FSYNC_DATABASE_PARTITIONS SYNC_METRICS_TOKEN_FILE SYNC_PROMETHEUS_PORT
@@ -23,6 +24,8 @@ FSYNC_DATABASE_PARTITIONS=256
 DRIVE_PUBLIC_URL=https://drive.example.org
 FSYNC_PUBLIC_URL=https://sync.example.org
 SYNC_NFS_VOLUME=example-files
+SYNC_POOL_CONFIG_DIR=/etc/sync/storage
+SYNC_POOL_ROOT=/mnt/archive
 SYNC_LIBRARY_ROOT=/mnt/library
 SYNC_LIBRARY_INDEX=/var/lib/local-index
 SYNC_LIBRARY_CONFIG=/etc/sync/spaces.toml
@@ -51,6 +54,29 @@ check '.drive.environment.FSYNC_REQUIRE_NFS == "true" and
     any(.drive.volumes[]; .source == "objects" and .volume.nocopy) and
     (.["drive-web"].volumes | not)'
 check '(.drive.environment.FSYNC_FILESYSTEM_SPACES_FILE | not)'
+check '.drive.environment.FSYNC_ALLOW_E2EE == "true" and
+    .drive.environment.FSYNC_ALLOW_PLAINTEXT == "false" and
+    .drive.environment.FSYNC_HOME_CONFIDENTIALITY == "e2ee" and
+    .drive.environment.FSYNC_PLAINTEXT_LOGIN == "false" and
+    (.drive.environment.FSYNC_STORAGE_FILE | not)'
+FSYNC_ALLOW_PLAINTEXT=true FSYNC_HOME_CONFIDENTIALITY=plaintext FSYNC_PLAINTEXT_LOGIN=true \
+    render -f deploy/compose/split.yaml -f deploy/compose/pools.yaml -f deploy/compose/pool-files.yaml
+check '.drive.environment.FSYNC_STORAGE_FILE == "/run/credentials/pools/pools.toml" and
+    .drive.labels["org.nutgood.sync.named-pools"] == "true" and
+    .drive.environment.FSYNC_ALLOW_PLAINTEXT == "true" and
+    .drive.environment.FSYNC_HOME_CONFIDENTIALITY == "plaintext" and
+    .drive.environment.FSYNC_PLAINTEXT_LOGIN == "true" and
+    any(.drive.volumes[]; .target == "/pools/archive" and .source == "/mnt/archive") and
+    any(.drive.volumes[]; .target == "/run/credentials/pools" and .source == "/etc/sync/storage" and .read_only) and
+    all(.drive.volumes[]; .type != "bind" or (.bind.create_host_path | not)) and
+    (.["drive-web"].volumes | not) and
+    (.["drive-web"].environment.FSYNC_STORAGE_FILE | not) and
+    all(.init.volumes[]; .target != "/pools/archive" and .target != "/run/credentials/pools")'
+render -f deploy/compose/s3.yaml -f deploy/compose/foundationdb.yaml -f deploy/compose/pools.yaml
+check '.drive.environment.FSYNC_STORAGE_FILE == "/run/credentials/pools/pools.toml" and
+    .drive.environment.FSYNC_S3_BUCKET == "test-ciphertext" and
+    any(.drive.volumes[]; .target == "/run/credentials/pools" and .read_only) and
+    all(.drive.volumes[]; .target != "/pools/archive")'
 render -f deploy/compose/split.yaml -f deploy/compose/filesystem.yaml
 check '.drive.environment.FSYNC_FILESYSTEM_SPACES_FILE == "/run/sync/libraries/spaces.toml" and
     any(.drive.volumes[]; .type == "bind" and .target == "/libraries" and .source == "/mnt/library") and

@@ -162,6 +162,33 @@ Confirm the backup completed and all writers are stopped before changing images.
 
 To roll back, stop the new APIs and restore both pre-upgrade stores to fresh targets. Use the original images **and** configuration, including the original public URLs. For example, older Drive images accept `DRIVE_OFFICE=ask` and reject the current `auto` default. Verify a known download from a fresh browser before switching traffic. Writes made after the snapshot will be absent from the restored installation.
 
+### Choose how new spaces are stored
+
+The default is end-to-end encrypted. To also offer server-readable spaces,
+set `FSYNC_ALLOW_PLAINTEXT=true` in the API environment. Keep
+`FSYNC_HOME_CONFIDENTIALITY=e2ee` unless new homes should be readable by
+the operator. For a readable home and OIDC login without primary device
+approval, set `FSYNC_HOME_CONFIDENTIALITY=plaintext` and
+`FSYNC_PLAINTEXT_LOGIN=true`. Encrypted spaces still require approval or
+recovery. These defaults never convert existing data.
+
+For extra pools, create a private directory readable by UID 10001 containing
+only `pools.toml` and its credential files. Set `SYNC_POOL_CONFIG_DIR` to
+its absolute host path. The API sees it at `/run/credentials/pools`. Add
+`-f deploy/compose/pools.yaml` after any overlays that replace the volume
+list, including the S3 and FoundationDB overlays. For a filesystem
+pool also supply `SYNC_POOL_ROOT` and `-f deploy/compose/pool-files.yaml`.
+The example mounts one pre-existing directory at `/pools/archive`.
+
+```sh
+docker compose -f compose.yaml -f deploy/compose/split.yaml \
+  -f deploy/compose/pools.yaml -f deploy/compose/pool-files.yaml config --quiet
+```
+
+[Configure the pool paths and credentials](../../docs/space-storage.md#deployment-paths)
+and [back up all storage together](../../docs/space-storage.md#backing-up-and-restoring-named-pools).
+The single-volume backup helper refuses these extra stores.
+
 ### Attach an existing directory
 
 To let other applications read and write ordinary files on the same server, [configure a filesystem library](../../docs/filesystem.md#docker-compose) and add `-f deploy/compose/filesystem.yaml` to the existing Compose command. The API needs one writer, a dedicated directory for the export and its private sibling, and persistent local storage for the index. These files and retained versions are unencrypted. Include all three directories in the backup.

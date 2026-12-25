@@ -14,6 +14,13 @@ command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || fai
 # Match the same 32 bytes as the server. A marker from a different volume
 # can be well formed even when the wrong mount was supplied for maintenance.
 check_volume_pair() {
+    # A Helm values reset or a missing Compose overlay can hide a pool
+    # whose current or retired generations still live outside this volume.
+    # Check every registry version by key range, without reading credentials.
+    extra=$(db psql -XAtq -v ON_ERROR_STOP=1 -d sync -c \
+        "SELECT EXISTS (SELECT 1 FROM fsync_kv WHERE t = 66
+         AND k >= convert_to('storage/pool/','UTF8') AND k < convert_to('storage/pool0','UTF8'))")
+    [ "$extra" = f ] || fail "Metadata refers to named storage pools. Back up and restore all stores together. See docs/space-storage.md."
     expected=$(db psql -XAtq -v ON_ERROR_STOP=1 -d sync -c \
         "SELECT encode(sha256(v),'hex') FROM fsync_kv
          WHERE t = 66 AND k = convert_to('storage/volume','UTF8') AND octet_length(v) = 32")

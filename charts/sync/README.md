@@ -201,6 +201,33 @@ Policies that allow a local commit without a synchronous copy can lose acknowled
 
 File storage uses one API replica with a Recreate strategy. Keep the data PVC mounted even with an external database. Set the per-account `quota` and provision enough aggregate capacity. Quotas do not reserve space in the volume.
 
+### Space policy and named pools
+
+The default encrypted policy needs no extra volumes or configuration.
+`spaces.allowPlaintext` offers a new server-readable space type.
+`spaces.home` chooses the initial home type. With OIDC and readable spaces
+enabled, `spaces.plaintextLogin` lets a new device access a readable home
+without access to encrypted spaces. Review the [disclosure and enrollment
+rules](../../docs/space-storage.md#operator-defaults) before changing these values.
+
+Use the [pool example](../../deploy/helm/spaces.yaml) as an additional values
+file. Create a dedicated Secret in the release namespace with `pools.toml`
+and **only** the credential files that it references. The API mounts these
+keys read-only under `/run/credentials/pools`. List each credential key in
+`spaces.credentialKeys`. The chart projects `pools.toml` automatically.
+
+Every `spaces.mounts` entry requires an existing dedicated PVC. Match the
+[configured mount and directory](../../docs/space-storage.md#deployment-paths)
+and use a driver that preserves ownership and mode bits on existing files.
+For multiple replicas use a shared read-write volume or a qualified S3 pool.
+For just S3 pools leave `spaces.mounts` empty. Keep provider traffic
+reachable through any egress policies. Restart API pods after changing
+Secret contents and verify readiness on every replica before admitting writes.
+
+Maintenance mode leaves additional volumes and credentials unmounted.
+Follow the [paired recovery procedure](../../docs/space-storage.md#backing-up-and-restoring-named-pools)
+for deployments with extra stores.
+
 ### Upload limits
 
 The API pod stages uploads under `/data/sync/tmp`. Reserve room for `uploads.spoolSize` (default `2GiB`) plus other files on the data volume. `uploads.maxConcurrent`, `uploads.maxPerAccount` and `uploads.idleTimeoutSeconds` control admission and stalled transfers. See [upload limits](../../docs/upload-limits.md) for response codes and sizing.

@@ -22,6 +22,10 @@ helm lint --strict "$chart"
 render
 accept 'kind: Cluster'
 accept 'postgresql:19.0-system-trixie'
+accept 'sync-named-pools: "false"'
+accept 'sync-legacy-libraries: "false"'
+reject 'name: FSYNC_ALLOW_PLAINTEXT'
+reject 'name: FSYNC_STORAGE_FILE'
 accept 'postgresql://sync@team-sync-db-rw.files.svc:5432/sync?sslmode=require'
 accept 'failoverQuorum: true'
 accept 'dataDurability: "required"'
@@ -177,12 +181,55 @@ if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" |
 render -f "$libraries" --set maintenance=true
 reject 'FSYNC_FILESYSTEM_SPACES_FILE'
 reject 'library-files'
+accept 'sync-legacy-libraries: "true"'
 invalid --set filesystem.enabled=true
 invalid -f "$libraries" --set filesystem.indexClaim=sync-library-files
 invalid -f "$libraries" --set persistence.existingClaim=sync-library-files
 invalid -f "$libraries" --set filesystem.indexClaim=team-sync-data
 invalid -f "$libraries" --set filesystem.existingSecret=
 invalid -f "$libraries" -f deploy/helm/cluster.yaml
+spaces=deploy/helm/spaces.yaml
+render -f "$spaces" --set web.enabled=true --set image.repository=sync-api
+accept 'sync-named-pools: "true"'
+accept 'name: FSYNC_ALLOW_PLAINTEXT'
+accept 'name: FSYNC_ALLOW_E2EE'
+accept 'name: FSYNC_HOME_CONFIDENTIALITY'
+accept 'name: FSYNC_STORAGE_FILE'
+accept 'value: /run/credentials/pools/pools.toml'
+accept 'secretName: "sync-pools"'
+accept 'key: pools.toml'
+accept 'key: "pool-key-secret"'
+accept 'claimName: "sync-archive"'
+accept 'mountPath: /pools/archive'
+if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" |
+    grep -Eq 'FSYNC_(STORAGE|ALLOW|HOME_CONFIDENTIALITY|PLAINTEXT_LOGIN)|pool-settings|pool-data|pools.toml'; then
+    echo "Unexpected access to pools from the web application" >&2
+    exit 1
+fi
+render -f "$spaces" --set maintenance=true
+accept 'sync-named-pools: "true"'
+reject 'name: FSYNC_STORAGE_FILE'
+reject 'name: pool-data-archive'
+reject 'secretName: "sync-pools"'
+render -f deploy/helm/cluster.yaml --set spaces.existingSecret=hosted-pools
+accept 'secretName: "hosted-pools"'
+reject 'name: FSYNC_ALLOW_PLAINTEXT'
+render -f "$spaces" -f deploy/helm/homelab.yaml --set spaces.allowE2ee=false,spaces.home=plaintext,spaces.plaintextLogin=true
+accept 'value: "plaintext"'
+accept 'name: FSYNC_PLAINTEXT_LOGIN'
+invalid --set spaces.allowE2ee=false
+invalid --set spaces.home=plaintext
+invalid --set spaces.plaintextLogin=true
+invalid --set spaces.home=unknown
+invalid -f "$spaces" --set spaces.existingSecret=
+invalid -f "$spaces" --set 'spaces.credentialKeys[0]=pools.toml'
+invalid -f "$spaces" --set 'spaces.credentialKeys[0]=../key'
+invalid -f "$spaces" --set 'spaces.mounts[0].name=../files,spaces.mounts[0].claim=other'
+invalid -f "$spaces" --set 'spaces.mounts[0].name=archive,spaces.mounts[0].claim=team-sync-data'
+invalid -f "$spaces" --set 'spaces.mounts[0].name=a,spaces.mounts[0].claim=one,spaces.mounts[1].name=a,spaces.mounts[1].claim=two'
+invalid -f "$spaces" --set 'spaces.mounts[0].name=a,spaces.mounts[0].claim=one,spaces.mounts[1].name=b,spaces.mounts[1].claim=one'
+invalid -f "$spaces" -f "$libraries" --set filesystem.indexClaim=sync-archive
+invalid -f "$spaces" --set web.office.mode=local,web.office.existingClaim=sync-archive
 lab=deploy/helm/homelab.yaml
 render -f "$lab"
 accept 'image: "ghcr.io/nutgood/sync:main"'

@@ -19,6 +19,8 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     sync-database: {{ $v.database.mode | quote }}
+    sync-named-pools: {{ not (empty $v.spaces.existingSecret) | quote }}
+    sync-legacy-libraries: {{ $v.filesystem.enabled | quote }}
     {{- include "sync.labels" . | nindent 4 }}
     {{- include "sync.selectorLabels" . | nindent 4 }}
 spec:
@@ -143,6 +145,9 @@ spec:
             - --quota
             - {{ $v.quota | quote }}
           env:
+            {{- with (include "sync.spacesEnv" $v.spaces) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if $v.filesystem.enabled }}
             - name: FSYNC_FILESYSTEM_SPACES_FILE
               value: /run/credentials/libraries/spaces.toml
@@ -356,6 +361,15 @@ spec:
             {{- if and (not $v.web.enabled) $v.web.office.existingClaim }}
             {{- include "sync.officeMount" $v.web.office | nindent 12 }}
             {{- end }}
+            {{- if $v.spaces.existingSecret }}
+            - name: pool-settings
+              mountPath: /run/credentials/pools
+              readOnly: true
+            {{- range $v.spaces.mounts }}
+            - name: pool-data-{{ .name }}
+              mountPath: /pools/{{ .name }}
+            {{- end }}
+            {{- end }}
             {{- if $v.filesystem.enabled }}
             - name: library-config
               mountPath: /run/credentials/libraries
@@ -420,6 +434,24 @@ spec:
             claimName: {{ default (printf "%s-data" (include "sync.fullname" .)) $v.persistence.existingClaim | quote }}
           {{- end }}
         {{- if not $v.maintenance }}
+        {{- if $v.spaces.existingSecret }}
+        - name: pool-settings
+          secret:
+            secretName: {{ $v.spaces.existingSecret | quote }}
+            defaultMode: 0440
+            items:
+              - key: pools.toml
+                path: pools.toml
+              {{- range $v.spaces.credentialKeys }}
+              - key: {{ . | quote }}
+                path: {{ . | quote }}
+              {{- end }}
+        {{- range $v.spaces.mounts }}
+        - name: pool-data-{{ .name }}
+          persistentVolumeClaim:
+            claimName: {{ .claim | quote }}
+        {{- end }}
+        {{- end }}
         {{- if $v.filesystem.enabled }}
         {{- include "sync.secretVolume" (dict "name" "library-config" "secret" $v.filesystem.existingSecret "key" "spaces.toml" "file" "spaces.toml") | nindent 8 }}
         - name: library-index

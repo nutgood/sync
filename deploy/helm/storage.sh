@@ -32,6 +32,8 @@ objects() {
 
 if [ "$1" = restore ]; then verify_pair "$archive"; fi
 kube rollout status "deployment/$deployment" --timeout=180s
+layout=$(kube get "deployment/$deployment" -o 'jsonpath={.metadata.labels.sync-named-pools}/{.metadata.labels.sync-legacy-libraries}')
+[ "$layout" = "false/false" ] || fail "One file volume cannot capture additional storage. Check the chart version and pair all pools, native roots and legacy indexes. See docs/space-storage.md."
 state=$(kube get "deployment/$deployment" -o 'jsonpath={.metadata.labels.sync-database}/{.spec.template.spec.containers[*].name}/{.status.readyReplicas}')
 [ "$state" = "cnpg/maintenance/1" ] || fail "Use the CloudNativePG chart with maintenance=true."
 cluster=cluster.postgresql.cnpg.io/$deployment-db

@@ -1,0 +1,13 @@
+# Example for a NEW installation. Review the policy before enabling.
+# Supply a Secret with pools.toml and two dedicated S3 credential keys.
+# The separate archive PVC is mounted at /pools/archive in API pods only.
+spaces:
+  allowE2ee: true
+  allowPlaintext: true
+  home: e2ee
+  plaintextLogin: false
+  existingSecret: sync-pools
+  credentialKeys: [pool-key-id, pool-key-secret]
+  mounts:
+    - name: archive
+      claim: sync-archive

@@ -188,7 +188,21 @@ persistence:
   annotations: {}
   retain: true
 
-# Optional unencrypted libraries on an API with a single writer.
+# Creation defaults never change an existing space. Plaintext makes names,
+# content and history readable by the operator. See docs/space-storage.md.
+spaces:
+  allowE2ee: true
+  allowPlaintext: false
+  home: e2ee
+  plaintextLogin: false
+  # Optional, dedicated Secret with pools.toml and the keys listed below.
+  existingSecret: ""
+  credentialKeys: []
+  # One dedicated existing PVC per mount at /pools/<name>. The TOML chooses
+  # the pool, media type, layout and actual directory under that mount.
+  mounts: []
+
+# Legacy unencrypted libraries on an API with a single writer.
 # Supply a Secret containing spaces.toml and two distinct existing claims.
 # Use a NAS driver which leaves existing file permissions intact.
 filesystem:

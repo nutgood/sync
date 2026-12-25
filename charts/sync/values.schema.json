@@ -39,7 +39,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "cluster", "s3", "uploads", "admin", "oidc", "database", "persistence", "service", "metrics", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
+  "required": ["image", "publicUrl", "web", "browserApps", "trustProxy", "maintenance", "quota", "cluster", "s3", "uploads", "admin", "oidc", "database", "persistence", "spaces", "service", "metrics", "ingress", "httpRoute", "networkPolicy", "terminationGracePeriodSeconds"],
   "properties": {
     "global": { "type": "object" },
     "image": {
@@ -331,6 +331,33 @@
         },
         "annotations": { "$ref": "#/definitions/stringMap" },
         "retain": { "type": "boolean" }
+      }
+    },
+    "spaces": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowE2ee", "allowPlaintext", "home", "plaintextLogin", "existingSecret", "credentialKeys", "mounts"],
+      "properties": {
+        "allowE2ee": { "type": "boolean" },
+        "allowPlaintext": { "type": "boolean" },
+        "home": { "type": "string", "enum": ["e2ee", "plaintext"] },
+        "plaintextLogin": { "type": "boolean" },
+        "existingSecret": { "$ref": "#/definitions/name" },
+        "credentialKeys": {
+          "type": "array", "uniqueItems": true, "maxItems": 256,
+          "items": { "type": "string", "maxLength": 253, "pattern": "^[a-zA-Z0-9_][-._a-zA-Z0-9]*$" }
+        },
+        "mounts": {
+          "type": "array", "maxItems": 64,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["name", "claim"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?$", "maxLength": 48 },
+              "claim": { "allOf": [{"$ref": "#/definitions/name"}, {"minLength": 1}] }
+            }
+          }
+        }
       }
     },
     "filesystem": {

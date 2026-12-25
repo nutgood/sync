@@ -1,0 +1,15 @@
+# Add after any overlay that replaces Drive's volume list. Supply only
+# pools.toml and its referenced credentials in this dedicated directory.
+services:
+  drive:
+    labels:
+      org.nutgood.sync.named-pools: "true"
+    environment:
+      FSYNC_STORAGE_FILE: /run/credentials/pools/pools.toml
+    volumes:
+      - type: bind
+        source: ${SYNC_POOL_CONFIG_DIR:?Set SYNC_POOL_CONFIG_DIR to the private directory containing pools.toml}
+        target: /run/credentials/pools
+        read_only: true
+        bind:
+          create_host_path: false

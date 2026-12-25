@@ -2,6 +2,8 @@
 # and local catalog. Never bind the entire NAS or a checkout containing keys.
 services:
   drive:
+    labels:
+      org.nutgood.sync.legacy-libraries: "true"
     environment:
       FSYNC_FILESYSTEM_SPACES_FILE: /run/sync/libraries/spaces.toml
     volumes:

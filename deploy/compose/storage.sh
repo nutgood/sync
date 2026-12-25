@@ -44,10 +44,18 @@ no_files() {
     fail "This project uses S3. Back up or restore the metadata database and bucket together. See docs/object-storage.md."
 }
 [ -z "${FSYNC_S3_BUCKET:-}" ] || no_files
+external_storage() {
+    fail "One file volume cannot capture named pools or legacy libraries. Pair the database, all pools, native roots and indexes. See docs/space-storage.md."
+}
+[ -z "${SYNC_POOL_CONFIG_DIR:-}${SYNC_POOL_ROOT:-}${FSYNC_STORAGE_FILE:-}${SYNC_LIBRARY_CONFIG:-}${FSYNC_FILESYSTEM_SPACES_FILE:-}" ] || external_storage
 containers=$(stack ps --all --quiet drive)
 for id in $containers; do
     storage=$(docker inspect -f '{{index .Config.Labels "org.nutgood.sync.storage"}}' "$id")
     [ "$storage" != s3 ] || no_files
+    # Also detect previous releases and operator overlays without the label.
+    # Only emit the matching names. Never print the container environment.
+    extra=$(docker inspect -f '{{if or (eq (index .Config.Labels "org.nutgood.sync.named-pools") "true") (eq (index .Config.Labels "org.nutgood.sync.legacy-libraries") "true")}}external{{end}}{{range .Config.Env}}{{if or (eq (index (split . "=") 0) "FSYNC_STORAGE_FILE") (eq (index (split . "=") 0) "FSYNC_FILESYSTEM_SPACES_FILE")}}external{{end}}{{end}}' "$id")
+    [ -z "$extra" ] || external_storage
 done
 running=$(stack ps --status running -q drive)
 

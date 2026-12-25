@@ -103,6 +103,31 @@ Provider credentials and physical paths stay on the API host. Readiness
 checks include all configured pools. Test the exact mount or object-store
 implementation with disposable data before entrusting it with real data.
 
+### Deployment paths
+
+The [Compose overlays](../deploy/compose/README.md#choose-how-new-spaces-are-stored)
+and [Helm values](../charts/sync/README.md#space-policy-and-named-pools)
+use the same paths. For the example above, set these three fields in
+`pools.toml`.
+
+| TOML section | Field | Path inside the API |
+| --- | --- | --- |
+| `pools.cloud.config` | `access_key_id_file` | `/run/credentials/pools/pool-key-id` |
+| `pools.cloud.config` | `secret_access_key_file` | `/run/credentials/pools/pool-key-secret` |
+| `pools.nas` | `root` | `/pools/archive/managed` |
+
+For the filesystem example mount a dedicated share at `/pools/archive`
+and pre-create an empty private `managed` subdirectory writable by UID
+10001. Match `mount` to the actual filesystem. The directory must be
+present when the API starts. Keep imported folders separate from private
+objects and never expose credential files to other applications. With more
+than one API, use a shared mount and the same configuration everywhere.
+Check the rendered API volume list when combining overlays.
+
+For named storage only, no readable policy is required. Declare encrypted
+placements and omit the plaintext default. For readable spaces using only
+the original store, no pool configuration is required.
+
 ## Native files
 
 Set `layout = "native"` on a named pool assignment, or choose **Native**
@@ -283,7 +308,11 @@ first add an empty pool without assigning any defaults.
 ## Backing up and restoring named pools
 
 Back up the deployment as one recovery point. The single-volume Compose
-and Helm helpers do not include additional pools, buckets or import roots.
+and Helm helpers check the deployment for named pools or legacy libraries
+and refuse an incomplete backup. They also check the PostgreSQL registry
+for extra pools, even when the deployment settings were lost. Keep an
+inventory of every external path. A missing configuration cannot identify
+an unregistered legacy directory.
 
 1. Pause client writes, storage moves and external writers. Wait until each
    native space shows a completed publication at its current revision. Stop

@@ -1,0 +1,12 @@
+# Optional extra mount alongside pools.yaml. Use a dedicated NAS or local
+# volume for storage, separate from the configuration and the data volume.
+services:
+  drive:
+    labels:
+      org.nutgood.sync.named-pools: "true"
+    volumes:
+      - type: bind
+        source: ${SYNC_POOL_ROOT:?Set SYNC_POOL_ROOT to the existing dedicated pool directory}
+        target: /pools/archive
+        bind:
+          create_host_path: false
