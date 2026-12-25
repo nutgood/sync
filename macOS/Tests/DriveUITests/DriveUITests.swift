@@ -2,7 +2,6 @@ import AppKit
 import DriveKit
 @testable import DriveUI
 import SwiftUI
-import ScreenCaptureKit
 import XCTest
 
 @MainActor
@@ -63,19 +62,40 @@ final class DriveUITests: XCTestCase {
         XCTAssertFalse(model.canImport)
     }
 
-    func testNativeViews() async throws {
+    func testDriveWindow() async throws {
+        _ = NSApplication.shared
+        try await render(MainWindow().environmentObject(try example()), name: "browser", width: 1020, height: 648)
+    }
+
+    func testDriveWindowDark() async throws {
+        _ = NSApplication.shared
+        try await render(MainWindow().environmentObject(try example()),
+                         name: "dark", width: 1020, height: 648, appearance: .darkAqua)
+    }
+
+    func testMenu() async throws {
+        _ = NSApplication.shared
+        try await render(DriveMenu().environmentObject(try example()), name: "menu", width: 356, height: 469)
+    }
+
+    func testConnectionForm() async throws {
+        _ = NSApplication.shared
+        try await render(MainWindow().environmentObject(try example(phase: "server")), name: "setup", width: 858, height: 556)
+    }
+
+    func testOfflineSelection() async throws {
         _ = NSApplication.shared
         let connected = try example()
-        try await render(MainWindow().environmentObject(connected), name: "browser", width: 1020, height: 648)
-        try await render(DriveMenu().environmentObject(connected), name: "menu", width: 356, height: 469)
-        try await render(MainWindow().environmentObject(try example(phase: "server")), name: "setup", width: 858, height: 556)
         try await render(ChooseFiles(initial: connected.status!.selection!) { _ in true }
             .environmentObject(connected), name: "folders", width: 505, height: 544)
+    }
+
+    func testMoveFolderPicker() async throws {
+        _ = NSApplication.shared
+        let connected = try example()
         let brief = try XCTUnwrap(connected.library.byID["7"])
         try await render(Organize(item: brief, action: .move, revision: connected.library.workerRevision)
             .environmentObject(connected), name: "move", width: 490, height: 430)
-        try await render(MainWindow().environmentObject(connected),
-                         name: "dark", width: 1020, height: 648, appearance: .darkAqua)
     }
 
     func render<Content: View>(_ content: Content, name: String, width: CGFloat, height: CGFloat,
@@ -92,9 +112,6 @@ final class DriveUITests: XCTestCase {
         window.contentView = host
         defer { window.close() }
         window.setContentSize(frame.size)
-        let realWindow = ProcessInfo.processInfo.environment["DRIVE_CAPTURE_WINDOW"] == "1"
-            && CGPreflightScreenCaptureAccess()
-        if realWindow { window.orderBack(nil) }
         window.layoutIfNeeded()
         window.displayIfNeeded()
         try await Task.sleep(for: .milliseconds(400))
@@ -103,32 +120,10 @@ final class DriveUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(host.bounds.width, width - 2)
         guard let folder = ProcessInfo.processInfo.environment["DRIVE_SNAPSHOT_DIR"] else { return }
         let destination = URL(fileURLWithPath: folder).appendingPathComponent(name + ".png")
-        if realWindow, let image = try? await capture(window) {
-            try image.write(to: destination)
-            return
-        }
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         XCTAssertGreaterThan(data.count, 2000)
         try data.write(to: destination)
-    }
-
-    // A view cache cannot reproduce window-server effects like the selected
-    // row in the sidebar. Only ever request the test's own window by ID.
-    private func capture(_ window: NSWindow) async throws -> Data? {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-        guard let own = content.windows.first(where: {
-            $0.windowID == CGWindowID(window.windowNumber) &&
-                $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
-        }) else { return nil }
-        let configuration = SCStreamConfiguration()
-        configuration.width = Int(window.frame.width * 2)
-        configuration.height = Int(window.frame.height * 2)
-        configuration.showsCursor = false
-        configuration.ignoreShadowsSingleWindow = true
-        let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: own),
-                                                              configuration: configuration)
-        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     }
 }

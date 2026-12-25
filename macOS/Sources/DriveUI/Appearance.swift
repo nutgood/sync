@@ -105,7 +105,10 @@ struct AccountBadge: View {
                 .frame(width: 32, height: 32).background(Color.accentColor.gradient, in: Circle())
             VStack(alignment: .leading, spacing: 2) {
                 Text(status.name ?? "Drive").fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                if let host = status.host { Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                if let host = status.host {
+                    Text(host).font(.caption).foregroundStyle(Color(nsColor: .secondaryLabelColor)).lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -124,7 +127,7 @@ struct Capacity: View {
                     Text("\(Format.bytes(used)) of \(Format.bytes(quota)) used")
                 } else { Text("\(Format.bytes(used)) stored in Drive") }
             }
-            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            .font(.caption).foregroundStyle(Color(nsColor: .secondaryLabelColor)).monospacedDigit()
         }
     }
 }
@@ -146,8 +149,8 @@ struct StatusLabel: View {
     let status: Status
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: status.symbol).foregroundStyle(status.color)
-            Text(status.headline).fontWeight(.medium).lineLimit(1)
+            Image(systemName: status.symbol).symbolRenderingMode(.monochrome).foregroundStyle(status.color)
+            Text(status.headline).fontWeight(.medium).lineLimit(1).foregroundStyle(Color(nsColor: .labelColor))
         }
         .accessibilityElement(children: .combine)
     }

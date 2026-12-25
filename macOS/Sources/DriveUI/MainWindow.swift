@@ -12,8 +12,12 @@ private struct Sidebar: View {
                 Image(systemName: tab.icon).symbolRenderingMode(.monochrome).frame(width: 18)
                     .foregroundStyle(current ? Color.accentColor : Color(nsColor: .labelColor).opacity(0.72))
                 Text(tab.rawValue).fontWeight(current ? .semibold : .regular)
+                    .foregroundStyle(Color(nsColor: .labelColor))
                 Spacer(minLength: 0)
-                if count > 0 { Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                if count > 0 {
+                    Text(count.formatted()).font(.caption.monospacedDigit())
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                }
             }
             .padding(.horizontal, 9).frame(height: 30).contentShape(Rectangle())
             .background(current ? Color.accentColor.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
@@ -29,16 +33,22 @@ private struct Sidebar: View {
                 link(.favorites)
                 link(.offline)
             }
-            Section("Sync") {
+            Section {
                 link(.activity, count: status.pending)
                 if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
                     link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
                 }
                 link(.trash)
+            } header: {
+                Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
             }
             Section {
-                Button { model.showFolder() } label: { Label("Open in Finder", systemImage: "folder") }
-                Button { model.openWeb() } label: { Label("Drive on the web", systemImage: "safari") }
+                Button { model.showFolder() } label: {
+                    Label("Open in Finder", systemImage: "folder").foregroundStyle(Color(nsColor: .labelColor))
+                }
+                Button { model.openWeb() } label: {
+                    Label("Drive on the web", systemImage: "safari").foregroundStyle(Color(nsColor: .labelColor))
+                }
             }
             .buttonStyle(.plain)
         }
@@ -51,13 +61,13 @@ private struct Sidebar: View {
                         StatusLabel(status: status).font(.callout)
                         if let t = status.progress {
                             ProgressView(value: t.fraction).controlSize(.small)
-                            Text((t.path as NSString).lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                            Text((t.path as NSString).lastPathComponent).font(.caption).foregroundStyle(Color(nsColor: .secondaryLabelColor))
                                 .lineLimit(1).truncationMode(.middle)
                         }
                     }
                 }.buttonStyle(.plain)
                 Capacity(status: status)
-                Divider()
+                Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
                 Button { model.panel = .account } label: { AccountBadge(status: status) }
                     .buttonStyle(.plain).help("Account and settings")
             }.padding(16)
