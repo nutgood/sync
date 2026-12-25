@@ -4,15 +4,23 @@ import UniformTypeIdentifiers
 struct DriveBrowser: View {
     @Environment(DriveStore.self) private var drive
     @Environment(\.horizontalSizeClass) private var width
-    #if DRIVE_TEST && targetEnvironment(simulator)
     @Environment(\.dynamicTypeSize) private var textSize
-    #endif
+
+    private var currentTextSize: DynamicTypeSize {
+        #if DRIVE_TEST && targetEnvironment(simulator)
+        if drive.simulateExtraLargeText { return .accessibility3 }
+        if drive.simulateLargeText { return .accessibility1 }
+        #endif
+        return textSize
+    }
 
     private var regular: Bool {
         #if DRIVE_TEST && targetEnvironment(simulator)
         if drive.simulateCompact { return false }
         #endif
-        return width == .regular
+        // Give labels and file names the full width before sidebar items
+        // begin wrapping mid-word. Both layouts share the same folder paths.
+        return width == .regular && currentTextSize < .accessibility2
     }
 
     var body: some View {
@@ -32,8 +40,7 @@ struct DriveBrowser: View {
             }
         }
         #if DRIVE_TEST && targetEnvironment(simulator)
-        .environment(\.dynamicTypeSize, store.simulateExtraLargeText
-                     ? .accessibility3 : (store.simulateLargeText ? .accessibility1 : textSize))
+        .environment(\.dynamicTypeSize, currentTextSize)
         #endif
         .sheet(item: $store.presentation) { request in
             FileSheet(panel: request.panel, parent: request.parent)
@@ -306,6 +313,7 @@ struct FileList: View {
             .disabled(!item.available)
             Menu { operations(item) } label: {
                 Image(systemName: "ellipsis").font(.headline)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }.accessibilityLabel("More actions for \(item.name)")
         }
