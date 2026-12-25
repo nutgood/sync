@@ -325,7 +325,24 @@ pub(crate) async fn request_enrollment(
     want: KeyChoice,
 ) -> Result<PendingEnrollment, Error> {
     let _g = inner.account_lock.lock().await;
-    if inner
+    let upgrade = inner.plaintext_only();
+    if upgrade {
+        if want != KeyChoice::Primary || inner.master_pending.borrow().is_some() {
+            return Err(Error::InvalidArgument(
+                "Complete the recovery setup on this device first.".into(),
+            ));
+        }
+        if inner
+            .enrollment
+            .borrow()
+            .as_ref()
+            .is_some_and(|e| e.expires_ms > inner.now_ms())
+        {
+            return Err(Error::InvalidArgument(
+                "A request for approval is already pending.".into(),
+            ));
+        }
+    } else if inner
         .identity_rec
         .borrow()
         .as_ref()
@@ -372,19 +389,30 @@ pub(crate) async fn request_enrollment(
         expires_ms: r.expires_at.0 * 1000,
         enrollment_id: r.enrollment_id.clone(),
     };
-    let rec = IdentityRecord {
-        email: None,
-        state: IdentityState::PendingEnrollment,
-        device_id,
-        account_id: r.account_id.unwrap_or_default(),
-    };
     let mut b = WriteBatch::default();
-    put_device(&mut b, &device);
-    put_identity(&mut b, &rec);
+    let rec = if upgrade {
+        let id = inner.ready_identity()?;
+        if id.device_id() != device_id || r.account_id != Some(id.account_id()) {
+            return Err(Error::Protocol("account changed during approval".into()));
+        }
+        None
+    } else {
+        let rec = IdentityRecord {
+            email: None,
+            state: IdentityState::PendingEnrollment,
+            device_id,
+            account_id: r.account_id.unwrap_or_default(),
+        };
+        put_device(&mut b, &device);
+        put_identity(&mut b, &rec);
+        Some(rec)
+    };
     put_rec(&mut b, table::META, meta_key::ENROLLMENT, &en);
     inner.db.commit(b).await?;
     *inner.enrollment.borrow_mut() = Some(en);
-    install_identity(inner, rec, device, BTreeMap::new());
+    if let Some(rec) = rec {
+        install_identity(inner, rec, device, BTreeMap::new());
+    }
     Ok(PendingEnrollment {
         enrollment_id: r.enrollment_id,
         code: r.code,
@@ -451,6 +479,33 @@ pub(crate) async fn await_enrollment(inner: &Inner) -> Result<EnrollmentOutcome,
         .borrow()
         .clone()
         .ok_or(Error::NoAccount)?;
+    if inner.plaintext_only() {
+        // An approval response alone is insufficient. Require the existing
+        // device's new grant on the signed, pinned chain, then unwrap it.
+        if rec.account_id != account_id || !chain.is_primary_holder(&device_id) {
+            return Err(Error::Protocol("missing approved primary grant".into()));
+        }
+        refresh_holdings(inner, &id, &chain).await?;
+        let primary = chain.primary_key_id();
+        let generation = chain
+            .current_generation(&primary)
+            .ok_or(Error::KeyUnavailable)?
+            .generation;
+        if id.akey(&primary, generation).is_none() {
+            return Err(Error::KeyUnavailable);
+        }
+        rec.state = IdentityState::Ready;
+        let mut b = WriteBatch::default();
+        put_identity(&mut b, &rec);
+        b.delete(table::META, meta_key::ENROLLMENT);
+        inner.db.commit(b).await?;
+        *inner.enrollment.borrow_mut() = None;
+        *inner.identity_rec.borrow_mut() = Some(rec);
+        inner.wake(Wake::Refresh);
+        return Ok(EnrollmentOutcome::Approved {
+            key: KeyChoice::Primary,
+        });
+    }
     rec.account_id = account_id;
     rec.state = IdentityState::Ready;
     let device = DeviceKeys::from_seeds(id.creds.keys.kem.seed(), id.creds.keys.sig.seed());
@@ -492,8 +547,15 @@ fn is_pending(inner: &Inner, id: &str) -> bool {
 /// explicitly decline the remote request, which also expires on its own.
 pub(crate) async fn cancel_enrollment(inner: &Inner) -> Result<(), Error> {
     let _g = inner.account_lock.lock().await;
-    if inner.enrollment.borrow().is_none() {
-        return Err(Error::InvalidArgument("no enrollment pending".into()));
+    let en = inner
+        .enrollment
+        .borrow()
+        .clone()
+        .ok_or_else(|| Error::InvalidArgument("no enrollment pending".into()))?;
+    if inner.plaintext_only() {
+        // Unlike an initial enrollment this device already has a session
+        // and can decline its own pending request on the server.
+        inner.api.enrollment_delete(&en.enrollment_id).await?;
     }
     clear_enrollment(inner).await
 }
@@ -501,6 +563,11 @@ pub(crate) async fn cancel_enrollment(inner: &Inner) -> Result<(), Error> {
 async fn clear_enrollment(inner: &Inner) -> Result<(), Error> {
     let mut b = WriteBatch::default();
     b.delete(table::META, meta_key::ENROLLMENT);
+    if inner.plaintext_only() {
+        inner.db.commit(b).await?;
+        *inner.enrollment.borrow_mut() = None;
+        return Ok(());
+    }
     b.delete(table::META, meta_key::IDENTITY);
     b.delete(table::SECRETS, secret_key::DEVICE);
     inner.db.commit(b).await?;
@@ -589,6 +656,9 @@ pub(crate) async fn approve(
 ) -> Result<(), Error> {
     let _g = inner.account_lock.lock().await;
     let id = inner.ready_identity()?;
+    if inner.plaintext_only() {
+        return Err(Error::KeyUnavailable);
+    }
     let req = inner
         .api
         .enrollments_list()
@@ -650,6 +720,34 @@ pub(crate) async fn approve(
         Auth::Session,
         &EntrySigner::Device(id.device_id(), &id.creds.keys.sig),
         |c| {
+            if c.device_current(&new_id) {
+                if key != KeyChoice::Primary
+                    || req.requested_key != KeyChoice::Primary
+                    || c.plaintext_issuer(&new_id)
+                    || !c
+                        .keys()
+                        .any(|k| k.plaintext_only() && c.holds_key(&new_id, &k.key_id))
+                    || !c.is_primary_holder(&id.device_id())
+                    || c.is_primary_holder(&new_id)
+                {
+                    return Err(Error::InvalidArgument(
+                        "This device is already enrolled.".into(),
+                    ));
+                }
+                let pk = c.primary_key_id();
+                let generation = c
+                    .current_generation(&pk)
+                    .ok_or(Error::KeyUnavailable)?
+                    .generation;
+                let kp = id.akey(&pk, generation).ok_or(Error::KeyUnavailable)?;
+                return super::build::grant_key_body(
+                    c,
+                    &pk,
+                    kp.seed().expose_secret(),
+                    &new_id,
+                    &dkem,
+                );
+            }
             let grants = match key {
                 KeyChoice::Own => Vec::new(),
                 KeyChoice::Primary => {

@@ -370,6 +370,7 @@ fn plaintext_home_sign_in_cannot_unlock_a_vault() {
         let person = env.person("subscriber@example.org");
         let primary = env.device(&person, "first", DeviceOpts::http_only()).await;
         assert_eq!(primary.sync.space_policy().unwrap().home, Plaintext);
+        assert!(primary.sync.offer_plaintext_sign_in().await.unwrap());
         let account = primary.sync.sign_in_plaintext().await.expect("sign in");
         assert!(primary.sync.plaintext_only());
         assert!(matches!(
@@ -627,6 +628,7 @@ fn enabling_plaintext_cannot_replace_an_older_encrypted_home() {
         put(&old, FILE, b"before upgrade").await;
         primary.flush().await;
         let fresh = env.device(&p, "fresh", DeviceOpts::http_only()).await;
+        assert!(!fresh.sync.offer_plaintext_sign_in().await.unwrap());
         fresh.sync.sign_in_plaintext().await.unwrap();
         assert!(
             fresh
@@ -663,5 +665,88 @@ fn enabling_plaintext_cannot_replace_an_older_encrypted_home() {
                 .space_id,
             old.id()
         );
+    });
+}
+
+#[test]
+fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
+    use fsync_client::EnrollmentOutcome;
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("approval@example.org");
+        let a = env.account(&p, "primary", DeviceOpts::http_only()).await;
+        let home = a.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
+        let vault = a
+            .sync
+            .create_space_with_confidentiality("Vault", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        put(&vault, FILE, b"private").await;
+        a.flush().await;
+        let b = env.device(&p, "tablet", DeviceOpts::http_only()).await;
+        b.sync.sign_in_plaintext().await.unwrap();
+        let device = b.sync.account_status();
+        let readable = b.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
+        assert_eq!(readable.id(), home.id());
+        let request = b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        put(&readable, FILE, b"while waiting").await;
+        a.sync
+            .devices()
+            .decline(&request.enrollment_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.sync.await_enrollment().await.unwrap(),
+            EnrollmentOutcome::Declined
+        );
+        assert_eq!(device, b.sync.account_status());
+        assert!(b.sync.plaintext_only());
+        assert!(b.sync.space_by_id(vault.id()).await.is_err());
+        assert_eq!(
+            readable
+                .node(FILE)
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            b"while waiting"
+        );
+        b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        b.sync.cancel_enrollment().await.unwrap();
+        assert_eq!(device, b.sync.account_status());
+        assert!(b.sync.pending_upgrade().is_none());
+        let request = b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        drop(readable);
+        let b = b.restart(&env).await;
+        assert!(b.sync.plaintext_only());
+        assert_eq!(
+            b.sync.pending_upgrade().unwrap().enrollment_id,
+            request.enrollment_id
+        );
+        a.sync
+            .devices()
+            .approve(&request.enrollment_id, KeyChoice::Primary)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.sync.await_enrollment().await.unwrap(),
+            EnrollmentOutcome::Approved {
+                key: KeyChoice::Primary
+            }
+        );
+        assert_eq!(device, b.sync.account_status());
+        assert!(!b.sync.plaintext_only());
+        b.flush().await;
+        let opened = b.sync.space_by_id(vault.id()).await.unwrap();
+        eventually(&[&b], "newly approved vault", || async {
+            (opened.node(FILE).await.ok()??.read_all().await.ok()? == b"private").then_some(())
+        })
+        .await;
+        eventually(&[&a], "readable work preserved", || async {
+            (home.node(FILE).await.ok()??.read_all().await.ok()? == b"while waiting").then_some(())
+        })
+        .await;
     });
 }

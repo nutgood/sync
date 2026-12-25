@@ -585,6 +585,18 @@ impl Api {
 
     // ------------------------------------------------------------------ spaces
 
+    pub(crate) async fn sign_in_options(
+        &self,
+        namespace: &str,
+    ) -> Result<fsync_proto::api::SignInOptions, Error> {
+        let token = self.id_token(false).await?;
+        self.json_resp(
+            Req::new(Method::Get, format!("/v1/me/sign-in/{namespace}"))
+                .auth(Auth::IdTokenHeader(token)),
+        )
+        .await
+    }
+
     pub(crate) async fn home_settings(
         &self,
         namespace: &str,

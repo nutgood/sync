@@ -8,6 +8,36 @@ use crate::{
 use fsync_proto::ids::SpaceId;
 
 impl Sync {
+    /// Look up the current identity's sign-in options without creating an account or device.
+    /// A legacy server returns `None` and uses the ordinary encrypted enrollment flow.
+    pub async fn sign_in_options(&self) -> Result<Option<crate::SignInOptions>, Error> {
+        if self.inner.api.instance()?.spaces.is_none() {
+            return Ok(None);
+        }
+        let options = self
+            .inner
+            .api
+            .sign_in_options(&self.inner.config.namespace)
+            .await?;
+        if !options.policy.valid() || (!options.registered && options.existing_home.is_some()) {
+            return Err(Error::Protocol("invalid sign-in options".into()));
+        }
+        Ok(Some(options))
+    }
+
+    /// Select the sign-in flow without registering an inaccessible extra device.
+    /// Existing encrypted homes require primary approval even after a default change.
+    pub async fn offer_plaintext_sign_in(&self) -> Result<bool, Error> {
+        if !self.space_policy()?.plaintext_login {
+            return Ok(false);
+        }
+        let Some(options) = self.sign_in_options().await? else {
+            return Ok(false);
+        };
+        Ok(options.policy.plaintext_login
+            && options.existing_home.unwrap_or(options.policy.home) == Confidentiality::Plaintext)
+    }
+
     /// Settings for this account and application namespace. The optional home
     /// is advisory. Use [`Sync::home`] to return a verified handle.
     pub async fn home_settings(&self) -> Result<HomeSettings, Error> {

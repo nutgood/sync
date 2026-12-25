@@ -20,6 +20,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/accounts", post(create))
         .route("/v1/me", get(me))
         .route("/v1/me/plaintext", post(plaintext))
+        .route("/v1/me/sign-in/{namespace}", get(sign_in_options))
         .route(
             "/v1/accounts/{account_id}/chain",
             get(chain_get).post(chain_append),
@@ -55,6 +56,19 @@ async fn create(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
 async fn me(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let ctx = a.session()?;
     Ok(super::json(&accounts::me(&st, ctx).await?))
+}
+
+/// Report the existing home profile to the verified identity before
+/// registering any device. The caller cannot select an account.
+async fn sign_in_options(
+    State(st): State<AppState>,
+    Path(ns): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.no_body()?;
+    Ok(super::json(
+        &crate::domain::home::sign_in_options(&st, a.id_token()?, ns).await?,
+    ))
 }
 
 /// No user-controlled account, device or key IDs in this operation.

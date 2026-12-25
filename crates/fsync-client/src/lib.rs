@@ -59,7 +59,7 @@ mod wasm_tests;
 
 use std::rc::Rc;
 
-pub use fsync_proto::api::{HomeRoot, HomeSettings, SpacePolicy};
+pub use fsync_proto::api::{HomeRoot, HomeSettings, SignInOptions, SpacePolicy};
 pub use fsync_proto::api::{
     InvitePublic, Me, MyInvite, NamespaceInfo, ResetInfo, SpaceUsage, Usage,
 };
@@ -537,6 +537,29 @@ impl Sync {
     /// Asks an existing device to enroll this one (C-18.2).
     pub async fn request_enrollment(&self, want: KeyChoice) -> Result<PendingEnrollment, Error> {
         account::onboard::request_enrollment(&self.inner, want).await
+    }
+
+    /// Resume an existing device's request to unlock encrypted spaces.
+    /// A readable home stays usable while approval is pending.
+    pub fn pending_upgrade(&self) -> Option<PendingEnrollment> {
+        if !self.plaintext_only() {
+            return None;
+        }
+        let en = self.inner.enrollment.borrow();
+        let en = en.as_ref().filter(|e| e.expires_ms > self.inner.now_ms())?;
+        let id = self.inner.identity().ok()?;
+        let fingerprint = account::pairing_fingerprint(
+            &id.device_id(),
+            id.creds.keys.kem.public_key().as_bytes(),
+            id.creds.keys.sig.public_key().as_bytes(),
+        )
+        .1;
+        Some(PendingEnrollment {
+            enrollment_id: en.enrollment_id.clone(),
+            code: en.code.clone(),
+            fingerprint,
+            expires_at_ms: en.expires_ms,
+        })
     }
 
     /// Polls until the enrollment is approved, declined or expired (C-18.2).

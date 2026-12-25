@@ -35,7 +35,15 @@ fn current(
     ns: &str,
 ) -> ApiResult<Option<HomeRoot>> {
     check(session, ns)?;
-    let Some(raw) = tx.get(Table::Host, &key(&session.account_id, ns))? else {
+    read_binding(tx, &session.account_id, ns)
+}
+
+fn read_binding(
+    tx: &mut (impl ReadTx + ?Sized),
+    owner: &[u8; 32],
+    ns: &str,
+) -> ApiResult<Option<HomeRoot>> {
+    let Some(raw) = tx.get(Table::Host, &key(owner, ns))? else {
         return Ok(None);
     };
     let space_id =
@@ -43,10 +51,7 @@ fn current(
     let row = tables::space::T
         .get(tx, &tables::space::key(&space_id.0))?
         .filter(|r| {
-            r.owner == session.account_id
-                && r.namespace == ns
-                && r.parent.is_none()
-                && r.status == "active"
+            r.owner == *owner && r.namespace == ns && r.parent.is_none() && r.status == "active"
         })
         .ok_or_else(|| ApiError::internal("home binding does not match its root"))?;
     Ok(Some(HomeRoot {
@@ -81,6 +86,40 @@ fn occupied(tx: &mut (impl ReadTx + ?Sized), owner: &[u8; 32], ns: &str) -> ApiR
         }
     }
     Ok(false)
+}
+
+pub async fn sign_in_options(
+    st: &AppState,
+    id: &crate::auth::VerifiedIdentity,
+    ns: String,
+) -> ApiResult<fsync_proto::api::SignInOptions> {
+    if !is_valid_namespace(&ns) {
+        return Err(ApiError::invalid("invalid namespace"));
+    }
+    let id = id.clone();
+    let policy = st.cfg.spaces;
+    run_read(st.meta.clone(), move |tx| {
+        let account = super::accounts::bound_account(tx, &id)?;
+        let existing_home = if let Some(account) = account {
+            if let Some(home) = read_binding(tx, &account, &ns)? {
+                Some(home.confidentiality)
+            } else if occupied(tx, &account, &ns)? {
+                // A legacy root defaults to its existing approval flow. Only
+                // a signed-in, authorized device can identify and bind it.
+                Some(fsync_proto::Confidentiality::E2ee)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(fsync_proto::api::SignInOptions {
+            policy,
+            registered: account.is_some(),
+            existing_home,
+        })
+    })
+    .await
 }
 
 pub async fn settings(st: &AppState, session: &SessionCtx, ns: String) -> ApiResult<HomeSettings> {

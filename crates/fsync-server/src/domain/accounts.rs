@@ -532,6 +532,11 @@ pub async fn chain_append(
                         )?;
                     }
                 }
+                ChainBody::GrantKey(b) if b.key_id == next.primary_key_id() => {
+                    // An already enrolled readable-only device can ask its
+                    // primary device to approve a vault upgrade in place.
+                    approve_enrollments(tx, &account, &b.device_id.0, now)?;
+                }
                 ChainBody::RemoveDevice(b) => {
                     let dev = b.device_id.0;
                     delete_sessions_of(tx, &account, Some(&dev))?;
@@ -693,7 +698,15 @@ pub async fn enrollment_create(
                 .load(tx, &account)?
                 .ok_or_else(ApiError::not_found)?;
             if chain.device_current(&req.device_id) {
-                return Err(ApiError::invalid("the device is already enrolled"));
+                let upgrade = req.requested_key == KeyChoice::Primary
+                    && !chain.is_primary_holder(&req.device_id)
+                    && !chain.plaintext_issuer(&req.device_id)
+                    && chain
+                        .keys()
+                        .any(|k| k.plaintext_only() && chain.holds_key(&req.device_id, &k.key_id));
+                if !upgrade {
+                    return Err(ApiError::invalid("the device is already enrolled"));
+                }
             }
             let expires_ms = now + ENROLLMENT_TTL_MS;
             let row = EnrollmentRow {
@@ -808,10 +821,26 @@ pub async fn enrollment_decline(state: &AppState, ctx: &SessionCtx, eid: String)
     let receipt = crate::idempotency::receipt();
     run_write(state.meta.clone(), move |tx| {
         let now = st.now_ms();
-        require_primary_holder(&st.chains, tx, &ctx)?;
+        ctx.require_current(&st, tx, now)?;
         let k = tables::enrollment::key(&eid);
-        let mut e = tables::enrollment::T
-            .get(tx, &k)?
+        let request = tables::enrollment::T.get(tx, &k)?;
+        // Only the requesting session can withdraw its own in-place upgrade.
+        // All other declines retain the existing primary-holder requirement.
+        let own_upgrade = request.as_ref().is_some_and(|e| {
+            e.account_id == ctx.account_id
+                && e.device_id == ctx.device_id
+                && e.requested_key == "primary"
+        }) && st.chains.load(tx, &ctx.account_id)?.is_some_and(|c| {
+            let id = DeviceId(ctx.device_id);
+            c.device_current(&id)
+                && !c.plaintext_issuer(&id)
+                && c.keys()
+                    .any(|k| k.plaintext_only() && c.holds_key(&id, &k.key_id))
+        });
+        if !own_upgrade {
+            require_primary_holder(&st.chains, tx, &ctx)?;
+        }
+        let mut e = request
             .filter(|e| e.account_id == ctx.account_id && e.expires_ms > now)
             .ok_or_else(ApiError::not_found)?;
         match e.status.as_str() {

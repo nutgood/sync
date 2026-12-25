@@ -531,6 +531,19 @@ impl SpacePolicy {
     }
 }
 
+/// Storage options visible to the verified OIDC subject before device
+/// enrollment. No space IDs, names, device details or credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInOptions {
+    /// Settings for new roots.
+    pub policy: SpacePolicy,
+    /// This identity has already created an account.
+    pub registered: bool,
+    /// An assigned home, or the requirement for normal approval when a
+    /// pre-extension account has roots with no recorded binding.
+    pub existing_home: Option<crate::Confidentiality>,
+}
+
 /// A home is an owned, unmounted root of one application namespace.
 /// Clients verify the root and its profile from the signed keyring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
