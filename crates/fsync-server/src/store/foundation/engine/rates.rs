@@ -47,14 +47,19 @@ impl Bucket {
             .min(version.saturating_sub(self.version) / 1000)
             .max(0);
         self.tokens = (self.tokens + elapsed as f64 * (rate.per_sec / 1000.)).min(rate.burst);
-        if self.tokens == rate.burst {
-            // No credit can accumulate above a full burst.
-            self.wall = self.wall.max(wall);
-            self.version = self.version.max(version);
-        } else {
-            self.wall = self.wall.saturating_add(elapsed);
-            self.version = self.version.saturating_add(elapsed.saturating_mul(1000));
-        }
+        // The faster clock can contribute only enough time to fill the
+        // remaining room before the current debit. Otherwise the lagging
+        // clock could catch up in steps and spend several bursts while
+        // the faster clock stands still.
+        let room_ms = ((rate.burst - self.tokens) / (rate.per_sec / 1000.)) as i64;
+        self.wall = self
+            .wall
+            .saturating_add(elapsed)
+            .max(wall.saturating_sub(room_ms));
+        self.version = self
+            .version
+            .saturating_add(elapsed.saturating_mul(1000))
+            .max(version.saturating_sub(room_ms.saturating_mul(1000)));
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -227,6 +232,36 @@ mod tests {
                 assert!(b.tokens >= 1., "false denial at {now} ms with {offsets:?}");
                 b.tokens -= 1.;
             }
+        }
+    }
+
+    #[test]
+    fn a_stalled_clock_cannot_release_multiple_bursts_when_it_catches_up() {
+        let rate = Rate::new(10., 10.);
+        for wall_first in [false, true] {
+            let mut b = Bucket {
+                tokens: 0.,
+                wall: 0,
+                version: 0,
+                expires: HOUR,
+            };
+            let mut spent = 0.;
+            for step in 1..=20 {
+                let early = 10_000;
+                let late = 500 * step;
+                let (wall, version) = if wall_first {
+                    (early, late)
+                } else {
+                    (late, early)
+                };
+                b.refill(rate, wall, version * 1000);
+                spent += b.tokens;
+                b.tokens = 0.;
+                assert!(spent <= rate.burst, "{spent} tokens on one clock tick");
+            }
+            assert_eq!(spent, rate.burst);
+            b.refill(rate, 10_100, 10_100_000);
+            assert_eq!(b.tokens, 1.);
         }
     }
 
