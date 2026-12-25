@@ -750,6 +750,78 @@ async fn point_batches_preserve_input_order_absence_and_large_values() -> Result
     Ok(())
 }
 
+/// Position updates for different devices can proceed together. Reads of
+/// a device and scans of a space must still exclude competing updates.
+#[tokio::test]
+#[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+async fn position_updates_allow_distinct_devices_and_exclude_truncation() {
+    use fsync_server::store::tables::position;
+    let db = open().await;
+    let other = open().await;
+    tokio::task::spawn_blocking(move || {
+        const T: Table = Table::Position;
+        let key = position::key(&[1; 16], &[2; 16]);
+        let independent = position::key(&[1; 16], &[3; 16]);
+        let prefix = position::prefix1(&[1; 16]);
+        let conflicts = |result| assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+        for batched in [false, true] {
+            db.write(&mut |tx| {
+                if batched {
+                    tx.prefetch_for_update(&mut std::iter::once((T, key.clone())))?;
+                }
+                tx.put(T, &key, b"first")?;
+                other.write(&mut |other| {
+                    other.prefetch_for_update(&mut std::iter::once((T, independent.clone())))?;
+                    other.put(T, &independent, b"second")
+                })?;
+                conflicts(other.write(&mut |tx| tx.delete(T, &key)));
+                conflicts(other.write(&mut |tx| tx.get(T, &key).map(drop)));
+                conflicts(
+                    other.write(&mut |tx| tx.prefetch(&mut std::iter::once((T, key.clone())))),
+                );
+                conflicts(other.write(&mut |tx| {
+                    tx.scan(T, KeyRange::prefix(&prefix, &mut vec![]), 1, Dir::Asc)
+                        .map(drop)
+                }));
+                conflicts(
+                    other.write(&mut |tx| {
+                        tx.delete_range(T, KeyRange::prefix(&prefix, &mut vec![]))
+                    }),
+                );
+                Ok(())
+            })
+            .unwrap();
+            db.write(&mut |tx| {
+                if batched {
+                    tx.prefetch(&mut std::iter::once((T, key.clone())))?;
+                }
+                assert_eq!(tx.get(T, &key)?.as_deref(), Some(b"first".as_slice()));
+                other.write(&mut |tx| tx.get(T, &key).map(drop))?;
+                conflicts(other.write(&mut |tx| tx.put(T, &key, b"raced")));
+                Ok(())
+            })
+            .unwrap();
+            db.write(&mut |tx| {
+                let rows = tx.scan(T, KeyRange::prefix(&prefix, &mut vec![]), 10, Dir::Asc)?;
+                assert_eq!(rows.len(), 2);
+                let new = position::key(&[1; 16], &[4; 16]);
+                conflicts(other.write(&mut |tx| {
+                    if batched {
+                        tx.prefetch_for_update(&mut std::iter::once((T, new.clone())))?;
+                    }
+                    tx.put(T, &new, b"phantom")
+                }));
+                Ok(())
+            })
+            .unwrap();
+        }
+        db.write(&mut |tx| tx.delete_range(T, KeyRange::prefix(&prefix, &mut vec![])))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// A reverse link mutation needs exclusive access to its space and shared
 /// intent on its chunk. All probes below are in a second pool with no retries.
 #[tokio::test]

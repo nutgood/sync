@@ -259,7 +259,7 @@ def switch_database(tmp, primary, clients, proxy, container, partitions):
         "set -o pipefail; pg_dump -U postgres -h primary drill "
         "| psql -qX -U postgres -v ON_ERROR_STOP=1 -d drill",
     )
-    pooled = "datname='drill' and application_name='fsync-v4'"
+    pooled = "datname='drill' and application_name='fsync-v5'"
     active = f"select count(*) from pg_stat_activity where {pooled} and state='idle in transaction'"
     assert sql(primary, active) == "1"
     proxy.target = port

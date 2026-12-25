@@ -148,7 +148,7 @@ Budget the pool size plus two dedicated connections per clustered API, or plus o
 
 ### Upgrade an existing deployment
 
-For the [schema 4 upgrade](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment) or a change of API mode, plan an outage. Preserve the deployed Compose files, environment, secrets and image digests. Drain traffic and pause any automation that could restart the old containers. Stop all other writers, including maintenance jobs.
+For the [schema 5 upgrade](../../docs/postgresql.md#upgrade-an-existing-postgresql-deployment) or a change of API mode, plan an outage. Preserve the deployed Compose files, environment, secrets and image digests. Drain traffic and pause any automation that could restart the old containers. Stop all other writers, including maintenance jobs.
 
 **Files and NFS.** Leave the single API running for the [backup helper](#back-up-and-restore). Use the current deployment's project name and volume. Export `SYNC_NFS_VOLUME` for NFS and `SYNC_COMPOSE_SPLIT=true` for split deployments. The helper stops the API and leaves it stopped even if the dump fails.
 

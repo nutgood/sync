@@ -7,7 +7,8 @@
 //! * Before accessing a key, take a shared lock for a read, exclusive for
 //!   a change. This covers absent keys and zero counters too. Reverse
 //!   links use shared chunk intent and an exclusive space for point writes
-//!   with an exclusive chunk for reads (see requests).
+//!   with an exclusive chunk for reads. Device positions take shared space
+//!   intent and a device lock, with exclusive space access for scans.
 //! * Lock the entire predicate of a scan, even if it is empty or limited.
 //!   A range wholly inside one prefix has the same lock as every key it
 //!   can contain. Anything broader locks the logical table exclusively.
@@ -58,15 +59,16 @@ pub(super) fn ensure_guards(conn: &mut super::pool::Connection) -> Result<()> {
 // million numeric rows take about 59 MiB on a PostgreSQL 19 primary.
 const SLOTS: i32 = 1 << 20;
 
-// Separate the thousands of shared chunk intents in a wide copy from
-// unrelated exclusive locks (including the destination space itself).
-// The high bit tags a space only in the reverse index's logical namespace.
-const SPACE_GUARD: i64 = 1 << 31;
+// On composite indexes keep the many shared prefix intents separate from
+// the exclusive guards on the second component (a space or device).
+const SECONDARY_GUARD: i64 = 1 << 31;
 
 fn physical(key: i64) -> i32 {
     let table = (key >> 32) as u8;
     let hash = key as u32 ^ u32::from(table).wrapping_mul(0x9e3779b9);
-    let offset = if table == Table::ChunkSpace.id() && key & SPACE_GUARD == 0 {
+    let offset = if (table == Table::ChunkSpace.id() || table == Table::Position.id())
+        && key & SECONDARY_GUARD == 0
+    {
         SLOTS / 2
     } else {
         0
@@ -149,8 +151,8 @@ fn key_lock(table: Table, key: &[u8]) -> i64 {
     let hash = blake3::hash(key);
     // A collision only adds contention. Zero is reserved for the table.
     let mut slot = u32::from_be_bytes(hash.as_bytes()[..4].try_into().unwrap());
-    if table == Table::ChunkSpace {
-        slot &= !(SPACE_GUARD as u32);
+    if matches!(table, Table::ChunkSpace | Table::Position) {
+        slot &= !(SECONDARY_GUARD as u32);
     }
     scope(table) | i64::from(slot.max(1))
 }
@@ -263,10 +265,28 @@ impl Locks {
         {
             return [
                 need(slot, false),
-                need(key_lock(table, &key[32..]) | SPACE_GUARD, true),
+                need(key_lock(table, &key[32..]) | SECONDARY_GUARD, true),
             ];
         }
-        [need(slot, write || table == Table::ChunkSpace), None]
+        // Positions are indexed by (space, device). Different devices may
+        // update a shared space concurrently. Point accesses to the same
+        // device meet at its guard. Any range scan takes exclusive access
+        // to the space prefix, including scans used by log truncation.
+        if let Access::Key(Table::Position, key, write) = access
+            && key.len() == 32
+        {
+            return [
+                need(slot, false),
+                need(key_lock(table, &key[16..]) | SECONDARY_GUARD, write),
+            ];
+        }
+        [
+            need(
+                slot,
+                write || matches!(table, Table::ChunkSpace | Table::Position),
+            ),
+            None,
+        ]
     }
 
     pub fn acquire(&mut self, tx: &mut Transaction<'_>, access: Access<'_>) -> Result<()> {
@@ -409,6 +429,7 @@ mod tests {
         for t in [
             Table::Space,
             Table::ChunkSpace,
+            Table::Position,
             Table::NsUsed,
             Table::Host,
             Table::Transient,

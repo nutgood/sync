@@ -221,7 +221,7 @@ impl DatabaseConfig {
             // Have the driver verify transaction_read_only for every new
             // connection, including pool replacements after a failover.
             .target_session_attrs(TargetSessionAttrs::ReadWrite)
-            .application_name("fsync-v4")
+            .application_name("fsync-v5")
             .connect_timeout(Duration::from_secs(5));
         let mut roots = RootCertStore::empty();
         if let Some(path) = &self.ca_file {
@@ -298,8 +298,9 @@ fn db_error(err: tokio_postgres::Error) -> StoreError {
 }
 
 pub(crate) const VERSION_SQL: &str = "SELECT version FROM fsync_schema WHERE singleton";
-pub(crate) const VERSION: i32 = 4;
-const SCHEMA: &str = "
+pub(crate) const VERSION: i32 = 5;
+const SCHEMA: &str = concat!(
+    "
     CREATE UNLOGGED TABLE IF NOT EXISTS fsync_transient (
       t smallint NOT NULL, k bytea NOT NULL, v bytea NOT NULL, PRIMARY KEY (t,k)
     );
@@ -323,17 +324,20 @@ const SCHEMA: &str = "
       sweep_hour bigint NOT NULL
     ) WITH (fillfactor=75);
     CREATE INDEX IF NOT EXISTS fsync_traffic_expiry ON fsync_traffic (sweep_hour);
-    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_guard (slot integer PRIMARY KEY);";
+    CREATE UNLOGGED TABLE IF NOT EXISTS fsync_guard (slot integer PRIMARY KEY);",
+    include_str!("postgres/prelock.sql")
+);
 
 /// The database version also identifies the locking and relay protocols.
 /// Version 1 used SSI. Versions 2 and 3 used older prefix locks. Version 4
-/// locks reverse links by both chunk and space. The migration lock serializes
-/// startup. An older server refuses a higher version.
+/// locks reverse links by both chunk and space. Version 5 locks positions
+/// by both space and device. The migration lock serializes startup. An
+/// older server refuses a higher version.
 fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
     let version: i32 = tx.query_one(VERSION_SQL, &[])?.get(0);
     match version {
         VERSION => Ok(()),
-        1..=3 => {
+        1..=4 => {
             // Pre-cluster builds have no admission session. Check for their
             // pool as an additional safeguard. Operators still have to stop
             // every old process, including disconnected or paused nodes.
@@ -341,14 +345,14 @@ fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
                 .query_one(
                     "SELECT pg_try_advisory_xact_lock(65109, 2) AND NOT EXISTS (
                     SELECT FROM pg_stat_activity WHERE datname = current_database()
-                    AND application_name IN ('fsync', 'fsync-v2', 'fsync-v3') AND pid <> pg_backend_pid()
+                    AND application_name IN ('fsync', 'fsync-v2', 'fsync-v3', 'fsync-v4') AND pid <> pg_backend_pid()
                 )",
                     &[],
                 )?
                 .get(0);
             if !ok {
                 return Err(failure(
-                    "stop all older Sync servers before the PostgreSQL schema 4 upgrade",
+                    "stop all older Sync servers before the PostgreSQL schema 5 upgrade",
                 ));
             }
             tx.batch_execute(SCHEMA)?;
@@ -1046,7 +1050,7 @@ mod tests {
                 .unwrap();
             }
         }
-        for version in [2, 3] {
+        for version in [2, 3, 4] {
             old.batch_execute(&format!("SET application_name='fsync-v{version}'"))
                 .unwrap();
             current
@@ -1061,7 +1065,7 @@ mod tests {
             );
             tx.rollback().unwrap();
         }
-        old.batch_execute("SET application_name='fsync-v4'")
+        old.batch_execute("SET application_name='fsync-v5'")
             .unwrap();
         let mut tx = current.transaction().unwrap();
         check_schema(&mut tx).unwrap();
@@ -1146,7 +1150,7 @@ mod tests {
         tx.rollback().unwrap();
         let mut fresh = db.get().unwrap();
         let mut lock = fresh.transaction().unwrap();
-        // Cover more than one pipeline window and a short final window.
+        // Cover a large mixed list and verify the session gates were released.
         let keys = (5822_i64..=6078)
             .map(|k| (k, k % 2 != 0))
             .collect::<Vec<_>>();
@@ -1190,6 +1194,96 @@ mod tests {
             .get(0);
         assert_eq!(n, 0);
         lock.commit().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    fn live_prelock_budget_covers_setup_and_successive_blockers() {
+        use futures_util::FutureExt;
+        use std::time::Instant;
+        let db = PostgresStore::open(&DatabaseConfig {
+            url_file: std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").map(Into::into),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            pool_size: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        // Stall the wire before the first response on a fresh connection.
+        // A timeout in setup is still before the callback or COMMIT.
+        let expired = db.guarded_write(|| {
+            let mut conn = db.get()?;
+            let mut tx = conn.transaction()?;
+            assert!(
+                tx.parts()
+                    .1
+                    .simple_query("SELECT pg_sleep(0.4)")
+                    .now_or_never()
+                    .is_none()
+            );
+            tx.prelock(&[(6601, true)], true, Duration::from_millis(60))
+        });
+        assert!(matches!(expired, Err(StoreError::Conflict)));
+        assert!(!db.standby.suspect());
+
+        let mut first = db.get().unwrap();
+        let mut second = db.get().unwrap();
+        let mut waiting = db.get().unwrap();
+        let pid: i32 = waiting
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
+        let mut a = first.transaction().unwrap();
+        let mut b = second.transaction().unwrap();
+        a.query_one(
+            "SELECT slot FROM fsync_guard WHERE slot=6601 FOR UPDATE",
+            &[],
+        )
+        .unwrap();
+        b.query_one(
+            "SELECT slot FROM fsync_guard WHERE slot=6602 FOR UPDATE",
+            &[],
+        )
+        .unwrap();
+        let blocked = |tx: &mut Transaction<'_>| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !tx
+                .query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&pid],
+                )
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                assert!(Instant::now() < until, "waiter did not reach blocker");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let budget = Duration::from_millis(1200);
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let mut tx = waiting.transaction().unwrap();
+            tx.prelock(&[(6601, true), (6602, true)], true, budget)
+        });
+        blocked(&mut a);
+        std::thread::sleep(Duration::from_millis(550));
+        a.rollback().unwrap();
+        blocked(&mut b);
+        assert!(matches!(worker.join().unwrap(), Err(StoreError::Conflict)));
+        // Keep B locked. A backend with a fresh deadline per acquisition
+        // could keep A locked for another half second after the client left.
+        let until = started + budget + Duration::from_millis(300);
+        while first
+            .query_opt(
+                "SELECT slot FROM fsync_guard WHERE slot=6601 FOR UPDATE SKIP LOCKED",
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < until, "backend still holds the first row");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        b.rollback().unwrap();
     }
 
     #[test]

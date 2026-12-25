@@ -75,7 +75,11 @@ pub(super) fn check_auxiliary(tx: &mut Transaction<'_>) -> Result<()> {
             ('fsync_rate', 'fsync_rate_expiry'),
             ('fsync_traffic', 'fsync_traffic_expiry')
         )
-        SELECT NOT EXISTS (
+        SELECT EXISTS (
+            SELECT FROM pg_proc p WHERE p.oid = to_regprocedure('fsync_prelock(bigint[],boolean[],boolean)')
+            AND p.pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'fsync_schema'::regclass)
+            AND p.prorettype = 'boolean'::regtype AND NOT p.prosecdef
+        ) AND NOT EXISTS (
             SELECT FROM expected e WHERE NOT EXISTS (
                 SELECT FROM pg_class c JOIN pg_index i ON i.indrelid = c.oid
                 WHERE c.oid = to_regclass(e.name) AND c.relkind = 'r'
@@ -98,7 +102,7 @@ pub(super) fn check_auxiliary(tx: &mut Transaction<'_>) -> Result<()> {
         .map_err(db_error)?;
     if !valid {
         return Err(failure(
-            "incomplete PostgreSQL coordination tables or indexes, check the database and restore a consistent backup",
+            "incomplete PostgreSQL coordination tables, indexes or functions, check the database and restore a consistent backup",
         ));
     }
     Ok(())
@@ -269,6 +273,15 @@ mod tests {
         .unwrap();
         ensure(&mut tx, Some(16)).unwrap();
         check_auxiliary(&mut tx).unwrap();
+        tx.batch_execute(
+            "ALTER FUNCTION fsync_prelock(bigint[],boolean[],boolean) RENAME TO missing_prelock",
+        )
+        .unwrap();
+        assert!(check_auxiliary(&mut tx).is_err());
+        tx.batch_execute(
+            "ALTER FUNCTION missing_prelock(bigint[],boolean[],boolean) RENAME TO fsync_prelock",
+        )
+        .unwrap();
         tx.batch_execute("ALTER INDEX fsync_relay_xid RENAME TO missing_xid")
             .unwrap();
         assert!(check_auxiliary(&mut tx).is_err());

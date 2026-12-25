@@ -8,7 +8,7 @@ Encrypted chunks live on a [persistent filesystem](nfs.md) or in [object storage
 
 ## Connect an empty database
 
-Create a dedicated role and a UTF-8 database it owns. The role must be able to create tables in the target schema. It needs no superuser privileges. Restrict network access to the application. Use a private secret file containing the PostgreSQL connection URI, for example `postgresql://sync@db.example.org:5432/sync`. Put the password on its own line in a second file. If your hosting service gives you a full URI including the password, supply only the URI file.
+Create a dedicated role and a UTF-8 database it owns. The role must be able to create tables and a PL/pgSQL function in the target schema. It needs no superuser privileges. Restrict network access to the application. Use a private secret file containing the PostgreSQL connection URI, for example `postgresql://sync@db.example.org:5432/sync`. Put the password on its own line in a second file. If your hosting service gives you a full URI including the password, supply only the URI file.
 
 ```sh
 export FSYNC_DATABASE_URL_FILE=/run/secrets/database-url
@@ -77,14 +77,18 @@ ORDER BY total_bytes DESC;
 
 ## Upgrade an existing PostgreSQL deployment
 
-**Upgrading schema 1 or a development build of schema 2 or 3 to schema 4 requires a full stop.** The locking protocols are incompatible. No application data copy is required. Budget about 60 MiB per database for a disposable lock table which the application also rebuilds after primary failover.
+**Upgrading PostgreSQL schemas 1 through 4 to schema 5 requires a full stop.** The locking protocols are incompatible. No application data copy is required. Budget about 60 MiB per database for a disposable lock table which the application also rebuilds after primary failover.
 
 1. Drain clients. Stop every API replica, worker, migration and administrative CLI using the database. Prevent old processes from restarting during the upgrade. Static Drive web servers can stay online.
 2. Back up the database, deployment configuration and encrypted objects as a consistent set. Test restoring into an isolated environment.
-3. Start one new API. It upgrades the version in a transaction under an exclusive admission lock and checks for old pools. A disconnected old process can escape that check. Leave every old instance stopped. Confirm `SELECT version FROM fsync_schema WHERE singleton` returns `4`, check readiness, then verify login and download before enabling traffic.
+3. Start one new API. It upgrades the version in a transaction under an exclusive admission lock and checks for old pools. A disconnected old process can escape that check. Leave every old instance stopped. Confirm `SELECT version FROM fsync_schema WHERE singleton` returns `5`, check readiness, then verify login and download before enabling traffic.
 4. Start any additional replicas in the same mode. Older binaries refuse the new version. To revert, stop the new version and restore the pre-upgrade backup together with its original binaries. Rolling back a backup discards later writes. Never force a downgrade by changing the version field.
 
-Schema 4 uses PostgreSQL snapshots for reads. Writers take advisory locks for table access and lock rows in `fsync_guard` for individual key prefixes. For the reverse chunk-to-space index, a point write takes shared intent on the chunk and exclusive access to the space. Reads inside a writer and range deletions exclude writers across the chunk prefix. This lets separate spaces create many links concurrently while protecting cleanup against missing or newly added links. A range crossing prefixes takes the whole logical table. Locks also cover missing rows. A waiting writer temporarily prevents new readers in other write transactions from taking its slot. A pool connection interrupted while holding such a gate is discarded. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
+Schema 5 uses PostgreSQL snapshots for reads. Writers take advisory locks for table access and lock rows in `fsync_guard` for individual key prefixes. For the reverse chunk-to-space index, a point write takes shared intent on the chunk and exclusive access to the space. Reads inside a writer and range deletions exclude writers across the chunk prefix. This lets separate spaces create many links concurrently while protecting cleanup against missing or newly added links.
+
+A device can record its position in a shared space while other devices update theirs. Point accesses take shared intent on the space and lock the device. A truncation scan of that space excludes position updates, including inserts. A range crossing prefixes takes the whole logical table. Locks also cover missing rows.
+
+A waiting writer temporarily prevents new readers in other write transactions from taking its slot. On a retry, the `fsync_prelock` function takes the ordered locks in a single statement under the caller’s privileges. One deadline covers the entire list. The pool discards a connection interrupted while holding a gate. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
 
 ## Handle a missing synchronous standby
 
