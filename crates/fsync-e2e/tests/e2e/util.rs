@@ -54,3 +54,28 @@ pub fn capture(net: &TamperHandle, m: Matcher) -> Rc<RefCell<Vec<HttpRequest>>> 
     });
     cap
 }
+
+/// Inspect actual wire bytes. The first marker is an uncompressed data field
+/// expected on the wire for a plaintext space. In E2EE, no marker may appear,
+/// including labels that an app might store as a hash or compressed data.
+pub fn assert_profile<'a>(
+    space: &Space,
+    requests: impl Iterator<Item = &'a HttpRequest>,
+    markers: &[&[u8]],
+) {
+    let mut saw_value = false;
+    let clear = space.confidentiality().unwrap() == fsync_client::Confidentiality::Plaintext;
+    for request in requests {
+        for (index, marker) in markers.iter().enumerate() {
+            if request
+                .body
+                .windows(marker.len())
+                .any(|window| window == *marker)
+            {
+                assert!(clear, "exposed E2EE value {index} in {}", request.url);
+                saw_value |= index == 0;
+            }
+        }
+    }
+    assert_eq!(saw_value, clear, "readability of application data");
+}

@@ -75,14 +75,11 @@ fn transactions_resume_after_offline_restart_and_replay_after_compaction() {
         d.net.set_offline(false);
         d.flush().await;
         assert_eq!(cap.borrow().len(), 1);
-        for secret in [label, "private multi-part event"] {
-            assert!(
-                !cap.borrow()[0]
-                    .body
-                    .windows(secret.len())
-                    .any(|x| x == secret.as_bytes())
-            );
-        }
+        crate::util::assert_profile(
+            &s,
+            cap.borrow().iter(),
+            &[b"private multi-part event", label.as_bytes()],
+        );
         let raw = s.log().read(before, 1).await.unwrap();
         assert_eq!((raw.next, raw.through), (before + 1, before + 1));
         assert_eq!(raw.entries[0].batch.ops.len(), 3);
@@ -208,11 +205,11 @@ fn app_data_and_encrypted_blobs_survive_an_expired_log() {
         ));
         assert!(s.pending().await.unwrap().is_empty());
         assert_eq!(blobs.list().await.unwrap().len(), 2);
-        for req in chunks.borrow().iter().chain(batches.borrow().iter()) {
-            for token in [name.as_bytes(), sample, &saved] {
-                assert!(!req.body.windows(token.len()).any(|w| w == token))
-            }
-        }
+        crate::util::assert_profile(
+            &s,
+            chunks.borrow().iter().chain(batches.borrow().iter()),
+            &[sample, name.as_bytes(), &saved],
+        );
         let snap = s.checkpoint_now().await.unwrap();
         env.advance(Duration::from_secs(91 * 86_400));
         env.server.run_maintenance_once().await;

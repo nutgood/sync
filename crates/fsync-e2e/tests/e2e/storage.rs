@@ -106,6 +106,83 @@ async fn inspect(
     assert_eq!(blake3::hash(&raw), blake3::hash(expected));
 }
 
+const DRAFT: &str = "Quarterly targets · 東京 · 629182";
+
+// A checkpoint may replace the log. Verify its physical representation
+// independently, including the referenced page and document image.
+async fn inspect_checkpoint(
+    st: &AppState,
+    mode: Confidentiality,
+    space: SpaceId,
+    cp: fsync_client::CheckpointInfo,
+) {
+    use fsync_chunk::plaintext::Kind;
+    use fsync_tree::{ManifestId, PageHash, checkpoint};
+
+    let row = run_read(st.meta.clone(), move |tx| {
+        tables::checkpoint::T.get(tx, &tables::checkpoint::key(&space.0, cp.keyring_n))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cp.seq, row.seq);
+    let scope = Plaintext(space);
+    let bytes = object(st, ChunkId(row.manifest_id)).await;
+    let id = ManifestId(row.manifest_id);
+    let opened =
+        checkpoint::open_plaintext(scope, 0, row.seq, &PageHash(row.state_hash), id, &bytes);
+    if mode == Confidentiality::Plaintext {
+        let root = opened.unwrap();
+        assert!(
+            checkpoint::open_plaintext(scope, 1, row.seq, &root.state_hash, id, &bytes).is_err()
+        );
+        assert!(
+            checkpoint::open_plaintext(scope, 0, row.seq + 1, &root.state_hash, id, &bytes)
+                .is_err()
+        );
+        let mut page = object(st, root.root.id).await;
+        assert!(root.root.open(&page).is_err());
+        let contents = root.root.open_in(Some(scope), &page).unwrap();
+        assert!(contents.windows(NAME.len()).any(|w| w == NAME.as_bytes()));
+        page[25] ^= 1;
+        assert!(root.root.open_in(Some(scope), &page).is_err());
+    } else {
+        assert!(opened.is_err());
+        assert_eq!(bytes[0], checkpoint::OBJECT_VERSION);
+    }
+    let mut found = 0;
+    for seq in 1..=row.seq {
+        let row = run_read(st.meta.clone(), move |tx| {
+            tables::log::T.get(tx, &tables::log::key(&space.0, seq))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let batch: Batch = from_slice(&row.batch).unwrap();
+        for op in &batch.ops {
+            let OpPlain::Snapshot(p) = &op.plain else {
+                continue;
+            };
+            found += 1;
+            let id = ChunkId(p.manifest_id.0);
+            let packed = object(st, id).await;
+            let image = scope.unpack(Kind::Snapshot, id, &packed);
+            if mode == Confidentiality::Plaintext {
+                let (_, PayloadBody::Snapshot(desc)) = decode_plaintext_op(op).unwrap() else {
+                    panic!("snapshot")
+                };
+                let replica =
+                    fsync_document::Replica::restore(image.unwrap(), desc.state.0).unwrap();
+                assert_eq!(replica.content().text(), DRAFT);
+            } else {
+                assert!(image.is_err() && decode_plaintext_op(op).is_err());
+                assert!(packed.starts_with(&fsync_chunk::consts::HEADER_BYTES));
+            }
+        }
+    }
+    assert!(found > 0);
+}
+
 async fn conformance(opts: TestOptions, mode: Confidentiality) {
     let env = TestEnv::start(opts.clone()).await;
     let person = env.person("reader@example.org");
@@ -214,6 +291,22 @@ async fn conformance(opts: TestOptions, mode: Confidentiality) {
     peer.flush().await;
     assert!(m.read_all().await.unwrap() == base);
     assert_eq!(m.conflicts().await.unwrap().len(), 1);
+
+    let doc = a.doc("/Reports/Targets").await.unwrap();
+    doc.edit(&[fsync_client::document::Edit::Splice {
+        at: 0,
+        delete: 0,
+        insert: DRAFT.into(),
+    }])
+    .await
+    .unwrap();
+    desktop.flush().await;
+    let cp = a.checkpoint_now().await.unwrap();
+    peer.flush().await;
+    inspect_checkpoint(env.server.server().state(), mode, s, cp).await;
+    let replica = b.doc("/Reports/Targets").await.unwrap();
+    assert_eq!(replica.read().await.unwrap().text(), DRAFT);
+    assert!(m.read_all().await.unwrap() == base);
 }
 
 #[test]

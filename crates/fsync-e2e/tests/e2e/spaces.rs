@@ -88,8 +88,18 @@ fn namespaces_and_usage_dedup() {
             .iter()
             .flat_map(|r| from_seq::<ChunkUpload>(&r.body).map(|x| x.expect("upload item")))
             .collect();
-        assert_eq!(second.len(), 1, "only the manifest is uploaded again");
-        assert!(first.iter().all(|c| c.chunk_id != second[0].chunk_id));
+        match s.confidentiality().unwrap() {
+            fsync_client::Confidentiality::E2ee => {
+                assert_eq!(second.len(), 1, "only the manifest is uploaded again");
+                assert!(first.iter().all(|c| c.chunk_id != second[0].chunk_id));
+            }
+            fsync_client::Confidentiality::Plaintext => {
+                assert!(
+                    second.is_empty(),
+                    "identical plaintext manifests deduplicate too"
+                );
+            }
+        }
         assert!(d.net.count(calls::CHUNKS_HAVE) >= 2);
 
         // server.md table 55: usage = Σ ciphertext bytes of the unique chunks (counted once

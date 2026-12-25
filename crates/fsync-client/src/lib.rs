@@ -575,9 +575,10 @@ impl Sync {
     // ---------------------------------------------------------------- spaces (C-3.5)
 
     /// This account's root space named `name` in the configured namespace, created if
-    /// none exists (C-11.4).
+    /// none exists (C-11.4). Requires the profile selected in [`SyncPolicy`]
+    /// (E2EE by default).
     pub async fn space(&self, name: &str) -> Result<Space, Error> {
-        self.space_with_confidentiality(name, Confidentiality::E2ee)
+        self.space_with_confidentiality(name, self.inner.config.policy.default_confidentiality)
             .await
     }
 
@@ -664,8 +665,11 @@ impl Sync {
 
     /// Creates a new root space (C-18.5).
     pub async fn create_space(&self, name: &str) -> Result<Space, Error> {
-        self.create_space_with_confidentiality(name, Confidentiality::E2ee)
-            .await
+        self.create_space_with_confidentiality(
+            name,
+            self.inner.config.policy.default_confidentiality,
+        )
+        .await
     }
 
     /// Create a distinct space. The user must consent to storing readable

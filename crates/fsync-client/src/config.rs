@@ -114,6 +114,10 @@ pub enum Follow {
 /// Background behaviour (C-3.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncPolicy {
+    /// Required profile for named root lookups and new roots when the app
+    /// does not pass an explicit mode. Never changes an existing space.
+    /// Keep the E2EE default unless the user selected server-readable data.
+    pub default_confidentiality: fsync_proto::Confidentiality,
     /// Write the Drive compact page extension. Enable only in a namespace
     /// where every reader supports it. Both page forms are always readable.
     pub compact_pages: bool,
@@ -141,6 +145,7 @@ pub struct SyncPolicy {
 impl Default for SyncPolicy {
     fn default() -> Self {
         SyncPolicy {
+            default_confidentiality: fsync_proto::Confidentiality::E2ee,
             compact_pages: false,
             mount_meta_prefix: None,
             checkpoint_every_batches: 1000,

@@ -127,20 +127,16 @@ fn typed_writes_are_atomic_offline_and_preserve_foreign_raw_fields() {
         device.net.set_offline(false);
         device.flush().await;
         assert_eq!(requests.borrow().len(), 2);
-        for r in requests.borrow().iter() {
-            for secret in [
-                "org.example.tracks",
-                "Private stage name",
-                "unreleased",
-                "fsync.schema.v1.",
-            ] {
-                assert!(
-                    !r.body
-                        .windows(secret.len())
-                        .any(|part| part == secret.as_bytes())
-                );
-            }
-        }
+        crate::util::assert_profile(
+            &space,
+            requests.borrow().iter(),
+            &[
+                b"Private stage name",
+                b"org.example.tracks",
+                b"unreleased",
+                b"fsync.schema.v1.",
+            ],
+        );
         let log = space.log().read(cursor, 3).await.unwrap();
         assert_eq!(log.entries.len(), 2);
         let patch = &log.entries[1];

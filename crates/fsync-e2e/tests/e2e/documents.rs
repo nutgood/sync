@@ -147,16 +147,16 @@ fn edit_tag_restore_offline_restart_and_keep_peer() {
         device.flush().await;
         assert!(space.pending().await.unwrap().is_empty());
         assert_original(&doc.read().await.unwrap());
-        for r in log.borrow().iter().chain(uploads.borrow().iter()) {
-            for secret in [
-                "First draft",
-                "Second draft",
-                "A private replacement",
-                "海🌅ça",
-            ] {
-                assert!(!r.body.windows(secret.len()).any(|v| v == secret.as_bytes()));
-            }
-        }
+        crate::util::assert_profile(
+            &space,
+            log.borrow().iter().chain(uploads.borrow().iter()),
+            &[
+                b"First draft",
+                b"Second draft",
+                b"A private replacement",
+                "海🌅ça".as_bytes(),
+            ],
+        );
         let page = space.log().read(before, 32).await.unwrap();
         let mut saved_ids = Vec::new();
         for row in page.entries {

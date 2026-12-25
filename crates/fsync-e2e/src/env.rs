@@ -170,6 +170,15 @@ impl TestEnv {
         );
         c.allow_http = true;
         c.policy = SyncPolicy {
+            // Only the disposable test harness consumes this variable. Run
+            // the same scenarios, including cold enrollments, in either mode.
+            default_confidentiality: match std::env::var("FSYNC_TEST_PROFILE").as_deref() {
+                Ok("plaintext") => fsync_client::Confidentiality::Plaintext,
+                Ok("e2ee") | Err(std::env::VarError::NotPresent) => {
+                    fsync_client::Confidentiality::E2ee
+                }
+                other => panic!("unknown FSYNC_TEST_PROFILE {other:?}"),
+            },
             compact_pages: opts.compact_pages,
             checkpoint_every_batches: opts.checkpoint_every_batches,
             auto_complete_invites: opts.auto_complete,

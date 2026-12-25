@@ -176,17 +176,11 @@ fn encrypted_view_range_reuse_and_checkpoint_bootstrap() {
         assert_eq!(publication.entries, 512);
         assert!(publication.pages >= 5);
         assert!(space.pending().await.unwrap().is_empty());
-        for request in uploads.borrow().iter().chain(announcements.borrow().iter()) {
-            for secret in ["private-trip-and-recordings", "private-folder-index"] {
-                assert!(
-                    !request
-                        .body
-                        .windows(secret.len())
-                        .any(|b| b == secret.as_bytes()),
-                    "view plaintext appeared in request"
-                );
-            }
-        }
+        crate::util::assert_profile(
+            &space,
+            uploads.borrow().iter().chain(announcements.borrow().iter()),
+            &[b"private-trip-and-recordings", b"private-folder-index"],
+        );
         let batch: Batch = from_slice(&announcements.borrow()[0].body).unwrap();
         assert!(
             matches!(&batch.ops[0].plain, OpPlain::View(p) if p.manifest_id == publication.manifest_id)

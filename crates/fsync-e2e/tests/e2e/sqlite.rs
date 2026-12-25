@@ -175,17 +175,17 @@ fn sql_crdts_merge_on_reconnect_restart_and_bootstrap_without_server_plaintext()
         b.refresh().await.unwrap();
         assert_eq!(all(&a), all(&b));
         assert!(b.conflicts().is_empty());
-        for r in packets.borrow().iter().chain(pages.borrow().iter()) {
-            for marker in [
+        crate::util::assert_profile(
+            &s,
+            packets.borrow().iter().chain(pages.borrow().iter()),
+            &[
+                &cover[..50],
                 name.as_bytes(),
                 b"Private title",
                 b"CREATE TABLE",
                 b"releases_private",
-                &cover[..50],
-            ] {
-                assert!(!r.body.windows(marker.len()).any(|w| w == marker));
-            }
-        }
+            ],
+        );
         s.checkpoint_now().await.unwrap();
         env.advance(Duration::from_secs(91 * 86_400));
         env.server.run_maintenance_once().await;
