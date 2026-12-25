@@ -18,6 +18,8 @@ Attaching a library leaves encrypted spaces alone. Clients explicitly choose a l
 
 Use **one active Linux API process**. The API can serve separate Drive web containers. Cluster mode refuses this configuration. The library uses a local SQLite index even if Sync stores accounts in PostgreSQL. Make an independent backup before sharing a real directory.
 
+Use a host kernel and container runtime that support [`openat2`](https://man7.org/linux/man-pages/man2/openat2.2.html) and [`statx` mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html). Linux introduced these in 5.6 and 5.8 respectively. Sync uses them to open paths inside the library and check that the root and private state share a mount. Check the host kernel even if the container has a recent Linux distribution.
+
 1. Start Sync, create the intended account and sign in. Copy its 64-hex-digit account ID from **Devices** in Drive or **Users** in Sync admin. A display name or OIDC email can change.
 2. Pick an existing directory such as `/mnt/nas/photos`. Reserve an empty **private sibling** such as `/mnt/nas/.sync-photos` for the same mount. Only export `photos` to other applications. On the host, create or grant the API access to a separate persistent **local** index directory. The API must be able to create and lock files and sync directory changes. Its container runs as UID and GID 10001.
 3. Copy [the sample mapping](../deploy/filesystem.example.toml) to a private configuration file. Set `owner` and the paths as seen **by the API**. For a NAS mounted over NFS set `require_nfs = true`. Use a dedicated parent mount containing only the intended library and its state. Keep credentials, the server data directory and the index outside it.
@@ -99,6 +101,8 @@ When replacing a file Sync tries to retain its UID, GID, permissions and support
 - An optional `ignore` list **replaces** the defaults. Each pattern matches a single case-sensitive name, with at most one `*`. Defaults are `.nfs*`, `.snapshot`, `.snapshots`, `#recycle`, `@eaDir`, `~$*`, `.~lock.*#` and `.DS_Store`. Sync skips symlinks, hard-linked regular files, special files, nested mounts and unsupported names. A folder containing skipped entries cannot be moved to Trash. Resolve those entries from the host first.
 
 ## Conflicts and recovery
+
+If the library appears in Drive but never lists its files, look for `filesystem library offline` in the API log. Check that the API user can reach the intended mount and write to the private directory and index. If the log says `Function not implemented`, check system call support in the kernel and any emulator. In an ARM64 test, QEMU user mode 7.2.22 could start the API but could not open a library. QEMU 10.0.13 passed the same test with the same binaries. Keep the existing index and private state while diagnosing an unavailable mount.
 
 Drive sends the revision it edited. If an external edit wins, use **Save a copy** to publish the staged bytes under another name. Check live files and Trash after an interrupted move. Recovery prefers to preserve both files over replacing a newer public name. Allow the scanner time to finish. On NFS, a replacement can briefly leave the public name absent. A crash during a portable directory move can leave an empty reservation. Inspect both paths and private recovery state before removing an empty directory and retrying.
 
