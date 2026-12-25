@@ -78,6 +78,11 @@ pub(crate) async fn open_link(
 }
 
 impl LinkSpace {
+    /// Verified confidentiality of this shared space.
+    pub fn confidentiality(&self) -> Result<fsync_proto::Confidentiality, Error> {
+        self.space.confidentiality()
+    }
+
     /// The space.
     pub fn space_id(&self) -> SpaceId {
         self.space.id

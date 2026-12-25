@@ -14,6 +14,19 @@ export type { Options, TransferOptions } from "./connection.js";
 export type { Change, Receipt, Status, WriteId } from "./wire.js";
 export type { Transfers } from "./meter.js";
 
+/** Selected explicitly for new spaces and verified against each signed root. */
+export type Confidentiality = "e2ee" | "plaintext";
+export interface SpacePolicy {
+  home: Confidentiality;
+  allow_e2ee: boolean;
+  allow_plaintext: boolean;
+  plaintext_login: boolean;
+}
+export interface SignInOptions {
+  registered: boolean;
+  existing_home: Confidentiality | null;
+  policy: SpacePolicy;
+}
 export type Phase =
   | { phase: "newDevice" | "removed" }
   // Display numbers are one-based, including the prefix as group one.
@@ -184,6 +197,7 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
     stream(invoke, {op: "getBlob", space, id}, destination, options);
   return {
     id: space,
+    confidentiality: () => call<Confidentiality>("spaceProfile"),
     sqlite: sqlite(invoke, space),
     list,
     /** Deliver the current directory and re-read it after changes. Returns an unsubscribe function. */
@@ -316,6 +330,11 @@ export async function openSync(options: Options) {
   };
   return {
     begin: () => phase("begin"),
+    storagePolicy: () => call<SpacePolicy>("storagePolicy"),
+    signInOptions: () => call<SignInOptions | null>("storageOptions"),
+    /** Request only the readable membership on a new OIDC device. */
+    signInPlaintext: () => phase("signInPlaintext"),
+    grantPlaintext: () => call<null>("grantPlaintext"),
     confirm: (answers: readonly (readonly [number, string])[]) =>
       phase("confirm", {answers: answers.map(([i, answer]) => [i - 1, answer])}),
     requestEnrollment: () => phase("requestEnrollment"),
@@ -335,7 +354,10 @@ export async function openSync(options: Options) {
     /** Release a selection by ID even when its original path is unavailable. */
     unpin: ({space, node}: Pick<Pin, "space" | "node">) => call<null>("unpin", {space, node}),
     discard: ({space, intent}: WriteId) => call<null>("discard", {space, intent}),
-    space: async (name: string) => openSpace(invoke, await call<string>("space", {name}), watches, lifetime.signal),
+    space: async (name: string, confidentiality?: Confidentiality) =>
+      openSpace(invoke, await call<string>("space", {name, confidentiality}), watches, lifetime.signal),
+    home: async (name: string, confidentiality: Confidentiality) =>
+      openSpace(invoke, await call<string>("openHome", {name, confidentiality}), watches, lifetime.signal),
     close() {
       lifetime.abort();
       watches.close();

@@ -40,7 +40,7 @@ impl Drive {
             Session::Link(link) => {
                 let root = link.directory().await?.entry(ROOT).await?;
                 Ok(
-                    json!({"spaces":[{"id":link.space_id(),"root":self.entry(&root),"role":"reader",
+                    json!({"spaces":[{"id":link.space_id(),"confidentiality":link.confidentiality()?,"root":self.entry(&root),"role":"reader",
                     "parent":null,"owned":false,"fault":false}], "status":null}),
                 )
             }
@@ -78,12 +78,15 @@ impl Drive {
                             ),
                         }
                     };
-                    spaces.push(json!({"id":s.space_id, "root":root, "role":s.role,
+                    spaces.push(json!({"id":s.space_id, "root":root, "role":s.role, "confidentiality":s.confidentiality,
                         "unavailable":unavailable,
                         "owned":s.owner == account_id, "parent":s.parent, "fault":s.fault.is_some(),
                         "seq":s.seq,"keyring":s.keyring_n}));
                 }
-                Ok(json!({"spaces":spaces, "status":status(&sync.status())}))
+                Ok(
+                    json!({"spaces":spaces, "status":status(&sync.status()), "policy":sync.space_policy()?,
+                    "plaintextOnly":sync.plaintext_only(), "upgradePending":sync.pending_upgrade().is_some()}),
+                )
             }
         }
     }

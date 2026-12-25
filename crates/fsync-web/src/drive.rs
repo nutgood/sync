@@ -310,6 +310,13 @@ enum Command {
         action: sql::Action,
     },
     Begin,
+    BeginPlaintext,
+    BeginPrimary,
+    VaultSetup,
+    CreateSpace {
+        name: String,
+        confidentiality: fsync_client::Confidentiality,
+    },
     Resume,
     Confirm {
         answers: [(u8, String); 2],
@@ -722,7 +729,59 @@ impl Drive {
                 {
                     return Ok(json!({"phase":"removed"}));
                 }
+                if s.account_status() == AccountStatus::NoAccount
+                    && s.space_policy()?.allow_plaintext
+                    && let Some(options) = s.sign_in_options().await?
+                    && options.existing_home.unwrap_or(options.policy.home)
+                        == fsync_client::Confidentiality::Plaintext
+                {
+                    return Ok(json!({"phase":"storage","registered":options.registered,
+                        "plaintextLogin":options.policy.plaintext_login,"encrypted":options.policy.allow_e2ee}));
+                }
                 return self.phase().await;
+            }
+            BeginPrimary => return self.phase().await,
+            BeginPlaintext => {
+                self.device()?.sign_in_plaintext().await?;
+                return self.phase().await;
+            }
+            VaultSetup => {
+                let sync = self.device()?;
+                if !sync.plaintext_only() {
+                    return self.phase().await;
+                }
+                if let Some(key) = sync.master_key_ceremony() {
+                    return Ok(json!({"phase":"backup","text":key.text,"groups":key.ask_groups}));
+                }
+                let request = match sync.pending_upgrade() {
+                    Some(request) => request,
+                    None => sync.request_enrollment(KeyChoice::Primary).await?,
+                };
+                return Ok(
+                    json!({"phase":"pairing","code":request.code,"fingerprint":request.fingerprint}),
+                );
+            }
+            CreateSpace {
+                name,
+                confidentiality,
+            } => {
+                let name = name.trim();
+                if name.is_empty()
+                    || name.len() > 255
+                    || name
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+                    || name.eq_ignore_ascii_case(HOME)
+                {
+                    return Err(Error::InvalidArgument(
+                        "Choose a distinct space name without slashes, up to 255 bytes.".into(),
+                    ));
+                }
+                let sync = self.device()?;
+                let space = sync
+                    .create_space_with_confidentiality(name, confidentiality)
+                    .await?;
+                return Ok(json!(space.id()));
             }
             Confirm { answers } => {
                 self.device()?.confirm_master_key(&answers).await?;
@@ -795,7 +854,17 @@ impl Drive {
             }
             Home => {
                 let id = match &self.session {
-                    Session::Device(sync) => sync.space(HOME).await?.id(),
+                    Session::Device(sync) => {
+                        let policy = sync.space_policy()?;
+                        let profile = if sync.plaintext_only() {
+                            fsync_client::Confidentiality::Plaintext
+                        } else if policy.plaintext_login && policy.allow_e2ee {
+                            fsync_client::Confidentiality::E2ee
+                        } else {
+                            policy.home
+                        };
+                        sync.home(HOME, profile).await?.id()
+                    }
                     Session::Link(link) => link.space_id(),
                 };
                 return Ok(json!(id));

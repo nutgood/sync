@@ -58,6 +58,17 @@ struct Input {
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
     Begin,
+    StoragePolicy,
+    StorageOptions,
+    SignInPlaintext,
+    GrantPlaintext,
+    OpenHome {
+        name: String,
+        confidentiality: fsync_client::Confidentiality,
+    },
+    SpaceProfile {
+        space: SpaceId,
+    },
     Confirm {
         answers: Vec<(u8, String)>,
     },
@@ -78,6 +89,7 @@ enum Command {
     Retry,
     Space {
         name: String,
+        confidentiality: Option<fsync_client::Confidentiality>,
     },
     Pending {
         space: SpaceId,
@@ -288,12 +300,19 @@ impl BrowserClient {
                 phase(s).await
             }
             RequestEnrollment => {
-                s.request_enrollment(KeyChoice::Primary).await?;
-                phase(s).await
+                let req = match s.pending_upgrade() {
+                    Some(request) => request,
+                    None => s.request_enrollment(KeyChoice::Primary).await?,
+                };
+                Ok(json!({"phase":"pairing","code":req.code,"fingerprint":req.fingerprint}))
             }
             CancelEnrollment => {
                 s.cancel_enrollment().await?;
-                Ok(json!({"phase":"newDevice"}))
+                if s.plaintext_only() {
+                    phase(s).await
+                } else {
+                    Ok(json!({"phase":"newDevice"}))
+                }
             }
             AwaitEnrollment => {
                 if !matches!(
@@ -337,7 +356,32 @@ impl BrowserClient {
                 s.retry_blocked().await?;
                 Ok(Value::Null)
             }
-            Space { name } => Ok(json!(s.space(&name).await?.id())),
+            StoragePolicy => Ok(json!(s.space_policy()?)),
+            StorageOptions => Ok(json!(s.sign_in_options().await?)),
+            SignInPlaintext => {
+                s.sign_in_plaintext().await?;
+                phase(s).await
+            }
+            GrantPlaintext => {
+                s.request_plaintext_access().await?;
+                Ok(Value::Null)
+            }
+            OpenHome {
+                name,
+                confidentiality,
+            } => Ok(json!(s.home(&name, confidentiality).await?.id())),
+            SpaceProfile { space } => Ok(json!(s.space_by_id(space).await?.confidentiality()?)),
+            Space {
+                name,
+                confidentiality,
+            } => {
+                let space = if let Some(mode) = confidentiality {
+                    s.space_with_confidentiality(&name, mode).await?
+                } else {
+                    s.space(&name).await?
+                };
+                Ok(json!(space.id()))
+            }
             Pending { space } => {
                 let writes = s.space_by_id(space).await?.pending().await?;
                 Ok(Value::Array(
