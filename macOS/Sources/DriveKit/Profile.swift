@@ -41,7 +41,8 @@ package struct Profile {
             }
             guard result == errSecSuccess else { throw keyError(result) }
             var attributes = query(id)
-            attributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            // Use the current user's non-synchronizing login Keychain. The
+            // macOS file-based Keychain does not support kSecAttrAccessible.
             attributes[kSecAttrLabel] = "Drive on this Mac"
             attributes[kSecValueData] = secret
             let code = SecItemAdd(attributes as CFDictionary, nil)

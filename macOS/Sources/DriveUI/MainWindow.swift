@@ -9,8 +9,8 @@ private struct Sidebar: View {
         let current = model.tab == tab
         return Button { model.go(tab) } label: {
             HStack(spacing: 8) {
-                Image(systemName: tab.icon).frame(width: 18)
-                    .foregroundStyle(current ? Color.accentColor : .secondary)
+                Image(systemName: tab.icon).symbolRenderingMode(.monochrome).frame(width: 18)
+                    .foregroundStyle(current ? Color.accentColor : Color(nsColor: .labelColor).opacity(0.72))
                 Text(tab.rawValue).fontWeight(current ? .semibold : .regular)
                 Spacer(minLength: 0)
                 if count > 0 { Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
