@@ -343,6 +343,7 @@ pub(crate) async fn fence_file_deletion(
 /// Who stages a chunk (from the reservation, S-10.6.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageCtx {
+    pub placement: Option<crate::pools::Target>,
     pub reservation_id: String,
     pub space_id: [u8; 16],
     pub writer: [u8; 32],
@@ -445,6 +446,7 @@ pub(crate) fn stage_stored(
         }
         Some(b) => b,
         None => BlobRow {
+            placement: ctx.placement,
             size,
             owners: 0,
             object,
@@ -1417,7 +1419,7 @@ fn delete_one(
     if blob.owners == 0 {
         tables::blob::T.delete(tx, &bk)?;
         if let Some(object) = blob.object {
-            super::objects::retire(tx, &object, now)?;
+            super::objects::retire_at(tx, &object, now, blob.placement)?;
         } else {
             tables::blob_delete::T.put(tx, &tables::blob_delete::key(chunk), &Empty {})?;
         }
@@ -1646,6 +1648,7 @@ pub struct ReadPlan {
 /// same authorized metadata snapshot and is never disclosed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadChunk {
+    pub placement: Option<crate::pools::Target>,
     pub id: [u8; 32],
     pub object: crate::BlobKey,
     pub size: u64,
@@ -1689,10 +1692,11 @@ pub fn authorize_read(
                     format!("chunk {} is not stored", hex::encode(c)),
                 )
             })?;
-        if state.blobs.shared() != blob.object.is_some() {
+        if (state.blobs.shared() || blob.placement.is_some()) != blob.object.is_some() {
             return Err(ApiError::internal("ciphertext backend mismatch"));
         }
         out.push(ReadChunk {
+            placement: blob.placement,
             id: *c,
             object: crate::BlobKey(blob.object.unwrap_or(*c)),
             size: blob.size,

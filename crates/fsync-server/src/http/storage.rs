@@ -212,7 +212,7 @@ async fn upload(
         ip: client_ip(&st, &parts.headers, &parts.extensions),
         session: ctx.clone(),
     };
-    {
+    let placement = {
         let st2 = st.clone();
         let principal = principal.clone();
         run_read(st.meta.clone(), move |tx| {
@@ -224,13 +224,14 @@ async fn upload(
                 Need::Write,
                 st2.now_ms(),
             )?;
-            Ok::<_, ApiError>(())
+            st2.pools.target(tx, space)
         })
-        .await?;
-    }
+        .await?
+    };
     let budget = upload_reservation(&st, &rid, space, ctx.account_id).await?;
 
     let sctx = StageCtx {
+        placement,
         reservation_id: rid,
         space_id: space,
         writer: ctx.account_id,
@@ -375,7 +376,7 @@ async fn store_and_stage(
     // read errors in the spool and metadata errors during cleanup.
     let mut finished = false;
     let failure = async {
-        if !st.blobs.shared() {
+        if !st.blobs.shared() && sctx.placement.is_none() {
             let failed =
                 files::store(&st, &mut spool, &verified, &sctx, &principal, &mut staged).await?;
             // As for shared storage, only a successful last page finished
@@ -484,18 +485,20 @@ async fn read(
         let len = r.end - r.start;
         let header = Bytes::from(chunk_read_prefix(&ChunkId(*c), len));
         content_len += header.len() as u64 + len;
-        ranges.push((header, chunk.object, r.start, len));
+        let blobs = match chunk.placement {
+            Some(target) => st.pools.resolve(target)?,
+            None => st.blobs.clone(),
+        };
+        ranges.push((header, chunk.object, r.start, len, blobs));
     }
-    let blobs = st.blobs.clone();
     // Overlap a few immutable range reads, preserving the wire order.
     let stages = st.stages.clone();
     // Slow clients can occupy a read-ahead permit but cannot stall peers.
     let extra = st.read_ahead.clone().try_acquire_owned().ok();
     let depth = if extra.is_some() { 4 } else { 1 };
     let stream = futures_util::stream::iter(ranges)
-        .map(move |(prefix, object, start, len)| {
+        .map(move |(prefix, object, start, len, blobs)| {
             let _permit = &extra;
-            let blobs = blobs.clone();
             let stages = stages.clone();
             async move {
                 let content = stages

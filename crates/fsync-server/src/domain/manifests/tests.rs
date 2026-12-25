@@ -127,6 +127,7 @@ impl Env {
             stage_chunk(
                 tx,
                 &StageCtx {
+                    placement: None,
                     reservation_id: "r1".into(),
                     space_id: S,
                     writer: W,

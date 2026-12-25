@@ -53,6 +53,8 @@ pub struct Config {
     pub spaces: fsync_proto::api::SpacePolicy,
     /// Explicit mapping for optional server-readable directories.
     pub filesystem_spaces_file: Option<PathBuf>,
+    /// Server-only configuration of immutable storage pools and new-space defaults.
+    pub storage_file: Option<PathBuf>,
     /// Refuse to start on an unmounted local directory in NFS deployments.
     pub require_nfs: bool,
     pub database: crate::store::DatabaseConfig,
@@ -91,6 +93,7 @@ impl Default for Config {
             data_dir: PathBuf::from("./data"),
             spaces: Default::default(),
             filesystem_spaces_file: None,
+            storage_file: None,
             require_nfs: false,
             database: Default::default(),
             foundationdb: Default::default(),
@@ -821,12 +824,15 @@ impl Config {
         Ok(())
     }
 
-    /// Apply the public space policy in both the API and Drive binaries.
+    /// Apply storage configuration in both the API and Drive binaries.
     pub fn apply_space_policy(
         &mut self,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<(), ConfigError> {
         use fsync_proto::Confidentiality;
+        if let Some(v) = env("FSYNC_STORAGE_FILE") {
+            self.storage_file = Some(v.into());
+        }
         if let Some(v) = env("FSYNC_HOME_CONFIDENTIALITY") {
             self.spaces.home = match v.as_str() {
                 "e2ee" => Confidentiality::E2ee,

@@ -29,7 +29,7 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
             return false;
         };
         let shared = state.blobs.shared();
-        if shared && state.blobs.check().await.is_err() {
+        if (shared && state.blobs.check().await.is_err()) || state.pools.check().await.is_err() {
             return false;
         }
         // A hard-mounted NFS operation can wait past the HTTP deadline. Keep

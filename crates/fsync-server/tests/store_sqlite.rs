@@ -872,6 +872,7 @@ fn typed_tables_over_sqlite() {
             tx,
             &tables::blob::key(&c),
             &BlobRow {
+                placement: None,
                 object: None,
                 size: 10,
                 owners: 2,
@@ -890,6 +891,7 @@ fn typed_tables_over_sqlite() {
         assert_eq!(
             tables::blob::T.get(tx, &tables::blob::key(&c))?,
             Some(BlobRow {
+                placement: None,
                 object: None,
                 size: 10,
                 owners: 2

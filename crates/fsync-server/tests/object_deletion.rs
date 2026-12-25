@@ -66,6 +66,7 @@ async fn delete_retired_objects() {
                     tx,
                     &object_reap::key(due, &o.0),
                     &ObjectReapRow {
+                        placement: None,
                         pending: false,
                         attempts: 0,
                     },

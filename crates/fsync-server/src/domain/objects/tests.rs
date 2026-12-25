@@ -30,7 +30,7 @@ impl Fixture {
     }
 
     async fn upload(&self, now: Ms) -> Intent {
-        let intent = Intent::new(now).unwrap();
+        let intent = Intent::new(now, None).unwrap();
         run_write(self.meta.clone(), move |tx| {
             tables::reservation::T.put(
                 tx,
@@ -59,6 +59,7 @@ impl Fixture {
     async fn publish(&self, intent: Intent, now: Ms) -> ApiResult<()> {
         run_write(self.meta.clone(), move |tx| {
             let ctx = StageCtx {
+                placement: None,
                 reservation_id: hex::encode(intent.object),
                 space_id: [1; 16],
                 writer: OWNER,
@@ -245,6 +246,7 @@ impl Fixture {
                 object[0] = u8::from(i >= poison);
                 object[1..5].copy_from_slice(&i.to_be_bytes());
                 let row = ObjectReapRow {
+                    placement: None,
                     pending: false,
                     attempts: 0,
                 };
@@ -340,7 +342,8 @@ async fn hanging_deletes_time_out_and_end_the_run() {
         delete: Duration::from_millis(5),
         failing: Duration::from_millis(20),
     };
-    let run = reap_within(f.meta.clone(), store.clone(), NOW, limits);
+    let pools = crate::pools::Pools::default();
+    let run = reap_within(f.meta.clone(), store.clone(), NOW, limits, &pools);
     assert!(run.await.is_err());
     // Eight rounds of concurrent timeouts exceed the limit in one page.
     assert_eq!(store.calls.load(Ordering::SeqCst), PAGE);
@@ -596,9 +599,15 @@ async fn timed_out_batch_retains_every_unconfirmed_key() {
         ..LIMITS
     };
     assert!(
-        reap_within(f.meta.clone(), store, NOW, limits)
-            .await
-            .is_err()
+        reap_within(
+            f.meta.clone(),
+            store,
+            NOW,
+            limits,
+            &crate::pools::Pools::default()
+        )
+        .await
+        .is_err()
     );
     assert_eq!(f.gc(NOW).await, 0);
     assert_eq!(f.gc(NOW + DAY).await, 10);

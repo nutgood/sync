@@ -5,7 +5,7 @@ mod capacity;
 mod capture;
 mod catalog;
 mod checks;
-mod config;
+pub(crate) mod config;
 mod error;
 mod journal;
 mod operations;

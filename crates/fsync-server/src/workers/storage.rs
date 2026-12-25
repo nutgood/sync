@@ -207,15 +207,14 @@ pub async fn run_gc(state: &AppState) -> Result<u64, ApiError> {
 /// that no `blob[C]` row came back (a concurrent upload), delete the file, then the queue
 /// row. Runs until the queue is empty.
 pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
+    let mut total = if state.blobs.shared() || state.pools.enabled() {
+        crate::domain::objects::reap_pools(state).await?
+    } else {
+        0
+    };
     if state.blobs.shared() {
-        return crate::domain::objects::reap(
-            state.meta.clone(),
-            state.blobs.clone(),
-            state.now_ms(),
-        )
-        .await;
+        return Ok(total);
     }
-    let mut total = 0u64;
     let mut after: Option<Vec<u8>> = None;
     let mut failure = None;
 

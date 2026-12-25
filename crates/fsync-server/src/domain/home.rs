@@ -97,9 +97,10 @@ pub async fn sign_in_options(
         return Err(ApiError::invalid("invalid namespace"));
     }
     let id = id.clone();
-    let policy = st.cfg.spaces;
+    let state = st.clone();
     run_read(st.meta.clone(), move |tx| {
         let account = super::accounts::bound_account(tx, &id)?;
+        let policy = state.pools.policy(tx, state.cfg.spaces, account.as_ref())?;
         let existing_home = if let Some(account) = account {
             if let Some(home) = read_binding(tx, &account, &ns)? {
                 Some(home.confidentiality)
@@ -129,7 +130,9 @@ pub async fn settings(st: &AppState, session: &SessionCtx, ns: String) -> ApiRes
         session.require_current(&state, tx, state.now_ms())?;
         let home = current(tx, &session, &ns)?;
         Ok(HomeSettings {
-            policy: state.cfg.spaces,
+            policy: state
+                .pools
+                .policy(tx, state.cfg.spaces, Some(&session.account_id))?,
             home,
             existing: home.is_some() || occupied(tx, &session.account_id, &ns)?,
         })

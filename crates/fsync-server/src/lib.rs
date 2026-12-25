@@ -29,6 +29,7 @@ pub mod mail;
 mod metrics;
 pub mod nsmanifest;
 pub mod oidc_dev;
+pub mod pools;
 pub mod ratelimit;
 pub mod state;
 pub mod workers;
@@ -175,7 +176,9 @@ impl Server {
         }
         #[cfg(target_os = "linux")]
         let filesystem = filesystem::Service::open(&cfg, deps.clock.clone()).await?;
+        let pools = pools::Pools::open(&cfg, deps.meta.clone()).await?;
         let inner = state::AppInner {
+            pools,
             #[cfg(target_os = "linux")]
             filesystem,
             // Even a single-process shared store needs admission fencing.

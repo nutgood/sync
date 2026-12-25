@@ -771,6 +771,9 @@ pub struct BlobRow {
     /// unique physical key for the lifetime of this allocation.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
     pub object: Option<[u8; 32]>,
+    /// Location of this immutable generation. Absent for the original store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::pools::Target>,
 }
 
 /// An uncommitted upload can only become live while its intent is pending.
@@ -782,6 +785,9 @@ pub struct ObjectReapRow {
     /// resulting backoff.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempts: u32,
+    /// Location of this immutable generation. Absent for the original store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::pools::Target>,
 }
 
 fn is_zero(n: &u32) -> bool {

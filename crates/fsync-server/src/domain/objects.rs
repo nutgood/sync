@@ -21,21 +21,24 @@ pub const RECOVERY_WINDOW: Ms = 7 * DAY;
 pub(crate) struct Intent {
     pub object: [u8; 32],
     pub deadline: Ms,
+    pub placement: Option<crate::pools::Target>,
 }
 
 impl Intent {
-    fn new(now: Ms) -> ApiResult<Self> {
+    pub(crate) fn new(now: Ms, placement: Option<crate::pools::Target>) -> ApiResult<Self> {
         Ok(Self {
             object: crate::ids::random_bytes()?,
+            placement,
             deadline: now.saturating_add(UPLOAD_WINDOW),
         })
     }
 
-    fn save(self, tx: &mut dyn WriteTx) -> Result<(), StoreError> {
+    pub(crate) fn save(self, tx: &mut dyn WriteTx) -> Result<(), StoreError> {
         object_reap::T.put(
             tx,
             &object_reap::key(self.deadline, &self.object),
             &ObjectReapRow {
+                placement: self.placement,
                 pending: true,
                 attempts: 0,
             },
@@ -49,7 +52,7 @@ impl Intent {
                 .get(tx, &tables::blob::key(id))?
                 .is_some_and(|row| row.object == Some(self.object))
         {
-            retire(tx, &self.object, now)?;
+            retire_at(tx, &self.object, now, self.placement)?;
         }
         Ok(())
     }
@@ -65,7 +68,12 @@ impl Intent {
         now: Ms,
     ) -> ApiResult<()> {
         let key = object_reap::key(self.deadline, &self.object);
-        if now >= self.deadline || !object_reap::T.get(tx, &key)?.is_some_and(|r| r.pending) {
+        if now >= self.deadline
+            || self.placement != ctx.placement
+            || !object_reap::T
+                .get(tx, &key)?
+                .is_some_and(|r| r.pending && r.placement == self.placement)
+        {
             return Err(ApiError::unavailable());
         }
         if !existing(tx, id)? {
@@ -87,10 +95,11 @@ fn existing(tx: &mut dyn WriteTx, id: &[u8; 32]) -> ApiResult<bool> {
     }
 }
 
-pub fn retire(
+pub(crate) fn retire_at(
     tx: &mut (impl WriteTx + ?Sized),
     object: &[u8; 32],
     now: Ms,
+    placement: Option<crate::pools::Target>,
 ) -> Result<(), StoreError> {
     let key = object_reap::key(now.saturating_add(RECOVERY_WINDOW), object);
     object_reap::T.put(
@@ -99,6 +108,7 @@ pub fn retire(
         &ObjectReapRow {
             pending: false,
             attempts: 0,
+            placement,
         },
     )
 }
@@ -162,6 +172,7 @@ fn settle(tx: &mut dyn WriteTx, group: &[(Vec<u8>, bool)], now: Ms) -> Result<()
                 ObjectReapRow {
                     pending: false,
                     attempts,
+                    placement: row.placement,
                 },
             ));
         }
@@ -185,10 +196,11 @@ fn settle(tx: &mut dyn WriteTx, group: &[(Vec<u8>, bool)], now: Ms) -> Result<()
 /// Retired records are already permanently fenced. Only a pending upload
 /// needs a write before DELETE. If its intent disappeared since the scan,
 /// publication may have won and we must leave the object alone.
+type Retired = (BlobKey, Option<crate::pools::Target>);
 async fn fence_page(
     db: &std::sync::Arc<dyn crate::MetaStore>,
     page: &[(Vec<u8>, Vec<u8>)],
-) -> Result<(Vec<(Vec<u8>, BlobKey)>, u64), StoreError> {
+) -> Result<(Vec<(Vec<u8>, Retired)>, u64), StoreError> {
     let mut ready = Vec::with_capacity(page.len());
     let mut pending = Vec::new();
     let mut damaged = 0;
@@ -201,7 +213,7 @@ async fn fence_page(
             damaged += 1;
             continue;
         };
-        let entry = (key.clone(), BlobKey(slot.object));
+        let entry = (key.clone(), (BlobKey(slot.object), row.placement));
         if row.pending {
             pending.push(entry);
         } else {
@@ -278,12 +290,24 @@ async fn delete_page(
 /// Each run tries a due record at most once. Failures do not stop healthy
 /// work behind them, except when nothing succeeds for several pages. The run
 /// still reports an error if any DELETE failed.
-pub async fn reap(
+#[cfg(test)]
+async fn reap(
     db: std::sync::Arc<dyn crate::MetaStore>,
     blobs: std::sync::Arc<dyn crate::BlobStore>,
     now: Ms,
 ) -> ApiResult<u64> {
-    reap_within(db, blobs, now, LIMITS).await
+    reap_within(db, blobs, now, LIMITS, &crate::pools::Pools::default()).await
+}
+
+pub(crate) async fn reap_pools(st: &AppState) -> ApiResult<u64> {
+    reap_within(
+        st.meta.clone(),
+        st.blobs.clone(),
+        st.now_ms(),
+        LIMITS,
+        &st.pools,
+    )
+    .await
 }
 
 async fn reap_within(
@@ -291,6 +315,7 @@ async fn reap_within(
     blobs: std::sync::Arc<dyn crate::BlobStore>,
     now: Ms,
     limits: Limits,
+    pools: &crate::pools::Pools,
 ) -> ApiResult<u64> {
     use crate::{Dir, KeyRange};
     use std::ops::Bound;
@@ -319,7 +344,56 @@ async fn reap_within(
         after = page.last().map(|(k, _)| k.clone());
         let (batch, damaged) = fence_page(&db, &page).await?;
         unreadable += damaged;
-        let results = delete_page(blobs.as_ref(), batch, limits.delete).await;
+        let results = if pools.enabled() || batch.iter().any(|(_, (_, place))| place.is_some()) {
+            // Route by the retired generation, never the current space binding.
+            // Each group may use the driver's own bulk-delete implementation.
+            use futures_util::{StreamExt, stream};
+            let mut groups = std::collections::BTreeMap::new();
+            for (key, (object, place)) in batch {
+                groups
+                    .entry(place)
+                    .or_insert_with(Vec::new)
+                    .push((key, object));
+            }
+            let base = &blobs;
+            stream::iter(groups)
+                .map(|(place, items)| async move {
+                    let store = match place {
+                        Some(target) => match pools.resolve(target) {
+                            Ok(store) => store,
+                            Err(_) => {
+                                return items.into_iter().map(|(key, _)| (key, false)).collect();
+                            }
+                        },
+                        None => base.clone(),
+                    };
+                    if place.is_some()
+                        && !matches!(
+                            tokio::time::timeout(limits.delete, store.check()).await,
+                            Ok(Ok(()))
+                        )
+                    {
+                        return items.into_iter().map(|(key, _)| (key, false)).collect();
+                    }
+                    delete_page(store.as_ref(), items, limits.delete).await
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            delete_page(
+                blobs.as_ref(),
+                batch
+                    .into_iter()
+                    .map(|(key, (obj, _))| (key, obj))
+                    .collect(),
+                limits.delete,
+            )
+            .await
+        };
         // The run may have taken a while. Count the backoff from here.
         let elapsed = Ms::try_from(started.elapsed().as_millis()).unwrap_or(Ms::MAX);
         let settled = now.saturating_add(elapsed);

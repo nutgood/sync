@@ -690,6 +690,13 @@ pub fn append_tx(
             if mode == Mode::HomeCreate {
                 super::home::reserve(tx, &session, namespace, *space_id)?;
             }
+            state.pools.bind_new(
+                tx,
+                space,
+                owner.0,
+                parent.map(|p| p.0),
+                st.confidentiality(),
+            )?;
             // Rows (S-9.3.1 genesis effects).
             tables::space::T.put(
                 tx,

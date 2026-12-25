@@ -35,6 +35,10 @@ pub(crate) fn authorize_upload(
         return Err(ApiError::unauthorized());
     };
     lookup_session_tx(&st.chains, tx, &session.token_hash, now)?;
+    if st.pools.target(tx, ctx.space_id)? != ctx.placement {
+        // A storage cutover raced the PUT. Never publish into the old pool.
+        return Err(ApiError::unavailable());
+    }
     authorize_space(&st.chains, tx, principal, ctx.space_id, Need::Write, now)?;
     Ok(())
 }
@@ -50,7 +54,7 @@ async fn prepare(
         .iter()
         .map(|item| {
             let intent = if item.data.is_some() {
-                Some(Intent::new(st.now_ms())?)
+                Some(Intent::new(st.now_ms(), ctx.placement)?)
             } else {
                 None
             };
@@ -169,6 +173,13 @@ pub(crate) async fn upload(
     items: Vec<Upload>,
     last: bool,
 ) -> ApiResult<Option<(usize, ApiError)>> {
+    let store = match ctx.placement {
+        Some(target) => st.pools.resolve(target)?,
+        None => st.blobs.clone(),
+    };
+    if ctx.placement.is_some() {
+        store.check().await?;
+    }
     let plan = st
         .uploads
         .measure(ObjectPhase::Prepare, prepare(st, ctx, principal, &items))
@@ -177,16 +188,19 @@ pub(crate) async fn upload(
     // so a pair of uploads does not crowd out reads. Refill each slot as
     // it completes, even when an earlier object is slow.
     let puts = stream::iter(plan.iter().copied().zip(items).enumerate())
-        .map(|(index, (item, upload))| async move {
-            let intent = item.intent?;
-            let Some(bytes) = upload.data else {
-                return Some((index, ApiError::unavailable()));
-            };
-            st.blobs
-                .put(BlobKey(intent.object), bytes)
-                .await
-                .err()
-                .map(|error| (index, error.into()))
+        .map(|(index, (item, upload))| {
+            let store = &store;
+            async move {
+                let intent = item.intent?;
+                let Some(bytes) = upload.data else {
+                    return Some((index, ApiError::unavailable()));
+                };
+                store
+                    .put(BlobKey(intent.object), bytes)
+                    .await
+                    .err()
+                    .map(|error| (index, error.into()))
+            }
         })
         .buffer_unordered(8)
         .collect::<Vec<_>>();

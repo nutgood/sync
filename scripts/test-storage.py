@@ -2,6 +2,7 @@
 """Run the managed space matrix with disposable storage. Requires Docker and boto3."""
 
 import contextlib
+import itertools
 import json
 import os
 import secrets
@@ -51,9 +52,9 @@ def run():
         )
         s3 = provision_s3(tmp, container)
         for metadata, backend in (("sqlite", "s3"), ("postgres", "disk"), ("postgres", "s3")):
-            for mode in ("e2ee", "plaintext"):
-                name = f"storage_{metadata}_{backend}_{mode}"
-                env = dict(clean, FSYNC_TEST_PROFILE=mode)
+            for mode, pool in itertools.product(("e2ee", "plaintext"), ("default", "named")):
+                name = f"storage_{metadata}_{backend}_{mode}_{pool}"
+                env = dict(clean, FSYNC_TEST_PROFILE=mode, FSYNC_TEST_POOL=pool)
                 if metadata == "postgres":
                     docker("exec", db, "createdb", "-U", "postgres", name)
                     uri = tmp / name
@@ -63,7 +64,7 @@ def run():
                     env["FSYNC_TEST_S3_SQLITE"] = "true"
                 if backend == "s3":
                     env.update(s3, FSYNC_TEST_S3_PREFIX=name)
-                print(f"managed / {metadata} / {backend} / {mode}", flush=True)
+                print(f"managed / {metadata} / {backend} / {mode} / {pool}", flush=True)
                 subprocess.run(
                     [executable, "--ignored", "--exact", "storage::managed_external", "--nocapture"],
                     env=env, check=True,

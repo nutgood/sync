@@ -1,0 +1,420 @@
+//! Placement is operator metadata, separate from the signed confidentiality
+//! profile. Existing spaces never consult defaults. Each object generation and
+//! cleanup intent carries its own immutable destination, even during a move.
+mod config;
+#[cfg(target_os = "linux")]
+mod disk;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
+use crate::blob::s3::S3BlobStore;
+use crate::store::tables::{decode_row, encode_row};
+use crate::{
+    ApiError, ApiResult, BlobError, BlobStore, Config, Dir, KeyRange, MetaStore, ReadTx,
+    StorageOpenError, StoreError, Table, WriteTx, run_read, run_write,
+};
+use fsync_proto::{Confidentiality, api::SpacePolicy};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+
+type Space = [u8; 16];
+type Account = [u8; 32];
+type PoolId = [u8; 16];
+const REGISTRY: &[u8] = b"storage/pool/1/";
+const BINDING: &[u8] = b"storage/space/1/";
+const USER: &[u8] = b"storage/user/1/";
+
+fn invalid(detail: impl std::fmt::Display) -> StoreError {
+    StoreError::Backend(format!("storage pools: {detail}"))
+}
+
+fn pool_id(name: &str) -> PoolId {
+    blake3::hash(name.as_bytes()).as_bytes()[..16]
+        .try_into()
+        .unwrap()
+}
+
+fn get<T: serde::de::DeserializeOwned>(
+    tx: &mut (impl ReadTx + ?Sized),
+    prefix: &[u8],
+    id: &[u8],
+) -> Result<Option<T>, StoreError> {
+    tx.get(Table::Host, &[prefix, id].concat())?
+        .map(|v| decode_row(Table::Host, &v))
+        .transpose()
+}
+
+fn put<T: Serialize>(
+    tx: &mut (impl WriteTx + ?Sized),
+    prefix: &[u8],
+    id: &[u8],
+    v: &T,
+) -> Result<(), StoreError> {
+    tx.put(
+        Table::Host,
+        &[prefix, id].concat(),
+        &encode_row(Table::Host, v)?,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Target {
+    #[serde(with = "serde_bytes")]
+    pool: PoolId,
+    #[serde(with = "serde_bytes")]
+    space: Space,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub pool: String,
+    #[serde(default)]
+    pub layout: Layout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Managed,
+}
+
+impl Assignment {
+    fn target(&self, space: Space) -> Target {
+        Target {
+            pool: pool_id(&self.pool),
+            space,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Defaults {
+    pub home: Option<Confidentiality>,
+    pub e2ee: Option<Assignment>,
+    pub plaintext: Option<Assignment>,
+}
+
+impl Defaults {
+    fn overlay(&mut self, other: &Defaults) {
+        if let Some(profile) = other.home {
+            self.home = Some(profile);
+        }
+        if other.e2ee.is_some() {
+            self.e2ee.clone_from(&other.e2ee);
+        }
+        if other.plaintext.is_some() {
+            self.plaintext.clone_from(&other.plaintext);
+        }
+    }
+
+    fn for_profile(self, mode: Confidentiality) -> Option<Assignment> {
+        match mode {
+            Confidentiality::Plaintext => self.plaintext,
+            Confidentiality::E2ee => self.e2ee,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    #[serde(with = "serde_bytes")]
+    location: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    identity: [u8; 32],
+    active: bool,
+}
+
+enum Backend {
+    #[cfg(target_os = "linux")]
+    Disk(disk::Disk),
+    S3(S3BlobStore),
+}
+
+impl Backend {
+    fn store(&self, space: &Space) -> Arc<dyn BlobStore> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(disk) => disk.for_space(space),
+            Self::S3(s3) => Arc::new(s3.for_space(space)),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct PoolInfo {
+    pub name: String,
+    pub medium: &'static str,
+}
+
+#[derive(Default)]
+pub struct Pools {
+    backends: BTreeMap<PoolId, Backend>,
+    names: BTreeMap<String, PoolInfo>,
+    defaults: Defaults,
+    configured: BTreeMap<Account, Defaults>,
+}
+
+impl Pools {
+    fn validate(&self, policy: SpacePolicy, defaults: &Defaults) -> Result<(), StoreError> {
+        if defaults.home.is_some_and(|mode| !policy.allows(mode)) {
+            return Err(invalid(
+                "home default is disabled by the server space policy",
+            ));
+        }
+        for assignment in [&defaults.e2ee, &defaults.plaintext].into_iter().flatten() {
+            if !self.names.contains_key(&assignment.pool) {
+                return Err(invalid("assignment refers to an unknown storage pool"));
+            }
+        }
+        Ok(())
+    }
+
+    fn from_settings(cfg: &Config, settings: &config::Settings) -> Result<Self, StoreError> {
+        let mut pools = Self {
+            defaults: settings.defaults.clone(),
+            ..Self::default()
+        };
+        for (name, driver) in &settings.pools {
+            pools.names.insert(
+                name.clone(),
+                PoolInfo {
+                    name: name.clone(),
+                    medium: driver.medium(),
+                },
+            );
+        }
+        pools.validate(cfg.spaces, &pools.defaults)?;
+        for (name, tenant) in &settings.tenants {
+            if !config::valid_name(name) || tenant.accounts.is_empty() {
+                return Err(invalid(
+                    "a tenant needs a valid name and at least one Sync account",
+                ));
+            }
+            pools.validate(cfg.spaces, &tenant.defaults)?;
+            for value in &tenant.accounts {
+                if pools
+                    .configured
+                    .insert(config::account(value)?, tenant.defaults.clone())
+                    .is_some()
+                {
+                    return Err(invalid("assign each account to only one tenant"));
+                }
+            }
+        }
+        for (value, defaults) in &settings.users {
+            pools.validate(cfg.spaces, defaults)?;
+            pools
+                .configured
+                .entry(config::account(value)?)
+                .or_default()
+                .overlay(defaults);
+        }
+        Ok(pools)
+    }
+
+    pub(crate) async fn open(
+        cfg: &Config,
+        db: Arc<dyn MetaStore>,
+    ) -> Result<Self, StorageOpenError> {
+        let settings = config::Settings::load(cfg)?;
+        let mut pools = Self::from_settings(cfg, &settings)?;
+        // Removing a configured pool could strand live or retired generations.
+        // Do this check even when the operator accidentally omitted the file.
+        let pinned = run_read(db.clone(), |tx| {
+            tx.scan(
+                Table::Host,
+                KeyRange::prefix(REGISTRY, &mut Vec::new()),
+                65,
+                Dir::Asc,
+            )
+        })
+        .await?;
+        for (k, v) in pinned {
+            let name = std::str::from_utf8(&k[REGISTRY.len()..])
+                .map_err(|_| invalid("invalid pool record"))?;
+            let record: Record = decode_row(Table::Host, &v)?;
+            if !record.active && !settings.pools.contains_key(name) {
+                // An interrupted first attach cannot have accepted a space.
+                continue;
+            }
+            let driver = settings
+                .pools
+                .get(name)
+                .ok_or_else(|| invalid(format!("restore the configuration of pool {name}")))?;
+            if record.location != driver.fingerprint()? {
+                return Err(invalid(format!(
+                    "pool {name} changed location; create a new pool and migrate the space"
+                ))
+                .into());
+            }
+        }
+        for (name, driver) in settings.pools {
+            let id = pool_id(&name);
+            let location = driver.fingerprint()?;
+            let identity = crate::ids::random_bytes::<32>()
+                .map_err(|_| invalid("pool identity unavailable"))?;
+            let key = name.clone();
+            let record = run_write(db.clone(), move |tx| {
+                if let Some(r) = get::<Record>(tx, REGISTRY, key.as_bytes())? {
+                    if r.location != location {
+                        return Err(invalid("pool location changed concurrently"));
+                    }
+                    return Ok(r);
+                }
+                let pending = Record {
+                    location,
+                    identity,
+                    active: false,
+                };
+                put(tx, REGISTRY, key.as_bytes(), &pending)?;
+                Ok(pending)
+            })
+            .await?;
+            let backend = match driver {
+                config::Driver::S3 { config } => Backend::S3(
+                    S3BlobStore::named(
+                        &config,
+                        db.clone(),
+                        [b"storage/s3/1/".as_slice(), &id].concat(),
+                        record.active,
+                    )
+                    .await?,
+                ),
+                #[cfg(target_os = "linux")]
+                config::Driver::Filesystem { root, mount } => Backend::Disk(
+                    tokio::task::spawn_blocking(move || {
+                        disk::Disk::open(root, mount, record.identity, !record.active)
+                    })
+                    .await
+                    .map_err(|_| invalid("filesystem attach task failed"))??,
+                ),
+                #[cfg(not(target_os = "linux"))]
+                config::Driver::Filesystem { .. } => {
+                    return Err(invalid("filesystem pools require Linux").into());
+                }
+            };
+            if !record.active {
+                run_write(db.clone(), move |tx| {
+                    let mut r: Record = get(tx, REGISTRY, name.as_bytes())?
+                        .ok_or_else(|| invalid("lost pool record"))?;
+                    if r.identity != record.identity || r.location != location {
+                        return Err(invalid("pool changed during attachment"));
+                    }
+                    r.active = true;
+                    put(tx, REGISTRY, name.as_bytes(), &r)
+                })
+                .await?;
+            }
+            if pools.backends.insert(id, backend).is_some() {
+                return Err(invalid("duplicate storage pool ID").into());
+            }
+        }
+        Ok(pools)
+    }
+
+    pub fn list(&self) -> impl Iterator<Item = &PoolInfo> {
+        self.names.values()
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    pub async fn check(&self) -> Result<(), BlobError> {
+        futures_util::future::try_join_all(
+            self.backends
+                .values()
+                .map(|backend| async move { backend.store(&[0; 16]).check().await }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub fn resolve(&self, target: Target) -> Result<Arc<dyn BlobStore>, BlobError> {
+        self.backends
+            .get(&target.pool)
+            .map(|backend| backend.store(&target.space))
+            .ok_or(BlobError::Config("unavailable storage pool"))
+    }
+
+    fn effective(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        owner: Option<&Account>,
+    ) -> Result<Defaults, StoreError> {
+        let mut result = self.defaults.clone();
+        if let Some(owner) = owner {
+            if let Some(defaults) = self.configured.get(owner) {
+                result.overlay(defaults);
+            }
+            if self.enabled()
+                && let Some(defaults) = get::<Defaults>(tx, USER, owner)?
+            {
+                result.overlay(&defaults);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn policy(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        mut base: SpacePolicy,
+        owner: Option<&Account>,
+    ) -> ApiResult<SpacePolicy> {
+        if let Some(home) = self.effective(tx, owner)?.home {
+            if !base.allows(home) {
+                return Err(ApiError::invalid("assigned home profile is disabled"));
+            }
+            base.home = home;
+        }
+        Ok(base)
+    }
+
+    pub(crate) fn bind_new(
+        &self,
+        tx: &mut (impl WriteTx + ?Sized),
+        space: Space,
+        owner: Account,
+        parent: Option<Space>,
+        mode: Confidentiality,
+    ) -> ApiResult<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let assignment = if let Some(parent) = parent {
+            // Folder grants stay with the parent, including legacy storage.
+            get::<Assignment>(tx, BINDING, &parent)?
+        } else {
+            self.effective(tx, Some(&owner))?.for_profile(mode)
+        };
+        if let Some(assignment) = assignment {
+            if !self.names.contains_key(&assignment.pool) {
+                return Err(ApiError::unavailable());
+            }
+            put(tx, BINDING, &space, &assignment)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn target(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        space: Space,
+    ) -> ApiResult<Option<Target>> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        get::<Assignment>(tx, BINDING, &space)?
+            .map(|assignment| {
+                if !self.names.contains_key(&assignment.pool) {
+                    return Err(ApiError::unavailable());
+                }
+                Ok(assignment.target(space))
+            })
+            .transpose()
+    }
+}

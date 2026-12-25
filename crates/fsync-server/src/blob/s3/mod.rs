@@ -16,10 +16,13 @@ const TAG: &[u8] = b"s3-v1:";
 const PENDING: &[u8] = b"s3-pending:";
 const MISMATCH: &str = "Metadata and the S3 prefix do not match. Restore the paired bucket and database or check the storage settings.";
 
+#[derive(Clone)]
 pub(crate) struct S3BlobStore {
+    volume_key: Arc<[u8]>,
+    marker: Path,
     objects: Arc<dyn ObjectStore>,
     prefix: Path,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     bulk_delete: bool,
     db: Arc<dyn MetaStore>,
     identity: Bytes,
@@ -78,6 +81,33 @@ impl S3BlobStore {
         db: Arc<dyn MetaStore>,
         objects: Arc<dyn ObjectStore>,
     ) -> Result<Self, StorageOpenError> {
+        Self::attach_at(cfg, db, objects, volume::ID.into(), false).await
+    }
+
+    pub(crate) async fn named(
+        cfg: &S3Config,
+        db: Arc<dyn MetaStore>,
+        volume_key: Vec<u8>,
+        active: bool,
+    ) -> Result<Self, StorageOpenError> {
+        cfg.validate()?;
+        Self::attach_at(
+            cfg,
+            db,
+            Arc::new(cfg.client().await?),
+            volume_key.into(),
+            active,
+        )
+        .await
+    }
+
+    async fn attach_at(
+        cfg: &S3Config,
+        db: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+        volume_key: Arc<[u8]>,
+        active: bool,
+    ) -> Result<Self, StorageOpenError> {
         let prefix = Path::from(cfg.prefix.as_str());
         let marker = prefix.clone().join(MARKER);
         let scope = blake3::hash(
@@ -90,10 +120,14 @@ impl S3BlobStore {
             )
             .as_bytes(),
         );
-        let current = run_read(db.clone(), |tx| tx.get(Table::Host, volume::ID)).await?;
+        let key = volume_key.clone();
+        let current = run_read(db.clone(), move |tx| tx.get(Table::Host, &key)).await?;
         let record = if let Some(v) = current {
             v
         } else {
+            if active {
+                return Err(mismatch().into());
+            }
             let occupied = objects
                 .list(Some(&prefix))
                 .next()
@@ -104,14 +138,15 @@ impl S3BlobStore {
             let id = crate::ids::random_bytes::<32>()
                 .map_err(|_| StoreError::Backend("cannot generate S3 volume id".into()))?;
             let pending = [PENDING, scope.as_bytes(), &id].concat();
+            let key = volume_key.clone();
             run_write(db.clone(), move |tx| {
-                if let Some(v) = tx.get(Table::Host, volume::ID)? {
+                if let Some(v) = tx.get(Table::Host, &key)? {
                     return Ok(v);
                 }
-                if occupied || !volume::empty(tx)? {
+                if occupied || (&*key == volume::ID && !volume::empty(tx)?) {
                     return Err(mismatch());
                 }
-                tx.put(Table::Host, volume::ID, &pending)?;
+                tx.put(Table::Host, &key, &pending)?;
                 Ok(pending.clone())
             })
             .await?
@@ -130,15 +165,16 @@ impl S3BlobStore {
             }
             verify_marker(objects.as_ref(), &marker, &identity).await?;
             let active = identity.clone();
+            let key = volume_key.clone();
             run_write(db.clone(), move |tx| {
-                let current = tx.get(Table::Host, volume::ID)?.ok_or_else(mismatch)?;
+                let current = tx.get(Table::Host, &key)?.ok_or_else(mismatch)?;
                 if current == active {
                     return Ok(());
                 }
                 if current != record {
                     return Err(mismatch());
                 }
-                tx.put(Table::Host, volume::ID, &active)
+                tx.put(Table::Host, &key, &active)
             })
             .await?;
             identity
@@ -155,9 +191,18 @@ impl S3BlobStore {
             prefix,
             db,
             identity,
-            slots: Semaphore::new(cfg.max_requests),
+            slots: Arc::new(Semaphore::new(cfg.max_requests)),
+            marker,
+            volume_key,
             bulk_delete: cfg.bulk_delete,
         })
+    }
+
+    pub(crate) fn for_space(&self, space: &[u8; 16]) -> Self {
+        Self {
+            prefix: self.prefix.clone().join("spaces").join(hex::encode(space)),
+            ..self.clone()
+        }
     }
 
     fn path(&self, key: BlobKey) -> Path {
@@ -184,19 +229,15 @@ impl BlobStore for S3BlobStore {
 
     fn check(&self) -> BoxFut<'_, Result<(), BlobError>> {
         Box::pin(async move {
-            let id = run_read(self.db.clone(), |tx| tx.get(Table::Host, volume::ID))
+            let key = self.volume_key.clone();
+            let id = run_read(self.db.clone(), move |tx| tx.get(Table::Host, &key))
                 .await
                 .map_err(|_| BlobError::Unavailable("checking S3 attachment"))?;
             if id.as_deref() != Some(self.identity.as_ref()) {
                 return Err(BlobError::Config(MISMATCH));
             }
             let _slot = self.permit().await?;
-            verify_marker(
-                self.objects.as_ref(),
-                &self.prefix.clone().join(MARKER),
-                &self.identity,
-            )
-            .await
+            verify_marker(self.objects.as_ref(), &self.marker, &self.identity).await
         })
     }
 

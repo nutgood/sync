@@ -84,6 +84,7 @@ async fn reservations(db: Db, owner: [u8; 32], space: [u8; 16]) -> Vec<StageCtx>
                 },
             )?;
             contexts.push(StageCtx {
+                placement: None,
                 reservation_id: rid,
                 space_id: space,
                 writer: owner,

@@ -28,8 +28,23 @@ async fn object(st: &AppState, id: ChunkId) -> Vec<u8> {
     .unwrap()
     .unwrap();
     let key = BlobKey(row.object.unwrap_or(id.0));
-    assert_eq!(st.blobs.len(key).await.unwrap(), Some(row.size));
-    let bytes = st.blobs.get_range(key, 0, row.size).await.unwrap().to_vec();
+    let store = if let Some(place) = row.placement {
+        assert!(row.object.is_some());
+        assert_eq!(
+            st.blobs.len(key).await.unwrap(),
+            None,
+            "bytes leaked into the fallback store"
+        );
+        st.pools.resolve(place).unwrap()
+    } else {
+        assert!(
+            st.cfg.storage_file.is_none(),
+            "unnamed object in a named space"
+        );
+        st.blobs.clone()
+    };
+    assert_eq!(store.len(key).await.unwrap(), Some(row.size));
+    let bytes = store.get_range(key, 0, row.size).await.unwrap().to_vec();
     assert_eq!(fsync_chunk::chunk_id(&bytes), id);
     bytes
 }
@@ -317,6 +332,59 @@ fn managed_disk_plaintext() {
     ));
 }
 
+// Keep the server's ordinary store separate to catch fallback and cleanup mistakes.
+async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = opts.config.get_or_insert_with(Config::default);
+    let driver = if let Some(mut s3) = cfg.s3.take() {
+        s3.sqlite = false;
+        format!(
+            "driver = \"s3\"\n[pools.library.config]\n{}",
+            toml::to_string(&s3).unwrap()
+        )
+    } else {
+        let path = dir.path().join("private");
+        std::fs::create_dir(&path).unwrap();
+        format!(
+            "driver = \"filesystem\"\nmount = \"local\"\nroot = {:?}",
+            path.canonicalize().unwrap()
+        )
+    };
+    let file = dir.path().join("storage.toml");
+    std::fs::write(
+        &file,
+        format!(
+            r#"[defaults]
+e2ee = {{ pool = "library" }}
+plaintext = {{ pool = "library" }}
+[pools.library]
+{driver}
+"#
+        ),
+    )
+    .unwrap();
+    cfg.storage_file = Some(file);
+    conformance(opts, mode).await;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_disk_pool_e2ee() {
+    run_local(named_conformance(
+        TestOptions::default(),
+        Confidentiality::E2ee,
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_disk_pool_plaintext() {
+    run_local(named_conformance(
+        TestOptions::default(),
+        Confidentiality::Plaintext,
+    ));
+}
+
 #[test]
 #[ignore = "use scripts/test-storage.py with disposable PostgreSQL and RustFS"]
 fn managed_external() {
@@ -344,7 +412,11 @@ fn managed_external() {
         Ok("e2ee") => Confidentiality::E2ee,
         _ => panic!("set the test profile explicitly"),
     };
-    run_local(conformance(opts, mode));
+    if std::env::var("FSYNC_TEST_POOL").as_deref() == Ok("named") {
+        run_local(named_conformance(opts, mode));
+    } else {
+        run_local(conformance(opts, mode));
+    }
 }
 
 fn plaintext_login_options() -> TestOptions {

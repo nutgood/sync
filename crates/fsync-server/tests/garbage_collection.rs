@@ -48,6 +48,7 @@ fn seed(tx: &mut dyn WriteTx, rows: &[Retired], now: i64) -> Result<(), StoreErr
             tx,
             &blob::key(&r.chunk),
             &BlobRow {
+                placement: None,
                 size,
                 owners: 1,
                 object: Some(r.physical),
@@ -288,6 +289,7 @@ async fn popular_chunk_keeps_other_owners_and_only_retires_on_last_release() {
             tx,
             &blob::key(&chunk),
             &BlobRow {
+                placement: None,
                 size: row.size,
                 owners: 2,
                 object: Some(physical),
@@ -399,6 +401,7 @@ async fn file_errors_do_not_starve_later_pages_or_housekeeping() {
             tx,
             &blob::key(&id(1)),
             &BlobRow {
+                placement: None,
                 size: 4,
                 owners: 1,
                 object: None,

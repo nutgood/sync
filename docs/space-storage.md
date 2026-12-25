@@ -44,6 +44,65 @@ A managed pool stores immutable containers, including manifests and revisions.
 An S3 reader can reconstruct plaintext files from them. A file is generally
 spread across multiple objects. A managed prefix is exclusively owned by Sync.
 
+## Named storage pools
+
+Set `FSYNC_STORAGE_FILE` to a private TOML file on each API replica. An
+omitted assignment uses the original object store. Existing spaces retain
+their original assignment. The example uses a private S3 prefix for new
+readable spaces and a separate NFS export for encrypted spaces.
+
+```toml
+[defaults]
+plaintext = { pool = "cloud", layout = "managed" }
+e2ee = { pool = "nas" }
+
+[pools.cloud]
+driver = "s3"
+[pools.cloud.config]
+bucket = "my-drive"
+prefix = "sync/managed"
+region = "us-east-1"
+access_key_id_file = "/run/secrets/key-id"
+secret_access_key_file = "/run/secrets/key-secret"
+
+[pools.nas]
+driver = "filesystem"
+mount = "nfs"
+root = "/mnt/nas/managed"
+
+[tenants.studio]
+accounts = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+[tenants.studio.defaults]
+e2ee = { pool = "cloud" }
+
+[users."aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+plaintext = { pool = "nas" }
+```
+
+Use lowercase hex Sync account IDs. The server applies the installation,
+tenant and user defaults in that order, one field at a time. A user can
+belong to one tenant. An optional `home` field suggests a profile for a
+new home. Global creation and enrollment limits still apply. Granting a
+folder creates a child space with its parent's pool. Objects already shared
+with the parent keep the original reference.
+
+Use a **new, empty, private** directory or S3 prefix for each pool. Back up
+the database and all pool roots together, including their volume markers.
+Keep the same configuration on every replica. Start every replica with
+support for placements before enabling this option. Older servers cannot
+interpret the new locations. Older clients can still use E2EE unchanged.
+A missing or replaced storage root fails checks. Never delete a marker,
+rename a pool or point an existing name at a different location.
+
+Filesystem pools require Linux. Choose `mount = "local"`, `"nfs"` or `"smb"`
+for a directory on the corresponding mount. Local directories require a
+single API process. The filesystem must honor exclusive create, coherent
+reads and durable file and directory sync. An S3 pool uses the same settings
+as the [object store](object-storage.md), including conditional create.
+Provider credentials and physical paths stay on the API host. Readiness
+checks include all configured pools. Test the exact mount or object-store
+implementation with disposable data before entrusting it with real data.
+
 ## Application API
 
 Call `sync.space_policy()?` before presenting the choice. A host that implements
@@ -56,7 +115,7 @@ use fsync_client::{Confidentiality, Error, Space, Sync};
 
 async fn readable_home(sync: &Sync) -> Result<Space, Error> {
     sync.sign_in_plaintext().await?;
-    let home = sync.space_with_confidentiality("My Drive", Confidentiality::Plaintext).await?;
+    let home = sync.home("My Drive", Confidentiality::Plaintext).await?;
     assert_eq!(home.confidentiality()?, Confidentiality::Plaintext);
     Ok(home)
 }
