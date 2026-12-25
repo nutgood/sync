@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
+import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { action, add, button, bytes, heading, open, reloadDocument, screenshot, signOut, sync } from "./actions";
+import { action, add, button, bytes, createLink, heading, open, reloadDocument, screenshot, signOut, sync } from "./actions";
 import { driveWeb } from "./drive-web";
 import { expect, finishSetup, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
@@ -93,11 +95,15 @@ for (const mode of ["reload","close","sign out","cancel","expire"]) {
 
 const previous=process.env.DRIVE_TEST_DEPLOYED_WEB;
 const bin=process.env.DRIVE_WEB_BIN;
-test("a separate OIDC Drive upgrades two tabs without a second login",async({page,context})=>{
+test("three OIDC tabs recover offline files through a Drive update and Sync restart",async({page,context,browser})=>{
   test.skip(!previous || !bin,"Set DRIVE_TEST_DEPLOYED_WEB and DRIVE_WEB_BIN for a split deployment upgrade");
   const provider=new Provider();
   const host=await split(provider);
   const older=driveWeb(bin!,host.app,host.api,previous);
+  const writers=()=>page.evaluate(async()=>
+    (await navigator.locks.query()).held?.filter(lock=>lock.name?.startsWith("drive-v1-")).length);
+  const name="Survey.bin";
+  const original=randomBytes(1_260_019);
   try {
     await host.stop();
     await older.start();
@@ -105,19 +111,42 @@ test("a separate OIDC Drive upgrades two tabs without a second login",async({pag
     await button(page,"Continue with Northwind").click();
     await finishSetup(page);
     const other=await context.newPage();
-    await other.goto(host.app);
-    await expect(heading(other,"My drive")).toBeVisible();
+    const last=await context.newPage();
+    for (const tab of [other,last]) {
+      await tab.goto(host.app);
+      await expect(heading(tab,"My drive")).toBeVisible();
+    }
+    await sync(page);
+    expect(await writers()).toBe(1);
+    await host.server.stop();
+    await add(page,name,original,"application/octet-stream");
+    await expect(open(last,name)).toBeVisible();
     await older.stop();
     await host.start();
-    await reloadDocument(page);
-    await expect(waiting(page)).toBeVisible();
-    await reloadDocument(other);
-    for (const tab of [page,other]) await expect(button(tab,"Account menu for "+provider.email)).toBeVisible();
-    await add(page,"Updated.txt","Shared after the release");
-    await expect(open(other,"Updated.txt")).toBeVisible();
-    await sync(other);
-    await signOut(other);
-    await expect(button(page,"Continue with Northwind")).toBeVisible();
+    for (const tab of [page,other]) {
+      await reloadDocument(tab);
+      await expect(waiting(tab)).toBeVisible();
+    }
+    expect(await writers()).toBe(1);
+    await add(last,"Observation.txt","Saved in the last tab while offline");
+    await host.server.start(false,resolve("dist-admin"));
+    await reloadDocument(last);
+    for (const tab of [page,other,last]) {
+      await expect(button(tab,"Account menu for "+provider.email)).toBeVisible();
+      await expect(open(tab,name)).toBeVisible();
+      await expect(open(tab,"Observation.txt")).toBeVisible();
+    }
+    await sync(page);
+    expect(await writers()).toBe(1);
+    const link=await createLink(page,name);
+    const guest=await browser.newPage();
+    try {
+      await guest.goto(link);
+      const result=await bytes(guest,()=>button(guest,"Download").click());
+      expect(result.data.equals(original)).toBe(true);
+    } finally { await guest.close(); }
+    await signOut(page);
+    for (const tab of [other,last]) await expect(button(tab,"Continue with Northwind")).toBeVisible();
     expect(provider.exchanges).toBe(1);
   } finally {
     await older.stop();

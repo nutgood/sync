@@ -44,6 +44,6 @@ export DRIVE_BIN="$tmp/drive" DRIVE_TEST_BUNDLE=1
 export LD_LIBRARY_PATH="$tmp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cd drive
 node_modules/.bin/playwright test --workers=1 --output="$tmp/results" \
-    tests/trash.spec.ts tests/refresh.spec.ts \
-    --grep 'blocked upload|permanently deleted destination|shared worker can reopen|a refresh resumes|a rollback can'
+    tests/trash.spec.ts tests/refresh.spec.ts tests/release-tabs.spec.ts \
+    --grep 'blocked upload|permanently deleted destination|shared worker can reopen|a refresh resumes|a rollback can|a tab updates while the previous build is open'
 node_modules/.bin/playwright test --config playwright.proof.ts --output="$tmp/proof"

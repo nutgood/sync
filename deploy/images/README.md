@@ -89,6 +89,10 @@ fresh device. The temporary host runs only during tests. The rollback
 test uses a space on tree engine 1.
 After an owner enables tree engine 2, every client needs to support it.
 
+The [tab update checks](../../drive/tests/release-tabs.spec.ts) use the
+combined image and change the worker URL between page loads. They cover a
+staggered reload, closing the last old tab, cancellation, expiry and sign-out.
+
 ```sh
 (cd drive && npm ci && ./node_modules/.bin/playwright install chromium)
 deploy/images/test-upgrade.sh
