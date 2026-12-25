@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use fsync_crypto::CryptoError;
 use fsync_crypto::kem::KemKeyPair;
-use fsync_crypto::secret::{AeadKey, BridgeKey, DedupKey, KeySeed, SpaceEpochKey, SpaceTagKey};
+use fsync_crypto::secret::{BridgeKey, DedupKey, KeySeed, SpaceEpochKey, SpaceTagKey};
 use fsync_crypto::wrap::{kem_unwrap, sym_unwrap};
 use fsync_proto::ids::{MemberId, SpaceId};
 use fsync_proto::keyring::{
@@ -19,6 +19,7 @@ use crate::inner::{Identity, Inner, KeyringView};
 /// Keys of one epoch of one space (C-8.4): `SEK_e` and the three secrets unwrapped from the
 /// epoch entry under `K_meta`.
 pub(crate) struct EpochKeys {
+    pub confidentiality: fsync_proto::Confidentiality,
     pub epoch: u32,
     pub sek: SpaceEpochKey,
     pub stk: SpaceTagKey,
@@ -43,6 +44,7 @@ impl EpochKeys {
     /// `MetaMountSeed` under `K_meta = SEK_e.meta_key()`).
     pub(crate) fn open(
         space: &SpaceId,
+        confidentiality: fsync_proto::Confidentiality,
         body: &EpochBody,
         sek: SpaceEpochKey,
     ) -> Result<EpochKeys, CryptoError> {
@@ -51,6 +53,7 @@ impl EpochKeys {
         let dk = sym_unwrap(&km, &body.dk_wrap, &body.dk_ad(space))?;
         let ms = sym_unwrap(&km, &body.mount_wrap, &body.mount_ad(space))?;
         Ok(EpochKeys {
+            confidentiality,
             epoch: body.epoch,
             sek,
             stk: SpaceTagKey::from_slice(&stk[..])?,
@@ -61,8 +64,12 @@ impl EpochKeys {
     }
 
     /// `K_op` (crypto.md C-13).
-    pub(crate) fn op_key(&self) -> AeadKey {
-        self.sek.op_key()
+    pub(crate) fn payloads(&self) -> fsync_proto::op::PayloadCodec {
+        use fsync_proto::{Confidentiality, op::PayloadCodec};
+        match self.confidentiality {
+            Confidentiality::E2ee => PayloadCodec::E2ee(self.sek.op_key()),
+            Confidentiality::Plaintext => PayloadCodec::Plaintext,
+        }
     }
 }
 
@@ -168,7 +175,7 @@ impl<'a> Deriver<'a> {
             .step_direct(s, body)
             .or_else(|| self.step_member_entry(s, view, e))
             .or_else(|| self.step_mount(s, view, body))?;
-        let k = EpochKeys::open(s, body, sek).ok()?;
+        let k = EpochKeys::open(s, view.state.confidentiality(), body, sek).ok()?;
         Some(self.insert(s, k))
     }
 
@@ -296,7 +303,7 @@ impl<'a> Deriver<'a> {
             }
         };
         let (_, body) = epoch_body(view, e)?;
-        let k = EpochKeys::open(s, body, sek).ok()?;
+        let k = EpochKeys::open(s, view.state.confidentiality(), body, sek).ok()?;
         Some(self.insert(s, k))
     }
 

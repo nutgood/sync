@@ -373,6 +373,20 @@ fn seal_open() {
         node_tag: NodeTag([0x88; 32]),
     };
     let env = seal_op(&k, &space, fields.clone(), &h, &b).unwrap();
+    let clear = PayloadCodec::Plaintext
+        .encode(&space, fields.clone(), &h, &b)
+        .unwrap();
+    let clear: OpEnvelope = from_slice(&clear.to_cbor()).unwrap();
+    assert_eq!(clear.ct.len(), env.ct.len());
+    assert_eq!(decode_plaintext_op(&clear).unwrap(), (h.clone(), b.clone()));
+    assert!(decode_plaintext_op(&env).is_err());
+    assert!(open_op(&k, &space, &clear).is_err());
+    let mut overlong = clear.clone();
+    overlong.ct.0.extend([0; PAD_BLOCK]);
+    assert!(decode_plaintext_op(&overlong).is_err());
+    let mut invalid = clear;
+    invalid.nonce[0] = 1;
+    assert!(decode_plaintext_op(&invalid).is_err());
     assert_eq!(env.ct.len(), 256);
     let rt: OpEnvelope = from_slice(&env.to_cbor()).unwrap();
     assert_eq!(open_op(&k, &space, &rt).unwrap(), (h.clone(), b.clone()));

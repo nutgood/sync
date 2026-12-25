@@ -24,7 +24,7 @@ use fsync_crypto::{
 use fsync_proto::{
     codec::{Decode, DecodeError, Decoder, Encode, Encoder, Result as CodecResult, from_slice},
     ids::{EdgesHash, Hash32},
-    op::{OpEnvelope, OpPlain, PayloadBody, SnapshotBody, SnapshotPlain, file_key_ad, open_op},
+    op::{OpEnvelope, OpPlain, PayloadBody, SnapshotBody, SnapshotPlain, file_key_ad},
 };
 use fsync_tree::{
     ROOT,
@@ -215,8 +215,10 @@ impl BlobRef {
         let OpPlain::Snapshot(plain) = &companion.plain else {
             return Err(bad());
         };
-        let (header, PayloadBody::Snapshot(body)) =
-            open_op(&keys.op_key(), &space, companion).map_err(|_| bad())?
+        let (header, PayloadBody::Snapshot(body)) = keys
+            .payloads()
+            .decode(&space, companion)
+            .map_err(|_| bad())?
         else {
             return Err(bad());
         };

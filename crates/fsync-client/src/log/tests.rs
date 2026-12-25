@@ -395,7 +395,7 @@ fn epoch_at_keyring() {
     let b = custom_batch(
         &env.sp.space_id,
         &env.id,
-        &k0.op_key(),
+        &k0.sek.op_key(),
         &k0.stk,
         0,
         3,
@@ -418,7 +418,7 @@ fn keyring_anchor() {
     let b = custom_batch(
         &env.sp.space_id,
         &env.id,
-        &k0.op_key(),
+        &k0.sek.op_key(),
         &k0.stk,
         0,
         2,
@@ -655,7 +655,7 @@ fn keyring_ahead() {
     let b = custom_batch(
         &env.sp.space_id,
         &env.id,
-        &k.op_key(),
+        &k.sek.op_key(),
         &k.stk,
         0,
         5,
@@ -898,7 +898,7 @@ fn key_unavailable_mid_group_commits_prefix_only() {
     let b1 = custom_batch(
         &env.sp.space_id,
         &env.id,
-        &k0.op_key(),
+        &k0.sek.op_key(),
         &k0.stk,
         0,
         2,
@@ -915,7 +915,7 @@ fn key_unavailable_mid_group_commits_prefix_only() {
     let b2 = custom_batch(
         &env.sp.space_id,
         &env.id,
-        &k1.op_key(),
+        &k1.sek.op_key(),
         &k1.stk,
         1,
         3,

@@ -360,6 +360,7 @@ async fn build(
             .collect(),
     };
     let ckeys = EpochKeys {
+        confidentiality: pview.state.confidentiality(),
         epoch: 0,
         sek: secrets.sek.clone(),
         stk: secrets.stk.clone(),

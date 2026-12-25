@@ -6,7 +6,7 @@ use std::rc::Rc;
 use fsync_proto::codec::Decoder;
 use fsync_proto::ids::{MemberId, SpaceId};
 use fsync_proto::keyring::{History, KeyringBody, MemberBody, WrapType};
-use fsync_proto::op::{OpEnvelope, PayloadBody, open_op};
+use fsync_proto::op::{OpEnvelope, PayloadBody};
 use fsync_tree::journal::{Header, Record, Stream};
 use fsync_tree::{ROOT, payload};
 
@@ -240,8 +240,10 @@ impl StreamReader {
             let keys = Deriver::new(&self.space.inner)
                 .epoch_keys(&self.space.id, env.epoch)
                 .ok_or(Error::KeyUnavailable)?;
-            let (_, PayloadBody::Meta(raw)) =
-                open_op(&keys.op_key(), &self.space.id, &env).map_err(|_| invalid())?
+            let (_, PayloadBody::Meta(raw)) = keys
+                .payloads()
+                .decode(&self.space.id, &env)
+                .map_err(|_| invalid())?
             else {
                 return Err(invalid());
             };

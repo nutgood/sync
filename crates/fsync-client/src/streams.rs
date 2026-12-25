@@ -33,7 +33,7 @@ use std::rc::Rc;
 use fsync_proto::codec::from_slice;
 use fsync_proto::ids::Head;
 use fsync_proto::log::{Batch, split_log_record};
-use fsync_proto::op::{PayloadBody, PayloadHeader, open_op};
+use fsync_proto::op::{PayloadBody, PayloadHeader};
 use fsync_tree::journal::{Header, MAX_PARTS, PART_BYTES, Stream};
 
 use crate::inner::{Inner, KeyringView, SpaceCell};
@@ -248,7 +248,8 @@ impl Log {
         let keys = Deriver::new(&self.0.inner)
             .epoch_keys(&cell.id, op.epoch)
             .ok_or(Error::KeyUnavailable)?;
-        open_op(&keys.op_key(), &cell.id, op)
+        keys.payloads()
+            .decode(&cell.id, op)
             .map_err(|_| Error::FaultyWriter("invalid operation".into()))
     }
 }

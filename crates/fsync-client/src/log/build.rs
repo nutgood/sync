@@ -6,7 +6,6 @@ use fsync_proto::ids::{NodeId, NodeTag, SpaceId};
 use fsync_proto::log::Batch;
 use fsync_proto::op::{
     ENVELOPE_VERSION, EnvelopeFields, OpKind, OpPlain, PayloadBody, PayloadHeader, file_key_ad,
-    seal_op,
 };
 use fsync_tree::{MetaOp, TreeOp, payload};
 
@@ -110,7 +109,7 @@ pub(crate) fn build_batch_in_epoch(
         ));
     }
     // Step 2.
-    let k_op = keys.op_key();
+    let codec = keys.payloads();
     let marker = crate::blobs::refresh_descriptor(*space, keys, ops)?;
     let mut sealed = Vec::with_capacity(ops.len());
     for (index, original) in ops.iter().enumerate() {
@@ -174,23 +173,23 @@ pub(crate) fn build_batch_in_epoch(
             }
             payload.engine_version = version.max(1);
         }
-        let env = seal_op(
-            &k_op,
-            space,
-            EnvelopeFields {
-                epoch,
-                plain,
-                suite: 1,
-                version: ENVELOPE_VERSION,
-                node_tag,
-            },
-            &payload,
-            &body,
-        )
-        .map_err(|e| match e {
-            fsync_proto::op::SealError::Rng(_) => Error::Rng,
-            other => Error::Protocol(format!("seal: {other}")),
-        })?;
+        let env = codec
+            .encode(
+                space,
+                EnvelopeFields {
+                    epoch,
+                    plain,
+                    suite: 1,
+                    version: ENVELOPE_VERSION,
+                    node_tag,
+                },
+                &payload,
+                &body,
+            )
+            .map_err(|e| match e {
+                fsync_proto::op::SealError::Rng(_) => Error::Rng,
+                other => Error::Protocol(format!("seal: {other}")),
+            })?;
         sealed.push(env);
     }
     // Steps 3–4.

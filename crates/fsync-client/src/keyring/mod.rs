@@ -868,7 +868,7 @@ pub(crate) async fn load_epoch_keys(inner: &Inner, cell: &SpaceCell) -> Result<(
             continue;
         };
         let sek = fsync_crypto::secret::SpaceEpochKey::from_slice(&v)?;
-        let ek = keys::EpochKeys::open(&cell.id, body, sek)
+        let ek = keys::EpochKeys::open(&cell.id, view.state.confidentiality(), body, sek)
             .map_err(|_| Error::Store(crate::host::StoreError::Corrupt("epoch key".into())))?;
         ek.persisted.set(true);
         inner

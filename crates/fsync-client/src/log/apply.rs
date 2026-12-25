@@ -6,7 +6,7 @@ use fsync_proto::ids::{AccountId, DeviceId, NodeTag, SpaceId, VersionId};
 use fsync_proto::log::Batch;
 use fsync_proto::op::{
     OpEnvelope, OpKind, OpPlain, OpenError, PayloadBody, TREE_ENGINE, check_node_tag, file_key_ad,
-    open_op, payload_bytes,
+    payload_bytes,
 };
 use fsync_tree::{
     DocInput, HeadKind, Input, MountInput, NoEffect, RewrapInput, SnapshotInput, VersionInput,
@@ -65,11 +65,13 @@ pub(crate) fn decode_ops(
     let Some(keys) = keys else {
         return Err(Stop::KeyUnavailable);
     };
-    let k_op = keys.op_key();
+    let codec = keys.payloads();
     let mut out = Vec::with_capacity(batch.ops.len());
     for (i, env) in batch.ops.iter().enumerate() {
         let index = i as u32;
-        out.push(decode_one(space, view, keys, &k_op, batch, seq, index, env));
+        out.push(decode_one(
+            space, view, keys, &codec, batch, seq, index, env,
+        ));
     }
     validate_stream_batch(inner, view, keys, batch, seq, &mut out)?;
     Ok(out)
@@ -172,7 +174,7 @@ fn decode_one(
     space: &SpaceId,
     view: &KeyringView,
     keys: &EpochKeys,
-    k_op: &fsync_crypto::secret::AeadKey,
+    codec: &fsync_proto::op::PayloadCodec,
     batch: &Batch,
     seq: u64,
     index: u32,
@@ -185,7 +187,7 @@ fn decode_one(
         event: faulty(*space, seq, index, why),
     };
     // Step 1: open.
-    let (header, body) = match open_op(k_op, space, env) {
+    let (header, body) = match codec.decode(space, env) {
         Ok(x) => x,
         Err(OpenError::Aead(_)) => return invalid(NoEffect::Undecryptable, "undecryptable"),
         Err(OpenError::Payload(_)) => return invalid(NoEffect::Malformed, "malformed payload"),

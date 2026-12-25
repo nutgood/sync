@@ -12,7 +12,7 @@ use fsync_proto::codec::{
 };
 use fsync_proto::ids::{ChunkId, EdgesHash, Hash32, ManifestId};
 use fsync_proto::log::{Batch, split_log_record};
-use fsync_proto::op::{OpPlain, PayloadBody, ViewBody, ViewPlain, open_op};
+use fsync_proto::op::{OpPlain, PayloadBody, ViewBody, ViewPlain};
 use fsync_tree::{NodeRecord, ROOT, keys::node_key, payload, tree_keys};
 
 use super::{Bounds, Publication, Rows, View, ViewDef, ViewPage, ViewRead, ViewSource, decode_row};
@@ -321,7 +321,7 @@ impl View {
         };
         let id = self.space.id;
         let keys = Deriver::new(&self.space.inner).epoch_keys(&id, meta.epoch)?;
-        let (_, PayloadBody::Meta(raw)) = open_op(&keys.op_key(), &id, meta).ok()? else {
+        let (_, PayloadBody::Meta(raw)) = keys.payloads().decode(&id, meta).ok()? else {
             return None;
         };
         let mut op = payload::decode_meta(raw.as_bytes()).ok()?;
@@ -399,8 +399,10 @@ impl View {
         let keys = Deriver::new(inner)
             .epoch_keys(&s, announcement.epoch)
             .ok_or(Error::KeyUnavailable)?;
-        let (_, PayloadBody::View(body)) =
-            open_op(&keys.op_key(), &s, announcement).map_err(|_| invalid())?
+        let (_, PayloadBody::View(body)) = keys
+            .payloads()
+            .decode(&s, announcement)
+            .map_err(|_| invalid())?
         else {
             return Err(invalid());
         };

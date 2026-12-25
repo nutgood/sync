@@ -850,6 +850,79 @@ pub enum OpenError {
     Payload(DecodeError),
 }
 
+/// Payload encoding for one verified space epoch. A batch signature covers
+/// the complete envelope in both cases. Never infer this choice from `ct`.
+pub enum PayloadCodec {
+    /// The original authenticated-encryption format (E-16.3).
+    E2ee(AeadKey),
+    /// A signed, server-readable payload.
+    Plaintext,
+}
+
+// Occupies the original tag budget so batch sizing and limits are identical.
+const CLEAR_PREFIX: &[u8; TAG] = b"fsync-plain-op-1";
+
+impl PayloadCodec {
+    /// Build an envelope for inclusion in a signed batch.
+    pub fn encode(
+        &self,
+        space: &SpaceId,
+        fields: EnvelopeFields,
+        header: &PayloadHeader,
+        body: &PayloadBody,
+    ) -> core::result::Result<OpEnvelope, SealError> {
+        match self {
+            Self::E2ee(key) => seal_op(key, space, fields, header, body),
+            Self::Plaintext => {
+                let kind = fields.plain.kind();
+                if header.payload_type != kind || body.kind() != kind {
+                    return Err(SealError::KindMismatch);
+                }
+                let mut bytes = CLEAR_PREFIX.to_vec();
+                bytes.extend(pad_payload(header, body));
+                Ok(OpEnvelope {
+                    ct: Bytes(bytes),
+                    epoch: fields.epoch,
+                    nonce: [0; 24],
+                    plain: fields.plain,
+                    suite: fields.suite,
+                    version: fields.version,
+                    node_tag: fields.node_tag,
+                })
+            }
+        }
+    }
+
+    /// Decode an envelope **after** verifying its signed batch and space.
+    pub fn decode(
+        &self,
+        space: &SpaceId,
+        env: &OpEnvelope,
+    ) -> core::result::Result<(PayloadHeader, PayloadBody), OpenError> {
+        match self {
+            Self::E2ee(key) => open_op(key, space, env),
+            Self::Plaintext => decode_plaintext_op(env),
+        }
+    }
+}
+
+/// Read server-visible application data. This parses the representation only.
+/// The caller must authenticate the batch and its plaintext space first.
+pub fn decode_plaintext_op(
+    env: &OpEnvelope,
+) -> core::result::Result<(PayloadHeader, PayloadBody), OpenError> {
+    let invalid = || OpenError::Payload(DecodeError::Invalid("invalid plaintext envelope"));
+    if env.nonce != [0; 24] || !env.ct.len().is_multiple_of(PAD_BLOCK) {
+        return Err(invalid());
+    }
+    let bytes = env.ct.strip_prefix(CLEAR_PREFIX).ok_or_else(invalid)?;
+    let (header, body) = decode_payload(bytes, env)?;
+    if bytes != pad_payload(&header, &body) {
+        return Err(invalid());
+    }
+    Ok((header, body))
+}
+
 fn seal_with(
     k_op: &AeadKey,
     space: &SpaceId,
@@ -914,7 +987,14 @@ pub fn open_op(
     env: &OpEnvelope,
 ) -> core::result::Result<(PayloadHeader, PayloadBody), OpenError> {
     let pt = aead::open(k_op, &env.nonce, &env.ad(space), &env.ct).map_err(OpenError::Aead)?;
-    let (h, b) = unpad_payload(&pt, env.kind()).map_err(OpenError::Payload)?;
+    decode_payload(&pt, env)
+}
+
+fn decode_payload(
+    bytes: &[u8],
+    env: &OpEnvelope,
+) -> core::result::Result<(PayloadHeader, PayloadBody), OpenError> {
+    let (h, b) = unpad_payload(bytes, env.kind()).map_err(OpenError::Payload)?;
     let bad = |m| OpenError::Payload(DecodeError::Invalid(m));
     match (&b, &env.plain) {
         (PayloadBody::Rewrap(r), OpPlain::Rewrap(p)) if r.version_id != p.version_id => {
