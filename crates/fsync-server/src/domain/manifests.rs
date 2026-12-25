@@ -1764,6 +1764,18 @@ pub fn authorize_read(
             "the space does not reference this manifest",
         ));
     }
+    plan_chunks(state, tx, owner, manifest, chunks)
+}
+
+/// Only called once the caller has proved authorization to this exact
+/// manifest, either from a live space or from one current object revision.
+pub(super) fn plan_chunks(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    owner: [u8; 32],
+    manifest: &[u8; 32],
+    chunks: &[[u8; 32]],
+) -> Result<ReadPlan, ApiError> {
     let mut out = Vec::with_capacity(chunks.len());
     for c in chunks {
         if c != manifest

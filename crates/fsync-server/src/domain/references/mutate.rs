@@ -131,6 +131,7 @@ impl Request<'_> {
             distribution: None,
             distributed_at: 0,
             distributed_by: 0,
+            generation_root: None,
         };
         if let Some(d) = &rev.distribution {
             if !self.state.cfg.shared_ref_grants {
@@ -138,7 +139,8 @@ impl Request<'_> {
             }
             next.distribution = Some(d.generation);
             next.distributed_at = lib.sequence;
-            if d.root.is_some() {
+            next.generation_root = Some(d.root);
+            if d.rotate {
                 // A generation can never be reintroduced, even after remove + re-add.
                 let k = alias(GENERATION, self.id, d.generation);
                 fresh(tx, k.clone())?;
@@ -147,7 +149,9 @@ impl Request<'_> {
             } else {
                 let old = prior
                     .filter(|o| {
-                        o.distribution == Some(d.generation) && o.distributed_at == lib.sequence
+                        o.distribution == Some(d.generation)
+                            && o.distributed_at == lib.sequence
+                            && o.generation_root == Some(d.root)
                     })
                     .ok_or_else(changed)?;
                 next.distributed_by = old.distributed_by;

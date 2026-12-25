@@ -2,8 +2,10 @@
 //! commands. An obsolete index entry is never an authorization decision.
 mod cleanup;
 mod db;
+mod delivery;
 mod mutate;
 pub use cleanup::page as cleanup_page;
+pub use delivery::{current, deliver, fetch};
 
 use self::db::*;
 use super::state::{Need, SpaceAuth, authorize_space};
@@ -152,6 +154,7 @@ impl Request<'_> {
             digest: Hash32::default(),
             cut: 0,
             checkpoint: None,
+            published: 0,
         })
     }
 
@@ -188,11 +191,7 @@ impl Request<'_> {
             .chains
             .load(tx, &account.0)?
             .ok_or_else(ApiError::unauthorized)?;
-        if !chain.device_current(&author.device)
-            || !chain
-                .device(&author.device)
-                .is_some_and(|d| op.verify(&d.dsig_public))
-        {
+        if !chain.is_primary_holder(&author.device) || !op.verify_author(&chain) {
             return Err(ApiError::invalid("invalid shared reference statement"));
         }
         Ok(())

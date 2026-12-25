@@ -376,7 +376,7 @@ mod tests {
     /// API Errors table: every code and status; SI-38 additions.
     #[test]
     fn codes_and_statuses() {
-        assert_eq!(CODES.len(), 27);
+        assert_eq!(CODES.len(), 31);
         for (c, s, st) in CODES {
             assert_eq!(c.as_str(), *s);
             assert_eq!(ErrorCode::parse(s), *c);

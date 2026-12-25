@@ -8,8 +8,11 @@ record! {
         generation: RefId,
         /// Commitment to a single descriptor-key wrap for this revision.
         wrap: Hash32,
-        /// Root over fresh per-path envelopes. Absent for a stable edit.
-        root: Option<Hash32>,
+        /// Commitment to this generation's envelopes. Repeated so a reader
+        /// never needs a historical descriptor to verify a stable edition.
+        root: Hash32,
+        /// True only for the first use of a fresh generation.
+        rotate: bool,
         /// Owner-only recovery of the generation key.
         recovery: Bytes,
     }
@@ -201,5 +204,69 @@ impl Branch {
                 }
             })
             == expected
+    }
+}
+
+record! {
+    /// Half-open byte range within the one authorized stored container.
+    Window {
+        /// First byte.
+        start: u64,
+        /// First byte after the response.
+        end: u64,
+    }
+}
+
+record! {
+    /// Resolve one exact path to a current revision, independent of feed state.
+    ReadCurrent {
+        /// Exact library.
+        library: LibraryId,
+        /// Exact lifetime.
+        object: Endpoint,
+        /// Expected revision.
+        revision: Hash32,
+        /// One approval. Omit only when authorized as the owner.
+        path: Option<Path>,
+    }
+}
+
+record! {
+    /// Proof and reader material for one path. No cross-album disclosure.
+    Material {
+        /// Owner-certified audience key.
+        certificate: Signed,
+        /// Current-only redelivery after a membership change.
+        replacement: Option<Signed>,
+        /// Committed envelope for this approval.
+        opening: Opening,
+        /// Descriptor key wrap for generation-based access.
+        wrap: Option<Bytes>,
+    }
+}
+
+record! {
+    /// Authenticated path records for a current object. No historical object data.
+    Evidence {
+        /// Original add or independent grant.
+        approval: Signed,
+        /// Immutable disclosure for an album link.
+        policy: Option<Signed>,
+        /// Album lifetime and designated audience.
+        collection: Option<Signed>,
+        /// Current audience head.
+        audience: Epoch,
+        /// Absent while preparing, and in a readable space.
+        material: Option<Material>,
+    }
+}
+
+record! {
+    /// Current-revision read. No historical lookup and no space credential.
+    Current {
+        /// Authenticated revision.
+        revision: Signed,
+        /// Omitted for owner access.
+        path: Option<Evidence>,
     }
 }

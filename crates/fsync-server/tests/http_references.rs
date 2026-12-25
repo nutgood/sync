@@ -144,6 +144,8 @@ impl Graph {
             author: Author {
                 account: AccountId(self.owner.id),
                 device: DeviceId(self.owner.dev.id),
+                chain_length: self.owner.len,
+                chain_hash: fsync_proto::ids::EntryHash(self.owner.head),
             },
             operation: RefId((self.serial as u128).to_be_bytes()),
             policy: self.head.clone(),

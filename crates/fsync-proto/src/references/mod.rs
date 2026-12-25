@@ -136,6 +136,10 @@ record! {
         account: AccountId,
         /// Signing device.
         device: DeviceId,
+        /// Verified signing-account prefix, including its current recovery generation.
+        chain_length: u32,
+        /// Last verified account-chain entry in that prefix.
+        chain_hash: crate::ids::EntryHash,
     }
 }
 
@@ -493,6 +497,25 @@ impl Statement {
 }
 
 impl Signed {
+    /// Check enrollment and actual primary-key possession at the signed account
+    /// prefix. Self-enrollment alone does not authorize reference publication.
+    pub fn verify_author(&self, chain: &crate::chain::state::AccountState) -> bool {
+        let a = &self.statement.author;
+        let Some(last) = a.chain_length.checked_sub(1) else {
+            return false;
+        };
+        a.account == chain.account_id()
+            && chain.hash_at(last) == Some(a.chain_hash)
+            && chain.device_valid(&a.device, a.chain_length)
+            && chain
+                .generation_at(&chain.primary_key_id(), a.chain_length)
+                .and_then(|key| key.holders.get(&a.device))
+                .is_some_and(|n| *n <= last)
+            && chain
+                .device(&a.device)
+                .is_some_and(|device| device.enrolled_n <= last && self.verify(&device.dsig_public))
+    }
+
     /// Verify against a device key from an independently verified account chain.
     pub fn verify(&self, key: &SigPublicKey) -> bool {
         self.statement.valid()
@@ -513,3 +536,14 @@ impl Epoch {
 
 #[cfg(test)]
 mod tests;
+
+impl Action {
+    /// The canonical edition created by this operation, if any.
+    pub fn revision(&self) -> Option<&Revision> {
+        match self {
+            Self::Create(v) | Self::Update(v) => Some(v),
+            Self::Restore(v) => Some(&v.revision),
+            _ => None,
+        }
+    }
+}

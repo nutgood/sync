@@ -60,6 +60,12 @@ record! {
         object: Endpoint,
         /// Exact revision observed by the caller.
         revision: Hash32,
+        /// Exact live path. Only the owner may omit this.
+        path: Option<Path>,
+        /// Intervening submanifests between the root and requested container.
+        via: Vec<ManifestId>,
+        /// Optional half-open byte window of the stored container.
+        range: Option<Window>,
         /// Root or transitive member of this revision only.
         chunk: crate::ids::ChunkId,
     }

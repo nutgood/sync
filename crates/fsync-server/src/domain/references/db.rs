@@ -21,6 +21,7 @@ pub(super) struct Library {
     pub digest: Hash32,
     pub cut: u64,
     pub checkpoint: Option<u64>,
+    pub published: u64,
 }
 
 impl Library {
@@ -59,6 +60,7 @@ pub(super) struct Object {
     pub distribution: Option<RefId>,
     pub distributed_at: u64,
     pub distributed_by: u64,
+    pub generation_root: Option<Hash32>,
 }
 
 impl Object {
@@ -113,6 +115,8 @@ pub(super) const DIRECT: u8 = 16;
 pub(super) const DIRECT_OBJECT: u8 = 17;
 pub(super) const DIRECT_AUDIENCE: u8 = 18;
 pub(super) const GENERATION: u8 = 19;
+pub(super) const DELIVERY: u8 = 20;
+pub(super) const WRAP: u8 = 21;
 
 pub(super) fn key(kind: u8, id: LibraryId) -> K {
     K::new().id(&[kind]).id(&id.0)

@@ -8,6 +8,8 @@ fn declaration() -> Statement {
         author: Author {
             account: AccountId([3; 32]),
             device: DeviceId([4; 16]),
+            chain_length: 1,
+            chain_hash: crate::ids::EntryHash([11; 32]),
         },
         operation: RefId([5; 16]),
         policy: Head::ZERO.advance(Hash32([1; 32])).unwrap(),

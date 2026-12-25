@@ -20,6 +20,9 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/references/commit", post(commit))
         .route("/v1/references/history", post(history))
+        .route("/v1/references/deliver", post(deliver))
+        .route("/v1/references/current", post(current))
+        .route("/v1/references/fetch", post(fetch))
         .route_layer(Extension(BodyLimit::new(MAX_SIGNED_BYTES)))
 }
 
@@ -58,4 +61,69 @@ async fn history(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     })
     .await?;
     Ok(reply(page))
+}
+
+async fn deliver(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let d: Delivery = body(&st, &a)?;
+    let receipt = run_write(st.meta.clone(), move |tx| {
+        references::deliver(&st, tx, &a.principal, &d)
+    })
+    .await?;
+    Ok(reply(receipt))
+}
+
+async fn current(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: ReadCurrent = body(&st, &a)?;
+    let current = run_read(st.meta.clone(), move |tx| {
+        references::current(&st, tx, &a.principal, &q)
+    })
+    .await?;
+    Ok(reply(current))
+}
+
+async fn fetch(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: Fetch = body(&st, &a)?;
+    let _permit = st
+        .read_ahead
+        .acquire()
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+    let authorize = || {
+        let state = st.clone();
+        let p = a.principal.clone();
+        let request = q.clone();
+        run_read(st.meta.clone(), move |tx| {
+            references::fetch(&state, tx, &p, &request)
+        })
+    };
+    let plan = authorize().await?;
+    let (start, end) = q
+        .range
+        .as_ref()
+        .map_or((0, plan.size), |r| (r.start, r.end));
+    if start >= end || end > plan.size || end - start > super::discovery::MAX_CHUNK_BYTES {
+        return Err(ApiError::invalid("invalid reference byte range"));
+    }
+    let blobs = match plan.placement {
+        Some(target) => st.pools.resolve(target)?,
+        None => st.blobs.clone(),
+    };
+    let data = st
+        .stages
+        .object
+        .measure(blobs.get_range(plan.object, start, end - start))
+        .await?;
+    // The object-store read is asynchronous. Reauthorize after waiting for
+    // storage and before sending any bytes. Never redirect to a bucket URL.
+    if authorize().await? != plan {
+        return Err(ApiError::not_found());
+    }
+    Ok((
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::CONTENT_TYPE, "application/octet-stream"),
+        ],
+        data,
+    )
+        .into_response())
 }
