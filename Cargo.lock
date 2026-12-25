@@ -1125,6 +1125,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "drive-desktop"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "fsync-client",
+ "fsync-client-native",
+ "fsync-e2e",
+ "fsync-tree",
+ "getrandom 0.4.4",
+ "hex",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-normalization",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "drive-web"
 version = "0.1.0"
 dependencies = [

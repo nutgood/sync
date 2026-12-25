@@ -1,0 +1,616 @@
+//! Finder paths are untrusted in both directions. Open one component at a
+//! time under pinned directories. Never follow an alias out of the mirror,
+//! truncate an existing destination or infer deletions from an incomplete scan.
+use crate::{Error, Result, message, random};
+use fsync_client::{ByteSource, HostError, LocalFuture, PutSource, ReadStream};
+use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, Metadata},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use unicode_normalization::UnicodeNormalization;
+
+pub const PRIVATE: &str = ".drive-local";
+const REMOVED: &str = "Recovered";
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+const DIR_FLAGS: OFlags = FILE_FLAGS.union(OFlags::DIRECTORY);
+const MODE: Mode = Mode::RWXU;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub path: PathBuf,
+    inode: u64,
+    marker: String,
+}
+
+pub fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map(|v| v.0).unwrap_or("")
+}
+pub fn child(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+pub fn under(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+pub fn fold(name: &str) -> String {
+    name.nfc().flat_map(char::to_lowercase).collect()
+}
+pub fn ignored(name: &str) -> bool {
+    name.starts_with('.')
+        || name.starts_with("~$")
+        || name == "Icon\r"
+        || name.ends_with(".crdownload")
+        || name.ends_with(".download")
+}
+pub fn usable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !ignored(name)
+        && !name.contains(['/', ':', '\\'])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+fn valid(path: &str) -> Result<()> {
+    if path.len() > 3000 || !path.split('/').all(usable) {
+        Err(message("This filename cannot be synced to Finder."))
+    } else {
+        Ok(())
+    }
+}
+fn dir_at(parent: &File, name: &str) -> Result<File> {
+    Ok(at::openat(parent, name, DIR_FLAGS, Mode::empty())?.into())
+}
+fn create_at(parent: &File, name: &str) -> Result<File> {
+    Ok(at::openat(
+        parent,
+        name,
+        OFlags::WRONLY | OFlags::CLOEXEC | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?
+    .into())
+}
+fn root_dir(path: &Path) -> Result<File> {
+    Ok(at::open(path, DIR_FLAGS, Mode::empty())?.into())
+}
+fn list(dir: &File) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for item in Dir::read_from(dir)? {
+        let entry = item?;
+        let name = entry.file_name().to_str().map_err(|_| {
+            message("Rename a non-Unicode item in the Drive folder before syncing.")
+        })?;
+        if !matches!(name, "." | "..") {
+            names.push(name.to_owned())
+        }
+    }
+    Ok(names)
+}
+fn read_at(dir: &File, name: &str) -> Result<File> {
+    let f: File = at::openat(dir, name, FILE_FLAGS, Mode::empty())?.into();
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::Changed);
+    }
+    Ok(f)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub folder: bool,
+    pub inode: u64,
+    pub len: u64,
+    pub modified: (i64, i64),
+    changed: (i64, i64),
+    birth: Option<(u64, u32)>,
+}
+impl Stamp {
+    fn read(meta: &Metadata) -> Self {
+        Self {
+            folder: meta.is_dir(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            birth: meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| (t.as_secs(), t.subsec_nanos())),
+        }
+    }
+    pub fn file_id(&self) -> (u64, bool, Option<(u64, u32)>) {
+        (self.inode, self.folder, self.birth)
+    }
+    pub fn modified_ms(&self) -> u64 {
+        self.modified.0.max(0) as u64 * 1000 + self.modified.1.max(0) as u64 / 1_000_000
+    }
+    // Directories change when their children do. Compare their identity only.
+    pub fn matches(self, other: Self) -> bool {
+        self == other || self.folder && self.file_id() == other.file_id()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub files: BTreeMap<String, Stamp>,
+    pub blocked: BTreeSet<String>,
+}
+impl Scan {
+    pub fn blocked(&self, path: &str) -> bool {
+        let mut part = path;
+        while !part.is_empty() {
+            if self.blocked.contains(part) {
+                return true;
+            }
+            part = parent(part);
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
+pub struct Root {
+    pub binding: Binding,
+    dir: File,
+    private: File,
+    dev: u64,
+}
+
+impl Root {
+    pub fn create(path: &Path, data: &Path) -> Result<Arc<Self>> {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(message("Choose a dedicated Drive folder."));
+        }
+        if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(Error::Detached);
+        }
+        let parent = path.parent().ok_or(Error::Detached)?.canonicalize()?;
+        let path = parent.join(path.file_name().ok_or(Error::Detached)?);
+        let data = data.canonicalize()?;
+        if path.starts_with(&data) || data.starts_with(&path) {
+            return Err(message("Choose a folder outside Drive’s application data."));
+        }
+        if !path.try_exists()? {
+            fs::DirBuilder::new().mode(0o700).create(&path)?
+        }
+        let dir = root_dir(&path)?;
+        if list(&dir)?.iter().any(|s| s != ".DS_Store") {
+            return Err(message(
+                "Choose an empty folder. Drive won’t merge a pre-existing folder with your account.",
+            ));
+        }
+        let marker = hex::encode(random::<24>()?);
+        at::mkdirat(&dir, PRIVATE, MODE)?;
+        let private = dir_at(&dir, PRIVATE)?;
+        at::mkdirat(&private, REMOVED, MODE)?;
+        let mut f = create_at(&private, "identity")?;
+        f.write_all(marker.as_bytes())?;
+        f.sync_all()?;
+        private.sync_all()?;
+        dir.sync_all()?;
+        Self::open(Binding {
+            path,
+            inode: dir.metadata()?.ino(),
+            marker,
+        })
+    }
+    pub fn open(binding: Binding) -> Result<Arc<Self>> {
+        let dir = root_dir(&binding.path).map_err(|_| Error::Detached)?;
+        let private = dir_at(&dir, PRIVATE).map_err(|_| Error::Detached)?;
+        let dev = dir.metadata()?.dev();
+        let result = Self {
+            binding,
+            dir,
+            private,
+            dev,
+        };
+        result.check()?;
+        Ok(Arc::new(result))
+    }
+    pub fn check(&self) -> Result<()> {
+        let actual = root_dir(&self.binding.path).map_err(|_| Error::Detached)?;
+        let m = actual.metadata()?;
+        if m.ino() != self.binding.inode || m.dev() != self.dev {
+            return Err(Error::Detached);
+        }
+        let p = dir_at(&actual, PRIVATE).map_err(|_| Error::Detached)?;
+        let pm = p.metadata()?;
+        if pm.dev() != self.dev || pm.ino() != self.private.metadata()?.ino() {
+            return Err(Error::Detached);
+        }
+        let mut b = vec![];
+        let file = read_at(&p, "identity").map_err(|_| Error::Detached)?;
+        file.take(128).read_to_end(&mut b)?;
+        if b != self.binding.marker.as_bytes() {
+            return Err(Error::Detached);
+        }
+        Ok(())
+    }
+    fn container(&self, path: &str) -> Result<File> {
+        valid(path)?;
+        let mut f = self.dir.try_clone()?;
+        for part in parent(path).split('/').filter(|v| !v.is_empty()) {
+            f = dir_at(&f, part)?;
+            if f.metadata()?.dev() != self.dev {
+                return Err(Error::Detached);
+            }
+        }
+        Ok(f)
+    }
+    fn file(&self, path: &str) -> Result<File> {
+        let dir = self.container(path)?;
+        let file = read_at(&dir, leaf(path))?;
+        if file.metadata()?.dev() != self.dev {
+            return Err(Error::Detached);
+        }
+        Ok(file)
+    }
+    fn stat(&self, path: &str) -> Result<Stamp> {
+        let dir = self.container(path)?;
+        let f: File = at::openat(&dir, leaf(path), FILE_FLAGS, Mode::empty())?.into();
+        let m = f.metadata()?;
+        if m.dev() != self.dev || !(m.is_dir() || m.is_file() && m.nlink() == 1) {
+            return Err(Error::Changed);
+        }
+        Ok(Stamp::read(&m))
+    }
+    pub fn unchanged(&self, path: &str, expected: Stamp) -> Result<()> {
+        if !self.stat(path)?.matches(expected) {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+    pub fn absent(&self, path: &str) -> Result<bool> {
+        valid(path)?;
+        match self.container(path) {
+            Ok(dir) => match at::statat(&dir, leaf(path), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(false),
+                Err(rustix::io::Errno::NOENT) => Ok(true),
+                Err(e) => Err(e.into()),
+            },
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+    pub async fn scan(self: &Arc<Self>) -> Result<Scan> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.check()?;
+            let mut scan = Scan::default();
+            this.scan_dir(&this.dir, "", 0, &mut scan)?;
+            this.check()?;
+            Ok(scan)
+        })
+        .await?
+    }
+    fn scan_dir(&self, dir: &File, path: &str, depth: u32, scan: &mut Scan) -> Result<()> {
+        if depth > 128 {
+            return Err(message("Drive folders may be at most 128 levels deep."));
+        }
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let before = Stamp::read(&dir.metadata()?);
+        for name in list(dir)? {
+            if ignored(&name) {
+                continue;
+            }
+            let rel = child(path, &name);
+            if let Some(previous) = names.insert(fold(&name), rel.clone()) {
+                scan.blocked.insert(previous);
+                scan.blocked.insert(rel);
+                continue;
+            }
+            if !usable(&name) || rel.len() > 3000 {
+                scan.blocked.insert(rel);
+                continue;
+            }
+            let st = at::statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            let kind = FileType::from_raw_mode(st.st_mode);
+            if !matches!(kind, FileType::RegularFile | FileType::Directory) {
+                scan.blocked.insert(rel);
+                continue;
+            }
+            let f: File = at::openat(dir, name.as_str(), FILE_FLAGS, Mode::empty())?.into();
+            let m = f.metadata()?;
+            if m.dev() != self.dev || !(m.is_dir() || m.is_file() && m.nlink() == 1) {
+                scan.blocked.insert(rel);
+                continue;
+            }
+            let stamp = Stamp::read(&m);
+            scan.files.insert(rel.clone(), stamp);
+            if stamp.folder {
+                self.scan_dir(&f, &rel, depth + 1, scan)?;
+            }
+        }
+        if Stamp::read(&dir.metadata()?) != before {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+    pub fn mkdir(&self, path: &str) -> Result<Stamp> {
+        self.check()?;
+        let dir = self.container(path)?;
+        at::mkdirat(&dir, leaf(path), MODE)?;
+        dir.sync_all()?;
+        self.stat(path)
+    }
+    pub fn rename(&self, from: &str, to: &str, expected: Stamp) -> Result<Stamp> {
+        self.check()?;
+        let old = self.container(from)?;
+        let new = self.container(to)?;
+        self.unchanged(from, expected)?;
+        at::renameat_with(&old, leaf(from), &new, leaf(to), RenameFlags::NOREPLACE)?;
+        old.sync_all()?;
+        new.sync_all()?;
+        let now = self.stat(to)?;
+        if expected.file_id() != now.file_id() {
+            return Err(Error::Changed);
+        }
+        Ok(now)
+    }
+    pub fn recover(&self, path: &str, expected: Stamp) -> Result<String> {
+        self.check()?;
+        let dir = self.container(path)?;
+        let removed = dir_at(&self.private, REMOVED)?;
+        self.unchanged(path, expected)?;
+        let name = format!("{} {}", hex::encode(random::<6>()?), clip(leaf(path), 225));
+        at::renameat_with(
+            &dir,
+            leaf(path),
+            &removed,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        removed.sync_all()?;
+        dir.sync_all()?;
+        Ok(name)
+    }
+    pub fn upload(&self, path: &str, stamp: Stamp) -> Result<(PutSource, Digest)> {
+        let file = self.file(path)?;
+        if Stamp::read(&file.metadata()?) != stamp {
+            return Err(Error::Changed);
+        }
+        let digest = Digest::default();
+        let source = Upload {
+            file: tokio::fs::File::from_std(file),
+            stamp,
+            bytes: 0,
+            hash: blake3::Hasher::new(),
+            digest: digest.clone(),
+        };
+        Ok((PutSource::reader(source), digest))
+    }
+    pub async fn digest(&self, path: &str, stamp: Stamp) -> Result<[u8; 32]> {
+        let file = self.file(path)?;
+        tokio::task::spawn_blocking(move || {
+            if Stamp::read(&file.metadata()?) != stamp {
+                return Err(Error::Changed);
+            }
+            let mut hash = blake3::Hasher::new();
+            hash.update_reader(&file)?;
+            if Stamp::read(&file.metadata()?) != stamp {
+                return Err(Error::Changed);
+            }
+            Ok(hash.finalize().into())
+        })
+        .await?
+    }
+    pub async fn fetch(
+        self: &Arc<Self>,
+        mut stream: ReadStream,
+        mtime: Option<i64>,
+        progress: &Cell<u64>,
+    ) -> Result<Download> {
+        self.check()?;
+        let name = format!("partial-{}", hex::encode(random::<16>()?));
+        let mut f = tokio::fs::File::from_std(create_at(&self.private, &name)?);
+        let mut tmp = Download {
+            root: self.clone(),
+            name,
+            hash: [0; 32],
+            discard: true,
+        };
+        let mut digest = blake3::Hasher::new();
+        while let Some(part) = stream.next().await {
+            let bytes = part?;
+            digest.update(&bytes);
+            f.write_all(&bytes).await?;
+            progress.set(progress.get() + bytes.len() as u64);
+        }
+        f.flush().await?;
+        let f = f.into_std().await;
+        if let Some(t) = mtime
+            .and_then(|v| u64::try_from(v).ok())
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+        {
+            let _ = f.set_modified(t);
+        }
+        f.sync_all()?;
+        tmp.hash = digest.finalize().into();
+        Ok(tmp)
+    }
+}
+
+fn clip(name: &str, n: usize) -> &str {
+    {
+        let mut i = n.min(name.len());
+        while !name.is_char_boundary(i) {
+            i -= 1;
+        }
+        &name[..i]
+    }
+}
+pub fn conflict_name(name: &str, id: &str) -> String {
+    let (stem, suffix) = name
+        .rsplit_once('.')
+        .filter(|(_, s)| s.len() < 20)
+        .map(|(a, b)| (a, format!(".{b}")))
+        .unwrap_or((name, String::new()));
+    format!("{} (Mac conflict {}){}", clip(stem, 200), id, suffix)
+}
+
+pub struct Download {
+    root: Arc<Root>,
+    name: String,
+    pub hash: [u8; 32],
+    discard: bool,
+}
+impl Drop for Download {
+    fn drop(&mut self) {
+        if self.discard {
+            let _ = at::unlinkat(&self.root.private, self.name.as_str(), AtFlags::empty());
+        }
+    }
+}
+impl Download {
+    pub fn publish(mut self, path: &str, previous: Option<Stamp>) -> Result<Stamp> {
+        let root = &self.root;
+        root.check()?;
+        let dir = root.container(path)?;
+        let flags = if let Some(old) = previous {
+            root.unchanged(path, old)?;
+            RenameFlags::EXCHANGE
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        at::renameat_with(&root.private, self.name.as_str(), &dir, leaf(path), flags)?;
+        // After an exchange the old directory entry belongs to the user.
+        // Retain it if the source changed in the final rename window.
+        self.discard = false;
+        dir.sync_all()?;
+        if let Some(old) = previous {
+            let prior = read_at(&root.private, &self.name)?;
+            let stamp = Stamp::read(&prior.metadata()?);
+            if stamp.file_id() != old.file_id()
+                || stamp.modified != old.modified
+                || stamp.len != old.len
+            {
+                let recovered = dir_at(&root.private, REMOVED)?;
+                at::renameat_with(
+                    &root.private,
+                    self.name.as_str(),
+                    recovered,
+                    self.name.as_str(),
+                    RenameFlags::NOREPLACE,
+                )?;
+                return Err(Error::Changed);
+            }
+            self.discard = true;
+        }
+        root.stat(path)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Digest(Rc<Cell<Option<[u8; 32]>>>);
+impl Digest {
+    pub fn value(&self) -> Result<[u8; 32]> {
+        self.0.get().ok_or(Error::Changed)
+    }
+}
+struct Upload {
+    file: tokio::fs::File,
+    stamp: Stamp,
+    bytes: u64,
+    hash: blake3::Hasher,
+    digest: Digest,
+}
+impl ByteSource for Upload {
+    fn size_hint(&self) -> Option<u64> {
+        Some(self.stamp.len.saturating_sub(self.bytes))
+    }
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> LocalFuture<'a, std::result::Result<usize, HostError>> {
+        Box::pin(async move {
+            let io = |_: io::Error| HostError::Other("Drive couldn't read the file.".into());
+            let n = self.file.read(buf).await.map_err(io)?;
+            self.bytes += n as u64;
+            self.hash.update(&buf[..n]);
+            if self.bytes > self.stamp.len {
+                return Err(HostError::Other("File grew while syncing".into()));
+            }
+            if n == 0 && !buf.is_empty() {
+                if self.bytes != self.stamp.len
+                    || Stamp::read(&self.file.metadata().await.map_err(io)?) != self.stamp
+                {
+                    return Err(HostError::Other("File changed while syncing".into()));
+                }
+                self.digest.0.set(Some(self.hash.finalize().into()));
+            }
+            Ok(n)
+        })
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn never_follows_links_or_adopts_a_replaced_root() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let path = t.path().join("Drive");
+        let drive = Root::create(&path, &data).unwrap();
+        fs::write(data.join("private"), b"private").unwrap();
+        symlink(&data, path.join("alias")).unwrap();
+        fs::hard_link(data.join("private"), path.join("link")).unwrap();
+        let scan = drive.scan().await.unwrap();
+        assert!(scan.files.is_empty());
+        assert!(scan.blocked("alias/child"));
+        assert!(scan.blocked("link"));
+        assert!(drive.file("alias/private").is_err());
+        assert!(drive.file("../Data/private").is_err());
+        assert!(drive.mkdir("alias/test").is_err());
+        fs::rename(&path, t.path().join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(drive.scan().await, Err(Error::Detached)));
+        assert!(Root::open(drive.binding.clone()).is_err());
+    }
+    #[test]
+    fn require_empty_folder_and_never_overwrite_a_move() {
+        let t = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let path = t.path().join("Drive");
+        let drive = Root::create(&path, data.path()).unwrap();
+        fs::write(path.join("a"), b"A").unwrap();
+        fs::write(path.join("b"), b"B").unwrap();
+        assert!(Root::create(&path, data.path()).is_err());
+        let a = drive.stat("a").unwrap();
+        assert!(drive.rename("a", "b", a).is_err());
+        assert_eq!(fs::read(path.join("b")).unwrap(), b"B");
+        assert!(drive.file("a/../b").is_err());
+    }
+}

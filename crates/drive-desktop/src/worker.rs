@@ -1,0 +1,661 @@
+//! One signed, bundled child process per account. The pipes are inherited
+//! from Swift. There is no TCP control socket, login secret in argv, or web UI.
+use crate::{
+    Error, Result,
+    auth::{Attempt, Login, Site},
+    client::{self, Credentials, Network},
+    cloud::{self, Cloud, Item},
+    disk::{Root, now_ms},
+    index::{Index, Profile, Selection},
+    message,
+    mirror::{Control, Issue, Mirror, Outcome, Review},
+};
+use fsync_client::{AccountStatus, EnrollmentOutcome, Event, KeyChoice, NodeId, Space, Sync};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, BufRead, Write},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
+use zeroize::Zeroizing;
+
+mod actions;
+mod status;
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum Command {
+    Unlock {
+        key: String,
+        label: String,
+    },
+    Inspect {
+        drive: String,
+        api: Option<String>,
+    },
+    Back,
+    Password {
+        username: String,
+        password: String,
+    },
+    BeginOidc,
+    FinishOidc {
+        callback: String,
+    },
+    Pair,
+    CancelPair,
+    Recover {
+        key: String,
+    },
+    Configure {
+        path: PathBuf,
+        selection: Selection,
+    },
+    Select {
+        selection: Selection,
+    },
+    Pause {
+        on: bool,
+    },
+    AskBeforeDelete {
+        on: bool,
+    },
+    Decide {
+        token: String,
+        trash: bool,
+    },
+    Retry,
+    Changed,
+    Refresh,
+    Activity,
+    ClearActivity,
+    Library,
+    Star {
+        node: NodeId,
+        on: bool,
+    },
+    CreateFolder {
+        parent: NodeId,
+        name: String,
+    },
+    Download {
+        node: NodeId,
+        destination: PathBuf,
+        version: Option<fsync_client::VersionId>,
+    },
+    History {
+        node: NodeId,
+    },
+    Trash,
+    Restore {
+        node: NodeId,
+    },
+    Disconnect,
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    id: u64,
+    #[serde(flatten)]
+    command: Command,
+}
+const MAX_COMMAND: u64 = 1024 * 1024;
+const TICK: Duration = Duration::from_millis(400);
+const SAFETY_SCAN: Duration = Duration::from_secs(90);
+
+enum Notice {
+    Event(Event),
+    Stopped,
+    Paired(Result<EnrollmentOutcome>),
+    Scanned(Result<Outcome>),
+    Usage(u64, u64),
+    Refreshed(Result<()>),
+}
+type Sender = mpsc::UnboundedSender<Notice>;
+
+struct Worker {
+    data: PathBuf,
+    db: Rc<Index>,
+    tx: Sender,
+    key: Option<Zeroizing<[u8; 32]>>,
+    label: String,
+    site: Option<Site>,
+    attempt: Option<Attempt>,
+    conn: Option<Sync>,
+    home: Option<Space>,
+    creds: Credentials,
+    network: Network,
+    runner: Option<JoinHandle<()>>,
+    pairing: Option<JoinHandle<()>>,
+    phase: &'static str,
+    detail: Option<String>,
+    removed: bool,
+    items: Vec<Item>,
+    review: Option<Review>,
+    issues: Vec<Issue>,
+    waiting: bool,
+    control: Rc<Control>,
+    scanning: bool,
+    refreshing: bool,
+    scheduled: Option<Instant>,
+    last_good: Option<u64>,
+    verified: usize,
+    usage: Option<(u64, u64)>,
+    pending: Value,
+    rates: status::Rates,
+    prev: Value,
+    done: bool,
+}
+impl Worker {
+    fn new(data: PathBuf, tx: Sender) -> Result<Self> {
+        let db = Rc::new(Index::open(&data)?);
+        Ok(Self {
+            data,
+            db,
+            tx,
+            key: None,
+            label: String::new(),
+            site: None,
+            attempt: None,
+            conn: None,
+            home: None,
+            creds: Credentials::default(),
+            network: Network::default(),
+            runner: None,
+            pairing: None,
+            phase: "starting",
+            detail: None,
+            removed: false,
+            items: vec![],
+            review: None,
+            issues: vec![],
+            waiting: false,
+            control: Rc::default(),
+            scanning: false,
+            refreshing: false,
+            scheduled: None,
+            last_good: None,
+            verified: 0,
+            usage: None,
+            pending: json!([]),
+            rates: Default::default(),
+            prev: Value::Null,
+            done: false,
+        })
+    }
+    fn site(&self) -> Result<&Site> {
+        self.site
+            .as_ref()
+            .ok_or_else(|| message("Choose your Drive server."))
+    }
+    fn session(&self) -> Result<&Sync> {
+        self.conn
+            .as_ref()
+            .ok_or_else(|| message("Sign in to Drive first."))
+    }
+    fn profile(&self) -> Result<Profile> {
+        self.db
+            .profile()?
+            .ok_or_else(|| message("Connect an account first."))
+    }
+    fn space(&self) -> Result<&Space> {
+        if !matches!(self.phase, "ready" | "folder") || self.removed || self.creds.requested.get() {
+            return Err(message("Unlock this device first."));
+        }
+        self.home
+            .as_ref()
+            .ok_or_else(|| message("Drive is starting."))
+    }
+    fn schedule(&mut self, after: Duration) {
+        let when = Instant::now() + after;
+        self.scheduled = Some(self.scheduled.map_or(when, |t| t.min(when)));
+    }
+    async fn open(&mut self) -> Result<()> {
+        if self.conn.is_some() {
+            return Ok(());
+        }
+        let key = self
+            .key
+            .as_ref()
+            .ok_or_else(|| message("Unlock the Mac keychain."))?;
+        self.conn = Some(
+            client::open(
+                &self.data,
+                &self.site()?.api,
+                &self.label,
+                key,
+                self.creds.clone(),
+                self.network.clone(),
+            )
+            .await?,
+        );
+        Ok(())
+    }
+    async fn unlock(&mut self, key: Zeroizing<String>, label: String) -> Result<()> {
+        if self.key.is_some() {
+            return Err(message("Drive is already open."));
+        }
+        let mut secret = Zeroizing::new([0; 32]);
+        hex::decode_to_slice(key.as_bytes(), &mut *secret)
+            .map_err(|_| message("Invalid Keychain item."))?;
+        if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+            return Err(message("Choose a shorter Mac name."));
+        }
+        self.label = label;
+        self.key = Some(secret);
+        let Some(p) = self.db.profile()? else {
+            self.phase = "server";
+            return Ok(());
+        };
+        self.site = Some(p.site);
+        self.label = p.label;
+        self.phase = "login";
+        if p.has_primary {
+            self.phase = "opening";
+            self.open().await?;
+            self.activate().await?;
+        }
+        Ok(())
+    }
+    async fn authenticated(&mut self, login: Login) -> Result<()> {
+        let site = self.site()?.clone();
+        if let Some(p) = self.db.profile()?
+            && (p.identity != login.identity || p.site != site)
+        {
+            site.logout(Zeroizing::new(login.token)).await;
+            return Err(message("Choose the same account to reopen this Drive."));
+        }
+        self.creds.set(login.token, login.lifetime);
+        self.open().await?;
+        let mut p = self.db.profile()?.unwrap_or_else(|| Profile {
+            site,
+            identity: login.identity,
+            name: String::new(),
+            unverified: false,
+            label: self.label.clone(),
+            space: None,
+            binding: None,
+            selection: Selection::default(),
+            paused: false,
+            has_primary: false,
+            ask_before_delete: false,
+        });
+        p.name = login.name;
+        p.unverified = login.unverified;
+        self.db.configure(&p)?;
+        self.detail = None;
+        let s = self.session()?;
+        match s.account_status() {
+            AccountStatus::Ready { .. } if p.has_primary => {
+                self.network.pause(false);
+                s.me().await?;
+                self.activate().await
+            }
+            AccountStatus::PendingEnrollment { .. } => {
+                self.wait_for_approval()?;
+                Ok(())
+            }
+            AccountStatus::NoAccount if !p.has_primary => {
+                self.phase = "device";
+                Ok(())
+            }
+            AccountStatus::Ready { .. } => {
+                self.phase = "restricted";
+                Ok(())
+            }
+            _ => Err(message(
+                "This device is no longer enrolled. Remove it from Drive for Mac and connect again.",
+            )),
+        }
+    }
+    fn wait_for_approval(&mut self) -> Result<()> {
+        let s = self.session()?.clone();
+        if self.pairing.is_some() {
+            return Err(message("Already waiting for approval."));
+        }
+        self.phase = "pairing";
+        let tx = self.tx.clone();
+        self.pairing = Some(tokio::task::spawn_local(async move {
+            let _ = tx.send(Notice::Paired(
+                s.await_enrollment().await.map_err(Error::from),
+            ));
+        }));
+        Ok(())
+    }
+    async fn approved(&mut self) -> Result<()> {
+        let mut p = self.profile()?;
+        p.has_primary = true;
+        self.db.configure(&p)?;
+        self.phase = "opening";
+        self.activate().await
+    }
+    async fn activate(&mut self) -> Result<()> {
+        let mut profile = self.profile()?;
+        let sync = self.session()?.clone();
+        if !profile.has_primary || !matches!(sync.account_status(), AccountStatus::Ready { .. }) {
+            self.phase = "restricted";
+            return Ok(());
+        }
+        let space = match profile.space {
+            Some(id) => sync.space_by_id(id).await?,
+            None => {
+                let home = sync.space(client::HOME).await?;
+                profile.space = Some(home.id());
+                self.db.configure(&profile)?;
+                home
+            }
+        };
+        self.home = Some(space);
+        self.phase = if profile.binding.is_some() {
+            "ready"
+        } else {
+            "folder"
+        };
+        self.detail = None;
+        self.network.pause(profile.paused);
+        if self.runner.is_none() {
+            let mut events = sync.events();
+            let tx = self.tx.clone();
+            self.runner = Some(tokio::task::spawn_local(async move {
+                let run = sync.run();
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        _=&mut run=>{let _=tx.send(Notice::Stopped);break},
+                        e=events.next()=>match e{
+                            Some(e)=>if tx.send(Notice::Event(e)).is_err(){break},
+                            None=>break,
+                        }
+                    }
+                }
+            }));
+        }
+        if !profile.paused {
+            self.refresh(false)?;
+        }
+        self.schedule(Duration::ZERO);
+        Ok(())
+    }
+    fn refresh(&mut self, retry: bool) -> Result<()> {
+        if self.refreshing {
+            return Ok(());
+        }
+        let sync = self.session()?.clone();
+        if self.profile()?.paused {
+            return Ok(());
+        }
+        self.refreshing = true;
+        let tx = self.tx.clone();
+        tokio::task::spawn_local(async move {
+            let result = async {
+                if retry {
+                    sync.retry_blocked().await?;
+                }
+                sync.flush().await?;
+                Ok(())
+            }
+            .await;
+            let _ = tx.send(Notice::Refreshed(result));
+            if let Ok(u) = sync.usage().await {
+                let _ = tx.send(Notice::Usage(u.account.used, u.account.quota));
+            }
+        });
+        Ok(())
+    }
+    fn start_scan(&mut self) -> Result<()> {
+        if self.scanning
+            || self.refreshing
+            || self.removed
+            || !matches!(self.phase, "ready" | "folder")
+        {
+            return Ok(());
+        }
+        if self.scheduled.is_none_or(|due| Instant::now() < due) {
+            return Ok(());
+        }
+        let profile = self.profile()?;
+        if profile.paused {
+            return Ok(());
+        }
+        self.scheduled = Some(Instant::now() + SAFETY_SCAN);
+        let sync = self.session()?.clone();
+        let space = self.space()?.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        self.control.stop.set(false);
+        let control = self.control.clone();
+        self.scanning = true;
+        tokio::task::spawn_local(async move {
+            let scan = async {
+                if let Some(binding) = profile.binding {
+                    let root = Root::open(binding)?;
+                    Mirror {
+                        root,
+                        db,
+                        sync,
+                        space,
+                        control,
+                    }
+                    .run()
+                    .await
+                } else {
+                    let cloud =
+                        Cloud::read(&sync, &space, &profile.selection, &BTreeMap::new()).await?;
+                    Ok(Outcome {
+                        items: cloud.items.into_values().collect(),
+                        ..Outcome::default()
+                    })
+                }
+            }
+            .await;
+            let _ = tx.send(Notice::Scanned(scan));
+        });
+        Ok(())
+    }
+    async fn notice(&mut self, n: Notice) -> Result<()> {
+        match n {
+            Notice::Event(e) => match e {
+                Event::DeviceRemoved => {
+                    self.removed = true;
+                    self.phase = "removed";
+                    self.control.stop.set(true);
+                    self.network.pause(true);
+                    self.items.clear();
+                    self.library()?;
+                }
+                Event::DeviceVerificationRequired => {
+                    self.creds.requested.set(true);
+                }
+                Event::SpaceUpdated { space, .. } | Event::SpaceAdded { space }
+                    if self.home.as_ref().is_some_and(|s| s.id() == space) =>
+                {
+                    self.schedule(Duration::from_millis(300));
+                }
+                Event::WriteCommitted { .. }
+                | Event::Conflict { .. }
+                | Event::WriteBlocked { .. } => {
+                    self.schedule(Duration::from_millis(400));
+                }
+                Event::Tamper { .. } => {
+                    self.detail = Some("Verification failed. Sync has stopped.".into())
+                }
+                _ => {}
+            },
+            Notice::Stopped => {
+                self.detail = Some("The sync engine stopped. Quit and reopen Drive.".into());
+                self.control.stop.set(true);
+            }
+            Notice::Paired(result) => {
+                self.pairing.take();
+                if self.phase != "pairing" {
+                    return Ok(());
+                }
+                self.phase = "device";
+                match result? {
+                    EnrollmentOutcome::Approved {
+                        key: KeyChoice::Primary,
+                    } => self.approved().await?,
+                    EnrollmentOutcome::Approved { .. } => self.phase = "restricted",
+                    _ => return Err(message("This request expired or was declined. Try again.")),
+                }
+            }
+            Notice::Refreshed(reply) => {
+                self.refreshing = false;
+                self.schedule(Duration::ZERO);
+                reply?;
+            }
+            Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::Scanned(result) => {
+                self.scanning = false;
+                self.control.stop.set(false);
+                if !matches!(self.phase, "ready" | "folder") {
+                    return Ok(());
+                }
+                if matches!(&result, Err(Error::Changed)) {
+                    self.schedule(Duration::from_millis(500));
+                    return Ok(());
+                }
+                if result.is_err() {
+                    self.schedule(Duration::from_secs(15));
+                }
+                let out = result?;
+                self.issues = out.issues;
+                self.verified = out.verified;
+                self.waiting = out.waiting;
+                self.review = out.review;
+                self.detail = None;
+                if out.more {
+                    self.schedule(Duration::from_millis(120));
+                } else if out.waiting {
+                    self.schedule(Duration::from_secs(2));
+                } else if self.review.is_none() && self.issues.is_empty() {
+                    let status = self.session()?.status();
+                    if status.online
+                        && status.pending_batches == 0
+                        && status.blocked.is_empty()
+                        && self.phase == "ready"
+                    {
+                        self.last_good = Some(now_ms());
+                    }
+                }
+                if self.items != out.items {
+                    self.items = out.items;
+                    self.library()?;
+                }
+                self.activity()?;
+            }
+        }
+        Ok(())
+    }
+    async fn shut_down(&mut self) {
+        self.control.stop.set(true);
+        if let Some(h) = self.pairing.take() {
+            h.abort()
+        }
+        if let Some(s) = &self.conn {
+            s.shutdown()
+        }
+        if let Some(mut h) = self.runner.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut h)
+                .await
+                .is_err()
+        {
+            h.abort()
+        }
+    }
+}
+
+fn output(record: Value) -> io::Result<()> {
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
+    let mut handle = io::stdout().lock();
+    handle.write_all(&line)?;
+    handle.flush()
+}
+
+/// Run an isolated user session until the app closes its input pipe.
+pub async fn serve(data: PathBuf) -> io::Result<()> {
+    if !data.is_absolute() {
+        return Err(io::Error::other("Use an absolute application directory"));
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)?;
+    if !data.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("Invalid application directory"));
+    }
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join("worker.lock"))?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Drive is already running"))?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut worker =
+        Worker::new(data, tx).map_err(|_| io::Error::other("Could not open Drive data"))?;
+    let (sender, mut commands) = mpsc::channel(32);
+    // A blocking stdin thread can be abandoned on worker shutdown even if
+    // the app has not closed the pipe yet. Never echo a request to stderr.
+    std::thread::spawn(move || {
+        use io::Read;
+        let mut src = io::stdin().lock();
+        loop {
+            let mut line = Zeroizing::new(String::new());
+            if src
+                .by_ref()
+                .take(MAX_COMMAND + 1)
+                .read_line(&mut line)
+                .is_err()
+                || !line.ends_with('\n')
+                || line.len() as u64 > MAX_COMMAND
+            {
+                break;
+            }
+            if sender.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    while !worker.done {
+        tokio::select! {
+            line=commands.recv()=>{
+                let Some(line)=line else{break};
+                match serde_json::from_str::<Envelope>(&line){
+                    Ok(Envelope{id,command})=>{
+                        drop(line);
+                        let reply=worker.handle(command).await;
+                        worker.emit_status(true)?;
+                        output(match reply{
+                            Ok(value)=>json!({"id":id,"result":value}),
+                            Err(e)=>json!({"id":id,"error":e.public()})
+                        })?;
+                    },
+                    Err(_)=>{
+                        let id=serde_json::from_str::<Value>(&line).ok().and_then(|v|v["id"].as_u64()).unwrap_or(0);
+                        output(json!({"id":id,"error":"Unknown Drive command. Update the Mac app."}))?;
+                    }
+                }
+            },
+            Some(n)=rx.recv()=>if let Err(e)=worker.notice(n).await{worker.detail=Some(e.public());},
+            _=tick.tick()=>{
+                if worker.key.is_some(){
+                    if let Err(e)=worker.maintenance().await{worker.detail=Some(e.public());}
+                    worker.emit_status(false)?;
+                }
+            },
+        }
+    }
+    worker.shut_down().await;
+    Ok(())
+}

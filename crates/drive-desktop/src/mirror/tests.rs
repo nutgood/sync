@@ -1,0 +1,325 @@
+use super::*;
+use crate::{
+    auth::Site,
+    client::{HOME, NAMESPACE},
+    index::Selection,
+};
+use fsync_client::{KeyChoice, PutSource};
+use fsync_e2e::{DeviceOpts, TestDevice, TestEnv, run_local};
+use std::{fs, path::PathBuf};
+use tempfile::TempDir;
+
+struct Setup {
+    _tmp: TempDir,
+    path: PathBuf,
+    mac: TestDevice,
+    env: TestEnv,
+    web: TestDevice,
+    other: Space,
+    mirror: Mirror,
+}
+impl Setup {
+    async fn new() -> Self {
+        let env = TestEnv::default_env().await;
+        let opts = DeviceOpts {
+            namespace: NAMESPACE.into(),
+            run: false,
+            compact_pages: true,
+            ..Default::default()
+        };
+        let alice = env.person("desk@example.org");
+        let web = env.account(&alice, "Web", opts.clone()).await;
+        let other = web.sync.space(HOME).await.unwrap();
+        web.flush().await;
+        let mac = env
+            .second_device(&web, "Mac", opts, KeyChoice::Primary)
+            .await;
+        mac.flush().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let path = tmp.path().join("Drive");
+        let root = Root::create(&path, &data).unwrap();
+        let db = Rc::new(Index::open(&data).unwrap());
+        let space = mac.sync.space(HOME).await.unwrap();
+        assert_eq!(space.id(), other.id());
+        db.configure(&Profile {
+            site: Site {
+                drive: String::new(),
+                api: String::new(),
+                provider: None,
+                issuer: None,
+                salt: String::new(),
+                local: true,
+            },
+            identity: "alice".into(),
+            name: "Alice".into(),
+            label: "Mac".into(),
+            unverified: false,
+            space: Some(space.id()),
+            binding: Some(root.binding.clone()),
+            selection: Selection::default(),
+            paused: false,
+            has_primary: true,
+            ask_before_delete: false,
+        })
+        .unwrap();
+        let mirror = Mirror {
+            root,
+            db,
+            sync: mac.sync.clone(),
+            space,
+            control: Rc::default(),
+        };
+        Self {
+            _tmp: tmp,
+            path,
+            mac,
+            env,
+            web,
+            other,
+            mirror,
+        }
+    }
+    async fn settle(&self) -> Outcome {
+        for _ in 0..15 {
+            self.web.flush().await;
+            self.mac.flush().await;
+            let out = self.mirror.run().await.expect("scan");
+            assert!(out.issues.is_empty(), "issues: {:?}", out.issues);
+            if !out.more {
+                self.web.flush().await;
+                return out;
+            }
+        }
+        panic!("no convergence")
+    }
+    async fn put(&self, path: &str, bytes: &[u8]) {
+        self.other
+            .put(path, PutSource::Bytes(bytes.to_owned()), Default::default())
+            .await
+            .unwrap();
+        self.web.flush().await;
+    }
+    async fn read(&self, path: &str) -> Vec<u8> {
+        self.other
+            .node(path)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap()
+    }
+}
+
+#[test]
+fn finder_and_web_round_trip_stable_ids_and_content() {
+    run_local(async {
+        let s = Setup::new().await;
+        s.put("/hello.txt", b"hello").await;
+        s.put("/empty", b"").await;
+        s.settle().await;
+        assert_eq!(fs::read(s.path.join("hello.txt")).unwrap(), b"hello");
+        let id = s.other.node("/hello.txt").await.unwrap().unwrap().id();
+        fs::create_dir_all(s.path.join("Projects/Drive")).unwrap();
+        fs::rename(
+            s.path.join("hello.txt"),
+            s.path.join("Projects/Drive/report.txt"),
+        )
+        .unwrap();
+        fs::write(s.path.join("Projects/Drive/empty"), b"").unwrap();
+        s.settle().await;
+        assert_eq!(
+            s.other
+                .node("/Projects/Drive/report.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            id
+        );
+        assert_eq!(s.read("/Projects/Drive/empty").await, b"");
+        fs::write(s.path.join("new.tmp"), b"edited on Mac").unwrap();
+        fs::rename(
+            s.path.join("new.tmp"),
+            s.path.join("Projects/Drive/report.txt"),
+        )
+        .unwrap();
+        s.settle().await;
+        assert_eq!(s.read("/Projects/Drive/report.txt").await, b"edited on Mac");
+        s.other
+            .node("/Projects")
+            .await
+            .unwrap()
+            .unwrap()
+            .rename("Client")
+            .await
+            .unwrap();
+        s.put("/Client/Drive/report.txt", b"edited on web").await;
+        s.settle().await;
+        assert_eq!(
+            fs::read(s.path.join("Client/Drive/report.txt")).unwrap(),
+            b"edited on web"
+        );
+        assert!(!s.path.join("Projects").exists());
+        fs::rename(s.path.join("Client/Drive"), s.path.join("Drafts")).unwrap();
+        s.settle().await;
+        assert_eq!(
+            s.other
+                .node("/Drafts/report.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            id
+        );
+        let count = s.mirror.db.activity().unwrap().len();
+        assert_eq!(s.settle().await.verified, 5);
+        assert_eq!(s.mirror.db.activity().unwrap().len(), count);
+    })
+}
+#[test]
+fn concurrent_edits_keep_both_and_remote_delete_preserves_local_changes() {
+    run_local(async {
+        let s = Setup::new().await;
+        s.put("/notes.txt", b"before").await;
+        s.settle().await;
+        fs::write(s.path.join("notes.txt"), b"local").unwrap();
+        s.put("/notes.txt", b"fresh cloud text").await;
+        s.mac.flush().await;
+        let out = s.mirror.run().await.unwrap();
+        assert_eq!(out.issues.len(), 1);
+        let copy = &out.issues[0].path;
+        assert!(copy.contains("Mac conflict"), "{copy}");
+        assert_eq!(fs::read(s.path.join(copy)).unwrap(), b"local");
+        assert_eq!(
+            fs::read(s.path.join("notes.txt")).unwrap(),
+            b"fresh cloud text"
+        );
+        s.settle().await;
+        assert_eq!(s.read(&format!("/{copy}")).await, b"local");
+        fs::write(s.path.join("notes.txt"), b"local again").unwrap();
+        s.other
+            .node("/notes.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        s.web.flush().await;
+        s.mac.flush().await;
+        let out = s.mirror.run().await.unwrap();
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(
+            fs::read(s.path.join(&out.issues[0].path)).unwrap(),
+            b"local again"
+        );
+        s.settle().await;
+    })
+}
+
+#[test]
+fn folder_delete_needs_current_approval_and_remote_changes_win_over_absence() {
+    run_local(async {
+        let s = Setup::new().await;
+        fs::create_dir(s.path.join("Client")).unwrap();
+        fs::write(s.path.join("Client/a"), b"A").unwrap();
+        s.settle().await;
+        fs::remove_dir_all(s.path.join("Client")).unwrap();
+        let review = s.settle().await.review.unwrap();
+        assert_eq!(review.count, 2);
+        s.put("/Client/new", b"new file").await;
+        s.mirror.control.choice.replace(Some((review.token, true)));
+        s.settle().await;
+        assert_eq!(s.read("/Client/a").await, b"A");
+        assert_eq!(fs::read(s.path.join("Client/new")).unwrap(), b"new file");
+        fs::remove_dir_all(s.path.join("Client")).unwrap();
+        let review = s.settle().await.review.unwrap();
+        assert_eq!(review.count, 3);
+        s.mirror.control.choice.replace(Some((review.token, false)));
+        s.settle().await;
+        assert_eq!(fs::read(s.path.join("Client/a")).unwrap(), b"A");
+        let folder = s.other.node("/Client").await.unwrap().unwrap();
+        fs::remove_dir_all(s.path.join("Client")).unwrap();
+        let review = s.settle().await.review.unwrap();
+        s.mirror.control.choice.replace(Some((review.token, true)));
+        s.settle().await;
+        assert!(s.other.node("/Client").await.unwrap().is_none());
+        folder.undelete().await.unwrap();
+        s.settle().await;
+        assert_eq!(fs::read(s.path.join("Client/a")).unwrap(), b"A");
+    })
+}
+
+#[test]
+fn selected_folders_and_remote_removal_keep_a_recoverable_copy() {
+    run_local(async {
+        let s = Setup::new().await;
+        s.put("/local", b"A").await;
+        s.put("/online", b"B").await;
+        let a = s.other.node("/local").await.unwrap().unwrap();
+        let b = s.other.node("/online").await.unwrap().unwrap();
+        let mut profile = s.mirror.db.profile().unwrap().unwrap();
+        profile.selection = Selection {
+            all: false,
+            exceptions: BTreeSet::from([a.id()]),
+        };
+        s.mirror.db.configure(&profile).unwrap();
+        s.settle().await;
+        assert_eq!(fs::read(s.path.join("local")).unwrap(), b"A");
+        assert!(!s.path.join("online").exists());
+        fs::write(s.path.join("created here"), b"new").unwrap();
+        s.settle().await;
+        assert_eq!(s.read("/created here").await, b"new");
+        assert!(s.path.join("created here").is_file());
+        profile = s.mirror.db.profile().unwrap().unwrap();
+        profile.selection.exceptions.remove(&a.id());
+        profile.selection.include(b.id());
+        s.mirror.db.configure(&profile).unwrap();
+        s.settle().await;
+        assert!(!s.path.join("local").exists());
+        assert_eq!(s.read("/local").await, b"A");
+        b.delete().await.unwrap();
+        s.settle().await;
+        assert!(!s.path.join("online").exists());
+        let copies: BTreeSet<_> = fs::read_dir(s.path.join(".drive-local/Recovered"))
+            .unwrap()
+            .map(|e| fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(copies, BTreeSet::from([b"A".to_vec(), b"B".to_vec()]));
+    })
+}
+
+#[test]
+fn restart_keeps_staged_offline_bytes_and_the_empty_file() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        s.settle().await;
+        s.mac.net.set_offline(true);
+        let payload: Vec<_> = (0..5_900_003_u64)
+            .map(|i| ((i * 100000007) >> 5) as u8)
+            .collect();
+        fs::write(s.path.join("pending.bin"), &payload).unwrap();
+        fs::write(s.path.join("zero"), []).unwrap();
+        let result = s.mirror.run().await.unwrap();
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(s.mac.sync.status().pending_batches >= 1);
+        drop(s.mirror);
+        s.mac = s.mac.restart(&s.env).await;
+        s.mac.net.set_offline(false);
+        let db = Rc::new(Index::open(&s._tmp.path().join("Data")).unwrap());
+        let root = Root::open(db.profile().unwrap().unwrap().binding.unwrap()).unwrap();
+        s.mirror = Mirror {
+            root,
+            db,
+            sync: s.mac.sync.clone(),
+            space: s.mac.sync.space(HOME).await.unwrap(),
+            control: Rc::default(),
+        };
+        s.settle().await;
+        assert_eq!(s.read("/pending.bin").await, payload);
+        assert_eq!(s.read("/zero").await, b"");
+    })
+}

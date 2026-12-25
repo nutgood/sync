@@ -1,0 +1,80 @@
+//! Drive for Mac. The desktop UI owns one worker over anonymous pipes. Only
+//! the worker opens the encrypted replica or talks to the Sync protocol.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![forbid(unsafe_code)]
+
+mod auth;
+mod client;
+mod cloud;
+mod disk;
+mod index;
+mod mirror;
+mod worker;
+
+pub use worker::serve;
+
+use std::io;
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("{0}")]
+    Message(String),
+    #[error("The folder is unavailable or has changed. Reconnect the original folder.")]
+    Detached,
+    #[error("A file changed during sync. Drive will check again.")]
+    Changed,
+    #[error("Check your internet connection and try again.")]
+    Network,
+    #[error("The server returned an unexpected response.")]
+    InvalidResponse,
+    #[error("Could not access a local file. {0}")]
+    Io(#[from] io::Error),
+    #[error("Drive couldn't read its local index. Keep your files and restart Drive.")]
+    Index(#[from] rusqlite::Error),
+    #[error("Drive couldn't open the saved settings.")]
+    Settings(#[from] serde_json::Error),
+    #[error("Drive could not complete a local file operation.")]
+    Task(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Sync(#[from] fsync_client::Error),
+    #[error(
+        "Drive could not open the local replica. Check disk space and close other copies of Drive."
+    )]
+    Native(#[from] fsync_client_native::NativeError),
+}
+
+impl Error {
+    // SDK errors can include a URL, a server response or a local path. Only
+    // send the UI text intended for the person operating this computer.
+    fn public(&self) -> String {
+        use fsync_client::Error as E;
+        match self {
+            Self::Sync(E::Offline) | Self::Network => "Drive is offline. Changes are kept on this Mac.".into(),
+            Self::Sync(E::InvalidArgument(reason)) => reason.clone(),
+            Self::Sync(E::UnsupportedEngine) => "Update Drive to resume syncing this space.".into(),
+            Self::Sync(E::Tamper(_) | E::SpaceFaulted(_)) => "Verification failed. Sync has stopped. Keep your files and contact your administrator.".into(),
+            Self::Sync(E::Server {code, ..}) => format!("Sync server returned {}.", code.as_str()),
+            Self::Sync(E::KeyUnavailable) => "This device doesn’t have the key for My drive. Approve it with full access.".into(),
+            Self::Sync(E::NotFound) => "This item is no longer available.".into(),
+            Self::Sync(_) => "Drive couldn't complete this change. Check your connection and account.".into(),
+            _ => self.to_string(),
+        }
+    }
+}
+
+impl From<rustix::io::Errno> for Error {
+    fn from(e: rustix::io::Errno) -> Self {
+        Self::Io(e.into())
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+fn message(s: impl Into<String>) -> Error {
+    Error::Message(s.into())
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| message("Could not get secure random bytes."))?;
+    Ok(bytes)
+}

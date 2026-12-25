@@ -1,0 +1,828 @@
+//! Reconcile a complete local scan against a single verified cloud snapshot
+//! and the most recent known pair of revisions. IDs, not paths, survive moves.
+//! Interrupted operations never advance a base until one side is durable.
+use crate::{
+    Error, Result,
+    cloud::{self, Cloud, Item, node},
+    disk::{Root, Scan, Stamp, child, conflict_name, fold, leaf, parent, under},
+    index::{Base, Index, Profile},
+    message, random,
+};
+use fsync_client::{NodeId, PutOptions, Role, Space, Sync, Transfer};
+use fsync_tree::ROOT;
+use serde::Serialize;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Review {
+    pub token: String,
+    pub paths: Vec<String>,
+    pub count: usize,
+}
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Issue {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Default)]
+pub struct Outcome {
+    pub items: Vec<Item>,
+    pub issues: Vec<Issue>,
+    pub review: Option<Review>,
+    pub more: bool,
+    pub waiting: bool,
+    pub verified: usize,
+}
+impl Outcome {
+    fn warn(&mut self, path: &str, reason: &str) {
+        if self.issues.len() < 100 && !self.issues.iter().any(|i| i.path == path) {
+            self.issues.push(Issue {
+                path: path.into(),
+                reason: reason.into(),
+            });
+        }
+    }
+}
+
+#[derive(Default, Clone, Serialize, PartialEq, Eq)]
+pub struct Progress {
+    pub direction: &'static str,
+    pub path: String,
+    pub bytes: u64,
+    pub total: u64,
+}
+#[derive(Default)]
+pub struct Control {
+    pub stop: Cell<bool>,
+    active: RefCell<Option<(Progress, Option<Transfer>)>>,
+    bytes: Cell<u64>,
+    missing: RefCell<Option<(String, Instant)>>,
+    pub choice: RefCell<Option<(String, bool)>>,
+}
+impl Control {
+    fn start(&self, path: &str, total: u64, transfer: Option<Transfer>) {
+        self.bytes.set(0);
+        self.active.replace(Some((
+            Progress {
+                direction: if transfer.is_some() {
+                    "upload"
+                } else {
+                    "download"
+                },
+                path: path.into(),
+                total,
+                bytes: 0,
+            },
+            transfer,
+        )));
+    }
+    pub fn progress(&self) -> Option<Progress> {
+        let state = self.active.borrow();
+        let (activity, tx) = state.as_ref()?;
+        let bytes = tx
+            .as_ref()
+            .map_or(self.bytes.get(), |x| x.progress().prepared_bytes);
+        Some(Progress {
+            bytes,
+            ..activity.clone()
+        })
+    }
+}
+
+pub struct Mirror {
+    pub root: Arc<Root>,
+    pub db: Rc<Index>,
+    pub sync: Sync,
+    pub space: Space,
+    pub control: Rc<Control>,
+}
+
+struct Pass {
+    profile: Profile,
+    bases: BTreeMap<NodeId, Base>,
+    cloud: Cloud,
+    scan: Scan,
+    out: Outcome,
+    skip: BTreeSet<String>,
+}
+impl Pass {
+    fn blocked(&self, path: &str) -> bool {
+        if self.scan.blocked(path) || self.cloud.blocked(path) {
+            return true;
+        }
+        let mut p = path;
+        while !p.is_empty() {
+            if self.skip.contains(p) {
+                return true;
+            }
+            p = parent(p);
+        }
+        false
+    }
+    fn skip(&mut self, path: &str, reason: &str) {
+        self.skip.insert(path.to_string());
+        self.out.warn(path, reason);
+    }
+    fn subtree(&self, path: &str) -> Vec<NodeId> {
+        self.bases
+            .values()
+            .filter(|b| under(&b.path, path))
+            .map(|b| b.id)
+            .collect()
+    }
+    fn untouched(&self, base: &Base) -> bool {
+        self.scan
+            .files
+            .get(&base.path)
+            .is_some_and(|s| s.matches(base.stamp))
+            && (!base.stamp.folder
+                || self
+                    .scan
+                    .files
+                    .iter()
+                    .filter(|(path, _)| under(path, &base.path))
+                    .all(|(path, s)| {
+                        self.bases
+                            .values()
+                            .any(|b| b.path == *path && s.matches(b.stamp))
+                    }))
+            && !self.scan.blocked.iter().any(|p| under(p, &base.path))
+    }
+    fn current(&self, base: &Base) -> bool {
+        if !self
+            .cloud
+            .items
+            .get(&base.id)
+            .is_some_and(|r| r.matches(base))
+        {
+            return false;
+        }
+        if !base.stamp.folder {
+            return true;
+        }
+        self.cloud
+            .items
+            .values()
+            .filter(|r| under(&r.path, &base.path))
+            .all(|r| {
+                r.available && r.selected && self.bases.get(&r.id).is_some_and(|b| r.matches(b))
+            })
+            && self
+                .bases
+                .values()
+                .filter(|b| under(&b.path, &base.path))
+                .all(|b| self.cloud.items.get(&b.id).is_some_and(|r| r.matches(b)))
+    }
+}
+const COLLISION: &str = "Another item has this name. Rename one of them to resume sync.";
+const UNSUPPORTED: &str = "Can’t mirror this name or link safely. Rename it or use a regular file.";
+const CONFLICT: &str = "Both copies changed. Drive kept this Mac’s changes in a conflict copy.";
+
+impl Mirror {
+    pub async fn run(&self) -> Result<Outcome> {
+        let result = self.reconcile().await;
+        self.control.active.take();
+        result
+    }
+    fn check(&self) -> Result<()> {
+        if self.control.stop.get() {
+            return Err(Error::Changed);
+        }
+        cloud::require_ready(&self.space)?;
+        self.root.check()
+    }
+    async fn reconcile(&self) -> Result<Outcome> {
+        self.check()?;
+        let profile = self.db.profile()?.ok_or(Error::Detached)?;
+        if profile.binding.as_ref() != Some(&self.root.binding)
+            || profile.space != Some(self.space.id())
+        {
+            return Err(Error::Detached);
+        }
+        let info = self.space.verified_info()?;
+        if info.role != Role::Owner
+            || info.namespace != crate::client::NAMESPACE
+            || info.parent.is_some()
+        {
+            return Err(message("Choose your personal My drive space."));
+        }
+        let bases = self.db.bases()?;
+        let (cloud, scan) = tokio::try_join!(
+            Cloud::read(&self.sync, &self.space, &profile.selection, &bases),
+            self.root.scan()
+        )?;
+        let mut p = Pass {
+            profile,
+            bases,
+            cloud,
+            scan,
+            out: Outcome::default(),
+            skip: BTreeSet::new(),
+        };
+        for path in &p.scan.blocked {
+            p.out.warn(path, UNSUPPORTED)
+        }
+        for item in p.cloud.items.values() {
+            if !item.available && (item.file() || item.folder()) && item.selected {
+                p.out.warn(&item.path, UNSUPPORTED)
+            }
+            if item.conflict {
+                p.out.warn(
+                    &item.path,
+                    "Multiple versions are waiting for review in Drive on the web.",
+                )
+            }
+        }
+        self.check()?;
+        if self.moves(&mut p).await? || self.removed(&mut p)? || self.deletions(&mut p).await? {
+            p.out.more = true;
+        } else {
+            self.downloads_and_edits(&mut p).await?;
+            self.additions(&mut p).await?;
+        }
+        p.out.items = p.cloud.items.into_values().collect();
+        p.out.items.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(p.out)
+    }
+
+    // A structural change invalidates all descendant paths. Rebuild the
+    // listing before continuing. Never mistake an atomic save for a move.
+    async fn moves(&self, p: &mut Pass) -> Result<bool> {
+        let by_id: BTreeMap<_, _> = p
+            .scan
+            .files
+            .iter()
+            .map(|(path, s)| (s.file_id(), path.clone()))
+            .collect();
+        let mut order: Vec<_> = p.bases.keys().copied().collect();
+        order.sort_by_key(|id| p.bases[id].path.matches('/').count());
+        for id in order {
+            let base = &p.bases[&id];
+            let Some(r) = p.cloud.items.get(&id) else {
+                continue;
+            };
+            if !r.available || !r.selected || p.blocked(&base.path) || p.blocked(&r.path) {
+                continue;
+            }
+            let path = base.path.clone();
+            let target = r.path.clone();
+            let local = by_id
+                .get(&base.stamp.file_id())
+                .filter(|s| **s != path)
+                .cloned();
+            if let Some(to) = local {
+                if p.blocked(&to) {
+                    p.skip(&path, UNSUPPORTED);
+                    continue;
+                }
+                if to == target {
+                    self.db.rebase(&p.bases, &path, &to, "moved")?;
+                    return Ok(true);
+                }
+                if target != path || p.cloud.paths.contains_key(&to) {
+                    p.skip(
+                        &to,
+                        "The same item moved in two places. Rename the local copy or move it back.",
+                    );
+                    p.skip(&path, COLLISION);
+                    p.skip(&target, COLLISION);
+                    continue;
+                }
+                let Some(&dest) = p.cloud.folders.get(parent(&to)) else {
+                    // A new parent will be created in the additions pass.
+                    p.skip.insert(path);
+                    p.skip.insert(to);
+                    continue;
+                };
+                self.check()?;
+                self.root.unchanged(&to, p.scan.files[&to])?;
+                if !node(&self.space, id)
+                    .await?
+                    .relocate_if_current(dest, leaf(&to), &p.cloud.listing)
+                    .await?
+                {
+                    return Err(Error::Changed);
+                }
+                self.db.rebase(&p.bases, &path, &to, "moved")?;
+                return Ok(true);
+            }
+            if target == path {
+                continue;
+            }
+            let Some(&stamp) = p.scan.files.get(&path) else {
+                // Moved remotely while missing here. A deletion cannot follow
+                // the file to its new parent.
+                self.db.remove(&p.subtree(&path), "", &path, "")?;
+                return Ok(true);
+            };
+            if p.scan.files.contains_key(&target) {
+                p.skip(&target, COLLISION);
+                p.skip(&path, COLLISION);
+                continue;
+            }
+            if !parent(&target).is_empty() && !p.scan.files.contains_key(parent(&target)) {
+                p.skip.insert(target);
+                p.skip.insert(path);
+                continue;
+            }
+            if stamp.folder != base.stamp.folder {
+                p.skip(&target, COLLISION);
+                p.skip(&path, COLLISION);
+                continue;
+            }
+            self.root.rename(&path, &target, stamp)?;
+            self.db.rebase(&p.bases, &path, &target, "receivedMove")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn conflict(&self, path: &str, stamp: Stamp) -> Result<String> {
+        let suffix = hex::encode(random::<4>()?);
+        let renamed = child(parent(path), &conflict_name(leaf(path), &suffix));
+        self.root.rename(path, &renamed, stamp)?;
+        Ok(renamed)
+    }
+
+    // Files removed remotely and folders released from the offline selection
+    // are kept recoverable outside the scanned tree. Never unlink user data.
+    fn removed(&self, p: &mut Pass) -> Result<bool> {
+        let mut order: Vec<_> = p
+            .bases
+            .values()
+            .filter(|b| !p.cloud.items.get(&b.id).is_some_and(|r| r.selected))
+            .collect();
+        order.sort_by_key(|b| b.path.matches('/').count());
+        let mut changed = false;
+        for b in order {
+            if p.blocked(&b.path) {
+                continue;
+            }
+            let releasing = p.cloud.items.contains_key(&b.id);
+            let ids = if b.stamp.folder {
+                p.subtree(&b.path)
+            } else {
+                vec![b.id]
+            };
+            if let Some(&stamp) = p.scan.files.get(&b.path) {
+                if !p.untouched(b) {
+                    if releasing {
+                        p.out.warn(&b.path,"This Mac has changes. Keep this folder offline and finish syncing before releasing it.");
+                        p.skip.insert(b.path.clone());
+                        continue;
+                    }
+                    let name = self.conflict(&b.path, stamp)?;
+                    self.db.remove(&ids, "conflict", &name, &b.path)?;
+                    p.out.warn(&name, CONFLICT);
+                } else {
+                    let file = self.root.recover(&b.path, stamp)?;
+                    self.db.remove(
+                        &ids,
+                        if releasing { "released" } else { "removed" },
+                        &b.path,
+                        &file,
+                    )?;
+                }
+            } else {
+                self.db.remove(&ids, "", &b.path, "")?;
+            }
+            p.skip.insert(b.path.clone());
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    async fn deletions(&self, p: &mut Pass) -> Result<bool> {
+        let mut missing: Vec<_> = p
+            .bases
+            .values()
+            .filter(|b| {
+                !p.scan.files.contains_key(&b.path)
+                    && !p.blocked(&b.path)
+                    && p.cloud
+                        .items
+                        .get(&b.id)
+                        .is_some_and(|r| r.selected && r.available && r.path == b.path)
+            })
+            .cloned()
+            .collect();
+        missing.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut roots = vec![];
+        let mut ids = vec![];
+        let mut key = blake3::Hasher::new();
+        for b in missing {
+            if p.blocked(&b.path) {
+                continue;
+            }
+            let tree = if b.stamp.folder {
+                p.subtree(&b.path)
+            } else {
+                vec![b.id]
+            };
+            if !p.current(&b) {
+                // A child changed, appeared or moved while this folder was
+                // gone. Restore it here instead of discarding the new data.
+                self.db.remove(
+                    &tree,
+                    "restored",
+                    &b.path,
+                    "Drive changed while this item was missing.",
+                )?;
+                return Ok(true);
+            }
+            if !self.root.absent(&b.path)? {
+                return Err(Error::Changed);
+            }
+            for id in &tree {
+                let base = &p.bases[id];
+                key.update(id.as_bytes())
+                    .update(base.path.as_bytes())
+                    .update(&[0]);
+                if let Some(v) = base.version {
+                    key.update(v.as_bytes());
+                }
+            }
+            ids.extend(tree);
+            p.skip.insert(b.path.clone());
+            roots.push(b);
+        }
+        if roots.is_empty() {
+            self.control.missing.take();
+            self.control.choice.take();
+            return Ok(false);
+        }
+        let token = key.finalize().to_hex().to_string();
+        let needs_review = p.profile.ask_before_delete
+            || ids.len() >= 5
+            || roots.iter().any(|b| b.stamp.folder)
+            || (p.bases.len() >= 4 && ids.len() * 2 >= p.bases.len());
+        let decision = self
+            .control
+            .choice
+            .take()
+            .filter(|v| v.0 == token)
+            .map(|v| v.1);
+        if needs_review && decision.is_none() {
+            p.out.review = Some(Review {
+                token,
+                paths: roots.iter().take(10).map(|b| b.path.clone()).collect(),
+                count: ids.len(),
+            });
+            return Ok(false);
+        }
+        if decision == Some(false) {
+            self.db
+                .remove(&ids, "restored", &roots[0].path, "Kept in Drive.")?;
+            self.control.missing.take();
+            return Ok(true);
+        }
+        if !needs_review {
+            let mut missing = self.control.missing.borrow_mut();
+            if missing.as_ref().is_none_or(|v| v.0 != token) {
+                *missing = Some((token.clone(), Instant::now()));
+            }
+            if missing.as_ref().unwrap().1.elapsed() < Duration::from_secs(3) {
+                p.out.waiting = true;
+                return Ok(false);
+            }
+        }
+        if !self.sync.status().online || self.sync.status().pending_batches > 0 {
+            if needs_review {
+                self.control.choice.replace(Some((token, true)));
+            }
+            p.out.waiting = true;
+            return Ok(false);
+        }
+        // Catch up after sleep/offline time, then compare the exact snapshot
+        // again under the SDK's write lock. Never permanently empty Trash.
+        self.space.flush().await?;
+        self.check()?;
+        for b in &roots {
+            if !self.root.absent(&b.path)? {
+                return Err(Error::Changed);
+            }
+        }
+        let chunk = &roots[..roots.len().min(64)];
+        let nodes: Vec<_> = chunk.iter().map(|b| b.id).collect();
+        if !self
+            .space
+            .trash_if_current(&p.cloud.listing, &nodes)
+            .await?
+        {
+            return Err(Error::Changed);
+        }
+        let moved: Vec<_> = chunk
+            .iter()
+            .flat_map(|b| {
+                if b.stamp.folder {
+                    p.subtree(&b.path)
+                } else {
+                    vec![b.id]
+                }
+            })
+            .collect();
+        self.db.remove(
+            &moved,
+            "trashed",
+            &roots[0].path,
+            &format!("{} items", moved.len()),
+        )?;
+        self.control.missing.take();
+        Ok(true)
+    }
+
+    async fn downloads_and_edits(&self, p: &mut Pass) -> Result<()> {
+        for (path, id) in &p.cloud.paths {
+            if self.control.stop.get() {
+                return Err(Error::Changed);
+            }
+            let remote = &p.cloud.items[id];
+            if !remote.available || !remote.selected || p.blocked(path) {
+                continue;
+            }
+            let baseline = p.bases.get(id);
+            if baseline.is_some_and(|b| b.path != *path) {
+                continue;
+            }
+            let local = p.scan.files.get(path).copied();
+            if let Some(local) = local
+                && remote.folder() != local.folder
+            {
+                p.out.warn(path, COLLISION);
+                p.skip.insert(path.clone());
+                continue;
+            }
+            if remote.folder() {
+                if baseline.is_none() || local.is_none_or(|s| !s.matches(baseline.unwrap().stamp)) {
+                    let stamp = match local {
+                        Some(s) => s,
+                        None => self.root.mkdir(path)?,
+                    };
+                    self.db.record(
+                        &Base {
+                            id: *id,
+                            path: path.clone(),
+                            stamp,
+                            version: None,
+                            hash: None,
+                        },
+                        "",
+                    )?;
+                    p.out.more = true;
+                }
+                p.out.verified += 1;
+                continue;
+            }
+            if let (Some(b), Some(s)) = (baseline, local)
+                && s == b.stamp
+                && remote.version == b.version
+            {
+                p.out.verified += 1;
+                continue;
+            }
+            self.check()?;
+            match self.file_change(remote, baseline, local).await {
+                Ok(notice) => {
+                    if let Some(name) = notice {
+                        p.out.warn(&name, CONFLICT)
+                    }
+                    p.out.more = true;
+                }
+                Err(Error::Changed) => return Err(Error::Changed),
+                Err(Error::Detached) => return Err(Error::Detached),
+                Err(e) => {
+                    p.out.warn(path, &e.public());
+                    p.skip.insert(path.clone());
+                }
+            }
+            self.control.active.take();
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn file_change(
+        &self,
+        remote: &Item,
+        base: Option<&Base>,
+        local: Option<Stamp>,
+    ) -> Result<Option<String>> {
+        let path = &remote.path;
+        let local_hash = match local {
+            Some(s) if base.is_some_and(|b| b.stamp == s) => base.and_then(|b| b.hash),
+            Some(s) if base.is_none_or(|b| s.len == b.stamp.len || remote.version != b.version) => {
+                Some(self.root.digest(path, s).await?)
+            }
+            _ => None,
+        };
+        let changed =
+            local.is_some() && base.is_none_or(|b| local_hash.is_none() || local_hash != b.hash);
+        if let (Some(b), Some(stamp)) = (base, local)
+            && b.version == remote.version
+        {
+            if !changed {
+                self.db.record(&Base { stamp, ..b.clone() }, "")?;
+                return Ok(None);
+            }
+            if !remote.conflict {
+                let expected = b.version.ok_or(Error::Changed)?;
+                let target = node(&self.space, b.id).await?;
+                let (source, hash) = self.root.upload(path, stamp)?;
+                let tx = self.sync.transfer();
+                self.control.start(path, stamp.len, Some(tx.clone()));
+                let opts = options(path, stamp, remote.content_type.clone());
+                let v = tx
+                    .run(target.write_if_current(expected, source, opts))
+                    .await?;
+                self.db.record(
+                    &Base {
+                        stamp,
+                        version: Some(v),
+                        hash: Some(hash.value()?),
+                        ..b.clone()
+                    },
+                    "upload",
+                )?;
+                return Ok(None);
+            }
+        }
+        let (record, stream) = node(&self.space, remote.id).await?.read_snapshot().await?;
+        if record.version != remote.version {
+            return Err(Error::Changed);
+        }
+        self.control.start(path, remote.size, None);
+        let tmp = self
+            .root
+            .fetch(stream, record.mtime_ms, &self.control.bytes)
+            .await?;
+        let hash = tmp.hash;
+        self.check()?;
+        let mut conflict = None;
+        let stamp = if let Some(s) = local
+            && local_hash == Some(hash)
+        {
+            // Reopening after a crash between durable commits on the two sides.
+            self.root.unchanged(path, s)?;
+            s
+        } else {
+            let prior = if let Some(s) = local
+                && changed
+            {
+                let name = self.conflict(path, s)?;
+                self.db.remove(&[remote.id], "conflict", &name, path)?;
+                conflict = Some(name);
+                None
+            } else {
+                local
+            };
+            tmp.publish(path, prior)?
+        };
+        self.db.record(
+            &Base {
+                id: remote.id,
+                path: path.clone(),
+                stamp,
+                version: remote.version,
+                hash: Some(hash),
+            },
+            "download",
+        )?;
+        Ok(conflict)
+    }
+
+    async fn additions(&self, p: &mut Pass) -> Result<()> {
+        let mut names: BTreeSet<_> = p.cloud.paths.keys().map(|s| fold(s)).collect();
+        let tracked: BTreeSet<_> = p.bases.values().map(|b| b.path.as_str()).collect();
+        for (path, &stamp) in &p.scan.files {
+            if self.control.stop.get() {
+                return Err(Error::Changed);
+            }
+            if p.blocked(path) || tracked.contains(path.as_str()) {
+                continue;
+            }
+            if let Some(existing) = p.cloud.at(path) {
+                if !existing.selected {
+                    p.out.warn(
+                        path,
+                        "This item is online only. Keep it offline to merge local changes.",
+                    );
+                    p.skip.insert(path.clone());
+                }
+                continue;
+            }
+            if !names.insert(fold(path)) {
+                p.out.warn(path, COLLISION);
+                p.skip.insert(path.clone());
+                continue;
+            }
+            let Some(&folder) = p.cloud.folders.get(parent(path)) else {
+                continue;
+            };
+            self.check()?;
+            let result = self.add_local(folder, path, stamp).await;
+            self.control.active.take();
+            match result {
+                Ok(base) => {
+                    if stamp.folder {
+                        p.cloud.folders.insert(path.clone(), base.id);
+                    }
+                    if folder == ROOT && !p.profile.selection.includes(base.id) {
+                        p.profile.selection.include(base.id);
+                        self.db.configure(&p.profile)?;
+                    }
+                    self.db
+                        .record(&base, if stamp.folder { "created" } else { "upload" })?;
+                    p.out.more = true;
+                }
+                Err(Error::Changed) => return Err(Error::Changed),
+                Err(Error::Detached) => return Err(Error::Detached),
+                Err(e) => {
+                    p.out.warn(path, &e.public());
+                    p.skip.insert(path.clone());
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+    async fn add_local(&self, folder: NodeId, path: &str, stamp: Stamp) -> Result<Base> {
+        let target = node(&self.space, folder).await?;
+        self.root.unchanged(path, stamp)?;
+        let (id, version, hash) = if stamp.folder {
+            (target.create_folder(leaf(path)).await?.id(), None, None)
+        } else {
+            let (source, hash) = self.root.upload(path, stamp)?;
+            let tx = self.sync.transfer();
+            self.control.start(path, stamp.len, Some(tx.clone()));
+            let created = tx
+                .run(target.create_file_streaming(leaf(path), source, options(path, stamp, None)))
+                .await?;
+            let version = self
+                .space
+                .directory()
+                .await?
+                .entry(created.id())
+                .await?
+                .version
+                .ok_or(Error::Changed)?;
+            (created.id(), Some(version), Some(hash.value()?))
+        };
+        Ok(Base {
+            id,
+            path: path.to_owned(),
+            stamp,
+            version,
+            hash,
+        })
+    }
+}
+
+fn options(path: &str, stamp: Stamp, media: Option<String>) -> PutOptions {
+    let media_type = media.or_else(|| {
+        let t = match leaf(path).rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+            "txt" => "text/plain",
+            "md" => "text/markdown",
+            "csv" => "text/csv",
+            "json" => "application/json",
+            "pdf" => "application/pdf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "heic" => "image/heic",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "avif" => "image/avif",
+            "svg" => "image/svg+xml",
+            "m4a" => "audio/mp4",
+            "mp3" => "audio/mpeg",
+            "flac" => "audio/flac",
+            "wav" => "audio/wav",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "zip" => "application/zip",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "odt" => "application/vnd.oasis.opendocument.text",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            "odp" => "application/vnd.oasis.opendocument.presentation",
+            _ => return None,
+        };
+        Some(t.to_owned())
+    });
+    PutOptions {
+        media_type,
+        mtime_ms: Some(stamp.modified_ms()),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests;

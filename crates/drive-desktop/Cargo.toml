@@ -1,0 +1,34 @@
+[package]
+name = "drive-desktop"
+description = "Drive for Mac file sync and native client worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+fsync-client.workspace = true
+fsync-client-native.workspace = true
+fsync-tree.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+zeroize.workspace = true
+ring = "0.17.14"
+blake3.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+rustix = { version = "1.1", features = ["fs"] }
+unicode-normalization = "0.1"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+fsync-e2e = { path = "../fsync-e2e" }
+tempfile.workspace = true
