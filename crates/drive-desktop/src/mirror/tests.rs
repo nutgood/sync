@@ -640,3 +640,125 @@ fn external_conflict_keeps_the_local_edit_and_a_remote_root_removal_preserves_th
         assert!(s.other.node("/one.txt").await.unwrap().is_none());
     })
 }
+
+#[test]
+fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version() {
+    use crate::finder::{Finder, Query};
+    use serde_json::{Value, json};
+    run_local(async {
+        let s = Setup::new().await;
+        s.put("/online.txt", b"only download on open").await;
+        s.mac.flush().await;
+        let finder = Finder::open(&s.data(), s.mac.sync.clone(), s.mirror.space.clone()).unwrap();
+        let call = |q: Value, path: Option<PathBuf>| {
+            let service = finder.clone();
+            let t = s.mac.sync.transfer();
+            async move {
+                service
+                    .run(serde_json::from_value(q).unwrap(), path, t)
+                    .await
+                    .unwrap()
+            }
+        };
+        let anchor = call(json!({"op":"anchor"}), None).await;
+        let page = call(json!({"op":"page","parent":ROOT}), None).await;
+        let item = &page["items"][0];
+        assert_eq!(item["name"], "online.txt");
+        assert!(!s.path.join("online.txt").exists());
+        let id = &item["id"];
+        let version = &item["version"];
+        let file = s._tmp.path().join("fetched");
+        let fetch = json!({"op":"fetch","node":id,"version":version});
+        let got = call(fetch.clone(), Some(file.clone())).await;
+        assert_eq!(got["item"], *item);
+        assert_eq!(fs::read(&file).unwrap(), b"only download on open");
+        let old_write =
+            json!({"op":"write","node":id,"version":version,"metadata":item["metadata"]});
+        let new = s._tmp.path().join("edited");
+        fs::write(&new, b"my edit").unwrap();
+        let saved = call(old_write.clone(), Some(new.clone())).await;
+        assert_ne!(saved["item"]["version"], *version);
+        assert_eq!(call(old_write, Some(new.clone())).await["fault"], "stale");
+        assert_eq!(
+            call(fetch, Some(s._tmp.path().join("stale"))).await["fault"],
+            "stale"
+        );
+        s.mac.flush().await;
+        s.web.flush().await;
+        assert_eq!(s.read("/online.txt").await, b"my edit");
+        let folder = call(
+            json!({"op":"create","parent":ROOT,"name":"Stories","folder":true}),
+            None,
+        )
+        .await;
+        let dest = &folder["item"]["id"];
+        let moved=call(json!({"op":"move","node":id,"parent":dest,"name":"draft.txt","metadata":saved["item"]["metadata"]}),None).await;
+        assert_eq!(moved["item"]["id"], *id);
+        assert_eq!(moved["item"]["name"], "draft.txt");
+        let change = call(
+            json!({"op":"changes","anchor":anchor["anchor"],"parent":ROOT}),
+            None,
+        )
+        .await;
+        assert_eq!(change["removed"], json!([id]));
+        let create = json!({"op":"create","parent":dest,"name":"Plan.md","folder":false});
+        let newfile = call(create.clone(), Some(new.clone())).await;
+        assert_eq!(newfile["item"]["size"], 7);
+        assert_eq!(call(create, Some(new.clone())).await["fault"], "collision");
+        let delete = json!({"op":"delete","node":dest,"metadata":folder["item"]["metadata"]});
+        assert_eq!(call(delete, None).await["fault"], "stale");
+        call(json!({"op":"pin","nodes":[dest],"on":true}), None).await;
+        let pinned = call(json!({"op":"item","node":id}), None).await;
+        assert_eq!(pinned["item"]["pinned"], true);
+        s.mac.flush().await;
+        s.web.flush().await;
+        assert_eq!(s.read("/Stories/Plan.md").await, b"my edit");
+        let before = call(json!({"op":"item","node":dest}), None).await;
+        s.put("/Stories/remote.txt", b"someone else's work").await;
+        s.mac.flush().await;
+        let delete = json!({"op":"delete","node":dest,"metadata":before["item"]["metadata"]});
+        assert_eq!(call(delete, None).await["fault"], "stale");
+        assert_eq!(
+            call(json!({"op":"page","parent":dest}), None).await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let current = call(json!({"op":"item","node":dest}), None).await;
+        let remove = json!({"op":"delete","node":dest,"metadata":current["item"]["metadata"]});
+        assert_eq!(call(remove, None).await, json!({}));
+        assert_eq!(
+            call(json!({"op":"item","node":id}), None).await["fault"],
+            "missing"
+        );
+        assert!(
+            s.mirror
+                .space
+                .directory()
+                .await
+                .unwrap()
+                .trash_roots()
+                .await
+                .unwrap()
+                .iter()
+                .any(|node| node.name == "Stories")
+        );
+        let cancelled = s.mac.sync.transfer();
+        cancelled.cancel();
+        let request = Query::Create {
+            parent: ROOT,
+            name: "Cancelled.txt".into(),
+            folder: false,
+        };
+        assert!(finder.run(request, Some(new), cancelled).await.is_err());
+        assert!(
+            s.mirror
+                .space
+                .node("/Cancelled.txt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+}

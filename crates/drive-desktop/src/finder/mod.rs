@@ -1,0 +1,301 @@
+//! Finder uses the already signed-in worker. It can request metadata,
+//! version-bound byte streams and edits, never a session or replica key.
+use crate::{Error, Result, cloud, disk, mirror};
+use fsync_client::{NodeId, Space, Sync, Transfer, VersionId};
+use fsync_client_native::{FileMode, save_file};
+use fsync_tree::ROOT;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+use tokio::sync::Mutex;
+
+mod catalog;
+use catalog::Catalog;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum Query {
+    Anchor,
+    Page {
+        parent: Option<NodeId>,
+        cursor: Option<String>,
+    },
+    Changes {
+        parent: Option<NodeId>,
+        anchor: String,
+    },
+    Item {
+        node: NodeId,
+    },
+    Pin {
+        nodes: Vec<NodeId>,
+        on: bool,
+    },
+    Fetch {
+        node: NodeId,
+        version: Option<VersionId>,
+    },
+    Create {
+        parent: NodeId,
+        name: String,
+        folder: bool,
+    },
+    Write {
+        node: NodeId,
+        metadata: String,
+        version: VersionId,
+    },
+    Move {
+        node: NodeId,
+        metadata: String,
+        parent: NodeId,
+        name: String,
+    },
+    Delete {
+        node: NodeId,
+        metadata: String,
+    },
+}
+impl Query {
+    pub fn changes_tree(&self) -> bool {
+        matches!(
+            self,
+            Self::Create { .. } | Self::Write { .. } | Self::Move { .. } | Self::Delete { .. }
+        )
+    }
+    pub fn transfers_bytes(&self) -> bool {
+        matches!(
+            self,
+            Self::Fetch { .. } | Self::Create { folder: false, .. } | Self::Write { .. }
+        )
+    }
+}
+
+pub(crate) fn fault(name: &str) -> Value {
+    json!({"fault":name})
+}
+pub(crate) fn failure(e: &Error) -> Value {
+    use fsync_client::Error as E;
+    fault(match e {
+        Error::Changed | Error::Sync(E::VersionGone) => "stale",
+        Error::Sync(E::InvalidArgument(s)) if s.contains("changed") => "stale",
+        Error::Sync(E::InvalidArgument(_)) => "collision",
+        Error::Sync(E::NotFound) => "missing",
+        Error::Sync(E::Host(fsync_client::HostError::Cancelled)) => "cancelled",
+        Error::Sync(E::QuotaExceeded) => "quota",
+        Error::Sync(E::NoAccount | E::KeyUnavailable) => "account",
+        _ => "unavailable",
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct Finder {
+    catalog: Rc<Mutex<Catalog>>,
+    data: PathBuf,
+    sync: Sync,
+    space: Space,
+}
+impl Finder {
+    pub fn open(data: &Path, sync: Sync, space: Space) -> Result<Self> {
+        Ok(Self {
+            catalog: Rc::new(Mutex::new(Catalog::open(data)?)),
+            data: data.to_owned(),
+            sync,
+            space,
+        })
+    }
+
+    pub async fn run(
+        &self,
+        query: Query,
+        path: Option<PathBuf>,
+        transfer: Transfer,
+    ) -> Result<Value> {
+        use Query::*;
+        if query.transfers_bytes() != path.is_some() {
+            return Ok(fault("invalid"));
+        }
+        let mut catalog = self.catalog.lock().await;
+        catalog.refresh(&self.sync, &self.space).await?;
+        let space = &self.space;
+        // Serialize snapshot validation only. A large Finder operation must
+        // never stall enumeration, browsing or another independent download.
+        let result = match query {
+            Anchor => return catalog.current(),
+            Page { parent, cursor } => return catalog.list(parent, cursor.as_deref()),
+            Changes { parent, anchor } => return catalog.changes(parent, &anchor),
+            Item { node } => {
+                return Ok(catalog
+                    .entry(node)?
+                    .map_or_else(|| fault("missing"), |v| json!({"item":v})));
+            }
+            Pin { nodes, on } => {
+                if nodes.is_empty() || nodes.len() > 4096 || nodes.contains(&ROOT) {
+                    return Ok(fault("invalid"));
+                }
+                for id in &nodes {
+                    if catalog.entry(*id)?.is_none() {
+                        return Ok(fault("missing"));
+                    }
+                }
+                catalog.pin(&nodes, on)?;
+                catalog.refresh(&self.sync, space).await?;
+                return catalog.current();
+            }
+            Create {
+                parent,
+                name,
+                folder,
+            } => {
+                if !disk::usable(&name) {
+                    return Ok(fault("invalid"));
+                }
+                let Some(dir) = catalog.entry(parent)? else {
+                    return Ok(fault("missing"));
+                };
+                if !dir.folder || dir.read_only {
+                    return Ok(fault("readonly"));
+                }
+                if catalog.collision(parent, &name, None)? {
+                    return Ok(fault("collision"));
+                }
+                drop(catalog);
+                let target = cloud::node(space, parent).await?;
+                if folder {
+                    transfer.run(target.create_folder(&name)).await?.id()
+                } else {
+                    let (_, stamp, source) =
+                        disk::import_file(&path.ok_or(Error::Changed)?, &self.data)?;
+                    transfer
+                        .run(target.create_file_streaming(
+                            &name,
+                            source,
+                            mirror::options(&name, stamp, None),
+                        ))
+                        .await?
+                        .id()
+                }
+            }
+            Fetch { node, version } => {
+                let Some(item) = catalog.entry(node)? else {
+                    return Ok(fault("missing"));
+                };
+                if item.folder || item.version.is_none() {
+                    return Ok(fault("invalid"));
+                }
+                if version.is_some() && version != item.version {
+                    return Ok(fault("stale"));
+                }
+                drop(catalog);
+                let (record, stream) = cloud::node(space, node).await?.read_snapshot().await?;
+                if record.version != item.version {
+                    return Ok(fault("stale"));
+                }
+                let bytes = transfer
+                    .run(save_file(
+                        stream,
+                        path.ok_or(Error::Changed)?,
+                        FileMode::CreateNew,
+                    ))
+                    .await?;
+                return Ok(json!({"item":item,"bytes":bytes}));
+            }
+            Write {
+                node,
+                metadata,
+                version,
+            } => {
+                let Some(item) = catalog.entry(node)? else {
+                    return Ok(fault("missing"));
+                };
+                if item.folder || item.read_only {
+                    return Ok(fault("readonly"));
+                }
+                if item.metadata != metadata || item.version != Some(version) {
+                    return Ok(fault("stale"));
+                }
+                drop(catalog);
+                let (_, stamp, source) =
+                    disk::import_file(&path.ok_or(Error::Changed)?, &self.data)?;
+                let target = cloud::node(space, node).await?;
+                let opts = mirror::options(
+                    &item.name,
+                    stamp,
+                    space.directory().await?.entry(node).await?.media_type,
+                );
+                let version = transfer
+                    .run(target.write_if_current(version, source, opts))
+                    .await?;
+                let mut catalog = self.catalog.lock().await;
+                catalog.refresh(&self.sync, space).await?;
+                return Ok(match catalog.entry(node)? {
+                    Some(current) if current.version == Some(version) => json!({"item":current}),
+                    _ => fault("stale"),
+                });
+            }
+            Move {
+                node,
+                metadata,
+                parent,
+                name,
+            } => {
+                let Some(current) = catalog.entry(node)? else {
+                    return Ok(fault("missing"));
+                };
+                let Some(dest) = catalog.entry(parent)? else {
+                    return Ok(fault("missing"));
+                };
+                if node == ROOT || current.read_only || !dest.folder || dest.read_only {
+                    return Ok(fault("readonly"));
+                }
+                if !disk::usable(&name) {
+                    return Ok(fault("invalid"));
+                }
+                if current.metadata != metadata {
+                    return Ok(fault("stale"));
+                }
+                if catalog.collision(parent, &name, Some(node))? {
+                    return Ok(fault("collision"));
+                }
+                let listing = catalog.snapshot()?;
+                drop(catalog);
+                let target = cloud::node(space, node).await?;
+                if !transfer
+                    .run(target.relocate_if_current(parent, &name, &listing))
+                    .await?
+                {
+                    return Ok(fault("stale"));
+                }
+                node
+            }
+            Delete { node, metadata } => {
+                let Some(current) = catalog.entry(node)? else {
+                    return Ok(json!({}));
+                };
+                if node == ROOT || current.read_only {
+                    return Ok(fault("readonly"));
+                }
+                if current.metadata != metadata {
+                    return Ok(fault("stale"));
+                }
+                let listing = catalog.snapshot()?;
+                drop(catalog);
+                if !transfer
+                    .run(space.trash_if_current(&listing, &[node]))
+                    .await?
+                {
+                    return Ok(fault("stale"));
+                }
+                return Ok(json!({}));
+            }
+        };
+        let mut catalog = self.catalog.lock().await;
+        catalog.refresh(&self.sync, space).await?;
+        Ok(catalog
+            .entry(result)?
+            .map_or_else(|| fault("missing"), |r| json!({"item":r})))
+    }
+}

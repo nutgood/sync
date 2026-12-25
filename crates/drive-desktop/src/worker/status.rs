@@ -58,6 +58,7 @@ impl Worker {
         if self.creds.requested.get() && !self.removed && self.phase != "login" {
             self.phase = "login";
             self.cancel_transfer();
+            self.cancel_finder();
             self.control.stop.set(true);
             self.detail = Some("Sign in again to resume sync. This Mac keeps its files.".into());
             self.items.clear();

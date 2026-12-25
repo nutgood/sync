@@ -3,6 +3,12 @@ use fsync_client::{MetaValue, VersionKind};
 use fsync_tree::ROOT;
 
 impl Worker {
+    pub(super) fn cancel_finder(&mut self) {
+        for transfer in self.finder_jobs.values() {
+            transfer.cancel();
+        }
+        self.finder = None;
+    }
     pub(super) fn phase_is(&self, allowed: &[&str]) -> Result<()> {
         if !allowed.contains(&self.phase) {
             return Err(message("This action is no longer available."));
@@ -73,7 +79,12 @@ impl Worker {
         if self.key.is_none() && !matches!(cmd, Unlock { .. }) {
             return Err(message("Unlock Drive first."));
         }
-        if self.linking && !matches!(cmd, CancelTransfer | Activity | Library | Changed | Devices) {
+        if self.linking
+            && !matches!(
+                cmd,
+                CancelTransfer | CancelFinder { .. } | Activity | Library | Changed | Devices
+            )
+        {
             return Err(message("Wait for the current location check to finish."));
         }
         match cmd {
@@ -211,6 +222,9 @@ impl Worker {
             }
             Pause { on } => {
                 self.phase_is(&["ready"])?;
+                if on {
+                    self.cancel_finder();
+                }
                 let mut p = self.profile()?;
                 p.paused = on;
                 self.db.configure(&p)?;
@@ -266,6 +280,45 @@ impl Worker {
             Library => {
                 self.space()?;
                 self.library()?
+            }
+            CancelFinder { ticket } => {
+                if let Some(job) = self.finder_jobs.get(&ticket) {
+                    job.cancel();
+                }
+            }
+            Finder {
+                ticket,
+                query,
+                file,
+            } => {
+                self.phase_is(&["ready"])?;
+                if ticket.is_empty()
+                    || ticket.len() > 64
+                    || self.finder_jobs.contains_key(&ticket)
+                    || self.finder_jobs.len() >= 64
+                    || self.profile()?.paused
+                {
+                    return Ok(Some(json!({"finder":crate::finder::fault("unavailable")})));
+                }
+                let sync = self.session()?.clone();
+                let space = self.space()?.clone();
+                if self.finder.is_none() {
+                    self.finder = Some(crate::finder::Finder::open(
+                        &self.data,
+                        sync.clone(),
+                        space,
+                    )?);
+                }
+                let finder = self.finder.clone().ok_or(Error::Detached)?;
+                let transfer = sync.transfer();
+                self.finder_jobs.insert(ticket.clone(), transfer.clone());
+                let tx = self.tx.clone();
+                tokio::task::spawn_local(async move {
+                    let changes = query.changes_tree();
+                    let result = finder.run(query, file, transfer).await;
+                    let _ = tx.send(Notice::Finder(id, ticket, changes, result));
+                });
+                return Ok(None);
             }
             Star { node, on } => {
                 let s = self.space()?;
@@ -400,7 +453,7 @@ impl Worker {
                 self.schedule(Duration::ZERO);
             }
             Disconnect => {
-                if self.transfer.is_some() {
+                if self.transfer.is_some() || !self.finder_jobs.is_empty() {
                     return Err(message(
                         "Finish or cancel your transfer before disconnecting.",
                     ));

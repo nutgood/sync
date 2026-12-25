@@ -107,6 +107,14 @@ enum Command {
     Activity,
     ClearActivity,
     Library,
+    Finder {
+        ticket: String,
+        query: crate::finder::Query,
+        file: Option<PathBuf>,
+    },
+    CancelFinder {
+        ticket: String,
+    },
     Star {
         node: NodeId,
         on: bool,
@@ -179,6 +187,7 @@ enum Notice {
     CachedLibrary(u64, Result<Vec<Item>>),
     Previewed(u64, Result<crate::disk::Candidate>),
     Linked(u64, Result<Value>),
+    Finder(u64, String, bool, Result<Value>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
@@ -219,6 +228,8 @@ struct Worker {
     runner: Option<JoinHandle<()>>,
     pairing: Option<JoinHandle<()>>,
     transfer: Option<TransferJob>,
+    finder: Option<crate::finder::Finder>,
+    finder_jobs: BTreeMap<String, fsync_client::Transfer>,
     phase: &'static str,
     detail: Option<String>,
     removed: bool,
@@ -263,6 +274,8 @@ impl Worker {
             runner: None,
             pairing: None,
             transfer: None,
+            finder: None,
+            finder_jobs: BTreeMap::new(),
             phase: "starting",
             detail: None,
             removed: false,
@@ -582,6 +595,7 @@ impl Worker {
                     self.removed = true;
                     self.phase = "removed";
                     self.cancel_transfer();
+                    self.cancel_finder();
                     self.control.stop.set(true);
                     self.network.pause(true);
                     self.items.clear();
@@ -634,6 +648,19 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::Finder(id, ticket, write, result) => {
+                self.finder_jobs.remove(&ticket);
+                if write {
+                    self.schedule(Duration::ZERO);
+                }
+                let data = if self.phase == "ready" && !self.removed && !self.creds.requested.get()
+                {
+                    result.unwrap_or_else(|e| crate::finder::failure(&e))
+                } else {
+                    crate::finder::fault("account")
+                };
+                respond(id, Ok(json!({"finder":data})))?;
+            }
             Notice::Previewed(id, result) => {
                 self.linking = false;
                 let reply = result.and_then(|candidate| self.location_preview(candidate));
@@ -727,6 +754,7 @@ impl Worker {
     async fn shut_down(&mut self) {
         self.control.stop.set(true);
         self.cancel_transfer();
+        self.cancel_finder();
         if let Some(h) = self.pairing.take() {
             h.abort()
         }
