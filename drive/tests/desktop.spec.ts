@@ -7,7 +7,9 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { action, add, button, bytes, dialog, field, newFolder, open, sync } from "./actions";
 import { Instance, expect, finishSetup, password, register, test } from "./fixtures";
+import type { Page } from "@playwright/test";
 import { Provider } from "./oidc-provider";
+import { split } from "./split";
 import { recoveryFile } from "../src/recovery";
 
 // Native and browser clients share the server and no storage or credentials.
@@ -26,6 +28,7 @@ function server(scenario: "PAIR" | "OIDC" | "FILES") {
 
 type Status = {
   phase: string; state: string; name: string; paused: boolean; online: boolean; pending: number;
+  drive?: string; api?: string;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
 type Item = { id: string; path: string; parent: string; local: boolean; starred: boolean; top: string };
@@ -78,6 +81,21 @@ class Desktop {
   }
 }
 
+async function approveMac(app: Desktop, page: Page) {
+  await app.send("pair");
+  expect(app.status?.phase).toBe("pairing");
+  await button(page, "Devices").click();
+  const received = dialog(page).locator(".pair-values strong");
+  await expect(received).toHaveCount(2);
+  const approval = app.status?.approval;
+  expect(!!approval && approval.code === await received.nth(0).innerText() &&
+    approval.fingerprint === await received.nth(1).innerText()).toBe(true);
+  await field(page, "Both values match my other device").check();
+  await button(page, "Approve device").click();
+  await expect.poll(() => app.status?.detail || app.status?.phase).toBe("folder");
+  await button(page, "Close").click();
+}
+
 test("pair a Mac, mirror both ways, pause, reopen and export a version", async ({ page }) => {
   const host = server("PAIR");
   const folder = join(host.data, "Drive");
@@ -92,18 +110,7 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     await app.send("inspect", { drive: host.origin });
     await app.send("password", { username: "robin", password });
     expect(app.status?.phase).toBe("device");
-    await app.send("pair");
-    expect(app.status?.phase).toBe("pairing");
-    await button(page, "Devices").click();
-    const received = dialog(page).locator(".pair-values strong");
-    await expect(received).toHaveCount(2);
-    const approval = app.status?.approval;
-    expect(!!approval && approval.code === await received.nth(0).innerText() &&
-      approval.fingerprint === await received.nth(1).innerText()).toBe(true);
-    await field(page, "Both values match my other device").check();
-    await button(page, "Approve device").click();
-    await expect.poll(() => app.status?.detail || app.status?.phase).toBe("folder");
-    await button(page, "Close").click();
+    await approveMac(app, page);
     await app.send("configure", { path: folder, selection: all });
     await expect.poll(() => readFile(join(folder, "Welcome.txt"), "utf8").catch(() => app.status?.detail)).toBe("Sent by the browser");
     const body = randomBytes(9 * 1024 * 1024 + 73);
@@ -311,5 +318,52 @@ test("organize online-only files, reject stale operations and restore from Drive
   } finally {
     await mac.stop();
     await host.cleanup();
+  }
+});
+
+test("discover a separate Sync API, pair via OIDC and keep syncing during a Drive web rollout", async ({ page, browser }) => {
+  test.skip(!process.env.DRIVE_WEB_BIN, "Requires a separate Drive web server");
+  const provider = new Provider();
+  const deployment = await split(provider, true);
+  const mac = new Desktop(deployment.server.data);
+  const system = await browser.newPage();
+  try {
+    await page.goto(deployment.server.setup);
+    await button(page, "Continue with Northwind").click();
+    await finishSetup(page);
+    await mac.unlock(randomBytes(32).toString("hex"));
+    await mac.send("inspect", { drive: deployment.app });
+    expect(mac.status?.api).toBe(deployment.api);
+    expect(mac.status?.drive).toBe(deployment.app);
+    const { url } = await mac.send("beginOidc");
+    await system.goto(url!);
+    expect(provider.lastAuthorization!.get("redirect_uri")).toBe(deployment.app + "/drive/oidc/callback");
+    const link = system.getByRole("link", { name: "Open Drive for Mac" });
+    await expect(link).toBeVisible();
+    await mac.send("finishOidc", { callback: await link.getAttribute("href") });
+    expect(mac.status?.name).toBe(provider.email);
+    await approveMac(mac, page);
+    const path = join(deployment.server.data, "My Drive");
+    await mac.send("configure", { path, selection: { all: false, exceptions: [] } });
+    await expect.poll(() => mac.status?.state).toBe("synced");
+
+    // Existing desktop replicas only need the Sync origin. The default
+    // online-only mode must also retain files explicitly added in Finder.
+    await deployment.stop();
+    const name = "New on this Mac.txt";
+    await writeFile(join(path, name), "Written during the web update");
+    await mac.send("changed");
+    await expect.poll(() => mac.items.some(item => item.path === name && item.local)).toBe(true);
+    await expect.poll(() => mac.status?.state).toBe("synced");
+    await deployment.start();
+    await page.reload();
+    await expect(open(page, name)).toBeVisible();
+    const received = await bytes(page, () => action(page, name, "Download"));
+    expect(received.data.toString()).toBe("Written during the web update");
+    expect(provider.exchanges).toBe(2);
+  } finally {
+    await system.close();
+    await mac.stop();
+    await deployment.cleanup();
   }
 });

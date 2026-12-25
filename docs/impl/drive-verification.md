@@ -22,7 +22,7 @@ On a Mac, [build and test Drive.app](../../macOS/README.md#build-and-test) to ch
 
 | Scenario | What the test checks |
 | --- | --- |
-| [Drive for Mac](../../drive/tests/desktop.spec.ts) | Pair a browser and a native replica, sync both ways, move the mirror, cancel transfers, restore a version and restart an OIDC device offline. Organize files and upload to an online-only folder before keeping it locally. |
+| [Drive for Mac](../../drive/tests/desktop.spec.ts) | Pair a browser and a native replica, sync both ways, move the mirror, cancel transfers, restore a version and restart an OIDC device offline. Organize files and upload to an online-only folder before keeping it locally. Pair through OIDC with separate Drive and Sync origins and continue uploading during a web rollout. |
 | [Recovery](../../drive/tests/recovery.spec.ts) | Each numbered group matches the downloaded file on a narrow screen. The challenge excludes the fixed prefix. |
 | [Devices](../../drive/tests/devices.spec.ts) | Pair, revoke, take a stopped-server backup, recover on a fresh profile and check the downloaded bytes. |
 | [Transfers](../../drive/tests/transfers.spec.ts) | Check rates and acknowledgements, send small files in a batch, recover a failed ZIP and reconnect after a local outage. |
@@ -125,7 +125,7 @@ DRIVE_TEST_NATIVE_URL_FILE="$HOME/test-db/native" \
 
 To exercise Mac and browser interoperability on PostgreSQL, use three separate
 empty databases with the same setup. Each scenario uses SQLite when its
-variable is unset.
+variable is unset. The separate-origin test always uses its own SQLite instance.
 
 ```sh
 DRIVE_TEST_MAC_PAIR_URL_FILE="$HOME/test-db/mac-pair" \
