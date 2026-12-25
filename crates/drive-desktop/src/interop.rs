@@ -14,7 +14,7 @@ use tokio::{
 #[ignore = "run with macOS/test.sh on a Mac with Xcode"]
 fn native_mac_roundtrip() {
     fsync_e2e::run_local(async {
-        timeout(Duration::from_secs(230), run(false))
+        timeout(Duration::from_secs(230), run(FixtureClient::Mac))
             .await
             .expect("native test timeout");
     });
@@ -24,10 +24,26 @@ fn native_mac_roundtrip() {
 #[ignore = "macOS/test-finder.sh temporarily registers an isolated File Provider domain"]
 fn native_mac_finder() {
     fsync_e2e::run_local(async {
-        timeout(Duration::from_secs(240), run(true))
+        timeout(Duration::from_secs(240), run(FixtureClient::Finder))
             .await
             .expect("Finder test timeout");
     });
+}
+
+#[test]
+#[ignore = "run iOS/test.sh on an Apple silicon Mac with Xcode"]
+fn native_ios_roundtrip() {
+    fsync_e2e::run_local(async {
+        timeout(Duration::from_secs(420), run(FixtureClient::Phone))
+            .await
+            .expect("iOS test timeout");
+    });
+}
+
+enum FixtureClient {
+    Mac,
+    Finder,
+    Phone,
 }
 
 #[path = "native_storage.rs"]
@@ -84,7 +100,8 @@ async fn signup(
     (owner, user, password, key.text.clone())
 }
 
-async fn run(finder: bool) {
+async fn run(client: FixtureClient) {
+    let finder = matches!(client, FixtureClient::Finder);
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let web = base.join("web");
@@ -214,6 +231,27 @@ async fn run(finder: bool) {
         .unwrap(),
     )
     .unwrap();
+    if matches!(client, FixtureClient::Phone) {
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iOS/Scripts/exercise.sh");
+        let result = Command::new(probe)
+            .arg(&fixture)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        assert!(result.success(), "iOS test failed");
+        owner.flush().await.unwrap();
+        for (path, expected) in [
+            ("/Survey.txt", "Recorded on the phone"),
+            ("/Design/Colors.txt", "Cobalt and sky"),
+        ] {
+            let file = home.node(path).await.unwrap().expect("missing iOS file");
+            assert_eq!(file.read_all().await.unwrap(), expected.as_bytes());
+        }
+        owner.shutdown();
+        server.kill().await.unwrap();
+        return;
+    }
     if finder {
         let probe = env::var_os("DRIVE_FINDER_PROBE").expect("use macOS/test-finder.sh");
         let result = Command::new(probe)

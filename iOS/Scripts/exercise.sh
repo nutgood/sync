@@ -1,0 +1,50 @@
+#!/bin/bash
+# Only called from native_ios_roundtrip. The fixture lives in the app's
+# disposable sandbox. The test build discards it immediately after reading.
+set -euo pipefail
+: "${DRIVE_SIMULATOR:?Run iOS/test.sh}"
+: "${DRIVE_IOS_SCREENSHOTS:?Run iOS/test.sh}"
+: "${DRIVE_PHONE:?Run iOS/test.sh}"
+[[ $DRIVE_SIMULATOR =~ ^[A-Fa-f0-9-]{36}$ && -f "$1" ]] || exit 1
+id=org.fsync.drive.ios
+sim() { xcrun simctl "$1" "$DRIVE_SIMULATOR" "${@:2}"; }
+data=$(sim get_app_container "$id" data)
+[[ "$data" == *"/$DRIVE_SIMULATOR/data/Containers/Data/Application/"* ]] || exit 1
+cache="$data/Library/Caches"
+mkdir -p "$cache"
+install -m 600 "$1" "$cache/loopback.json"
+launch() { SIMCTL_CHILD_DRIVE_SIMULATION=1 sim launch "$id"; }
+launch
+last=
+end=$((SECONDS + 330))
+while (( SECONDS < end )); do
+    progress=
+    if [[ -f "$cache/progress" ]]; then progress=$(cat "$cache/progress"); fi
+    case "$progress" in
+        "capture "*)
+            name=${progress#capture }
+            [[ "$name" =~ ^[a-z-]+$ ]] || exit 1
+            if [[ "$last" != "$name" ]]; then
+                image="$DRIVE_IOS_SCREENSHOTS/$DRIVE_PHONE-$name.png"
+                sim io screenshot --type=png "$image"
+                test -s "$image"
+                touch "$cache/captured-$name"
+                last=$name
+            fi
+            ;;
+        "failed "*) echo "$progress" >&2; exit 1 ;;
+        restart)
+            sim terminate "$id"
+            rm "$cache/progress"
+            launch
+            ;;
+        done)
+            sim terminate "$id"
+            echo "Verified $DRIVE_PHONE including relaunch and offline read"
+            exit 0
+            ;;
+    esac
+    sleep 0.25
+done
+echo "iOS exercise timed out after $last" >&2
+exit 1
