@@ -299,12 +299,12 @@ impl Catalog {
             stmt = self.db.prepare_cached(
                 "SELECT body FROM items WHERE parent=? AND id>? ORDER BY id LIMIT ?",
             )?;
-            stmt.query(params![id.as_bytes(), after, BATCH + 1])?
+            stmt.query(params![id.as_bytes(), after, (BATCH + 1) as i64])?
         } else {
             stmt = self
                 .db
                 .prepare_cached("SELECT body FROM items WHERE id>? ORDER BY id LIMIT ?")?;
-            stmt.query(params![after, BATCH + 1])?
+            stmt.query(params![after, (BATCH + 1) as i64])?
         };
         let mut items = vec![];
         let mut next = None;
@@ -336,12 +336,12 @@ impl Catalog {
         let mut stmt;
         let mut rows = if let Some(id) = parent {
             stmt=self.db.prepare_cached("SELECT seq,id,parent,body FROM changes WHERE seq>? AND (old_parent=?2 OR parent=?2) ORDER BY seq LIMIT ?3")?;
-            stmt.query(params![seq, id.as_bytes(), BATCH + 1])?
+            stmt.query(params![seq, id.as_bytes(), (BATCH + 1) as i64])?
         } else {
             stmt = self.db.prepare_cached(
                 "SELECT seq,id,parent,body FROM changes WHERE seq>? ORDER BY seq LIMIT ?",
             )?;
-            stmt.query(params![seq, BATCH + 1])?
+            stmt.query(params![seq, (BATCH + 1) as i64])?
         };
         let mut by_id = BTreeMap::new();
         let mut more = false;
