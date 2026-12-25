@@ -2449,7 +2449,7 @@ fn grouped_parts_commit_only_the_contiguous_window_and_survive_reopen() {
     assert!(step(&db, 0, b"X", &[(1, b"Y"), (2, b"Z")]).is_err());
     assert_eq!(db.upload(owner, &id).unwrap().offset, 0);
     drop(db);
-    let db = open(t.path(), &cfg, ManualClock::new(20)).unwrap();
+    let mut db = open(t.path(), &cfg, ManualClock::new(20)).unwrap();
     assert!(matches!(
         step(&db, 0, b"a", &[(1, b"b"), (2, b"c"), (3, b"d"), (4, b"e")]),
         Ok(Part::Stored(Reply::Upload { offset: 1, .. }, 3))
@@ -2460,11 +2460,15 @@ fn grouped_parts_commit_only_the_contiguous_window_and_survive_reopen() {
         step(&db, 0, b"a", &[(1, b"z")]),
         Ok(Part::Stored(_, 0))
     ));
+    // Exercise the contiguous window with a fresh budget each time. A
+    // slow flush of these tiny parts can otherwise exclude all followers.
+    db.upload_rate = Default::default();
     assert!(matches!(
         step(&db, 4, b"e", &[(5, b"f"), (7, b"h")]),
         Ok(Part::Stored(_, 1))
     ));
     assert_eq!(db.upload(owner, &id).unwrap().offset, 6);
+    db.upload_rate = Default::default();
     assert!(matches!(
         step(&db, 6, b"g", &[(7, b"h"), (8, b"ijk")]),
         Ok(Part::Stored(_, 1))

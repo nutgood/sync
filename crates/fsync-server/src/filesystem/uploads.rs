@@ -518,4 +518,9 @@ fn spare_space_and_recent_flush_speed_bound_only_followers() {
     assert_eq!(batch_size(10, 12, adjacent), 0);
     assert_eq!(batch_size(10, 13, adjacent), 1);
     assert_eq!(batch_size(10, 15, adjacent), 2);
+    let delayed = slow + Duration::from_millis(350);
+    rate.observe(slow, delayed, 2);
+    let budget = rate.budget(delayed);
+    assert_eq!(budget, 1);
+    assert_eq!(batch_size(7, 6 + budget, &[(7, b"h")]), 0);
 }
