@@ -26,9 +26,11 @@ FSYNC_BROWSER_APPS='[{"origin":"https://notes.fsync.cloud","clientId":"notes-web
 | Address | Upstream | Paths |
 | --- | --- | --- |
 | `sync.fsync.cloud` | API on port 8080 | `/.well-known/fsync.json`, `/v1/*` including `/v1/realtime`, `/invite/*`, legacy `/drive/*` identity paths |
-| `drive.fsync.cloud` | Drive web on port 8081 | `/`, `/assets/*`, `/link/*`, `/join/*`, `/drive/oidc/callback`, `/drive/oidc/connect` |
+| `drive.fsync.cloud` | Drive web on port 8081 | `/`, `/assets/*`, `/drive-media.js`, `/office/v1/*`, `/link/*`, `/join/*`, `/drive/oidc/callback`, `/drive/oidc/connect` |
 
 Restrict `/admin` and `/admin/*` to operators. Only health probes need `/healthz` and `/readyz`. To place both services behind one origin set both URLs to that origin, route the Drive web paths above to the web service and send the remaining traffic to Sync. The separate admin bundle keeps its assets under `/admin/assets/`.
+
+Keep the two exact Drive callback paths ahead of any legacy `/drive/*` API route. Serve `/drive-media.js` from the root of the **Drive origin** as JavaScript with `Cache-Control: no-store`. The browser handles `/.drive-media/` requests locally, so there is no media upstream to configure. Serve `/office/v1/*` from Drive, including the installation mode and editor frame. Preserve the response headers and avoid rewriting missing assets to the HTML landing page. The same routes apply to a [local Office mirror](impl/office.md#local-mirror).
 
 `FSYNC_PUBLIC_URL` is the canonical API origin in discovery, native client configuration and protocol proofs. Set it on both services. `DRIVE_PUBLIC_URL` is the browser address in setup invitations, sign-in callbacks and shared links. The static server pins the API and WebSocket endpoints in the page and worker content security policy. URL parameters never choose the server. Changing the Drive address leaves browser storage, local keys and unsynced work behind. Finish syncing, save recovery keys and plan for re-enrollment before moving users.
 

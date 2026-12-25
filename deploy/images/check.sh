@@ -29,11 +29,22 @@ start() {
 
 check() {
     local got
-    got=$(curl --max-time 5 -sS -o "$tmp/body" -w '%{http_code}' -H "Host: $1" "$url$2")
+    got=$(curl --max-time 5 -sS -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' -H "Host: $1" "$url$2")
     if [[ $got != "$3" ]]; then
         echo "Expected $3 from $1$2, received $got" >&2
         exit 1
     fi
+}
+
+# A successful HTML fallback is not a working service worker.
+check_drive_assets() {
+    check "$1" /drive-media.js 200
+    grep -Eiq '^content-type:[[:space:]]*text/javascript([;[:space:]]|$)' "$tmp/headers"
+    grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$tmp/headers"
+    grep -Fq '/.drive-media/' "$tmp/body"
+    check "$1" /office/v1/mode 200
+    grep -Fxq auto "$tmp/body"
+    check "$1" /office/v1/editor 200
 }
 
 api=127.0.0.1:8080
@@ -61,6 +72,9 @@ start "${SYNC_API_IMAGE:-sync-ci/sync:local}" 8080 "${data[@]}" \
 check "$api" /.well-known/fsync.json 200
 check "$api" /v1/identity/config 200
 check "$api" / 404
+check "$api" /drive-media.js 404
+check "$api" /office/v1/mode 404
+check "$admin" /admin/drive-media.js 403
 check "$api" /admin/ 403
 check "$admin" /v1/identity/config 403
 check "$admin" /admin/ 200
@@ -71,11 +85,14 @@ start "${DRIVE_WEB_IMAGE:-sync-ci/drive:local}" 8081 -e "FSYNC_PUBLIC_URL=http:/
 check "$app" / 200
 grep -Fq "name=\"sync-api\" content=\"http://$api\"" "$tmp/body"
 check "$app" "$(grep -oE '/assets/[^"]+\.js' "$tmp/body" | head -1)" 200
+check_drive_assets "$app"
 check "$app" /admin/ 404
 check "$app" /v1/identity/config 404
 
 start "${SYNC_HOST_IMAGE:-sync-ci/sync-host:local}" 8080 "${data[@]}"
 check "$api" /.well-known/fsync.json 200
 check "$api" / 200
+check_drive_assets "$api"
 check "$api" /admin/ 200
+check "$api" /admin/drive-media.js 404
 echo "Sync, Drive and combined image checks passed."

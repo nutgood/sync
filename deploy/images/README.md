@@ -2,7 +2,7 @@
 
 The [image workflow](../../.github/workflows/images.yml) builds Linux amd64 and arm64 on native runners. It runs [smoke tests](check.sh) against the actual non-root, read-only runtime images. A pull request can build and test. Only main and version tags can publish from the repository. The publishing job imports the exact tested images, creates registry indexes, verifies both platforms and runs the pulled amd64 images before promotion.
 
-Publication also requires the [PostgreSQL recovery drills](../../scripts/test-postgres-failover.py) and deployment checks. The amd64 job runs [browser tests](../compose/README.md#rehearse-recovery-and-replica-handoff) on the built images before exporting them. Those tests restore a matched backup and replace the elected worker in a three-API installation.
+The image checks cover the Drive media worker, Office routes and the separation of API, web and admin assets. Publication also requires the [PostgreSQL recovery drills](../../scripts/test-postgres-failover.py), [FoundationDB conformance and recovery](../../scripts/test-foundationdb-failover.py) and deployment checks. The amd64 job runs [browser tests](../compose/README.md#rehearse-recovery-and-replica-handoff) on the built images before exporting them. Those tests restore a matched backup and replace the elected worker in a three-API installation.
 
 | Image | Port | Contents |
 | --- | --- | --- |
