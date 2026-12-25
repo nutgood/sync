@@ -209,7 +209,7 @@ impl Pass {
 }
 const COLLISION: &str = "Another item has this name. Rename one of them to resume sync.";
 const UNSUPPORTED: &str = "Can’t mirror this name or link safely. Rename it or use a regular file.";
-const CONFLICT: &str = "Both copies changed. Drive kept this Mac’s changes in a conflict copy.";
+const CONFLICT: &str = "Both copies changed. Drive kept the local changes in a conflict copy.";
 
 impl Mirror {
     pub async fn run(&self) -> Result<Outcome> {
@@ -418,7 +418,7 @@ impl Mirror {
             if let Some(&stamp) = p.scan.files.get(&b.path) {
                 if !p.untouched(b) {
                     if releasing {
-                        p.out.warn(&b.path,"This Mac has changes. Keep this folder offline and finish syncing before releasing it.");
+                        p.out.warn(&b.path,"This device has changes. Keep this folder offline and finish syncing before releasing it.");
                         p.skip.insert(b.path.clone());
                         continue;
                     }

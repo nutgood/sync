@@ -1,5 +1,7 @@
 import Foundation
+#if os(macOS)
 import FinderKit
+#endif
 
 package struct Selection: Codable, Equatable {
     package var all: Bool
@@ -192,6 +194,7 @@ package struct TrashDeletion: Decodable {
     package let count, shortcuts: Int
 }
 
+#if os(macOS)
 package struct SyncLocation: Decodable, Identifiable {
     package let id, name: String
     package let binding: FolderIdentity
@@ -224,15 +227,19 @@ package struct LocationPreview: Decodable {
     package let bytes: UInt64
 }
 
+#endif
+
 package struct Status: Decodable {
     package let phase, state, label: String
     package let storage: StorageSettings?
     package let name, drive, api, provider, detail: String?
     package let unverified, local, hasProfile: Bool
     package let account, device, space, folder: String?
+    #if os(macOS)
     package let binding: FolderIdentity?
     package let locations: [SyncLocation]?
     package let locationIssues: [String: String]?
+    #endif
     package let selection: Selection?
     package let busy, paused, askBeforeDelete, realtime, online: Bool
     package let uploadRate, downloadRate, pendingBytes: UInt64
@@ -248,7 +255,11 @@ package struct Status: Decodable {
 
     package var lastSync: Date? { lastGood.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
     package var ready: Bool { phase == "ready" }
+    #if os(macOS)
     package var pausedLocations: Int { locations?.filter(\.paused).count ?? 0 }
+    #else
+    private var pausedLocations: Int { 0 }
+    #endif
     package var root: URL? { folder.map { URL(fileURLWithPath: $0, isDirectory: true) } }
     package var host: String? { drive.flatMap { URL(string: $0)?.host } }
     package var headline: String {
@@ -279,10 +290,10 @@ package struct Status: Decodable {
         if let detail { return detail }
         switch state {
         case "synced" where pausedLocations > 0: return "Other locations are up to date. Resume paused items in Synced locations."
-        case "offline": return "Your Finder files stay available. Sync resumes when Drive reconnects."
+        case "offline": return "Offline files stay available. Sync resumes when Drive reconnects."
         case "blocked": return "One or more changes couldn’t be sent. Check the queue, then try again."
         case "update": return "Install a newer version of Drive to continue syncing."
-        case "paused": return "Finder changes stay on this Mac until you resume."
+        case "paused": return "Local changes stay on this device until you resume."
         default: return nil
         }
     }
@@ -291,12 +302,16 @@ package struct Status: Decodable {
 package struct Reply: Decodable {
     package let publication: NativePublication?
     package let plan: NativeImport?
+    #if os(macOS)
     package let finder: FinderReply?
+    #endif
     package let url, node: String?
     package let backup, code, fingerprint: String?
     package let groups: [Int]?
     package let token, name: String?
+    #if os(macOS)
     package let selection: LocationPreview?
+    #endif
     package let cancelled: Bool?
     package let versions: [Version]?
     package let items: [Trashed]?

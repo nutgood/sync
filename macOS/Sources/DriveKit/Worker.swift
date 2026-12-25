@@ -57,19 +57,39 @@ private struct Reader {
 
 @MainActor
 package final class Worker {
+    #if os(iOS)
+    private let sink: FileHandle
+    #else
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
-    private let writer = DispatchQueue(label: "org.fsync.drive.mac.input")
+    private var sink: FileHandle { input.fileHandleForWriting }
+    #endif
+    private let writer = DispatchQueue(label: "org.fsync.drive.input")
     private var waiting: [UInt64: CheckedContinuation<Reply, Error>] = [:]
     private var timers: [UInt64: Task<Void, Never>] = [:]
     private var nextID: UInt64 = 0
     private var closed = false
     private var quitting = false
+    private var inputClosed = false
     private var exitWaiters: [CheckedContinuation<Void, Never>] = []
     package var receive: ((Event) -> Void)?
     package var stopped: ((Error) -> Void)?
 
+    #if os(iOS)
+    package init(directory: URL) throws {
+        let line = try JSONEncoder().encode(directory.path) + Data([10])
+        guard line.count <= 16 * 1024 else { throw DriveError.protocolError }
+        let fd = fsync_drive_ios_open_v1()
+        guard fd >= 0 else { throw DriveError.closed }
+        sink = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let readFD = Darwin.dup(fd)
+        guard readFD >= 0 else { throw DriveError.closed }
+        let source = FileHandle(fileDescriptor: readFD, closeOnDealloc: true)
+        try sink.write(contentsOf: line)
+        listen(source)
+    }
+    #else
     package init(executable: URL, directory: URL) throws {
         process.executableURL = executable
         process.arguments = [directory.path]
@@ -78,7 +98,11 @@ package final class Worker {
         process.standardError = FileHandle.nullDevice
         try process.run()
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let source = output.fileHandleForReading
+        listen(output.fileHandleForReading)
+    }
+    #endif
+
+    private func listen(_ source: FileHandle) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var reader = Reader()
             var buffer = Data()
@@ -147,7 +171,7 @@ package final class Worker {
         }
         let line = try JSONSerialization.data(withJSONObject: request) + Data([10])
         guard line.count <= 1024 * 1024 else { throw DriveError.message("Choose fewer folders at once.") }
-        let sink = input.fileHandleForWriting
+        let sink = self.sink
         return try await withCheckedThrowingContinuation { continuation in
             waiting[id] = continuation
             if !["download", "upload", "copyEntry", "previewLocation", "addLocation", "finder"].contains(action) {
@@ -166,8 +190,17 @@ package final class Worker {
     }
 
     private func closePipe() {
-        let sink = input.fileHandleForWriting
-        writer.async { try? sink.close() }
+        guard !inputClosed else { return }
+        inputClosed = true
+        let sink = self.sink
+        writer.async {
+            #if os(iOS)
+            // The reader has a separate descriptor for the same socket.
+            // Signal EOF while continuing to receive the shutdown response.
+            if sink.fileDescriptor >= 0 { _ = Darwin.shutdown(sink.fileDescriptor, SHUT_WR) }
+            #endif
+            try? sink.close()
+        }
     }
 
     package func stop() {
@@ -180,13 +213,17 @@ package final class Worker {
         if !closed {
             await withCheckedContinuation { continuation in
                 exitWaiters.append(continuation)
+                #if os(macOS)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                     guard let self, !self.closed, self.process.isRunning else { return }
                     self.process.terminate()
                 }
+                #endif
             }
         }
+        #if os(macOS)
         let child = process
         await Task.detached { child.waitUntilExit() }.value
+        #endif
     }
 }

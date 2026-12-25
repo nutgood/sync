@@ -301,6 +301,8 @@ struct Worker {
 impl Worker {
     fn new(data: PathBuf, tx: Sender, output: Box<dyn Write>) -> Result<Self> {
         let db = Rc::new(Index::open(&data)?);
+        #[cfg(target_os = "ios")]
+        Self::locate_offline(&db, &data)?;
         Ok(Self {
             output: RefCell::new(output),
             data,
@@ -349,6 +351,26 @@ impl Worker {
             done: false,
         })
     }
+    // iOS can move the app sandbox to a new container on update. Rebind
+    // only when the moved directory has the original inode and marker.
+    #[cfg(any(target_os = "ios", test))]
+    fn locate_offline(db: &Index, data: &std::path::Path) -> Result<()> {
+        if let Some(mut profile) = db.profile()?
+            && let Some(binding) = &profile.binding
+        {
+            let path = data
+                .canonicalize()?
+                .parent()
+                .ok_or(Error::Detached)?
+                .join("Offline");
+            if binding.path != path {
+                profile.binding = Some(Root::locate(binding, &path, data)?);
+                db.configure(&profile)?;
+            }
+        }
+        Ok(())
+    }
+
     fn site(&self) -> Result<&Site> {
         self.site
             .as_ref()
@@ -387,7 +409,7 @@ impl Worker {
         let key = self
             .key
             .as_ref()
-            .ok_or_else(|| message("Unlock the Mac keychain."))?;
+            .ok_or_else(|| message("Unlock the device keychain."))?;
         self.conn = Some(
             client::open(
                 &self.data,
@@ -409,7 +431,7 @@ impl Worker {
         hex::decode_to_slice(key.as_bytes(), &mut *secret)
             .map_err(|_| message("Invalid Keychain item."))?;
         if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
-            return Err(message("Choose a shorter Mac name."));
+            return Err(message("Choose a shorter device name."));
         }
         self.label = label;
         self.key = Some(secret);
@@ -487,7 +509,7 @@ impl Worker {
                 Ok(())
             }
             _ => Err(message(
-                "This device is no longer enrolled. Remove it from Drive for Mac and connect again.",
+                "This device is no longer enrolled. Disconnect in Drive and connect again.",
             )),
         }
     }
@@ -990,4 +1012,61 @@ pub async fn serve_connection(
     }
     worker.shut_down().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_container_move_requires_the_original_offline_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        let data = first.join("Replica");
+        fs::create_dir_all(&data).unwrap();
+        let offline = first.join("Offline");
+        let root = Root::create(&offline, &data).unwrap();
+        let mut profile = Profile {
+            site: Site {
+                drive: String::new(),
+                api: String::new(),
+                local: true,
+                provider: None,
+                issuer: None,
+                salt: String::new(),
+            },
+            identity: "a".into(),
+            name: "Test".into(),
+            label: "Phone".into(),
+            unverified: false,
+            space: None,
+            binding: Some(root.binding.clone()),
+            locations: vec![],
+            selection: Selection {
+                all: false,
+                exceptions: Default::default(),
+            },
+            paused: false,
+            has_primary: true,
+            readable_home: false,
+            ask_before_delete: true,
+        };
+        Index::open(&data).unwrap().configure(&profile).unwrap();
+        drop(root);
+        fs::rename(&first, &second).unwrap();
+        let moved = second.join("Replica");
+        let db = Index::open(&moved).unwrap();
+        let folder = second.join("Offline");
+        let saved = second.join("Saved");
+        fs::rename(&folder, &saved).unwrap();
+        Root::create(&folder, &moved).unwrap();
+        assert!(Worker::locate_offline(&db, &moved).is_err());
+        assert_eq!(db.profile().unwrap().unwrap().binding, profile.binding);
+        fs::rename(&folder, second.join("Other")).unwrap();
+        fs::rename(&saved, &folder).unwrap();
+        Worker::locate_offline(&db, &moved).unwrap();
+        profile.binding.as_mut().unwrap().path = folder.canonicalize().unwrap();
+        assert_eq!(db.profile().unwrap().unwrap().binding, profile.binding);
+    }
 }

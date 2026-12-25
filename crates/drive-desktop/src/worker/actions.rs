@@ -135,7 +135,7 @@ impl Worker {
                 let attempt = self
                     .attempt
                     .take()
-                    .ok_or_else(|| message("Start sign-in from this Mac."))?;
+                    .ok_or_else(|| message("Start sign-in from this device."))?;
                 let login = attempt.complete(self.site()?, &callback).await?;
                 self.authenticated(login).await?;
             }
@@ -377,7 +377,7 @@ impl Worker {
                     format!("{name}.txt")
                 };
                 if name.is_empty() || !crate::disk::usable(&visible) {
-                    return Err(message("Choose a document name Finder can display."));
+                    return Err(message("Choose a valid document name."));
                 }
                 let folded = crate::disk::fold(&visible);
                 if self.items.iter().any(|i| {
@@ -400,7 +400,7 @@ impl Worker {
             CreateFolder { parent, name } => {
                 self.phase_is(&["ready"])?;
                 if !crate::disk::usable(&name) {
-                    return Err(message("Choose a filename Finder can display."));
+                    return Err(message("Choose a valid filename."));
                 }
                 let target = self.target(parent, true)?;
                 let dir = cloud::node(&target.space, target.node).await?;
@@ -427,7 +427,7 @@ impl Worker {
                 }
                 let pin = (parent == ROOT && item.parent != ROOT).then_some(item.selected);
                 if !crate::disk::usable(&name) {
-                    return Err(message("Choose a filename Finder can display."));
+                    return Err(message("Choose a valid filename."));
                 }
                 if parent != ROOT
                     && !self
@@ -540,7 +540,7 @@ impl Worker {
                 let item = cloud::node(self.space()?, node).await?;
                 if let Some(name) = name {
                     if !crate::disk::usable(&name) {
-                        return Err(message("Choose a filename Finder can display."));
+                        return Err(message("Choose a valid filename."));
                     }
                     item.restore_from_trash_as(&name).await?;
                 } else {
@@ -562,7 +562,7 @@ impl Worker {
                             .is_some_and(|s| s.status().pending_batches > 0))
                 {
                     return Err(message(
-                        "Wait for pending changes before disconnecting. Your Finder files stay on this Mac.",
+                        "Wait for pending changes to finish before disconnecting.",
                     ));
                 }
                 self.control.stop.set(true);

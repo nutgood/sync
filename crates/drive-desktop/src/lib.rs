@@ -52,7 +52,7 @@ impl Error {
     fn public(&self) -> String {
         use fsync_client::Error as E;
         match self {
-            Self::Sync(E::Offline) | Self::Network => "Drive is offline. Changes are kept on this Mac.".into(),
+            Self::Sync(E::Offline) | Self::Network => "Drive is offline. Changes are kept on this device.".into(),
             Self::Sync(E::InvalidArgument(reason)) => reason.clone(),
             Self::Sync(E::UnsupportedEngine) => "Update Drive to resume syncing this space.".into(),
             Self::Sync(E::Tamper(_) | E::SpaceFaulted(_)) => "Verification failed. Sync has stopped. Keep your files and contact your administrator.".into(),

@@ -4,10 +4,18 @@ import Security
 /// Every account has its own Keychain entry, replica and worker lock. The
 /// selected Finder directory is independent and survives disconnection.
 package struct Profile {
-    private static let service = "org.fsync.drive.mac.replica"
+    #if os(iOS)
+    private static let container = "org.fsync.drive.ios"
+    package var offline: URL { directory.deletingLastPathComponent().appendingPathComponent("Offline", isDirectory: true) }
+    #else
+    private static let container = "org.fsync.drive.mac"
+    #endif
+    private static let service = container + ".replica"
     private let root: URL
     private let id: UUID
-    package var finderID: String { "org.fsync.drive.mac." + id.uuidString }
+    #if os(macOS)
+    package var finderID: String { Self.container + "." + id.uuidString }
+    #endif
     package let directory: URL
     // Keep the wrapping key out of the long-lived view model. Only the
     // unlock call needs the copy read from the login Keychain.
@@ -15,14 +23,24 @@ package struct Profile {
         let fm = FileManager.default
         let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                  appropriateFor: nil, create: true)
-        let root = support.appendingPathComponent("org.fsync.drive.mac", isDirectory: true)
+        let root = support.appendingPathComponent(container, isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        #if os(iOS)
+        // The device-bound key cannot follow an iCloud backup. Restore a
+        // new device through enrollment and keep this replica on this device.
+        var excluded = root
+        var settings = URLResourceValues()
+        settings.isExcludedFromBackup = true
+        try excluded.setResourceValues(settings)
+        try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                             ofItemAtPath: root.path)
+        #endif
         let pointer = root.appendingPathComponent("Current")
         let id: UUID
         let key: Data
         if fm.fileExists(atPath: pointer.path) {
             guard let current = UUID(uuidString: try String(contentsOf: pointer, encoding: .utf8)) else {
-                throw DriveError.message("Drive couldn’t identify the current profile. Your Finder files are safe.")
+                throw DriveError.message("Drive couldn’t identify the current profile. Your files are unchanged.")
             }
             id = current
             var lookup = query(id)
@@ -42,9 +60,14 @@ package struct Profile {
             }
             guard result == errSecSuccess else { throw keyError(result) }
             var attributes = query(id)
+            #if os(iOS)
+            attributes[kSecAttrLabel] = "Drive on this device"
+            attributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            #else
             // Use the current user's non-synchronizing login Keychain. The
             // macOS file-based Keychain does not support kSecAttrAccessible.
             attributes[kSecAttrLabel] = "Drive on this Mac"
+            #endif
             attributes[kSecValueData] = secret
             let code = SecItemAdd(attributes as CFDictionary, nil)
             guard code == errSecSuccess else { throw keyError(code) }
@@ -55,7 +78,12 @@ package struct Profile {
             }
             key = secret
         }
-        let directory = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        let profile = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        #if os(iOS)
+        let directory = profile.appendingPathComponent("Replica", isDirectory: true)
+        #else
+        let directory = profile
+        #endif
         return (Profile(root: root, id: id, directory: directory), key)
     }
 
@@ -65,8 +93,15 @@ package struct Profile {
     }
 
     private static func keyError(_ code: OSStatus) -> DriveError {
+        #if os(iOS)
+        if code == errSecInteractionNotAllowed {
+            return .message("Unlock this device to open Drive.")
+        }
+        return .message("Drive couldn’t open its device key (\(code)).")
+        #else
         let text = SecCopyErrorMessageString(code, nil) as String? ?? "Keychain error \(code)"
         return .message("Drive couldn’t unlock its key on this Mac. \(text)")
+        #endif
     }
 
     /// Call only after the worker acknowledged disconnect and closed the DB.
@@ -82,7 +117,8 @@ package struct Profile {
             try Data(id.uuidString.utf8).write(to: pointer, options: .withoutOverwriting)
             throw Self.keyError(result)
         }
-        if fm.fileExists(atPath: directory.path) { try fm.removeItem(at: directory) }
+        let profile = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        if fm.fileExists(atPath: profile.path) { try fm.removeItem(at: profile) }
     }
 }
 

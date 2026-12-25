@@ -177,9 +177,7 @@ impl Worker {
         }
         let name = name.trim();
         if !crate::disk::usable(name) || name.eq_ignore_ascii_case(client::HOME) {
-            return Err(message(
-                "Choose a distinct space name that Finder can display.",
-            ));
+            return Err(message("Choose a valid and distinct space name."));
         }
         let space = self
             .session()?

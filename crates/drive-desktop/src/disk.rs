@@ -747,7 +747,12 @@ pub fn conflict_name(name: &str, id: &str) -> String {
         .filter(|(_, s)| s.len() < 20)
         .map(|(a, b)| (a, format!(".{b}")))
         .unwrap_or((name, String::new()));
-    format!("{} (Mac conflict {}){}", clip(stem, 200), id, suffix)
+    let platform = if cfg!(target_os = "ios") {
+        "iOS"
+    } else {
+        "Mac"
+    };
+    format!("{} ({platform} conflict {}){}", clip(stem, 200), id, suffix)
 }
 
 pub struct Download {

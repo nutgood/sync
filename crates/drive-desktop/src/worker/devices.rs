@@ -46,7 +46,7 @@ impl Worker {
             .any(|d| d.device_id == device && !d.this_device)
         {
             return Err(message(
-                "Choose a different connected device. To remove this Mac, disconnect it in Settings.",
+                "Choose a different connected device. To remove this device, disconnect it in Settings.",
             ));
         }
         let result = devices.revoke(device).await?;

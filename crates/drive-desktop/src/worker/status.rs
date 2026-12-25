@@ -60,7 +60,7 @@ impl Worker {
             self.cancel_transfer();
             self.cancel_finder();
             self.control.stop.set(true);
-            self.detail = Some("Sign in again to resume sync. This Mac keeps its files.".into());
+            self.detail = Some("Sign in again to resume sync. This device keeps its files.".into());
             self.items.clear();
             self.listing = None;
             self.mounts = Mounts::default();

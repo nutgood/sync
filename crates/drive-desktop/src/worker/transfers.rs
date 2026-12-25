@@ -69,7 +69,7 @@ impl Worker {
         let name = name.trim().to_string();
         if !crate::disk::usable(&name) || (document && !crate::documents::is_document_name(&name)) {
             return Err(message(
-                "Choose a name Finder can display. Keep .txt for collaborative documents.",
+                "Choose a valid filename. Keep .txt for collaborative documents.",
             ));
         }
         // Destination choices are owned roots only. Child spaces may have a
