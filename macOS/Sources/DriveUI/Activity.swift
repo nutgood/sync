@@ -170,6 +170,11 @@ struct IssuesView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(issue.path).fontWeight(.medium).lineLimit(2).truncationMode(.middle)
                     Text(issue.reason).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let item = model.library.items.first(where: {
+                        $0.path == issue.path && $0.file && $0.available && $0.conflict
+                    }) {
+                        Button("Review versions…") { model.panel = .history(item) }
+                    }
                 }.padding(.vertical, 8).textSelection(.enabled)
             }
             .overlay {

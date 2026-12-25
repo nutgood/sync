@@ -111,6 +111,11 @@ enum Command {
     History {
         node: NodeId,
     },
+    RestoreVersion {
+        node: NodeId,
+        version: fsync_client::VersionId,
+        heads: Vec<fsync_client::VersionId>,
+    },
     Trash,
     Restore {
         node: NodeId,

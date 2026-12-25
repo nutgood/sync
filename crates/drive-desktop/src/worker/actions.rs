@@ -1,6 +1,5 @@
 use super::*;
 use fsync_client::{MetaValue, VersionKind};
-
 use fsync_tree::ROOT;
 
 impl Worker {
@@ -26,14 +25,7 @@ impl Worker {
         Ok(())
     }
 
-    // Bind destructive operations to what the person saw on screen and
-    // what the SDK still sees under its write lock. Both can independently
-    // advance between opening a sheet and confirming it.
-    fn change_target(
-        &self,
-        node: NodeId,
-        revision: u64,
-    ) -> Result<(&Item, &fsync_client::Directory)> {
+    fn require_idle(&self) -> Result<()> {
         self.phase_is(&["ready"])?;
         if self.profile()?.paused {
             return Err(message("Resume sync before organizing files."));
@@ -45,6 +37,18 @@ impl Worker {
         {
             return Err(message("Let pending changes finish syncing and try again."));
         }
+        Ok(())
+    }
+
+    // Bind destructive operations to what the person saw on screen and
+    // what the SDK still sees under its write lock. Both can independently
+    // advance between opening a sheet and confirming it.
+    fn change_target(
+        &self,
+        node: NodeId,
+        revision: u64,
+    ) -> Result<(&Item, &fsync_client::Directory)> {
+        self.require_idle()?;
         if self.revision != revision {
             return Err(Error::Changed);
         }
@@ -55,7 +59,7 @@ impl Worker {
             .ok_or(Error::Changed)?;
         if item.conflict {
             return Err(message(
-                "Resolve the version conflict in Drive on the web first.",
+                "Choose a version in Version History before organizing this file.",
             ));
         }
         Ok((item, self.listing.as_ref().ok_or(Error::Changed)?))
@@ -327,11 +331,31 @@ impl Worker {
             CancelTransfer => self.cancel_transfer(),
             History { node } => {
                 let n = cloud::node(self.space()?, node).await?;
-                let history:Vec<_>=n.versions().await?.into_iter().filter_map(|v|{
-                    let VersionKind::Content{size,mtime_ms,name,..}=v.kind else{return None};
-                    Some(json!({"id":v.id,"head":v.is_head,"size":size,"modified":mtime_ms,"name":name}))
+                let history: Vec<_> = n.versions().await?.into_iter().filter_map(|v| {
+                    let VersionKind::Content { size, mtime_ms, name, .. } = v.kind else {
+                        return None;
+                    };
+                    Some(json!({"id":v.id, "head":v.is_head, "size":size, "modified":mtime_ms, "name":name}))
                 }).collect();
                 return Ok(Some(json!({"versions":history})));
+            }
+            RestoreVersion {
+                node,
+                version,
+                heads,
+            } => {
+                self.require_idle()?;
+                if !self
+                    .items
+                    .iter()
+                    .any(|i| i.id == node && i.available && i.file())
+                {
+                    return Err(Error::Changed);
+                }
+                let n = cloud::node(self.space()?, node).await?;
+                let next = n.restore_if_heads(version, &heads).await?;
+                self.schedule(Duration::ZERO);
+                return Ok(Some(json!({"version":next})));
             }
             Trash => {
                 let dir = self.space()?.directory().await?;

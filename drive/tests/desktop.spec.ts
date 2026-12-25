@@ -18,7 +18,7 @@ type Status = {
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
 type Item = { id: string; path: string; parent: string; local: boolean; starred: boolean; top: string };
-type Reply = { url?: string; versions?: { id: string }[]; bytes?: number; cancelled?: boolean; items?: { id: string; name: string }[] };
+type Reply = { url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean; items?: { id: string; name: string }[] };
 const all = { all: true, exceptions: [] };
 
 class Desktop {
@@ -132,6 +132,21 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     expect((await readFile(destination)).equals(body)).toBe(true);
     await expect(app.send("download", { node, destination })).rejects.toThrow(/already exists/);
     await expect.poll(() => app.status?.detail || app.status?.state).toBe("synced");
+    const welcome = app.items.find(i => i.path === "Welcome.txt")!.id;
+    const original = (await app.send("history", { node: welcome })).versions![0].id;
+    await writeFile(join(moved, "Welcome.txt"), "Second version");
+    await app.send("changed");
+    await expect.poll(async () => (await app.send("history", { node: welcome })).versions?.length).toBe(2);
+    await expect.poll(() => app.status?.state).toBe("synced");
+    const heads = (await app.send("history", { node: welcome })).versions!.filter(v => v.head).map(v => v.id);
+    await expect(app.send("restoreVersion", { node: welcome, version: original, heads: [original] })).rejects.toThrow(/changed/);
+    expect(await readFile(join(moved, "Welcome.txt"), "utf8")).toBe("Second version");
+    await app.send("restoreVersion", { node: welcome, version: original, heads });
+    await expect.poll(() => readFile(join(moved, "Welcome.txt"), "utf8")).toBe("Sent by the browser");
+    await expect.poll(() => app.status?.state).toBe("synced");
+    const history = (await app.send("history", { node: welcome })).versions!;
+    expect(history).toHaveLength(3);
+    expect(history.some(v => v.id === heads[0] && !v.head)).toBe(true);
     await app.send("disconnect");
     expect((await readFile(join(moved, "Mix.bin"))).equals(body)).toBe(true);
   } finally {

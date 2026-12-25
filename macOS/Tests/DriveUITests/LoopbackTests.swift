@@ -96,6 +96,23 @@ extension DriveUITests {
             try await render(MainWindow().environmentObject(model), name: "synced", width: 1030, height: 650)
             model.go(.activity)
             try await render(MainWindow().environmentObject(model), name: "activity", width: 1030, height: 650)
+            let note = try XCTUnwrap(model.library.byID[star.id])
+            try await render(PanelHost(panel: .history(note)).environmentObject(model), name: "versions", width: 570, height: 402)
+            let changed = try XCTUnwrap(note.version)
+            let original = try XCTUnwrap(star.version)
+            try await send("restoreVersion", ["node": star.id, "version": original, "heads": [changed]])
+            try await waitFor("restore first version") {
+                guard let value = model.library.byID[star.id] else { return false }
+                return value.version != changed && model.status?.state == "synced"
+            }
+            let notesURL = folder.appendingPathComponent("Field notes.md")
+            XCTAssertEqual(try String(contentsOf: notesURL, encoding: .utf8), "Updated on the first device")
+            let restored = try XCTUnwrap(model.library.byID[star.id]?.version)
+            try await send("restoreVersion", ["node": star.id, "version": changed, "heads": [restored]])
+            try await waitFor("bring back the later Mac edit") {
+                model.library.byID[star.id]?.version != restored && model.status?.state == "synced"
+            }
+            XCTAssertEqual(try String(contentsOf: notesURL, encoding: .utf8), "Saved while paused")
             let itinerary = try XCTUnwrap(model.library.roots.first { $0.name == "Itinerary.txt" })
             let beforeMove = model.library.workerRevision
             try await send("relocate", ["node": itinerary.id, "parent": archive.id,

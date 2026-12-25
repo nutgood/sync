@@ -164,9 +164,43 @@ private struct VersionList: View {
     @EnvironmentObject private var model: DriveModel
     @Environment(\.dismiss) private var dismiss
     @State private var versions: [Version]?
+    @State private var choice: Version?
+    @State private var confirm = false
+
+    private var heads: [String] { (versions ?? []).filter(\.head).map(\.id) }
+    private var competing: Bool { heads.count > 1 }
+    private var stale: Bool {
+        guard let current = model.library.byID[item.id] else { return true }
+        return current.version != item.version || current.conflict != item.conflict || current.path != item.path
+    }
+    private var unavailable: Bool {
+        model.blocked || model.transferring || model.status?.paused == true
+    }
+    private func description(_ version: Version) -> String {
+        var result = Format.bytes(version.size)
+        if version.id == item.version { result += " · Current" }
+        else if version.head { result += " · Conflicting edit" }
+        return result
+    }
+
+    private func restore(_ version: Version) {
+        guard !stale else { return }
+        let expected = heads
+        Task {
+            if await model.run("restoreVersion", ["node": item.id, "version": version.id, "heads": expected]) != nil {
+                dismiss()
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionTitle(title: "Version history", detail: item.path)
+            if stale {
+                Notice(text: "This file changed. Reopen Version History before restoring a version.")
+            } else if competing {
+                Notice(text: "Several devices edited this file. Save copies to compare them, then choose which edit to keep.")
+            }
             List(versions ?? []) { version in
                 HStack {
                     ItemIcon(name: version.name)
@@ -174,13 +208,21 @@ private struct VersionList: View {
                         if let ms = version.modified {
                             Text(Date(timeIntervalSince1970: Double(ms) / 1000).formatted(date: .abbreviated, time: .standard))
                         } else { Text(version.name).lineLimit(1) }
-                        Text(Format.bytes(version.size) + (version.head ? " · Current" : "")).font(.caption).foregroundStyle(.secondary)
+                        Text(description(version)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Save a copy…") { model.save(item, version: version) }
-                        .disabled(model.transferring || model.status?.paused == true)
+                        .disabled(unavailable)
+                    if !version.head || competing {
+                        Button(version.head ? "Keep…" : "Restore…") {
+                            choice = version
+                            confirm = true
+                        }
+                        .disabled(unavailable || stale || heads.isEmpty)
+                    }
                 }.padding(.vertical, 5)
             }
+            .buttonStyle(.bordered)
             .overlay {
                 if versions == nil { ProgressView() }
                 else if versions?.isEmpty == true { Text("No saved versions").foregroundStyle(.secondary) }
@@ -192,8 +234,15 @@ private struct VersionList: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: 480)
+        }.padding(24).frame(width: 570)
         .task { versions = await model.run("history", ["node": item.id])?.versions ?? [] }
+        .alert(competing ? "Keep this version?" : "Restore this version?",
+               isPresented: $confirm, presenting: choice) { version in
+            Button("Cancel", role: .cancel) {}
+            Button(competing ? "Keep version" : "Restore") { restore(version) }.disabled(stale)
+        } message: { version in
+            Text("Drive will make this copy of “\(version.name)” current on every device. Other edits stay in version history.")
+        }
     }
 }
 

@@ -264,7 +264,7 @@ impl Mirror {
             if item.conflict {
                 p.out.warn(
                     &item.path,
-                    "Multiple versions are waiting for review in Drive on the web.",
+                    "Open Version History to compare these edits and choose one to keep.",
                 )
             }
         }
