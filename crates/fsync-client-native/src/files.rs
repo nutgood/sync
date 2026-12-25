@@ -135,6 +135,21 @@ pub async fn save_file(
     Ok(count)
 }
 
+/// Atomically publish just the plain text body of a collaborative document.
+/// Keep its fields, list, formatting and revision data inside the replica.
+pub async fn save_document(
+    document: &fsync_client::document::Content,
+    destination: impl AsRef<Path>,
+    mode: FileMode,
+) -> Result<u64, Error> {
+    let text = document.text();
+    let bytes = text.as_bytes();
+    let mut output = Output::open(destination.as_ref()).map_err(io_error)?;
+    output.writer.write(bytes).await?;
+    output.finish(mode).await.map_err(io_error)?;
+    Ok(bytes.len() as u64)
+}
+
 /// Download to distinct, application-chosen paths. Small files share a
 /// bounded window. A large or unknown-size stream uses the full window
 /// alone. Always publish one complete file at a time. If any file fails,

@@ -24,6 +24,7 @@ fsync-document.workspace = true
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+similar = { version = "3.2.1", default-features = false, features = ["std"] }
 thiserror = { workspace = true }
 hex = { workspace = true }
 zeroize = { workspace = true }

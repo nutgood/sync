@@ -32,6 +32,9 @@ pub struct NodeInfo {
     pub size: Option<u64>,
     /// ID of the displayed head. Use it to bind an edit to what the user read.
     pub version: Option<VersionId>,
+    /// Opaque change token for a collaborative document. This includes
+    /// provisional edits. It is independent of the binary file version DAG.
+    pub document_revision: Option<[u8; 32]>,
     /// Active version's modification time.
     pub mtime_ms: Option<i64>,
     /// Active version's declared type. Untrusted.
@@ -47,6 +50,12 @@ impl NodeInfo {
         if !crate::trash::discarded(&r) {
             r.meta.remove(crate::trash::FIELD);
         }
+        let document_revision = (r.kind == fsync_tree::kind::DOCUMENT).then(|| {
+            r.doc.as_ref().map_or_else(
+                || fsync_document::Replica::default().state_hash(),
+                |doc| doc.state,
+            )
+        });
         let winner = r.winner();
         let size = winner.and_then(|h| h.size);
         let version = winner.map(|h| VersionId(h.version_id));
@@ -75,6 +84,7 @@ impl NodeInfo {
             mount: r.mount,
             size,
             version,
+            document_revision,
             mtime_ms,
             media_type,
             conflict,

@@ -15,6 +15,11 @@
 pub(crate) mod fold;
 pub(crate) mod history;
 mod pending;
+mod text;
+
+/// Maximum UTF-8 body size for plain text editing. Rich attributes and fields
+/// also count against the engine’s total visible-state limit.
+pub const MAX_TEXT_BYTES: usize = fsync_document::MAX_VISIBLE;
 pub(crate) mod snapshot;
 mod tags;
 
@@ -211,6 +216,23 @@ impl Document {
         let mut st = cell.state.lock().await;
         let current = self.current(&cell, &mut st).await?;
         Ok(current.replica.content().clone())
+    }
+
+    /// Recover the exact revision an external editor originally received.
+    /// A stale or unrelated frontier fails rather than selecting a newer base.
+    pub async fn read_at(&self, frontier: &Frontier) -> Result<Content, Error> {
+        let cell = self.0.space.cell()?;
+        let mut st = cell.state.lock().await;
+        let current = self.current(&cell, &mut st).await?;
+        if &current.replica.content().frontier == frontier {
+            return Ok(current.replica.content().clone());
+        }
+        if let Some((old, _)) = &current.transition
+            && &old.content().frontier == frontier
+        {
+            return Ok(old.content().clone());
+        }
+        current.replica.version(frontier).map_err(engine)
     }
 
     /// Apply one group of edits to the latest locally visible revision.
