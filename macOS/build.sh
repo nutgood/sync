@@ -29,6 +29,8 @@ install -m 755 "$CARGO_TARGET_DIR/release/drive-desktop" "$bundle/Helpers/drive-
 install -m 644 macOS/Resources/Info.plist "$bundle/Info.plist"
 plutil -lint "$bundle/Info.plist"
 install -m 644 LICENSE.md "$bundle/Resources/LICENSE.md"
+rust_host=$(rustc -vV | awk '/^host:/ {print $2}')
+python3 -B scripts/macos-notices.py "$bundle/Resources" --target "$rust_host"
 swift macOS/scripts/icon.swift drive/src/art/mark.svg "$stage/Drive.iconset"
 iconutil -c icns "$stage/Drive.iconset" -o "$bundle/Resources/Drive.icns"
 
