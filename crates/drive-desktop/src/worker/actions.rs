@@ -18,9 +18,11 @@ impl Worker {
     fn validate_selection(&self, selection: &Selection) -> Result<()> {
         let current = self.db.profile()?.map(|p| p.selection).unwrap_or_default();
         for id in selection.exceptions.difference(&current.exceptions) {
-            if !self.items.iter().any(|i| {
-                i.id == *id && i.parent == ROOT && i.available && i.share.is_none() && !i.document()
-            }) {
+            if !self
+                .items
+                .iter()
+                .any(|i| i.id == *id && i.parent == ROOT && i.available && i.share.is_none())
+            {
                 return Err(message(
                     "An item changed. Refresh the list and choose your folders again.",
                 ));
@@ -370,8 +372,7 @@ impl Worker {
                         "Keep the .txt extension for collaborative documents.",
                     ));
                 }
-                let pin = (parent == ROOT && item.parent != ROOT && !item.document())
-                    .then_some(item.selected);
+                let pin = (parent == ROOT && item.parent != ROOT).then_some(item.selected);
                 if !crate::disk::usable(&name) {
                     return Err(message("Choose a filename Finder can display."));
                 }

@@ -223,6 +223,7 @@ pub(crate) async fn attach(
                 stamp,
                 version: Some(version),
                 hash: Some(digest.value()?),
+                frontier: None,
             }),
         )
     } else {

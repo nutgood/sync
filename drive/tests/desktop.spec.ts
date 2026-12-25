@@ -605,6 +605,8 @@ test("Finder text saves merge with the rich web document after restart", async (
     await approveMac(mac, page);
     await mac.send("configure", { path: join(host.data, "Drive"), selection: all });
     await expect.poll(() => mac.status?.state === "synced" && mac.items.map(i => i.path)).toContain("Journal.txt");
+    const offline = join(host.data, "Drive", "Journal.txt");
+    expect(await readFile(offline, "utf8")).toBe("Field 🗂 notes");
     const listed = (await finder({ op: "page", parent: root })).items!;
     const entry = listed.find(i => i.name === "Journal.txt")!;
     expect(entry).toMatchObject({ parent: root, folder: false, document: true });
@@ -637,8 +639,13 @@ test("Finder text saves merge with the rich web document after restart", async (
     const destination = join(host.data, "Copy.txt");
     await mac.send("download", { node: entry.id, destination });
     expect(await readFile(destination, "utf8")).toBe("New Field 🗂 notes today");
+    await expect.poll(() => readFile(offline, "utf8")).toBe("New Field 🗂 notes today");
+    const temporary = join(host.data, "staged.txt");
+    await writeFile(temporary, "New Field 🗂 notes today!");
+    await rename(temporary, offline);
+    await mac.send("changed");
     await open(page, "Journal").click();
-    await expect(editor).toHaveText("New Field 🗂 notes today", { timeout: 30_000 });
+    await expect(editor).toHaveText("New Field 🗂 notes today!", { timeout: 30_000 });
     await expect(editor.locator(".bold")).toContainText("Field");
     await button(page, "Fields and list").click();
     await expect(dialog(page).getByText("Robin", { exact: true })).toBeVisible();

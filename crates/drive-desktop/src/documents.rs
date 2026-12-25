@@ -2,7 +2,7 @@
 //! Drive and Finder present it as a real .txt file, loaded on demand.
 use crate::{Error, Result, cloud::Item, disk, message};
 use fsync_client::{
-    Node, VersionId,
+    Node, NodeId, NodeInfo, NodeKind, VersionId,
     document::{Content, Frontier, MAX_TEXT_BYTES},
 };
 use std::{collections::BTreeSet, io::Read, path::Path};
@@ -14,54 +14,84 @@ pub fn is_document_name(name: &str) -> bool {
 
 /// Keep old extensionless documents addressable without changing the names
 /// stored in the tree. Never hide a real sibling with the same filename.
-pub fn project(items: &mut [Item]) {
-    if !items.iter().any(Item::document) {
+fn filename(id: NodeId, name: &str, mut reserve: impl FnMut(String) -> bool) -> String {
+    let visible = if is_document_name(name) {
+        name.to_owned()
+    } else {
+        format!("{name}.txt")
+    };
+    if disk::usable(&visible) && reserve(disk::fold(&visible)) {
+        return visible;
+    }
+    let short: String = if disk::usable(name) {
+        name.chars().take(44).collect()
+    } else {
+        "Document".into()
+    };
+    let mut index = 1;
+    loop {
+        let alias = format!("{short} ({}-{index}).txt", &id.to_hex()[..8]);
+        if reserve(disk::fold(&alias)) {
+            return alias;
+        }
+        index += 1;
+    }
+}
+
+/// Call after pagination so synthetic names never become directory cursors.
+/// Reserve ordinary files first, then documents already ending in .txt.
+pub fn project_children(children: &mut [NodeInfo]) {
+    if !children.iter().any(|i| i.kind == NodeKind::Document) {
         return;
     }
-    let mut names = items
+    let mut names: BTreeSet<_> = children
         .iter()
-        .filter(|i| !i.document())
+        .filter(|i| i.kind != NodeKind::Document)
+        .map(|i| disk::fold(&i.name))
+        .collect();
+    let mut docs: Vec<_> = children
+        .iter_mut()
+        .filter(|i| i.kind == NodeKind::Document)
+        .collect();
+    docs.sort_by_key(|i| (!is_document_name(&i.name), i.id));
+    for doc in docs {
+        doc.name = filename(doc.id, &doc.name, |n| names.insert(n));
+    }
+}
+
+/// A shared document's real type becomes known when we open its mount.
+/// All other entries have already reserved their names during enumeration.
+pub fn project_mounts(items: &mut [Item]) {
+    let document_root = |i: &Item| i.share == Some(i.id) && i.document();
+    let mut names: BTreeSet<_> = items
+        .iter()
+        .filter(|i| !document_root(i))
         .map(|i| (i.parent, disk::fold(disk::leaf(&i.path))))
-        .collect::<BTreeSet<_>>();
-    for item in items.iter_mut().filter(|i| i.document()) {
-        let name = disk::leaf(&item.path);
-        let mut visible = if is_document_name(name) {
-            name.to_owned()
-        } else {
-            format!("{name}.txt")
-        };
-        if !disk::usable(&visible) || !names.insert((item.parent, disk::fold(&visible))) {
-            let short: String = if disk::usable(name) {
-                name.chars().take(44).collect()
-            } else {
-                "Document".into()
-            };
-            for index in 1.. {
-                visible = format!("{short} ({}-{index}).txt", &item.id.to_hex()[..8]);
-                if names.insert((item.parent, disk::fold(&visible))) {
-                    break;
-                }
-            }
-        }
-        item.path = disk::child(disk::parent(&item.path), &visible);
-        item.available = item.version.is_some();
-        item.local = false;
-        item.linked = false;
-        item.selected = false;
+        .collect();
+    for item in items.iter_mut().filter(|i| document_root(i)) {
+        let name = filename(item.id, disk::leaf(&item.path), |n| {
+            names.insert((item.parent, n))
+        });
+        item.path = disk::child(disk::parent(&item.path), &name);
+        item.available = item.version.is_some() && item.path.len() <= 3000;
     }
 }
 
 pub fn load(path: &Path, data: &Path) -> Result<String> {
     let (_, file, stamp) = disk::open_import(path, data)?;
+    Ok(read_text(file, stamp)?.0)
+}
+
+pub fn read_text(file: std::fs::File, stamp: disk::Stamp) -> Result<(String, [u8; 32])> {
     if stamp.len > (2 * MAX_TEXT_BYTES + 2) as u64 {
         return Err(message("This Drive document exceeds the file size limit."));
     }
     let mut bytes = Vec::with_capacity(stamp.len as usize);
-    file.take(stamp.len + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != stamp.len {
+    (&file).take(stamp.len + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stamp.len || disk::Stamp::read(&file.metadata()?) != stamp {
         return Err(Error::Changed);
     }
-    plain_text(&bytes)
+    Ok((plain_text(&bytes)?, blake3::hash(&bytes).into()))
 }
 
 fn plain_text(bytes: &[u8]) -> Result<String> {
@@ -99,7 +129,7 @@ pub async fn read(node: &Node, version: VersionId) -> Result<Content> {
     Ok(content)
 }
 
-pub async fn save(node: &Node, original: &Frontier, text: &str) -> Result<()> {
+pub async fn save(node: &Node, original: &Frontier, text: &str) -> Result<Frontier> {
     let document = node.document().await?;
     document
         .edit_text_at(original, text)
@@ -107,8 +137,7 @@ pub async fn save(node: &Node, original: &Frontier, text: &str) -> Result<()> {
         .map_err(|error| match error {
             fsync_client::Error::VersionGone => Error::Changed,
             other => other.into(),
-        })?;
-    Ok(())
+        })
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! One complete, immutable directory walk. A missing page is an error, never
-//! evidence of a deletion. Stop at shared space boundaries and native docs.
+//! evidence of a deletion. Stop at shared space boundaries.
 use crate::{
     Error, Result,
     disk::{child, fold, parent, usable},
@@ -61,6 +61,7 @@ impl Item {
         self.id == b.id
             && self.path == b.path
             && b.stamp.folder == self.folder()
+            && self.document() == b.frontier.is_some()
             && self.version == b.version
             && !self.conflict
     }
@@ -144,21 +145,21 @@ impl Cloud {
             let mut names = BTreeMap::<String, usize>::new();
             loop {
                 if let Some(file) = single.take() {
-                    names.insert(fold(&file.name), 1);
                     children.push(file);
                     break;
                 }
                 let after = children.last().map(|i| (i.name.as_str(), i.id));
                 let page = listing.children(dir, after, 512).await?;
                 let count = page.len();
-                for it in page {
-                    *names.entry(fold(&it.name)).or_default() += 1;
-                    children.push(it);
-                }
+                children.extend(page);
                 if count < 512 {
                     break;
                 }
                 tokio::task::yield_now().await;
+            }
+            crate::documents::project_children(&mut children);
+            for row in &children {
+                *names.entry(fold(&row.name)).or_default() += 1;
             }
             for row in children {
                 let path = child(&folder, &row.name);
@@ -177,8 +178,10 @@ impl Cloud {
                         }))
                     && names[&fold(&row.name)] == 1
                     && path.len() <= 3000;
-                let available =
-                    safe && (kind == "folder" || kind == "file" && row.version.is_some());
+                let available = safe
+                    && (kind == "folder"
+                        || kind == "file" && row.version.is_some()
+                        || kind == "document" && row.document_revision.is_some());
                 let selected = selection.includes(top);
                 if !available {
                     blocked.insert(path.clone());
@@ -205,7 +208,18 @@ impl Cloud {
                     share: None,
                     read_only: false,
                     mount: row.mount,
-                    size: row.size.unwrap_or(0),
+                    size: row
+                        .size
+                        .or_else(|| {
+                            bases
+                                .get(&row.id)
+                                .filter(|base| {
+                                    base.frontier.is_some()
+                                        && base.version == row.document_revision.map(VersionId)
+                                })
+                                .map(|base| base.stamp.len)
+                        })
+                        .unwrap_or(0),
                     modified: row.mtime_ms,
                     version: row.document_revision.map(VersionId).or(row.version),
                     conflict: row.conflict,

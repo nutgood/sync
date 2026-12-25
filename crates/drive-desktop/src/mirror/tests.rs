@@ -805,3 +805,141 @@ fn explicit_dotfile_does_not_grant_hidden_siblings_and_failed_attach_cleans_up()
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     })
 }
+
+#[test]
+fn collaborative_text_is_editable_offline_and_preserves_web_data_after_restart() {
+    use fsync_client::document::{Edit, Style};
+    run_local(async {
+        let mut s = Setup::new().await;
+        let doc = s.other.doc("/Journal").await.unwrap();
+        doc.edit(&[
+            Edit::Splice {
+                at: 0,
+                delete: 0,
+                insert: "Field 🗂 notes".into(),
+            },
+            Edit::Format {
+                start: 0,
+                end: 5,
+                style: Style::Bold,
+                enabled: true,
+            },
+            Edit::Field {
+                key: "owner".into(),
+                value: Some("Robin".into()),
+            },
+            Edit::InsertItem {
+                at: 0,
+                value: "Draft".into(),
+            },
+        ])
+        .await
+        .unwrap();
+        let out = s.settle().await;
+        let id = doc.node().id();
+        assert!(
+            out.items
+                .iter()
+                .any(|i| i.id == id && i.local && i.document())
+        );
+        let path = s.path.join("Journal.txt");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Field 🗂 notes");
+        assert!(!s.path.join("Journal").exists());
+
+        s.mac.net.set_offline(true);
+        let staging = s.path.join("atomic-save");
+        fs::write(&staging, "Field 🗂 notes today").unwrap();
+        fs::rename(staging, &path).unwrap();
+        let pass = s.mirror.run().await.unwrap();
+        assert!(pass.issues.is_empty(), "{:?}", pass.issues);
+        assert!(pass.more);
+        assert!(s.mac.sync.status().pending_batches > 0);
+        drop(s.mirror);
+        doc.edit(&[Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "New ".into(),
+        }])
+        .await
+        .unwrap();
+        s.web.flush().await;
+        s.mac = s.mac.restart(&s.env).await;
+        s.mac.net.set_offline(false);
+        let db = Rc::new(Index::open(&s._tmp.path().join("Data")).unwrap());
+        let root = Root::open(db.profile().unwrap().unwrap().binding.unwrap()).unwrap();
+        s.mirror = Mirror {
+            root,
+            db,
+            sync: s.mac.sync.clone(),
+            space: s.mac.sync.space(HOME).await.unwrap(),
+            control: Rc::default(),
+        };
+        s.settle().await;
+        let merged = doc.read().await.unwrap();
+        assert_eq!(merged.text(), "New Field 🗂 notes today");
+        assert_eq!(fs::read_to_string(&path).unwrap(), merged.text());
+        assert!(
+            merged
+                .runs
+                .iter()
+                .any(|r| r.text.contains("Field") && r.styles.contains(&Style::Bold))
+        );
+        assert_eq!(merged.fields["owner"], "Robin");
+        assert_eq!(merged.items, ["Draft"]);
+        // Local byte edits during a remote metadata change must not
+        // overwrite that metadata, or become a plain binary file.
+        fs::write(&path, "New Field 🗂 notes today!").unwrap();
+        doc.edit(&[Edit::Field {
+            key: "status".into(),
+            value: Some("Published".into()),
+        }])
+        .await
+        .unwrap();
+        s.settle().await;
+        let edited = doc.read().await.unwrap();
+        assert_eq!(edited.text(), "New Field 🗂 notes today!");
+        assert_eq!(edited.fields["status"], "Published");
+        assert_eq!(edited.items, ["Draft"]);
+        assert!(s.other.node("/Journal.txt").await.unwrap().is_none());
+        let before = s.mirror.db.activity().unwrap().len();
+        s.settle().await;
+        assert_eq!(s.mirror.db.activity().unwrap().len(), before);
+    })
+}
+
+#[test]
+fn collaborative_aliases_do_not_shadow_ordinary_text_files() {
+    use fsync_client::document::Edit;
+    run_local(async {
+        let s = Setup::new().await;
+        let doc = s.other.doc("/Plan").await.unwrap();
+        doc.edit(&[Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "Agenda".into(),
+        }])
+        .await
+        .unwrap();
+        s.put("/Plan.txt", b"Ordinary file").await;
+        let out = s.settle().await;
+        let alias = out.items.iter().find(|i| i.document()).unwrap();
+        assert_ne!(alias.path, "Plan.txt");
+        assert!(alias.path.ends_with(".txt"));
+        assert_eq!(fs::read(s.path.join("Plan.txt")).unwrap(), b"Ordinary file");
+        assert_eq!(fs::read(s.path.join(&alias.path)).unwrap(), b"Agenda");
+        fs::write(s.path.join(&alias.path), "Agenda updated").unwrap();
+        s.settle().await;
+        assert_eq!(doc.read().await.unwrap().text(), "Agenda updated");
+        assert_eq!(s.read("/Plan.txt").await, b"Ordinary file");
+        fs::rename(s.path.join(&alias.path), s.path.join("Summary.txt")).unwrap();
+        s.settle().await;
+        assert_eq!(
+            s.other.node("/Summary.txt").await.unwrap().unwrap().id(),
+            doc.node().id()
+        );
+        assert_eq!(
+            fs::read(s.path.join("Summary.txt")).unwrap(),
+            b"Agenda updated"
+        );
+    })
+}

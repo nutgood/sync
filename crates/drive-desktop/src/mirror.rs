@@ -5,6 +5,7 @@ use crate::{
     Error, Result,
     cloud::{self, Cloud, Item, node},
     disk::{Root, Scan, Stamp, fold, leaf, parent},
+    documents,
     index::{Base, Index, Profile},
     message,
 };
@@ -321,6 +322,12 @@ impl Mirror {
                     p.skip(&path, UNSUPPORTED);
                     continue;
                 }
+                if r.document() && !documents::is_document_name(leaf(&to)) {
+                    let reason = "Keep the .txt extension when renaming a collaborative document.";
+                    p.skip(&path, reason);
+                    p.skip(&to, reason);
+                    continue;
+                }
                 if to == target {
                     self.db.rebase(&p.bases, &path, &to, "moved")?;
                     return Ok(true);
@@ -621,6 +628,7 @@ impl Mirror {
                             stamp,
                             version: None,
                             hash: None,
+                            frontier: None,
                         },
                         "",
                     )?;
@@ -631,7 +639,7 @@ impl Mirror {
             }
             if let (Some(b), Some(s)) = (baseline, local)
                 && s == b.stamp
-                && remote.version == b.version
+                && remote.matches(b)
             {
                 p.out.verified += 1;
                 continue;
@@ -657,6 +665,99 @@ impl Mirror {
         Ok(())
     }
 
+    /// A text editor owns only the visible body. Reuse the exact CRDT
+    /// frontier whose text we published, even when another device edited
+    /// the document while this Mac was offline.
+    async fn document_change(
+        &self,
+        remote: &Item,
+        base: Option<&Base>,
+        local: Option<Stamp>,
+    ) -> Result<Option<String>> {
+        let path = &remote.path;
+        let target = node(&self.space, remote.id).await?;
+        let content = documents::read(&target, remote.version.ok_or(Error::Changed)?).await?;
+        let visible = content.text();
+        let hash: [u8; 32] = blake3::hash(visible.as_bytes()).into();
+        let mut conflict = None;
+        let mut replace = local;
+
+        if let Some(stamp) = local {
+            let same_file = base.is_some_and(|b| b.stamp == stamp);
+            let digest = if same_file {
+                base.and_then(|b| b.hash)
+            } else {
+                Some(self.root.digest(path, stamp).await?)
+            };
+            if digest == Some(hash) {
+                // A formatting-only change updates the basis without
+                // rewriting the user's file or reporting a transfer.
+                self.root.unchanged(path, stamp)?;
+                self.db.record(
+                    &Base {
+                        id: remote.id,
+                        path: path.clone(),
+                        stamp,
+                        version: remote.version,
+                        hash: digest,
+                        frontier: Some(content.frontier),
+                    },
+                    "",
+                )?;
+                return Ok(None);
+            }
+            if base.is_none_or(|b| b.hash != digest || b.frontier.is_none()) {
+                if let Some(original) = base.and_then(|b| b.frontier.as_ref()) {
+                    let (text, saved_hash) = self.root.text(path, stamp)?;
+                    self.check()?;
+                    self.root.unchanged(path, stamp)?;
+                    match documents::save(&target, original, &text).await {
+                        Ok(frontier) => {
+                            // Persist the local branch before publishing any
+                            // concurrent web changes on the next pass. A
+                            // second save must never replay the first edit.
+                            self.db.record(
+                                &Base {
+                                    id: remote.id,
+                                    path: path.clone(),
+                                    stamp,
+                                    version: None,
+                                    hash: Some(saved_hash),
+                                    frontier: Some(frontier),
+                                },
+                                "upload",
+                            )?;
+                            return Ok(None);
+                        }
+                        Err(Error::Changed) => {} // The original history expired.
+                        Err(error) => return Err(error),
+                    }
+                }
+                // No common ancestor. Preserve the local bytes separately.
+                self.check()?;
+                let name = self.root.preserve_conflict(path, stamp)?;
+                self.db.remove(&[remote.id], "conflict", &name, path)?;
+                conflict = Some(name);
+                replace = None;
+            }
+        }
+        let tmp = self.root.stage_text(&visible).await?;
+        self.check()?;
+        let stamp = tmp.publish(path, replace)?;
+        self.db.record(
+            &Base {
+                id: remote.id,
+                path: path.clone(),
+                stamp,
+                version: remote.version,
+                hash: Some(hash),
+                frontier: Some(content.frontier),
+            },
+            "download",
+        )?;
+        Ok(conflict)
+    }
+
     async fn file_change(
         &self,
         remote: &Item,
@@ -664,6 +765,9 @@ impl Mirror {
         local: Option<Stamp>,
     ) -> Result<Option<String>> {
         let path = &remote.path;
+        if remote.document() {
+            return self.document_change(remote, base, local).await;
+        }
         let local_hash = match local {
             Some(s) if base.is_some_and(|b| b.stamp == s) => base.and_then(|b| b.hash),
             Some(s) if base.is_none_or(|b| s.len == b.stamp.len || remote.version != b.version) => {
@@ -758,6 +862,7 @@ impl Mirror {
                 stamp,
                 version: remote.version,
                 hash: Some(hash),
+                frontier: None,
             },
             "download",
         )?;
@@ -846,6 +951,7 @@ impl Mirror {
             stamp,
             version,
             hash,
+            frontier: None,
         })
     }
 }

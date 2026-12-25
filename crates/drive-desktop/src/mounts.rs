@@ -142,7 +142,6 @@ impl Mounts {
             }
         }
         if queue.is_empty() {
-            crate::documents::project(items);
             return Ok(view);
         }
         let mut occupied: BTreeSet<_> = items.iter().map(|i| i.id).collect();
@@ -237,7 +236,7 @@ impl Mounts {
                 items.push(item);
             }
         }
-        crate::documents::project(items);
+        crate::documents::project_mounts(items);
         items.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(view)
     }

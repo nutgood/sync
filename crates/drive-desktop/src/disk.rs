@@ -202,7 +202,7 @@ pub struct Stamp {
     birth: Option<(u64, u32)>,
 }
 impl Stamp {
-    fn read(meta: &Metadata) -> Self {
+    pub(crate) fn read(meta: &Metadata) -> Self {
         Self {
             folder: meta.is_dir(),
             inode: meta.ino(),
@@ -677,21 +677,40 @@ impl Root {
         })
         .await?
     }
+    pub fn text(&self, path: &str, stamp: Stamp) -> Result<(String, [u8; 32])> {
+        let file = self.file(path)?;
+        if Stamp::read(&file.metadata()?) != stamp {
+            return Err(Error::Changed);
+        }
+        crate::documents::read_text(file, stamp)
+    }
+    fn partial(self: &Arc<Self>) -> Result<(tokio::fs::File, Download)> {
+        self.check()?;
+        let name = format!("partial-{}", hex::encode(random::<16>()?));
+        let f = tokio::fs::File::from_std(create_at(&self.private, &name)?);
+        let tmp = Download {
+            root: self.clone(),
+            name,
+            hash: [0; 32],
+            discard: true,
+        };
+        Ok((f, tmp))
+    }
+    pub async fn stage_text(self: &Arc<Self>, text: &str) -> Result<Download> {
+        let (mut f, mut tmp) = self.partial()?;
+        f.write_all(text.as_bytes()).await?;
+        f.flush().await?;
+        f.sync_all().await?;
+        tmp.hash = blake3::hash(text.as_bytes()).into();
+        Ok(tmp)
+    }
     pub async fn fetch(
         self: &Arc<Self>,
         mut stream: ReadStream,
         mtime: Option<i64>,
         progress: &Cell<u64>,
     ) -> Result<Download> {
-        self.check()?;
-        let name = format!("partial-{}", hex::encode(random::<16>()?));
-        let mut f = tokio::fs::File::from_std(create_at(&self.private, &name)?);
-        let mut tmp = Download {
-            root: self.clone(),
-            name,
-            hash: [0; 32],
-            discard: true,
-        };
+        let (mut f, mut tmp) = self.partial()?;
         let mut digest = blake3::Hasher::new();
         while let Some(part) = stream.next().await {
             let bytes = part?;

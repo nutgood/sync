@@ -82,6 +82,9 @@ pub struct Base {
     pub stamp: Stamp,
     pub version: Option<VersionId>,
     pub hash: Option<[u8; 32]>,
+    /// The causal basis of the text on disk, including offline changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier: Option<fsync_client::document::Frontier>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
