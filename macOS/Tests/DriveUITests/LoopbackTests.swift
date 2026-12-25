@@ -1,0 +1,107 @@
+import AppKit
+import DriveKit
+@testable import DriveUI
+import Foundation
+import SwiftUI
+import XCTest
+
+private struct DisposableAccount: Decodable {
+    let drive, user, password, recovery: String
+}
+
+extension DriveUITests {
+    /// Called by the Rust interop test after seeding an account on a fresh
+    /// loopback instance. Exercise the view model without the user Keychain,
+    /// the user preferences domain, real Finder folders, or browser sessions.
+    func testLoopbackDrive() async throws {
+        guard let path = ProcessInfo.processInfo.environment["DRIVE_MAC_FIXTURE"] else {
+            throw XCTSkip("macOS/test.sh starts the disposable Drive instance.")
+        }
+        _ = NSApplication.shared
+        let executable = try XCTUnwrap(ProcessInfo.processInfo.environment["DRIVE_DESKTOP_BIN"])
+        let url = URL(fileURLWithPath: path)
+        let base = url.deletingLastPathComponent()
+        let account = try JSONDecoder().decode(DisposableAccount.self, from: Data(contentsOf: url))
+        guard account.drive.hasPrefix("http://127.0.0.1:") else { throw DriveError.protocolError }
+        let child = URL(fileURLWithPath: executable)
+        let directory = base.appendingPathComponent("Profile")
+        let folder = base.appendingPathComponent("Drive")
+        let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        let model = DriveModel()
+        defer { model.clearPreview() }
+
+        func waitFor(_ label: String, _ done: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(42)
+            while !done() {
+                if let text = model.error ?? model.offlineError { throw DriveError.message(text) }
+                guard ContinuousClock.now < deadline else {
+                    throw DriveError.message("Timed out during \(label). \(model.status?.headline ?? "No status"). \(model.status?.detail ?? "")")
+                }
+                try await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        func send(_ action: String, _ fields: [String: Any] = [:]) async throws {
+            guard await model.run(action, fields) != nil else {
+                throw DriveError.message(model.error ?? "Command failed during \(action)")
+            }
+        }
+        do {
+            try await model.connect(executable: child, directory: directory, key: key)
+            try await send("inspect", ["drive": account.drive])
+            try await send("password", ["username": account.user, "password": account.password])
+            XCTAssertEqual(model.status?.phase, "device")
+            try await send("recover", ["key": account.recovery])
+            XCTAssertEqual(model.status?.phase, "folder")
+            try await waitFor("directory") { model.library.roots.count == 7 }
+            let archive = try XCTUnwrap(model.library.roots.first { $0.name == "Archive" })
+            let selection = Selection(all: true, exceptions: [archive.id])
+            try await send("configure", ["path": folder.path, "selection": selection])
+            try await waitFor("first sync") {
+                model.status?.state == "synced" && model.library.items.contains { $0.local && $0.name == "Reference.bin" }
+            }
+            let reference = try Data(contentsOf: base.appendingPathComponent("original.bin"))
+            let referenceURL = folder.appendingPathComponent("Reference.bin")
+            XCTAssertTrue(try Data(contentsOf: referenceURL) == reference)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
+            let instruction = try FinderFiles.existing("Design/Instructions.txt", under: folder)
+            XCTAssertEqual(try String(contentsOf: instruction, encoding: .utf8), "Updated on the first device")
+            let star = try XCTUnwrap(model.library.items.first { $0.name == "Field notes.md" })
+            try await send("star", ["node": star.id, "on": true])
+            try await waitFor("star") { model.library.byID[star.id]?.starred == true }
+            // No explicit change signal. This write must be noticed by the
+            // production folder watch, well before the next periodic scan.
+            let finderURL = folder.appendingPathComponent("From Finder.bin")
+            try reference.write(to: finderURL, options: .atomic)
+            try await waitFor("Finder upload") {
+                model.library.items.contains { $0.name == "From Finder.bin" && $0.local } && model.status?.state == "synced"
+            }
+            try await send("pause", ["on": true])
+            try Data("Saved while paused".utf8).write(to: folder.appendingPathComponent("Field notes.md"), options: .atomic)
+            await model.stop()
+            try await model.connect(executable: child, directory: directory, key: key)
+            XCTAssertEqual(model.status?.paused, true)
+            try await send("pause", ["on": false])
+            try await waitFor("resume edit") {
+                model.status?.state == "synced" && model.library.byID[star.id]?.version != star.version &&
+                model.library.byID[star.id]?.local == true
+            }
+            let history = await model.run("history", ["node": star.id])
+            XCTAssertGreaterThanOrEqual(history?.versions?.count ?? 0, 2)
+            try await waitFor("verified activity") {
+                model.activity.contains { $0.kind == "uploaded" && $0.path == "From Finder.bin" }
+            }
+            let copy = base.appendingPathComponent("saved.md")
+            try await send("download", ["node": star.id, "destination": copy.path])
+            XCTAssertEqual(try String(contentsOf: copy, encoding: .utf8), "Saved while paused")
+            try await render(MainWindow().environmentObject(model), name: "synced", width: 1030, height: 650)
+            model.go(.activity)
+            try await render(MainWindow().environmentObject(model), name: "activity", width: 1030, height: 650)
+            try await send("disconnect")
+            XCTAssertTrue(try Data(contentsOf: finderURL) == reference)
+            await model.stop()
+        } catch {
+            await model.stop()
+            throw error
+        }
+    }
+}

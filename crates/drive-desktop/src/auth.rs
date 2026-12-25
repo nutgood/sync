@@ -396,3 +396,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "interop.rs"]
+mod interop;
