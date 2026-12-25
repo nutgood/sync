@@ -104,6 +104,7 @@ Scrape each backend independently. Sending requests through a load balancer mixe
 | How many processes admit API traffic? | `sum(fsync_admitted{job="sync"})` |
 | How many maintenance leaders are there? | `sum(fsync_worker_leader{job="sync"})` |
 | Where is time spent on a signed read, in seconds per completed operation? | `sum by (step) (rate(fsync_api_stage_seconds_total{job="sync"}[5m])) / sum by (step) (rate(fsync_api_stage_operations_total{job="sync"}[5m]))` |
+| How many FoundationDB budget commits does each allowed traffic request need on average? | `sum(rate(fsync_foundationdb_traffic_commits_total{job="sync"}[5m])) / sum(rate(fsync_foundationdb_traffic_grants_total{job="sync"}[5m]))` |
 | How fast is the API handing off download bodies in MB/s? | `sum(rate(fsync_http_sent_bytes_total{job="sync",operation="download"}[5m])) / 1e6` |
 | How much upload traffic is the API consuming in MB/s? | `sum(rate(fsync_http_received_bytes_total{job="sync",operation="upload"}[5m])) / 1e6` |
 | What is p95 response duration in seconds by operation? | `histogram_quantile(0.95, sum by (le, operation) (rate(fsync_http_request_duration_seconds_bucket{job="sync"}[5m])))` |

@@ -107,9 +107,23 @@ pub(super) struct Shared {
     interruptions: AtomicU64,
     micros: AtomicU64,
     pub(super) reclaimed: AtomicU64,
+    traffic_commits: AtomicU64,
+    traffic_grants: AtomicU64,
+    prepaid_grants: AtomicU64,
 }
 
 impl Shared {
+    pub(super) fn record_traffic(&self, granted: usize, prepaid: bool) {
+        if granted != 0 {
+            self.traffic_grants.fetch_add(granted as u64, Relaxed);
+            if prepaid {
+                self.prepaid_grants.fetch_add(granted as u64, Relaxed);
+            } else {
+                self.traffic_commits.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     pub(super) fn record(&self, elapsed: Duration, result: &Result<()>) {
         self.attempts.fetch_add(1, Relaxed);
         self.micros.fetch_add(elapsed.as_micros() as u64, Relaxed);
@@ -168,6 +182,9 @@ impl FoundationStore {
             timeouts: s.interruptions.load(Relaxed),
             write_us: s.micros.load(Relaxed),
             reclaimed_generations: s.reclaimed.load(Relaxed),
+            traffic_commits: s.traffic_commits.load(Relaxed),
+            traffic_grants: s.traffic_grants.load(Relaxed),
+            prepaid_grants: s.prepaid_grants.load(Relaxed),
             ..Default::default()
         }
     }

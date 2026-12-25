@@ -25,14 +25,7 @@ fn option(name: &str, fallback: &str) -> String {
     std::env::var(format!("FSYNC_BENCH_{name}")).unwrap_or_else(|_| fallback.into())
 }
 
-async fn start(backend: &str, count: usize) -> Vec<H> {
-    let mut cfg = Config::default();
-    // Exercise quota accounting, but allow enough headroom for fast
-    // loopback clients. A 429 would invalidate these throughput results.
-    cfg.rate_limit.per_ip_rps = 50_000;
-    cfg.rate_limit.per_ip_burst = 50_000;
-    cfg.rate_limit.per_account_rps = 50_000;
-    cfg.rate_limit.per_account_burst = 50_000;
+async fn start(backend: &str, count: usize, mut cfg: Config) -> Vec<H> {
     let hosted = matches!(backend, "foundationdb" | "foundationdb-cluster");
     assert!(hosted || matches!(backend, "sqlite" | "postgres" | "s3" | "cluster"));
     if hosted {
@@ -112,7 +105,14 @@ async fn signed_api_load() {
     assert!((1024..=4_194_304).contains(&bytes));
     let chunks: usize = option("CHUNKS", "1").parse().unwrap();
     assert!((1..=128).contains(&chunks) && bytes * chunks <= 64 * 1024 * 1024);
-    let nodes = Arc::new(start(&backend, replicas).await);
+    let mut cfg = Config::default();
+    // Exercise quota accounting, but allow enough headroom for fast
+    // loopback clients. A 429 would invalidate these throughput results.
+    cfg.rate_limit.per_ip_rps = 50_000;
+    cfg.rate_limit.per_ip_burst = 50_000;
+    cfg.rate_limit.per_account_rps = 50_000;
+    cfg.rate_limit.per_account_burst = 50_000;
+    let nodes = Arc::new(start(&backend, replicas, cfg).await);
     let database = &nodes[0].srv.server().state().cfg.database;
     let pool = database.enabled().then_some(database.pool_size);
     let partitions = database.partitions;
@@ -284,6 +284,94 @@ async fn signed_api_load() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A fixed burst well inside one default account allowance. Unlike the
+/// saturation test, the readers all share one session and one object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "load test, requires fresh FoundationDB + S3 and FSYNC_BENCH_OUTPUT"]
+async fn signed_account_reads() {
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var_os("FSYNC_BENCH_OUTPUT").expect("supply a fresh JSONL file"))
+        .unwrap();
+    let backend = "foundationdb-cluster";
+    let replicas = 2;
+    let bytes: usize = option("BYTES", "262144").parse().unwrap();
+    let trials: u32 = option("TRIALS", "3").parse().unwrap();
+    assert!((1..=20).contains(&trials) && (1024..=4_194_304).contains(&bytes));
+    let nodes = Arc::new(start(backend, replicas, Config::default()).await);
+    let limits = &nodes[0].srv.server().state().cfg.rate_limit;
+    assert!(limits.enabled);
+    let n = 128;
+    assert!(n <= limits.per_account_burst as usize);
+    let activity = || {
+        let mut counters = [0u64; 4];
+        for h in nodes.iter() {
+            let state = h.srv.server().state();
+            let db = state.meta.cluster_store().unwrap().activity();
+            let steps = state.stages.activity();
+            let budget = steps.iter().find(|x| x.step == "session_budget").unwrap();
+            counters[0] += db.traffic_grants;
+            counters[1] += db.traffic_commits;
+            counters[2] += db.prepaid_grants;
+            counters[3] += budget.elapsed_us;
+        }
+        counters
+    };
+    for trial in 1..=trials {
+        for parallel in [1, 4, 8] {
+            let mut user = User::create(&nodes[0]).await;
+            user.upload(&nodes[0], bytes, 1).await;
+            user.download(&nodes[1]).await;
+            let user = Arc::new(user);
+            // Let setup permits expire and restore the default burst.
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            let before = activity();
+            let mut tasks = tokio::task::JoinSet::new();
+            let start = Instant::now();
+            for lane in 0..parallel {
+                let user = user.clone();
+                let nodes = nodes.clone();
+                tasks.spawn(async move {
+                    let mut times = Vec::new();
+                    for index in 0..n / parallel {
+                        let t = Instant::now();
+                        user.download(&nodes[(index + lane) % nodes.len()]).await;
+                        times.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                    times
+                });
+            }
+            let mut times = Vec::with_capacity(n);
+            while let Some(group) = tasks.join_next().await {
+                times.extend(group.unwrap());
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let after = activity();
+            let [grants, commits, prepaid, wait] = core::array::from_fn(|i| after[i] - before[i]);
+            assert_eq!(times.len(), n);
+            assert_eq!(
+                grants, n as u64,
+                "every verified body needs one traffic grant"
+            );
+            assert!((1..=grants - prepaid).contains(&commits));
+            times.sort_unstable_by(f64::total_cmp);
+            let at = |percent: usize| times[(n * percent).div_ceil(100) - 1];
+            let summary = json!({
+                "backend":backend, "replicas":replicas, "work":"download", "accounts":1, "parallel":parallel,
+                "rate":limits.per_account_rps, "burst":limits.per_account_burst,
+                "trial":trial,"n":n,"seconds":elapsed,"data_bytes_per_op":bytes,
+                "ops_per_sec":n as f64/elapsed,"median_ms":at(50),"p95_ms":at(95),"p99_ms":at(99),
+                "traffic_commits":commits, "prepaid_grants":prepaid,
+                "mean_budget_ms":wait as f64/grants as f64/1000.,
+            });
+            println!("{summary}");
+            writeln!(output, "{summary}").unwrap();
+            output.flush().unwrap();
         }
     }
 }

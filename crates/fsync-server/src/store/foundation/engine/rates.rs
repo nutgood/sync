@@ -171,6 +171,9 @@ impl FoundationStore {
             }
         }
         commit(raw)?;
+        if matches!(budget, Budget::Traffic) {
+            self.shared.record_traffic(accepted, false);
+        }
         Ok((accepted, wait))
     }
 

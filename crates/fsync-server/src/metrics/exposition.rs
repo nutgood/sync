@@ -261,6 +261,24 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
         );
         metric!(
             counter,
+            foundationdb_traffic_commits_total,
+            db.traffic_commits,
+            "Confirmed writes debiting a shared traffic budget."
+        );
+        metric!(
+            counter,
+            foundationdb_traffic_grants_total,
+            db.traffic_grants,
+            "Requests allowed by shared traffic budgets."
+        );
+        metric!(
+            counter,
+            foundationdb_prepaid_grants_total,
+            db.prepaid_grants,
+            "Shared traffic grants covered by earlier debits."
+        );
+        metric!(
+            counter,
             foundationdb_reclaimed_generations_total,
             db.reclaimed_generations,
             "Unpublished metadata generations reclaimed by maintenance."
