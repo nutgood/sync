@@ -82,7 +82,11 @@ package final class DriveModel: ObservableObject {
     private(set) var worker: Worker?
     private var profile: Profile?
     private var watcher: FolderWatch?
-    private var locationWatches: [String: FolderWatch] = [:]
+    private var locationWatches: [String: (URL, FolderWatch)] = [:]
+    private var watchRetry: Task<Void, Never>?
+    var watchLocation: (URL, String?, @escaping () -> Void) throws -> FolderWatch = {
+        try FolderWatch(root: $0, file: $1, changed: $2)
+    }
     @Published private(set) var watchIssues: [String: String] = [:]
     private var watched: URL?
     private var workspaceEvents: AnyCancellable?
@@ -140,6 +144,7 @@ package final class DriveModel: ObservableObject {
             guard let self, !self.closing, self.status?.phase != "disconnected" else { return }
             self.watcher = nil
             self.domain?.stop()
+            self.stopRetryingWatches()
             self.locationWatches = [:]
             self.watchIssues = [:]
             self.watched = nil
@@ -171,20 +176,7 @@ package final class DriveModel: ObservableObject {
                 if next.phase == "removed" || next.phase == "login" { activity = [] }
             }
             let root = next.ready ? next.root : nil
-            let links = worker != nil && next.ready && !next.paused ? (next.locations ?? []).filter { !$0.paused } : []
-            let live = Set(links.map(\.id))
-            locationWatches = locationWatches.filter { live.contains($0.key) }
-            if !watchIssues.keys.allSatisfy(live.contains) {
-                watchIssues = watchIssues.filter { live.contains($0.key) }
-            }
-            for link in links where locationWatches[link.id] == nil && watchIssues[link.id] == nil {
-                let directory = URL(fileURLWithPath: link.binding.path, isDirectory: true)
-                do {
-                    locationWatches[link.id] = try FolderWatch(root: directory, file: link.binding.only) { [weak self] in
-                        self?.notifyChange()
-                    }
-                } catch { watchIssues[link.id] = error.localizedDescription }
-            }
+            updateWatches(next)
             if root != watched {
                 watcher = nil
                 watched = root
@@ -209,6 +201,41 @@ package final class DriveModel: ObservableObject {
             if let selected, value.byID[selected] == nil { self.selected = nil }
         case .activity(let list): activity = list
         }
+    }
+
+    private func updateWatches(_ status: Status) {
+        let links = worker != nil && status.ready && !status.paused ? (status.locations ?? []).filter { !$0.paused } : []
+        let paths = Dictionary(links.map { ($0.id, $0.url) }, uniquingKeysWith: { _, b in b })
+        locationWatches = locationWatches.filter { paths[$0.key] == $0.value.0 }
+        var errors = watchIssues.filter { paths[$0.key] != nil }
+        for link in links where locationWatches[link.id] == nil && errors[link.id] == nil {
+            let directory = URL(fileURLWithPath: link.binding.path, isDirectory: true)
+            do {
+                let watch = try watchLocation(directory, link.binding.only) { [weak self] in self?.notifyChange() }
+                locationWatches[link.id] = (link.url, watch)
+            } catch { errors[link.id] = error.localizedDescription }
+        }
+        if watchIssues != errors { watchIssues = errors }
+        if errors.isEmpty { stopRetryingWatches() }
+        else if watchRetry == nil {
+            watchRetry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                self?.retryWatches()
+            }
+        }
+    }
+
+    func retryWatches() {
+        stopRetryingWatches()
+        guard !closing, let status, worker != nil else { return }
+        watchIssues = [:]
+        updateWatches(status)
+        notifyChange()
+    }
+
+    private func stopRetryingWatches() {
+        watchRetry?.cancel()
+        watchRetry = nil
     }
 
     private func notifyChange() {
@@ -496,6 +523,7 @@ package final class DriveModel: ObservableObject {
         closing = true
         domain?.stop()
         domain = nil
+        stopRetryingWatches()
         cancelLogin()
         watcher = nil
         locationWatches = [:]

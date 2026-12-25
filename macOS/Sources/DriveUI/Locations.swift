@@ -119,6 +119,9 @@ private struct LocationRow: View {
             Menu {
                 Button("Show in Finder") { reveal() }
                 Button("Show Recovered Files") { reveal(true) }
+                if model.watchIssues[location.id] != nil {
+                    Button("Retry notifications") { model.retryWatches() }
+                }
                 Divider()
                 Button(location.paused ? "Resume syncing" : "Pause syncing") {
                     model.send("pauseLocation", ["node": location.id, "on": !location.paused])

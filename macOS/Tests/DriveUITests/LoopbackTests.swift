@@ -222,6 +222,8 @@ extension DriveUITests {
             try Data("Sibling".utf8).write(to: originals.appendingPathComponent("Private.txt"))
             let check = await model.run("previewLocation", ["path": single.path])
             XCTAssertEqual(check?.selection?.files, 1)
+            let regularWatch = model.watchLocation
+            model.watchLocation = { _, _, _ in throw DriveError.message("Temporary notification error") }
             let linked = await model.run("addLocation", ["name": "Outline.txt", "token": try XCTUnwrap(check?.token)])
             let linkedID = try XCTUnwrap(linked?.node)
             try await waitFor("in-place upload") {
@@ -229,6 +231,12 @@ extension DriveUITests {
             }
             let linkedItem = try XCTUnwrap(model.library.byID[linkedID])
             XCTAssertTrue(linkedItem.inPlace)
+            XCTAssertEqual(model.watchIssues[linkedID], "Temporary notification error")
+            model.watchLocation = regularWatch
+            model.retryWatches()
+            XCTAssertTrue(model.watchIssues.isEmpty)
+            try await Task.sleep(for: .seconds(1.4))
+            try await waitFor("watch restarted") { model.status?.state == "synced" }
             XCTAssertEqual(try model.localURL(linkedItem).path, single.path)
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Outline.txt").path))
             try Data("Final draft".utf8).write(to: single, options: .atomic)
@@ -266,7 +274,9 @@ extension DriveUITests {
             try await waitFor("stop folder") { model.status?.locations?.isEmpty == true && model.status?.state == "synced" }
             try await exerciseFinderBridge(try XCTUnwrap(model.worker), root: base, onlineOnly: linkedID)
             try await waitFor("Finder write from extension") {
-                model.library.byID[linkedID]?.size == 24 && model.status?.state == "synced"
+                model.library.byID[linkedID]?.size == 24 &&
+                    model.library.items.contains { $0.name.hasPrefix("New title (Mac conflict ") } &&
+                    model.status?.state == "synced"
             }
             XCTAssertEqual(try String(contentsOf: single, encoding: .utf8), "Final draft")
             try await send("pause", ["on": true])
