@@ -260,6 +260,14 @@ pub(crate) fn check_root(m: &Manifest) -> Result<(), ManifestError> {
 /// unless the content is `Subs`): steps 2-6, including "every sub except the last has
 /// exactly 40,000 refs" and `Σ len = sub.size`.
 pub fn validate(m: &Manifest, subs: &[SubManifest]) -> Result<(), ManifestError> {
+    validate_width(m, subs, MAX_REFS)
+}
+
+pub(crate) fn validate_width(
+    m: &Manifest,
+    subs: &[SubManifest],
+    limit: usize,
+) -> Result<(), ManifestError> {
     check_root(m)?;
     match &m.content {
         Content::Subs(srefs) => {
@@ -268,7 +276,7 @@ pub fn validate(m: &Manifest, subs: &[SubManifest]) -> Result<(), ManifestError>
             }
             for (k, (sr, sm)) in srefs.iter().zip(subs).enumerate() {
                 check_refs(&sm.refs)?;
-                if k + 1 < srefs.len() && sm.refs.len() != MAX_REFS {
+                if sm.refs.len() > limit || (k + 1 < srefs.len() && sm.refs.len() != limit) {
                     return Err(ManifestError::SubStructure);
                 }
                 if sum_lens(&sm.refs) != sr.size {

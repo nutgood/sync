@@ -31,6 +31,21 @@ pub struct ReadSpan {
 /// the object's chunk refs in order (concatenated across sub-manifests). The range is
 /// clipped to the object; an empty result means nothing to read.
 pub fn plan_range(refs: &[ChunkRef], range: Range<u64>) -> Vec<ReadSpan> {
+    plan_with(refs, range, |len, x, y| {
+        let (f, l) = segments_for(len, x as u32, y as u32)?;
+        Some((
+            f,
+            l,
+            (u64::from(f) * SEGMENT).saturating_sub(FRAME_LEN_PREFIX),
+        ))
+    })
+}
+
+pub(crate) fn plan_with(
+    refs: &[ChunkRef],
+    range: Range<u64>,
+    segments: impl Fn(u32, u64, u64) -> Option<(u32, u32, u64)>,
+) -> Vec<ReadSpan> {
     let mut out = Vec::new();
     if range.start >= range.end {
         return out;
@@ -49,8 +64,7 @@ pub fn plan_range(refs: &[ChunkRef], range: Range<u64>) -> Vec<ReadSpan> {
         let x = range.start.max(off) - off;
         let y = range.end.min(end) - off;
         // x < y <= len <= MAX_CHUNK, so these fit in u32.
-        if let Some((f, l)) = segments_for(r.len, x as u32, y as u32) {
-            let data_start = (u64::from(f) * SEGMENT).saturating_sub(FRAME_LEN_PREFIX);
+        if let Some((f, l, data_start)) = segments(r.len, x, y) {
             out.push(ReadSpan {
                 chunk: k,
                 id: r.id,

@@ -15,7 +15,7 @@ use crate::error::{ChunkError, ManifestError};
 use crate::keys::SpaceChunking;
 use crate::manifest::{Content, Manifest, SubManifest, SubRef};
 
-use crate::plaintext::Plaintext;
+use crate::plaintext::{Plaintext, SegmentIndex};
 
 enum Storage {
     E2ee(FileKey),
@@ -55,6 +55,7 @@ pub struct FinishedObject {
 pub struct ObjectWriter {
     space: Arc<SpaceChunking>,
     storage: Storage,
+    segments: SegmentIndex,
     cut: Option<CutState>,
     /// Bytes of the current, unterminated chunk.
     buf: Vec<u8>,
@@ -96,6 +97,7 @@ impl ObjectWriter {
         ObjectWriter {
             space,
             storage,
+            segments: SegmentIndex::default(),
             cut: Some(CutState::new()),
             buf: Vec::new(),
             pending: Vec::new(),
@@ -153,10 +155,14 @@ impl ObjectWriter {
         Ok(WriteProgress { consumed, sealed })
     }
 
-    fn pack_buffer(&self) -> Result<(ChunkRef, SealedChunk), ChunkError> {
+    fn pack_buffer(&mut self) -> Result<(ChunkRef, SealedChunk), ChunkError> {
         match self.storage {
             Storage::E2ee(_) => seal_data_chunk(&self.space, &self.buf),
-            Storage::Plaintext(scope) => scope.data(&self.buf),
+            Storage::Plaintext(scope) => {
+                let (reference, chunk) = scope.data(&self.buf)?;
+                self.segments.add(&reference, &chunk)?;
+                Ok((reference, chunk))
+            }
         }
     }
 
@@ -237,12 +243,16 @@ impl ObjectWriter {
         Ok(out)
     }
 
-    /// C-16.1: when pending refs reach 40,001, refs `[0, 40000)` become the next
-    /// sub-manifest.
+    /// C-16.1: emit a continuation after the profile's maximum number
+    /// of references. Plaintext references also carry segment digests.
     fn add_ref(&mut self, r: ChunkRef) -> Result<Option<SealedChunk>, ChunkError> {
         self.pending.push(r);
-        if self.pending.len() > MAX_REFS {
-            let rest = self.pending.split_off(MAX_REFS);
+        let limit = match self.storage {
+            Storage::E2ee(_) => MAX_REFS,
+            Storage::Plaintext(_) => crate::plaintext::REFS,
+        };
+        if self.pending.len() > limit {
+            let rest = self.pending.split_off(limit);
             let full = core::mem::replace(&mut self.pending, rest);
             return self.seal_sub(full).map(Some);
         }
@@ -258,7 +268,11 @@ impl ObjectWriter {
         let sm = SubManifest { refs };
         let (sr, sc) = match &self.storage {
             Storage::E2ee(fk) => sm.seal(fk)?,
-            Storage::Plaintext(scope) => scope.sub(&sm)?,
+            Storage::Plaintext(scope) => {
+                let pair = scope.sub(&sm, &self.segments)?;
+                self.segments.retain(&self.pending);
+                pair
+            }
         };
         self.edges.push(sr.id)?;
         for r in &sm.refs {
@@ -316,7 +330,7 @@ impl ObjectWriter {
         };
         let root = match &self.storage {
             Storage::E2ee(fk) => manifest.seal_root(fk)?,
-            Storage::Plaintext(scope) => scope.manifest(&manifest)?,
+            Storage::Plaintext(scope) => scope.manifest(&manifest, &self.segments)?,
         };
         let manifest_id = ManifestId(root.id.0);
         sealed.push(root);

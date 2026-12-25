@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use fsync_chunk::consts::{FRAME_LEN_PREFIX, SEGMENT};
-use fsync_chunk::plaintext::Plaintext;
+use fsync_chunk::plaintext::{self, Plaintext, SegmentIndex};
 use fsync_chunk::{
     ChunkRef, Content, Manifest, ReadSpan, SubManifest, edge_list, edges_hash, open_data_chunk,
     open_data_segments, plan_range,
@@ -130,9 +130,20 @@ async fn containers(
 /// An opened object: its root manifest and every data chunk ref in order.
 pub(crate) struct Opened {
     plaintext: Option<Plaintext>,
+    segments: SegmentIndex,
     pub manifest_id: ManifestId,
     pub manifest: Manifest,
     pub refs: Vec<ChunkRef>,
+}
+
+impl Opened {
+    fn spans(&self, range: std::ops::Range<u64>) -> VecDeque<ReadSpan> {
+        match self.plaintext {
+            Some(_) => plaintext::plan_range(&self.refs, range),
+            None => plan_range(&self.refs, range),
+        }
+        .into()
+    }
 }
 
 /// C-10.4 steps 2–3: root manifest (`Manifest::open_root` checks ID and tags), sub-manifests
@@ -170,8 +181,9 @@ async fn open_with(
                 .map_err(|e| Error::Protocol(format!("plaintext manifest: {e}")))?,
         ),
     };
+    let mut segments = SegmentIndex::default();
     let manifest = match plaintext {
-        Some(scope) => scope.read_manifest(m.manifest_id, &container),
+        Some(scope) => scope.read_manifest_indexed(m.manifest_id, &container, &mut segments),
         None => Manifest::open_root(&m.fk, &m.manifest_id, &container),
     }
     .map_err(|e| Error::Protocol(format!("root manifest: {e}")))?;
@@ -179,9 +191,9 @@ async fn open_with(
         if m.size != manifest.size {
             return Err(Error::FaultyWriter("file and manifest sizes differ".into()));
         }
-        // Even the first sub-manifest would describe 40,000 references,
-        // more than the maximum retained in one local pin record.
-        if matches!(manifest.content, Content::Subs(_)) {
+        // Encrypted continuations begin at 40,000 references, beyond
+        // the pin budget. Clear files may have smaller continuations.
+        if plaintext.is_none() && matches!(manifest.content, Content::Subs(_)) {
             return Err(crate::pins::too_many());
         }
         sink.keep(inner, root_id, &container).await?;
@@ -195,23 +207,21 @@ async fn open_with(
         Content::Subs(srefs) => {
             let ids: Vec<ChunkId> = srefs.iter().map(|r| r.id).collect();
             let mut all = Vec::new();
-            for group in ids.chunks(256) {
+            for (batch, group) in ids.chunks(256).enumerate() {
                 let (got, fetched) =
                     containers(inner, s, base.clone(), &m.manifest_id, group).await?;
-                for id in group {
-                    let sr = srefs
-                        .iter()
-                        .find(|r| r.id == *id)
-                        .ok_or_else(|| Error::Protocol("sub-manifest ref".into()))?;
+                for (id, sr) in group.iter().zip(&srefs[batch * 256..]) {
                     let c = got
                         .get(id)
                         .ok_or_else(|| Error::Protocol("sub-manifest missing".into()))?;
                     let sm = match plaintext {
-                        Some(scope) => scope.read_sub(sr, c),
+                        Some(scope) => scope.read_sub_indexed(sr, c, &mut segments),
                         None => SubManifest::open(sr, c),
                     }
                     .map_err(|e| Error::Protocol(format!("sub-manifest: {e}")))?;
-                    if fetched.contains(id) {
+                    if let Some(sink) = pin {
+                        sink.keep(inner, *id, c).await?;
+                    } else if fetched.contains(id) {
                         crate::objects::cache::put_verified_read(inner, &id.0, c).await?;
                     }
                     all.extend(sm.refs.iter().cloned());
@@ -221,6 +231,11 @@ async fn open_with(
             all
         }
     };
+    match plaintext {
+        Some(scope) => scope.validate(&manifest, &subs),
+        None => fsync_chunk::validate(&manifest, &subs),
+    }
+    .map_err(|e| Error::Protocol(format!("manifest: {e}")))?;
     let key = (*s, m.version_id);
     if !inner.edges_checked.borrow().contains(&key) {
         let el =
@@ -239,6 +254,7 @@ async fn open_with(
     }
     Ok(Opened {
         plaintext,
+        segments,
         manifest_id: m.manifest_id,
         manifest,
         refs,
@@ -396,7 +412,7 @@ impl crate::ReadStream {
 
 impl Reader {
     pub(crate) fn new(s: SpaceId, base: Option<String>, opened: Opened, range: (u64, u64)) -> Self {
-        let spans = plan_range(&opened.refs, range.0..range.1).into();
+        let spans = opened.spans(range.0..range.1);
         Reader {
             source: Rc::new(Source {
                 pace: Cell::default(),
@@ -527,7 +543,7 @@ impl Reader {
         // manifest, and re-probe from the first undelivered byte.
         self.pending = FuturesOrdered::new();
         self.prepared.clear();
-        self.spans = plan_range(&self.source.opened.refs, range).into();
+        self.spans = self.source.opened.spans(range);
         // The link may still be draining discarded requests.
         // Use the minimum window until a fresh sample arrives.
         self.source.pace.set(ReadPace::REPROBE);
@@ -625,11 +641,6 @@ impl Source {
     /// Whole chunks when the read needs more than half of the chunk, else its
     /// first through last segments (C-10.4, C-20.3 E-10).
     fn whole(&self, sp: &ReadSpan) -> bool {
-        // Plaintext ranges need the full hash-bound chunk. Never trust a
-        // segment returned by storage without its enclosing signed reference.
-        if self.opened.plaintext.is_some() {
-            return true;
-        }
         let len = u64::from(self.opened.refs[sp.chunk].len);
         u64::from(sp.take) * 2 > len
     }
@@ -776,8 +787,10 @@ impl Source {
         let mut verified = Vec::new();
         for sp in &group {
             let r = &self.opened.refs[sp.chunk];
-            let data_start =
-                (u64::from(sp.first_segment) * SEGMENT).saturating_sub(FRAME_LEN_PREFIX);
+            let data_start = match self.opened.plaintext {
+                Some(_) => plaintext::data_start(sp.first_segment),
+                None => (u64::from(sp.first_segment) * SEGMENT).saturating_sub(FRAME_LEN_PREFIX),
+            };
             let x = (data_start + u64::from(sp.skip)) as usize;
             let y = x + sp.take as usize;
             if let Some(b) = have.get(&sp.id) {
@@ -796,9 +809,16 @@ impl Source {
                         let b = fetched
                             .remove(&sp.id)
                             .ok_or_else(|| Error::Protocol("segment range missing".into()))?;
-                        let (_, data) =
-                            open_data_segments(r, sp.first_segment, sp.last_segment, &b)
-                                .map_err(|e| Error::Protocol(format!("data segments: {e}")))?;
+                        let data = match self.opened.plaintext {
+                            Some(scope) => self
+                                .opened
+                                .segments
+                                .read(scope, r, sp, &b)
+                                .map(<[u8]>::to_vec),
+                            None => open_data_segments(r, sp.first_segment, sp.last_segment, &b)
+                                .map(|(_, data)| data),
+                        }
+                        .map_err(|e| Error::Protocol(format!("data segments: {e}")))?;
                         v.insert(data)
                     }
                 };
@@ -1059,6 +1079,7 @@ mod tests {
         let size = (refs.len() as u64) << 20;
         let opened = Opened {
             plaintext: None,
+            segments: SegmentIndex::default(),
             manifest_id: ManifestId([1; 32]),
             manifest: Manifest {
                 size,
