@@ -1,6 +1,7 @@
 import { recoveryFile } from "../src/recovery";
 import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -16,7 +17,7 @@ const profile = process.env.FSYNC_TEST_PROFILE ?? "e2ee";
 if (profile !== "e2ee" && profile !== "plaintext") throw new Error("Unknown FSYNC_TEST_PROFILE");
 export const readableHome = profile === "plaintext";
 const configured = new WeakSet<Page>();
-async function acknowledgeStorage(page: Page) {
+export async function acknowledgeStorage(page: Page) {
   if (!readableHome || configured.has(page)) return;
   configured.add(page);
   const open = page.getByRole("button", {name:"Open server-readable drive", exact:true});
@@ -86,10 +87,17 @@ export class Instance {
       encoding: "utf-8", env: this.env(),
     }).trim();
   }
-  async stop() {
+  async verifyNativeRestore(space: string) {
+    if (this.server || !this.environment.FSYNC_STORAGE_FILE) throw Error("Stop the test server first");
+    const {stdout} = await promisify(execFile)(bin, ["--data", this.data, "verify-native-restore", "--space", space], {
+      encoding: "utf-8", env: this.env(), timeout: 60_000,
+    });
+    return JSON.parse(stdout);
+  }
+  async stop(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
     if (this.server && this.server.exitCode === null && this.server.signalCode === null) {
       const exit = once(this.server, "exit");
-      this.server.kill("SIGTERM");
+      this.server.kill(signal);
       const timer = setTimeout(() => this.server?.kill("SIGKILL"), 5000);
       await exit;
       clearTimeout(timer);

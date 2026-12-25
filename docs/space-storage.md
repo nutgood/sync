@@ -449,6 +449,29 @@ that the old client refuses to read or write an unsupported space even
 when it holds the same membership key. It requires that commit in local
 history. Test credentials and storage are temporary.
 
+### Publication crash and paired restore
+
+With the combined web build, Chromium, Playwright, Docker and boto3, run
+`python3 scripts/test-space-recovery.py --bin target/release/drive`.
+The script starts two API processes, a temporary PostgreSQL 19 instance
+and a RustFS bucket on loopback. It pauses one response after the bucket
+accepts a file and stops the publisher before it can record the receipt.
+The other process must reconcile that file exactly once and accept an
+independent external write.
+
+The drill stops both servers, dumps the database, copies the bucket and
+restores the pair into a fresh database and the emptied bucket. It checks
+both native spaces with the offline verifier and starts with empty writer
+caches. A new external write must reach the original browser. A second,
+newly approved browser must download matching bytes from the readable
+home and the encrypted vault.
+
+In a local run the replacement became leader in 1.9 seconds. The external
+write arrived after 124 seconds, including the interrupted publication's
+two-minute lease. The small fixture contained 14 objects. These numbers
+measure the test scenario only. Plan a recovery drill with your own data
+volume and service deadlines.
+
 ### Desktop and external writer demo
 
 With the same prerequisites, run `python3 scripts/demo-space-storage.py`

@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Locator, Page } from "@playwright/test";
-import { credentials, expect } from "./fixtures";
+import { acknowledgeStorage, credentials, expect } from "./fixtures";
 
 export const button = (page: Page,name: string) => page.getByRole("button",{name,exact:true});
 export const dialog = (page: Page) => page.getByRole("dialog");
@@ -79,6 +79,7 @@ export async function pair(owner: Page, next: Page, host: string, user = "robin"
 }
 
 export async function approvePair(owner: Page, next: Page) {
+  await acknowledgeStorage(next);
   await button(next,"Pair with another device").click();
   await expect(heading(next,"Approve this browser")).toBeVisible();
   const shown = next.locator(".pair-values strong");

@@ -59,7 +59,7 @@ export class Replicas {
     req.pipe(upstream);
   });
 
-  async start() {
+  async start(storageFile?: string) {
     if (!clusterBackend || (postgres && foundation)) throw new Error("Provide exactly one disposable cluster database");
     const config: NodeJS.ProcessEnv = {
       FSYNC_CLUSTER: "true",
@@ -67,6 +67,7 @@ export class Replicas {
       FSYNC_ADMIN_OIDC_USE_DRIVE: "true",
       FSYNC_ADMIN_OIDC_GROUPS: '["operators"]',
     };
+    if (storageFile) config.FSYNC_STORAGE_FILE = storageFile;
     if (foundation) config.FSYNC_FDB_PREFIX = randomBytes(8).toString("hex");
     else config.FSYNC_DATABASE_URL_FILE = postgres;
     for (const [key, value] of Object.entries(process.env)) {
@@ -115,9 +116,9 @@ export class Replicas {
     this.available.add(i);
   }
 
-  async stop(i: number) {
+  async stop(i: number, signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
     this.available.delete(i);
-    await this.nodes[i].stop();
+    await this.nodes[i].stop(signal);
   }
 
   async cleanup() {
