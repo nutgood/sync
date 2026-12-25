@@ -231,13 +231,17 @@ struct NativeFilesDetails: View {
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: 11) {
-                    LabeledContent("Publication") {
+                    detailRow("Publication") {
                         Label(status.label, systemImage: status.icon).foregroundStyle(status.tint).fontWeight(.medium)
                     }
                     Divider()
-                    LabeledContent("Stored in Drive", value: "Revision \(status.head)")
-                    LabeledContent("Published externally", value: status.published.map { "Revision \($0)" } ?? "Waiting")
-                    LabeledContent("Last checked", value: status.checked?.formatted(date: .abbreviated, time: .standard) ?? "No check yet")
+                    detailRow("Stored in Drive") { Text("Revision \(status.head)") }
+                    detailRow("Published externally") {
+                        Text(status.published.map { "Revision \($0)" } ?? "Waiting")
+                    }
+                    detailRow("Last checked") {
+                        Text(status.checked?.formatted(date: .abbreviated, time: .standard) ?? "No check yet")
+                    }
                 }
                 .monospacedDigit().padding(15)
                 .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
@@ -260,6 +264,15 @@ struct NativeFilesDetails: View {
             }
         }
         .padding(24).frame(width: 478)
+    }
+
+    private func detailRow<Value: View>(_ title: String, @ViewBuilder value: () -> Value) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            value().multilineTextAlignment(.trailing)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func metric(_ title: String, _ value: String) -> some View {
