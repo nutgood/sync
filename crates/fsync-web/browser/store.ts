@@ -115,16 +115,22 @@ export function storage(domain: string, syncOrigin: string,
     return db;
   }
 
-  async function exclusive(name: string) {
+  async function exclusive(name: string, restoring: boolean) {
     if (!navigator.locks) throw new Error("This device needs Web Locks to open local storage safely.");
-    // Only the sync worker owns this lock, including while other workers assist.
-    await new Promise<void>((resolve, reject) => {
-      navigator.locks.request(name, { ifAvailable: true }, lock => {
-        if (!lock) throw new Error(busy);
-        resolve();
-        return new Promise<void>(() => {});
-      }).catch(reject);
-    });
+    // A reload can reach storage before the outgoing worker has released
+    // its lock. Queue only a claimed handoff. A new login still fails fast.
+    const wait = restoring ? new AbortController() : undefined;
+    const timer = wait && setTimeout(() => wait.abort(new Error(busy)), 3000);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        navigator.locks.request(name, wait ? { signal: wait.signal } : { ifAvailable: true }, lock => {
+          if (!lock) throw new Error(busy);
+          resolve();
+          // The worker remains the sole writer for its entire lifetime.
+          return new Promise<void>(() => {});
+        }).catch(reject);
+      });
+    } finally { clearTimeout(timer); }
   }
 
   async function databaseName(instance:string,user:string) {
@@ -200,7 +206,7 @@ export function storage(domain: string, syncOrigin: string,
 
     static async open(source:CryptoKey|Bytes|ProviderUnlock|(()=>Promise<Bytes>), instance:string, user:string,
       onUnlock:(raw:Bytes)=>Promise<void>) {
-      await exclusive(await databaseName(instance,user));
+      await exclusive(await databaseName(instance,user), source instanceof Uint8Array);
       return Replica.openLocked(typeof source==="function"?await source():source,instance,user,onUnlock);
     }
 

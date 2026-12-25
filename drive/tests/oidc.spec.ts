@@ -350,6 +350,51 @@ test("public OIDC clients can require provider login, cancel and recover from st
   }finally{await close();}
 });
 
+test("a reload waits briefly for the previous writer without starting a second one",async({page,context})=>{
+  const {drive,provider,close}=await start({only:true,open:true});
+  try {
+    // Use a dedicated worker so reload always transfers the writer lock.
+    await inspectWorker(page);
+    await enroll(page,drive.origin);
+    const menu=button(page,"Account menu for "+provider.email);
+    await expect(menu).toBeVisible();
+    for(const release of [true,false]) {
+      // Queue behind the current writer and hold the lock across navigation.
+      // A blank page stands in for a worker that's still shutting down.
+      const previous=await context.newPage();
+      try {
+        await previous.route(drive.origin+"/hold",route=>route.fulfill({contentType:"text/html",body:"<!doctype html>"}));
+        await previous.goto(drive.origin+"/hold");
+        await previous.evaluate(async()=>{
+          const {held}=await navigator.locks.query();
+          const name=held?.find(lock=>lock.name?.startsWith("drive-v1-"))?.name;
+          if(!name) throw new Error("Missing writer lock");
+          void navigator.locks.request(name,()=>{
+            document.title="Holding";
+            return new Promise<void>(()=>{});
+          });
+        });
+        const queued=()=>previous.evaluate(async()=>{
+          const {pending}=await navigator.locks.query();
+          return pending?.some(lock=>lock.name?.startsWith("drive-v1-"));
+        });
+        await expect.poll(queued).toBe(true);
+        await page.reload();
+        await expect(previous).toHaveTitle("Holding");
+        if(release) {
+          await expect.poll(queued,{intervals:[25,50,100]}).toBe(true);
+        } else {
+          await expect(page.getByText(/Sign in to reopen/)).toBeVisible();
+          expect(await queued()).toBe(false);
+        }
+      } finally {await previous.close();}
+      if(release) await expect(menu).toBeVisible();
+      else await expect(menu).toHaveCount(0);
+      expect(provider.exchanges).toBe(1);
+    }
+  } finally {await close();}
+});
+
 test("a signed-in device can renew with its provider without losing an open edit",async({page,context})=>{
   const {drive,provider,close}=await start({open:true});
   try {
