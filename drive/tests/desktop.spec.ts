@@ -32,7 +32,11 @@ type Status = {
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
 type Item = { id: string; path: string; parent: string; local: boolean; starred: boolean; top: string };
-type Reply = { url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean; items?: { id: string; name: string }[] };
+type Reply = {
+  url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
+  items?: { id: string; name: string }[]; snapshot?: string;
+  deletion?: { count: number; shortcuts: number; confirmation: string };
+};
 const all = { all: true, exceptions: [] };
 
 class Desktop {
@@ -289,9 +293,14 @@ test("organize online-only files, reject stale operations and restore from Drive
     await expect(readFile(join(path, "Recordings/Final.txt"))).rejects.toThrow(/ENOENT/);
     await mac.send("moveToTrash", { node: item.id, revision: mac.revision });
     await expect.poll(() => mac.status?.state === "synced" && !mac.items.some(i => i.id === item.id)).toBe(true);
-    expect((await mac.send("trash")).items?.some(i => i.id === item.id && i.name === "Final.txt")).toBe(true);
-    await mac.send("restore", { node: item.id });
+    const firstTrash = await mac.send("trash");
+    expect(firstTrash.items?.some(i => i.id === item.id && i.name === "Final.txt")).toBe(true);
+    const first = await mac.send("previewTrash", { node: item.id, snapshot: firstTrash.snapshot });
+    expect(first.deletion?.count).toBe(1);
+    await mac.send("restore", { node: item.id, name: "Final.txt" });
     expect((await settled("Recordings/Final.txt")).id).toBe(item.id);
+    await expect(mac.send("discardTrash", { confirmation: first.deletion!.confirmation })).rejects.toThrow();
+    await expect(mac.send("previewTrash", { snapshot: firstTrash.snapshot })).rejects.toThrow(/changed/);
     const source = join(host.data, "Outtakes.bin");
     const payload = randomBytes(9 * 1024 * 1024 + 5);
     await writeFile(source, payload);
@@ -315,6 +324,20 @@ test("organize online-only files, reject stale operations and restore from Drive
     await mac.send("select", { selection: { all: false, exceptions: [folder.id] } });
     await expect.poll(() => readFile(join(path, "Recordings/Final.txt"), "utf8").catch(() => mac.status?.detail)).toBe("first take");
     await expect.poll(() => readFile(join(path, "Recordings/Outtakes.bin")).then(b => b.equals(payload), () => false)).toBe(true);
+    await expect.poll(() => mac.status?.state).toBe("synced");
+    await mac.send("moveToTrash", { node: folder.id, revision: mac.revision });
+    await expect.poll(() => mac.status?.state === "synced" && !mac.items.some(i => i.id === folder.id)).toBe(true);
+    const { snapshot } = await mac.send("trash");
+    const preview = await mac.send("previewTrash", { snapshot });
+    expect(preview.deletion).toMatchObject({ count: 3, shortcuts: 0 });
+    await expect(mac.send("discardTrash", { confirmation: "wrong" })).rejects.toThrow(/Review/);
+    expect((await mac.send("trash")).items?.map(i => i.id)).toEqual([folder.id]);
+    const confirmed = await mac.send("previewTrash", { snapshot });
+    const confirmation = confirmed.deletion!.confirmation;
+    await mac.send("discardTrash", { confirmation });
+    await expect(mac.send("discardTrash", { confirmation })).rejects.toThrow(/Review/);
+    expect((await mac.send("trash")).items).toEqual([]);
+    await expect(mac.send("restore", { node: folder.id })).rejects.toThrow();
   } finally {
     await mac.stop();
     await host.cleanup();

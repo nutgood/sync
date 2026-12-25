@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 mod actions;
 mod status;
 mod transfers;
+mod trash;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
@@ -117,8 +118,16 @@ enum Command {
         heads: Vec<fsync_client::VersionId>,
     },
     Trash,
+    PreviewTrash {
+        node: Option<NodeId>,
+        snapshot: String,
+    },
+    DiscardTrash {
+        confirmation: String,
+    },
     Restore {
         node: NodeId,
+        name: Option<String>,
     },
     Disconnect,
 }
@@ -188,6 +197,7 @@ struct Worker {
     items: Vec<Item>,
     revision: u64,
     listing: Option<fsync_client::Directory>,
+    trash_plan: Option<(fsync_client::TrashPlan, Instant)>,
     review: Option<Review>,
     issues: Vec<Issue>,
     waiting: bool,
@@ -227,6 +237,7 @@ impl Worker {
             items: vec![],
             revision: 0,
             listing: None,
+            trash_plan: None,
             review: None,
             issues: vec![],
             waiting: false,

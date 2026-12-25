@@ -27,7 +27,7 @@ For a separate web build machine, run `./macOS/build-demo.sh --web-only`, transf
 
 ## Files and storage
 
-- **My Drive** lists folders and files regardless of the offline selection. Search by name, sort the columns, star items, rename or move them, and restore from Drive Trash. Permanent removal uses Drive on the web.
+- **My Drive** lists folders and files regardless of the offline selection. Search by name, sort the columns, star items, rename or move them, and restore from Drive Trash.
 - **On This Mac** shows the top-level items kept in Finder. Selecting a folder includes all descendants that can be mirrored. The selection follows item IDs across renames. The checkbox for new items controls what happens when another device creates a top-level item.
 - **Online only** keeps files in the app’s browser. Double-click a file or press Space for Quick Look, or use **Download a copy** to keep an independent copy. A preview downloads the file to a private temporary directory and removes the copy when closed normally. Adding files inside an online-only folder streams the selected files without syncing that folder to Finder.
 - **Finder** contains ordinary, readable files. Add a folder by copying it into the Finder folder. This client uses a folder mirror without File Provider placeholders. Opening a mirrored file launches its associated Mac application. Changes to the local copy sync back to Drive.
@@ -35,6 +35,8 @@ For a separate web build machine, run `./macOS/build-demo.sh --web-only`, transf
 - **Sync issues** includes changes that need review. If two devices edit a file independently, look for a Finder conflict copy and check **Version history**. Save copies to compare edits. Restoring a version creates a new version and retains the previous history. If an edit arrives while you review it, reopen the history before choosing again.
 
 ### Removals and recovery
+
+In **Trash**, use **Restore** or choose **Restore as** from the item menu to avoid a name collision. **Delete permanently** and **Empty Trash** require a connection and a second confirmation. Review the counts, which include nested files and folders. Removing a shared shortcut leaves the shared files and permissions in place. A late edit received after its folder was permanently removed appears in Trash for a separate decision.
 
 Finder deletions move items to Drive Trash after a short delay and another directory check online. Turn on **Ask before moving Finder deletions to Drive Trash** in Settings to review every removal. Folders, five or more items, and large fractions of the mirror always require review. **Restore on Mac** brings the files back instead. A missing disk or a replaced Drive root stops reconciliation. To reconnect the original folder after renaming or moving it on the same disk, use **Settings → Locate moved folder**.
 

@@ -120,7 +120,12 @@ package struct Version: Decodable, Identifiable {
 
 package struct Trashed: Decodable, Identifiable {
     package let id, name: String
-    package let folder: Bool
+    package let folder, shortcut: Bool
+}
+
+package struct TrashDeletion: Decodable {
+    package let confirmation: String
+    package let count, shortcuts: Int
 }
 
 package struct Status: Decodable {
@@ -184,6 +189,8 @@ package struct Reply: Decodable {
     package let cancelled: Bool?
     package let versions: [Version]?
     package let items: [Trashed]?
+    package let snapshot: String?
+    package let deletion: TrashDeletion?
     package let bytes: UInt64?
 }
 

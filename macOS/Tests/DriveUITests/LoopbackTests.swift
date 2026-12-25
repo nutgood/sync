@@ -171,6 +171,10 @@ extension DriveUITests {
             }
             let trash = await model.run("trash")
             XCTAssertTrue(trash?.items?.contains { $0.id == itinerary.id } == true)
+            let snapshot = try XCTUnwrap(trash?.snapshot)
+            let preview = await model.run("previewTrash", ["snapshot": snapshot, "node": itinerary.id])
+            XCTAssertEqual(preview?.deletion?.count, 1)
+            XCTAssertEqual(preview?.deletion?.shortcuts, 0)
             try await send("restore", ["node": itinerary.id])
             try await waitFor("restore from Trash") {
                 model.library.byID[itinerary.id]?.path == "Archive/Route.txt" && model.status?.state == "synced"
@@ -187,6 +191,16 @@ extension DriveUITests {
             }
             XCTAssertEqual(try String(contentsOf: importSource, encoding: .utf8), "From the Mac picker")
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
+            try await send("moveToTrash", ["node": itinerary.id, "revision": model.library.workerRevision])
+            try await waitFor("second removal") {
+                model.library.byID[itinerary.id] == nil && model.status?.state == "synced"
+            }
+            let current = await model.run("trash")
+            let plan = await model.run("previewTrash", ["snapshot": try XCTUnwrap(current?.snapshot), "node": itinerary.id])
+            let confirmed = try XCTUnwrap(plan?.deletion?.confirmation)
+            try await send("discardTrash", ["confirmation": confirmed])
+            let after = await model.run("trash")
+            XCTAssertFalse(try XCTUnwrap(after?.items).contains { $0.id == itinerary.id })
             try await send("pause", ["on": true])
             let movedFolder = base.appendingPathComponent("Moved Drive", isDirectory: true)
             let fm = FileManager.default

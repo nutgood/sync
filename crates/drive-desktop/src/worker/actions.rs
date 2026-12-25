@@ -357,29 +357,22 @@ impl Worker {
                 self.schedule(Duration::ZERO);
                 return Ok(Some(json!({"version":next})));
             }
-            Trash => {
-                let dir = self.space()?.directory().await?;
-                let mut last = None;
-                let mut rows = Vec::new();
-                loop {
-                    let page = dir.records(last, 512).await?;
-                    let done = page.len() < 512;
-                    for item in page {
-                        last = Some(item.id);
-                        if item.deleted && !item.moved_out && !item.name.is_empty() {
-                            rows.push(json!({"id":item.id,"name":item.name,"folder":item.kind==fsync_client::NodeKind::Folder}));
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                }
-                return Ok(Some(json!({"items":rows})));
+            Trash => return Ok(Some(self.trash_items().await?)),
+            PreviewTrash { node, snapshot } => {
+                return Ok(Some(self.preview_trash(node, &snapshot).await?));
             }
-            Restore { node } => {
+            DiscardTrash { confirmation } => self.discard_trash(&confirmation).await?,
+            Restore { node, name } => {
                 self.phase_is(&["ready"])?;
                 let item = cloud::node(self.space()?, node).await?;
-                item.restore_from_trash().await?;
+                if let Some(name) = name {
+                    if !crate::disk::usable(&name) {
+                        return Err(message("Choose a filename Finder can display."));
+                    }
+                    item.restore_from_trash_as(&name).await?;
+                } else {
+                    item.restore_from_trash().await?;
+                }
                 self.schedule(Duration::ZERO);
             }
             Disconnect => {
