@@ -77,12 +77,32 @@ package final class DriveModel: ObservableObject {
     private var profile: Profile?
     private var watcher: FolderWatch?
     private var watched: URL?
+    private var workspaceEvents: AnyCancellable?
     private var closing = false
     private var opening = false
     private let login = BrowserLogin()
     private var quickLookDirectory: URL?
 
-    package init() {}
+    package init(workspace center: NotificationCenter? = nil) {
+        let workspace = center ?? NSWorkspace.shared.notificationCenter
+        workspaceEvents = Publishers.Merge3(
+            workspace.publisher(for: NSWorkspace.didWakeNotification),
+            workspace.publisher(for: NSWorkspace.didMountNotification),
+            workspace.publisher(for: NSWorkspace.didUnmountNotification)
+        )
+        .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in self?.workspaceChanged() }
+    }
+
+    private func workspaceChanged() {
+        guard let status, status.ready, !closing, let worker else { return }
+        // A volume at the old path can have a new vnode. Reattach both
+        // watches and let the helper re-check the original folder identity.
+        watcher = nil
+        watched = nil
+        if status.paused { return }
+        Task { _ = try? await worker.call("refresh") }
+    }
 
     package func start() async {
         guard worker == nil, !opening else { return }

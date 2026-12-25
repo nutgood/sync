@@ -6,6 +6,14 @@ import SwiftUI
 private final class Delegate: NSObject, NSApplicationDelegate {
     weak var model: DriveModel?
 
+    func start(_ session: DriveModel) async {
+        // Login items may launch with only the menu extra visible. Opening
+        // the window later must not start a second worker.
+        guard model == nil else { return }
+        model = session
+        await session.start()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -28,10 +36,7 @@ struct DriveApp: App {
         Window("Drive", id: "drive") {
             MainWindow()
                 .environmentObject(model)
-                .task {
-                    delegate.model = model
-                    await model.start()
-                }
+                .task { await delegate.start(model) }
                 .onOpenURL { model.openURL($0) }
         }
         .defaultSize(width: 1000, height: 650)
@@ -42,6 +47,7 @@ struct DriveApp: App {
             DriveMenu().environmentObject(model)
         } label: {
             MenuIcon().environmentObject(model)
+                .task { await delegate.start(model) }
         }.menuBarExtraStyle(.window)
 
         Settings { SettingsView().environmentObject(model) }

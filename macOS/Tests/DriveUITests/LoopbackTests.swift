@@ -27,7 +27,8 @@ extension DriveUITests {
         let directory = base.appendingPathComponent("Profile")
         let folder = base.appendingPathComponent("Drive")
         let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
-        let model = DriveModel()
+        let workspace = NotificationCenter()
+        let model = DriveModel(workspace: workspace)
         defer { model.clearPreview() }
 
         func waitFor(_ label: String, _ done: () -> Bool) async throws {
@@ -62,6 +63,11 @@ extension DriveUITests {
             let binding = try XCTUnwrap(model.status?.binding)
             XCTAssertEqual(try binding.checkedRoot().path, folder.path)
             XCTAssertEqual(try binding.checkedRoot(recovered: true).lastPathComponent, "Recovered")
+            let lastCheck = try XCTUnwrap(model.status?.lastGood)
+            workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+            try await waitFor("rescan after wake") {
+                (model.status?.lastGood ?? 0) > lastCheck && model.status?.state == "synced"
+            }
             let reference = try Data(contentsOf: base.appendingPathComponent("original.bin"))
             let referenceURL = folder.appendingPathComponent("Reference.bin")
             XCTAssertTrue(try Data(contentsOf: referenceURL) == reference)
@@ -80,6 +86,9 @@ extension DriveUITests {
             }
             try await send("pause", ["on": true])
             try Data("Saved while paused".utf8).write(to: folder.appendingPathComponent("Field notes.md"), options: .atomic)
+            workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+            try await Task.sleep(for: .milliseconds(650))
+            XCTAssertTrue(model.status?.paused == true && model.library.byID[star.id]?.version == star.version)
             await model.stop()
             try await model.connect(executable: child, directory: directory, key: key)
             XCTAssertEqual(model.status?.paused, true)
