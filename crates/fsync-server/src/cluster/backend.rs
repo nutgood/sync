@@ -4,10 +4,10 @@
 use super::Startup;
 use crate::{
     AppState, Replica, StoreError,
-    ratelimit::{Budget, Rate},
+    ratelimit::{Budget, Charge, Rate},
     store::DatabaseActivity,
 };
-use std::{io, time::Duration};
+use std::io;
 
 #[async_trait::async_trait]
 pub trait ClusterStore: Send + Sync {
@@ -30,14 +30,14 @@ pub trait ClusterStore: Send + Sync {
     fn traffic_batch_limit(&self) -> usize {
         1
     }
-    /// Return the committed number of grants and time to retry any remainder.
+    /// Report which requests have been accounted for and whether the rest must wait.
     fn charge(
         &self,
         buckets: &mut [([u8; 32], Rate)],
         cost: f64,
         budget: Budget,
         requests: usize,
-    ) -> Result<(usize, Duration), StoreError>;
+    ) -> Result<Charge, StoreError>;
     fn sweep_limits(&self) -> Result<u64, StoreError>;
     /// Concurrent background scans allowed on this backend.
     fn scan_lanes(&self) -> usize;

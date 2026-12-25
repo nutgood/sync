@@ -6,7 +6,7 @@ mod transport;
 use super::{Startup, events, live, maintenance};
 use crate::{
     AppState, Replica, StoreError,
-    ratelimit::{Budget, Rate},
+    ratelimit::{Budget, Charge, Rate},
     store::{
         ClusterStore, DatabaseActivity, FoundationStore,
         foundation::{Admission, CONTROL_TIMEOUT_MS, Control, Cursor, Peer, Pulse},
@@ -97,7 +97,7 @@ impl ClusterStore for FoundationStore {
         cost: f64,
         budget: Budget,
         requests: usize,
-    ) -> Result<(usize, Duration), StoreError> {
+    ) -> Result<Charge, StoreError> {
         self.charge(buckets, cost, budget, requests)
     }
     fn sweep_limits(&self) -> Result<u64, StoreError> {

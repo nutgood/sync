@@ -18,7 +18,7 @@ use std::{
 use tokio::sync::broadcast;
 
 const MEMBER: u8 = 0xd0;
-const GATE: u8 = 0xd1;
+pub(super) const GATE: u8 = 0xd1;
 const BEAT: u8 = 0xd2;
 const LEADER: u8 = 0xd3;
 const SAMPLE: u8 = 0xd4;
@@ -55,6 +55,7 @@ struct Member {
 }
 
 pub(crate) struct Admission {
+    pub(super) credits: super::rates::Credits,
     member: Member,
     pub live: broadcast::Sender<Bytes>,
 }
@@ -71,6 +72,7 @@ impl Admission {
         });
         Ok(Arc::new(Self {
             member: Member { id, nonce, peer },
+            credits: Default::default(),
             live: broadcast::channel(128).0,
         }))
     }

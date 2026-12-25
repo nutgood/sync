@@ -1,5 +1,5 @@
 use super::*;
-use crate::ratelimit::{Budget, Rate};
+use crate::ratelimit::{Budget, Charge, Rate};
 use crate::store::{MetaStore, Signal, WriteRetry};
 use membership::Admission;
 
@@ -109,41 +109,36 @@ fn token_buckets_are_atomic_across_classes_and_failures() -> Result<()> {
     let rate = Rate::per(1., 3600., 1.);
     let a = ([1; 32], rate);
     let b = ([2; 32], rate);
-    assert!(store.charge(&mut [a], 1., Budget::Traffic, 1)?.1.is_zero());
-    assert!(
-        store
-            .charge(&mut [a], 1., Budget::Protected, 1)?
-            .1
-            .is_zero()
-    );
-    assert!(
-        !store
-            .charge(&mut [b, a], 1., Budget::Protected, 1)?
-            .1
-            .is_zero()
-    );
-    assert!(
-        store
-            .charge(&mut [b], 1., Budget::Protected, 1)?
-            .1
-            .is_zero()
-    );
-    assert!(
-        !store
-            .charge(&mut [b], 1., Budget::Protected, 1)?
-            .1
-            .is_zero()
-    );
+    let granted = Charge::Charged {
+        granted: 1,
+        retry_after: std::time::Duration::ZERO,
+    };
+    let denied = |result| matches!(result, Charge::Charged { granted: 0, retry_after } if !retry_after.is_zero());
+    assert_eq!(store.charge(&mut [a], 1., Budget::Traffic, 1)?, granted);
+    assert_eq!(store.charge(&mut [a], 1., Budget::Protected, 1)?, granted);
+    assert!(denied(store.charge(
+        &mut [b, a],
+        1.,
+        Budget::Protected,
+        1
+    )?));
+    assert_eq!(store.charge(&mut [b], 1., Budget::Protected, 1)?, granted);
+    assert!(denied(store.charge(&mut [b], 1., Budget::Protected, 1)?));
     let c = ([3; 32], rate);
     // Only pending traffic may be grouped. A fractional charge cannot
     // issue a credit in excess of one bucket or leak across classes.
-    let (grants, wait) = store.charge(&mut [c], 0.25, Budget::Traffic, 9)?;
-    assert_eq!(grants, 4);
-    assert!(!wait.is_zero());
+    assert!(
+        matches!(store.charge(&mut [c], 0.25, Budget::Traffic, 9)?, Charge::Charged { granted: 4, retry_after } if !retry_after.is_zero())
+    );
     assert!(store.charge(&mut [c], 0.25, Budget::Protected, 2).is_err());
     assert!(store.charge(&mut [c, a], 0.25, Budget::Traffic, 2).is_err());
-    assert_eq!(store.charge(&mut [c], 1., Budget::Protected, 1)?.0, 1);
-    assert_eq!(store.charge(&mut [c], 0.25, Budget::Traffic, 128)?.0, 0);
+    assert_eq!(store.charge(&mut [c], 1., Budget::Protected, 1)?, granted);
+    assert!(denied(store.charge(
+        &mut [c],
+        0.25,
+        Budget::Traffic,
+        128
+    )?));
     assert_eq!(store.sweep_limits()?, 0);
     Ok(())
 }

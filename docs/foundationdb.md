@@ -97,6 +97,16 @@ All serving processes must agree on the installation, cluster mode, metadata for
 - One installation admits up to 128 API members. Include rolling replacements in the budget. Metadata transactions order change notifications by commit version and transaction position. LIVE events such as cursor positions travel separately over mutually authenticated connections with per-admission certificates. They are best effort and are never persisted as file history.
 - Large metadata values use immutable parts and a published head. Normal operations still have [FoundationDB transaction and key limits](https://apple.github.io/foundationdb/known-limitations.html). Contention on a single counter or namespace can dominate while other users remain fast. Check write conflicts, timeouts, log and storage queues, free space and worker backlog before adding API replicas.
 
+### Shared request limits
+
+A clustered API can debit a small number of ordinary requests in advance. A later request can then read the current balance without waiting for a write. Every use still checks the API registration, schema and balance at a fresh database version. File authorization runs separately. Enrollment, recovery, other protected calls, multiple buckets and non-unit costs never use these grants. The default link and IP limits are too small to qualify.
+
+At the default 50 requests per second and burst of 200, a replica starts by prepaying up to two requests. This requires recent local activity and at least 75% of the burst remaining after the current debit. With 50–75% left, a replica can start with just one prepaid request if several callers are already waiting. A replica that uses its entire grant can prepay up to five requests at a time while at least 25% remains. Grants shrink when the recent pace on that replica suggests they would otherwise expire unused. All replicas together can hold at most twelve requests for the account.
+
+Grants expire after at most 250,000 database versions. If a grant expires with requests left over, that replica pauses new grants for four million versions. This limits waste when a load balancer spreads work across many replicas. A fully spent grant can make room for the next one without returning its tokens. Expiry, eviction or restart can lose unused allowance until the account refills. Rate settings must match across replicas.
+
+Use [the traffic counters](monitoring.md) to distinguish time spent on shared budgets from authorization or storage latency. A short burst can exceed the sustained request rate. The single-account test in [the scale guide](scale.md#measure-a-default-account-burst) measures this separately.
+
 ## Back up and recover
 
 1. Quiesce writes. Drain public traffic, stop all APIs and maintenance writers and verify that no second deployment can reach the same bucket prefix. The chart's `maintenance: true` scales S3 APIs to zero. Record the software release, configuration and identity settings, database version, installation prefix and matching object location.

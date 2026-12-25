@@ -100,9 +100,21 @@ pub enum Budget {
     Traffic,
 }
 
-// Serialize only identical checks on this process. Cache *denials* until
-// the earliest possible refill, never a positive grant. Eviction is safe:
-// the next caller must still obtain a grant from the primary.
+/// The result of one shared admission check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Charge {
+    /// A fresh debit or refusal. A nonempty remainder must wait.
+    Charged {
+        granted: usize,
+        retry_after: Duration,
+    },
+    /// This many requests are covered by a previous debit. The rest
+    /// still need a new check and have not been denied.
+    Prepaid(usize),
+}
+
+// Serialize only identical checks on this process. This queue may cache
+// denials. All positive decisions still require a current store check.
 mod traffic;
 
 #[derive(Default)]
@@ -347,10 +359,22 @@ impl Requests<'_> {
         }
         // Count from before the round trip. Network latency may force an
         // extra primary check but can never extend a denial.
-        let (_, wait) = shared(store.clone(), move |db| {
+        let wait = match shared(store.clone(), move |db| {
             db.charge(&mut keys, cost, budget, 1)
         })
-        .await?;
+        .await?
+        {
+            Charge::Charged {
+                granted: 1,
+                retry_after: Duration::ZERO,
+            }
+            | Charge::Prepaid(1) => Duration::ZERO,
+            Charge::Charged {
+                granted: 0,
+                retry_after,
+            } if !retry_after.is_zero() => retry_after,
+            _ => return Err(ApiError::unavailable()),
+        };
         if wait.is_zero() {
             *denied = None;
             Ok(())
@@ -380,23 +404,36 @@ async fn shared<T: Send + 'static>(
     store: Arc<dyn MetaStore>,
     f: impl FnOnce(&dyn ClusterStore) -> Result<T, StoreError> + Clone + Send + 'static,
 ) -> Result<T, ApiError> {
+    retry_conflicts(move || {
+        let (db, operation) = (store.clone(), f.clone());
+        async move {
+            let permit = crate::store::admit(db.as_ref(), crate::store::Work::RateLimit).await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let backend = db
+                    .cluster_store()
+                    .ok_or_else(|| StoreError::Backend("missing cluster coordinator".into()))?;
+                operation(backend)
+            })
+            .await
+            .map_err(|_| ApiError::unavailable())
+        }
+    })
+    .await
+}
+
+// Admission and executor errors are final. Only a confirmed database
+// conflict can safely repeat the same group of callers.
+async fn retry_conflicts<T, F>(mut attempt: impl FnMut() -> F) -> Result<T, ApiError>
+where
+    F: Future<Output = Result<Result<T, StoreError>, ApiError>>,
+{
     // No process-local fallback on a database error. Never translate a
     // coordination failure into an incorrect "too many requests" response.
     let start = Instant::now();
     let mut retry = 0;
     loop {
-        let permit = crate::store::admit(store.as_ref(), crate::store::Work::RateLimit).await?;
-        let (db, operation) = (store.clone(), f.clone());
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let backend = db
-                .cluster_store()
-                .ok_or_else(|| StoreError::Backend("missing cluster coordinator".into()))?;
-            operation(backend)
-        })
-        .await
-        .map_err(|_| ApiError::unavailable())?;
-        match result {
+        match attempt().await? {
             // A confirmed conflict has applied no debit. Release both the
             // blocking worker and the rate slot before retrying with jitter.
             Err(StoreError::Conflict) if retry < 32 && start.elapsed() < Duration::from_secs(4) => {

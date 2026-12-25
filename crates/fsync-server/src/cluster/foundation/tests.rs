@@ -258,17 +258,32 @@ async fn live_foundation_cluster_parallel_bucket() {
         tasks.push(start(&h).await.unwrap());
         nodes.push(h);
     }
-    for i in 0..3 {
+    for i in 0..6 {
         let mut jobs = tokio::task::JoinSet::new();
-        let rate = Rate::per(1., 3600., 200.);
+        let hot = i >= 3;
+        let rate = if hot {
+            Rate::new(50., 200.)
+        } else {
+            Rate::per(1., 3600., 200.)
+        };
         let key = format!("burst:{i}");
         let start = Instant::now();
-        for j in 0..240 {
+        // Give each replica a chance to prepay some of the same burst
+        // before all four contend for the rest of it.
+        let warm = if hot { 8 } else { 0 };
+        for j in 0..warm {
+            nodes[j % nodes.len()]
+                .limits()
+                .request(&key, rate)
+                .await
+                .unwrap();
+        }
+        for j in warm..240 {
             let key = key.clone();
             let node = nodes[j % nodes.len()].clone();
             jobs.spawn(async move { node.limits().request(&key, rate).await });
         }
-        let (mut granted, mut denied, mut unavailable) = (0, 0, 0);
+        let (mut granted, mut denied, mut unavailable) = (warm, 0, 0);
         while let Some(result) = jobs.join_next().await {
             match result.unwrap() {
                 Ok(()) => granted += 1,
@@ -280,6 +295,17 @@ async fn live_foundation_cluster_parallel_bucket() {
             "4 replicas, 240 requests, 200 tokens in {:?}: {granted} ok, {denied} denied, {unavailable} unavailable",
             start.elapsed()
         );
-        assert_eq!((granted, denied, unavailable), (200, 40, 0));
+        if hot {
+            let maximum = 200 + (start.elapsed().as_millis() as usize + 1).div_ceil(20);
+            // Expiry, cancellations and conflicting transactions may
+            // discard prepaid credits. They may never add to the burst.
+            assert_eq!(unavailable, 0);
+            assert!(
+                (188..=maximum).contains(&granted),
+                "{granted} exceeds {maximum} or lost too many credits"
+            );
+        } else {
+            assert_eq!((granted, denied, unavailable), (200, 40, 0));
+        }
     }
 }

@@ -1,7 +1,10 @@
-//! Transactional token buckets for a complete deployment. Per-process
-//! caches coalesce denials only. Never retry a possibly committed debit.
+//! Transactional token buckets for a complete deployment. Never retry a
+//! possibly committed debit. Ordinary traffic may use prepaid permits.
+mod credits;
 use super::*;
-use crate::ratelimit::{Budget, Rate};
+use crate::ratelimit::{Budget, Charge, Rate};
+pub(super) use credits::Credits;
+use credits::Hold;
 use std::time::Duration;
 
 const RATE: u8 = 0xd8;
@@ -14,15 +17,79 @@ struct Bucket {
     wall: i64,
     version: i64,
     expires: i64,
+    hold: Hold,
+}
+
+#[derive(Clone, Copy)]
+struct Demand {
+    wall: i64,
+    version: i64,
+    cost: f64,
+    requests: usize,
 }
 
 impl Bucket {
+    /// A prepaid prefix is a separate read-only result. If the rest of
+    /// the batch needs a write, a retry must not charge that prefix again.
+    fn decide(
+        &mut self,
+        rate: Rate,
+        demand: Demand,
+        prepaid: Option<(&Credits, &[u8; 32])>,
+    ) -> (Charge, Option<credits::Update>) {
+        let Demand {
+            wall,
+            version,
+            cost,
+            requests,
+        } = demand;
+        let check = prepaid.map_or_else(credits::Check::default, |(cache, id)| {
+            cache.consume(id, rate, &self.hold, version, requests)
+        });
+        if check.paid > 0 {
+            return (Charge::Prepaid(check.paid), None);
+        }
+        let warm = check.recent && self.expires != 0 && self.hold.time_left(version);
+        self.refill(rate, wall, version);
+        // Use the same rounding as sequential charges. Partial grants
+        // are possible only on a single traffic bucket.
+        for granted in 0..requests {
+            if self.tokens < cost {
+                let delay = ((cost - self.tokens) / (rate.per_sec / 1000.)).ceil();
+                return (
+                    Charge::Charged {
+                        granted,
+                        retry_after: Duration::from_millis((delay as u64).max(1)),
+                    },
+                    None,
+                );
+            }
+            self.tokens -= cost;
+        }
+        let credit = if warm {
+            let new = self
+                .hold
+                .reserve(rate, &mut self.tokens, wall, version, &check);
+            let finished = check.finished;
+            (new.is_some() || finished.is_some()).then_some(credits::Update { new, finished })
+        } else {
+            None
+        };
+        (
+            Charge::Charged {
+                granted: requests,
+                retry_after: Duration::ZERO,
+            },
+            credit,
+        )
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let [a, b, c, d] = bytes.as_chunks::<8>().0 else {
+        let ([a, b, c, d, tail @ ..], []) = bytes.as_chunks::<8>() else {
             return Err(invalid("invalid bucket"));
         };
         let tokens = f64::from_le_bytes(*a);
-        if bytes.len() != 32 || !tokens.is_finite() || tokens < 0. {
+        if !tokens.is_finite() || tokens < 0. {
             return Err(invalid("invalid bucket balance"));
         }
         Ok(Self {
@@ -30,12 +97,14 @@ impl Bucket {
             wall: i64::from_be_bytes(*b),
             version: i64::from_be_bytes(*c),
             expires: i64::from_be_bytes(*d),
+            hold: Hold::parse(tail)?,
         })
     }
     // Reclamation restores a full burst. Require the same two independent
     // clocks as refill, including when a different replica runs the sweep.
     fn expired(&self, wall: i64, version: i64) -> bool {
         wall >= self.expires
+            && self.hold.expired(version)
             && version.saturating_sub(self.version) / 1000 >= self.expires.saturating_sub(self.wall)
     }
     // Charge only time corroborated by both clocks. Keep unused fractions and
@@ -46,12 +115,13 @@ impl Bucket {
             .saturating_sub(self.wall)
             .min(version.saturating_sub(self.version) / 1000)
             .max(0);
-        self.tokens = (self.tokens + elapsed as f64 * (rate.per_sec / 1000.)).min(rate.burst);
+        let ceiling = self.hold.ceiling(rate, wall, version);
+        self.tokens = (self.tokens + elapsed as f64 * (rate.per_sec / 1000.)).min(ceiling);
         // The faster clock can contribute only enough time to fill the
         // remaining room before the current debit. Otherwise the lagging
         // clock could catch up in steps and spend several bursts while
         // the faster clock stands still.
-        let room_ms = ((rate.burst - self.tokens) / (rate.per_sec / 1000.)) as i64;
+        let room_ms = ((ceiling - self.tokens) / (rate.per_sec / 1000.)) as i64;
         self.wall = self
             .wall
             .saturating_add(elapsed)
@@ -63,13 +133,15 @@ impl Bucket {
     }
 
     fn bytes(&self) -> Vec<u8> {
-        [
+        let mut bytes = [
             self.tokens.to_le_bytes(),
             self.wall.to_be_bytes(),
             self.version.to_be_bytes(),
             self.expires.to_be_bytes(),
         ]
-        .concat()
+        .concat();
+        self.hold.append(&mut bytes);
+        bytes
     }
 }
 
@@ -87,7 +159,7 @@ impl FoundationStore {
         cost: f64,
         budget: Budget,
         requests: usize,
-    ) -> Result<(usize, Duration)> {
+    ) -> Result<Charge> {
         if !(1..=128).contains(&requests)
             || buckets.is_empty()
             || (requests > 1 && (!matches!(budget, Budget::Traffic) || buckets.len() != 1))
@@ -100,13 +172,31 @@ impl FoundationStore {
         };
         let raw = self.begin()?;
         let tx = &raw;
-        self.fence(tx)?;
+        // The keys are known before admission. Start their reads along
+        // with the gate and schema reads at one version, but make no
+        // decisions until all the admission checks succeed.
+        let pending: Vec<_> = buckets
+            .iter()
+            .map(|(id, rate)| {
+                let key = self.key(RATE, &[&[tag][..], id].concat());
+                let read = tx.get(&key, false);
+                (id, rate, key, read)
+            })
+            .collect();
+        let admission = self.fence(tx)?;
+        // Only unit-cost traffic can use a reservation. Never pre-authorize
+        // recovery, enrollment, invite or any other protected operation.
+        let credits = admission
+            .as_ref()
+            .filter(|_| matches!(budget, Budget::Traffic) && buckets.len() == 1 && cost == 1.)
+            .map(|a| &a.credits);
+        let mut grant = None;
         let mut accepted = requests;
         let wall = crate::clock::system_ms();
         let version = block_on(tx.get_read_version()).map_err(classify)?;
         let mut wait = Duration::ZERO;
         let mut updates = HashMap::new();
-        for (id, rate) in buckets.iter() {
+        for (id, rate, key, read) in pending {
             if !(rate.per_sec.is_finite()
                 && rate.per_sec > 0.
                 && rate.burst.is_finite()
@@ -116,11 +206,10 @@ impl FoundationStore {
             {
                 return Err(invalid("invalid rate limit"));
             }
-            let key = self.key(RATE, &[&[tag][..], id].concat());
             let (previous, mut bucket) = if let Some(entry) = updates.remove(&key) {
                 entry
             } else {
-                match get(tx, &key)? {
+                match block_on(read).map_err(classify)? {
                     None => (
                         None,
                         Bucket {
@@ -128,6 +217,7 @@ impl FoundationStore {
                             wall,
                             version,
                             expires: 0,
+                            hold: Hold::default(),
                         },
                     ),
                     Some(v) => {
@@ -136,20 +226,34 @@ impl FoundationStore {
                     }
                 }
             };
-            bucket.refill(*rate, wall, version);
-            let per_ms = rate.per_sec / 1000.;
-            // Use the same rounding as sequential charges. Partial
-            // grants are possible only on a single traffic bucket.
-            for n in 0..requests {
-                if bucket.tokens < cost {
-                    accepted = accepted.min(n);
-                    wait = wait.max(Duration::from_millis(
-                        (((cost - bucket.tokens) / per_ms).ceil() as u64).max(1),
-                    ));
-                    break;
+            let (decision, credit) = bucket.decide(
+                *rate,
+                Demand {
+                    wall,
+                    version,
+                    cost,
+                    requests,
+                },
+                credits.map(|cache| (cache, id)),
+            );
+            match decision {
+                Charge::Prepaid(paid) => {
+                    self.recheck(&admission)?;
+                    self.shared.record_traffic(paid, true);
+                    return Ok(decision);
                 }
-                bucket.tokens -= cost;
+                Charge::Charged {
+                    granted,
+                    retry_after,
+                } => {
+                    accepted = accepted.min(granted);
+                    wait = wait.max(retry_after);
+                }
             }
+            if let (Some(cache), Some(credit)) = (credits, credit) {
+                grant = Some((cache, *id, credit));
+            }
+            let per_ms = rate.per_sec / 1000.;
             let ttl = ((rate.burst / per_ms).ceil() as i64).max(HOUR);
             bucket.expires = bucket
                 .wall
@@ -170,11 +274,19 @@ impl FoundationStore {
                 tx.set(&key, &bucket.bytes());
             }
         }
-        commit(raw)?;
+        self.recheck(&admission)?;
+        let outcome = commit(raw);
+        if let Some((cache, id, update)) = grant {
+            cache.finish(id, update, &outcome);
+        }
+        outcome?;
         if matches!(budget, Budget::Traffic) {
             self.shared.record_traffic(accepted, false);
         }
-        Ok((accepted, wait))
+        Ok(Charge::Charged {
+            granted: accepted,
+            retry_after: wait,
+        })
     }
 
     pub(crate) fn sweep_limits(&self) -> Result<u64> {
@@ -213,93 +325,4 @@ impl FoundationStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alternating_replica_offsets_preserve_subcapacity_traffic() {
-        for (interval, offsets) in [
-            (25, &[0, 50, 100][..]),
-            (40, &[300, 0, 0, 0, 0, 0, 0, 0][..]),
-        ] {
-            let rate = Rate::per(50., 1., 200.);
-            let mut b = Bucket {
-                tokens: rate.burst,
-                wall: 0,
-                version: 0,
-                expires: 0,
-            };
-            for i in 0..(120_000 / interval) {
-                let now = i * interval;
-                b.refill(rate, now + offsets[i as usize % offsets.len()], now * 1000);
-                assert!(b.tokens >= 1., "false denial at {now} ms with {offsets:?}");
-                b.tokens -= 1.;
-            }
-        }
-    }
-
-    #[test]
-    fn a_stalled_clock_cannot_release_multiple_bursts_when_it_catches_up() {
-        let rate = Rate::new(10., 10.);
-        for wall_first in [false, true] {
-            let mut b = Bucket {
-                tokens: 0.,
-                wall: 0,
-                version: 0,
-                expires: HOUR,
-            };
-            let mut spent = 0.;
-            for step in 1..=20 {
-                let early = 10_000;
-                let late = 500 * step;
-                let (wall, version) = if wall_first {
-                    (early, late)
-                } else {
-                    (late, early)
-                };
-                b.refill(rate, wall, version * 1000);
-                spent += b.tokens;
-                b.tokens = 0.;
-                assert!(spent <= rate.burst, "{spent} tokens on one clock tick");
-            }
-            assert_eq!(spent, rate.burst);
-            b.refill(rate, 10_100, 10_100_000);
-            assert_eq!(b.tokens, 1.);
-        }
-    }
-
-    #[test]
-    fn time_cannot_be_banked_past_the_burst_or_credited_twice() {
-        let rate = Rate::per(100., 1., 5.);
-        let mut b = Bucket {
-            tokens: 0.,
-            wall: 0,
-            version: 0,
-            expires: 0,
-        };
-        b.refill(rate, 60_000, 0);
-        assert_eq!(b.tokens, 0.);
-        b.refill(rate, 0, 60_000_000);
-        assert_eq!(b.tokens, 0.);
-        b.refill(rate, 60_000, 60_000_000);
-        assert_eq!(b.tokens, 5.);
-        b.tokens = 0.;
-        for offset in [0, 0, 1000, 1000, 9999, 10_000] {
-            b.refill(rate, 70_000, 60_000_000 + offset);
-        }
-        assert_eq!(b.tokens, 1.);
-    }
-
-    #[test]
-    fn neither_clock_alone_can_restore_a_burst() {
-        let b = Bucket {
-            tokens: 0.,
-            wall: 100,
-            version: 1000,
-            expires: 200,
-        };
-        assert!(!b.expired(200, 1000));
-        assert!(!b.expired(100, 101_000));
-        assert!(b.expired(200, 101_000));
-    }
-}
+mod tests;
