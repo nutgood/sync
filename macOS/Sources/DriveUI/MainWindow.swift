@@ -49,7 +49,7 @@ private struct Sidebar: View {
                 Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
             }
             Section {
-                if model.finder.problem != nil {
+                if model.finder.needsApproval || model.finder.problem != nil {
                     row("Set up Finder…", icon: "exclamationmark.triangle") { model.panel = .account }
                 }
                 row(model.finder.connected ? "Open in Finder" : "Offline folder", icon: "folder") {

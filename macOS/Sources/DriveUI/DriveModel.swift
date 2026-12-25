@@ -490,7 +490,7 @@ package final class DriveModel: ObservableObject {
             error = "Finish any file copies before signing out."
             return
         }
-        if let domain, finder.enabled || finder.busy {
+        if let domain, finder.registered || finder.busy {
             do { _ = try await domain.remove() }
             catch {
                 self.error = "Finder couldn’t preserve downloaded files. \(error.localizedDescription)"

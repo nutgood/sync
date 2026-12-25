@@ -10,11 +10,16 @@ struct FinderSettings: View {
 
     var body: some View {
         Section("Finder Locations") {
-            Toggle("Show Drive in the Finder sidebar", isOn: Binding(
-                get: { state.enabled },
+            Toggle("Add Drive to Finder Locations", isOn: Binding(
+                get: { state.registered },
                 set: { enable in if enable { model.enableFinder() } else { removeFinder = true } }
             )).disabled(state.busy)
-            if let problem = state.problem {
+            if state.needsApproval {
+                Label("Enable Drive in System Settings", systemImage: "switch.2")
+                Text("Under Extensions, open File Providers and turn on Drive. Drive will connect automatically. You can use the offline folder in the meantime.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("Open Login Items & Extensions…") { SMAppService.openSystemSettingsLoginItems() }
+            } else if let problem = state.problem {
                 Label(problem, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button("Try connecting again") { model.enableFinder() }

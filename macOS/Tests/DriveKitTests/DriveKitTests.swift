@@ -3,6 +3,21 @@ import Foundation
 import XCTest
 
 final class DriveKitTests: XCTestCase {
+    func testServiceHandshakeAloneDoesNotEnableFinder() {
+        var state = FinderDomain.State()
+        XCTAssertFalse(state.registered)
+        state.userEnabled = false
+        state.channelReady = true
+        XCTAssertTrue(state.registered)
+        XCTAssertTrue(state.needsApproval)
+        XCTAssertFalse(state.connected)
+        state.userEnabled = true
+        XCTAssertTrue(state.connected)
+        state.userEnabled = nil
+        XCTAssertFalse(state.connected)
+        XCTAssertFalse(state.needsApproval)
+    }
+
     func testSelectionModesAndStableIdentity() throws {
         var selection = Selection()
         XCTAssertTrue(selection.includes("future"))

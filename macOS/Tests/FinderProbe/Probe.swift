@@ -93,6 +93,7 @@ struct Probe {
               !note.local, !large.local else { throw DriveError.protocolError }
         domain.connect()
         try await wait("System File Provider connected") {
+            if domain.state.needsApproval { throw DriveError.message("Drive is disabled in File Providers") }
             if let problem = domain.state.problem { throw DriveError.message(problem) }
             return domain.state.connected
         }

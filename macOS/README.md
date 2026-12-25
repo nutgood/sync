@@ -23,7 +23,7 @@ Use **Settings** to change the selection, start Drive at login, review offline f
 - **Offline folder** keeps a separate copy of the files you choose, even if File Provider is unavailable. Leave the selection empty to avoid duplicate downloads. Files you put here sync back to My Drive.
 - **Synced locations** sync files and folders where they already live. Use this for an existing project or a folder on an external disk.
 
-If the location is missing, open **Settings → Finder Locations** in Drive. Install Drive in Applications, check **System Settings → General → Login Items & Extensions → File Providers**, then choose **Try connecting again**. An ad hoc development build can be refused by macOS. The app browser and offline folder work independently. Removing the location in Settings leaves the offline folder and synced locations alone.
+If the location is missing, install Drive in Applications and open **Set up Finder** in the sidebar or **Settings → Finder Locations**. Choose **Open Login Items & Extensions** and enable Drive under **File Providers**. Drive checks again when the setting changes and when you return to the app. If a connection error persists, choose **Try connecting again**. The app browser and offline folder work independently. Removing the location in Settings leaves the offline folder and synced locations alone.
 
 ### Sync a file or folder where it already lives
 

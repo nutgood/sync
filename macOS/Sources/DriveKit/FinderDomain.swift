@@ -1,3 +1,5 @@
+import AppKit
+import Combine
 import FileProvider
 import FinderKit
 import Foundation
@@ -18,8 +20,13 @@ private final class ProgressChannel: @unchecked Sendable {
 @MainActor
 package final class FinderDomain {
     package struct State: Equatable {
-        package var enabled = false
-        package var connected = false
+        // The system may accept a domain and open its service while user
+        // approval is still pending. A service alone cannot list files.
+        package var userEnabled: Bool?
+        package var registered: Bool { userEnabled != nil }
+        package var needsApproval: Bool { userEnabled == false }
+        package var channelReady = false
+        package var connected: Bool { userEnabled == true && channelReady }
         package var busy = false
         package var problem: String?
         package init() {}
@@ -38,6 +45,8 @@ package final class FinderDomain {
     private var requestID = UUID()
     private var changedParents: Set<String> = []
     private var suspended = false
+    private var changes: AnyCancellable?
+    private var recheck = false
 
     package init(id: String, name: String = "Drive", worker: Worker) {
         identifier = NSFileProviderDomainIdentifier(id)
@@ -59,6 +68,13 @@ package final class FinderDomain {
     package func connect() {
         guard !state.connected, !state.busy else { return }
         suspended = false
+        if changes == nil {
+            let center = NotificationCenter.default
+            changes = center.publisher(for: .NSFileProviderDomainDidChange)
+                .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification))
+                .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
+                .sink { [weak self] _ in self?.refresh() }
+        }
         state.busy = true
         state.problem = nil
         let request = UUID()
@@ -66,7 +82,10 @@ package final class FinderDomain {
         binding = Task { [weak self] in
             guard let self else { return }
             defer {
-                if requestID == request { state.busy = false }
+                if requestID == request {
+                    state.busy = false
+                    if recheck { refresh() }
+                }
             }
             do {
                 let domains = try await NSFileProviderManager.domains()
@@ -75,12 +94,18 @@ package final class FinderDomain {
                 if let current = domains.first(where: { $0.identifier == self.identifier }) {
                     target = current
                 } else {
-                    target = NSFileProviderDomain(identifier: identifier, displayName: name)
-                    try await NSFileProviderManager.add(target)
+                    let proposed = NSFileProviderDomain(identifier: identifier, displayName: name)
+                    try await NSFileProviderManager.add(proposed)
+                    try Task.checkCancellation()
+                    guard let actual = try await registeredDomain() else {
+                        throw NSFileProviderError(.serverUnreachable)
+                    }
+                    target = actual
                 }
                 try Task.checkCancellation()
                 domain = target
-                state.enabled = true
+                state.userEnabled = target.userEnabled
+                guard target.userEnabled else { return }
                 guard let provider = NSFileProviderManager(for: target) else {
                     throw NSFileProviderError(.serverUnreachable)
                 }
@@ -110,13 +135,42 @@ package final class FinderDomain {
                 try Task.checkCancellation()
                 guard accepted else { throw NSFileProviderError(.serverUnreachable) }
                 guard requestID == request else { return }
-                state.connected = true
+                state.channelReady = true
                 notify([Item.root])
             } catch {
                 guard requestID == request, !Task.isCancelled else { return }
                 closeChannel()
                 let error = error as NSError
                 state.problem = "Finder couldn’t connect to Drive. Check that Drive is in Applications and enabled under System Settings → General → Login Items & Extensions → File Providers. \(error.localizedDescription) (\(Self.diagnostic(error)))"
+            }
+        }
+    }
+
+    private func registeredDomain() async throws -> NSFileProviderDomain? {
+        try await NSFileProviderManager.domains().first { $0.identifier == identifier }
+    }
+
+    /// Re-read the system's copy after a change. Never re-add a domain the
+    /// user removed or try to override an extension they turned off.
+    private func refresh() {
+        guard !suspended else { return }
+        if state.busy { recheck = true; return }
+        recheck = false
+        let request = requestID
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let current = try await registeredDomain()
+                guard request == requestID, !suspended, !state.busy else { return }
+                let enabled = current?.userEnabled
+                guard enabled != state.userEnabled else { return }
+                closeChannel()
+                domain = current
+                state.userEnabled = enabled
+                state.problem = nil
+                if enabled == true { connect() }
+            } catch {
+                // A transient lookup failure gives no evidence of removal.
             }
         }
     }
@@ -134,13 +188,16 @@ package final class FinderDomain {
         host = nil
         connection?.invalidate()
         connection = nil
-        state.connected = false
+        state.channelReady = false
+        manager = nil
         signals?.cancel()
         signals = nil
     }
 
     package func stop() {
         suspended = true
+        changes = nil
+        recheck = false
         requestID = UUID()
         binding?.cancel()
         binding = nil
@@ -154,7 +211,7 @@ package final class FinderDomain {
         await pending?.value
         state.busy = true
         defer { state.busy = false }
-        let current = try await NSFileProviderManager.domains().first { $0.identifier == identifier }
+        let current = try await registeredDomain()
         var saved: URL?
         if let current {
             saved = try await NSFileProviderManager.remove(current, mode: .preserveDownloadedUserData)
