@@ -3,6 +3,30 @@ import Foundation
 import XCTest
 
 final class DriveKitTests: XCTestCase {
+    func testExternalStorageApprovalBindsTheReviewedSpaceAndSource() throws {
+        let payload = #"{"publication":{"space_id":"abc","confidentiality":"plaintext","layout":"native","state":"awaiting_approval","import":"Studio","can_activate":true,"head":2},"plan":{"space_id":"abc","name":"Studio","files":3,"folders":1,"bytes":40000000000,"ticket":"snapshot"}}"#
+        let decoder = JSONDecoder()
+        let reply = try decoder.decode(Reply.self, from: Data(payload.utf8))
+        let status = try XCTUnwrap(reply.publication)
+        let plan = try XCTUnwrap(reply.plan)
+        XCTAssertEqual(status.label, "Review import")
+        XCTAssertTrue(status.canApprove)
+        XCTAssertThrowsError(try status.approvalFields(root: Item.root, plan: nil))
+        let fields = try status.approvalFields(root: Item.root, plan: plan)
+        XCTAssertEqual(fields["space"] as? String, "abc")
+        XCTAssertEqual(fields["node"] as? String, Item.root)
+        let encoded = try JSONSerialization.data(withJSONObject: XCTUnwrap(fields["plan"]))
+        XCTAssertEqual(try decoder.decode(NativeImport.self, from: encoded), plan)
+        for (find, replace) in [("abc","def"), ("Studio","Another"), ("plaintext","e2ee"), ("true","false"), ("awaiting_approval","pending")] {
+            let altered = payload.replacingOccurrences(of: find, with: replace)
+            let other = try decoder.decode(Reply.self, from: Data(altered.utf8))
+            let denied = try XCTUnwrap(other.publication)
+            XCTAssertThrowsError(try denied.approvalFields(root: Item.root, plan: plan))
+        }
+        let old = try decoder.decode(Reply.self, from: Data("{}".utf8))
+        XCTAssertNil(old.publication)
+    }
+
     func testRecoveryFileMatchesNumberedGroupsOnScreen() throws {
         let key = (["FSMK1"] + (1...15).map { String(format: "%04d", $0) }).joined(separator: "-")
         let recovery = try XCTUnwrap(RecoverySheet(text: key, challenge: [2, 16]))

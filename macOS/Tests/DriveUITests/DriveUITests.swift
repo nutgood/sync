@@ -94,6 +94,27 @@ final class DriveUITests: XCTestCase {
         try await renderWindow(MainWindow().environmentObject(initial), name:"readable-login", width:898, height:588)
     }
 
+    func testExternalPublicationStates() async throws {
+        _ = NSApplication.shared
+        let plan = try decode(["space_id":"reports", "name":"Studio archive", "files":124, "folders":9,
+                               "bytes":5_730_111_040, "ticket":"synthetic"], as: NativeImport.self)
+        let owner = try decode(["space_id":"reports","layout":"native","confidentiality":"plaintext",
+                                "state":"awaiting_approval","head":0,"can_activate":true,"import":"Studio archive"],
+                               as: NativePublication.self)
+        let pending = try decode(["space_id":"vault","layout":"native","confidentiality":"e2ee",
+                                  "state":"pending","head":49,"published":47,"can_activate":false,
+                                  "checked_ms":1_797_985_080_000], as: NativePublication.self)
+        XCTAssertEqual(owner.label, "Review import")
+        XCTAssertEqual(pending.label, "Publishing")
+        XCTAssertFalse(pending.canApprove)
+        try await render(NativeFilesDetails(name:"My Drive", status:owner, plan:plan,
+                                            close:{}, reload:{}, approve:{}),
+                         name:"external-import", width:478, height:445)
+        try await render(NativeFilesDetails(name:"Vault", status:pending, plan:nil,
+                                            close:{}, reload:{}, approve:{}),
+                         name:"external-vault", width:478, height:410, appearance:.darkAqua)
+    }
+
     func testDriveWindow() async throws {
         _ = NSApplication.shared
         try await renderWindow(MainWindow().environmentObject(try example()), name: "browser", width: 1020, height: 648)

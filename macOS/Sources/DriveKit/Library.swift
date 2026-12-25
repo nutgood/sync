@@ -289,6 +289,8 @@ package struct Status: Decodable {
 }
 
 package struct Reply: Decodable {
+    package let publication: NativePublication?
+    package let plan: NativeImport?
     package let finder: FinderReply?
     package let url, node: String?
     package let backup, code, fingerprint: String?

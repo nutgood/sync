@@ -1,6 +1,6 @@
 # Drive for Mac
 
-Drive for Mac is a native SwiftUI client for an existing [Drive installation](../drive/INSTALL.md). Browse the encrypted **My Drive** space, keep selected files in Finder and edit them with Mac applications. Closing the window leaves sync running in the menu bar.
+Drive for Mac is a native SwiftUI client for an existing [Drive installation](../drive/INSTALL.md). Browse **My Drive**, use separate spaces, keep selected files in Finder and edit them with Mac applications. Closing the window leaves sync running in the menu bar.
 
 ![Drive for Mac with online-only recordings, several files kept in Finder and a starred folder](../docs/impl/drive/mac.png)
 
@@ -10,8 +10,8 @@ Use macOS 27 or later. This is a preview. Start with a disposable account and ke
 
 1. [Build the app](#build-and-test) on the Mac. Copy `Drive.app` to Applications and open it.
 2. Enter your **Drive web address**, such as `https://drive.example.org`. Drive discovers the Sync API even if it is on a different host. Check both addresses before continuing. **Advanced** accepts a separate API origin. HTTP is limited to loopback development servers.
-3. Use your Drive username and password, or sign in with your identity provider in the system browser. Choose **Open Drive for Mac** on the return page. Self-hosters using SSO must serve the [updated Drive callback](../docs/oidc.md#drive-for-mac). Account creation and invitations start in Drive on the web.
-4. Choose **Pair with another device**. In your signed-in browser, open **Devices**. Check the Mac label, pairing code and fingerprint on both devices before approving full access. Alternatively, use the complete recovery key or the recovery text file. Keep it outside Drive.
+3. Use your Drive username and password, or sign in with your identity provider in the system browser. Choose **Open Drive for Mac** on the return page. Self-hosters using SSO must serve the [updated Drive callback](../docs/oidc.md#drive-for-mac). Follow invitations in Drive on the web. On a server that offers a readable home, check the storage disclosure before continuing. The server operator can read the files in that space.
+4. For an existing encrypted home, choose **Pair with another device**. In your signed-in browser, open **Devices**. Check the Mac label, pairing code and fingerprint on both devices before approving full access. Alternatively, use the complete recovery key or the recovery text file. Keep it outside Drive.
 5. Choose a new or empty folder. The default is `~/Drive`. Start with **Choose what to keep** for a large account. The default keeps existing cloud items online until selected. To mirror everything, choose **All files and new folders**.
 6. Add a small file in Finder. Wait for **Uploaded** in Activity and open it in the browser. Rename it there and watch Finder update. Pause sync, edit the file locally, quit and reopen Drive, then resume and check the new version in the browser.
 
@@ -52,6 +52,14 @@ For a separate web build machine, run `./macOS/build-demo.sh --web-only`, transf
 - **Activity** distinguishes local staging from confirmed uploads. Transfer progress counts file bytes. The upload and download speeds use completed HTTP request and response bodies over a recent window, including metadata. Cached reads may produce no network traffic.
 - **Sync issues** includes changes that need review. If two devices edit a file independently, look for a Finder conflict copy and check **Version history**. Save copies to compare edits. Restoring a version creates a new version and retains the previous history. If an edit arrives while you review it, reopen the history before choosing again.
 
+### Spaces and external files
+
+Check the badge beside the folder name for **Server-readable** or **End-to-end encrypted**. A new OIDC login can open a server-readable home on installations that allow this. To open a vault, use **Unlock encrypted spaces**. On the first device, save the numbered recovery file and verify two groups. Additional devices need approval or recovery for encrypted access.
+
+Choose **New space** to create an independent tree. The operator controls which profiles are available. An encrypted vault can sit beside a readable home. For regular files, use **Make a copy** to copy a file across confidentiality boundaries. Read the disclosure before confirming. The original stays where it is.
+
+A [native storage pool](../docs/space-storage.md#native-files) adds a publication indicator next to the badge. Select it to see the stored and published revisions and when the server last checked the external files. Pending uploads from this Mac appear in **Activity**. For a readable space, **Review access** lets an owner with a primary device approve a server writer. **Review import** first shows the configured source, file and folder counts and total size. Approval enables two-way sync with that folder or bucket. External readers follow its own access controls. Encrypted spaces publish opaque protected files and require a Sync client to edit them.
+
 ### Removals and recovery
 
 In **Trash**, use **Restore** or choose **Restore as** from the item menu to avoid a name collision. **Delete permanently** and **Empty Trash** require a connection and a second confirmation. Review the counts, which include nested files and folders. Removing a shared shortcut leaves the shared files and permissions in place. A late edit received after its folder was permanently removed appears in Trash for a separate decision.
@@ -82,11 +90,11 @@ Sharing a folder or file on the web gives it a separate space. Drive follows the
 
 ### Scope and local data
 
-One Mac profile mirrors one personal encrypted My Drive space. Shared folders and files reachable from My Drive work in the app and Finder. Use the web app for rich document controls and server-readable filesystem libraries. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
+One Mac profile connects to one account. Its home, owned spaces and shared folders are available in the app and Finder. Use the web app for rich document controls and older filesystem libraries. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
 
 Use a dedicated local volume. Avoid nesting Drive under another sync tool. Drive skips dotfiles, temporary Office lock files and partial browser downloads. Symlinks, hard-linked files, nested mounts, unsafe names and names that collide under case or Unicode normalization can require attention. The mirror checks full directory listings and scans file metadata. Size the offline selection for the Mac’s disk, network and memory.
 
-The signed [Rust helper](../crates/drive-desktop/src/lib.rs) uses the same Sync client and file format as Drive on the web. It communicates with Swift over pipes. It holds an exclusive lock on the local profile. Finder events trigger reconciliation, with a periodic scan to catch missed changes. The login Keychain stores a per-profile wrapping key. The helper protects replica values with that key and stores encrypted chunks. The mirror index under `~/Library/Application Support/org.fsync.drive.mac` includes account details, local paths, file metadata and recent activity in readable form. Access to the signed-in Mac account gives access to local files, temporary previews and recovery copies.
+The signed [Rust helper](../crates/drive-desktop/src/lib.rs) uses the same Sync client and file format as Drive on the web. It communicates with Swift over pipes. It holds an exclusive lock on the local profile. Finder events trigger reconciliation, with a periodic scan to catch missed changes. The login Keychain stores a per-profile wrapping key. The helper protects replica values with that key. Cached chunks use the space’s format. A server-readable space can also leave readable bytes on this Mac. The mirror index under `~/Library/Application Support/org.fsync.drive.mac` includes account details, local paths, file metadata and recent activity in readable form. Access to the signed-in Mac account gives access to local files, temporary previews and recovery copies.
 
 ## Build and test
 

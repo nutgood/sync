@@ -69,6 +69,9 @@ private struct Trail: View {
             if model.tab == .drive && model.search.isEmpty,
                let privacy = model.current?.confidentiality ?? model.status?.storage?.confidentiality {
                 PrivacyBadge(mode: privacy)
+                let spaceRoot = model.current?.share ?? Item.root
+                NativeFilesControl(root: spaceRoot, privacy: privacy)
+                    .id(spaceRoot)
             }
             Spacer(minLength: 10)
             if let selected = model.chosen {
