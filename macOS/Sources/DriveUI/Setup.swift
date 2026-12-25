@@ -46,10 +46,10 @@ private struct WelcomePanel: View {
                 }
                 Spacer()
                 Group {
-                    if let privacy = model.status?.storage?.confidentiality {
-                        PrivacyBadge(mode: privacy)
-                    } else if model.status?.phase == "storage" {
+                    if model.status?.phase == "storage" {
                         PrivacyBadge(mode: .plaintext)
+                    } else if step == 2, let privacy = model.status?.storage?.confidentiality {
+                        PrivacyBadge(mode: privacy)
                     } else {
                         Label("Drive for Mac", systemImage: "laptopcomputer")
                     }
