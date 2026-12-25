@@ -34,6 +34,11 @@ impl ObjectWriter {
     /// Wrap a sequence of independently scanned blocks. Call
     /// [`ScanPipeline::flush`] before returning to the serial writer.
     pub fn pipeline(&mut self, start: Option<StartSeal>) -> ScanPipeline<'_> {
+        // Host sealers implement the encrypted profile only.
+        let start = match self.storage {
+            super::Storage::E2ee(_) => start,
+            super::Storage::Plaintext(_) => None,
+        };
         ScanPipeline {
             writer: self,
             start,

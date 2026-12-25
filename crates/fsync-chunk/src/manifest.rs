@@ -203,7 +203,7 @@ fn check_media_type(m: &Option<String>) -> Result<(), ManifestError> {
     }
 }
 
-fn check_refs(refs: &[ChunkRef]) -> Result<(), ManifestError> {
+pub(crate) fn check_refs(refs: &[ChunkRef]) -> Result<(), ManifestError> {
     if refs.is_empty() || refs.len() > MAX_REFS {
         return Err(ManifestError::Limits);
     }
@@ -217,7 +217,7 @@ fn check_refs(refs: &[ChunkRef]) -> Result<(), ManifestError> {
 }
 
 /// C-11.5 steps 2-4 and 6 on a root manifest, plus the step 5 checks visible in the root.
-fn check_root(m: &Manifest) -> Result<(), ManifestError> {
+pub(crate) fn check_root(m: &Manifest) -> Result<(), ManifestError> {
     check_media_type(&m.media_type)?;
     match &m.content {
         Content::Inline(data) => {

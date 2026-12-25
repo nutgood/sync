@@ -17,6 +17,7 @@ mod edges;
 mod error;
 mod keys;
 mod manifest;
+pub mod plaintext;
 mod read;
 mod writer;
 

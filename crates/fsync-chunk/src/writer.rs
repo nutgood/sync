@@ -15,6 +15,13 @@ use crate::error::{ChunkError, ManifestError};
 use crate::keys::SpaceChunking;
 use crate::manifest::{Content, Manifest, SubManifest, SubRef};
 
+use crate::plaintext::Plaintext;
+
+enum Storage {
+    E2ee(FileKey),
+    Plaintext(Plaintext),
+}
+
 /// Result of one [`ObjectWriter::write`] call.
 #[derive(Debug)]
 pub struct WriteProgress {
@@ -47,7 +54,7 @@ pub struct FinishedObject {
 /// refs, and the edge list.
 pub struct ObjectWriter {
     space: Arc<SpaceChunking>,
-    fk: FileKey,
+    storage: Storage,
     cut: Option<CutState>,
     /// Bytes of the current, unterminated chunk.
     buf: Vec<u8>,
@@ -76,9 +83,19 @@ impl ObjectWriter {
     /// A writer for one object version under a fresh `fk` (C-12.1: a fresh random FK per
     /// root manifest; the caller generates it with `FileKey::generate()`).
     pub fn new(space: Arc<SpaceChunking>, fk: FileKey) -> Self {
+        Self::with_storage(space, Storage::E2ee(fk))
+    }
+
+    /// Use the same chunk boundaries and ordered edge list with clear
+    /// containers bound to the signed plaintext space.
+    pub fn plaintext(space: Arc<SpaceChunking>, scope: Plaintext) -> Self {
+        Self::with_storage(space, Storage::Plaintext(scope))
+    }
+
+    fn with_storage(space: Arc<SpaceChunking>, storage: Storage) -> Self {
         ObjectWriter {
             space,
-            fk,
+            storage,
             cut: Some(CutState::new()),
             buf: Vec::new(),
             pending: Vec::new(),
@@ -136,8 +153,15 @@ impl ObjectWriter {
         Ok(WriteProgress { consumed, sealed })
     }
 
+    fn pack_buffer(&self) -> Result<(ChunkRef, SealedChunk), ChunkError> {
+        match self.storage {
+            Storage::E2ee(_) => seal_data_chunk(&self.space, &self.buf),
+            Storage::Plaintext(scope) => scope.data(&self.buf),
+        }
+    }
+
     fn seal_buffer(&mut self, sealed: &mut Vec<SealedChunk>) -> Result<(), ChunkError> {
-        let (r, sc) = seal_data_chunk(&self.space, &self.buf)?;
+        let (r, sc) = self.pack_buffer()?;
         self.buf.clear();
         sealed.push(sc);
         if let Some(sub) = self.add_ref(r)? {
@@ -232,7 +256,10 @@ impl ObjectWriter {
             return Err(ChunkError::TooLarge);
         }
         let sm = SubManifest { refs };
-        let (sr, sc) = sm.seal(&self.fk)?;
+        let (sr, sc) = match &self.storage {
+            Storage::E2ee(fk) => sm.seal(fk)?,
+            Storage::Plaintext(scope) => scope.sub(&sm)?,
+        };
         self.edges.push(sr.id)?;
         for r in &sm.refs {
             self.edges.push(r.id)?;
@@ -261,7 +288,7 @@ impl ObjectWriter {
             Content::Inline(core::mem::take(&mut self.buf))
         } else {
             if !self.buf.is_empty() {
-                let (r, sc) = seal_data_chunk(&self.space, &self.buf)?;
+                let (r, sc) = self.pack_buffer()?;
                 self.buf.clear();
                 sealed.push(sc);
                 if let Some(sub) = self.add_ref(r)? {
@@ -287,7 +314,10 @@ impl ObjectWriter {
             media_type,
             content,
         };
-        let root = manifest.seal_root(&self.fk)?;
+        let root = match &self.storage {
+            Storage::E2ee(fk) => manifest.seal_root(fk)?,
+            Storage::Plaintext(scope) => scope.manifest(&manifest)?,
+        };
         let manifest_id = ManifestId(root.id.0);
         sealed.push(root);
         let edges = core::mem::take(&mut self.edges).into_vec();
