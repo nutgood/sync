@@ -306,7 +306,7 @@ fn validate_positions(
             .map_err(|e| e.space_id(sid))?;
         let h = a
             .head
-            .ok_or_else(|| ApiError::internal("space without head"))?;
+            .ok_or_else(|| ApiError::internal("space without head").space_id(sid))?;
         if s.seq.saturating_add(1) < h.oldest_seq {
             return Err(ApiError::new(ErrorCode::SeqTruncated)
                 .oldest_seq(h.oldest_seq)
@@ -955,7 +955,8 @@ impl Conn {
                         &session.device_id,
                         s.seq,
                         now,
-                    )?;
+                    )
+                    .map_err(|e| ApiError::from(e).space_id(s.space_id.0))?;
                 }
                 Ok::<_, ApiError>(starts)
             })

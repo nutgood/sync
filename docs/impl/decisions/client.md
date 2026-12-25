@@ -2432,7 +2432,10 @@ readable until the host deletes it.
    SUBSCRIBE affects only its own spaces. On `unavailable`, `rate_limited` or `internal`,
    retry that message from the latest verified positions on the same connection. Keep a
    separate C-17.2 backoff per message and wait at least `retry_after` seconds when present.
-   Other subscriptions and the outbox continue. For other rejections, catch the spaces up
+   Retry a named space separately. After two consecutive `internal` errors without
+   a matching space ID, divide the request in half to isolate a broken space. Both halves
+   inherit the delay. Space retries on a connection are at least 100 ms apart. Other
+   subscriptions and the outbox continue. For other rejections, catch the spaces up
    over HTTP, drop any space named by the problem's `space_id` from that message and
    resubscribe the rest.
 3. Messages:

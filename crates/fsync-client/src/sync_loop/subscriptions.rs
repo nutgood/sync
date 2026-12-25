@@ -7,21 +7,28 @@ use fsync_proto::realtime::{Subscribe, SubscribeSpace};
 
 struct Batch {
     ids: Vec<SpaceId>,
+    retry: Retry,
+}
+
+#[derive(Clone, Default)]
+struct Retry {
     backoff: Backoff,
+    unnamed_internal: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Subscriptions {
     sent: BTreeMap<u64, Batch>,
-    // Order ties by the original request id. A slot stays reserved while a
-    // batch is deferred, so a follow notification cannot duplicate it.
-    waiting: BTreeMap<(u64, u64), Batch>,
+    // Break ties by request id, then first/second half. A slot stays
+    // reserved while deferred, so a follow cannot duplicate it.
+    waiting: BTreeMap<(u64, u64, bool), Batch>,
+    next_retry: u64,
 }
 
 impl Subscriptions {
     pub(super) async fn add(&mut self, rt: &RtConn, cells: &[Rc<SpaceCell>]) -> Result<(), Error> {
         for chunk in cells.chunks(SUBSCRIBE_PER_MESSAGE) {
-            self.send(rt, chunk, Backoff::new()).await?;
+            self.send(rt, chunk, Retry::default()).await?;
         }
         Ok(())
     }
@@ -30,7 +37,7 @@ impl Subscriptions {
         &mut self,
         rt: &RtConn,
         cells: &[Rc<SpaceCell>],
-        backoff: Backoff,
+        retry: Retry,
     ) -> Result<(), Error> {
         let spaces = cells
             .iter()
@@ -50,7 +57,7 @@ impl Subscriptions {
             id,
             Batch {
                 ids: cells.iter().map(|c| c.id).collect(),
-                backoff,
+                retry,
             },
         );
         Ok(())
@@ -71,13 +78,43 @@ impl Subscriptions {
             return Some(batch.ids);
         }
         let hinted = problem.retry_after.unwrap_or(0).saturating_mul(1000);
-        let delay = hinted.max(batch.backoff.next_delay());
-        self.waiting.insert((now.saturating_add(delay), id), batch);
+        let delay = hinted.max(batch.retry.backoff.next_delay());
+        let due = now.saturating_add(delay);
+        let named = problem
+            .space_id
+            .and_then(|space| batch.ids.iter().position(|s| *s == space));
+        let anonymous = named.is_none() && problem.code == ErrorCode::Internal;
+        let bisect = anonymous && batch.retry.unnamed_internal;
+        batch.retry.unnamed_internal = anonymous;
+        // A persistent error in one log must not silence the rest of a
+        // shared request. Isolate a named space immediately. Bisect only
+        // repeated unattributed internal errors, never a general overload.
+        let separate = if batch.ids.len() <= 1 {
+            None
+        } else if let Some(i) = named {
+            Some(vec![batch.ids.remove(i)])
+        } else if bisect {
+            Some(batch.ids.split_off(batch.ids.len() / 2))
+        } else {
+            None
+        };
+        if let Some(ids) = separate {
+            self.waiting.insert(
+                (due, id, true),
+                Batch {
+                    ids,
+                    retry: batch.retry.clone(),
+                },
+            );
+        }
+        self.waiting.insert((due, id, false), batch);
         None
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
-        self.waiting.first_key_value().map(|(&(at, _), _)| at)
+        self.waiting
+            .first_key_value()
+            .map(|(&(at, _, _), _)| at.max(self.next_retry))
     }
 
     pub(super) async fn retry_due(
@@ -105,7 +142,11 @@ impl Subscriptions {
                 })
                 .collect();
             if !cells.is_empty() {
-                self.send(rt, &cells, batch.backoff).await?;
+                self.send(rt, &cells, batch.retry).await?;
+                // Limit retries to ten per second on a connection, even
+                // after bisection or a browser resuming from a long sleep.
+                self.next_retry = now.saturating_add(100);
+                break;
             }
         }
         Ok(())
@@ -118,6 +159,110 @@ mod tests {
     use crate::objects::tests::setup;
     use fsync_proto::ids::NodeId;
     use pollster::block_on;
+
+    #[test]
+    fn a_named_failure_leaves_other_spaces_live_and_respects_retry_after() {
+        let (server, sync, first) = setup("split@drive.invalid");
+        server.enable_realtime();
+        block_on(async {
+            let other = sync.create_space("second").await.unwrap();
+            sync.flush().await.unwrap();
+            let inner = &sync.inner;
+            let rt = connect(inner).await.unwrap().unwrap().rt;
+            let mut pending = Subscriptions::default();
+            let mut reserved = BTreeSet::from([first.id(), other.id()]);
+            let mut failure = Problem::new(ErrorCode::Internal, "bad row");
+            failure.space_id = Some(first.id());
+            failure.retry_after = Some(2);
+            server
+                .state
+                .borrow_mut()
+                .reject_subscriptions
+                .push_back(failure.clone());
+            pending.add(&rt, &followed(inner)).await.unwrap();
+            let msg = rt.recv().await.unwrap().unwrap();
+            let Frame::Reject(problem) = msg.frame else {
+                panic!("expected REJECT")
+            };
+            assert!(pending.reject(msg.id, &problem, 0).is_none());
+            assert_eq!(pending.deadline(), Some(2000));
+            pending
+                .retry_due(inner, &rt, &mut reserved, 2000)
+                .await
+                .unwrap();
+            let ack = rt.recv().await.unwrap().unwrap();
+            assert!(matches!(ack.frame, Frame::Ack(_)));
+            assert_eq!(pending.ack(ack.id), Some(vec![other.id()]));
+            assert_eq!(pending.deadline(), Some(2100));
+            server
+                .state
+                .borrow_mut()
+                .reject_subscriptions
+                .push_back(failure);
+            pending
+                .retry_due(inner, &rt, &mut reserved, 2100)
+                .await
+                .unwrap();
+            let failed = rt.recv().await.unwrap().unwrap();
+            let Frame::Reject(problem) = failed.frame else {
+                panic!("expected REJECT")
+            };
+            assert!(pending.reject(failed.id, &problem, 2100).is_none());
+            assert_eq!(pending.deadline(), Some(4100));
+            let state = server.state.borrow();
+            assert_eq!(state.subscriptions.len(), 3);
+            assert_eq!(state.subscriptions[2].2.len(), 1);
+            assert_eq!(state.subscriptions[2].2[0].space_id, first.id());
+        });
+    }
+
+    #[test]
+    fn only_repeated_unnamed_internal_errors_bisect_the_request() {
+        let ids = (0..1000)
+            .map(|n: u128| SpaceId(n.to_be_bytes()))
+            .collect::<Vec<_>>();
+        let mut pending = Subscriptions::default();
+        pending.sent.insert(
+            1,
+            Batch {
+                ids: ids.clone(),
+                retry: Retry::default(),
+            },
+        );
+        let mut now = 0;
+        for (id, code) in [
+            (1, ErrorCode::Internal),
+            (2, ErrorCode::Unavailable),
+            (3, ErrorCode::RateLimited),
+            (4, ErrorCode::Internal),
+        ] {
+            assert!(
+                pending
+                    .reject(id, &Problem::new(code, "busy"), now)
+                    .is_none()
+            );
+            assert_eq!(pending.waiting.len(), 1);
+            let ((due, ..), batch) = pending.waiting.pop_first().unwrap();
+            assert!(due > now);
+            now = due;
+            assert_eq!(batch.ids, ids);
+            pending.sent.insert(id + 1, batch);
+        }
+        let mut problem = Problem::new(ErrorCode::Internal, "unknown");
+        problem.retry_after = Some(60);
+        assert!(pending.reject(5, &problem, now).is_none());
+        assert_eq!(pending.waiting.len(), 2);
+        let due = now + 60_000;
+        assert_eq!(pending.waiting[&(due, 5, false)].ids, ids[..500]);
+        assert_eq!(pending.waiting[&(due, 5, true)].ids, ids[500..]);
+        for (id, half) in [6, 7].into_iter().zip(ids.chunks(500)) {
+            let (_, batch) = pending.waiting.pop_first().unwrap();
+            pending.sent.insert(id, batch);
+            let rejected = Problem::new(ErrorCode::SeqTruncated, "truncated");
+            assert_eq!(pending.reject(id, &rejected, due).unwrap(), half);
+        }
+        assert_eq!(pending.deadline(), None);
+    }
 
     #[test]
     fn deferred_request_uses_current_positions_and_frees_dropped_slots() {
