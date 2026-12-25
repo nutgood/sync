@@ -1936,3 +1936,65 @@ async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
 fn native_e2ee_disk() {
     run_local(native_vault(TestOptions::default(), None));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "native folder batch and idle scan timing on disposable storage"]
+fn native_batch() {
+    use std::time::Instant;
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = TestEnv::start(native_options(&dir)).await;
+        let owner = env.person("batch@example.org");
+        let device = env.device(&owner, "Desktop", DeviceOpts::http_only()).await;
+        device.sync.sign_in_plaintext().await.unwrap();
+        let space = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        space.enable_native().await.unwrap();
+        let baseline = published(&env, &space).await;
+        let root = disk_root(&dir, None)
+            .join("spaces")
+            .join(space.id().to_hex())
+            .join("files");
+        let count = std::env::var("FSYNC_TEST_BATCH_FILES")
+            .ok()
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or(100);
+        assert!((1..=10_000).contains(&count));
+        let folder = root.join("reports");
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..count {
+            std::fs::write(
+                folder.join(format!("item-{i}.bin")),
+                data(&format!("file-{i}"), 4096),
+            )
+            .unwrap();
+        }
+        let start = Instant::now();
+        let committed = published(&env, &space).await;
+        assert!(committed.head > baseline.head);
+        let import = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..3 {
+            let idle = published(&env, &space).await;
+            assert_eq!(idle.head, committed.head);
+        }
+        let idle = start.elapsed() / 3;
+        device.flush().await;
+        assert_eq!(space.list("/reports").await.unwrap().len(), count);
+        let n = space.node("/reports/item-0.bin").await.unwrap().unwrap();
+        assert_eq!(n.read_all().await.unwrap(), data("file-0", 4096));
+        std::fs::write(folder.join("item-0.bin"), b"changed").unwrap();
+        published(&env, &space).await;
+        device.flush().await;
+        assert_eq!(n.read_all().await.unwrap(), b"changed");
+        println!(
+            "NATIVE_BATCH files={count} bytes=4096 import_ms={:.2} idle_ms={:.2}",
+            import.as_secs_f64() * 1000.,
+            idle.as_secs_f64() * 1000.
+        );
+    });
+}
