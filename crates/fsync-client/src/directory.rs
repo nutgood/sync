@@ -89,6 +89,15 @@ impl NodeInfo {
 pub struct Directory(Rc<ProvTree>, SpaceId);
 
 impl Directory {
+    /// Compare two immutable snapshots, including pending local edits.
+    /// Useful for reusing a cached listing across independent client requests.
+    pub async fn same_state(&self, other: &Self) -> Result<bool, Error> {
+        Ok(self.1 == other.1
+            && (Rc::ptr_eq(&self.0, &other.0)
+                || self.0.state.state_hash().await.map_err(terr)?
+                    == other.0.state.state_hash().await.map_err(terr)?))
+    }
+
     /// Look up a node, including a trashed one.
     pub async fn entry(&self, id: NodeId) -> Result<NodeInfo, Error> {
         let r = self
