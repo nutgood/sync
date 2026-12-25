@@ -2205,8 +2205,13 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
   ≤ 10,000 per connection). All-or-nothing validation for each space: `authorize_space(Read)`;
   `seq + 1 >= oldest_seq` else `seq_truncated` (+`oldest_seq`, `space_id`); `seq <= head.seq`
   and `keyring_n < keyring_len` else `invalid_request` (+`space_id`). On failure: one
-  `REJECT` and no subscription changes. On success: record positions (S-9.7.1), reply
-  `ACK {}` (SI-7, CL-2), then per space: subscribe to the space bus, then send
+  `REJECT` and no subscription changes. Validate the full message before recording any
+  positions (S-9.7.1). Open receivers before the final head read and recheck the session,
+  membership and head in each write of up to 256 positions. A transaction conflict
+  halves the page on retry. A successful full page doubles the next page up to 256.
+  If a later page fails, earlier positions are still valid observations. Discard all
+  pending receivers. On success, reply `ACK {}` (SI-7, CL-2), install the subscriptions
+  and send any
   backlog `KEYRING` (entries `n > keyring_n`, ≤ 1,000 per message) followed by `BATCHES`
   (`seq+1 ..= current`, ≤ 100 records per message), then live pushes. Both use a 2 MiB
   payload target and allow a single larger entry or record. Re-subscribing

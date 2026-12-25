@@ -331,6 +331,15 @@ struct PendingSub {
     start: StartPosition,
 }
 
+const POSITION_PAGE: usize = 256;
+
+// Every head read during an optimistic write adds a possible conflict with
+// a concurrent append. After a known rollback, halve the prefix on each
+// retry. The normal retry budget lets a busy page narrow to one space.
+fn position_prefix(len: usize, attempt: u32) -> usize {
+    len.checked_shr(attempt).unwrap_or_default().max(1).min(len)
+}
+
 /// One subscribed space (S-11.5).
 struct Sub {
     generation: u64,
@@ -897,7 +906,9 @@ impl Conn {
     /// changes halfway through, no new subscription or push is installed.
     /// Earlier groups only recorded positions a current member had presented.
     async fn prepare_subscriptions(&self, spaces: &[SubscribeSpace]) -> ApiResult<Vec<PendingSub>> {
-        const GROUP: usize = 12;
+        // One SUBSCRIBE can contain 1,000 positions. Four commits suffice
+        // without contention. Release the shared turn between pages so
+        // other reconnects can progress.
         let st = self.st.clone();
         let caller = self.caller();
         let list = spaces.to_vec();
@@ -908,7 +919,10 @@ impl Conn {
         .await?;
         drop(turn);
         let mut pending = Vec::with_capacity(spaces.len());
-        for part in spaces.chunks(GROUP) {
+        let mut remaining = spaces;
+        let mut width = POSITION_PAGE;
+        while !remaining.is_empty() {
+            let part = &remaining[..remaining.len().min(width)];
             // Listen before the final head read. Unchanged subscriptions
             // need no extra catch-up transaction per space. Lagged receivers
             // always replay from the last delivered position.
@@ -919,10 +933,13 @@ impl Conn {
             let st = self.st.clone();
             let caller = self.caller();
             let group = part.to_vec();
+            let mut attempt = 0;
             let _turn = self.share.subscribe_turn().await;
             let starts = run_write(self.st.meta.clone(), move |tx| {
+                let group = &group[..position_prefix(group.len(), attempt)];
+                attempt += 1;
                 let now = st.now_ms();
-                let starts = validate_positions(tx, &st, &caller, &group, now)?;
+                let starts = validate_positions(tx, &st, &caller, group, now)?;
                 let session = caller.ctx()?;
                 tx.prefetch_for_update(&mut group.iter().map(|s| {
                     (
@@ -930,7 +947,7 @@ impl Conn {
                         tables::position::key(&s.space_id.0, &session.device_id),
                     )
                 }))?;
-                for s in &group {
+                for s in group {
                     record_position(
                         tx,
                         &s.space_id.0,
@@ -943,6 +960,17 @@ impl Conn {
                 Ok::<_, ApiError>(starts)
             })
             .await?;
+            // Only the committed prefix can be installed. Drop the other
+            // receivers and get a fresh snapshot for the next page. Grow
+            // back toward the usual width after a page without conflict.
+            let done = starts.len();
+            debug_assert!(done > 0 && done <= part.len());
+            remaining = &remaining[done..];
+            width = if done < part.len() {
+                done
+            } else {
+                (width * 2).min(POSITION_PAGE)
+            };
             pending.extend(
                 receivers
                     .into_iter()
@@ -1525,6 +1553,19 @@ pub fn keyring_ack(r: &KeyringAppendResponse) -> Ack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_position_pages_converge_to_a_single_space() {
+        let sizes = (0..=8)
+            .map(|attempt| position_prefix(POSITION_PAGE, attempt))
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [256, 128, 64, 32, 16, 8, 4, 2, 1]);
+        for len in 1..=POSITION_PAGE {
+            assert_eq!(position_prefix(len, 0), len);
+            assert_eq!(position_prefix(len, 8), 1);
+            assert_eq!(position_prefix(len, u32::MAX), 1);
+        }
+    }
 
     /// S-11.4 push chunking, INT-1: at most 1,000 entries and 2 MiB per `KEYRING`
     /// message, at least one entry each, order kept.

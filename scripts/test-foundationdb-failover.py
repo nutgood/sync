@@ -193,6 +193,7 @@ def build_checks(release):
         "storage_shared": ["replicas_race_duplicate_groups_and_preserve_one_mapping"],
         "realtime": [
             "resume_maximum_message_across_replicas",
+            "reconnect::subscribe_while_appending_across_replicas",
             "live_cluster_realtime_across_replicas",
             "membership_refresh_queues_without_losing_subscribers",
         ],

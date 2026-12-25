@@ -6,6 +6,98 @@ use futures_util::future::join_all;
 use std::time::Instant;
 use storage_util::{NS, put_member, r, seed_space, w};
 
+// Include all metadata writers on the two replicas, even background work.
+// This is a transaction counter, not a count of client requests retried.
+fn conflicts(writer: &H, reader: &H) -> u64 {
+    [writer, reader]
+        .map(|h| {
+            h.srv
+                .server()
+                .state()
+                .meta
+                .cluster_store()
+                .unwrap()
+                .activity()
+                .conflicts
+        })
+        .iter()
+        .sum()
+}
+
+/// Exercise the handoff from backlog to pushes with active writes in the
+/// first and last pages, and on both sides of the usual page boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "concurrent reconnects with disposable PostgreSQL or FoundationDB and S3"]
+async fn subscribe_while_appending_across_replicas() {
+    let (writer, reader) = H::cluster_pair().await;
+    let (a, s) = person(&writer, "owner@example.org").await;
+    let mut idle = Vec::new();
+    for _ in 0..999 {
+        idle.push(SubscribeSpace {
+            space_id: SpaceId(seed_space(&writer, &a, NS).await),
+            seq: 0,
+            keyring_n: 1,
+        });
+    }
+    for index in [0, 255, 256, 999] {
+        let (mut hot, mut socket) = create_with_owner_socket(&writer, &reader, &a, &s).await;
+        let id = SpaceId(hot.id);
+        let mut spaces = idle.clone();
+        spaces.insert(
+            index,
+            SubscribeSpace {
+                space_id: id,
+                seq: 0,
+                keyring_n: hot.len() - 1,
+            },
+        );
+        let before = conflicts(&writer, &reader);
+        let start = Instant::now();
+        let (ack, expected) = tokio::join!(
+            async {
+                socket.send(4, Frame::Subscribe(Subscribe { spaces })).await;
+                let reply = socket.recv().await;
+                assert!(is_ack(&reply, 4), "expected ACK, got {:?}", reply.frame);
+                start.elapsed()
+            },
+            async {
+                let mut expected = Vec::new();
+                for n in 1..=32 {
+                    expected.push(commit(&writer, &s, &mut hot, &a, n).await);
+                }
+                expected
+            }
+        );
+        let count = conflicts(&writer, &reader) - before;
+        let mut received = Vec::new();
+        while received.len() < expected.len() {
+            let frame = socket.recv().await.frame;
+            let Frame::Batches(batch) = frame else {
+                panic!("expected BATCHES, got {}", frame.type_str())
+            };
+            assert_eq!(batch.space_id, id);
+            for record in batch.records {
+                assert_eq!(record.seq, received.len() as u64 + 1);
+                received.push(record.batch.to_cbor());
+            }
+        }
+        assert_eq!(received, expected);
+        // A duplicate still queued after the last page would displace this push.
+        let last = commit(&writer, &s, &mut hot, &a, 33).await;
+        let Frame::Batches(live) = socket.recv().await.frame else {
+            panic!("expected a live push")
+        };
+        assert_eq!(live.space_id, id);
+        assert_eq!(live.records.len(), 1);
+        assert_eq!(live.records[0].seq, 33);
+        assert_eq!(live.records[0].batch.to_cbor(), last);
+        println!(
+            "LIVE index={index} records=33 db_conflicts={count} ack_ms={:.2}",
+            ack.as_secs_f64() * 1000.0
+        );
+    }
+}
+
 /// Two API replicas, eight different accounts, the same thousand spaces.
 /// Seed space and membership rows directly, then exercise authentication,
 /// WebSocket subscription and durable position updates through the API.
@@ -60,6 +152,7 @@ async fn subscribe_across_replicas() {
                 }),
             )
             .to_cbor();
+            let before = conflicts(&writer, &reader);
             let start = Instant::now();
             let elapsed = join_all(sockets.into_iter().map(|mut socket| {
                 let bytes = payload.clone();
@@ -71,9 +164,10 @@ async fn subscribe_across_replicas() {
                 }
             }))
             .await;
+            let count_conflicts = conflicts(&writer, &reader) - before;
             for (client, time) in elapsed.iter().enumerate() {
                 println!(
-                    "RECONNECT spaces={count} clients={width} trial={trial} client={client} ack_ms={:.2}",
+                    "RECONNECT spaces={count} clients={width} trial={trial} client={client} db_conflicts={count_conflicts} ack_ms={:.2}",
                     time.as_secs_f64() * 1_000.0
                 );
             }
