@@ -547,7 +547,7 @@ impl ByteSource for Upload {
 
 pub(crate) struct Destination<'a>(pub(crate) &'a JsValue);
 
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "drive")]
 pub(crate) fn acknowledged(file: &JsValue, position: u64) {
     // Progress is advisory. Never turn an acknowledged upload into a
     // failed transfer because its UI has detached.
