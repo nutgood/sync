@@ -72,6 +72,7 @@ its own scale. Small differences can reflect variation between runs.
 | [Encrypted files](encrypted.csv) | 144 | Paired browser transfers on four storage configurations, three links and four sizes. |
 | [Cluster API](clusters.csv) | 96 | Two API listeners with S3, one PostgreSQL primary or seven FoundationDB processes. |
 | [Default account bursts](bursts.csv) | 120 | Five paired trials per concurrency level across four traffic patterns. Each trial reads and verifies a 256 KiB object 128 times. |
+| [Reconnects](reconnects.csv) | 396 | 36 inventory reads and 360 subscription acknowledgements across two builds and three database profiles, including warm-ups. |
 | [Database recovery](recovery.csv) | 9 | Three runs per failure scenario with three API listeners and eight writers. |
 | [FoundationDB metadata](capacity-foundationdb.csv) | 24 | Single-copy storage measurements with the same file, chunk, log and account shapes as PostgreSQL. |
 | [PostgreSQL metadata](capacity.csv) | 24 | Three samples each for five chunk distributions, files, signed batches and accounts. Bytes include table and index space. |
@@ -246,6 +247,10 @@ conflicts. An intermediate build that locked rows in separate round
 trips returned HTTP 503 under added latency. The final PostgreSQL
 implementation acquires the ordered guards in one call and allows
 independent updates for different device and space pairs.
+
+Listing 1,000 spaces took 81 ms before batching and 10 ms after on
+local PostgreSQL. With 1 ms of added database latency the median fell
+from 3,438 to 29 ms. On FoundationDB it fell from 167 to 26 ms.
 
 The eight-client median fell from 1,505 to 194 ms on local PostgreSQL,
 from 2,353 to 343 ms with the added latency, and from 2,587 to 350 ms
