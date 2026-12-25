@@ -58,6 +58,7 @@ pub(super) struct Lease {
     pub import: Option<config::Import>,
     pub pending: Option<fsync_proto::native::ImportPlan>,
     pub placement: u64,
+    pub last: Option<(u64, tree::Digest)>,
     token: [u8; 16],
 }
 
@@ -118,6 +119,15 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
             None
         };
         let token = crate::ids::random_bytes().map_err(|_| invalid("lease unavailable"))?;
+        // Consume the last complete listing at claim time. Even if this
+        // process dies after only one receipt, takeover must reconcile.
+        let current = t::space_head::T
+            .get(tx, &t::space_head::key(&space))?
+            .map_or(0, |h| h.seq);
+        let last = state
+            .published
+            .zip(state.listing.take())
+            .filter(|(seq, _)| *seq == current && state.reason.is_none() && state.root.is_some());
         state.lease = Some(token);
         state.schedule(tx, &space, Some(now + LEASE_MS))?;
         return Ok(Some(Lease {
@@ -132,6 +142,7 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
             import,
             pending: pinned.and_then(|b| b.pending),
             placement: state.placement,
+            last,
         }));
     }
     Ok(None)
@@ -220,7 +231,7 @@ impl Lease {
         .await
     }
 
-    async fn finish(self, outcome: Checked<Option<u64>>) -> ApiResult<()> {
+    async fn finish(self, outcome: Checked<reconcile::Scan>) -> ApiResult<()> {
         let st = self.st.clone();
         let now = st.now_ms();
         let immediate = run_write(st.meta.clone(), move |tx| {
@@ -229,7 +240,8 @@ impl Lease {
             };
             state.lease = None;
             let delay = match outcome {
-                Ok(seq) => {
+                Ok(reconcile::Scan { seq, listing }) => {
+                    state.listing = listing;
                     state.checked_ms = Some(now.max(0) as u64);
                     state.reason = None;
                     state.published = seq;
@@ -259,30 +271,72 @@ impl Lease {
 }
 
 /// The portable client is local to this blocking thread. Never hold a
-/// transaction while scanning a mount or reading file bodies.
+/// transaction while scanning a mount or reading file bodies. Renewal on
+/// the async runtime also covers long listings before the first file.
+async fn process(lease: Lease) -> ApiResult<()> {
+    let worker = lease.clone();
+    let mut work = tokio::task::spawn_blocking(move || {
+        let task = tokio::task::LocalSet::new();
+        tokio::runtime::Handle::current().block_on(task.run_until(reconcile::publish(&worker)))
+    });
+    let interval = std::time::Duration::from_millis(LEASE_MS as u64 / 3);
+    let outcome = loop {
+        tokio::select! {
+            finished = &mut work => break finished.unwrap_or(Err(Failure::Unavailable)),
+            _ = tokio::time::sleep(interval) => {
+                if let Err(e) = lease.fence().await {
+                    // The blocking code checks the same token before each
+                    // mutation. Wait for its handles to close before returning.
+                    let _ = work.await;
+                    break Err(e);
+                }
+            }
+        }
+    };
+    lease.finish(outcome).await
+}
+
+/// A slow volume must not serialize unrelated spaces. Bound both the
+/// number of active replicas and the amount of work per maintenance turn.
 pub(crate) async fn run(st: &AppState) -> ApiResult<u64> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
     if !st.pools.enabled() {
         return Ok(0);
     }
-    let mut completed = 0;
-    for _ in 0..16 {
+    const PARALLEL: usize = 4;
+    const LIMIT: u64 = 16;
+    let mut pending = FuturesUnordered::new();
+    let mut scheduled = 0;
+    let mut error = None;
+    while scheduled < LIMIT {
         let ctx = st.clone();
         let now = st.now_ms();
-        let Some(lease) = run_write(st.meta.clone(), move |tx| acquire(tx, &ctx, now)).await?
-        else {
-            break;
-        };
-        let worker = lease.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let task = tokio::task::LocalSet::new();
-            tokio::runtime::Handle::current().block_on(task.run_until(reconcile::publish(&worker)))
-        })
-        .await
-        .unwrap_or(Err(Failure::Unavailable));
-        lease.finish(outcome).await?;
-        completed += 1;
+        match run_write(st.meta.clone(), move |tx| acquire(tx, &ctx, now)).await {
+            Ok(Some(lease)) => {
+                pending.push(process(lease));
+                scheduled += 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(ApiError::from(e));
+                break;
+            }
+        }
+        if pending.len() == PARALLEL
+            && let Some(Err(e)) = pending.next().await
+        {
+            error.get_or_insert(e);
+        }
     }
-    Ok(completed)
+    while let Some(result) = pending.next().await {
+        if let Err(e) = result {
+            error.get_or_insert(e);
+        }
+    }
+    if scheduled == LIMIT {
+        st.kicks.kick(crate::Worker::NativeFiles);
+    }
+    error.map_or(Ok(scheduled), Err)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -362,8 +416,12 @@ mod tests {
         assert_ne!(next.token, old.token);
         assert_eq!(old.fence().await, Err(Failure::Lease));
         assert_eq!(old.commit(|_| Ok(())).await, Err(Failure::Lease));
-        next.finish(Ok(Some(0))).await.unwrap();
-        old.finish(Ok(Some(1234))).await.unwrap();
+        next.finish(Ok(reconcile::Scan::untracked(Some(0))))
+            .await
+            .unwrap();
+        old.finish(Ok(reconcile::Scan::untracked(Some(1234))))
+            .await
+            .unwrap();
         let saved = run_read(st.meta.clone(), move |tx| get::<State>(tx, STATE, &space))
             .await
             .unwrap()

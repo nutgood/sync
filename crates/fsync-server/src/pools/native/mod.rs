@@ -40,6 +40,8 @@ struct State {
     #[serde(default)]
     root: Option<String>,
     published: Option<u64>,
+    #[serde(default)]
+    listing: Option<tree::Digest>,
     checked_ms: Option<u64>,
     reason: Option<String>,
 }

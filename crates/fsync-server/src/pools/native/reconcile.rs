@@ -253,8 +253,78 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// Coalesce only genuinely new siblings. Replacements, moves and
+    /// conflicts need their individual base revisions. Keep open files
+    /// and SDK staging bounded even for a directory of very large files.
+    fn siblings(&self, paths: &[String]) -> Checked<usize> {
+        let parent = tree::parts(&paths[0])?.0;
+        let mut remaining = 8 * 1024 * 1024;
+        let mut count = 0;
+        for path in paths.iter().take(64) {
+            let ext = &self.disk[path];
+            if ext.folder
+                || ext.size > remaining
+                || self.previous.contains_key(path)
+                || self.view.live.contains_key(path)
+                || tree::parts(path)?.0 != parent
+            {
+                break;
+            }
+            remaining -= ext.size;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    async fn import_siblings(&mut self, paths: &[String]) -> Checked<()> {
+        self.lease.fence().await?;
+        let parent = self.ensure_parent(tree::parts(&paths[0])?.0).await?;
+        let mut files = Vec::with_capacity(paths.len());
+        let mut snapshots = Vec::with_capacity(paths.len());
+        for path in paths {
+            let ext = self.disk[path].clone();
+            let bytes = self.tree.read(path, &ext).await?;
+            files.push((
+                tree::parts(path)?.1.to_owned(),
+                bytes.source().await?,
+                PutOptions::default(),
+            ));
+            snapshots.push((path, ext, bytes.digest));
+        }
+        self.lease.fence().await?;
+        let nodes = parent.create_files_with_versions(files).await?;
+        self.refresh().await?;
+        let receipts: Vec<_> = nodes
+            .into_iter()
+            .zip(snapshots)
+            .map(|((node, version), (path, external, digest))| Receipt {
+                path: path.clone(),
+                node: node.id(),
+                version: Some(version),
+                external,
+                digest,
+                missing: false,
+            })
+            .collect();
+        self.lease.record_group(&receipts).await?;
+        for receipt in receipts {
+            self.previous.insert(receipt.path.clone(), receipt);
+        }
+        Ok(())
+    }
+
     async fn import(&mut self) -> Checked<()> {
-        for path in self.disk.keys().cloned().collect::<Vec<_>>() {
+        let paths = self.disk.keys().cloned().collect::<Vec<_>>();
+        let mut rest = paths.as_slice();
+        while let Some((path, tail)) = rest.split_first() {
+            let count = self.siblings(rest)?;
+            if count > 1 {
+                self.import_siblings(&rest[..count]).await?;
+                rest = &rest[count..];
+                continue;
+            }
+            rest = tail;
+            let path = path.clone();
             let ext = self.disk[&path].clone();
             let prior = self.previous.get(&path).cloned();
             if let Some(old) = &prior
@@ -485,13 +555,43 @@ impl Pass<'_> {
     }
 }
 
-pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
+pub(super) struct Scan {
+    pub seq: Option<u64>,
+    pub listing: Option<Digest>,
+}
+
+impl Scan {
+    pub fn untracked(seq: Option<u64>) -> Self {
+        Self { seq, listing: None }
+    }
+    fn complete(seq: u64, listing: Digest) -> Self {
+        Self {
+            seq: Some(seq),
+            listing: Some(listing),
+        }
+    }
+}
+
+fn fingerprint(disk: &Snapshot) -> Checked<Digest> {
+    let mut hash = blake3::Hasher::new_derive_key("sync verified external listing 1");
+    serde_json::to_writer(&mut hash, disk).map_err(|_| Failure::Unsupported)?;
+    Ok(*hash.finalize().as_bytes())
+}
+
+pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     if lease.writer.is_none() {
-        return protected::publish(lease).await;
+        return protected::publish(lease).await.map(Scan::untracked);
     }
     let tree = Tree::open(lease).await?;
     let disk = tree.scan().await?;
     lease.accept(&tree, &disk).await?;
+    // The mount guard, authenticated writer, full listing and signed
+    // Sync head are all still checked. Skip only redundant replica work.
+    if let Some((seq, saved)) = lease.last
+        && fingerprint(&disk)? == saved
+    {
+        return Ok(Scan::complete(seq, saved));
+    }
     let previous = lease.history().await?;
     let space = replica::resume(lease).await?;
     let view = View::load(&space).await?;
@@ -506,12 +606,15 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
     pass.moves().await?;
     pass.import().await?;
     if pass.deletions().await? {
-        return Ok(None);
+        return Ok(Scan::untracked(None));
     }
     pass.export().await?;
     lease.fence().await?;
     if pass.tree.scan().await? != pass.disk {
         return Err(Failure::Changed);
     }
-    Ok(Some(pass.space.verified_info()?.seq))
+    Ok(Scan::complete(
+        pass.space.verified_info()?.seq,
+        fingerprint(&pass.disk)?,
+    ))
 }

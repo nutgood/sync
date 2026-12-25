@@ -67,6 +67,22 @@ impl Lease {
         .await
     }
 
+    /// Record a bounded batch atomically after its Sync commit. A crash
+    /// in between is recovered by comparing the already committed bytes.
+    pub async fn record_group(&self, receipts: &[Receipt]) -> Checked<()> {
+        let entries = receipts
+            .iter()
+            .map(|r| Ok((key(&self.space, &r.path), encode_row(Table::Host, r)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        self.commit(move |tx| {
+            for (key, value) in &entries {
+                tx.put(Table::Host, key, value)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn forget(&self, path: &str) -> Checked<()> {
         let key = key(&self.space, path);
         self.commit(move |tx| {

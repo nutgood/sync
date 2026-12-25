@@ -408,6 +408,21 @@ impl Node {
         &self,
         files: Vec<(String, PutSource, PutOptions)>,
     ) -> Result<Vec<Node>, Error> {
+        Ok(self
+            .create_files_with_versions(files)
+            .await?
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect())
+    }
+
+    /// Like [`Self::create_files`], also return the exact version staged
+    /// for each input. A mirror can record it even if another writer has
+    /// already replaced the file by the time it observes the directory.
+    pub async fn create_files_with_versions(
+        &self,
+        files: Vec<(String, PutSource, PutOptions)>,
+    ) -> Result<Vec<(Node, VersionId)>, Error> {
         let mut nodes = Vec::with_capacity(files.len());
         let mut inputs = Vec::with_capacity(files.len());
         for (name, data, opts) in files {
@@ -415,8 +430,8 @@ impl Node {
             nodes.push(self.space.node_handle(node));
             inputs.push((node, name, data, opts));
         }
-        self.create_with_ids(inputs, false).await?;
-        Ok(nodes)
+        let versions = self.create_with_ids(inputs, false).await?;
+        Ok(nodes.into_iter().zip(versions).collect())
     }
 
     async fn create_with_ids(

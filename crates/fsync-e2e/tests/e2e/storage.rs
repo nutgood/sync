@@ -1983,6 +1983,23 @@ fn native_batch() {
             assert_eq!(idle.head, committed.head);
         }
         let idle = start.elapsed() / 3;
+        // Measure just the worker too. The previous timing includes two
+        // authenticated status requests and the device's local work.
+        let workers = fsync_server::Workers::new(env.server.server().state().clone());
+        let start = Instant::now();
+        for _ in 0..10 {
+            env.advance(std::time::Duration::from_secs(11));
+            let run = workers
+                .run(fsync_server::Worker::NativeFiles)
+                .await
+                .unwrap();
+            assert_eq!(run.count(fsync_server::Worker::NativeFiles), 1);
+        }
+        let scan = start.elapsed() / 10;
+        assert_eq!(
+            space.storage_status().await.unwrap().published,
+            Some(committed.head)
+        );
         device.flush().await;
         assert_eq!(space.list("/reports").await.unwrap().len(), count);
         let n = space.node("/reports/item-0.bin").await.unwrap().unwrap();
@@ -1992,9 +2009,10 @@ fn native_batch() {
         device.flush().await;
         assert_eq!(n.read_all().await.unwrap(), b"changed");
         println!(
-            "NATIVE_BATCH files={count} bytes=4096 import_ms={:.2} idle_ms={:.2}",
+            "NATIVE_BATCH files={count} bytes=4096 import_ms={:.2} idle_ms={:.2} scan_ms={:.2}",
             import.as_secs_f64() * 1000.,
-            idle.as_secs_f64() * 1000.
+            idle.as_secs_f64() * 1000.,
+            scan.as_secs_f64() * 1000.
         );
     });
 }
