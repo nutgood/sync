@@ -24,6 +24,7 @@
   import Api from "./Api.svelte";
   import Encrypted from "./Encrypted.svelte";
   import Burst from "./Burst.svelte";
+  import Reconnect from "./Reconnect.svelte";
   import Recovery from "./Recovery.svelte";
   import Capacity from "./Capacity.svelte";
   import "./performance.css";
@@ -155,6 +156,8 @@
         <Api hosted />
       {:else if hosting === "bursts"}
         <Burst />
+      {:else if hosting === "reconnects"}
+        <Reconnect />
       {:else}
         <Recovery />
       {/if}

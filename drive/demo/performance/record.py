@@ -10,6 +10,7 @@ from itertools import product
 import json
 import math
 from pathlib import Path
+import re
 import sys
 
 
@@ -258,21 +259,76 @@ def libraries(edition, paths):
                         upload_wire_bytes=sample["uploadWire"], download_wire_bytes=sample["downloadWire"])
 
 
+RECONNECT_PROFILES = ("postgres", "delayed", "foundationdb")
+RECONNECT_LOADS = (("list", 1000, 1), ("subscribe", 20, 1), ("subscribe", 1000, 1), ("subscribe", 1000, 8))
+
+
+def reconnects(edition, paths):
+    require(len(set(map(Path.resolve, paths))) == len(paths) == 6, "three subscription and three inventory logs")
+    runs = product(("subscribe", "list"), RECONNECT_PROFILES)
+    for path, (work, profile) in zip(paths, runs, strict=True):
+        log = path.read_text().splitlines()
+        expected = "foundationdb" if profile == "foundationdb" else "postgres"
+        require([line for line in log if line.startswith("REPLICAS")] ==
+                [f"REPLICAS database={expected}"], path)
+        test = "subscribe" if work == "subscribe" else "list_spaces"
+        require(log.count(f"test reconnect::{test}_across_replicas ... ok") == 1, path)
+        require(sum(line.startswith("test result: ok. 1 passed; 0 failed;") for line in log) == 1, path)
+        require(not any("FAILED" in line or "panicked at" in line for line in log), path)
+        probes = [line for line in log if line.startswith("POSTGRES")]
+        require(len(probes) == (1 if profile == "delayed" else 0), path)
+        probe = None
+        if probes:
+            match = re.fullmatch(r"POSTGRES added_ms=1 probe_ms=([0-9]+\.[0-9]+)", probes[0])
+            require(match is not None and float(match[1]) >= 1, path)
+            probe = float(match[1])
+        counts = {}
+        for line in log:
+            if not line.startswith(("RECONNECT", "INVENTORY")):
+                continue
+            if work == "list":
+                match = re.fullmatch(r"INVENTORY trial=(\d+) spaces=1000 list_ms=(\d+\.\d+)", line)
+                require(match is not None and float(match[2]) > 0, line)
+                trial, elapsed = int(match[1]), float(match[2])
+                yield (edition, profile, work, 1000, 1, trial, 0), dict(
+                    build=edition, profile=profile, work=work, spaces=1000, clients=1,
+                    trial=trial, client=0, elapsed_ms=elapsed, trial_db_conflicts=None, probe_ms=probe)
+                continue
+            fields = re.fullmatch(
+                r"RECONNECT spaces=(\d+) clients=(\d+) trial=(\d+) client=(\d+) "
+                r"db_conflicts=(\d+) ack_ms=(\d+\.\d+)", line)
+            require(fields is not None, line)
+            spaces, clients, trial, client, conflicts = map(int, fields.groups()[:5])
+            ack = float(fields[6])
+            key = (edition, profile, work, spaces, clients, trial)
+            require(counts.setdefault(key, conflicts) == conflicts and ack > 0, key)
+            yield (*key, client), dict(build=edition, profile=profile, work=work, spaces=spaces, clients=clients,
+                                      trial=trial, client=client, elapsed_ms=ack,
+                                      trial_db_conflicts=conflicts, probe_ms=probe)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=("postgres", "foundationdb", "clusters", "libraries", "encrypted", "recovery", "bursts"))
+    parser.add_argument("study", choices=("postgres", "foundationdb", "clusters", "libraries", "encrypted",
+                                           "recovery", "bursts", "reconnects"))
     parser.add_argument("inputs", type=Path, nargs="+")
     parser.add_argument("--before", type=Path, nargs="+", help="Earlier build results")
     args = parser.parse_args()
     trials = range(1, 4)
-    if args.study in ("libraries", "bursts"):
+    if args.study in ("libraries", "bursts", "reconnects"):
         if not args.before:
             parser.error(f"{args.study} requires --before")
         require(not set(map(Path.resolve, args.inputs)).intersection(map(Path.resolve, args.before)),
                 "cannot reuse a file across editions")
     elif args.before:
-        parser.error("--before is only valid for libraries and bursts")
-    if args.study == "bursts":
+        parser.error("--before is only valid for libraries, bursts and reconnects")
+    if args.study == "reconnects":
+        sets = list(reconnects("before", args.before)) + list(reconnects("after", args.inputs))
+        output(sets, [(edition, profile, work, spaces, clients, trial, client)
+                      for edition, profile, (work, spaces, clients) in
+                      product(("before", "after"), RECONNECT_PROFILES, RECONNECT_LOADS)
+                      for trial in range(6) for client in range(clients)])
+    elif args.study == "bursts":
         sets = list(bursts("before", args.before)) + list(bursts("after", args.inputs))
         output(sets, list(product(BURST_MODES, ("before", "after"), range(1, 6), (1, 4, 8))))
     elif args.study == "libraries":

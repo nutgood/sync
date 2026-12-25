@@ -197,6 +197,11 @@ try {
         await capture("FoundationDB · " + mode);
       }
     }
+    await click("Reconnects");
+    for (const load of ["List 1,000", "1 × 20", "1 × 1,000", "8 × 1,000"]) {
+      await click(load);
+      await capture("Reconnects · " + load);
+    }
     await click("Recovery");
     await capture("Recovery · Median of three trials");
     await click("Worst trial");

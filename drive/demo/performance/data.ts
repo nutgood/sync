@@ -11,6 +11,7 @@ import realtime from "../../../docs/impl/benchmarks/realtime.csv?raw";
 import pushes from "../../../docs/impl/benchmarks/pushes.csv?raw";
 import api from "../../../docs/impl/benchmarks/api.csv?raw";
 import bursts from "../../../docs/impl/benchmarks/bursts.csv?raw";
+import reconnects from "../../../docs/impl/benchmarks/reconnects.csv?raw";
 import cluster from "../../../docs/impl/benchmarks/clusters.csv?raw";
 import recovery from "../../../docs/impl/benchmarks/recovery.csv?raw";
 import encrypted from "../../../docs/impl/benchmarks/encrypted.csv?raw";
@@ -37,6 +38,7 @@ export const sources = {
   pushes,
   api,
   bursts,
+  reconnects,
   clusters: cluster,
   libraries,
   encrypted,
@@ -80,6 +82,7 @@ export const peakSamples = rows("realtime", 6);
 export const pushSamples = rows("pushes", 27);
 export const requests = rows("api", 216);
 export const burstSamples = rows("bursts", 120);
+export const reconnectSamples = rows("reconnects", 396);
 export const clusterSamples = rows("clusters", 96);
 export const encryptedSamples = rows("encrypted", 144);
 export const recoverySamples = rows("recovery", 9);
@@ -88,6 +91,7 @@ export const studies = [
   {key: "encrypted", label: "Encrypted files", title: "Encrypted transfers by storage", note: "Two paired browsers · Four self-hosted configurations"},
   {key: "clusters", label: "Cluster API", title: "Cluster throughput and latency", note: "Two APIs · Shared object store · One physical test host"},
   {key: "bursts", label: "One account", title: "FoundationDB account limits", note: "One signed session · 128 verified reads · S3 storage"},
+  {key: "reconnects", label: "Reconnects", title: "Time to resume sync", note: "Two API replicas · Five timed trials · One physical host"},
   {key: "recovery", label: "Recovery", title: "Write availability during recovery", note: "Eight signed clients · Three trials per scenario · One physical test host"},
 ] as const;
 const prices = { postgres: rows("capacity", 24), foundationdb: rows("capacity-foundationdb", 24) };

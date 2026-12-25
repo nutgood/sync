@@ -6,6 +6,7 @@
     title,
     values,
     format,
+    scaleMax = 0,
     higher = false,
     labels = ["Before", "After"],
     tone = "blue",
@@ -14,13 +15,14 @@
     title: string;
     values: number[][];
     format: (value: number) => string;
+    scaleMax?: number;
     higher?: boolean;
     labels?: string[];
     tone?: "blue" | "teal" | "violet";
     note?: string;
   } = $props();
   const numbers = $derived(values.map(median));
-  const peak = $derived(Math.max(...numbers));
+  const peak = $derived(Math.max(scaleMax, ...numbers));
   const delta = $derived(100 * (numbers[1] / numbers[0] - 1));
   const flat = $derived(Math.abs(delta) < 0.05);
 </script>

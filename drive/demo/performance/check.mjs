@@ -428,6 +428,36 @@ try {
       assert.deepEqual(await page.locator(".bar-row b").allInnerTexts(), [...times, ...writes]);
     }
   }
+  await click("Reconnects");
+  const reconnects = rawRuns(await samples("reconnects"));
+  assert.equal(reconnects.length, 396);
+  for (const [load, count, width] of [["List 1,000", 1000, 1], ["1 × 20", 20, 1], ["1 × 1,000", 1000, 1], ["8 × 1,000", 1000, 8]]) {
+    await click(load);
+    const work = load === "List 1,000" ? "list" : "subscribe";
+    const times = [];
+    const trials = [];
+    for (const profile of ["postgres", "delayed", "foundationdb"]) {
+      for (const build of ["before", "after"]) {
+        const records = reconnects.filter((r) => r.build === build && r.profile === profile
+          && r.work === work && +r.spaces === count && +r.clients === width);
+        assert.equal(records.length, width * 6);
+        const slowest = [];
+        for (let i = 0; i <= 5; i++) {
+          const group = records.filter((r) => +r.trial === i);
+          assert.deepEqual(group.map((r) => +r.client), Array.from({ length: width }, (_, j) => j));
+          assert.equal(new Set(group.map((r) => r.trial_db_conflicts)).size, 1);
+          assert.ok(group.every((r) => (r.trial_db_conflicts === "") === (work === "list")));
+          if (i) slowest.push(Math.max(...group.map((r) => +r.elapsed_ms)));
+        }
+        times.push(format([...slowest].sort((a, b) => a - b)[2]));
+        if (build === "after") trials.push(slowest.map(format));
+      }
+    }
+    await figures(times[1], times[3], times[5]);
+    assert.deepEqual(await page.locator(".bar-row b").allInnerTexts(), times);
+    assert.deepEqual(await page.locator(".series td b").allInnerTexts(),
+      trials[0].flatMap((_, i) => trials.map((site) => site[i])));
+  }
   await click("Recovery");
   const drills = rawRuns(await samples("recovery"));
   assert.equal(drills.length, 9);
@@ -461,8 +491,8 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "recovery", "capacity"]) {
-      const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", recovery: "Recovery" }[tab];
+    for (const tab of ["drive", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
+      const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", reconnects: "Reconnects", recovery: "Recovery" }[tab];
       await enter(hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
       if (hosting) await click(hosting);
       if (tab === "stages") await click("File steps");

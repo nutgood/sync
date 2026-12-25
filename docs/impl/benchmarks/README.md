@@ -1,7 +1,7 @@
 # Performance samples
 
 The [offline report](../../../drive/demo/performance/Performance.svelte)
-reads twenty CSV files in this directory. It works directly from disk, with
+reads 21 CSV files in this directory. It works directly from disk, with
 no Sync account or network connection. From the project root, run these
 commands with Node 24 and npm.
 
@@ -22,7 +22,7 @@ Install Chromium with `./node_modules/.bin/playwright install chromium`
 or set `DRIVE_BROWSER_PATH` to an existing Chromium executable. From
 `drive`, run `npm run report:check` to exercise the offline report and
 compare the exported CSV data with the sources. Run `npm run report:pdf`
-for the 82-page report at `dist/sync-performance.pdf`. For only the six Drive
+for the 86-page report at `dist/sync-performance.pdf`. For only the six Drive
 pages, pass `--drive` to the exporter after building the HTML.
 
 ```sh
@@ -40,7 +40,7 @@ node demo/performance/export.mjs ../dist/sync-sdk-transfers.html --sdk
 ```
 
 For a report that opens on the self-hosting studies, run the following
-commands from `drive`. The HTML includes every view. The 48-page PDF includes
+commands from `drive`. The HTML includes every view. The 52-page PDF includes
 the hosting studies and capacity chart.
 
 ```sh
@@ -213,6 +213,79 @@ while the 95th percentile rose from 63 to 82 ms. Compare these short
 bursts with sustained loads and ordinary browser transfers before sizing
 a deployment.
 
+### Reconnecting to many spaces
+
+**Reconnects** measures two steps separately. A space is an independent
+sync log. It can contain many files.
+
+* **List 1,000** times one authenticated HTTP request for all 1,000
+  summaries. A second API instance serves the data created through the
+  first. The harness verifies every ID in order. The new server batches
+  the database reads. Separately, the SDK can now skip a second request
+  for each unchanged space. That client saving is outside this timer.
+* The other views time one WebSocket subscription per client, from
+  sending to acknowledgement. All eight clients in the largest test
+  subscribe to the same 1,000 spaces in ID order. Four use each API.
+  The report takes the slowest client in each trial, then the median
+  across five trials. Both builds verify 8,000 persisted positions.
+  Login, listing, downloading changes and applying them are outside
+  this timer.
+
+[The raw data](reconnects.csv) includes trial zero for warm-up. Both
+builds use the [same test code](../../../crates/fsync-server/tests/realtime/reconnect.rs)
+and Rust test profile on one physical host. The two API instances run
+in one process with separate stores and share a database and local
+RustFS bucket. PostgreSQL 19 runs locally or behind a loopback proxy
+that adds 1 ms per response. `probe_ms` is the median of 20 timed
+`SELECT 1` calls through the proxy. FoundationDB 7.4.8 runs seven
+processes with triple replication. No file payload moves in these tests.
+
+The baseline (`afac453`) records 12 positions per transaction. The
+new build (`62aae60`) records up to 256 and reduces the group on commit
+conflicts. An intermediate build that locked rows in separate round
+trips returned HTTP 503 under added latency. The final PostgreSQL
+implementation acquires the ordered guards in one call and allows
+independent updates for different device and space pairs.
+
+The eight-client median fell from 1,505 to 194 ms on local PostgreSQL,
+from 2,353 to 343 ms with the added latency, and from 2,587 to 350 ms
+on FoundationDB. On the delayed PostgreSQL link the number of database
+conflicts rose from 63 to 115 across the five trials. The count includes
+background transactions on both replicas and repeats on every client
+row for that trial. Count it once. All clients got acknowledgements
+without resending their subscriptions.
+
+Use fresh disposable [cluster settings](../../scale.md) and a different
+database and object prefix for each run. Build the test binary in each
+source tree with the same harness. For the baseline, copy
+`crates/fsync-server/tests/realtime/reconnect.rs` from the measured build.
+For a local PostgreSQL or FoundationDB run, use the following commands.
+
+```sh
+binary=$(cargo test --locked -p fsync-server --features foundationdb \
+  --test realtime --no-run --message-format=json-render-diagnostics |
+  jq -ers '.[] | select(.target.name == "realtime" and .executable != null) | .executable')
+"$binary" --ignored --exact reconnect::subscribe_across_replicas --nocapture
+# With fresh settings
+"$binary" --ignored --exact reconnect::list_spaces_across_replicas --nocapture
+```
+
+For delayed PostgreSQL, use Python 3.11 or newer and psycopg 3. The
+[loopback proxy](../../../scripts/benchmark-reconnect.py) requires an
+explicit 127.0.0.1 port in the disposable PostgreSQL URL file. It
+prints the measured round trip along with the test output.
+
+```sh
+python3 scripts/benchmark-reconnect.py --test-bin "$binary" --delay-ms 1
+# With fresh settings
+python3 scripts/benchmark-reconnect.py --test-bin "$binary" --delay-ms 1 --listing
+```
+
+The separate `reconnect::subscribe_while_appending_across_replicas`
+test (`--appending` through the proxy) places a live log at index 0,
+255, 256 or 999. It checks 32 signed edits issued during reconnect and
+one more after the backlog drains, including sequence and exact content.
+
 ### Failure drills
 
 **Recovery** separates a PostgreSQL synchronous promotion, a promotion
@@ -250,6 +323,9 @@ python3 "$record" clusters runs/clusters/*.jsonl > clusters.csv
 python3 "$record" bursts runs/bursts/after/*.jsonl \
     --before runs/bursts/before/*.jsonl > bursts.csv
 python3 "$record" recovery runs/recovery/*.json > recovery.csv
+# Bash expands these in the required order for each build.
+python3 "$record" reconnects runs/after/{subscribe,list}-{postgres,delayed,fdb}.log \
+    --before runs/before/{subscribe,list}-{postgres,delayed,fdb}.log > reconnects.csv
 ```
 
 ## Sync clients
