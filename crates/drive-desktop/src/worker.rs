@@ -65,6 +65,18 @@ enum Command {
         name: String,
         confidentiality: fsync_client::Confidentiality,
     },
+    StorageStatus {
+        node: NodeId,
+    },
+    ReviewNative {
+        node: NodeId,
+        space: fsync_client::SpaceId,
+    },
+    EnableNative {
+        node: NodeId,
+        space: fsync_client::SpaceId,
+        plan: Option<fsync_client::ImportPlan>,
+    },
     Pair,
     CancelPair,
     Devices,
@@ -206,6 +218,7 @@ enum Notice {
     Paired(u64, Result<EnrollmentOutcome>),
     Scanned(Result<Outcome>),
     Usage(u64, u64),
+    StorageRead(u64, NodeId, fsync_client::SpaceId, Result<Value>),
     Refreshed(Result<()>),
     Transferred(u64, Result<Value>),
     CachedLibrary(u64, Result<(Vec<Item>, Mounts)>),
@@ -735,6 +748,12 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::StorageRead(id, node, space, result) => {
+                // A slow network request can finish after logout, a pool
+                // change or a shortcut being repointed.
+                let checked = self.storage_target(node, Some(space)).and(result);
+                respond(id, checked)?;
+            }
             Notice::Finder(id, ticket, write, result) => {
                 let job = self.finder_jobs.remove(&ticket);
                 if write {

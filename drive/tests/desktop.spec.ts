@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFile, writeFile, rename, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, writeFile, rename, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -28,13 +29,18 @@ function server(scenario: "PAIR" | "OIDC" | "FILES" | "DEVICES") {
 
 type Status = {
   phase: string; state: string; name: string; paused: boolean; online: boolean; pending: number;
-  drive?: string; api?: string;
+  drive?: string; api?: string; account?: string; space?: string;
   storage?: { confidentiality?: string; plaintextOnly: boolean; readableLogin: boolean; unlocking: boolean };
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
 type Item = { spaceRoot?: boolean; confidentiality?: string; id: string; path: string; parent: string; kind: string; version?: string; available: boolean; local: boolean; starred: boolean; top: string };
 type FinderChild = { id: string; parent: string; folder: boolean; name: string; version?: string; metadata: string; shareRoot: boolean; document: boolean };
 type Reply = {
+  publication?: {
+    space_id: string; confidentiality: string; layout: string; head: number; published?: number;
+    state: string; can_activate: boolean; import?: string;
+  };
+  plan?: {space_id: string; name: string; files: number; folders: number; bytes: number; ticket: string};
   code?: string; fingerprint?: string; backup?: string; groups?: number[];
   node?: string;
   finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; refetch?: boolean; anchor?: string; bytes?: number };
@@ -683,9 +689,10 @@ test("Finder text saves merge with the rich web document after restart", async (
   }
 });
 
-async function mixedHost() {
+async function mixedHost(storage?:string) {
   const provider = new Provider();
   const host = new Instance([], {
+    ...(storage ? {FSYNC_STORAGE_FILE:storage} : {}),
     FSYNC_ALLOW_PLAINTEXT:"true", FSYNC_HOME_CONFIDENTIALITY:"plaintext",
     FSYNC_PLAINTEXT_LOGIN:"true", FSYNC_LOCAL_LOGIN:"false", FSYNC_OIDC_REGISTRATION:"open",
   });
@@ -697,7 +704,7 @@ async function mixedHost() {
   } catch (error) { await host.cleanup(); await provider.close(); throw error; }
 }
 
-async function readableMac(app: Desktop, key: string, host: Instance, system: Page) {
+async function readableMac(app: Desktop, key: string, host: Instance, system: Page, folder = "Drive") {
   await app.unlock(key);
   await app.send("inspect", { drive:host.origin });
   const { url } = await app.send("beginOidc");
@@ -710,7 +717,7 @@ async function readableMac(app: Desktop, key: string, host: Instance, system: Pa
   await app.send("openReadable");
   expect(app.status?.phase).toBe("folder");
   expect(app.status?.storage).toMatchObject({plaintextOnly:true, confidentiality:"plaintext"});
-  await app.send("configure", {path:join(host.data, "Drive"), selection:all});
+  await app.send("configure", {path:join(host.data, folder), selection:all});
   await expect.poll(() => app.status?.state).toBe("synced");
 }
 
@@ -819,4 +826,107 @@ test("a fresh Mac opens only the readable home until vault approval, then browse
     await expect.poll(() => mac.items.find(i=>i.id===file.id)?.path).toBe("Vault (space)/Private.txt");
     expect(mac.status?.storage).toMatchObject({plaintextOnly:false,confidentiality:"plaintext"});
   } finally { await mac.stop(); await system.close(); await host.cleanup(); await provider.close(); }
+});
+
+for (const adopt of [false, true]) test("Mac external files · "+(adopt ? "review existing tree" : "enable publishing"), async ({page}) => {
+  test.skip(process.platform!=="linux", "The disposable local publisher needs Linux");
+  test.setTimeout(150_000);
+  const temp=await mkdtemp(join(tmpdir(),"drive-desktop-native-"));
+  const pool=join(temp,"pool"), source=join(temp,"archive"), config=join(temp,"storage.toml");
+  const original='[defaults]\nplaintext={pool="studio",layout="native"}\n'+
+    'e2ee={pool="studio",layout="native"}\n[pools.studio]\ndriver="filesystem"\nmount="local"\nroot='+JSON.stringify(pool)+'\n';
+  try {
+    await mkdir(pool);
+    await writeFile(config,original);
+    const {host,provider}=await mixedHost(config);
+    const key=randomBytes(32).toString("hex");
+    let mac=new Desktop(host.data);
+    const node="0".repeat(32);
+    const status=async(root=node)=>(await mac.send("storageStatus",{node:root})).publication;
+    try {
+      await readableMac(mac,key,host,page);
+      const {account,space}=mac.status!;
+      expect(account).toMatch(/^[0-9a-f]{64}$/);
+      expect(space).toMatch(/^[0-9a-f]{32}$/);
+      // The account's first device already holds its primary identity.
+      // A fresh OIDC login on a second device cannot authorize a writer.
+      expect(await status()).toMatchObject({space_id:space, layout:"native", state:"awaiting_approval", can_activate:true});
+      const ceremony=await mac.send("unlockSpaces");
+      const groups=ceremony.backup!.split("-");
+      await mac.send("confirmBackup",{answers:ceremony.groups!.map(i=>[i,groups[i-1]])});
+      await expect.poll(async()=> (await status())?.can_activate).toBe(true);
+      await expect(mac.send("enableNative",{node:"1".repeat(32),space})).rejects.toThrow();
+      await expect(mac.send("enableNative",{node,space:"1".repeat(32)})).rejects.toThrow();
+      if (!adopt) {
+        const device=join(host.data,"second");
+        await mkdir(device);
+        const fresh=new Desktop(device);
+        try {
+          await readableMac(fresh,randomBytes(32).toString("hex"),host,page,"Second Drive");
+          const view=(await fresh.send("storageStatus",{node})).publication;
+          expect(view).toMatchObject({space_id:space, state:"awaiting_approval",can_activate:false});
+          await expect(fresh.send("enableNative",{node,space})).rejects.toThrow();
+        } finally { await fresh.stop(); }
+      }
+      const external=adopt ? source : join(pool,"spaces",space!,"files");
+      const local=join(host.data,"Drive");
+      let plan:Reply["plan"];
+      if (adopt) {
+        await mkdir(join(source,"Reports"),{recursive:true});
+        const file=join(source,"Reports","May.txt");
+        await writeFile(file,"Hello");
+        await mac.stop();
+        await host.stop();
+        await writeFile(config,original+'[imports.'+space+']\nowner="'+account+'"\npool="studio"\nname="Studio archive"\nroot='+JSON.stringify(source)+'\n');
+        await host.start(false,assets);
+        mac=new Desktop(host.data);
+        await mac.unlock(key);
+        await expect.poll(async()=> (await status())?.import).toBe("Studio archive");
+        await expect(mac.send("enableNative",{node,space})).rejects.toThrow();
+        const stale=(await mac.send("reviewNative",{node,space})).plan!;
+        expect(stale).toMatchObject({name:"Studio archive",space_id:space,files:1,folders:1,bytes:5});
+        expect(JSON.stringify(stale)).not.toContain(temp);
+        await writeFile(file,"Changed");
+        await expect(mac.send("enableNative",{node,space,plan:stale})).rejects.toThrow();
+        expect((await status())?.can_activate).toBe(true);
+        plan=(await mac.send("reviewNative",{node,space})).plan;
+        expect(plan?.bytes).toBe(7);
+      }
+      await expect.poll(()=>mac.status?.state).toBe("synced");
+      const approved=await mac.send("enableNative",{node,space,plan});
+      expect(approved.publication?.can_activate).toBe(false);
+      const read=(path:string)=>readFile(path,"utf8").catch(()=>"");
+      if (adopt) {
+        await expect.poll(()=>read(join(local,"Reports","May.txt")),{timeout:40_000}).toBe("Changed");
+      }
+      await writeFile(join(local,"Script.txt"),"written on Mac");
+      await mac.send("changed");
+      await expect.poll(()=>read(join(external,"Script.txt")),{timeout:40_000}).toBe("written on Mac");
+      await writeFile(join(external,"Script.txt"),"written in the archive");
+      await expect.poll(()=>read(join(local,"Script.txt")),{timeout:40_000}).toBe("written in the archive");
+      await expect.poll(async()=> (await status())?.state,{timeout:30_000}).toBe("published");
+      const done=(await status())!;
+      expect(done.published).toBe(done.head);
+      await mac.send("createSpace",{name:"Vault",confidentiality:"e2ee"});
+      await expect.poll(()=>mac.items.some(i=>i.spaceRoot && i.path==="Vault")).toBe(true);
+      const vault=mac.items.find(i=>i.spaceRoot && i.path==="Vault")!;
+      const protectedSpace=(await status(vault.id))!;
+      expect(protectedSpace).toMatchObject({confidentiality:"e2ee",layout:"native",can_activate:false});
+      expect(protectedSpace.space_id).not.toBe(space);
+      await expect(mac.send("enableNative",{node:vault.id,space})).rejects.toThrow();
+      const input=join(host.data,"Secret.txt");
+      await writeFile(input,"private to the vault");
+      await mac.send("upload",{parent:vault.id,source:input});
+      const opaque=join(pool,"spaces",protectedSpace.space_id,"files");
+      await expect.poll(()=>readdir(opaque).catch(()=>[]),{timeout:30_000}).toHaveLength(1);
+      const [name]=await readdir(opaque);
+      expect(name.endsWith(".fsync")).toBe(true);
+      expect(name).not.toContain("Secret");
+      expect((await readFile(join(opaque,name))).includes("private to the vault")).toBe(false);
+      expect(await readdir(external)).not.toContain("Secret.txt");
+      await mac.send("pause",{on:true});
+      await expect(mac.send("storageStatus",{node})).rejects.toThrow();
+      await expect(mac.send("enableNative",{node,space})).rejects.toThrow();
+    } finally { await mac.stop(); await host.cleanup(); await provider.close(); }
+  } finally { await rm(temp,{recursive:true,force:true}); }
 });

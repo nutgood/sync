@@ -141,6 +141,17 @@ impl Worker {
             }
             OpenReadable => self.open_readable().await?,
             UnlockSpaces => return Ok(Some(self.unlock_spaces().await?)),
+            StorageStatus { node } => {
+                self.inspect_storage(id, node, None)?;
+                return Ok(None);
+            }
+            ReviewNative { node, space } => {
+                self.inspect_storage(id, node, Some(space))?;
+                return Ok(None);
+            }
+            EnableNative { node, space, plan } => {
+                return Ok(Some(self.enable_native(node, space, plan).await?));
+            }
             CancelUnlock => self.cancel_unlock().await?,
             ConfirmBackup { answers } => self.confirm_backup(answers).await?,
             CreateSpace {

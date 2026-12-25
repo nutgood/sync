@@ -1,7 +1,8 @@
 //! Storage choice and optional in-place vault enrollment. The SDK verifies
 //! existing roots. Operator defaults only apply when a home is first created.
 use super::*;
-use fsync_client::Confidentiality;
+use fsync_client::{Confidentiality, ImportPlan, SpaceId};
+use fsync_tree::ROOT;
 
 impl Worker {
     pub(super) async fn needs_readable_consent(&self) -> Result<bool> {
@@ -102,6 +103,71 @@ impl Worker {
             result => result?,
         }
         self.approved().await
+    }
+
+    // The UI names a space by its projected root. Unknown item IDs usually
+    // fall through to My Drive for file operations. Never allow that fallback
+    // to redirect a permission change.
+    pub(super) fn storage_target(&self, root: NodeId, expected: Option<SpaceId>) -> Result<Space> {
+        self.phase_is(&["ready"])?;
+        if self.profile()?.paused {
+            return Err(message("Resume sync to check external storage."));
+        }
+        let target = self.target(root, false)?;
+        if target.node != ROOT || expected.is_some_and(|id| id != target.space.id()) {
+            return Err(Error::Changed);
+        }
+        Ok(target.space)
+    }
+
+    /// A slow status read or import inventory must not block Finder requests.
+    pub(super) fn inspect_storage(
+        &self,
+        id: u64,
+        root: NodeId,
+        review: Option<SpaceId>,
+    ) -> Result<()> {
+        let space = self.storage_target(root, review)?;
+        let tx = self.tx.clone();
+        tokio::task::spawn_local(async move {
+            let result = if review.is_some() {
+                space
+                    .review_native()
+                    .await
+                    .map(|plan| json!({"plan": plan}))
+                    .map_err(Error::from)
+            } else {
+                match space.storage_status().await {
+                    Ok(status) => Ok(json!({"publication": status})),
+                    // Older Sync servers have no storage endpoint.
+                    Err(fsync_client::Error::Server {
+                        code: fsync_client::ProtoErrorCode::NotFound,
+                        ..
+                    }) => Ok(json!({})),
+                    Err(e) => Err(Error::from(e)),
+                }
+            };
+            let _ = tx.send(Notice::StorageRead(id, root, space.id(), result));
+        });
+        Ok(())
+    }
+
+    pub(super) async fn enable_native(
+        &mut self,
+        root: NodeId,
+        expected: SpaceId,
+        plan: Option<ImportPlan>,
+    ) -> Result<Value> {
+        self.require_idle()?;
+        let space = self.storage_target(root, Some(expected))?;
+        let publication = if let Some(plan) = plan {
+            space.adopt_native(plan).await?
+        } else {
+            space.enable_native().await?
+        };
+        self.schedule(Duration::ZERO);
+        self.refresh(false)?;
+        Ok(json!({"publication": publication}))
     }
 
     pub(super) async fn new_space(&mut self, name: String, mode: Confidentiality) -> Result<Value> {
