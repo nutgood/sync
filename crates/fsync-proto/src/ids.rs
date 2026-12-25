@@ -107,6 +107,16 @@ id_type!(
     16
 );
 id_type!(
+    /// Random scope of a disclosed graph. Not derived from a namespace or path.
+    LibraryId,
+    16
+);
+id_type!(
+    /// Random opaque alias local to a shared-reference library.
+    RefId,
+    16
+);
+id_type!(
     /// `device_id` (16 B, derived, E-4).
     DeviceId,
     16

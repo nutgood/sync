@@ -30,6 +30,7 @@ pub mod op;
 pub mod pin;
 pub mod plain;
 pub mod realtime;
+pub mod references;
 pub mod storage;
 
 /// Alias of [`codec`] (client.md names it `fsync_proto::cbor`).

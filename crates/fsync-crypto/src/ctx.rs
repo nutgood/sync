@@ -169,6 +169,22 @@ pub const INVITE_ACCEPT_MAC: &str = "fsync invite accept v1";
 pub const ACCEPTANCE_SIG: &str = "fsync invite acceptance v1";
 /// metering grant signature (spec 14.5). Mode S; owner: encoding.md E-14.6.
 pub const MANIFEST_GRANT_SIG: &str = "fsync manifest grant v1";
+/// Signature binding a shared reference operation.
+pub const REF_SIGNATURE: &str = "fsync reference operation v1";
+/// Digest of a canonical graph statement.
+pub const REF_RECORD: &str = "fsync reference record v1";
+/// Ordered graph authority prefix.
+pub const REF_CONTROL: &str = "fsync reference policy head v1";
+/// Commitment to a retained delivery or envelope.
+pub const REF_DELIVERY: &str = "fsync reference delivery v1";
+/// Scoped checkpoint commitment.
+pub const REF_COVERAGE: &str = "fsync reference coverage v1";
+/// Associated data for a shared object descriptor.
+pub const REF_DESCRIPTOR: &str = "fsync reference descriptor v1";
+/// Associated data for encrypted relationship attributes.
+pub const REF_ATTRIBUTE: &str = "fsync reference attribute v1";
+/// Dedicated audience wrapping key derivation.
+pub const REF_AUDIENCE: &str = "fsync reference audience v1";
 /// safety numbers (C-22). Mode H; owner: crypto.
 pub const SAFETY_NUMBER: &str = "fsync safety number v1";
 /// device pairing code. Mode H; owner: client.md C-6.5.
@@ -264,6 +280,14 @@ pub const ALL: &[&str] = &[
     INVITE_ACCEPT_MAC,
     ACCEPTANCE_SIG,
     MANIFEST_GRANT_SIG,
+    REF_SIGNATURE,
+    REF_RECORD,
+    REF_CONTROL,
+    REF_DELIVERY,
+    REF_COVERAGE,
+    REF_DESCRIPTOR,
+    REF_ATTRIBUTE,
+    REF_AUDIENCE,
     SAFETY_NUMBER,
     PAIRING_CODE,
     LOCAL_RECORD,

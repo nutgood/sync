@@ -579,6 +579,62 @@
       "mac": "233dca51beaa723cd94eb930e685827e981c0b022a388134af0e79e2c8377f75"
     },
     {
+      "ctx": "fsync reference operation v1",
+      "hash": "d65a258f74206f2bd9c891482e61a66132d1c9ff3a9f61b2162a27c4e98c8429",
+      "kdf": "5874f69d748e9fe6c1058e50efe9ad5ffb7413e04d6707bee57836ef01c945be",
+      "kdf_xof_72": "5874f69d748e9fe6c1058e50efe9ad5ffb7413e04d6707bee57836ef01c945be8b8a30ce559441003f3a7b5d8c676174bbc983e0a6189b7efc588e53c932553df18aef95e04b2e02",
+      "mac": "40ec0ce8731a14f473a639962487b89fbb89255e4b0507974c488a59d3936747"
+    },
+    {
+      "ctx": "fsync reference record v1",
+      "hash": "b6323ea0320ccb2c4307ad926179d114d2047046554e25d2f90cdc8af0912ce6",
+      "kdf": "0590bcac014541d5b96964c6e66d9a32a1502d4b09f51a92198822c232bdd9e9",
+      "kdf_xof_72": "0590bcac014541d5b96964c6e66d9a32a1502d4b09f51a92198822c232bdd9e92eb57ecfa7f95cb5dcf1766c03ca79dac293dd5dc811538008ae3839f2197cbdeac5ebe5b30e3543",
+      "mac": "84d94c2b1e96d43b86739461cbaa955c35ed4240a6f55edba47be6af697337a6"
+    },
+    {
+      "ctx": "fsync reference policy head v1",
+      "hash": "13aaaf05d95ff00e5c7fb3edd6ecf33a0eb0061884a068a756b44cef9a7a1cb8",
+      "kdf": "75771f02980c2eae83102e10df5616de2df8dcea610094d9665b05b382b97332",
+      "kdf_xof_72": "75771f02980c2eae83102e10df5616de2df8dcea610094d9665b05b382b97332ec05ef7361c918f9e1a103b56ac248556025116040181fb00a57e4d3afa967afa217d322f7ddd0fd",
+      "mac": "cd92c26384ac2aa6aafd81bc0abb0cef33ccb96584fc733a4aac0f5b717d8b13"
+    },
+    {
+      "ctx": "fsync reference delivery v1",
+      "hash": "ff3b61cb110a83a42fcd3e4701f9d1450ce223c4f2b5735573266f968589a997",
+      "kdf": "deb17e17871aa932e6b14cdfe2b8be5cae3509a42711351c0781bd8e10ebf8d6",
+      "kdf_xof_72": "deb17e17871aa932e6b14cdfe2b8be5cae3509a42711351c0781bd8e10ebf8d6b7ded9321e31ad626d4083cc0cf97907b6ac543ca67a058750c6ce6402808a0f175d967d7aff4acc",
+      "mac": "218fbc84187eb80c4d4c5ecfaf1798984c011953eeadedb31b11e39d3fc754ae"
+    },
+    {
+      "ctx": "fsync reference coverage v1",
+      "hash": "c7f2b9f31f30976719ce435dd9bca1ddafb69155d1014cb46a0d5fa6368fcf3e",
+      "kdf": "f8a7794a43cedc8d29e8a29dd4e9097446909b153522fb6085b8a422408fbcbc",
+      "kdf_xof_72": "f8a7794a43cedc8d29e8a29dd4e9097446909b153522fb6085b8a422408fbcbc8166ca8a153e9ce8b627b123bf31fc1b1c529e5756547c5a257f2873c78fbb9c4e38045be1c68c44",
+      "mac": "1e8241b155d81c52d65a6858357989c0270edd009717e7d50168623e283244b2"
+    },
+    {
+      "ctx": "fsync reference descriptor v1",
+      "hash": "1a3399e6bb091164a5b7408e7a83a6ff404f50eadece4799a40147d62878fe2f",
+      "kdf": "f07f37c3a0267d8f50150dfd7f439136f88900636da503f16a0ad2be8d314b17",
+      "kdf_xof_72": "f07f37c3a0267d8f50150dfd7f439136f88900636da503f16a0ad2be8d314b17b2c4786d8bc023759974b7f4def15952b9a8477b4d73471f387aa569e2791fd8ef59d54e510ac068",
+      "mac": "5bc437894f00e808c34854f7e75487f36ef68cb965ccb4c28cbce32b05416ba3"
+    },
+    {
+      "ctx": "fsync reference attribute v1",
+      "hash": "0ca0561484eb1d9c20d499dde4a4886794bcafeccd9a168941f103b8349f0abd",
+      "kdf": "fa2feead871b38510e2d36ee0616872a733a5340c25580945adc3b1867c5db8e",
+      "kdf_xof_72": "fa2feead871b38510e2d36ee0616872a733a5340c25580945adc3b1867c5db8ef4fe949d6942cd82bd231804cb5e1e0055e325655611e2e57e7d9a13a8ae39ba91fa3103fbac16fe",
+      "mac": "38cf33779d684efa84a458b1368bdeb026d79e43b6f08dae8ae2ed0bdf7edfaf"
+    },
+    {
+      "ctx": "fsync reference audience v1",
+      "hash": "5e7ca7e7e1920cc66939eff0f20812f79328f0d35e644da6ec7d2956aa3e089a",
+      "kdf": "ef162096856b481442ded47b0846a7eb8371417360bfbcdd6c3a35f5d4500aa0",
+      "kdf_xof_72": "ef162096856b481442ded47b0846a7eb8371417360bfbcdd6c3a35f5d4500aa058904c099d5038242f305f64d1155e6d277cbaa5b9b9749b6fdfac89cc45c796626fbff4e2e1639a",
+      "mac": "916ba69214056aaf2fc7934db6b2f8ffa66df52dcf3b4e4699c9d8f15bfe0e61"
+    },
+    {
       "ctx": "fsync safety number v1",
       "hash": "438a00c868b50d02b6bf58d53dac9a9ab93d1d91b0e75efa56836c62f148bdb5",
       "kdf": "1bb404b3cbd1dd698c24240e2ad1cd8149275d6fb84030a2dad4fdef84a54ccb",
