@@ -7,20 +7,43 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 source macOS/scripts/build-common.sh
 drive_mac_sdk
 jobs=${JOBS:-6}
-# Give AppKit, Foundation and SwiftPM their own preferences and Library on
-# every invocation, including the independently launched loopback tests.
-# Keep Cargo and rustup in the caller's already configured toolchain home.
+# Build first so SwiftPM keeps its own manifest sandbox. AppKit can resolve
+# the login home independently of HOME. Apply the test-only profile to the
+# XCTest runners and their children after the build sandbox has exited.
 drive_test_swift() (
-    local profile drive_test_login_home="$HOME"
+    local profile directory runner bundle
+    local -a run
     profile=$(mktemp -d "${TMPDIR:-/tmp}/drive-tests.XXXXXXXX")
     trap 'rm -rf -- "$profile"' EXIT
     mkdir -p "$profile/Library/Preferences" "$profile/Library/Caches" "$profile/tmp"
+    runner=$(xcrun --find xctest)
+    run=("$runner")
+    if [[ -x /usr/bin/sandbox-exec ]]; then
+        run=(/usr/bin/sandbox-exec
+            -D "BOOK=$HOME/Library/Application Support/AddressBook"
+            -D "CONTACTS=$HOME/Library/Contacts"
+            -p '(version 1)
+                (allow default)
+                (deny file-read* file-write* (subpath (param "BOOK")) (subpath (param "CONTACTS")))
+                (deny mach-lookup (global-name "com.apple.contactsd.persistence"))'
+            "$runner")
+    fi
     export HOME="$profile" CFFIXED_USER_HOME="$profile" TMPDIR="$profile/tmp"
-    drive_mac_swift test -j "$jobs" "$@"
+    drive_mac_swift build --build-tests -j "$jobs"
+    directory=$(drive_mac_swift build --show-bin-path)
+    for bundle in "$directory"/*.xctest; do
+        [[ -d "$bundle" ]] || continue
+        if [[ -n ${DRIVE_MAC_FIXTURE:-} ]]; then
+            "${run[@]}" -XCTest DriveUITests.DriveUITests/testLoopbackDrive "$bundle"
+        else
+            # The loopback case skips itself without its disposable fixture.
+            "${run[@]}" "$bundle"
+        fi
+    done
 )
 if [[ ${1:-} == --loopback ]]; then
     : "${DRIVE_MAC_FIXTURE:?requires the native_mac_roundtrip fixture}"
-    drive_test_swift --filter DriveUITests.testLoopbackDrive
+    drive_test_swift
     exit 0
 fi
 mkdir -p "${CARGO_TARGET_DIR:-target}"
@@ -34,7 +57,7 @@ export DRIVE_BIN="$target_dir/debug/drive"
 unset DRIVE_MAC_FIXTURE
 cargo test --locked -j "$jobs" -p drive-desktop
 drive_mac_swift build -j "$jobs" --product DriveFileProvider
-drive_test_swift --skip testLoopbackDrive
+drive_test_swift
 test_bin=$(drive_mac_swift build --show-bin-path)
 bundles=0
 for test_bundle in "$test_bin"/*.xctest/Contents/MacOS/*; do
