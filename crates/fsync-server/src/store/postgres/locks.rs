@@ -206,17 +206,20 @@ impl Locks {
             // At most two keys per conflict (intent and prefix). All
             // blocking acquisitions use the same total order. An upgrade
             // during a callback always uses a try-lock, never a wait.
+            let mut intents = Vec::new();
             let mut guards = BTreeMap::new();
             for (&key, &write) in &retry.needed {
                 if key & 0xffff_ffff == 0 {
-                    tx.prelock(key, write, false, retry.remaining()?)?;
+                    intents.push((key, write));
                 } else {
-                    *guards.entry(physical(key)).or_insert(false) |= write;
+                    *guards.entry(i64::from(physical(key))).or_insert(false) |= write;
                 }
                 locks.held.insert(key, write);
             }
-            for (slot, write) in guards {
-                tx.prelock(i64::from(slot), write, true, retry.remaining()?)?;
+            tx.prelock(&intents, false, retry.remaining()?)?;
+            if !guards.is_empty() {
+                let guards = guards.into_iter().collect::<Vec<_>>();
+                tx.prelock(&guards, true, retry.remaining()?)?;
             }
         }
         Ok(locks)

@@ -77,10 +77,19 @@ impl Driver {
     }
 
     fn prepare(&mut self, client: &Client, sql: &str) -> Result<Statement> {
+        self.prepare_with_timeout(client, sql, IO)
+    }
+
+    fn prepare_with_timeout(
+        &mut self,
+        client: &Client,
+        sql: &str,
+        timeout: Duration,
+    ) -> Result<Statement> {
         if let Some(statement) = self.statements.get(sql) {
             return Ok(statement.clone());
         }
-        let statement = self.wait(IO, client.prepare(sql))?;
+        let statement = self.wait(timeout, client.prepare(sql))?;
         self.statements.put(sql.to_owned(), statement.clone());
         Ok(statement)
     }
@@ -221,59 +230,113 @@ impl Connection {
     }
 }
 
+/// tokio-postgres executes requests in first-poll order. Submit each
+/// prepared query explicitly in ascending order, then drain that window
+/// before submitting the next. The server still executes one statement at
+/// a time, so a transaction never holds a gate while waiting for a later
+/// slot. The final statement restores the operator's timeout.
+async fn lock_in_order(
+    client: &Client,
+    queries: &[Statement; 2],
+    ordered: &[(i64, bool)],
+    limit: &str,
+    old: &str,
+) -> std::result::Result<bool, tokio_postgres::Error> {
+    let mut left = ordered.len();
+    for page in ordered.chunks(128) {
+        let mut pending = Vec::with_capacity(page.len());
+        for &(key, write) in page {
+            let query = &queries[usize::from(write)];
+            left -= 1;
+            let next = if left == 0 { old } else { limit };
+            let mut request = Box::pin(async move {
+                client
+                    .query_one(query, &[&key, &next])
+                    .await?
+                    .try_get::<_, bool>(0)
+            });
+            match futures_util::poll!(request.as_mut()) {
+                std::task::Poll::Pending => pending.push(request),
+                std::task::Poll::Ready(result) => {
+                    if !result? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        for request in pending {
+            if !request.await? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 impl Transaction<'_> {
     pub fn discard(&mut self) {
         self.driver.failed = true;
     }
 
-    /// A guard is normally probed without blocking. Only a retry that
-    /// already encountered contention can queue on a lock. Give the whole
-    /// statement a deadline. lock_timeout alone restarts its clock for
-    /// each holder of a shared row lock.
+    /// Only a retry that encountered contention can wait on a lock. Cover
+    /// all the ordered acquisitions with one deadline, including preparation
+    /// and transport. PostgreSQL's lock_timeout restarts for each holder.
     pub fn prelock(
         &mut self,
-        key: i64,
-        write: bool,
+        ordered: &[(i64, bool)],
         guard: bool,
         remaining: Duration,
     ) -> Result<()> {
+        debug_assert!(!ordered.is_empty());
+        debug_assert!(ordered.windows(2).all(|w| w[0].0 < w[1].0));
         let started = std::time::Instant::now();
-        // The timeout has to be active when the acquisition statement
-        // begins. Respect a shorter timeout set by the operator.
-        let ms = remaining.as_millis().max(1) as i32;
-        let old: String = self
-            .query_one(
-                "WITH prior AS MATERIALIZED (SELECT current_setting('statement_timeout') old)
+        let left = || {
+            remaining
+                .checked_sub(started.elapsed())
+                .ok_or(StoreError::Conflict)
+        };
+        // Apply the shorter of the existing statement deadline and our
+        // remaining budget *before* the first acquisition starts.
+        let (driver, client) = self.parts();
+        let setup = driver.prepare_with_timeout(
+            client,
+            "WITH prior AS MATERIALIZED (SELECT current_setting('statement_timeout') old)
              SELECT old, set_config('statement_timeout',
                 LEAST(NULLIF((EXTRACT(EPOCH FROM old::interval)*1000)::int,0), $1::int)::text,
                 true) FROM prior",
-                &[&ms],
-            )?
-            .get(0);
+            left()?,
+        )?;
         // Readers can join a row's existing share lock ahead of waiting
-        // writers. Close a gate for this slot before waiting for the row.
-        // The gate is needed only until the row lock is acquired. Negative
-        // bigint ids are disjoint from all transaction and coordinator ids.
-        let sql = match (guard, write) {
-            (false, false) => "SELECT true, pg_advisory_xact_lock_shared($1), set_config('statement_timeout',$2,true)",
-            (false, true) => "SELECT true, pg_advisory_xact_lock($1), set_config('statement_timeout',$2,true)",
-            (true, false) =>
+        // writers. Close a gate before waiting and release it as soon as
+        // this statement holds the row. Negative bigint ids are disjoint
+        // from the transaction and coordinator locks.
+        let sql = if guard {
+            [
                 "WITH gate AS MATERIALIZED (SELECT $1::bigint k, pg_advisory_lock_shared(-$1::bigint)),
                 held AS MATERIALIZED (SELECT g.slot FROM gate JOIN fsync_guard g ON g.slot=gate.k FOR SHARE OF g)
                 SELECT pg_advisory_unlock_shared(-slot::bigint), set_config('statement_timeout',$2,true) FROM held",
-            (true, true) =>
                 "WITH gate AS MATERIALIZED (SELECT $1::bigint k, pg_advisory_lock(-$1::bigint)),
                 held AS MATERIALIZED (SELECT g.slot FROM gate JOIN fsync_guard g ON g.slot=gate.k FOR UPDATE OF g)
                 SELECT pg_advisory_unlock(-slot::bigint), set_config('statement_timeout',$2,true) FROM held",
+            ]
+        } else {
+            [
+                "SELECT true, pg_advisory_xact_lock_shared($1), set_config('statement_timeout',$2,true)",
+                "SELECT true, pg_advisory_xact_lock($1), set_config('statement_timeout',$2,true)",
+            ]
         };
-        let (driver, client) = self.parts();
-        let query = driver.prepare(client, sql)?;
-        let Some(budget) = remaining.checked_sub(started.elapsed()) else {
-            return Err(StoreError::Conflict);
-        };
+        let queries = [
+            driver.prepare_with_timeout(client, sql[0], left()?)?,
+            driver.prepare_with_timeout(client, sql[1], left()?)?,
+        ];
+        let budget = left()?;
+        let ms = budget.as_millis().max(1) as i32;
         let result = driver.wait(budget + Duration::from_millis(100), async {
-            match client.query_one(&query, &[&key, &old]).await {
-                Ok(row) => row.try_get::<_, bool>(0).map(Some),
+            let row = client.query_one(&setup, &[&ms]).await?;
+            let old: &str = row.try_get(0)?;
+            let limit: &str = row.try_get(1)?;
+            match lock_in_order(client, &queries, ordered, limit, old).await {
+                Ok(held) => Ok(Some(held)),
                 Err(e)
                     if matches!(
                         e.code(),

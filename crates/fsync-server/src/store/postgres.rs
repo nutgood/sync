@@ -940,7 +940,8 @@ mod tests {
         let mut observer = db.get().unwrap();
         let mut holder = db.get().unwrap();
         let mut tx = holder.store_transaction(false).unwrap();
-        tx.prelock(123, true, true, Duration::from_secs(2)).unwrap();
+        tx.prelock(&[(123, true)], true, Duration::from_secs(2))
+            .unwrap();
         let mut available = || {
             observer
                 .query_opt(
@@ -1109,7 +1110,11 @@ mod tests {
                 .batch_execute("SET LOCAL statement_timeout='125ms'")
                 .unwrap();
             query
-                .prelock(5823, false, true, Duration::from_secs(4))
+                .prelock(
+                    &[(5822, true), (5823, false), (5824, true)],
+                    true,
+                    Duration::from_secs(4),
+                )
                 .unwrap();
             let timeout: String = query
                 .query_one("SHOW statement_timeout", &[])
@@ -1120,7 +1125,11 @@ mod tests {
             // another backend's lock. Timeout after obtaining its gate.
             let started = std::time::Instant::now();
             let error = query
-                .prelock(5823, true, true, Duration::from_secs(4))
+                .prelock(
+                    &[(5822, true), (5823, true), (5824, true)],
+                    true,
+                    Duration::from_secs(4),
+                )
                 .unwrap_err();
             assert!(matches!(error, StoreError::Conflict));
             assert!(started.elapsed() < Duration::from_secs(2));
@@ -1130,13 +1139,48 @@ mod tests {
         // with the original, distinct backend instead.
         tx.batch_execute("SET LOCAL statement_timeout='2s'")
             .unwrap();
-        tx.query_one("SELECT pg_advisory_xact_lock(-5823::bigint)", &[])
-            .unwrap();
+        for slot in 5822_i64..=5824 {
+            tx.query_one("SELECT pg_advisory_xact_lock(-$1::bigint)", &[&slot])
+                .unwrap();
+        }
         tx.rollback().unwrap();
         let mut fresh = db.get().unwrap();
         let mut lock = fresh.transaction().unwrap();
-        lock.prelock(5823, true, true, Duration::from_secs(1))
+        // Cover more than one pipeline window and a short final window.
+        let keys = (5822_i64..=6078)
+            .map(|k| (k, k % 2 != 0))
+            .collect::<Vec<_>>();
+        lock.batch_execute("SET LOCAL statement_timeout='8s'")
             .unwrap();
+        lock.prelock(&keys, true, Duration::from_secs(2)).unwrap();
+        let timeout: String = lock
+            .query_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(timeout, "8s");
+        // A different connection can share the even rows and cannot
+        // update any of them until the transaction commits.
+        let visible = held
+            .query(
+                "SELECT slot FROM fsync_guard WHERE slot BETWEEN 5822 AND 6078
+             ORDER BY slot FOR SHARE SKIP LOCKED",
+                &[],
+            )
+            .unwrap();
+        let shared = visible
+            .iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<Vec<_>>();
+        assert_eq!(shared, (5822..=6078).step_by(2).collect::<Vec<_>>());
+        assert!(
+            held.query(
+                "SELECT slot FROM fsync_guard WHERE slot BETWEEN 5822 AND 6078
+             FOR UPDATE SKIP LOCKED",
+                &[]
+            )
+            .unwrap()
+            .is_empty()
+        );
         let n: i64 = lock
             .query_one(
                 "SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'",
