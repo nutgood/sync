@@ -1,0 +1,56 @@
+# Drive for Mac
+
+Drive for Mac is a native SwiftUI client for an existing [Drive installation](../drive/INSTALL.md). Browse the encrypted **My Drive** space, keep selected files in Finder and edit them with Mac applications. Closing the window leaves sync running in the menu bar.
+
+![Drive for Mac with online-only recordings, several files kept in Finder and a starred folder](../docs/impl/drive/mac.png)
+
+## Try it
+
+Use macOS 14 or later. This is a preview. Start with a disposable account and keep an independent backup. Builds from this checkout use an ad hoc signature by default. They have no Apple notarization ticket.
+
+1. [Build the app](#build-and-test) on the Mac. Copy `Drive.app` to Applications and open it.
+2. Enter your **Drive web address**, such as `https://drive.example.org`. Drive discovers the Sync API even if it is on a different host. Check both addresses before continuing. **Advanced** accepts a separate API origin. HTTP is limited to loopback development servers.
+3. Use your Drive username and password, or sign in with your identity provider in the system browser. Choose **Open Drive for Mac** on the return page. Self-hosters using SSO must serve the [updated Drive callback](../docs/oidc.md#drive-for-mac). Account creation and invitations start in Drive on the web.
+4. Choose **Pair with another device**. In your signed-in browser, open **Devices**. Check the Mac label, pairing code and fingerprint on both devices before approving full access. Alternatively, use the complete recovery key or the recovery text file. Keep it outside Drive.
+5. Choose a new or empty folder. The default is `~/Drive`. Start with **Choose what to keep** for a large account. The default keeps existing cloud items online until selected. To mirror everything, choose **All files and new folders**.
+6. Add a small file in Finder. Wait for **Uploaded** in Activity and open it in the browser. Rename it there and watch Finder update. Pause sync, edit the file locally, quit and reopen Drive, then resume and check the new version in the browser.
+
+Use **Settings** to change the selection, start Drive at login, request confirmation for individual deletions or reconnect a moved folder. Disconnecting removes this Mac’s profile and Keychain item and leaves Finder copies in place. Wait for uploads to finish first. A new connection needs an empty folder.
+
+## Files and storage
+
+- **My Drive** lists folders and files regardless of the offline selection. Search by name, sort the columns, star items, rename or move them, and restore from Drive Trash. Permanent removal uses Drive on the web.
+- **On This Mac** shows the top-level items kept in Finder. Selecting a folder includes all descendants that can be mirrored. The selection follows item IDs across renames. The checkbox for new items controls what happens when another device creates a top-level item.
+- **Online only** keeps files in the app’s browser. Double-click a file or press Space for Quick Look, or use **Download a copy** to keep an independent copy. A preview downloads the file to a private temporary directory and removes the copy when closed normally. Adding files inside an online-only folder streams the selected files without syncing that folder to Finder.
+- **Finder** contains ordinary, readable files. Add a folder by copying it into the Finder folder. This client uses a folder mirror without File Provider placeholders. Opening a mirrored file launches its associated Mac application. Changes to the local copy sync back to Drive.
+- **Activity** distinguishes local staging from confirmed uploads. Transfer progress counts file bytes. The upload and download speeds use completed HTTP request and response bodies over a recent window, including metadata. Cached reads may produce no network traffic.
+- **Sync issues** includes changes that need review. If two devices edit a file independently, look for a Finder conflict copy and check **Version history**. Save copies to compare edits. Restoring a version creates a new version and retains the previous history. If an edit arrives while you review it, reopen the history before choosing again.
+
+### Removals and recovery
+
+Finder deletions move items to Drive Trash after a short delay and another directory check online. Turn on **Ask before moving Finder deletions to Drive Trash** in Settings to review every removal. Folders, five or more items, and large fractions of the mirror always require review. **Restore on Mac** brings the files back instead. A missing disk or a replaced Drive root stops reconciliation. To reconnect the original folder after renaming or moving it on the same disk, use **Settings → Locate moved folder**.
+
+Removing a file elsewhere or making it online-only moves the local copy to **Recovered Files**. View it from Settings and check the contents before removing unneeded copies in Finder. These copies still occupy disk space. The hidden `.drive-local` directory holds this recovery area, the folder identity and temporary downloads. Leave the directory in place.
+
+### Scope and local data
+
+One Mac profile mirrors one personal encrypted My Drive space. Shared mounts, collaborative documents and server-readable filesystem libraries use the web app. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
+
+Use a dedicated local volume. Avoid nesting Drive under another sync tool. Drive skips dotfiles, temporary Office lock files and partial browser downloads. Symlinks, hard-linked files, nested mounts, unsafe names and names that collide under case or Unicode normalization can require attention. The mirror checks full directory listings and scans file metadata. Size the offline selection for the Mac’s disk, network and memory.
+
+The signed [Rust helper](../crates/drive-desktop/src/lib.rs) uses the same Sync client and file format as Drive on the web. It communicates with Swift over pipes. It holds an exclusive lock on the local profile. Finder events trigger reconciliation, with a periodic scan to catch missed changes. The login Keychain stores a per-profile wrapping key. The helper protects replica values with that key and stores encrypted chunks. The mirror index under `~/Library/Application Support/org.fsync.drive.mac` includes account details, local paths, file metadata and recent activity in readable form. Access to the signed-in Mac account gives access to local files, temporary previews and recovery copies.
+
+## Build and test
+
+Install Xcode with its macOS SDK, a stable Rust toolchain and Python 3.9 or later. From the repository root, run
+
+```sh
+./macOS/build.sh
+DRIVE_DESKTOP_BIN="$PWD/macOS/build/Drive.app/Contents/Helpers/drive-desktop" ./macOS/test.sh
+```
+
+The build creates `macOS/build/Drive.app`, a disk image, a ZIP and a SHA-256 file for the current architecture. The script verifies the signature and disk image. Set `DEVELOPER_DIR` for a non-default Xcode location, `JOBS` to limit compilation or `DRIVE_SIGN_IDENTITY` to use a signing identity you control. The build script does not submit software to Apple.
+
+The test script can also run alone with a debug helper. It starts a loopback server with temporary accounts and uses a test key in place of the login Keychain. The SwiftUI tests exercise a real folder watcher, a file larger than 32 MiB, a paused restart, selective sync, preview cleanup, version restores, moving the root, Trash and a second client that checks the resulting bytes. Set `DRIVE_SNAPSHOT_DIR` to an existing empty directory to save offscreen test views. [Browser interoperability tests](../drive/tests/desktop.spec.ts) run separately with `./drive.sh test tests/desktop.spec.ts` on Linux or macOS.
+
+Interactive release checks still include real Keychain prompts, system browser redirects, Quick Look, Finder permissions and login items. The [Mac workflow](../.github/workflows/macos.yml) builds ad hoc artifacts and exercises the bundled helper without release credentials.

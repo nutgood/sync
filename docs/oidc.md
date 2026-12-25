@@ -65,6 +65,14 @@ Automatic unlock trusts this browser profile. Drive wraps the replica key using 
 
 Registration is keyed by the exact issuer and subject. Local accounts and provider identities stay separate, even with matching names. For sharing, enter a local username or the recipient's verified provider email. Drive and Sync admin show the address from a signed ID token even if the provider has not verified it. An **Unverified email** label marks these addresses. If the provider supplies no address, Drive shows a stable SSO identifier. Only a verified email can receive invitations or account notices. After verifying an address at the provider, sign in again to refresh it. The owner still verifies the recipient's account ID before granting keys.
 
+## Drive for Mac
+
+[Drive for Mac](../macOS/README.md) uses the Drive web client and its existing HTTPS callback. Deploy the web app with the Mac return page before connecting a Mac. In a split deployment update the Drive UI origin. The Sync API and provider registration can stay as they are. Keep the provider redirect URI at `https://drive.example.org/drive/oidc/callback`.
+
+The Mac starts sign-in in the system browser and holds the per-attempt binding. For a desktop request the return page offers **Open Drive for Mac**. This action hands the authorization code and state to the app on the same computer. The helper checks the callback and uses its original binding to redeem the code with Sync. The app URL carries no Drive grant. On an older website the handoff is missing. Update the web app and restart sign-in from the Mac.
+
+Use the existing Drive account and approve the Mac in **Devices** or enter the account recovery key. The Mac uses the same `org.fsync.drive` namespace as the browser. You do not need a separate public client or a new `FSYNC_OIDC_SYNC_CLIENT_IDS` entry.
+
 ## Native Sync applications
 
 By default Drive accepts its own short-lived browser grants. To let a trusted native application present an ID token directly to the Sync API, register **its own** OIDC client with the same issuer and add that client ID to `FSYNC_OIDC_SYNC_CLIENT_IDS`. For example, set it to `org.example.trails,org.example.library`. Never include the browser client ID or the reserved `drive-web` name. Sync then advertises the issuer at `/.well-known/fsync.json`.

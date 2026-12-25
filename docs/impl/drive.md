@@ -317,7 +317,7 @@ See [owner-confirmed deletion](../../PROTOCOL.md#86-owner-confirmed-trash-deleti
 | Media | Supported images below 32 MiB and image thumbnails below 2 MiB. Audio and video use on-demand encrypted range reads. Without service workers, the player can buffer up to 128 MiB in a temporary local blob. Browser codec support still applies. |
 | [Office and PDF](office.md) | Read PDFs up to 512 MiB. Open DOCX, XLSX, PPTX, ODT, ODS and ODP files up to 64 MiB. Quick edit changes existing text or cell values. The optional full editor runs in the browser. Saves add complete versions, with local draft recovery and conflict copies. |
 | Transfers | Folder uploads skip empty directories. A ZIP collects up to 256 MiB and 10,000 paths in memory. Individual downloads over 64 MiB use a writable file picker when supported. The [transfer test](../../drive/tests/transfer.spec.ts) exercises a real browser file stream, interrupted saves and retries. Other downloads buffer the file in browser memory. |
-| Platforms | Use a [secure browser context](../../drive/INSTALL.md#browser-and-offline-access) with IndexedDB, Web Locks, Web Crypto, module workers and WebAssembly. This demo has a browser UI and a single host. Native phone apps, desktop filesystem mirroring and multi-node deployment are outside its scope. |
+| Platforms | Use a [secure browser context](../../drive/INSTALL.md#browser-and-offline-access) with IndexedDB, Web Locks, Web Crypto, module workers and WebAssembly. [Drive for Mac](../../macOS/README.md) connects a SwiftUI file browser and a selective Finder mirror to the same encrypted My Drive space. |
 
 ## Checkpoints and compatibility
 

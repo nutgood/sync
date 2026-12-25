@@ -27,6 +27,8 @@ Sync API from one process. Pick one way to run it. The local examples use
    [two-browser walkthrough](../docs/impl/drive.md#try-it-in-two-browsers).
    Stop a native server with Ctrl-C.
 
+To connect [Drive for Mac](../macOS/README.md), enter the Drive web origin in the app and approve the Mac in **Devices**. For [SSO](../docs/oidc.md#drive-for-mac), update the Drive web app first. The Mac can discover a separate Sync API from the website.
+
 Treat setup links like passwords. Avoid recording terminal output. To keep
 them out of service logs, start with `./drive.sh --no-setup` and issue a link
 from another terminal with `./drive.sh invite`. Substitute `./drive`

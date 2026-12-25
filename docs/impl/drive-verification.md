@@ -18,8 +18,11 @@ the bundled host. It runs the portable tests in Node, then launches Playwright.
 Set `DRIVE_BROWSER=firefox` or `DRIVE_BROWSER=webkit` to exercise other engines.
 WebKit needs an active network interface even when all traffic stays on loopback.
 
+On a Mac, [build and test Drive.app](../../macOS/README.md#build-and-test) to check SwiftUI, folder notifications and the packaged helper. On Linux or macOS, `./drive.sh test tests/desktop.spec.ts` exercises the helper with the bundled website and a disposable account.
+
 | Scenario | What the test checks |
 | --- | --- |
+| [Drive for Mac](../../drive/tests/desktop.spec.ts) | Pair a browser and a native replica, sync both ways, move the mirror, cancel transfers, restore a version and restart an OIDC device offline. Organize files and upload to an online-only folder before keeping it locally. |
 | [Recovery](../../drive/tests/recovery.spec.ts) | Each numbered group matches the downloaded file on a narrow screen. The challenge excludes the fixed prefix. |
 | [Devices](../../drive/tests/devices.spec.ts) | Pair, revoke, take a stopped-server backup, recover on a fresh profile and check the downloaded bytes. |
 | [Transfers](../../drive/tests/transfers.spec.ts) | Check rates and acknowledgements, send small files in a batch, recover a failed ZIP and reconnect after a local outage. |
