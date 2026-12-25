@@ -666,6 +666,113 @@ fn editor_rename_over_original_and_moves_out_of_missing_parents_preserve_ids() {
 }
 
 #[test]
+fn only_full_reads_of_small_uncaptured_live_files_request_history() {
+    for full in [true, false] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let cfg = if full {
+            cfg
+        } else {
+            cfg.replace(r#"history="full""#, r#"history="managed""#)
+        };
+        let db = open(d, &cfg, ManualClock::new(100)).unwrap();
+        let limit = super::capture::INTERACTIVE_LIMIT;
+        for size in [limit, limit + 1] {
+            let name = size.to_string();
+            let path = d.join("photos").join(&name);
+            fs::File::create(path).unwrap().set_len(size).unwrap();
+            db.reconcile(0).unwrap();
+            let item = db.named(0, &name).unwrap().unwrap().entry;
+            assert!(!item.recoverable);
+            let target = item.target();
+            let request = |offset, length, version| {
+                db.open_range(RequestRead {
+                    target,
+                    version,
+                    offset,
+                    length,
+                })
+                .unwrap()
+            };
+            let len = size as u32;
+            assert_eq!(request(0, len - 1, None).capture, None);
+            assert_eq!(request(1, len - 1, None).capture, None);
+            let whole = request(0, len, None);
+            assert_eq!(whole.capture, (full && size <= limit).then_some(target));
+            assert_eq!(whole.read().unwrap().len(), size as usize);
+            if let Some(job) = db.prepare_capture(item.node).unwrap() {
+                let copied = job.copy();
+                job.finish(&db, copied).unwrap();
+                assert_eq!(request(0, len, None).capture, None);
+                assert_eq!(request(0, len, Some(item.version)).capture, None);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_capture_respects_replacements_and_full_history_storage() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(
+        d,
+        &format!("{cfg}max_history_bytes=6\n"),
+        ManualClock::new(100),
+    )
+    .unwrap();
+    let path = d.join("photos/guide");
+    fs::write(&path, "first").unwrap();
+    db.reconcile(0).unwrap();
+    let read = |db: &Catalog| {
+        let e = db.named(0, "guide").unwrap().unwrap().entry;
+        let range = db
+            .open_range(RequestRead {
+                target: e.target(),
+                version: None,
+                offset: 0,
+                length: e.size as u32,
+            })
+            .unwrap();
+        (range.capture.unwrap(), range.read().unwrap())
+    };
+    let (prior, first) = read(&db);
+    assert_eq!(first, b"first");
+    fs::write(&path, "second").unwrap();
+    db.reconcile(0).unwrap();
+    let (current, second) = read(&db);
+    assert_eq!(second, b"second");
+    let slot = Arc::new(tokio::sync::Mutex::new(super::Slot {
+        index: d.join("index"),
+        info: db.info.clone(),
+        clock: db.clock.clone(),
+        current: Some(db),
+    }));
+    let save = |target: fsync_proto::filesystem::Target| {
+        super::capture_version(slot.clone(), target.node, Some(target.revision))
+    };
+    assert!(matches!(save(prior).await, Err(Fault::Conflict)));
+    save(current).await.unwrap();
+    let next = {
+        let mut lock = slot.lock().await;
+        let db = lock.get().unwrap();
+        let e = db.item(current.node).unwrap().entry;
+        assert!(e.recoverable);
+        fs::write(&path, "third").unwrap();
+        db.reconcile(0).unwrap();
+        let mut saved = String::new();
+        db.retained(e.node, e.version)
+            .unwrap()
+            .0
+            .read_to_string(&mut saved)
+            .unwrap();
+        assert_eq!(saved, "second");
+        read(db).0
+    };
+    assert!(matches!(save(next).await, Err(Fault::Full)));
+    assert_eq!(read(slot.lock().await.get().unwrap()).1, b"third");
+}
+
+#[test]
 fn copy_races_and_interrupted_allocations_leave_no_untracked_versions() {
     let (t, cfg) = setup();
     let d = t.path();

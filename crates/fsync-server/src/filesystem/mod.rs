@@ -313,7 +313,7 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
                         let Some(catalog) = weak.upgrade() else {
                             return;
                         };
-                        if let Err(e) = background_capture(catalog, node).await {
+                        if let Err(e) = capture_version(catalog, node, None).await {
                             capture::report(&info.id, node, Err(e));
                         }
                     }
@@ -346,11 +346,22 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
 }
 
 // The slow path owns only file descriptors, never the catalog lock.
-async fn background_capture(catalog: Arc<Mutex<Slot>>, node: u64) -> Result<()> {
+async fn capture_version(
+    catalog: Arc<Mutex<Slot>>,
+    node: u64,
+    revision: Option<u64>,
+) -> Result<()> {
     let mut slot = catalog.clone().lock_owned().await;
-    let job = tokio::task::spawn_blocking(move || slot.get()?.prepare_capture(node))
-        .await
-        .map_err(|_| error::Fault::Offline)??;
+    let job = tokio::task::spawn_blocking(move || {
+        let db = slot.get()?;
+        if let Some(revision) = revision {
+            // A small read must never queue an intervening replacement.
+            db.matching(fsync_proto::filesystem::Target { node, revision })?;
+        }
+        db.prepare_capture(node)
+    })
+    .await
+    .map_err(|_| error::Fault::Offline)??;
     if let Some(job) = job {
         let (job, copied) = tokio::task::spawn_blocking(move || {
             let result = job.copy();

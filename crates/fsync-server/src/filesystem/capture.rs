@@ -12,6 +12,8 @@ use super::catalog::{Catalog, Item};
 use super::error::{Fault, Result, token};
 use super::paths::{self, Stamp};
 
+pub(super) const INTERACTIVE_LIMIT: u64 = 1024 * 1024;
+
 pub(super) struct Capture {
     file: File,
     objects: File,
@@ -124,7 +126,7 @@ impl Catalog {
             ORDER BY id LIMIT ?",
         )?;
         let (limit, n) = if interactive {
-            (1024 * 1024_i64, 8)
+            (INTERACTIVE_LIMIT as i64, 8)
         } else {
             (i64::MAX, -1)
         };

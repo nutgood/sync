@@ -15,7 +15,7 @@ import { fingerprints } from "./benchmark/verify";
 
 test.skip(process.platform!=="linux","Native host libraries require Linux.");
 
-async function configure(page:Page,drive:Instance,base:string,history="full",backend=drive.origin){
+async function configure(page:Page,drive:Instance,base:string,history="full",backend=drive.origin,scanSeconds=5){
   diagnose(page);
   await register(page,drive.setup,"freya");
   await expect(heading(page,"My drive")).toBeVisible();
@@ -38,7 +38,7 @@ async function configure(page:Page,drive:Instance,base:string,history="full",bac
     "index_directory="+JSON.stringify(join(base,"index")),
     "[[space]]",'id="field"','name="Field archive"',
     "owner="+JSON.stringify(id),"root="+JSON.stringify(root),"state="+JSON.stringify(join(base,"private")),
-    "scan_seconds=5","history="+JSON.stringify(history),
+    "scan_seconds="+scanSeconds,"history="+JSON.stringify(history),
     "",
   ].join("\n"));
   drive.environment.FSYNC_FILESYSTEM_SPACES_FILE=path;
@@ -98,6 +98,36 @@ test("native folder, browser edits, outside changes and copy on conflict",async(
     await expect(open(page,"Guide.md")).toHaveCount(0);
     await page.goBack();
     await expect(open(page,"Guide.md")).toBeVisible();
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("opening a small file protects its history before the background scan reaches it",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    const root=await configure(page,drive,base,"full",drive.origin,86400);
+    // The directory's foreground capture pass is deliberately bounded.
+    // Add the files together after the initial background scan.
+    for(let i=0;i<24;i++)await writeFile(join(root,"Inbox-"+i+".txt"),"Sample");
+    const name="West channel.md";
+    const path=join(root,name);
+    const original="Beacon before the storm.";
+    await writeFile(path,original);
+    await button(page,"Refresh library").click();
+    await open(page,name).click();
+    await expect(dialog(page).getByText(original)).toBeVisible();
+    await button(page,"Close").click();
+    await writeFile(path,"Updated by another application");
+    await page.reload();
+    await button(page,"Field archive").click();
+    await open(page,name).click();
+    await expect(dialog(page).getByText("Updated by another application")).toBeVisible();
+    await button(page,"Close").click();
+    await action(page,name,"Version history");
+    await expect(button(page,"Restore")).toBeVisible();
+    await button(page,"Restore").click();
+    await button(page,"Restore version").click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect(await readFile(path,"utf8")).toBe(original);
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 

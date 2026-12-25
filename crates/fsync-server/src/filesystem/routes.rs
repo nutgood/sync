@@ -142,9 +142,24 @@ async fn read(
     let range = mount
         .run(&state, session, move |db| db.open_range(request))
         .await?;
+    let capture = range.capture;
     let data = tokio::task::spawn_blocking(move || range.read())
         .await
         .map_err(ApiError::internal)??;
+    if let Some(target) = capture
+        && let Ok(permit) = mount.copies.clone().try_acquire_owned()
+    {
+        // Finish the reservation even if the reader disconnects. History
+        // is best effort and must never make the file itself unreadable.
+        let catalog = mount.catalog.clone();
+        let result = tokio::spawn(async move {
+            let _permit = permit;
+            super::capture_version(catalog, target.node, Some(target.revision)).await
+        })
+        .await
+        .unwrap_or(Err(super::error::Fault::Offline));
+        super::capture::report(&id, target.node, result);
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream"),

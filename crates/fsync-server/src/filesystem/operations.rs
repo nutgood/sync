@@ -12,6 +12,7 @@ pub(super) struct Range {
     stamp: Stamp,
     offset: u64,
     length: u32,
+    pub(super) capture: Option<Target>,
 }
 impl Range {
     /// The catalog lock is released after opening the verified inode.
@@ -71,11 +72,23 @@ impl Catalog {
         if read.offset + read.length as u64 > stamp.size {
             return Err(Fault::Bad("Read exceeds the file size."));
         }
+        // A directory listing can expose a file before the bounded
+        // foreground pass or background scanner has saved this version.
+        // Only a complete small live read should bring that work forward.
+        let capture = (self.info.history == History::Full
+            && !e.recoverable
+            && e.deleted.is_none()
+            && read.version.is_none()
+            && read.offset == 0
+            && u64::from(read.length) == stamp.size
+            && stamp.size <= super::capture::INTERACTIVE_LIMIT)
+            .then_some(read.target);
         Ok(Range {
             file,
             stamp,
             offset: read.offset,
             length: read.length,
+            capture,
         })
     }
 
