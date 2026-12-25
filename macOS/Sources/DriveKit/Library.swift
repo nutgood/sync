@@ -123,6 +123,10 @@ package struct Library {
         return result.reversed()
     }
 
+    package func starred(matching query: String) -> [Item] {
+        items.filter { $0.starred && (query.isEmpty || $0.name.localizedStandardContains(query)) }
+    }
+
     package func search(_ query: String) -> [Item] {
         items.filter { $0.name.localizedStandardContains(query) }
     }

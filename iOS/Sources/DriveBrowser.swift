@@ -106,8 +106,12 @@ struct FileList: View {
 
     private var visible: [Item] {
         let library = drive.library
-        var items = query.isEmpty ? library.contents(parent) : library.search(query)
-        if area == .starred && (root || !query.isEmpty) { items = items.filter(\.starred) }
+        var items: [Item]
+        if area == .starred && (root || !query.isEmpty) {
+            items = library.starred(matching: query)
+        } else {
+            items = query.isEmpty ? library.contents(parent) : library.search(query)
+        }
         if area == .offline {
             let ids = library.offlineIDs(materialized: [])
             items = items.filter { ids.contains($0.id) }

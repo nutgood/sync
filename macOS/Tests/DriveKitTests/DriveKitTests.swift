@@ -88,6 +88,9 @@ final class DriveKitTests: XCTestCase {
         XCTAssertEqual(library.parents(of: "n").map(\.id), ["f", "n"])
         XCTAssertEqual(library.search("ete").map(\.id), ["n"])
         XCTAssertEqual(library.roots.count, 1)
+        XCTAssertEqual(library.starred(matching: "").map(\.id), ["n"])
+        XCTAssertEqual(library.starred(matching: "ete").map(\.id), ["n"])
+        XCTAssertTrue(library.starred(matching: "Books").isEmpty)
     }
 
     func testMoveChoicesRespectAncestorIdentityAndSpace() throws {

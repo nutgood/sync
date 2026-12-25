@@ -155,12 +155,15 @@ import Foundation
             try await play(try item("Motion.mp4"), app: app)
         }
         app.area = .starred
+        let stars = Set(app.library.starred(matching: "").map(\.id))
+        guard stars.isSuperset(of: [design.id, launch.id]),
+              app.library.starred(matching: "Launch").map(\.id) == [launch.id] else { throw Failure.check }
         try await shot("starred")
         app.area = .offline
         app.trails[.offline] = [design.id]
         try await shot("offline")
         app.area = .activity
-        try await wait("history") { app.activity.contains { $0.path == "Survey.txt" && $0.kind == "upload" } }
+        try await wait("history") { app.activity.contains { $0.path == "Survey.txt" && ($0.kind == "upload" || $0.kind == "uploaded") } }
         try await shot("activity")
         app.area = .settings
         try await shot("account")

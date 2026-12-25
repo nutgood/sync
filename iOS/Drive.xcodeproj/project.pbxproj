@@ -132,7 +132,7 @@
                 MARKETING_VERSION = 0.1.0;
                 OTHER_LDFLAGS = (
                     "$(inherited)", "$(DRIVE_RUST_DIR)/$(DRIVE_RUST_TRIPLE)/release/libdrive_ios.a",
-                    "-framework", Security, "-framework", CoreFoundation, "-liconv",
+                    "-framework", Security, "-framework", CoreFoundation, "-liconv", "$(DRIVE_SIM_LDFLAGS)",
                 );
                 OTHER_SWIFT_FLAGS = ("$(inherited)", "-package-name", Drive,);
                 PRODUCT_BUNDLE_IDENTIFIER = org.fsync.drive.ios;
@@ -162,7 +162,7 @@
                 MARKETING_VERSION = 0.1.0;
                 OTHER_LDFLAGS = (
                     "$(inherited)", "$(DRIVE_RUST_DIR)/$(DRIVE_RUST_TRIPLE)/release/libdrive_ios.a",
-                    "-framework", Security, "-framework", CoreFoundation, "-liconv",
+                    "-framework", Security, "-framework", CoreFoundation, "-liconv", "$(DRIVE_SIM_LDFLAGS)",
                 );
                 OTHER_SWIFT_FLAGS = ("$(inherited)", "-package-name", Drive,);
                 PRODUCT_BUNDLE_IDENTIFIER = org.fsync.drive.ios;

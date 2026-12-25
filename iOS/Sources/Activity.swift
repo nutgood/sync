@@ -12,8 +12,13 @@ struct SyncHeader: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(status.headline).font(.subheadline.weight(.semibold))
                         if let privacy {
-                            Label(privacy.name, systemImage: privacy.icon)
-                                .font(.caption).foregroundStyle(.secondary)
+                            HStack(spacing: 4) {
+                                Image(systemName: privacy.icon).accessibilityHidden(true)
+                                ViewThatFits(in: .horizontal) {
+                                    Text(privacy.name).fixedSize()
+                                    Text(privacy.shortName)
+                                }
+                            }.font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
@@ -50,10 +55,18 @@ struct StatusIcon: View {
 private struct Rates: View {
     let status: Status
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
-            Label(fileSize(status.uploadRate) + "/s", systemImage: "arrow.up")
-            Label(fileSize(status.downloadRate) + "/s", systemImage: "arrow.down")
+        Grid(alignment: .trailing, horizontalSpacing: 4, verticalSpacing: 3) {
+            rate(status.uploadRate, title: "Upload", symbol: "arrow.up")
+            rate(status.downloadRate, title: "Download", symbol: "arrow.down")
         }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+    }
+
+    private func rate(_ bytes: UInt64, title: String, symbol: String) -> some View {
+        let rate = bytes < 1_000 ? String(bytes) + " B/s" : fileSize(bytes) + "/s"
+        return GridRow {
+            Image(systemName: symbol).imageScale(.small).accessibilityHidden(true)
+            Text(rate).lineLimit(1).accessibilityLabel(title + " " + rate)
+        }
     }
 }
 
@@ -153,13 +166,24 @@ private struct ActivityRow: View {
     let event: Activity
     private var label: (String, String) {
         switch event.kind {
-        case "upload": ("Uploaded", "arrow.up.circle.fill")
+        case "upload": ("Saved on this device", "arrow.up.circle")
+        case "uploaded": ("Uploaded", "arrow.up.circle.fill")
+        case "exported": ("Saved a copy", "square.and.arrow.down")
+        case "added": ("Added to Drive", "plus.circle.fill")
+        case "updated": ("Updated in Drive", "square.and.pencil")
+        case "starred": ("Added to Starred", "star.fill")
+        case "unstarred": ("Removed from Starred", "star")
+        case "noLongerVisible": ("No longer in My Drive", "minus.circle")
+        case "released": ("Made online only", "icloud")
+        case "removed": ("Moved to Recovered Files", "arrow.uturn.backward.circle")
+        case "restored": ("Restored", "arrow.uturn.backward.circle")
+        case "receivedMove": ("Moved in Drive", "folder.fill")
         case "download": ("Downloaded", "arrow.down.circle.fill")
         case "trashed": ("Moved to Trash", "trash.fill")
         case "created": ("Created", "plus.circle.fill")
         case "moved": ("Moved", "folder.fill")
         case "conflict": ("Conflict", "exclamationmark.triangle.fill")
-        default: (event.kind.capitalized, "arrow.triangle.2.circlepath")
+        default: ("Synced", "arrow.triangle.2.circlepath")
         }
     }
 
