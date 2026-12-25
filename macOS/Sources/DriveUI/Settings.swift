@@ -3,6 +3,32 @@ import DriveKit
 import ServiceManagement
 import SwiftUI
 
+struct FinderSettings: View {
+    @EnvironmentObject private var model: DriveModel
+    let state: FinderDomain.State
+    @Binding var removeFinder: Bool
+
+    var body: some View {
+        Section("Finder Locations") {
+            Toggle("Show Drive in the Finder sidebar", isOn: Binding(
+                get: { state.enabled },
+                set: { enable in if enable { model.enableFinder() } else { removeFinder = true } }
+            )).disabled(state.busy)
+            if let problem = state.problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("Try connecting again") { model.enableFinder() }
+            } else if state.busy {
+                ProgressView("Connecting Finder…").controlSize(.small)
+            } else if state.connected {
+                Button("Open Drive in Finder") { model.showInFinder() }
+                Text("Files download when you open them. Use Download Now or Keep Downloaded in Finder to prepare for offline work.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct Preferences: View {
     @EnvironmentObject var model: DriveModel
     @State private var login = SMAppService.mainApp.status
@@ -24,23 +50,7 @@ struct Preferences: View {
                     }
                     Capacity(status: status)
                 }
-                Section("Finder") {
-                    Toggle("Show Drive in Finder Locations", isOn: Binding(
-                        get: { model.finder.enabled },
-                        set: { enable in if enable { model.enableFinder() } else { removeFinder = true } }
-                    )).disabled(model.finder.busy)
-                    if let problem = model.finder.problem {
-                        Label(problem, systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Button("Try connecting again") { model.enableFinder() }
-                    } else if model.finder.busy {
-                        ProgressView("Connecting Finder…").controlSize(.small)
-                    } else if model.finder.connected {
-                        Button("Open Drive in Finder") { model.showInFinder() }
-                        Text("Files download when you open them. Use Download Now or Keep Downloaded in Finder to prepare for offline work.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                FinderSettings(state: model.finder, removeFinder: $removeFinder)
                 Section("Offline folder") {
                     LabeledContent("Location") {
                         Button(Format.shortPath(status.folder ?? "")) { model.showFolder() }
@@ -58,10 +68,10 @@ struct Preferences: View {
                         }
                     }
                     Button("Choose files and folders…") { choose = true }
-                    Toggle("Ask before moving Finder deletions to Drive Trash", isOn: Binding(
+                    Toggle("Ask before syncing deletions from the offline folder", isOn: Binding(
                         get: { status.askBeforeDelete }, set: { model.send("askBeforeDelete", ["on": $0]) }
                     ))
-                    Text("Drive always asks before removing a folder or a large group of files.")
+                    Text("Drive always asks before removing a folder or a large group of files from this folder. Deleting from Finder Locations moves the item straight to Drive Trash.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Show Recovered Files") { model.showFolder(recovered: true) }
                 }

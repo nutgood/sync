@@ -15,7 +15,15 @@ Use macOS 27 or later. This is a preview. Start with a disposable account and ke
 5. Choose a new or empty folder. The default is `~/Drive`. Start with **Choose what to keep** for a large account. The default keeps existing cloud items online until selected. To mirror everything, choose **All files and new folders**.
 6. Add a small file in Finder. Wait for **Uploaded** in Activity and open it in the browser. Rename it there and watch Finder update. Pause sync, edit the file locally, quit and reopen Drive, then resume and check the new version in the browser.
 
-Use **Settings** to change the selection, start Drive at login, request confirmation for individual deletions or reconnect a moved folder. Disconnecting removes this Mac’s profile and Keychain item and leaves Finder copies in place. Wait for uploads to finish first. A new connection needs an empty folder.
+Use **Settings** to change the selection, start Drive at login, review offline folder deletions or reconnect a moved folder. Wait for uploads to finish before disconnecting. Disconnecting removes this Mac’s profile and Keychain item and asks macOS to preserve downloaded files. A new connection needs an empty folder.
+
+## Choose how to use Finder
+
+- **Drive in Finder Locations** uses Apple’s replicated File Provider. With the extension enabled, browse folders and ordinary files, including those outside your offline selection. Open a file to fetch its contents, or right-click and choose **Download Now**. Choose **Keep Downloaded** to pin files or folders. **Allow Remove Download** releases the pin so macOS can reclaim space. Deleting an item moves it to Drive Trash on all devices. Keep Drive running in the menu bar so the extension can reach your signed-in session.
+- **Offline folder** keeps a separate copy of the files you choose, even if File Provider is unavailable. Leave the selection empty to avoid duplicate downloads. Files you put here sync back to My Drive.
+- **Synced locations** sync files and folders where they already live. Use this for an existing project or a folder on an external disk.
+
+If the location is missing, open **Settings → Finder Locations** in Drive. Install Drive in Applications, check **System Settings → General → Login Items & Extensions → File Providers**, then choose **Try connecting again**. An ad hoc development build can be refused by macOS. The app browser and offline folder work independently. Removing the location in Settings leaves the offline folder and synced locations alone.
 
 ### Sync a file or folder where it already lives
 
@@ -39,8 +47,8 @@ For a separate web build machine, run `./macOS/build-demo.sh --web-only`, transf
 
 - **My Drive** lists folders and files regardless of the offline selection. Search by name, sort the columns, star items, rename or move them, and restore from Drive Trash.
 - **On This Mac** shows the top-level items kept in Finder. Selecting a folder includes all descendants that can be mirrored. The selection follows item IDs across renames. The checkbox for new items controls what happens when another device creates a top-level item.
-- **Online only** keeps files in the app’s browser. Double-click a file or press Space for Quick Look, or use **Download a copy** to keep an independent copy. A preview downloads the file to a private temporary directory and removes the copy when closed normally. Adding files inside an online-only folder streams the selected files without syncing that folder to Finder.
-- **Finder** contains ordinary, readable files. Add a folder by copying it into the Finder folder. This client uses a folder mirror without File Provider placeholders. Opening a mirrored file launches its associated Mac application. Changes to the local copy sync back to Drive.
+- **Online only** means the item is outside the offline folder. With the extension connected, double-click to open it. Press Space for Quick Look, or use **Download a copy** to keep an independent copy. A preview downloads the file to a private temporary directory and removes the copy when closed normally. Adding files inside an online-only folder streams the selected files without syncing that folder to Finder.
+- **The offline folder** contains ordinary, readable files. Add a folder by copying it there. Opening a mirrored file launches its associated Mac application. Changes to the local copy sync back to Drive.
 - **Activity** distinguishes local staging from confirmed uploads. Transfer progress counts file bytes. The upload and download speeds use completed HTTP request and response bodies over a recent window, including metadata. Cached reads may produce no network traffic.
 - **Sync issues** includes changes that need review. If two devices edit a file independently, look for a Finder conflict copy and check **Version history**. Save copies to compare edits. Restoring a version creates a new version and retains the previous history. If an edit arrives while you review it, reopen the history before choosing again.
 
@@ -48,7 +56,7 @@ For a separate web build machine, run `./macOS/build-demo.sh --web-only`, transf
 
 In **Trash**, use **Restore** or choose **Restore as** from the item menu to avoid a name collision. **Delete permanently** and **Empty Trash** require a connection and a second confirmation. Review the counts, which include nested files and folders. Removing a shared shortcut leaves the shared files and permissions in place. A late edit received after its folder was permanently removed appears in Trash for a separate decision.
 
-Finder deletions move items to Drive Trash after a short delay and another directory check online. Turn on **Ask before moving Finder deletions to Drive Trash** in Settings to review every removal. Folders, five or more items, and large fractions of the mirror always require review. **Restore on Mac** brings the files back instead. A missing disk or a replaced Drive root stops reconciliation. To reconnect the original folder after renaming or moving it on the same disk, use **Settings → Locate moved folder**.
+Deletions from the offline folder move items to Drive Trash after a short delay and another directory check online. Turn on **Ask before syncing deletions from the offline folder** in Settings to review every removal. Folders, five or more items, and large fractions of the mirror always require review. **Restore on Mac** brings the files back instead. A missing disk or a replaced Drive root stops reconciliation. To reconnect the original folder after renaming or moving it on the same disk, use **Settings → Locate moved folder**.
 
 Removing a file elsewhere or making it online-only moves the local copy to **Recovered Files**. View it from Settings and check the contents before removing unneeded copies in Finder. These copies still occupy disk space. The hidden `.drive-local` directory holds this recovery area, the folder identity and temporary downloads. Leave the directory in place.
 
@@ -76,5 +84,7 @@ DRIVE_DESKTOP_BIN="$PWD/macOS/build/Drive.app/Contents/Helpers/drive-desktop" ./
 The build creates `macOS/build/Drive.app`, a disk image, a ZIP and a SHA-256 file for the current architecture. The script verifies the signature and disk image. Set `DEVELOPER_DIR` for a non-default Xcode location, `JOBS` to limit compilation or `DRIVE_SIGN_IDENTITY` to use a signing identity you control. The build script does not submit software to Apple.
 
 The test script can also run alone with a debug helper. It starts a loopback server with temporary accounts and uses a test key in place of the login Keychain. The SwiftUI tests exercise a real folder watcher, a file larger than 32 MiB, a paused restart, selective sync, preview cleanup, version restores, moving the root, Trash and a second client that checks the resulting bytes. Set `DRIVE_SNAPSHOT_DIR` to an existing empty directory to save offscreen test views. [Browser interoperability tests](../drive/tests/desktop.spec.ts) run separately with `./drive.sh test tests/desktop.spec.ts` on Linux or macOS.
+
+The regular tests exercise the extension through a restricted XPC connection and verify edited bytes from a second device. They never register a Finder location. To exercise macOS itself, run `./macOS/test-finder.sh --temporary-domain` after building in a disposable login session. This opt-in check briefly registers a separate test app and location, checks listing and on-demand reads, verifies a Finder write on the server and removes only that test domain. It may require interactive extension approval.
 
 Interactive release checks still include real Keychain prompts, system browser redirects, Quick Look, Finder permissions and login items. The [Mac workflow](../.github/workflows/macos.yml) builds ad hoc artifacts and exercises the bundled helper without release credentials.

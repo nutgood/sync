@@ -68,6 +68,18 @@ final class DriveUITests: XCTestCase {
         try await render(MainWindow().environmentObject(try example()), name: "browser", width: 1020, height: 648)
     }
 
+    func testFinderSettings() async throws {
+        _ = NSApplication.shared
+        let model = try example()
+        var state = FinderDomain.State()
+        state.enabled = true
+        state.connected = true
+        let settings = Form { FinderSettings(state: state, removeFinder: .constant(false)) }
+            .formStyle(.grouped).environmentObject(model)
+        try await render(settings, name: "finder-settings", width: 510, height: 228)
+        try await render(settings, name: "finder-settings-dark", width: 510, height: 228, appearance: .darkAqua)
+    }
+
     func testDriveWindowDark() async throws {
         _ = NSApplication.shared
         try await render(MainWindow().environmentObject(try example()),
