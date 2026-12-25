@@ -68,6 +68,7 @@ pub(crate) fn discovery_doc() -> InstanceDocument {
             max_chunk_bytes: 4 << 20,
             max_manifest_bytes: 1 << 20,
             edge_slice: 5000,
+            edge_batch: None,
             min_pack_bytes: 0,
         },
         metering_keys: Vec::new(),
@@ -152,6 +153,8 @@ pub(crate) struct State {
     pub(crate) spaces: BTreeMap<SpaceId, FakeSpace>,
     /// Stored chunks by ID (`PUT .../chunks`).
     pub(crate) chunks: HashMap<ChunkId, Vec<u8>>,
+    /// Opt into grouped complete registrations. Defaults to a legacy server.
+    pub(crate) edge_batch: Option<u16>,
     /// Registered edge lists (`POST .../manifests/{id}/edges`).
     pub(crate) manifests: HashMap<ManifestId, FakeManifest>,
     /// Reservations: id -> bytes.
@@ -364,7 +367,9 @@ impl FakeServer {
 
     fn handle(&self, req: &HttpRequest) -> R {
         if req.url == format!("{ORIGIN}/.well-known/fsync.json") {
-            return Ok(json(&discovery_doc()));
+            let mut doc = discovery_doc();
+            doc.limits.edge_batch = self.state.borrow().edge_batch;
+            return Ok(json(&doc));
         }
         let full = req
             .url
@@ -780,6 +785,39 @@ impl FakeServer {
                     .map(|x| x.to_string())
                     .ok_or_else(|| problem(ErrorCode::InvalidRequest, "reservation"))?;
                 self.chunks_put(&res, &req.body)
+            }
+            (Method::Post, ["v1", "spaces", s, "manifests", "edges"]) => {
+                let t = self.session(req, &full)?;
+                let s = SpaceId::from_hex(s).ok_or_else(|| problem(ErrorCode::NotFound, "id"))?;
+                self.check_access(&Caller::Account(t), &s)?;
+                let request: fsync_proto::api::EdgeBatch = serde_json::from_slice(&req.body)
+                    .map_err(|_| problem(ErrorCode::InvalidRequest, "json"))?;
+                let limit = self
+                    .state
+                    .borrow()
+                    .edge_batch
+                    .ok_or_else(|| problem(ErrorCode::NotFound, "no route"))?;
+                if request.items.is_empty() || request.items.len() > usize::from(limit) {
+                    return Err(problem(ErrorCode::InvalidRequest, "batch size"));
+                }
+                let before = self.state.borrow().manifests.clone();
+                let mut items = Vec::new();
+                for item in request.items {
+                    let r = fsync_proto::api::EdgesRequest {
+                        offset: 0,
+                        chunk_ids: item.chunk_ids,
+                        r#final: true,
+                        edges_hash: Some(item.edges_hash),
+                    };
+                    match self.edges(&item.manifest_id, r) {
+                        Ok(response) => items.push(serde_json::from_slice(&response.body).unwrap()),
+                        Err(error) => {
+                            self.state.borrow_mut().manifests = before;
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(json(&fsync_proto::api::EdgeBatchResult { items }))
             }
             (Method::Post, ["v1", "spaces", s, "manifests", m, "edges"]) => {
                 let t = self.session(req, &full)?;

@@ -215,6 +215,79 @@ async fn three(env: &Env) -> ([u8; 32], [u8; 32], [u8; 32]) {
     (chunk_id(&a), chunk_id(&b), chunk_id(&m))
 }
 
+#[tokio::test]
+async fn grouped_edges_are_atomic_bounded_and_replayable() {
+    use fsync_proto::api::CompleteEdges;
+    use fsync_proto::ids::ManifestId;
+    let env = Env::new();
+    let (a, b, m) = three(&env).await;
+    let n = ct(4, 400);
+    env.stage(&n, T0).await.unwrap();
+    let n = chunk_id(&n);
+    let item = |manifest, chunks: &[[u8; 32]]| CompleteEdges {
+        manifest_id: ManifestId(manifest),
+        chunk_ids: chunks.iter().copied().map(ChunkId).collect(),
+        edges_hash: EdgesHash(hash_of(chunks)),
+    };
+    let send = |items| {
+        let request = EdgeBatch { items };
+        env.w(move |tx| register_batch_tx(tx, &O, &S, &request, &W, T0))
+    };
+    let first = item(m, &[a, b]);
+    let second = item(n, &[a]);
+    let mut bad = second.clone();
+    bad.edges_hash = EdgesHash(hash_of(&[b]));
+    for items in [
+        vec![],
+        vec![first.clone(), bad],
+        vec![first.clone(), first.clone()],
+        vec![item(m, &vec![a; EDGE_BATCH_REFERENCES]), second.clone()],
+        (0..=EDGE_BATCH).map(|i| item([i as u8; 32], &[])).collect(),
+    ] {
+        assert_eq!(
+            send(items).await.unwrap_err().code(),
+            &ErrorCode::InvalidRequest
+        );
+        assert!(env.mstate(m).await.is_none());
+        assert!(env.mstate(n).await.is_none());
+        assert_eq!(env.chunk_ref(a).await, 0);
+        assert_eq!(env.chunk_ref(b).await, 0);
+    }
+    assert_eq!(
+        send(vec![first.clone(), item(n, &[[42; 32]])])
+            .await
+            .unwrap_err()
+            .code(),
+        &ErrorCode::MissingChunk
+    );
+    assert!(env.mstate(m).await.is_none());
+    for _ in 0..2 {
+        let result = send(vec![first.clone(), second.clone()]).await.unwrap();
+        assert_eq!(
+            result.items,
+            [
+                EdgesResponse {
+                    state: EdgesState::Ready,
+                    received: 2
+                },
+                EdgesResponse {
+                    state: EdgesState::Ready,
+                    received: 1
+                },
+            ]
+        );
+        assert_eq!(env.chunk_ref(a).await, 2);
+        assert_eq!(env.chunk_ref(b).await, 1);
+        assert_eq!(env.writer_used().await, 1000);
+    }
+    let request = EdgeBatch { items: vec![first] };
+    let err = env
+        .w(move |tx| register_batch_tx(tx, &O, &S2, &request, &W, T0))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), &ErrorCode::MissingChunk);
+}
+
 /// spec 10.1 / 11.2 steps 4-5 (S-9.4.3): a new chunk is charged to the owner's namespace
 /// and the writer, the reservation is consumed and released; re-sending is harmless (no
 /// charge, reservation still consumed by its size).

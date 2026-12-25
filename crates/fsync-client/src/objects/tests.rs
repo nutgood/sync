@@ -2313,6 +2313,108 @@ fn selected(name: &str, bytes: Vec<u8>) -> (String, PutSource, PutOptions) {
 }
 
 #[test]
+fn grouped_edges_replay_after_lost_or_incomplete_acknowledgements() {
+    let srv = server();
+    srv.state.borrow_mut().edge_batch = Some(24);
+    let email = "group-replay@example.org";
+    let sync = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let offset = srv.state.borrow().log.len();
+    let files = (0..24)
+        .map(|i| selected(&format!("/{i}"), data(i, 4096)))
+        .collect();
+    block_on(space.put_many(files)).unwrap();
+    srv.set_break_after(|req| req.url.ends_with("/manifests/edges"));
+    let _ = block_on(space.flush());
+    assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+    assert!(sync.status().pending_bytes > 0);
+    let used = srv.state.borrow().used_bytes;
+    srv.set_break_after(|_| false);
+    srv.set_tamper(|req, resp| {
+        if req.url.ends_with("/manifests/edges") {
+            let mut ack: fsync_proto::api::EdgeBatchResult =
+                serde_json::from_slice(&resp.body).unwrap();
+            ack.items.pop();
+            resp.body = serde_json::to_vec(&ack).unwrap();
+        }
+    });
+    let _ = block_on(space.flush());
+    assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+    assert!(sync.status().pending_bytes > 0);
+    srv.clear_tamper();
+    block_on(sync.retry_blocked()).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert_eq!(sync.status().pending_bytes, 0);
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    {
+        let state = srv.state.borrow();
+        assert_eq!(state.used_bytes, used);
+        let edges = state.log[offset..]
+            .iter()
+            .filter(|(_, p)| p.ends_with("/edges"))
+            .collect::<Vec<_>>();
+        assert!(edges.len() >= 3);
+        assert!(edges.iter().all(|(_, p)| p.ends_with("/manifests/edges")));
+    }
+    let peer = crate::testing::flows::second_device(&srv, &sync, email);
+    let other = block_on(peer.space("files")).unwrap();
+    for i in 0..24 {
+        let node = block_on(other.node(&format!("/{i}"))).unwrap().unwrap();
+        assert_eq!(block_on(node.read_all()).unwrap(), data(i, 4096));
+    }
+}
+
+#[test]
+fn grouped_edges_recover_with_individual_requests() {
+    for missing_chunk in [true, false] {
+        let srv = server();
+        srv.state.borrow_mut().edge_batch = Some(24);
+        let sync = open(
+            &srv,
+            &MemoryStore::new(),
+            "group-retry@example.org",
+            "laptop",
+        );
+        signed_up(&sync);
+        let space = block_on(sync.create_space("files")).unwrap();
+        block_on(sync.flush()).unwrap();
+        let offset = srv.state.borrow().log.len();
+        let files = (0..3)
+            .map(|i| selected(&format!("/{i}"), data(i, 64_000)))
+            .collect();
+        block_on(space.put_many(files)).unwrap();
+        let other = srv.clone();
+        srv.set_intercept(move |req| {
+            if req.url.ends_with("/manifests/edges") {
+                if missing_chunk {
+                    let batch: fsync_proto::api::EdgeBatch =
+                        serde_json::from_slice(&req.body).unwrap();
+                    other.drop_chunk(&fsync_proto::ids::ChunkId(batch.items[1].manifest_id.0));
+                } else {
+                    other.state.borrow_mut().edge_batch = None;
+                }
+            }
+            None
+        });
+        block_on(space.flush()).unwrap();
+        srv.set_intercept(|_| None);
+        assert!(block_on(space.pending()).unwrap().is_empty());
+        let state = srv.state.borrow();
+        let paths = &state.log[offset..];
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|(_, p)| p.ends_with("/manifests/edges"))
+                .count(),
+            1
+        );
+        assert!(paths.iter().filter(|(_, p)| p.ends_with("/edges")).count() >= 4);
+    }
+}
+
+#[test]
 fn upload_progress_commits_once_per_window_and_counts_the_tail() {
     let server = server();
     let store = crate::testing::CountingStore::default();

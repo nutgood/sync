@@ -15,7 +15,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use fsync_proto::ErrorCode;
-use fsync_proto::api::{EdgesRequest, EdgesResponse, EdgesState};
+use fsync_proto::api::{
+    EDGE_BATCH, EDGE_BATCH_REFERENCES, EdgeBatch, EdgeBatchResult, EdgesRequest, EdgesResponse,
+    EdgesState,
+};
 use fsync_proto::ids::ChunkId;
 
 use crate::auth::Principal;
@@ -953,6 +956,91 @@ pub fn register_edges_tx(
     }
     tables::mstate::T.put(tx, &mk, &st)?;
     Ok(Ok(state_of(&st)))
+}
+
+/// Perform the same authorization, reachability and accounting checks as
+/// individual registrations. Only complete requests are allowed here. A
+/// rejected group rolls back as one unit, including any pending drop intents.
+fn register_batch_tx(
+    tx: &mut (impl WriteTx + ?Sized),
+    owner: &[u8; 32],
+    space: &[u8; 16],
+    request: &EdgeBatch,
+    account: &[u8; 32],
+    now: Ms,
+) -> ApiResult<EdgeBatchResult> {
+    if request.items.is_empty()
+        || request.items.len() > usize::from(EDGE_BATCH)
+        || request
+            .items
+            .iter()
+            .map(|r| r.chunk_ids.len())
+            .sum::<usize>()
+            > EDGE_BATCH_REFERENCES
+    {
+        return Err(ApiError::invalid(
+            "invalid number of manifests or references in group",
+        ));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    if request.items.iter().any(|r| !ids.insert(r.manifest_id.0)) {
+        return Err(ApiError::invalid("a group must contain distinct manifests"));
+    }
+    tx.prefetch(&mut request.items.iter().flat_map(|r| {
+        [
+            (Table::Mstate, tables::mstate::key(owner, &r.manifest_id.0)),
+            (
+                Table::ManifestDrop,
+                tables::manifest_drop::key(owner, &r.manifest_id.0),
+            ),
+            (
+                Table::ManifestSpace,
+                tables::manifest_space::key(owner, &r.manifest_id.0, space),
+            ),
+        ]
+    }))?;
+    let mut items = Vec::with_capacity(request.items.len());
+    for item in &request.items {
+        let req = EdgesRequest {
+            offset: 0,
+            chunk_ids: item.chunk_ids.clone(),
+            r#final: true,
+            edges_hash: Some(item.edges_hash),
+        };
+        let ack = register_edges_tx(tx, owner, space, &item.manifest_id.0, &req, account, now)??;
+        if ack.state != EdgesState::Ready || ack.received != item.chunk_ids.len() as u64 {
+            return Err(ApiError::invalid("group requires complete registrations"));
+        }
+        items.push(ack);
+    }
+    Ok(EdgeBatchResult { items })
+}
+
+/// Grouped metadata for a selection of small files in one space.
+pub async fn register_batch(
+    state: &AppState,
+    p: &Principal,
+    space: [u8; 16],
+    request: EdgeBatch,
+) -> ApiResult<EdgeBatchResult> {
+    let st = state.clone();
+    let p = p.clone();
+    crate::run_write(state.meta.clone(), move |tx| {
+        let now = st.now_ms();
+        let auth = authorize_space(&st.chains, tx, &p, space, Need::Write, now)?;
+        let Principal::Session { session, .. } = &p else {
+            return Err(ApiError::unauthorized());
+        };
+        register_batch_tx(
+            tx,
+            &auth.space.owner,
+            &space,
+            &request,
+            &session.account_id,
+            now,
+        )
+    })
+    .await
 }
 
 /// `POST …/manifests/{manifest_id}/edges` (S-10.6.4).

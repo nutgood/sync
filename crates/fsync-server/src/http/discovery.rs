@@ -53,6 +53,7 @@ pub fn instance_document(st: &AppState) -> InstanceDocument {
             max_chunk_bytes: MAX_CHUNK_BYTES,
             max_manifest_bytes: MAX_MANIFEST_BYTES,
             edge_slice: EDGE_SLICE,
+            edge_batch: Some(fsync_proto::api::EDGE_BATCH),
             min_pack_bytes: 0,
         },
         metering_keys: st.metering.public_keys(),

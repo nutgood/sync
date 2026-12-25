@@ -52,6 +52,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/spaces/{space_id}/manifests/{manifest_id}/edges",
             post(edges),
         )
+        .route("/v1/spaces/{space_id}/manifests/edges", post(edge_batch))
         .route("/v1/spaces/{space_id}/chunks/read", post(read))
 }
 
@@ -109,6 +110,19 @@ async fn edges(
     Ok(super::json(
         &register_edges(&st, &a.principal, space, manifest, req).await?,
     ))
+}
+
+async fn edge_batch(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    let space = parse_hex::<16>(&space, "space_id")?;
+    let request = a.json()?;
+    let result =
+        crate::domain::manifests::register_batch(&st, &a.principal, space, request).await?;
+    Ok(super::json(&result))
 }
 
 // ---------------------------------------------------------------------------------------

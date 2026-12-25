@@ -5,7 +5,10 @@
 use std::collections::{HashMap, HashSet};
 
 use fsync_proto::ErrorCode;
-use fsync_proto::api::{ChunkUpload, EdgesRequest, EdgesState, HaveRequest};
+use fsync_proto::api::{
+    ChunkUpload, CompleteEdges, EDGE_BATCH, EDGE_BATCH_REFERENCES, EdgeBatch, EdgesRequest,
+    EdgesState, HaveRequest,
+};
 use fsync_proto::codec::Encoder;
 use fsync_proto::ids::{ChunkId, EdgesHash, Hash32, ManifestId, SpaceId};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -508,6 +511,56 @@ async fn save_edges(
     Ok(())
 }
 
+/// A server may accept a group of complete edge lists in one transaction.
+/// Fall back to ordinary sliced requests on older hosts, after a rolling
+/// downgrade, or to identify and re-stage a missing chunk for a single job.
+async fn register_complete(inner: &Inner, t: &Target, jobs: &[UploadJob]) -> Result<bool, Error> {
+    let limits = inner.api.instance()?.limits;
+    let Some(limit) = limits.edge_batch else {
+        return Ok(false);
+    };
+    let mut seen = HashSet::new();
+    if jobs.len() > usize::from(limit.min(EDGE_BATCH))
+        || jobs
+            .iter()
+            .any(|job| job.edges.len() as u64 > limits.edge_slice || !seen.insert(job.manifest_id))
+        || jobs.iter().map(|job| job.edges.len()).sum::<usize>() > EDGE_BATCH_REFERENCES
+    {
+        return Ok(false);
+    }
+    let request = EdgeBatch {
+        items: jobs
+            .iter()
+            .map(|job| CompleteEdges {
+                manifest_id: job.manifest_id,
+                chunk_ids: job.edges.clone(),
+                edges_hash: job.edges_hash,
+            })
+            .collect(),
+    };
+    let response = match inner
+        .api
+        .edge_batch(&t.space, &request, t.base.clone())
+        .await
+    {
+        Err(Error::Server {
+            code: ErrorCode::MissingChunk | ErrorCode::NotFound,
+            ..
+        }) => return Ok(false),
+        result => result?,
+    };
+    if response.items.len() != jobs.len()
+        || response.items.iter().zip(jobs).any(|(ack, job)| {
+            ack.state != EdgesState::Ready || ack.received != job.edges.len() as u64
+        })
+    {
+        return Err(Error::Protocol(
+            "incomplete grouped edge acknowledgement".into(),
+        ));
+    }
+    Ok(true)
+}
+
 async fn send_small_files(
     inner: &Inner,
     owner: Owner<'_>,
@@ -533,6 +586,13 @@ async fn send_small_files(
     let held = have(inner, t, &ids).await?;
     group.retain(|item| !held.contains(&item.0));
     put_local_group(inner, t, group.into_iter()).await?;
+
+    if register_complete(inner, t, jobs).await? {
+        for job in jobs.iter_mut() {
+            job.edges_done = true;
+        }
+        return save_edges(inner, owner, jobs).await;
+    }
 
     // Each independent registration carries only metadata. Leave the
     // ciphertext budget to the grouped upload above.

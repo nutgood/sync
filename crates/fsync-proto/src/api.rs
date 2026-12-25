@@ -475,6 +475,10 @@ pub struct Limits {
     pub max_manifest_bytes: u64,
     /// Most chunk IDs per edge slice.
     pub edge_slice: u64,
+    /// Optional number of complete manifests per grouped registration.
+    /// Absence selects the original single-manifest endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_batch: Option<u16>,
     /// Smallest pack (informative).
     pub min_pack_bytes: u64,
 }
@@ -1404,6 +1408,38 @@ pub struct EdgesRequest {
     /// Required when `offset` is 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edges_hash: Option<EdgesHash>,
+}
+
+/// Maximum number of complete manifests in one metadata transaction.
+pub const EDGE_BATCH: u16 = 24;
+/// Total references across the group. Large jobs use ordinary slices.
+pub const EDGE_BATCH_REFERENCES: usize = 256;
+
+/// One complete registration for a small file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteEdges {
+    /// A staged manifest in the requested space.
+    pub manifest_id: crate::ids::ManifestId,
+    /// Ordered references, including repeated chunks.
+    pub chunk_ids: Vec<ChunkId>,
+    /// Commitment to the ordered list.
+    pub edges_hash: EdgesHash,
+}
+
+/// Atomic registration of complete manifests from a single space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeBatch {
+    /// Ordered inputs. One entry per manifest.
+    pub items: Vec<CompleteEdges>,
+}
+
+/// Returned only after every registration has committed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeBatchResult {
+    /// One acknowledgement per input, in order.
+    pub items: Vec<EdgesResponse>,
 }
 
 /// Edge registration state.

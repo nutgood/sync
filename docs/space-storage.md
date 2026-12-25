@@ -343,6 +343,16 @@ temporary destination and publish it only after successful verification.
   retaining shared data chunks and continuations. A data list has at
   most 1,800 references before continuation. Check the manifest commitment
   before verifying a range. Require all expected digests and no trailing bytes.
+* Servers may advertise `limits.edge_batch` to accept
+  `POST /v1/spaces/{space_id}/manifests/edges` from a writer session.
+  Send `items` in order, each with a distinct `manifest_id`, the complete
+  `chunk_ids` list and its `edges_hash`. Register 1 to 24 manifests and up
+  to 256 references per request, respecting the advertised batch and slice
+  limits. This is equivalent to an offset-zero final slice per manifest.
+  Either every registration commits or the entire request rolls back.
+  Response `items` are the usual `state` and `received` pairs in input order.
+  A lost response can be replayed by content. With no advertised limit, use
+  the individual routes. Both profiles use the same registration rules.
 * `POST /v1/me/plaintext` has an empty body, requires an authenticated person
   session and an idempotency key, and grants only the calling device.
   The returned account, device, key and issuer IDs are checked against

@@ -11,12 +11,12 @@ use std::rc::Rc;
 
 use fsync_crypto::session::body_hash;
 use fsync_proto::api::{
-    AccountCreateRequest, AccountCreateResponse, ChainAppendResponse, Checkpoints, EdgesRequest,
-    EdgesResponse, Enrollment, EnrollmentCreateRequest, EnrollmentCreateResponse, HaveRequest,
-    HaveResponse, IdTokenRequest, InstanceDocument, InviteAdmin, InvitePublic, InviteSendRequest,
-    KeyringAppendResponse, Lease, MasterBlob, MasterBlobPut, Me, MyInvite, NamespaceInfo, Page,
-    ReadRequest, Reservation, ReservationRequest, ResetResponse, SpaceCreateResponse, SpacePage,
-    SpaceSummary, SpaceUsage, UploadResponse, Usage,
+    AccountCreateRequest, AccountCreateResponse, ChainAppendResponse, Checkpoints, EdgeBatch,
+    EdgeBatchResult, EdgesRequest, EdgesResponse, Enrollment, EnrollmentCreateRequest,
+    EnrollmentCreateResponse, HaveRequest, HaveResponse, IdTokenRequest, InstanceDocument,
+    InviteAdmin, InvitePublic, InviteSendRequest, KeyringAppendResponse, Lease, MasterBlob,
+    MasterBlobPut, Me, MyInvite, NamespaceInfo, Page, ReadRequest, Reservation, ReservationRequest,
+    ResetResponse, SpaceCreateResponse, SpacePage, SpaceSummary, SpaceUsage, UploadResponse, Usage,
 };
 use fsync_proto::ids::{AccountId, InviteId, ManifestId, SpaceId};
 use fsync_proto::json::b64_encode;
@@ -942,6 +942,23 @@ impl Api {
                 format!("/v1/spaces/{}/chunks?reservation={reservation}", s.to_hex()),
             )
             .cbor_seq(body)
+            .base(base),
+        )
+        .await
+    }
+
+    pub(crate) async fn edge_batch(
+        &self,
+        s: &SpaceId,
+        body: &EdgeBatch,
+        base: Option<String>,
+    ) -> Result<EdgeBatchResult, Error> {
+        self.json_resp(
+            Req::new(
+                Method::Post,
+                format!("/v1/spaces/{}/manifests/edges", s.to_hex()),
+            )
+            .json(body)?
             .base(base),
         )
         .await
