@@ -660,7 +660,25 @@ impl Mirror {
                 return Ok(None);
             }
         }
-        let (record, stream) = node(&self.space, remote.id).await?.read_snapshot().await?;
+        let target = node(&self.space, remote.id).await?;
+        // An edit already staged offline is the local baseline, even if it
+        // later loses the ordering of two concurrent writes. Keep that head
+        // in Finder too, without resolving either version in the protocol.
+        let separate_head = if remote.conflict
+            && !changed
+            && local.is_some()
+            && let Some(version) = base.and_then(|b| b.version)
+            && Some(version) != remote.version
+        {
+            target
+                .conflicts()
+                .await?
+                .iter()
+                .any(|head| head.id == version)
+        } else {
+            false
+        };
+        let (record, stream) = target.read_snapshot().await?;
         if record.version != remote.version {
             return Err(Error::Changed);
         }
@@ -680,7 +698,7 @@ impl Mirror {
             s
         } else {
             let prior = if let Some(s) = local
-                && changed
+                && (changed || separate_head)
             {
                 let name = self.conflict(path, s)?;
                 self.db.remove(&[remote.id], "conflict", &name, path)?;
@@ -741,8 +759,12 @@ impl Mirror {
                         p.cloud.folders.insert(path.clone(), base.id);
                     }
                     if folder == ROOT && !p.profile.selection.includes(base.id) {
-                        p.profile.selection.include(base.id);
-                        self.db.configure(&p.profile)?;
+                        // Pause and deletion preferences can change while
+                        // the upload is streaming. Keep those changes.
+                        let mut latest = self.db.profile()?.ok_or(Error::Detached)?;
+                        latest.selection.include(base.id);
+                        self.db.configure(&latest)?;
+                        p.profile = latest;
                     }
                     self.db
                         .record(&base, if stamp.folder { "created" } else { "upload" })?;

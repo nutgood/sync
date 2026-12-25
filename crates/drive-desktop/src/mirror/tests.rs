@@ -323,3 +323,84 @@ fn restart_keeps_staged_offline_bytes_and_the_empty_file() {
         assert_eq!(s.read("/zero").await, b"");
     })
 }
+
+#[test]
+fn committed_offline_edit_survives_a_later_competing_head_in_finder() {
+    run_local(async {
+        let s = Setup::new().await;
+        s.put("/notes.txt", b"base").await;
+        s.settle().await;
+        let web = s.other.node("/notes.txt").await.unwrap().unwrap();
+        s.mac.net.set_offline(true);
+        s.web.net.set_offline(true);
+        fs::write(s.path.join("notes.txt"), b"Mac offline").unwrap();
+        let out = s.mirror.run().await.unwrap();
+        assert!(out.issues.is_empty());
+        assert!(s.mac.sync.status().pending_batches > 0);
+        web.write(
+            PutSource::Bytes(b"Web offline".to_vec()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        // This Mac's version is already saved as the local baseline. A
+        // different device wins the ordering when it commits second.
+        s.mac.net.set_offline(false);
+        s.mac.flush().await;
+        s.web.net.set_offline(false);
+        s.web.flush().await;
+        s.mac.flush().await;
+        assert_eq!(web.conflicts().await.unwrap().len(), 2);
+        let result = s.mirror.run().await.unwrap();
+        assert_eq!(fs::read(s.path.join("notes.txt")).unwrap(), b"Web offline");
+        let copy = result
+            .issues
+            .iter()
+            .find(|i| i.path.contains("Mac conflict"))
+            .expect("Finder should retain the offline Mac edit too");
+        assert_eq!(fs::read(s.path.join(&copy.path)).unwrap(), b"Mac offline");
+        // A rescan must not duplicate the conflict copy or resolve any heads.
+        s.mirror.run().await.unwrap();
+        s.mac.flush().await;
+        s.web.flush().await;
+        assert_eq!(web.conflicts().await.unwrap().len(), 2);
+        assert_eq!(s.read(&format!("/{}", copy.path)).await, b"Mac offline");
+        assert_eq!(fs::read_dir(&s.path).unwrap().count(), 3);
+    })
+}
+
+#[test]
+fn case_only_renames_preserve_file_and_folder_identity() {
+    run_local(async {
+        let s = Setup::new().await;
+        let folder = s.other.mkdir("/Plans").await.unwrap();
+        s.put("/Plans/Résumé.txt", "Résumé".as_bytes()).await;
+        s.settle().await;
+        let file = s.other.node("/Plans/Résumé.txt").await.unwrap().unwrap();
+        folder.rename("plans").await.unwrap();
+        file.rename("résumé.txt").await.unwrap();
+        s.settle().await;
+        let path = s.path.join("plans/résumé.txt");
+        assert_eq!(fs::read(&path).unwrap(), "Résumé".as_bytes());
+        assert!(
+            s.mirror
+                .root
+                .scan()
+                .await
+                .unwrap()
+                .files
+                .contains_key("plans/résumé.txt")
+        );
+        fs::rename(&path, s.path.join("plans/RÉSUMÉ.txt")).unwrap();
+        s.settle().await;
+        assert_eq!(
+            s.other
+                .node("/plans/RÉSUMÉ.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            file.id()
+        );
+    })
+}
