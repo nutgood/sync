@@ -188,6 +188,8 @@ private struct AccountStep: View {
         }
         if model.authorizing {
             HStack { ProgressView().controlSize(.small); Text("Finish signing in through your browser.") }
+            Text("Choose “Open Drive for Mac” on the return page. If that option is missing, check that your server is running a version of Drive with Mac sign-in.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button("Cancel sign-in") { model.cancelLogin() }
         } else if let provider = status.provider, !useLocal {
             Prominent(label: "Continue with \(provider)") { model.error = nil; model.signIn() }
