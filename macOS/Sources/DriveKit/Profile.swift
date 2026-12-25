@@ -7,6 +7,7 @@ package struct Profile {
     private static let service = "org.fsync.drive.mac.replica"
     private let root: URL
     private let id: UUID
+    package var finderID: String { "org.fsync.drive.mac." + id.uuidString }
     package let directory: URL
     // Keep the wrapping key out of the long-lived view model. Only the
     // unlock call needs the copy read from the login Keychain.

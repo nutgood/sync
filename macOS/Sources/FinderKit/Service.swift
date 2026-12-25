@@ -1,0 +1,93 @@
+import FileProvider
+import Foundation
+
+// Only the application managing this domain can open its restricted service.
+// The extension passes open descriptors, never a path for the app to open.
+@objc(DriveFinderHost)
+package protocol DriveFinderHost {
+    func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void)
+    func cancel(_ ticket: String)
+}
+
+@objc(DriveFinderHandshake)
+package protocol DriveFinderHandshake {
+    func attach(_ domain: String, reply: @escaping (Bool) -> Void)
+    func progress(_ ticket: String, bytes: Int64, total: Int64)
+}
+
+package enum FinderWire {
+    package static let service = NSFileProviderServiceName("org.fsync.drive.mac.session")
+    package static let root = String(repeating: "0", count: 32)
+    package static func identifier(_ value: String) -> NSFileProviderItemIdentifier {
+        value == root ? .rootContainer : NSFileProviderItemIdentifier(value)
+    }
+    package static func node(_ value: NSFileProviderItemIdentifier) throws -> String {
+        if value == .rootContainer { return root }
+        guard value.rawValue.utf8.count == 32, value.rawValue.allSatisfy(\.isHexDigit) else {
+            throw NSFileProviderError(.noSuchItem)
+        }
+        return value.rawValue
+    }
+    package static func parent(_ value: NSFileProviderItemIdentifier) throws -> String? {
+        value == .workingSet ? nil : try node(value)
+    }
+}
+
+package struct FinderRecord: Codable, Equatable, Sendable {
+    package let id: String
+    package let parent: String
+    package let name: String
+    package let folder: Bool
+    package let size: UInt64
+    package let modified: Int64?
+    package let version: String?
+    package let metadata: String
+    package let pinned: Bool
+    package let readOnly: Bool
+}
+
+package struct FinderQuery: Codable, Sendable {
+    package let op: String
+    package var node, parent, cursor, anchor, name, version, metadata: String?
+    package var folder, on: Bool?
+    package var nodes: [String]?
+    package init(_ op: String, node: String? = nil) {
+        self.op = op
+        self.node = node
+    }
+    package var writesBytes: Bool { op == "write" || (op == "create" && folder == false) }
+    package var downloads: Bool { op == "fetch" }
+}
+
+package struct FinderReply: Codable, Sendable {
+    package let fault: String?
+    package let item: FinderRecord?
+    package let items: [FinderRecord]?
+    package let removed: [String]?
+    package let anchor, cursor: String?
+    package let more: Bool?
+    package let bytes: UInt64?
+
+    package func validate() throws {
+        switch fault {
+        case nil: break
+        case "missing": throw NSFileProviderError(.noSuchItem)
+        case "page": throw NSFileProviderError(.pageExpired)
+        case "anchor": throw NSFileProviderError(.syncAnchorExpired)
+        case "stale": throw NSFileProviderError(.versionOutOfDate)
+        case "account": throw NSFileProviderError(.notAuthenticated)
+        case "collision": throw NSFileProviderError(.filenameCollision)
+        case "quota": throw NSFileProviderError(.insufficientQuota)
+        case "cancelled": throw CocoaError(.userCancelled)
+        case "invalid": throw CocoaError(.fileWriteInvalidFileName)
+        case "readonly": throw CocoaError(.fileWriteNoPermission)
+        default: throw NSFileProviderError(.serverUnreachable)
+        }
+    }
+
+    package func requireItem() throws -> FinderRecord {
+        try validate()
+        guard let item else { throw NSFileProviderError(.noSuchItem) }
+        return item
+    }
+}

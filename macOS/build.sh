@@ -13,6 +13,7 @@ source macOS/scripts/build-common.sh
 drive_mac_sdk
 drive_mac_cargo drive-desktop
 swift build --package-path macOS --sdk "$SDKROOT" --configuration release -j "$jobs" --product Drive
+swift build --package-path macOS --sdk "$SDKROOT" --configuration release -j "$jobs" --product DriveFileProvider
 swift_bin=$(swift build --package-path macOS --sdk "$SDKROOT" --configuration release --show-bin-path)
 stage=$(mktemp -d "$out/.pack.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -22,6 +23,12 @@ mkdir -p "$bundle/MacOS" "$bundle/Helpers" "$bundle/Resources"
 install -m 755 "$swift_bin/Drive" "$bundle/MacOS/Drive"
 install -m 755 "$CARGO_TARGET_DIR/release/drive-desktop" "$bundle/Helpers/drive-desktop"
 install -m 644 macOS/Resources/Info.plist "$bundle/Info.plist"
+provider="$bundle/PlugIns/DriveFileProvider.appex"
+mkdir -p "$provider/Contents/MacOS"
+install -m 755 "$swift_bin/DriveFileProvider" "$provider/Contents/MacOS/DriveFileProvider"
+install -m 644 macOS/Resources/Provider.plist "$provider/Contents/Info.plist"
+plutil -lint "$provider/Contents/Info.plist" macOS/Resources/Provider.entitlements
+[[ "$(plutil -extract CFBundleVersion raw "$bundle/Info.plist")" == "$(plutil -extract CFBundleVersion raw "$provider/Contents/Info.plist")" ]]
 plutil -lint "$bundle/Info.plist"
 [[ "$(plutil -extract LSMinimumSystemVersion raw "$bundle/Info.plist")" == "$MACOSX_DEPLOYMENT_TARGET" ]]
 install -m 644 LICENSE.md "$bundle/Resources/LICENSE.md"
@@ -34,6 +41,9 @@ drive_mac_strip "$bundle/MacOS/Drive"
 drive_mac_strip "$bundle/Helpers/drive-desktop"
 drive_mac_verify_target "$bundle/MacOS/Drive"
 drive_mac_verify_target "$bundle/Helpers/drive-desktop"
+drive_mac_strip "$provider/Contents/MacOS/DriveFileProvider"
+drive_mac_verify_target "$provider/Contents/MacOS/DriveFileProvider"
+drive_mac_sign --entitlements macOS/Resources/Provider.entitlements "$provider"
 drive_mac_sign --identifier org.fsync.drive.mac.helper "$bundle/Helpers/drive-desktop"
 drive_mac_sign "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

@@ -1,0 +1,112 @@
+import FileProvider
+import FinderKit
+import Foundation
+
+/// The domain has a narrow request interface. Only Drive owns the SDK and
+/// a path inside a private temporary directory. Never expose the worker pipe.
+package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
+    private weak var worker: Worker?
+    private let lock = NSLock()
+    private var jobs: [String: Task<Void, Never>] = [:]
+    private var active = true
+    private let progress: @Sendable (String, Int64, Int64) -> Void
+
+    package init(_ worker: Worker, progress: @escaping @Sendable (String, Int64, Int64) -> Void = { _, _, _ in }) {
+        self.worker = worker
+        self.progress = progress
+    }
+
+    package func invalidate() {
+        let tasks = lock.withLock {
+            active = false
+            return Array(jobs.values)
+        }
+        tasks.forEach { $0.cancel() }
+    }
+
+    package func cancel(_ ticket: String) {
+        lock.withLock { jobs[ticket] }?.cancel()
+    }
+
+    package func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void) {
+        let failed = Data(#"{"fault":"unavailable"}"#.utf8)
+        let accepted = lock.withLock {
+            guard active, jobs[ticket] == nil, jobs.count < 48, UUID(uuidString: ticket) != nil,
+                  request.count < 512 * 1024, let worker else { return false }
+            jobs[ticket] = Task.detached(priority: .userInitiated) { [self] in
+                defer { lock.withLock { jobs[ticket] = nil } }
+                do {
+                    let query = try JSONDecoder().decode(FinderQuery.self, from: request)
+                    let data = try await withTaskCancellationHandler {
+                        try await process(worker, ticket, query, file)
+                    } onCancel: {
+                        Task { @MainActor in _ = try? await worker.call("cancelFinder", ["ticket": ticket]) }
+                    }
+                    reply(data)
+                } catch is CancellationError {
+                    reply(Data(#"{"fault":"cancelled"}"#.utf8))
+                } catch { reply(failed) }
+            }
+            return true
+        }
+        if !accepted { reply(failed) }
+    }
+
+    private func copy(_ input: FileHandle, to output: FileHandle, ticket: String, expected: UInt64) throws {
+        var bytes: Int64 = 0
+        var lastUpdate = ContinuousClock.now
+        while true {
+            try Task.checkCancellation()
+            guard let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty else { break }
+            try output.write(contentsOf: data)
+            bytes += Int64(data.count)
+            if ContinuousClock.now - lastUpdate >= .milliseconds(150) {
+                progress(ticket, bytes, Int64(clamping: expected))
+                lastUpdate = .now
+            }
+        }
+        guard bytes == Int64(clamping: expected) else { throw DriveError.protocolError }
+        try output.synchronize()
+    }
+
+    private func process(_ worker: Worker, _ ticket: String, _ query: FinderQuery, _ file: FileHandle?) async throws -> Data {
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        let stage = fm.temporaryDirectory.appendingPathComponent("Drive-" + UUID().uuidString, isDirectory: true)
+        var created = false
+        defer { if created { try? fm.removeItem(at: stage) } }
+        // A fetch descriptor belongs to File Provider. A write descriptor
+        // refers to the immutable snapshot supplied to modifyItem/createItem.
+        if let file {
+            var state = stat()
+            guard fstat(file.fileDescriptor, &state) == 0, (state.st_mode & S_IFMT) == S_IFREG else { throw DriveError.protocolError }
+        }
+        let body = try JSONEncoder().encode(query)
+        var fields: [String: Any] = ["ticket": ticket, "query": try JSONSerialization.jsonObject(with: body)]
+        let url = stage.appendingPathComponent("Contents", isDirectory: false)
+        if query.writesBytes || query.downloads {
+            try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            created = true
+            fields["file"] = url.path
+            if query.writesBytes {
+                try Data().write(to: url, options: .withoutOverwriting)
+                if let file {
+                    let dest = try FileHandle(forWritingTo: url)
+                    defer { try? dest.close() }
+                    let size = try file.seekToEnd()
+                    try file.seek(toOffset: 0)
+                    try copy(file, to: dest, ticket: ticket, expected: size)
+                } else if query.op != "create" { throw DriveError.protocolError }
+            } else if file == nil { throw DriveError.protocolError }
+        } else if file != nil { throw DriveError.protocolError }
+        try Task.checkCancellation()
+        let result = try await worker.call("finder", fields)
+        guard let answer = result.finder else { throw DriveError.protocolError }
+        if query.downloads, answer.fault == nil, let file, let count = answer.bytes {
+            let source = try FileHandle(forReadingFrom: url)
+            defer { try? source.close() }
+            try copy(source, to: file, ticket: ticket, expected: count)
+        }
+        return try JSONEncoder().encode(answer)
+    }
+}

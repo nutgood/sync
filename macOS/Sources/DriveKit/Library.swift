@@ -1,4 +1,5 @@
 import Foundation
+import FinderKit
 
 package struct Selection: Codable, Equatable {
     package var all: Bool
@@ -254,6 +255,7 @@ package struct Status: Decodable {
 }
 
 package struct Reply: Decodable {
+    package let finder: FinderReply?
     package let url, node: String?
     package let token, name: String?
     package let selection: LocationPreview?

@@ -15,5 +15,6 @@ export DRIVE_DESKTOP_BIN="${DRIVE_DESKTOP_BIN:-$target_dir/debug/drive-desktop}"
 export DRIVE_BIN="$target_dir/debug/drive"
 unset DRIVE_MAC_FIXTURE
 cargo test --locked -j "$jobs" -p drive-desktop
+swift build --package-path macOS --sdk "$SDKROOT" -j "$jobs" --product DriveFileProvider
 swift test --package-path macOS --sdk "$SDKROOT" -j "$jobs" --skip testLoopbackDrive
 cargo test --locked -j "$jobs" -p drive-desktop --lib native_mac_roundtrip -- --ignored --nocapture

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Drive</string>
+    <key>CFBundleExecutable</key><string>DriveFileProvider</string>
+    <key>CFBundleIdentifier</key><string>org.fsync.drive.mac.provider</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>DriveFileProvider</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>LSMinimumSystemVersion</key><string>27.0</string>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
+        <key>NSExtensionPrincipalClass</key><string>DriveFileProvider</string>
+        <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
+        <key>NSExtensionFileProviderAllowsContextualMenuDownloadEntry</key><true/>
+        <key>NSExtensionFileProviderActions</key>
+        <array>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>org.fsync.drive.mac.keep</string>
+                <key>NSExtensionFileProviderActionName</key><string>Keep Downloaded</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>SUBQUERY(fileproviderItems, $item, $item.userInfo.drivePinned == 0).@count &gt; 0</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>org.fsync.drive.mac.release</string>
+                <key>NSExtensionFileProviderActionName</key><string>Allow Remove Download</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>SUBQUERY(fileproviderItems, $item, $item.userInfo.drivePinned == 1).@count &gt; 0</string>
+            </dict>
+        </array>
+    </dict>
+</dict>
+</plist>

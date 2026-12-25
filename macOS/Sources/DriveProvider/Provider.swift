@@ -1,0 +1,212 @@
+import FileProvider
+import FinderKit
+import Foundation
+import UniformTypeIdentifiers
+
+/// File Provider owns materialization and eviction. The extension receives
+/// a file descriptor only for an explicit read or user-initiated write.
+@objc(DriveFileProvider)
+public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtension,
+    NSFileProviderServicing, NSFileProviderCustomAction {
+    private let link: ProviderLink
+    private let manager: NSFileProviderManager?
+
+    public required init(domain: NSFileProviderDomain) {
+        link = ProviderLink(domain.identifier.rawValue)
+        manager = NSFileProviderManager(for: domain)
+        super.init()
+    }
+
+    public func invalidate() { link.invalidate() }
+
+    public func supportedServiceSources(for itemIdentifier: NSFileProviderItemIdentifier,
+        completionHandler: @escaping ([NSFileProviderServiceSource]?, Error?) -> Void) -> Progress {
+        completionHandler(itemIdentifier == .rootContainer ? [link] : [], nil)
+        return Progress.completed
+    }
+
+    public func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
+                           request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
+        try ProviderEnumerator(containerItemIdentifier, link: link)
+    }
+
+    public func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
+                     completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
+        perform { [link] progress in
+            do {
+                let query = FinderQuery("item", node: try FinderWire.node(identifier))
+                let reply = try await link.send(query, file: nil, progress: progress)
+                completionHandler(ProviderItem(try reply.requireItem()), nil)
+            } catch { completionHandler(nil, error) }
+        }
+    }
+
+    public func fetchContents(for identifier: NSFileProviderItemIdentifier, version: NSFileProviderItemVersion?,
+                              request: NSFileProviderRequest,
+                              completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
+        perform { [link, manager] progress in
+            do {
+                guard let manager else { throw NSFileProviderError(.serverUnreachable) }
+                let directory = try manager.temporaryDirectoryURL()
+                let (url, item) = try await ProviderFiles.fetch(
+                    identifier, version: version, to: directory, link: link, progress: progress)
+                completionHandler(url, item, nil)
+            } catch { completionHandler(nil, nil, error) }
+        }
+    }
+
+    public func createItem(basedOn template: NSFileProviderItem, fields: NSFileProviderItemFields,
+                           contents url: URL?, options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest,
+                           completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        perform { [link] progress in
+            do {
+                var query = FinderQuery("create")
+                query.parent = try FinderWire.node(template.parentItemIdentifier)
+                query.name = template.filename
+                query.folder = template.contentType?.conforms(to: .folder) == true
+                if template.contentType == .symbolicLink || (url == nil && query.folder != true && (template.documentSize??.uint64Value ?? 0) > 0) {
+                    throw CocoaError(.fileReadUnsupportedScheme)
+                }
+                let item = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
+                completionHandler(item, [], false, nil)
+            } catch { completionHandler(nil, fields, false, error) }
+        }
+    }
+
+    public func modifyItem(_ item: NSFileProviderItem, baseVersion: NSFileProviderItemVersion,
+                           changedFields fields: NSFileProviderItemFields, contents url: URL?,
+                           options: NSFileProviderModifyItemOptions, request: NSFileProviderRequest,
+                           completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        perform { [link] progress in
+            do {
+                let id = try FinderWire.node(item.itemIdentifier)
+                let meta = try ProviderFiles.token(baseVersion.metadataVersion)
+                let moved = fields.intersection([.filename, .parentItemIdentifier])
+                let result: ProviderItem
+                var remaining: NSFileProviderItemFields = []
+                if fields.contains(.contents) {
+                    guard let url else { throw CocoaError(.fileReadNoSuchFile) }
+                    var query = FinderQuery("write", node: id)
+                    query.version = try ProviderFiles.token(baseVersion.contentVersion)
+                    query.metadata = meta
+                    result = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
+                    // Let the system retry a combined save/rename with the
+                    // version returned by the conditional content write.
+                    remaining = moved
+                } else if !moved.isEmpty {
+                    var query = FinderQuery("move", node: id)
+                    query.name = item.filename
+                    query.parent = try FinderWire.node(item.parentItemIdentifier)
+                    query.metadata = meta
+                    result = try await ProviderFiles.save(query, from: nil, link: link, progress: progress)
+                } else {
+                    let value = try await link.request(FinderQuery("item", node: id))
+                    result = ProviderItem(try value.requireItem())
+                }
+                completionHandler(result, remaining, false, nil)
+            } catch { completionHandler(nil, fields, false, error) }
+        }
+    }
+
+    public func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion: NSFileProviderItemVersion,
+                           options: NSFileProviderDeleteItemOptions, request: NSFileProviderRequest,
+                           completionHandler: @escaping (Error?) -> Void) -> Progress {
+        perform { [link] progress in
+            do {
+                var query = FinderQuery("delete", node: try FinderWire.node(identifier))
+                query.metadata = try ProviderFiles.token(baseVersion.metadataVersion)
+                _ = try await link.send(query, file: nil, progress: progress)
+                completionHandler(nil)
+            } catch { completionHandler(error) }
+        }
+    }
+
+    public func performAction(identifier: NSFileProviderExtensionActionIdentifier,
+                              onItemsWithIdentifiers ids: [NSFileProviderItemIdentifier],
+                              completionHandler: @escaping (Error?) -> Void) -> Progress {
+        perform { [link, manager] progress in
+            do {
+                guard let manager else { throw NSFileProviderError(.serverUnreachable) }
+                var query = FinderQuery("pin")
+                switch identifier.rawValue {
+                case "org.fsync.drive.mac.keep": query.on = true
+                case "org.fsync.drive.mac.release": query.on = false
+                default: throw CocoaError(.featureUnsupported)
+                }
+                query.nodes = try ids.map(FinderWire.node)
+                _ = try await link.send(query, file: nil, progress: progress)
+                try await manager.signalEnumerator(for: .workingSet)
+                if query.on == true {
+                    for id in ids {
+                        try Task.checkCancellation()
+                        try await manager.requestDownloadForItem(withIdentifier: id)
+                    }
+                }
+                completionHandler(nil)
+            } catch { completionHandler(error) }
+        }
+    }
+
+    private func perform(_ work: @escaping (Progress) async -> Void) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        let task = Task {
+            defer { progress.completedUnitCount = progress.totalUnitCount }
+            await work(progress)
+        }
+        progress.cancellationHandler = { task.cancel() }
+        return progress
+    }
+}
+
+private extension Progress {
+    static var completed: Progress {
+        let progress = Progress(totalUnitCount: 1)
+        progress.completedUnitCount = 1
+        return progress
+    }
+}
+
+enum ProviderFiles {
+    static func token(_ data: Data) throws -> String {
+        guard let value = String(data: data, encoding: .utf8), !value.isEmpty else {
+            throw NSFileProviderError(.versionOutOfDate)
+        }
+        return value
+    }
+
+    static func fetch(_ identifier: NSFileProviderItemIdentifier, version: NSFileProviderItemVersion?,
+                      to directory: URL, link: ProviderSession, progress: Progress) async throws -> (URL, ProviderItem) {
+        var query = FinderQuery("fetch", node: try FinderWire.node(identifier))
+        if let version { query.version = try token(version.contentVersion) }
+        let url = directory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: url, options: .withoutOverwriting)
+        do {
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            let reply = try await link.send(query, file: handle, progress: progress)
+            try Task.checkCancellation()
+            let record = try reply.requireItem()
+            guard record.id == query.node, query.version == nil || query.version == record.version,
+                  try handle.seekToEnd() == record.size else { throw NSFileProviderError(.versionOutOfDate) }
+            try handle.synchronize()
+            return (url, ProviderItem(record))
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    static func save(_ query: FinderQuery, from url: URL?, link: ProviderSession, progress: Progress) async throws -> ProviderItem {
+        var handle: FileHandle?
+        defer { try? handle?.close() }
+        if query.writesBytes, let url {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            handle = try FileHandle(forReadingFrom: url)
+        }
+        let value = try await link.send(query, file: handle, progress: progress)
+        return ProviderItem(try value.requireItem())
+    }
+}
