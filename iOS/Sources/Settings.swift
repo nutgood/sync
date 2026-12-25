@@ -48,6 +48,7 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+        .toolbarTitleDisplayMode(.inlineLarge)
         .confirmDisconnect($disconnect)
         .sheet(isPresented: $unlocking) { UnlockSpaces().driveErrors() }
     }

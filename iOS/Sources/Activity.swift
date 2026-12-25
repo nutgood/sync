@@ -1,42 +1,5 @@
 import SwiftUI
 
-struct SyncHeader: View {
-    let status: Status
-    let privacy: SpacePrivacy?
-    @Environment(DriveStore.self) private var drive
-    var body: some View {
-        Button { drive.area = .activity } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    StatusIcon(status: status)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(status.headline).font(.subheadline.weight(.semibold))
-                        if let privacy {
-                            HStack(spacing: 4) {
-                                Image(systemName: privacy.icon).accessibilityHidden(true)
-                                ViewThatFits(in: .horizontal) {
-                                    Text(privacy.name).fixedSize()
-                                    Text(privacy.shortName)
-                                }
-                            }.font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    if status.uploadRate > 0 || status.downloadRate > 0 {
-                        Rates(status: status)
-                    }
-                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
-                }
-                if let t = status.progress, t.total > 0 { ProgressView(value: t.fraction) }
-            }
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 18))
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Show transfer details")
-    }
-}
-
 struct StatusIcon: View {
     let status: Status
     var body: some View {
@@ -133,6 +96,7 @@ struct ActivityView: View {
             }
         }
         .navigationTitle("Activity")
+        .toolbarTitleDisplayMode(.inlineLarge)
         .refreshable { await drive.refresh() }
         .task { await drive.run("activity") }
         .toolbar {

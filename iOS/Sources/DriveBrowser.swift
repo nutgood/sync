@@ -149,18 +149,18 @@ struct FileList: View {
         }
     }
 
-    var body: some View {
-        let items = visible
-        List {
-            if let status = drive.status {
-                Section {
-                    SyncHeader(status: status, privacy: drive.privacy(of: parent))
-                }.listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
-                    .listRowSeparator(.hidden)
-            }
-            if items.isEmpty {
-                emptyView.listRowSeparator(.hidden)
-            } else {
+    private var subtitle: String {
+        guard let status = drive.status else { return "" }
+        // Starred, Offline and search may combine items with different policies.
+        guard query.isEmpty, !root || area == .files, let privacy = drive.privacy(of: parent)
+            else { return status.headline }
+        return "\(status.headline) · \(privacy.shortName)"
+    }
+
+    @ViewBuilder
+    private func group(_ name: LocalizedStringKey, _ items: [Item]) -> some View {
+        if !items.isEmpty {
+            Section(name) {
                 ForEach(items) { item in
                     row(item).contextMenu { operations(item) }
                         .swipeActions(edge: .leading) { star(item) }
@@ -169,11 +169,36 @@ struct FileList: View {
                         }
                 }
             }
+            .headerProminence(.increased)
+        }
+    }
+
+    var body: some View {
+        let items = visible
+        List {
+            if let status = drive.status, let transfer = status.progress, transfer.total > 0 {
+                Button { drive.area = .activity } label: {
+                    ProgressView(value: transfer.fraction) {
+                        Text(transfer.path).lineLimit(1).truncationMode(.middle)
+                    } currentValueLabel: {
+                        Text(transfer.fraction, format: .percent.precision(.fractionLength(0)))
+                    }
+                }
+                .accessibilityHint("Show transfer details")
+            }
+            if items.isEmpty {
+                emptyView.listRowSeparator(.hidden)
+            } else {
+                group("Folders", items.filter(\.folder))
+                group("Files", items.filter { !$0.folder })
+            }
         }
         .listStyle(.plain)
         .navigationTitle(title)
-        .navigationBarTitleDisplayMode(root ? .large : .inline)
+        .navigationSubtitle(subtitle)
+        .toolbarTitleDisplayMode(root ? .inlineLarge : .inline)
         .searchable(text: Binding(get: { drive.searches[area] ?? "" }, set: { drive.searches[area] = $0 }),
+                    placement: .navigationBarDrawer(displayMode: .always),
                     prompt: area == .files ? "Search Drive" : "Search \(area.rawValue)")
         .refreshable { await drive.refresh() }
         .toolbar {
@@ -182,6 +207,8 @@ struct FileList: View {
                     Picker("Sort by", selection: $order) {
                         ForEach(Sort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }
                     }
+                    Divider()
+                    Button("Sync activity", systemImage: "clock.arrow.circlepath") { drive.area = .activity }
                     Button("Refresh", systemImage: "arrow.clockwise") { drive.resume() }
                 } label: {
                     Label("Sort and refresh", systemImage: "arrow.up.arrow.down")
