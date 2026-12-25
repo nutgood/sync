@@ -32,7 +32,8 @@ struct DriveBrowser: View {
             }
         }
         #if DRIVE_TEST && targetEnvironment(simulator)
-        .environment(\.dynamicTypeSize, store.simulateLargeText ? .accessibility1 : textSize)
+        .environment(\.dynamicTypeSize, store.simulateExtraLargeText
+                     ? .accessibility3 : (store.simulateLargeText ? .accessibility1 : textSize))
         #endif
         .sheet(item: $store.presentation) { request in
             FileSheet(panel: request.panel, parent: request.parent)
@@ -101,13 +102,15 @@ private struct AccountBadge: View {
     let status: Status
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let name = status.name { Text(name).font(.subheadline.weight(.medium)).foregroundStyle(.primary) }
-            if let host = status.host { Text(host) }
+            if let name = status.name { Text(name).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(2) }
+            if let host = status.host { Text(host).lineLimit(2).truncationMode(.middle) }
             if let used = status.used, let quota = status.quota, quota > 0 {
                 ProgressView(value: Double(min(used, quota)), total: Double(quota))
                 Text("\(fileSize(used)) of \(fileSize(quota))")
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(.top).lineLimit(1)
+        }.padding(.top)
     }
 }
 
@@ -352,15 +355,22 @@ struct FileList: View {
 struct FileLabel: View {
     let item: Item
     var showPath = false
+    @Environment(\.dynamicTypeSize) private var textSize
+    private var detailsLayout: AnyLayout {
+        textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(spacing: 6))
+    }
+
     var body: some View {
         HStack(spacing: 14) {
             FileIcon(item: item)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
-                    Text(item.name).lineLimit(1).truncationMode(.middle)
+                    Text(item.name).lineLimit(textSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
                     if item.starred { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange).accessibilityLabel("Starred") }
                 }
-                HStack(spacing: 6) {
+                detailsLayout {
                     if !item.available { Text("Unavailable") }
                     else if item.conflict { Label("Conflict", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
                     else if item.local && item.selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Offline") }
@@ -370,7 +380,7 @@ struct FileLabel: View {
                     else if item.document { Text("Collaborative document") }
                     else if item.knownSize { Text(fileSize(item.size)) }
                     if let date = item.date, !showPath { Text(date.formatted(date: .abbreviated, time: .omitted)) }
-                }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }.font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? 2 : 1)
             }
             Spacer(minLength: 0)
         }.padding(.vertical, 5).accessibilityElement(children: .combine)
@@ -379,10 +389,16 @@ struct FileLabel: View {
 
 struct FileIcon: View {
     let item: Item
+    @ScaledMetric(relativeTo: .title2) private var scaledSide: CGFloat = 42
+
     var body: some View {
         let (icon, color) = style
-        Image(systemName: icon).font(.title2.weight(.medium)).foregroundStyle(color)
-            .frame(width: 42, height: 42).background(color.opacity(0.11), in: .rect(cornerRadius: 12))
+        // Grow the decorative tile and symbol together, leaving room for
+        // large text and the trailing action on a narrow phone.
+        let side = min(scaledSide, 58)
+        Image(systemName: icon).font(.system(size: side * 22 / 42, weight: .medium)).foregroundStyle(color)
+            .frame(width: side, height: side)
+            .background(color.opacity(0.11), in: .rect(cornerRadius: side * 12 / 42))
             .accessibilityHidden(true)
     }
 

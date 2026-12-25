@@ -44,6 +44,7 @@ final class DriveStore {
     #if DRIVE_TEST && targetEnvironment(simulator)
     var simulateCompact = false
     var simulateLargeText = false
+    var simulateExtraLargeText = false
     #endif
     var searches: [Area: String] = [:]
     var error: String?

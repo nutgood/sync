@@ -156,6 +156,9 @@ import UIKit
         app.simulateLargeText = true
         try await shot("large-text")
         app.simulateLargeText = false
+        app.simulateExtraLargeText = true
+        try await shot("larger-text")
+        app.simulateExtraLargeText = false
         app.trails[.files] = [.folder(studio)]
         try await shot("readable")
         try await show(.preview(try item("Studio/Survey.txt")), in: studio, app: app, named: "preview")
