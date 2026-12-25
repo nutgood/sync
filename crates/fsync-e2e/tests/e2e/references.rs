@@ -327,3 +327,340 @@ fn readable_file_across_paths() {
         fsync_client::Confidentiality::Plaintext,
     ));
 }
+
+use fsync_client::SpaceId;
+use fsync_client::references::{Catalog, Subscription};
+
+async fn follow(lib: &Library, sub: &mut Subscription, budget: u32) -> (usize, usize, usize) {
+    let mut items = 0;
+    let mut paths = 0;
+    for page in 1..=64 {
+        let result = lib.follow(sub, budget).await.unwrap();
+        assert!(result.bytes <= budget as usize);
+        items += result.items;
+        paths += result.paths;
+        if result.complete {
+            return (items, paths, page);
+        }
+        assert!(sub.catalog().is_none());
+    }
+    panic!("feed didn't finish");
+}
+
+fn check(catalog: &Catalog, title: &[u8], captions: &[&[u8]]) {
+    assert_eq!(catalog.objects.len(), 1);
+    assert_eq!(
+        catalog
+            .objects
+            .values()
+            .next()
+            .unwrap()
+            .content
+            .as_ref()
+            .unwrap()
+            .metadata,
+        title
+    );
+    let mut actual = catalog
+        .links
+        .values()
+        .map(|l| l.attributes.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    assert_eq!(&actual, captions);
+}
+
+async fn space(owner: &TestDevice, name: &str, readers: &[&TestDevice]) -> SpaceId {
+    let space = owner.sync.space(name).await.unwrap();
+    put(&space, "/probe", name.as_bytes()).await;
+    owner.flush().await;
+    for d in readers {
+        invite_and_join(owner, &space, "/", d, Role::Reader, "/probe").await;
+    }
+    space.id()
+}
+
+#[test]
+fn one_feed_overlapping_albums_and_distinct_signed_heads() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let alice = device(&env, "alice").await;
+        let bob = device(&env, "bob").await;
+        let charlie = device(&env, "charlie").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&alice, &bob]).await;
+        let vacation = space(&owner, "Vacation", &[&alice, &charlie]).await;
+        let mut lib = create(&owner).await;
+        let scope = lib.scope();
+        let a = alice.sync.reference_library(scope).unwrap();
+        let b = bob.sync.reference_library(scope).unwrap();
+        let c = charlie.sync.reference_library(scope).unwrap();
+        let mut aa = a.subscribe(None, [family, vacation]).await.unwrap();
+        let mut bb = b.subscribe(None, [family]).await.unwrap();
+        let mut cc = c.subscribe(None, [vacation]).await.unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"Snow").await.unwrap();
+        let _private = lib.create(b"Owner's note").await.unwrap();
+        let f = lib.collection(family, b"Family album").await.unwrap();
+        let v = lib.collection(vacation, b"Vacation album").await.unwrap();
+        let k = lib
+            .link(policy, &f, &photo, b"Family only", vec![])
+            .await
+            .unwrap();
+        let t = lib
+            .link(policy, &v, &photo, b"Vacation only", vec![])
+            .await
+            .unwrap();
+        let vk = Path {
+            kind: Recipient::Link,
+            id: t.id,
+        };
+        lib.checkpoint().await.unwrap();
+        let big = 131_072;
+        assert_eq!(follow(&a, &mut aa, big).await, (1, 2, 1));
+        assert_eq!(follow(&b, &mut bb, big).await, (1, 1, 1));
+        assert_eq!(follow(&c, &mut cc, big).await, (1, 1, 1));
+        for sub in [&aa, &bb, &cc] {
+            assert!(sub.progress().verified);
+        }
+        check(
+            aa.catalog().unwrap(),
+            b"Snow",
+            &[b"Family only", b"Vacation only"],
+        );
+        check(bb.catalog().unwrap(), b"Snow", &[b"Family only"]);
+        check(cc.catalog().unwrap(), b"Snow", &[b"Vacation only"]);
+        assert_eq!(bb.catalog().unwrap().collections.len(), 1);
+        assert_eq!(
+            cc.catalog().unwrap().collections[&v.id].metadata.as_deref(),
+            Some(&b"Vacation album"[..])
+        );
+        assert!(a.follow(&mut aa, big).await.unwrap().idle);
+
+        lib.update(&photo, b"First snow").await.unwrap();
+        assert_eq!(follow(&a, &mut aa, big).await, (1, 2, 1));
+        assert!(!aa.progress().verified);
+        check(
+            aa.catalog().unwrap(),
+            b"First snow",
+            &[b"Family only", b"Vacation only"],
+        );
+        lib.annotate(&k, b"Just us", vec![]).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        for (reader, sub) in [(&a, &mut aa), (&b, &mut bb), (&c, &mut cc)] {
+            follow(reader, sub, big).await;
+            assert!(sub.progress().verified);
+        }
+        check(
+            aa.catalog().unwrap(),
+            b"First snow",
+            &[b"Just us", b"Vacation only"],
+        );
+        check(bb.catalog().unwrap(), b"First snow", &[b"Just us"]);
+        check(cc.catalog().unwrap(), b"First snow", &[b"Vacation only"]);
+
+        let stale = lib
+            .prepare_link(policy, &f, &photo, b"Stale", vec![])
+            .await
+            .unwrap();
+        lib.unlink(&k).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        assert_eq!(follow(&b, &mut bb, big).await, (0, 0, 1));
+        assert!(bb.progress().verified);
+        assert_eq!(bb.catalog().unwrap().collections.len(), 1);
+        assert!(bb.catalog().unwrap().objects.is_empty());
+        assert_eq!(follow(&a, &mut aa, big).await, (1, 1, 1));
+        check(aa.catalog().unwrap(), b"First snow", &[b"Vacation only"]);
+        lib.update(&photo, b"Thaw").await.unwrap();
+        follow(&b, &mut bb, big).await;
+        assert!(bb.catalog().unwrap().objects.is_empty());
+        follow(&c, &mut cc, big).await;
+        check(cc.catalog().unwrap(), b"Thaw", &[b"Vacation only"]);
+
+        owner
+            .sync
+            .space_by_id(vacation)
+            .await
+            .unwrap()
+            .remove_member(alice.account())
+            .await
+            .unwrap();
+        owner.flush().await;
+        follow(&a, &mut aa, big).await;
+        assert!(aa.catalog().unwrap().objects.is_empty());
+        assert!(!aa.progress().verified);
+        lib.refresh().await.unwrap();
+        lib.refresh_access(&vk).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        follow(&c, &mut cc, big).await;
+        assert!(cc.progress().verified);
+        check(cc.catalog().unwrap(), b"Thaw", &[b"Vacation only"]);
+        charlie.net.set_offline(true);
+        lib.trash(&photo).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        charlie.net.set_offline(false);
+        assert_eq!(follow(&c, &mut cc, big).await, (0, 0, 1));
+        assert!(cc.progress().verified);
+        let restored = lib.restore(&photo).await.unwrap();
+        assert_ne!(restored, photo);
+        assert!(lib.submit(stale).await.is_err());
+        follow(&c, &mut cc, big).await;
+        assert!(cc.catalog().unwrap().objects.is_empty());
+        lib.checkpoint().await.unwrap();
+        let mut after = b.subscribe(None, [family]).await.unwrap();
+        follow(&b, &mut after, big).await;
+        assert!(after.progress().verified);
+        assert!(after.catalog().unwrap().objects.is_empty());
+    });
+}
+
+#[test]
+fn interrupted_feed_requires_all_pages_and_rechecks_scopes() {
+    use fsync_proto::{
+        Encode, from_slice,
+        references::{Frame, Page},
+    };
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&bob]).await;
+        let mut lib = create(&owner).await;
+        let scope = lib.scope();
+        let b = bob.sync.reference_library(scope).unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"One photo").await.unwrap();
+        let mut albums = vec![];
+        let mut links = vec![];
+        for i in 0..8 {
+            let f = lib
+                .collection(family, format!("Album {i}").as_bytes())
+                .await
+                .unwrap();
+            links.push(
+                lib.link(policy, &f, &photo, &vec![b'i'; 1024], vec![])
+                    .await
+                    .unwrap(),
+            );
+            albums.push(f);
+        }
+        lib.checkpoint().await.unwrap();
+        let mut sub = Subscription::new(scope, None, [family]);
+        let mut stored: Vec<Vec<u8>> = vec![];
+        // One signed path includes the certificate and a hybrid key wrap.
+        // A caller setting a smaller budget must get a size error, never a
+        // truncated path or a loop that cannot progress.
+        let mut tiny = Subscription::new(scope, None, [family]);
+        assert_eq!(
+            b.follow(&mut tiny, 1024).await.unwrap_err().code(),
+            Some(&ErrorCode::BatchTooLarge)
+        );
+        let budget = 32768;
+        let mut items = 0;
+        for _ in 0..20 {
+            let stats = sub
+                .poll_with(&b, budget, |page| {
+                    assert_eq!(page.sequence, stored.len() as u64);
+                    assert_eq!(page.catalog.is_some(), page.progress.complete);
+                    assert_eq!(page.replace, stored.is_empty());
+                    stored.push(page.page.to_vec());
+                    Ok::<_, fsync_client::Error>(())
+                })
+                .await
+                .unwrap();
+            items += stats.items;
+            if stats.complete {
+                break;
+            }
+            assert!(sub.catalog().is_none());
+            if stored.len() == 2 {
+                // Simulate loss of the entire foreground process between pages.
+                sub = Subscription::new(scope, None, [family]);
+                for (n, raw) in stored.iter().enumerate() {
+                    sub.replay(&b, n as u64, raw).await.unwrap();
+                }
+                sub.acknowledge(&b).await.unwrap();
+            }
+        }
+        assert!(stored.len() > 3);
+        assert!(sub.progress().verified);
+        assert_eq!(items, 1);
+        assert_eq!(sub.catalog().unwrap().links.len(), 8);
+        // Missing transport page, missing association, incorrect or missing proof.
+        let mut gap = Subscription::new(scope, None, [family]);
+        gap.replay(&b, 0, &stored[0]).await.unwrap();
+        assert!(gap.replay(&b, 1, &stored[2]).await.is_err());
+        assert!(gap.catalog().is_none());
+        for attack in 0..3 {
+            let mut replay = Subscription::new(scope, None, [family]);
+            let mut rejected = false;
+            let mut edited = false;
+            for (n, raw) in stored.iter().enumerate() {
+                let mut page: Page = from_slice(raw).unwrap();
+                match attack {
+                    0 if !edited && n >= 2 => {
+                        if let Some(i) =
+                            page.frames.iter().position(|f| matches!(f, Frame::Path(_)))
+                        {
+                            page.frames.remove(i);
+                            edited = true;
+                        }
+                    }
+                    1 | 2 if n == 0 => {
+                        for frame in &mut page.frames {
+                            if let Frame::Audience(m) = frame {
+                                edited = true;
+                                if attack == 1 {
+                                    m.proof.as_mut().unwrap().sets.count = 0;
+                                } else {
+                                    m.proof = None;
+                                }
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+                if replay.replay(&b, n as u64, &page.to_cbor()).await.is_err() {
+                    rejected = true;
+                    break;
+                }
+            }
+            assert!(edited);
+            assert_eq!(rejected, attack != 2);
+            assert!(!replay.progress().verified);
+        }
+        // A narrower filter must never claim complete coverage of the whole audience.
+        let mut one = b.subscribe(Some(albums[0].id), [family]).await.unwrap();
+        assert_eq!(follow(&b, &mut one, 65536).await, (1, 1, 1));
+        assert!(!one.progress().verified);
+        assert_eq!(one.catalog().unwrap().collections.len(), 1);
+
+        let mut durable = b.subscribe(None, [family]).await.unwrap();
+        assert!(!b.follow(&mut durable, budget).await.unwrap().complete);
+        drop(durable);
+        let mut durable = b.subscribe(None, [family]).await.unwrap();
+        assert_eq!(durable.progress().part, 0);
+        assert!(durable.catalog().is_none());
+        lib.unlink(&links[0]).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        // The stale cut must be discarded and replaced. An absent row midway
+        // through refresh cannot delete the owner's object.
+        assert_eq!(follow(&b, &mut durable, budget).await.1, 7);
+        assert!(durable.progress().verified);
+        env.advance(Duration::from_secs(86_401));
+        assert_eq!(follow(&b, &mut durable, 262144).await, (1, 7, 1));
+        assert!(durable.progress().verified);
+        let mut reloaded = b.subscribe(None, [family]).await.unwrap();
+        assert!(reloaded.progress().verified);
+        assert!(b.follow(&mut reloaded, 65536).await.unwrap().idle);
+        assert_eq!(reloaded.catalog().unwrap().links.len(), 7);
+    });
+}

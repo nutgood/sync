@@ -1,0 +1,891 @@
+//! Stream an entire library without polling albums. Cursors resume network I/O,
+//! never stand in for verified state. Signed records are checked before their
+//! plaintext is projected. Snapshot/delta rows stay hidden until END.
+use super::*;
+use fsync_proto::references::Scope as Proof;
+
+/// One collection the current reader can see.
+pub struct SharedCollection {
+    /// Collection incarnation.
+    pub endpoint: Endpoint,
+    /// Audience whose membership grants access to the collection.
+    pub space: SpaceId,
+    /// Protected label, unavailable until a no-history join is provisioned.
+    pub metadata: Option<Vec<u8>>,
+    signed: Signed,
+}
+
+/// An approved association. The caption never becomes part of the object.
+pub struct SharedLink {
+    /// Exact link identity, policy and both endpoint incarnations.
+    pub key: LinkKey,
+    /// Protected position, caption, or other application fields.
+    pub attributes: Option<Vec<u8>>,
+    /// Explicitly disclosed integer fields.
+    pub public: Vec<Value>,
+    /// Digest for compare-and-set updates of these attributes.
+    pub revision: Hash32,
+    approval: Hash32,
+    policy: (Hash32, Policy),
+}
+
+/// Distinct live object. An independent usable path wins over a preparing path.
+pub struct SharedItem {
+    /// Stable object and lifetime.
+    pub object: Endpoint,
+    /// Digest of the signed current revision.
+    pub revision: Hash32,
+    /// Absent until an authorized publisher releases the appropriate wrap.
+    pub content: Option<Box<SharedObject>>,
+    signed: Signed,
+}
+
+/// Independent read grant. No collection or caption is implied.
+pub struct DirectRead {
+    /// Canonical object.
+    pub object: Endpoint,
+    /// Audience approved for this grant.
+    pub space: SpaceId,
+    approval: Hash32,
+}
+
+/// The last complete projection. Every row is signed. A complete window does
+/// not itself prove that a service returned all the rows for your audiences.
+#[derive(Default)]
+pub struct Catalog {
+    /// Includes empty collections.
+    pub collections: BTreeMap<RefId, SharedCollection>,
+    /// Indexed by unique association, not by object.
+    pub links: BTreeMap<RefId, SharedLink>,
+    /// Independent grants, indexed by grant ID.
+    pub direct: BTreeMap<RefId, DirectRead>,
+    /// Current object heads, once each.
+    pub objects: BTreeMap<RefId, SharedItem>,
+    /// Precisely the audiences verified at the same signed checkpoint.
+    pub verified: BTreeSet<SpaceId>,
+}
+
+/// The state after durably applying a feed page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Event position, not an assertion of global freshness.
+    pub cut: u64,
+    /// Zero-based part.
+    pub part: u32,
+    /// All pages received.
+    pub complete: bool,
+    /// No new changes at the server.
+    pub idle: bool,
+    /// Distinct object revisions delivered on this page.
+    pub items: usize,
+    /// Number of paths delivered on this page.
+    pub paths: usize,
+    /// Actual FS-CBOR response bytes.
+    pub bytes: usize,
+    /// All expected and returned audiences have matching signed coverage.
+    pub verified: bool,
+}
+
+/// Commit these together with any local projection. Before the last part,
+/// suspend prior results. Do not treat hidden records as source tombstones.
+pub struct Applied<'a> {
+    /// Deterministic signed feed records, including the next cursor.
+    pub page: &'a [u8],
+    /// First page of a replacement snapshot.
+    pub replace: bool,
+    /// Position in the local journal.
+    pub sequence: u64,
+    /// New projection, only on the final page.
+    pub catalog: Option<&'a Catalog>,
+    /// Receipt for this page.
+    pub progress: Progress,
+}
+
+/// One local consumer and its immutable subscription filter. Use
+/// [Library::subscribe] for the SDK store or [Self::new] with [Self::poll_with]
+/// when application tables and the cursor must commit in the same transaction.
+pub struct Subscription {
+    scope: Scope,
+    filter: Option<RefId>,
+    expected: BTreeSet<SpaceId>,
+    pages: u64,
+    cursor: Option<Bytes>,
+    catalog: Catalog,
+    progress: Progress,
+    policy: Head,
+    published: u64,
+    kind: FeedKind,
+    base: u64,
+    checkpoint: Option<Signed>,
+    audience: BTreeMap<SpaceId, (Epoch, Option<Proof>)>,
+    previous: BTreeSet<SpaceId>,
+    seen: BTreeSet<(u8, RefId)>,
+    last_object: Option<RefId>,
+    restart: bool,
+}
+
+impl Subscription {
+    /// `expected` is pinned by the client, never supplied by the feed itself.
+    /// An unknown audience set or a collection filter always stays provisional.
+    pub fn new(
+        scope: Scope,
+        filter: Option<RefId>,
+        expected: impl IntoIterator<Item = SpaceId>,
+    ) -> Self {
+        Self {
+            scope,
+            filter,
+            expected: expected.into_iter().collect(),
+            pages: 0,
+            cursor: None,
+            catalog: Catalog::default(),
+            progress: Progress::default(),
+            policy: Head::ZERO,
+            published: 0,
+            kind: FeedKind::Snapshot,
+            base: 0,
+            checkpoint: None,
+            audience: BTreeMap::new(),
+            previous: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            last_object: None,
+            restart: false,
+        }
+    }
+
+    /// Never return the previous projection during an invalidation or a partial window.
+    pub fn catalog(&self) -> Option<&Catalog> {
+        (self.progress.complete && !self.restart).then_some(&self.catalog)
+    }
+
+    /// Most recent applied position and coverage status.
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
+    /// Suspend local results. The next poll requests exactly one replacement
+    /// snapshot. Retain the previous cut as a lower bound, including on failure.
+    pub fn invalidate(&mut self) {
+        self.restart = true;
+        self.progress.complete = false;
+        self.progress.verified = false;
+        self.cursor = None;
+    }
+
+    fn begin(&mut self, page: &Page) -> Result<(), Error> {
+        if page.cut < self.progress.cut
+            || page.published < self.published
+            || page.policy.sequence < self.policy.sequence
+            || (page.policy.sequence == self.policy.sequence && page.policy != self.policy)
+            || page.cut < page.policy.sequence
+            || page.cut == 0
+        {
+            return Err(invalid());
+        }
+        if page.part == 0 {
+            match page.kind {
+                FeedKind::Snapshot if page.base == 0 => {
+                    self.catalog = Catalog::default();
+                    self.previous.clear();
+                }
+                FeedKind::Delta
+                    if self.catalog().is_some()
+                        && self.policy == page.policy
+                        && page.base == self.progress.cut =>
+                {
+                    self.previous = self.audience.keys().copied().collect();
+                    self.catalog.verified.clear();
+                }
+                _ => return Err(invalid()),
+            }
+            self.audience.clear();
+            self.seen.clear();
+            self.last_object = None;
+            self.checkpoint = page.checkpoint.clone();
+            self.base = page.base;
+            self.kind = page.kind;
+            self.policy = page.policy.clone();
+            self.published = page.published;
+            self.restart = false;
+        } else if self.restart
+            || self.progress.complete
+            || self.kind != page.kind
+            || page.base != self.base
+            || self.progress.cut != page.cut
+            || self.policy != page.policy
+            || self.published != page.published
+            || page.checkpoint.is_some()
+            || self.progress.part.checked_add(1) != Some(page.part)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    async fn membership(&mut self, lib: &Library, m: Membership) -> Result<(), Error> {
+        let epoch = m.audience;
+        let id = epoch.space;
+        // One fetch only on a newly discovered or changed keyring. Collections
+        // sharing the same audience reuse the verified local keyring.
+        if lib.epoch(id, false).await? != epoch && lib.epoch(id, true).await? != epoch {
+            return Err(changed());
+        }
+        if m.proof.is_some() && (self.checkpoint.is_none() || self.filter.is_some()) {
+            return Err(invalid());
+        }
+        if self.audience.insert(id, (epoch, m.proof)).is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    async fn collection(&mut self, lib: &Library, signed: Signed) -> Result<(), Error> {
+        lib.verify(&signed, true).await?;
+        let Action::Collect(c) = &signed.statement.action else {
+            return Err(invalid());
+        };
+        if self.kind != FeedKind::Snapshot
+            || !self.audience.contains_key(&c.audience.space)
+            || self.filter.is_some_and(|id| id != c.endpoint.id)
+        {
+            return Err(invalid());
+        }
+        lib.check_epoch(&c.audience)?;
+        let metadata = lib.project(
+            &c.audience,
+            &lib.album_ad(&c.endpoint, &c.audience),
+            &c.metadata,
+        )?;
+        let album = SharedCollection {
+            endpoint: c.endpoint.clone(),
+            space: c.audience.space,
+            metadata,
+            signed,
+        };
+        if self
+            .catalog
+            .collections
+            .insert(album.endpoint.id, album)
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    async fn path(
+        &mut self,
+        lib: &Library,
+        row: FeedPath,
+        stats: &mut Progress,
+    ) -> Result<(), Error> {
+        let FeedPath {
+            object,
+            revision,
+            item,
+            approval,
+            policy,
+            attributes,
+            audience,
+            material,
+        } = row;
+        if self.audience.get(&audience.space).map(|x| &x.0) != Some(&audience) {
+            return Err(invalid());
+        }
+        let (path, album) = match &approval.statement.action {
+            Action::Link(l) => {
+                let album = self
+                    .catalog
+                    .collections
+                    .get(&l.key.collection.id)
+                    .ok_or_else(invalid)?;
+                if album.space != audience.space
+                    || self.filter.is_some_and(|id| id != album.endpoint.id)
+                {
+                    return Err(invalid());
+                }
+                (
+                    Path {
+                        kind: Recipient::Link,
+                        id: l.key.id,
+                    },
+                    Some(album.signed.clone()),
+                )
+            }
+            Action::Grant(g) if self.filter.is_none() && attributes.is_none() => (
+                Path {
+                    kind: Recipient::Direct,
+                    id: g.id,
+                },
+                None,
+            ),
+            _ => return Err(invalid()),
+        };
+        if !self.seen.insert(path.order()) {
+            return Err(invalid());
+        }
+        let evidence = Evidence {
+            approval,
+            policy,
+            collection: album,
+            audience,
+            material,
+        };
+        let id = object.id;
+        let first = self.last_object != Some(id);
+        if self.last_object.is_some_and(|last| last > id) || item.is_some() != first {
+            return Err(invalid());
+        }
+        self.last_object = Some(id);
+        if let Some(signed) = item {
+            if self.kind == FeedKind::Delta
+                && self
+                    .catalog
+                    .objects
+                    .get(&id)
+                    .is_none_or(|old| old.object != object)
+            {
+                return Err(invalid());
+            }
+            self.catalog.objects.insert(
+                id,
+                SharedItem {
+                    object: object.clone(),
+                    revision,
+                    content: None,
+                    signed,
+                },
+            );
+            stats.items += 1;
+        }
+        let shared = self.catalog.objects.get_mut(&id).ok_or_else(invalid)?;
+        if shared.revision != revision || shared.object != object {
+            return Err(invalid());
+        }
+        let q = ReadCurrent {
+            library: self.scope.library,
+            object: object.clone(),
+            revision,
+            path: Some(path.clone()),
+        };
+        let current = Current {
+            revision: shared.signed.clone(),
+            path: Some(evidence.clone()),
+        };
+        let content = lib.open_current(&q, current).await?;
+        if shared.content.is_none()
+            && let ReadState::Available(item) = content
+        {
+            shared.content = Some(item);
+        }
+        let approval = evidence.approval.statement.digest();
+        match &evidence.approval.statement.action {
+            Action::Link(l) => {
+                let policy = evidence.policy.as_ref().ok_or_else(invalid)?;
+                let Action::Declare(p) = &policy.statement.action else {
+                    return Err(invalid());
+                };
+                let mut version = approval;
+                let mut attrs = &l.attributes;
+                let mut epoch = &l.audience;
+                if let Some(signed) = attributes.as_ref() {
+                    let Action::Annotate(a) = &signed.statement.action else {
+                        return Err(invalid());
+                    };
+                    if a.key != l.key
+                        || a.audience.space != l.audience.space
+                        || a.audience.length < l.audience.length
+                        || a.audience.length > evidence.audience.length
+                    {
+                        return Err(invalid());
+                    }
+                    lib.verify_annotation(signed, &a.audience).await?;
+                    version = signed.statement.digest();
+                    attrs = &a.attributes;
+                    epoch = &a.audience;
+                }
+                if !p.accepts(&attrs.public) {
+                    return Err(invalid());
+                }
+                let data = lib.project(epoch, &lib.attribute_ad(&l.key, epoch), &attrs.body)?;
+                let link = SharedLink {
+                    key: l.key.clone(),
+                    attributes: data,
+                    public: attrs.public.clone(),
+                    revision: version,
+                    approval,
+                    policy: (l.policy_hash, p.clone()),
+                };
+                if self.kind == FeedKind::Delta
+                    && self
+                        .catalog
+                        .links
+                        .get(&path.id)
+                        .is_none_or(|old| old.approval != approval)
+                {
+                    return Err(invalid());
+                }
+                self.catalog.links.insert(path.id, link);
+            }
+            Action::Grant(g) => {
+                if self.kind == FeedKind::Delta
+                    && self
+                        .catalog
+                        .direct
+                        .get(&path.id)
+                        .is_none_or(|old| old.approval != approval)
+                {
+                    return Err(invalid());
+                }
+                self.catalog.direct.insert(
+                    path.id,
+                    DirectRead {
+                        object,
+                        space: g.audience.space,
+                        approval,
+                    },
+                );
+            }
+            _ => return Err(invalid()),
+        }
+        stats.paths += 1;
+        Ok(())
+    }
+
+    fn coverage(&mut self, stats: &mut Progress) -> Result<(), Error> {
+        if self.kind == FeedKind::Delta && !self.previous.iter().eq(self.audience.keys()) {
+            return Err(invalid());
+        }
+        let Some(checkpoint) = &self.checkpoint else {
+            return Ok(());
+        };
+        let Action::Checkpoint(c) = &checkpoint.statement.action else {
+            return Err(invalid());
+        };
+        let mut scopes: BTreeMap<_, _> = self
+            .audience
+            .keys()
+            .map(|id| (*id, Coverage::default()))
+            .collect();
+        for (id, album) in &self.catalog.collections {
+            let entries = scopes.get_mut(&album.space).ok_or_else(invalid)?;
+            if !entries.collection(*id, album.signed.statement.digest()) {
+                return Err(invalid());
+            }
+        }
+        for (id, link) in &self.catalog.links {
+            let space = self
+                .catalog
+                .collections
+                .get(&link.key.collection.id)
+                .ok_or_else(invalid)?
+                .space;
+            let entries = scopes.get_mut(&space).ok_or_else(invalid)?;
+            let item = self
+                .catalog
+                .objects
+                .get(&link.key.object.id)
+                .ok_or_else(invalid)?;
+            if !entries.link(*id, link.approval, link.policy.0, link.revision)
+                || !entries.object(item.object.id, item.revision)
+            {
+                return Err(invalid());
+            }
+        }
+        for (id, g) in &self.catalog.direct {
+            let entries = scopes.get_mut(&g.space).ok_or_else(invalid)?;
+            let item = self.catalog.objects.get(&g.object.id).ok_or_else(invalid)?;
+            if !entries.direct(*id, g.approval) || !entries.object(item.object.id, item.revision) {
+                return Err(invalid());
+            }
+        }
+        for (id, entries) in scopes {
+            let (epoch, proof) = self.audience.get(&id).ok_or_else(invalid)?;
+            if let Some(proof) = proof {
+                if !entries.verifies(epoch, proof, c) {
+                    return Err(invalid());
+                }
+                self.catalog.verified.insert(id);
+            }
+        }
+        stats.verified = self.filter.is_none()
+            && !self.expected.is_empty()
+            && self.catalog.verified.is_superset(&self.expected)
+            && self.catalog.verified.len() == self.audience.len();
+        Ok(())
+    }
+
+    async fn apply(&mut self, lib: &Library, page: Page, size: usize) -> Result<Progress, Error> {
+        if self.scope != lib.scope
+            || page.library != self.scope.library
+            || page.cursor.0.len() != 40
+        {
+            return Err(invalid());
+        }
+        if page.kind == FeedKind::Idle {
+            if !self.progress.complete
+                || page.cut != self.progress.cut
+                || page.published != self.published
+                || page.policy != self.policy
+                || self.cursor.as_ref() != Some(&page.cursor)
+                || !page.frames.is_empty()
+                || !page.done
+                || page.checkpoint.is_some()
+                || page.part != self.progress.part
+                || page.base != page.cut
+            {
+                return Err(invalid());
+            }
+            return Ok(Progress {
+                items: 0,
+                paths: 0,
+                bytes: size,
+                idle: true,
+                ..self.progress
+            });
+        }
+        self.begin(&page)?;
+        if let Some(signed) = &page.checkpoint {
+            lib.verify(signed, true).await?;
+            if signed.statement.policy != page.policy
+                || self.filter.is_some()
+                || !matches!(&signed.statement.action,Action::Checkpoint(c) if c.cut.checked_add(1)==Some(page.cut))
+            {
+                return Err(invalid());
+            }
+        }
+        let mut stats = Progress {
+            cut: page.cut,
+            part: page.part,
+            complete: page.done,
+            bytes: size,
+            ..Default::default()
+        };
+        for frame in page.frames {
+            match frame {
+                Frame::Audience(m) => self.membership(lib, m).await?,
+                Frame::Collection(b) => {
+                    self.collection(lib, from_slice(&b.0).map_err(|_| invalid())?)
+                        .await?
+                }
+                Frame::Path(b) => {
+                    self.path(lib, from_slice(&b.0).map_err(|_| invalid())?, &mut stats)
+                        .await?
+                }
+            }
+        }
+        if page.done {
+            self.coverage(&mut stats)?;
+            self.seen.clear();
+        }
+        self.progress = stats;
+        self.cursor = Some(page.cursor);
+        Ok(stats)
+    }
+
+    /// Persist the next verified page with its projection, then acknowledge it.
+    /// The callback is synchronous so it cannot suspend an open SQL transaction.
+    /// If it fails reload the subscription from the last committed rows.
+    pub async fn poll_with<E: From<Error>>(
+        &mut self,
+        lib: &Library,
+        budget: u32,
+        commit: impl FnOnce(Applied<'_>) -> Result<(), E>,
+    ) -> Result<Progress, E> {
+        let received = self.receive(lib, budget).await?;
+        let stats = received.stats;
+        if !stats.idle {
+            let sequence = if received.replace { 0 } else { self.pages };
+            let result = commit(Applied {
+                page: &received.bytes,
+                replace: received.replace,
+                sequence,
+                catalog: self.catalog(),
+                progress: stats,
+            });
+            if let Err(err) = result {
+                self.invalidate();
+                return Err(err);
+            }
+            self.pages = sequence + 1;
+            self.acknowledge(lib).await?;
+        }
+        Ok(stats)
+    }
+
+    /// Reconstruct a consumer from the application's immutable, ordered page
+    /// records before sending FOLLOW. Never supply a cursor in isolation.
+    pub async fn replay(
+        &mut self,
+        lib: &Library,
+        sequence: u64,
+        bytes: &[u8],
+    ) -> Result<Progress, Error> {
+        if self.pages != sequence {
+            self.invalidate();
+            return Err(invalid());
+        }
+        let page: Page = from_slice(bytes).map_err(|_| invalid())?;
+        let stats = match self.apply(lib, page, bytes.len()).await {
+            Ok(s) if !s.idle => s,
+            _ => {
+                self.invalidate();
+                return Err(invalid());
+            }
+        };
+        self.pages += 1;
+        Ok(stats)
+    }
+
+    async fn receive(&mut self, lib: &Library, budget: u32) -> Result<Received, Error> {
+        if lib.scope != self.scope {
+            return Err(invalid());
+        }
+        lib.supported(true)?;
+        let mut q = Follow {
+            library: self.scope.library,
+            minimum: VERSION,
+            filter: self.filter,
+            cursor: self.cursor.clone(),
+            budget,
+        };
+        let result = loop {
+            match lib.request::<_, Page>("follow", &q).await {
+                Err(e) if e.code() == Some(&ErrorCode::CursorExpired) && q.cursor.is_some() => {
+                    self.invalidate();
+                    q.cursor = None;
+                }
+                result => break result,
+            }
+        };
+        let page = result.inspect_err(|e| {
+            if matches!(
+                e,
+                Error::NotFound | Error::KeyUnavailable | Error::Protocol(_)
+            ) || matches!(
+                e.code(),
+                Some(
+                    ErrorCode::NotMember
+                        | ErrorCode::KeyNotHeld
+                        | ErrorCode::Gone
+                        | ErrorCode::NotFound
+                        | ErrorCode::CursorExpired
+                        | ErrorCode::PolicyChanged
+                )
+            ) {
+                self.invalidate();
+            }
+        })?;
+        let bytes = page.to_cbor();
+        if bytes.len() > budget as usize || bytes.len() > 1_048_576 {
+            self.invalidate();
+            return Err(invalid());
+        }
+        let replace = page.kind == FeedKind::Snapshot && page.part == 0;
+        let stats = self
+            .apply(lib, page, bytes.len())
+            .await
+            .inspect_err(|_| self.invalidate())?;
+        Ok(Received {
+            stats,
+            bytes,
+            replace,
+        })
+    }
+
+    /// Re-send an acknowledgement after a lost response. No operation is
+    /// applied twice if the ACK itself is interrupted.
+    pub async fn acknowledge(&self, lib: &Library) -> Result<(), Error> {
+        if lib.scope != self.scope {
+            return Err(invalid());
+        }
+        let q = Acknowledge {
+            library: self.scope.library,
+            cursor: self.cursor.clone().ok_or_else(invalid)?,
+        };
+        let ack: Acknowledged = lib.request("acknowledge", &q).await?;
+        if ack.cut != self.progress.cut || ack.part != self.progress.part {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+struct Received {
+    stats: Progress,
+    bytes: Vec<u8>,
+    replace: bool,
+}
+
+impl Library {
+    fn project(&self, e: &Epoch, ad: &[u8; 32], body: &Bytes) -> Result<Option<Vec<u8>>, Error> {
+        if self.readable() || body.0.is_empty() {
+            return Ok(Some(body.0.clone()));
+        }
+        match self.audience_secret(e) {
+            Ok(key) => Ok(Some(keys::open(&key, ad, body)?.to_vec())),
+            Err(Error::KeyUnavailable) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    async fn verify_annotation(&self, op: &Signed, e: &Epoch) -> Result<(), Error> {
+        self.verify(op, false).await?;
+        self.check_epoch(e)?;
+        let a = &op.statement.author;
+        let v = self.view(e.space)?;
+        let m = v
+            .state
+            .member_at(e.length, &MemberId::from(a.account))
+            .ok_or_else(invalid)?;
+        if !m.role.can_write()
+            || a.chain_length < m.chain_len
+            || !self
+                .chain(a.account, a.chain_length)
+                .await?
+                .device_held_key(&a.device, &m.key_id, m.key_gen)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn feed_key(&self, filter: Option<RefId>) -> Result<Vec<u8>, Error> {
+        Ok([
+            self.local(b'f')?,
+            self.scope.enrollment.as_ref().to_vec(),
+            filter.to_cbor(),
+        ]
+        .concat())
+    }
+
+    /// Load an SDK-backed consumer. The persisted signed snapshot and deltas
+    /// are replayed in order. An expired epoch needs a replacement snapshot,
+    /// not access to any old audience's keys.
+    pub async fn subscribe(
+        &self,
+        filter: Option<RefId>,
+        expected: impl IntoIterator<Item = SpaceId>,
+    ) -> Result<Subscription, Error> {
+        self.supported(true)?;
+        let mut sub = Subscription::new(self.scope, filter, expected);
+        let prefix = self.feed_key(filter)?;
+        let end = store::prefix_end(&prefix);
+        loop {
+            let start = [prefix.as_slice(), &sub.pages.to_be_bytes()].concat();
+            let rows = self
+                .inner
+                .db
+                .scan(table::META, &start, end.as_deref(), 8)
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for (key, page) in rows {
+                if key != [prefix.as_slice(), &sub.pages.to_be_bytes()].concat() {
+                    return Err(invalid());
+                }
+                if sub.replay(self, sub.pages, &page).await.is_err() {
+                    sub.invalidate();
+                    return Ok(sub);
+                }
+            }
+        }
+        Ok(sub)
+    }
+
+    /// Follow a single page, persisting verified records and its cursor together
+    /// in the SDK database. Repeat until [Progress::complete] is set.
+    pub async fn follow(&self, sub: &mut Subscription, budget: u32) -> Result<Progress, Error> {
+        let prefix = self.feed_key(sub.filter)?;
+        let received = sub.receive(self, budget).await?;
+        if !received.stats.idle {
+            let mut batch = WriteBatch::default();
+            if received.replace {
+                batch.delete_range(
+                    table::META,
+                    prefix.clone(),
+                    store::prefix_end(&prefix).ok_or_else(invalid)?,
+                );
+                sub.pages = 0;
+            }
+            let k = [prefix.as_slice(), &sub.pages.to_be_bytes()].concat();
+            batch.put(table::META, k, received.bytes);
+            if let Err(e) = self.inner.db.commit(batch).await {
+                sub.invalidate();
+                return Err(e.into());
+            }
+            sub.pages += 1;
+            sub.acknowledge(self).await?;
+        }
+        Ok(received.stats)
+    }
+}
+
+impl Subscription {
+    fn collection_write<'a>(
+        &'a self,
+        lib: &Library,
+        id: RefId,
+        admin: bool,
+    ) -> Result<(&'a SharedLink, &'a Epoch), Error> {
+        if lib.scope != self.scope {
+            return Err(invalid());
+        }
+        let catalog = self.catalog().ok_or_else(changed)?;
+        let link = catalog.links.get(&id).ok_or(Error::NotFound)?;
+        let space = catalog
+            .collections
+            .get(&link.key.collection.id)
+            .ok_or_else(invalid)?
+            .space;
+        let epoch = &self.audience.get(&space).ok_or_else(invalid)?.0;
+        let view = lib.view(space)?;
+        if view.state.len() != epoch.length {
+            return Err(changed());
+        }
+        let me = lib.inner.ready_identity()?;
+        let role = view
+            .state
+            .role_at(epoch.length, &MemberId::from(me.account_id()))
+            .ok_or_else(|| service(ErrorCode::NotMember))?;
+        if admin && !role.is_admin() {
+            return Err(service(ErrorCode::NotAdmin));
+        }
+        if !role.can_write() {
+            return Err(service(ErrorCode::NotWriter));
+        }
+        Ok((link, epoch))
+    }
+
+    /// Prepare a caption or position update with the collection writer's
+    /// authority. This grants no access to the owner's object history. Use
+    /// [Library::stage] to retain offline work, [Library::submit] to send it.
+    pub fn prepare_annotation(
+        &self,
+        lib: &Library,
+        link: RefId,
+        private: &[u8],
+        public: Vec<Value>,
+    ) -> Result<Pending, Error> {
+        let (link, e) = self.collection_write(lib, link, false)?;
+        let attributes = lib.protect_attributes(&link.policy.1, &link.key, e, private, public)?;
+        let action = Action::Annotate(ChangeAttributes {
+            key: link.key.clone(),
+            audience: e.clone(),
+            previous: link.revision,
+            attributes,
+        });
+        lib.prepare_at(self.policy.clone(), action, None, vec![])
+    }
+
+    /// Remove a link as an administrator. This cannot delete the original.
+    pub fn prepare_removal(&self, lib: &Library, link: RefId) -> Result<Pending, Error> {
+        let (link, _) = self.collection_write(lib, link, true)?;
+        lib.prepare_at(
+            self.policy.clone(),
+            Action::Unlink(link.key.clone()),
+            None,
+            vec![],
+        )
+    }
+}

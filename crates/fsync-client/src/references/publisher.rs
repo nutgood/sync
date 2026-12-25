@@ -31,6 +31,16 @@ impl Library {
         wrap: Option<Bytes>,
         openings: Vec<Opening>,
     ) -> Result<Pending, Error> {
+        self.prepare_at(self.graph.policy(), action, wrap, openings)
+    }
+
+    pub(super) fn prepare_at(
+        &self,
+        policy: Head,
+        action: Action,
+        wrap: Option<Bytes>,
+        openings: Vec<Opening>,
+    ) -> Result<Pending, Error> {
         self.supported(action.needs_grants())?;
         let me = self.inner.ready_identity()?;
         let chain = self
@@ -51,7 +61,7 @@ impl Library {
             library: self.scope.library,
             author,
             operation: random_id()?,
-            policy: self.graph.policy(),
+            policy,
             expires_ms: self.inner.host.now_ms().saturating_add(7 * 86_400_000),
             action,
         };
@@ -324,6 +334,17 @@ impl Library {
             .policies
             .get(&key.policy)
             .ok_or(Error::NotFound)?;
+        self.protect_attributes(policy, key, e, data, public)
+    }
+
+    pub(super) fn protect_attributes(
+        &self,
+        policy: &Policy,
+        key: &LinkKey,
+        e: &Epoch,
+        data: &[u8],
+        public: Vec<Value>,
+    ) -> Result<Attributes, Error> {
         if !policy.accepts(&public) {
             return Err(Error::InvalidArgument("undeclared public field".into()));
         }

@@ -4,6 +4,7 @@
 //! new link can include future members. Readers must obtain the library identity
 //! from a trusted invitation, not from search results or an untrusted data row.
 mod checkpoint;
+mod feed;
 mod journal;
 mod keys;
 mod media;
@@ -17,6 +18,9 @@ use crate::{
     inner::{Inner, KeyringView},
     keyring::keys::Deriver,
     store::{self, table},
+};
+pub use feed::{
+    Applied, Catalog, DirectRead, Progress, SharedCollection, SharedItem, SharedLink, Subscription,
 };
 use fsync_crypto::{
     ctx, hash,
