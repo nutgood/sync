@@ -14,6 +14,16 @@ import { recoveryFile } from "../src/recovery";
 // Keep authorization codes, pairing values and secrets out of test reports.
 test.skip(!process.env.DRIVE_DESKTOP_BIN, "Set DRIVE_DESKTOP_BIN to test the bundled Mac helper.");
 const assets = resolve(process.env.DRIVE_DESKTOP_WEB || "dist");
+
+function server(scenario: "PAIR" | "OIDC" | "FILES") {
+  const host = new Instance();
+  // Each server owns its database and data volume for the whole test,
+  // including restarts. Leave the variable unset for SQLite.
+  const file = process.env[`DRIVE_TEST_MAC_${scenario}_URL_FILE`];
+  if (file) host.environment.FSYNC_DATABASE_URL_FILE = file;
+  return host;
+}
+
 type Status = {
   phase: string; state: string; name: string; paused: boolean; online: boolean; pending: number;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
@@ -69,7 +79,7 @@ class Desktop {
 }
 
 test("pair a Mac, mirror both ways, pause, reopen and export a version", async ({ page }) => {
-  const host = new Instance();
+  const host = server("PAIR");
   const folder = join(host.data, "Drive");
   const key = randomBytes(32).toString("hex");
   let app = new Desktop(host.data);
@@ -158,7 +168,7 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
 
 test("return from SSO, recover, restart offline and reconnect without another login", async ({ browser, page }) => {
   const provider = new Provider();
-  const host = new Instance();
+  const host = server("OIDC");
   let app = new Desktop(host.data);
   const macKey = randomBytes(32).toString("hex");
   const system = await browser.newPage();
@@ -241,7 +251,7 @@ test("return from SSO, recover, restart offline and reconnect without another lo
 });
 
 test("organize online-only files, reject stale operations and restore from Drive Trash", async ({ page }) => {
-  const host = new Instance();
+  const host = server("FILES");
   const mac = new Desktop(host.data);
   try {
     await host.start(true, assets);

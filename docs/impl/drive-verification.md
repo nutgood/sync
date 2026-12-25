@@ -123,6 +123,17 @@ DRIVE_TEST_NATIVE_URL_FILE="$HOME/test-db/native" \
 ./drive.sh test tests/postgres.spec.ts tests/admin.spec.ts tests/oidc.spec.ts
 ```
 
+To exercise Mac and browser interoperability on PostgreSQL, use three separate
+empty databases with the same setup. Each scenario uses SQLite when its
+variable is unset.
+
+```sh
+DRIVE_TEST_MAC_PAIR_URL_FILE="$HOME/test-db/mac-pair" \
+DRIVE_TEST_MAC_OIDC_URL_FILE="$HOME/test-db/mac-oidc" \
+DRIVE_TEST_MAC_FILES_URL_FILE="$HOME/test-db/mac-files" \
+./drive.sh test tests/desktop.spec.ts
+```
+
 ## Self-hosted deployments
 
 | Check | What it does |
