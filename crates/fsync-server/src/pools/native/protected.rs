@@ -189,7 +189,7 @@ fn head(tx: &mut dyn ReadTx, space: &Space) -> Checked<Option<u64>> {
 
 /// Build one portable container from immutable, verified generations.
 /// No file or space encryption keys are involved in publication.
-async fn package(lease: &Lease, item: &Item) -> Checked<Staged> {
+async fn package(lease: &Lease, item: &Item, scratch: &std::path::Path) -> Checked<Staged> {
     let space = lease.space;
     let owner = lease.owner;
     let manifest = item.manifest.0;
@@ -202,7 +202,7 @@ async fn package(lease: &Lease, item: &Item) -> Checked<Staged> {
         Ok::<_, Failure>(ids)
     })
     .await?;
-    let mut stage = Staged::new()?;
+    let mut stage = Staged::new(scratch)?;
     let mut hash = blake3::Hasher::new();
     let mut append = |bytes: &[u8]| -> Checked<()> {
         stage.file.write_all(bytes)?;
@@ -317,7 +317,7 @@ async fn reconcile(
     {
         return Ok(());
     }
-    let data = package(lease, &item).await?;
+    let data = package(lease, &item, tree.scratch()).await?;
     let expected = if let Some(ext) = existing {
         if ext.folder {
             return Err(Failure::Protection);

@@ -65,6 +65,7 @@ struct Intent {
 }
 
 pub(crate) struct Files {
+    pub scratch: tempfile::TempDir,
     disk: Disk,
     space: [u8; 16],
     root: File,
@@ -74,7 +75,12 @@ pub(crate) struct Files {
 }
 
 impl Files {
-    pub fn open(disk: Disk, space: [u8; 16], known: Option<&str>) -> Checked<Self> {
+    pub fn open(
+        disk: Disk,
+        space: [u8; 16],
+        known: Option<&str>,
+        scratch: tempfile::TempDir,
+    ) -> Checked<Self> {
         let dir = disk
             .native_root(&space, known.is_none())
             .map_err(|_| Failure::Identity)?;
@@ -98,6 +104,7 @@ impl Files {
             return Err(Failure::Identity);
         }
         let files = Self {
+            scratch,
             disk,
             space,
             root,
@@ -197,7 +204,7 @@ impl Files {
             return Err(Failure::Changed);
         }
         let mut f = paths::regular(&dir, name, &stamp)?;
-        let staged = Staged::from_reader(&mut f)?;
+        let staged = Staged::from_reader(self.scratch.path(), &mut f)?;
         if stamp != Stamp::require(&f)?
             || paths::current(&dir, name)?.as_ref() != Some(&stamp)
             || staged.size != stamp.size
@@ -311,7 +318,7 @@ impl Files {
                 .map(|stamp| paths::regular(&dir, name, stamp))
                 .transpose()?;
             let mut stage = paths::exclusive(&self.work, "incoming")?;
-            if std::io::copy(&mut data.file.reopen()?, &mut stage)? != data.size {
+            if std::io::copy(&mut data.reader()?, &mut stage)? != data.size {
                 return Err(Failure::Changed);
             }
             super::attributes::inherit_from(None, &stage, &dir, existing.as_ref())?;
@@ -379,12 +386,12 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Disk, Files) {
         let temp = tempfile::tempdir().unwrap();
         let disk = Disk::disposable(temp.path().to_owned());
-        let files = Files::open(disk.clone(), [9; 16], None).unwrap();
+        let files = Files::open(disk.clone(), [9; 16], None, tempfile::tempdir().unwrap()).unwrap();
         (temp, disk, files)
     }
 
     fn data(text: &str) -> Staged {
-        Staged::from_reader(&mut text.as_bytes()).unwrap()
+        Staged::from_reader(&std::env::temp_dir(), &mut text.as_bytes()).unwrap()
     }
 
     #[test]
@@ -401,7 +408,12 @@ mod tests {
         assert!(f.confirm_missing(path).is_err());
         f.confirm_missing("Reports/June.pdf").unwrap();
         assert!(matches!(
-            Files::open(disk.clone(), [9; 16], Some(&f.identity)),
+            Files::open(
+                disk.clone(),
+                [9; 16],
+                Some(&f.identity),
+                tempfile::tempdir().unwrap()
+            ),
             Err(Failure::Lease)
         ));
         let root = tmp
@@ -435,7 +447,7 @@ mod tests {
         let known = f.identity.clone();
         drop(f);
         assert!(matches!(
-            Files::open(disk, [9; 16], Some(&known)),
+            Files::open(disk, [9; 16], Some(&known), tempfile::tempdir().unwrap()),
             Err(Failure::Identity)
         ));
     }
@@ -463,7 +475,7 @@ mod tests {
             }
             let known = f.identity.clone();
             drop(f);
-            let f = Files::open(disk, [9; 16], Some(&known)).unwrap();
+            let f = Files::open(disk, [9; 16], Some(&known), tempfile::tempdir().unwrap()).unwrap();
             let scan = f.scan().unwrap();
             let path = if concurrent {
                 assert_eq!(scan.len(), 2);

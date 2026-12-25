@@ -84,12 +84,12 @@ async fn node(space: &Replica, id: NodeId) -> Checked<Node> {
     space.node_by_id(id).await?.ok_or(Failure::Changed)
 }
 
-async fn read(space: &Replica, item: &NodeInfo) -> Checked<Staged> {
+async fn read(tree: &Tree, space: &Replica, item: &NodeInfo) -> Checked<Staged> {
     let (actual, stream) = node(space, item.id).await?.read_snapshot().await?;
     if actual.version != item.version || item.version.is_none() {
         return Err(Failure::Changed);
     }
-    Staged::download(stream).await
+    Staged::download(tree.scratch(), stream).await
 }
 
 struct Pass<'a> {
@@ -238,7 +238,7 @@ impl Pass<'_> {
         let dest = tree::child(parent, &name)?;
         if let Some(other) = self.view.live.get(&dest) {
             if other.kind != NodeKind::File
-                || read(&self.space, other).await?.digest != bytes.digest
+                || read(&self.tree, &self.space, other).await?.digest != bytes.digest
             {
                 return Err(Failure::Collision);
             }
@@ -294,7 +294,7 @@ impl Pass<'_> {
                 let source = node(&self.space, item.id).await?;
                 // Covers a crash after the HTTP commit but before its receipt
                 // and a new baseline after recovery from a paired backup.
-                if read(&self.space, &item).await?.digest == bytes.digest {
+                if read(&self.tree, &self.space, &item).await?.digest == bytes.digest {
                     self.remember(&path, item.id, item.version, ext, bytes.digest)
                         .await?;
                     continue;
@@ -304,9 +304,12 @@ impl Pass<'_> {
                     for head in source.conflicts().await? {
                         if Some(head.author) == self.lease.writer
                             && head.is_head
-                            && Staged::download(source.at(head.id).await?.read(None))
-                                .await?
-                                .digest
+                            && Staged::download(
+                                self.tree.scratch(),
+                                source.at(head.id).await?.read(None),
+                            )
+                            .await?
+                            .digest
                                 == bytes.digest
                         {
                             imported = Some(head.id);
@@ -449,7 +452,7 @@ impl Pass<'_> {
                         Ok::<_, Failure>((v, r.digest))
                     })
                     .transpose()?;
-                let bytes = read(&self.space, item).await?;
+                let bytes = read(&self.tree, &self.space, item).await?;
                 self.lease.fence().await?;
                 let stamp = self
                     .tree

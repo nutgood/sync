@@ -2,7 +2,7 @@
 //! operations require the exact revision observed by a completed scan.
 use super::*;
 use std::io::{Read, Seek, Write};
-use tempfile::NamedTempFile;
+use std::{fs::File, path::Path};
 
 pub(crate) type Snapshot = BTreeMap<String, Revision>;
 pub(crate) type Digest = [u8; 32];
@@ -77,22 +77,24 @@ pub(crate) struct Revision {
 /// Private, restart-disposable storage. The replica handles one stream at a
 /// time, even for files larger than available RAM.
 pub(crate) struct Staged {
-    pub file: NamedTempFile,
+    pub file: File,
     pub digest: Digest,
     pub size: u64,
 }
 
 impl Staged {
-    pub fn new() -> Checked<Self> {
+    pub fn new(dir: &Path) -> Checked<Self> {
         Ok(Self {
-            file: NamedTempFile::new()?,
+            // Unlink before the first byte. Process death cannot strand
+            // plaintext files or let a later pass reopen a stale pathname.
+            file: tempfile::tempfile_in(dir)?,
             digest: [0; 32],
             size: 0,
         })
     }
 
-    pub fn from_reader(reader: &mut impl Read) -> Checked<Self> {
-        let mut stage = Self::new()?;
+    pub fn from_reader(dir: &Path, reader: &mut impl Read) -> Checked<Self> {
+        let mut stage = Self::new(dir)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0; 256 * 1024];
         loop {
@@ -109,8 +111,8 @@ impl Staged {
         Ok(stage)
     }
 
-    pub async fn download(mut stream: fsync_client::ReadStream) -> Checked<Self> {
-        let mut stage = Self::new()?;
+    pub async fn download(dir: &Path, mut stream: fsync_client::ReadStream) -> Checked<Self> {
+        let mut stage = Self::new(dir)?;
         let mut hasher = blake3::Hasher::new();
         while let Some(bytes) = stream.next().await {
             let bytes = bytes?;
@@ -123,8 +125,16 @@ impl Staged {
         Ok(stage)
     }
 
+    /// Passes consume a stage sequentially. Duplicated handles share a
+    /// cursor, so a retry always starts with an explicit rewind.
+    pub fn reader(&self) -> Checked<File> {
+        let mut file = self.file.try_clone()?;
+        file.rewind()?;
+        Ok(file)
+    }
+
     pub async fn source(&self) -> Checked<fsync_client::PutSource> {
-        Ok(fsync_client_native::file_source(self.file.path()).await?)
+        Ok(fsync_client_native::file_source_handle(self.file.try_clone()?).await?)
     }
 }
 
@@ -158,7 +168,18 @@ pub(super) enum Tree {
 }
 
 impl Tree {
+    pub fn scratch(&self) -> &Path {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.scratch.path(),
+            Self::S3(k) => k.scratch.path(),
+        }
+    }
+
     pub async fn open(lease: &work::Lease) -> Checked<Self> {
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("native-{}-", hex::encode(lease.space)))
+            .tempdir_in(lease.st.cfg.tmp_dir())?;
         let pool = lease
             .st
             .pools
@@ -172,6 +193,7 @@ impl Tree {
                     disk.clone(),
                     lease.space,
                     lease.root.as_deref(),
+                    scratch,
                 )?;
                 lease.bind(files.identity.clone()).await?;
                 Ok(Self::Disk(files))
@@ -180,6 +202,7 @@ impl Tree {
                 let keys = crate::blob::s3::native::Keys::open(
                     s3.for_space(&lease.space),
                     lease.root.as_deref(),
+                    scratch,
                 )
                 .await?;
                 lease.bind(keys.identity.clone()).await?;
@@ -231,5 +254,34 @@ impl Tree {
             Self::Disk(f) => f.change(path, expected, next),
             Self::S3(s) => s.change(path, expected, next).await,
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn staged_data_never_has_a_path_and_retries_rewind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let payload = b"private staging lifecycle";
+        let stream = Staged::from_reader(dir, &mut payload.as_slice()).unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        for _ in 0..2 {
+            let mut data = Vec::new();
+            stream.reader().unwrap().read_to_end(&mut data).unwrap();
+            assert_eq!(data, payload);
+            let fsync_client::PutSource::Reader(mut input) = stream.source().await.unwrap() else {
+                panic!("unbounded source")
+            };
+            assert_eq!(input.size_hint(), Some(payload.len() as u64));
+            let mut bytes = [0; 64];
+            let n = input.read(&mut bytes).await.unwrap();
+            assert_eq!(&bytes[..n], payload);
+            assert_eq!(input.read(&mut bytes).await.unwrap(), 0);
+        }
+        assert!(Staged::from_reader(dir, &mut std::fs::File::open(dir).unwrap()).is_err());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
     }
 }

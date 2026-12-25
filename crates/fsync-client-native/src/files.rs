@@ -31,7 +31,18 @@ struct FileSource {
 /// length changes and observed modification-time changes before publishing.
 /// Use a filesystem snapshot if concurrent writers require a consistent view.
 pub async fn file_source(path: impl AsRef<Path>) -> io::Result<PutSource> {
-    let file = File::open(path).await?;
+    checked_source(File::open(path).await?).await
+}
+
+/// Stream a regular file through an existing handle. Useful for unlinked
+/// temporary files and descriptor-relative opens. Reading starts at byte zero.
+/// The caller transfers ownership and must not seek via another shared handle.
+pub async fn file_source_handle(mut file: std::fs::File) -> io::Result<PutSource> {
+    std::io::Seek::rewind(&mut file)?;
+    checked_source(File::from_std(file)).await
+}
+
+async fn checked_source(file: File) -> io::Result<PutSource> {
     let meta = file.metadata().await?;
     let expected = meta.is_file().then(|| (meta.len(), meta.modified().ok()));
     Ok(PutSource::reader(FileSource {

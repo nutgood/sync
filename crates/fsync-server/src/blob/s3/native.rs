@@ -85,7 +85,7 @@ impl Wire {
             if bytes.size > 5 * 1024 * 1024 * 1024 {
                 return Err(Failure::Unsupported);
             }
-            let file = tokio::fs::File::from_std(bytes.file.reopen()?);
+            let file = tokio::fs::File::from_std(bytes.reader()?);
             request = request.header(CONTENT_LENGTH, bytes.size).body(file);
         }
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
@@ -96,13 +96,13 @@ impl Wire {
         }
     }
 
-    async fn qualify(&self, prefix: &Path) -> Checked<()> {
+    async fn qualify(&self, prefix: &Path, scratch: &std::path::Path) -> Checked<()> {
         self.qualified
             .get_or_try_init(|| async {
                 let probe = crate::ids::random_bytes::<16>().map_err(|_| Failure::Unavailable)?;
                 let key = prefix.clone().join("checks").join(hex::encode(probe));
-                let original = Staged::from_reader(&mut b"one".as_slice())?;
-                let replacement = Staged::from_reader(&mut b"two".as_slice())?;
+                let original = Staged::from_reader(scratch, &mut b"one".as_slice())?;
+                let replacement = Staged::from_reader(scratch, &mut b"two".as_slice())?;
                 let attempt = async {
                     self.request(&key, None, Some(&original)).await?;
                     let tag = self
@@ -152,6 +152,7 @@ impl Wire {
 }
 
 pub(crate) struct Keys {
+    pub scratch: tempfile::TempDir,
     store: S3BlobStore,
     wire: Arc<Wire>,
     files: Path,
@@ -197,10 +198,14 @@ fn ordinary(root: &Path, path: &str) -> Checked<Path> {
 }
 
 impl Keys {
-    pub async fn open(store: S3BlobStore, known: Option<&str>) -> Checked<Self> {
+    pub async fn open(
+        store: S3BlobStore,
+        known: Option<&str>,
+        scratch: tempfile::TempDir,
+    ) -> Checked<Self> {
         let wire = store.native.clone().ok_or(Failure::Unsupported)?;
         store.check().await.map_err(|_| Failure::Identity)?;
-        wire.qualify(&store.prefix).await?;
+        wire.qualify(&store.prefix, scratch.path()).await?;
         let identity = blake3::hash(&store.identity).to_hex().to_string();
         if known.is_some_and(|k| k != identity) {
             return Err(Failure::Identity);
@@ -208,6 +213,7 @@ impl Keys {
         let files = store.prefix.clone().join("files");
         let dirs = store.prefix.clone().join("directories");
         let keys = Self {
+            scratch,
             store,
             wire,
             files,
@@ -323,7 +329,7 @@ impl Keys {
         if file(result.meta.clone())? != *expected {
             return Err(Failure::Changed);
         }
-        let mut stage = Staged::new()?;
+        let mut stage = Staged::new(self.scratch.path())?;
         let mut hash = blake3::Hasher::new();
         let mut stream = result.into_stream();
         while let Some(buf) = stream.next().await {
@@ -348,7 +354,9 @@ impl Keys {
             .permit()
             .await
             .map_err(|_| Failure::Unavailable)?;
-        self.wire.request(&key, None, Some(&Staged::new()?)).await?;
+        self.wire
+            .request(&key, None, Some(&Staged::new(self.scratch.path())?))
+            .await?;
         Ok(directory())
     }
 
