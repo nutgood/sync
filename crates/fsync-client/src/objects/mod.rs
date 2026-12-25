@@ -361,6 +361,19 @@ impl Stage {
         data: impl Into<Data>,
         opts: PutOptions,
     ) -> Result<VersionId, Error> {
+        self.write_version_after(inner, cell, (node, name), data, opts, None)
+            .await
+    }
+
+    pub(crate) async fn write_version_after(
+        &mut self,
+        inner: &Inner,
+        cell: &SpaceCell,
+        (node, name): (NodeId, &str),
+        data: impl Into<Data>,
+        opts: PutOptions,
+        base: Option<VersionId>,
+    ) -> Result<VersionId, Error> {
         let rec = self.record(node).await?.ok_or(Error::NotFound)?;
         if rec.deleted || rec.moved_to.is_some() {
             return Err(Error::NotFound);
@@ -371,9 +384,8 @@ impl Stage {
         for (f, _) in &opts.meta {
             check_field(f)?;
         }
-        let parents: Vec<VersionId> = rec
-            .winner()
-            .map(|h| VersionId(h.version_id))
+        let parents: Vec<VersionId> = base
+            .or_else(|| rec.winner().map(|h| VersionId(h.version_id)))
             .into_iter()
             .collect();
         let media_type = media_type_of(&opts);

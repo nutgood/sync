@@ -1604,6 +1604,7 @@ dependencies = [
  "fsync-tree",
  "futures",
  "hex",
+ "object_store",
  "reqwest",
  "serde_json",
  "tempfile",

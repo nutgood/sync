@@ -8,6 +8,7 @@ mod checks;
 pub(crate) mod config;
 mod error;
 mod journal;
+pub(crate) mod native;
 mod operations;
 mod paths;
 mod receipts;

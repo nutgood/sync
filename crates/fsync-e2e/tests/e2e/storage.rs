@@ -472,9 +472,7 @@ fn managed_disk_pool_plaintext() {
     ));
 }
 
-#[test]
-#[ignore = "use scripts/test-storage.py with disposable PostgreSQL and RustFS"]
-fn managed_external() {
+fn external_options() -> TestOptions {
     let mut s3 = None;
     S3Config::apply_env(&mut s3, |key| {
         let suffix = key.strip_prefix("FSYNC_S3_")?;
@@ -486,14 +484,20 @@ fn managed_external() {
         ..Default::default()
     };
     assert!(database.enabled() || s3.as_ref().is_some_and(|s| s.sqlite));
-    let opts = TestOptions {
+    TestOptions {
         config: Some(Config {
             s3,
             database,
             ..Default::default()
         }),
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+#[ignore = "use scripts/test-storage.py with disposable PostgreSQL and RustFS"]
+fn managed_external() {
+    let opts = external_options();
     let mode = match std::env::var("FSYNC_TEST_PROFILE").as_deref() {
         Ok("plaintext") => Confidentiality::Plaintext,
         Ok("e2ee") => Confidentiality::E2ee,
@@ -1103,6 +1107,19 @@ fn native_approval() {
         assert_eq!(a.machine_members().unwrap()[0].account_id, id);
         assert!(!active.can_activate);
         assert_eq!(device.sync.machines().list().await.unwrap().len(), 1);
+        let workers = fsync_server::Workers::new(env.server.server().state().clone());
+        assert_eq!(
+            workers
+                .run(fsync_server::Worker::NativeFiles)
+                .await
+                .unwrap()
+                .count(fsync_server::Worker::NativeFiles),
+            1
+        );
+        let ready = a.storage_status().await.unwrap();
+        assert_eq!(ready.state, Publication::Published, "{ready:?}");
+        assert_eq!(ready.published, Some(ready.head));
+        drop(workers);
         let other = env.person("vault@example.org");
         let vault = env.account(&other, "Vault", DeviceOpts::http_only()).await;
         let b = vault
@@ -1130,4 +1147,500 @@ fn native_approval() {
         device.sync.machines().revoke(id).await.unwrap();
         assert_eq!(a.storage_status().await.unwrap().state, Publication::Paused);
     });
+}
+
+async fn native_scan(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::StorageStatus {
+    use fsync_server::{Worker, Workers};
+    // TestServer starts the listener asynchronously. Direct worker calls
+    // must wait for PostgreSQL admission, especially with a warm SDK cache.
+    let _ = space.storage_status().await.unwrap();
+    env.advance(std::time::Duration::from_secs(11));
+    let workers = Workers::new(env.server.server().state().clone());
+    assert_eq!(
+        workers
+            .run(Worker::NativeFiles)
+            .await
+            .unwrap()
+            .count(Worker::NativeFiles),
+        1,
+        "expected a due scan"
+    );
+    space.storage_status().await.unwrap()
+}
+
+async fn published(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::StorageStatus {
+    let state = native_scan(env, space).await;
+    assert_eq!(
+        state.state,
+        fsync_client::Publication::Published,
+        "{state:?}"
+    );
+    assert_eq!(state.published, Some(state.head));
+    state
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_disk_roundtrip() {
+    use fsync_client::Publication;
+    use std::fs;
+    run_local(async {
+        let temp = tempfile::tempdir().unwrap();
+        let opts = native_options(&temp);
+        let env = TestEnv::start(opts.clone()).await;
+        let device = env
+            .device(
+                &env.person("publisher@example.org"),
+                "Web",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        device.sync.sign_in_plaintext().await.unwrap();
+        let a = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let sid = a.id();
+        let root = temp
+            .path()
+            .join("private/spaces")
+            .join(sid.to_hex())
+            .join("files");
+        let original = data("report", 2_510_001);
+        let n = put(&a, FILE, &original).await;
+        device.flush().await;
+        assert!(!root.exists());
+        let writer = a.enable_native().await.unwrap().writer.unwrap();
+        let state = published(&env, &a).await;
+        let pdf = root.join(&FILE[1..]);
+        assert!(fs::read(&pdf).unwrap() == original);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let first = state.head;
+        assert_eq!(
+            published(&env, &a).await.head,
+            first,
+            "re-imported own publication"
+        );
+        let id = n.id();
+        fs::rename(&pdf, root.join("April.pdf")).unwrap();
+        fs::write(root.join("April.pdf"), b"edited by NAS").unwrap();
+        fs::create_dir(root.join("Photos")).unwrap();
+        fs::write(root.join("Photos/Trip.jpg"), b"uploaded externally").unwrap();
+        published(&env, &a).await;
+        device.flush().await;
+        assert_eq!(n.id(), a.node("/April.pdf").await.unwrap().unwrap().id());
+        assert_eq!(n.read_all().await.unwrap(), b"edited by NAS");
+        assert_eq!(n.conflicts().await.unwrap()[0].author, writer);
+        assert_eq!(
+            a.node("/Photos/Trip.jpg")
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            b"uploaded externally"
+        );
+        fs::write(root.join("April.pdf"), b"second NAS edit").unwrap();
+        n.write(
+            PutSource::Bytes(b"web changed first".to_vec()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        device.flush().await;
+        assert_eq!(
+            a.storage_status().await.unwrap().state,
+            Publication::Pending
+        );
+        published(&env, &a).await;
+        device.flush().await;
+        let conflicts = n.conflicts().await.unwrap();
+        assert_eq!(conflicts.len(), 2);
+        let mut copies = Vec::new();
+        for h in &conflicts {
+            copies.push(n.at(h.id).await.unwrap().read_all().await.unwrap());
+        }
+        assert!(copies.contains(&b"web changed first".to_vec()));
+        assert!(copies.contains(&b"second NAS edit".to_vec()));
+        let web = conflicts.iter().find(|c| c.author != writer).unwrap().id;
+        n.resolve(web).await.unwrap();
+        n.rename("April final.pdf").await.unwrap();
+        device.flush().await;
+        published(&env, &a).await;
+        assert!(!root.join("April.pdf").exists());
+        assert_eq!(
+            fs::read(root.join("April final.pdf")).unwrap(),
+            b"web changed first"
+        );
+        // Restart from a cold replica, without losing receipts.
+        drop((n, a));
+        let stopped = device.stop().await;
+        let private = env
+            .server
+            .server()
+            .state()
+            .cfg
+            .data_dir
+            .join("native-replicas")
+            .join(sid.to_hex());
+        fs::rename(&private, private.with_file_name("offline-writer")).unwrap();
+        let mut opts = opts;
+        opts.initial_offset_ms = env.server.clock.offset_ms();
+        let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+        let env = TestEnv {
+            server: Rc::new(server.restart(opts).await.unwrap()),
+        };
+        let device = stopped.start(&env).await;
+        let a = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let n = a.node_by_id(id).await.unwrap().unwrap();
+        fs::write(root.join("April final.pdf"), b"changed during restart").unwrap();
+        published(&env, &a).await;
+        device.flush().await;
+        assert_eq!(n.read_all().await.unwrap(), b"changed during restart");
+        fs::remove_file(root.join("April final.pdf")).unwrap();
+        std::os::unix::fs::symlink(temp.path(), root.join("unsupported")).unwrap();
+        assert_eq!(native_scan(&env, &a).await.state, Publication::Failed);
+        device.flush().await;
+        assert!(a.node("/April final.pdf").await.unwrap().is_some());
+        fs::remove_file(root.join("unsupported")).unwrap();
+        assert_eq!(native_scan(&env, &a).await.state, Publication::Pending);
+        published(&env, &a).await;
+        device.flush().await;
+        assert!(a.node("/April final.pdf").await.unwrap().is_none());
+        assert!(
+            !n.restore_from_trash().await.unwrap(),
+            "restored at original path"
+        );
+        device.flush().await;
+        published(&env, &a).await;
+        assert_eq!(
+            fs::read(root.join("April final.pdf")).unwrap(),
+            b"changed during restart"
+        );
+        fs::rename(&root, root.with_file_name("removed")).unwrap();
+        fs::create_dir(&root).unwrap();
+        for _ in 0..2 {
+            assert_eq!(native_scan(&env, &a).await.state, Publication::Failed);
+        }
+        device.flush().await;
+        assert_eq!(n.read_all().await.unwrap(), b"changed during restart");
+    });
+}
+
+#[cfg(target_os = "linux")]
+mod native_peer {
+    use super::*;
+    use object_store::{ObjectStoreExt, aws::AmazonS3, path::Path};
+    use std::{fs, path::PathBuf};
+    pub(super) enum Volume {
+        Disk(PathBuf),
+        Bucket(Box<AmazonS3>, String),
+    }
+    impl Volume {
+        pub fn for_options(opts: &TestOptions, dir: &tempfile::TempDir) -> Self {
+            let Some(cfg) = opts.config.as_ref().and_then(|c| c.s3.as_ref()) else {
+                return Self::Disk(dir.path().join("private/spaces"));
+            };
+            let secret = |file: &Option<PathBuf>| {
+                fs::read_to_string(file.as_ref().unwrap())
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            let store = object_store::aws::AmazonS3Builder::new()
+                .with_endpoint(cfg.endpoint.as_ref().unwrap())
+                .with_bucket_name(&cfg.bucket)
+                .with_region(&cfg.region)
+                .with_allow_http(cfg.allow_http)
+                .with_access_key_id(secret(&cfg.access_key_id_file))
+                .with_secret_access_key(secret(&cfg.secret_access_key_file))
+                .build()
+                .unwrap();
+            Self::Bucket(Box::new(store), cfg.prefix.clone())
+        }
+        pub async fn read(&self, id: SpaceId, path: &str) -> Option<Vec<u8>> {
+            match self {
+                Self::Disk(root) => match fs::read(root.join(format!("{id}/files/{path}"))) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("read independent file: {e}"),
+                },
+                Self::Bucket(s, prefix) => {
+                    let path = Path::parse(format!("{prefix}/spaces/{id}/files/{path}")).unwrap();
+                    match s.get(&path).await {
+                        Ok(response) => Some(response.bytes().await.unwrap().to_vec()),
+                        Err(object_store::Error::NotFound { .. }) => None,
+                        Err(_) => panic!("failed independent bucket read"),
+                    }
+                }
+            }
+        }
+        pub async fn write(&self, id: SpaceId, path: &str, bytes: Option<Vec<u8>>) {
+            match self {
+                Self::Disk(root) => {
+                    let key = root.join(format!("{id}/files/{path}"));
+                    if let Some(bytes) = bytes {
+                        fs::write(key, bytes).unwrap();
+                    } else {
+                        fs::remove_file(key).unwrap();
+                    }
+                }
+                Self::Bucket(s, prefix) => {
+                    let key = Path::parse(format!("{prefix}/spaces/{id}/files/{path}")).unwrap();
+                    if let Some(bytes) = bytes {
+                        s.put(&key, bytes.into()).await.unwrap();
+                    } else {
+                        s.delete(&key).await.unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn native_conformance(mut opts: TestOptions) {
+    let temp = tempfile::tempdir().unwrap();
+    let external = native_peer::Volume::for_options(&opts, &temp);
+    pool_config(&mut opts, &temp, "native");
+    let cfg = opts.config.as_mut().unwrap();
+    cfg.spaces.allow_plaintext = true;
+    cfg.spaces.plaintext_login = true;
+    cfg.spaces.home = Confidentiality::Plaintext;
+    let env = TestEnv::start(opts.clone()).await;
+    let person = env.person("native@example.org");
+    let desktop = env
+        .device(&person, "Desktop", DeviceOpts::http_only())
+        .await;
+    let peer = env.device(&person, "Web", DeviceOpts::http_only()).await;
+    desktop.sync.sign_in_plaintext().await.unwrap();
+    peer.sync.sign_in_plaintext().await.unwrap();
+    let a = desktop
+        .sync
+        .home(HOME, Confidentiality::Plaintext)
+        .await
+        .unwrap();
+    let s = a.id();
+    let original = data("original", 3_517_808);
+    let external_bytes = data("bucket", 1_057_107);
+    let offline = data("desktop", 187_853);
+    let n = put(&a, FILE, &original).await;
+    let node = n.id();
+    desktop.flush().await;
+    let writer = a.enable_native().await.unwrap().writer.unwrap();
+    let path = &FILE[1..];
+    published(&env, &a).await;
+    assert!(external.read(s, path).await.unwrap() == original);
+    let b = peer
+        .sync
+        .home(HOME, Confidentiality::Plaintext)
+        .await
+        .unwrap();
+    peer.flush().await;
+    let m = b.node_by_id(node).await.unwrap().unwrap();
+    let original_id = m.conflicts().await.unwrap()[0].id;
+    desktop.net.set_offline(true);
+    n.write(PutSource::Bytes(offline.clone()), Default::default())
+        .await
+        .unwrap();
+    external.write(s, path, Some(external_bytes.clone())).await;
+    published(&env, &b).await;
+    peer.flush().await;
+    assert!(m.read_all().await.unwrap() == external_bytes);
+    assert_eq!(m.conflicts().await.unwrap()[0].author, writer);
+    desktop.net.set_offline(false);
+    desktop.flush().await;
+    peer.flush().await;
+    let heads = m.conflicts().await.unwrap();
+    assert_eq!(heads.len(), 2);
+    assert!(heads.iter().all(|v| v.parents == [original_id]));
+    let old = heads.iter().find(|h| h.author != writer).unwrap().id;
+    assert!(m.at(old).await.unwrap().read_all().await.unwrap() == offline);
+    m.restore(original_id).await.unwrap();
+    peer.flush().await;
+    published(&env, &b).await;
+    assert!(external.read(s, path).await.unwrap() == original);
+    // Ordinary spelling, including characters encoded in HTTP request URLs.
+    let moved = "Reports/Été #1 + 50%.pdf";
+    m.rename("Été #1 + 50%.pdf").await.unwrap();
+    peer.flush().await;
+    published(&env, &b).await;
+    assert!(external.read(s, path).await.is_none());
+    assert!(external.read(s, moved).await.unwrap() == original);
+    external
+        .write(s, "Reports/Office.txt", Some(b"external create".to_vec()))
+        .await;
+    published(&env, &b).await;
+    peer.flush().await;
+    let doc = b.node("/Reports/Office.txt").await.unwrap().unwrap();
+    assert_eq!(doc.read_all().await.unwrap(), b"external create");
+    doc.delete().await.unwrap();
+    peer.flush().await;
+    published(&env, &b).await;
+    assert!(external.read(s, "Reports/Office.txt").await.is_none());
+    drop((n, m, doc, a, b));
+    let stopped = peer.stop().await;
+    drop(desktop.stop().await);
+    opts.initial_offset_ms = env.server.clock.offset_ms();
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+    let env = TestEnv {
+        server: Rc::new(server.restart(opts).await.unwrap()),
+    };
+    let peer = stopped.start(&env).await;
+    let b = peer
+        .sync
+        .home(HOME, Confidentiality::Plaintext)
+        .await
+        .unwrap();
+    let after = published(&env, &b).await;
+    assert_eq!(after.writer, Some(writer));
+    assert!(external.read(s, moved).await.unwrap() == original);
+    assert!(
+        b.node_by_id(node)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap()
+            == original
+    );
+    external.write(s, moved, None).await;
+    assert_eq!(
+        native_scan(&env, &b).await.state,
+        fsync_client::Publication::Pending
+    );
+    published(&env, &b).await;
+    peer.flush().await;
+    assert!(b.node(&format!("/{moved}")).await.unwrap().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_plaintext_disk() {
+    run_local(native_conformance(TestOptions::default()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "use scripts/test-storage.py with disposable PostgreSQL and RustFS"]
+fn native_external() {
+    if std::env::var("FSYNC_TEST_PROFILE").as_deref() == Ok("e2ee") {
+        run_local(native_vault(external_options()));
+    } else {
+        run_local(native_conformance(external_options()));
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn native_vault(mut opts: TestOptions) {
+    use fsync_client::Publication;
+    let temp = tempfile::tempdir().unwrap();
+    let external = native_peer::Volume::for_options(&opts, &temp);
+    pool_config(&mut opts, &temp, "native");
+    let env = TestEnv::start(opts.clone()).await;
+    let owner = env
+        .account(
+            &env.person("protected@example.org"),
+            "Primary",
+            DeviceOpts::http_only(),
+        )
+        .await;
+    let a = owner
+        .sync
+        .home("Secret vault", Confidentiality::E2ee)
+        .await
+        .unwrap();
+    let id = a.id();
+    let bytes = data("sealed report", 4_535_211);
+    let n = put(&a, FILE, &bytes).await;
+    let tiny = put(&a, "/Tiny.txt", b"private inline file").await;
+    owner.flush().await;
+    let status = published(&env, &a).await;
+    assert!(status.writer.is_none());
+    assert!(a.machine_members().unwrap().is_empty());
+    let name = n.protected_filename().unwrap();
+    let inline = tiny.protected_filename().unwrap();
+    assert_eq!(name.len(), 70);
+    let sealed = external.read(id, &name).await.unwrap();
+    assert!(sealed.starts_with(fsync_proto::native::MAGIC));
+    assert!(external.read(id, &FILE[1..]).await.is_none());
+    for needle in [&bytes[..32], NAME.as_bytes(), b"Reports"] {
+        assert!(!sealed.windows(needle.len()).any(|win| win == needle));
+    }
+    let small = external.read(id, &inline).await.unwrap();
+    assert!(!small.windows(7).any(|w| w == b"private"));
+    owner.net.set_offline(true);
+    let mut output = Vec::new();
+    assert_eq!(
+        n.read_protected_to(&sealed, &mut output).await.unwrap(),
+        bytes.len() as u64
+    );
+    assert!(output == bytes);
+    output.clear();
+    tiny.read_protected_to(&small, &mut output).await.unwrap();
+    assert_eq!(output, b"private inline file");
+    assert!(
+        tiny.read_protected_to(&sealed, &mut Vec::new())
+            .await
+            .is_err()
+    );
+    assert!(
+        n.read_protected_to(&sealed[..sealed.len() - 1], &mut Vec::new())
+            .await
+            .is_err()
+    );
+    let mut corrupted = sealed.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    assert!(
+        n.read_protected_to(&corrupted, &mut Vec::new())
+            .await
+            .is_err()
+    );
+    owner.net.set_offline(false);
+    external.write(id, &name, Some(corrupted)).await;
+    assert_eq!(native_scan(&env, &a).await.state, Publication::Failed);
+    assert!(n.read_all().await.unwrap() == bytes);
+    external.write(id, &name, None).await;
+    published(&env, &a).await;
+    assert!(external.read(id, &name).await.unwrap() == sealed);
+    let folder = a.node("/Reports").await.unwrap().unwrap();
+    folder.delete().await.unwrap();
+    owner.flush().await;
+    published(&env, &a).await;
+    assert!(external.read(id, &name).await.is_none());
+    assert!(external.read(id, &inline).await.unwrap() == small);
+    folder.restore_from_trash().await.unwrap();
+    owner.flush().await;
+    published(&env, &a).await;
+    assert!(external.read(id, &name).await.unwrap() == sealed);
+    drop((a, n, tiny, folder));
+    let saved = owner.stop().await;
+    opts.initial_offset_ms = env.server.clock.offset_ms();
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+    let env = TestEnv {
+        server: Rc::new(server.restart(opts).await.unwrap()),
+    };
+    let owner = saved.start(&env).await;
+    let a = owner
+        .sync
+        .home("Secret vault", Confidentiality::E2ee)
+        .await
+        .unwrap();
+    published(&env, &a).await;
+    let n = a.node(FILE).await.unwrap().unwrap();
+    assert_eq!(n.protected_filename().unwrap(), name);
+    assert!(n.read_all().await.unwrap() == bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_e2ee_disk() {
+    run_local(native_vault(TestOptions::default()));
 }

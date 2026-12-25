@@ -605,6 +605,19 @@ impl Api {
             .await
     }
 
+    pub(crate) async fn inventory(
+        &self,
+        id: SpaceId,
+        page: &fsync_proto::native::Inventory,
+    ) -> Result<bool, Error> {
+        self.json_resp(
+            Req::new(Method::Put, format!("/v1/spaces/{id}/storage/inventory"))
+                .json(page)?
+                .idem(crate::retry::idempotency_key()?),
+        )
+        .await
+    }
+
     pub(crate) async fn storage_status(
         &self,
         id: SpaceId,

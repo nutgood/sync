@@ -1108,6 +1108,10 @@ pub struct SpaceCreateResponse {
 /// `SpaceSummary`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceSummary {
+    /// A native encrypted pool is waiting for a verified live-file inventory
+    /// at this sequence. Omitted on legacy and managed spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_at: Option<u64>,
     /// Space.
     pub space_id: SpaceId,
     /// Namespace.

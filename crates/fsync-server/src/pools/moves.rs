@@ -59,11 +59,11 @@ pub(super) struct Job {
     lease: Option<[u8; 16]>,
 }
 
-fn queue_key(prefix: &[u8], time: Ms, id: &[u8]) -> Vec<u8> {
+pub(super) fn queue_key(prefix: &[u8], time: Ms, id: &[u8]) -> Vec<u8> {
     [prefix, &time.to_be_bytes(), id].concat()
 }
 
-fn due_keys(
+pub(super) fn due_keys(
     tx: &mut dyn ReadTx,
     prefix: &[u8],
     now: Ms,

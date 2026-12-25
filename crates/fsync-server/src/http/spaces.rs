@@ -29,6 +29,10 @@ pub fn routes() -> Router<AppState> {
             get(storage).post(prepare).put(activate),
         )
         .route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)))
+        .route(
+            "/v1/spaces/{space_id}/storage/inventory",
+            axum::routing::put(inventory).layer(Extension(BodyLimit::new(96 * 1024))),
+        )
         .route("/v1/spaces/{space_id}", get(get_one).delete(delete))
 }
 
@@ -164,5 +168,18 @@ async fn activate(
     let body = a.json::<fsync_proto::native::Activate>()?;
     Ok(super::json(
         &crate::pools::native::activate(&st, a.principal, id, body.writer).await?,
+    ))
+}
+
+async fn inventory(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    let body = a.json::<fsync_proto::native::Inventory>()?;
+    Ok(super::json(
+        &crate::pools::native::protected::accept(&st, a.principal, id, body).await?,
     ))
 }

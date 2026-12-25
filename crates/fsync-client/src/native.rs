@@ -90,3 +90,243 @@ impl Space {
         Ok(status)
     }
 }
+
+/// Report only identifiers already authenticated in the log. The server
+/// cannot infer subtree visibility (for example, a folder moved to Trash).
+/// Fork the verified tree, excluding provisional edits, and release the
+/// mutation lock before traversal or network I/O.
+pub(crate) async fn inventory(
+    inner: &crate::inner::Inner,
+    cell: &crate::inner::SpaceCell,
+    seq: u64,
+) -> Result<(), Error> {
+    use crate::{NodeId, VersionId, keyring::keys::Deriver, tree::terr};
+    use fsync_proto::{
+        ids::NodeTag,
+        native::{Inventory, PAGE, ProtectedFile},
+    };
+    use fsync_tree::{ROOT, kind};
+    let (tree, head, keys) = {
+        let st = cell.state.lock().await;
+        let rec = cell.rec();
+        if rec.seq != seq || rec.fault.is_some() || cell.confidentiality()? != Confidentiality::E2ee
+        {
+            return Ok(());
+        }
+        let epoch = cell
+            .view()
+            .and_then(|v| v.state.current_epoch())
+            .ok_or(Error::KeyUnavailable)?;
+        let keys = Deriver::new(inner)
+            .epoch_keys(&cell.id, epoch)
+            .ok_or(Error::KeyUnavailable)?;
+        let tree = if let Some(tree) = &st.tree {
+            tree.state.fork()
+        } else {
+            crate::tree::load_tree(inner, &cell.id, &rec, &keys)
+                .await?
+                .state
+        };
+        (tree, rec.head, keys)
+    };
+    let mut todo = vec![ROOT];
+    let mut files = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(parent) = todo.pop() {
+        if !seen.insert(parent) {
+            return Err(Error::Protocol("cyclic native inventory".into()));
+        }
+        let mut after = None::<(String, NodeId)>;
+        loop {
+            let rows = tree
+                .children(
+                    parent,
+                    after.as_ref().map(|(n, id)| (n.as_str(), *id)),
+                    PAGE,
+                )
+                .await
+                .map_err(terr)?;
+            let done = rows.len() < PAGE;
+            for (name, id) in rows {
+                let item = tree
+                    .record(id)
+                    .await
+                    .map_err(terr)?
+                    .ok_or(Error::NotFound)?;
+                if item.parent != Some(parent)
+                    || item.deleted
+                    || item.moved_to.is_some()
+                    || item.name.as_deref() != Some(&name)
+                {
+                    return Err(Error::Protocol("native inventory changed".into()));
+                }
+                match item.kind {
+                    kind::FOLDER => todo.push(id),
+                    kind::FILE => {
+                        let winner = item
+                            .winner()
+                            .filter(|w| w.manifest_id.is_some())
+                            .ok_or(Error::NotFound)?;
+                        files.push(ProtectedFile {
+                            tag: NodeTag(keys.stk.node_tag(&id.0)),
+                            version: VersionId(winner.version_id),
+                        });
+                    }
+                    kind::DOCUMENT | kind::MOUNT => {}
+                    _ => return Err(Error::Protocol("unsupported inventory node".into())),
+                }
+                after = Some((name, id));
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    // Opaque order avoids disclosing how these files are grouped or named.
+    files.sort_unstable_by_key(|f| f.tag);
+    let mut after = None;
+    for start in (0..files.len().max(1)).step_by(PAGE) {
+        if cell.rec.borrow().seq != seq {
+            return Ok(());
+        }
+        let end = (start + PAGE).min(files.len());
+        let page = Inventory {
+            seq,
+            head,
+            after,
+            complete: end == files.len(),
+            files: files[start..end].to_vec(),
+        };
+        if !inner.api.inventory(cell.id, &page).await? {
+            break;
+        }
+        after = page.files.last().map(|f| f.tag);
+    }
+    Ok(())
+}
+
+fn damaged() -> Error {
+    Error::InvalidArgument(
+        "The protected file is incomplete, changed or belongs to another version.".into(),
+    )
+}
+
+fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], Error> {
+    let (field, rest) = input.split_first_chunk::<N>().ok_or_else(damaged)?;
+    *input = rest;
+    Ok(*field)
+}
+
+impl crate::Node {
+    fn protected_tag(&self) -> Result<[u8; 32], Error> {
+        use crate::keyring::keys::Deriver;
+        let cell = self.space.cell()?;
+        cell.check_not_faulted()?;
+        if cell.confidentiality()? != Confidentiality::E2ee {
+            return Err(Error::InvalidArgument(
+                "Expected an encrypted space.".into(),
+            ));
+        }
+        let epoch = cell
+            .view()
+            .and_then(|v| v.state.current_epoch())
+            .ok_or(Error::KeyUnavailable)?;
+        let keys = Deriver::new(&self.space.inner)
+            .epoch_keys(&cell.id, epoch)
+            .ok_or(Error::KeyUnavailable)?;
+        Ok(keys.stk.node_tag(&self.id.0))
+    }
+
+    /// The opaque name used by an encrypted native volume. Does not
+    /// depend on the plaintext display name or containing directory.
+    pub fn protected_filename(&self) -> Result<String, Error> {
+        Ok(format!(
+            "{}.fsync",
+            fsync_proto::ids::NodeTag(self.protected_tag()?)
+        ))
+    }
+
+    /// Read a copy of an encrypted native file using the locally verified
+    /// version and keys. No network fallback or server decryption. Write to
+    /// a temporary destination and publish it only after this returns Ok.
+    pub async fn read_protected_to(
+        &self,
+        mut input: &[u8],
+        sink: &mut (impl crate::ByteSink + ?Sized),
+    ) -> Result<u64, Error> {
+        use fsync_chunk::{
+            ChunkId, Content, Manifest, SubManifest, edge_list, edges_hash, open_data_chunk,
+        };
+        use fsync_proto::native::MAGIC;
+        if &take::<8>(&mut input)? != MAGIC
+            || take::<16>(&mut input)? != self.space.id.0
+            || take::<32>(&mut input)? != self.protected_tag()?
+        {
+            return Err(damaged());
+        }
+        let version = crate::VersionId(take(&mut input)?);
+        let root = ChunkId(take(&mut input)?);
+        let tree = self.prov().await?;
+        let m = crate::versions::material(
+            &self.space.inner,
+            &self.space.id,
+            &tree.state,
+            self.id,
+            version,
+        )
+        .await?;
+        if root.0 != m.manifest_id.0 {
+            return Err(damaged());
+        }
+        let mut chunks = std::collections::BTreeMap::new();
+        let mut order = Vec::new();
+        while !input.is_empty() {
+            if order.len() > fsync_chunk::consts::MAX_EDGES {
+                return Err(damaged());
+            }
+            let id = ChunkId(take(&mut input)?);
+            let len = u32::from_be_bytes(take(&mut input)?) as usize;
+            if len as u64 > fsync_chunk::consts::MAX_CHUNK_CIPHERTEXT {
+                return Err(damaged());
+            }
+            let (bytes, rest) = input.split_at_checked(len).ok_or_else(damaged)?;
+            if fsync_chunk::chunk_id(bytes) != id || chunks.insert(id, bytes).is_some() {
+                return Err(damaged());
+            }
+            input = rest;
+            order.push(id);
+        }
+        if order.first() != Some(&root) || edges_hash(&order[1..]) != m.edges_hash {
+            return Err(damaged());
+        }
+        let get = |id: &ChunkId| chunks.get(id).copied().ok_or_else(damaged);
+        let manifest =
+            Manifest::open_root(&m.fk, &m.manifest_id, get(&root)?).map_err(|_| damaged())?;
+        if manifest.size != m.size {
+            return Err(damaged());
+        }
+        let mut subs = Vec::new();
+        if let Content::Subs(refs) = &manifest.content {
+            for r in refs {
+                subs.push(SubManifest::open(r, get(&r.id)?).map_err(|_| damaged())?);
+            }
+        }
+        fsync_chunk::validate(&manifest, &subs).map_err(|_| damaged())?;
+        if edge_list(&manifest, &subs).map_err(|_| damaged())? != order[1..] {
+            return Err(damaged());
+        }
+        let direct = match &manifest.content {
+            Content::Inline(bytes) => {
+                sink.write(bytes).await?;
+                return Ok(m.size);
+            }
+            Content::Chunks(refs) => refs.as_slice(),
+            Content::Subs(_) => &[],
+        };
+        for r in direct.iter().chain(subs.iter().flat_map(|s| s.refs.iter())) {
+            let clear = open_data_chunk(r, get(&r.id)?).map_err(|_| damaged())?;
+            sink.write(&clear).await?;
+        }
+        Ok(m.size)
+    }
+}

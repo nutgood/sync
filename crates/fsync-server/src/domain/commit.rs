@@ -529,6 +529,9 @@ pub fn commit_batch_tx(
     head_row.seq = seq;
     head_row.head = new_head.0;
     tables::space_head::T.put(tx, &tables::space_head::key(&space), &head_row)?;
+    if state.pools.enabled() && crate::pools::native::wake(tx, &space, now)? {
+        fx.notifies.push(Effect::Kick(Worker::NativeFiles));
+    }
     let len = i64::try_from(batch_bytes.len()).unwrap_or(i64::MAX);
     tables::ns_used::T.add(tx, &tables::ns_used::key(&owner, &ns), len)?;
     tables::writer_used::T.add(

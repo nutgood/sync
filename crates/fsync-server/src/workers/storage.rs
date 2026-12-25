@@ -48,6 +48,7 @@ pub async fn run(state: &AppState, w: Worker) -> Result<u64, ApiError> {
         Worker::StagedChunks => expire_staged_chunks(state).await,
         Worker::Gc => run_gc(state).await,
         Worker::BlobDeletes => run_blob_deletes(state).await,
+        Worker::NativeFiles => crate::pools::native::run(state).await,
         Worker::StorageMoves => crate::pools::moves::run(state).await,
         Worker::Resets | Worker::NamespaceRefresh | Worker::Housekeeping => Ok(0),
     }

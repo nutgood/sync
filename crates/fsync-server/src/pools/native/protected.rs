@@ -1,0 +1,402 @@
+//! Native E2EE is a read-only projection of sealed containers. A member
+//! supplies the opaque live set because folder tombstones are encrypted.
+//! References are revalidated on the server and cannot cross spaces.
+use super::*;
+use crate::domain::manifests;
+use fsync_proto::{
+    ids::{Head, ManifestId, NodeTag, VersionId},
+    native::{Inventory, MAGIC, PAGE},
+};
+use std::io::{Seek, Write};
+use tree::{Checked, Digest, Failure, Revision, Staged, Tree};
+use work::Lease;
+
+const INDEX: &[u8] = b"native/index/1/";
+const ITEM: &[u8] = b"native/opaque/1/";
+
+#[derive(Serialize, Deserialize)]
+struct Index {
+    seq: u64,
+    head: Head,
+    after: Option<NodeTag>,
+    complete: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Published {
+    version: VersionId,
+    external: Revision,
+    digest: Digest,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Item {
+    tag: NodeTag,
+    seq: u64,
+    version: VersionId,
+    manifest: ManifestId,
+    issued: Option<Published>,
+}
+
+pub(crate) fn requested(
+    tx: &mut dyn ReadTx,
+    auth: &SpaceAuth,
+    head: &t::HeadRow,
+) -> Result<Option<u64>, StoreError> {
+    if auth.space.confidentiality != Confidentiality::E2ee
+        || !matches!(auth.role.as_str(), "owner" | "admin" | "writer")
+        || layout(tx, &auth.space_id)? != Layout::Native
+    {
+        return Ok(None);
+    }
+    if get::<Index>(tx, INDEX, &auth.space_id)?
+        .is_some_and(|index| index.seq == head.seq && index.head.0 == head.head && index.complete)
+    {
+        return Ok(None);
+    }
+    Ok(Some(head.seq))
+}
+
+fn key(space: &Space, tag: &NodeTag) -> Vec<u8> {
+    [space.as_slice(), &tag.0].concat()
+}
+
+pub(crate) async fn accept(
+    st: &AppState,
+    principal: Principal,
+    space: Space,
+    page: Inventory,
+) -> ApiResult<bool> {
+    if page.files.len() > PAGE
+        || (!page.complete && page.files.len() != PAGE)
+        || page.files.windows(2).any(|w| w[0].tag >= w[1].tag)
+        || page
+            .after
+            .is_some_and(|after| page.files.first().is_none_or(|f| f.tag <= after))
+    {
+        return Err(ApiError::invalid(
+            "expected a page of distinct sorted file tags",
+        ));
+    }
+    let ctx = st.clone();
+    let now = st.now_ms();
+    let complete = page.complete;
+    let accepted = run_write(st.meta.clone(), move |tx| {
+        let auth = authorize_space(
+            &ctx.chains,
+            tx,
+            &principal,
+            space,
+            Need::Write,
+            ctx.now_ms(),
+        )?;
+        if auth.space.confidentiality != Confidentiality::E2ee
+            || layout(tx, &space)? != Layout::Native
+        {
+            return Err(ApiError::invalid("expected an encrypted native space"));
+        }
+        let current = auth.head.ok_or_else(ApiError::not_found)?;
+        if current.seq != page.seq || current.head != page.head.0 {
+            return Ok(false);
+        }
+        let mut index = get::<Index>(tx, INDEX, &space)?
+            .filter(|i| i.seq == page.seq && i.head == page.head)
+            .unwrap_or(Index {
+                seq: page.seq,
+                head: page.head,
+                after: None,
+                complete: false,
+            });
+        if index.complete {
+            return Ok(true);
+        }
+        let through = page.files.last().map(|f| f.tag);
+        if index.after != page.after {
+            // Receipt lost or another device sent the identical sorted prefix.
+            return Ok(through.is_some() && through <= index.after);
+        }
+        tx.prefetch(&mut page.files.iter().map(|f| {
+            (
+                Table::VersionId,
+                t::version_id::key(&space, &f.tag.0, &f.version.0),
+            )
+        }))?;
+        let refs = page
+            .files
+            .iter()
+            .map(|f| {
+                let pos = t::version_id::T
+                    .get(tx, &t::version_id::key(&space, &f.tag.0, &f.version.0))?
+                    .ok_or_else(|| ApiError::invalid("version outside this space"))?;
+                Ok::<_, ApiError>((f, t::version::key(&space, &f.tag.0, pos.seq, pos.op)))
+            })
+            .collect::<ApiResult<Vec<_>>>()?;
+        tx.prefetch(&mut refs.iter().map(|(_, k)| (Table::Version, k.clone())))?;
+        for (file, k) in refs {
+            let manifest = t::version::T
+                .get(tx, &k)?
+                .filter(|v| v.kind == "version" && !v.superseded && v.version_id == file.version.0)
+                .and_then(|v| v.manifest_id)
+                .ok_or_else(|| ApiError::invalid("inventory version is not a current file"))?;
+            let id = key(&space, &file.tag);
+            let issued = get::<Item>(tx, ITEM, &id)?.and_then(|item| item.issued);
+            put(
+                tx,
+                ITEM,
+                &id,
+                &Item {
+                    tag: file.tag,
+                    seq: page.seq,
+                    version: file.version,
+                    manifest: ManifestId(manifest),
+                    issued,
+                },
+            )?;
+        }
+        index.after = through;
+        index.complete = page.complete;
+        put(tx, INDEX, &space, &index)?;
+        if page.complete {
+            let mut state = get::<State>(tx, STATE, &space)?.unwrap_or_default();
+            if state.writer.is_some() {
+                return Err(ApiError::invalid(
+                    "a protected space cannot have a native writer",
+                ));
+            }
+            state.enabled = true;
+            if state.lease.is_none() {
+                state.schedule(tx, &space, Some(now))?;
+            }
+        }
+        Ok(true)
+    })
+    .await?;
+    if accepted && complete {
+        st.kicks.kick(crate::Worker::NativeFiles);
+    }
+    Ok(accepted)
+}
+
+fn head(tx: &mut dyn ReadTx, space: &Space) -> Checked<Option<u64>> {
+    let Some(index) = get::<Index>(tx, INDEX, space)?.filter(|v| v.complete) else {
+        return Ok(None);
+    };
+    let current = t::space_head::T
+        .get(tx, &t::space_head::key(space))?
+        .ok_or(Failure::Identity)?;
+    Ok((index.seq == current.seq && index.head.0 == current.head).then_some(index.seq))
+}
+
+/// Build one portable container from immutable, verified generations.
+/// No file or space encryption keys are involved in publication.
+async fn package(lease: &Lease, item: &Item) -> Checked<Staged> {
+    let space = lease.space;
+    let owner = lease.owner;
+    let manifest = item.manifest.0;
+    let ids = run_read(lease.st.meta.clone(), move |tx| {
+        if t::space_manifest::T.get(tx, &t::space_manifest::key(&space, &manifest))? <= 0 {
+            return Err(Failure::Changed);
+        }
+        let mut ids = vec![manifest];
+        ids.extend(manifests::edge_list(tx, &owner, &manifest)?);
+        Ok::<_, Failure>(ids)
+    })
+    .await?;
+    let mut stage = Staged::new()?;
+    let mut hash = blake3::Hasher::new();
+    let mut append = |bytes: &[u8]| -> Checked<()> {
+        stage.file.write_all(bytes)?;
+        hash.update(bytes);
+        stage.size += bytes.len() as u64;
+        Ok(())
+    };
+    append(MAGIC)?;
+    append(&space)?;
+    append(&item.tag.0)?;
+    append(&item.version.0)?;
+    append(&manifest)?;
+    for group in ids.chunks(PAGE) {
+        lease.fence().await?;
+        let group = group.to_vec();
+        let chunks = run_read(lease.st.meta.clone(), move |tx| {
+            tx.prefetch(&mut group.iter().map(|id| (Table::Blob, t::blob::key(id))))?;
+            group
+                .iter()
+                .map(|id| {
+                    let row = t::blob::T
+                        .get(tx, &t::blob::key(id))?
+                        .ok_or(Failure::Changed)?;
+                    Ok::<_, Failure>((*id, row))
+                })
+                .collect::<Checked<Vec<_>>>()
+        })
+        .await?;
+        for (id, row) in chunks {
+            let key = crate::BlobKey(row.object.unwrap_or(id));
+            let store = match row.placement {
+                Some(target) => lease
+                    .st
+                    .pools
+                    .resolve(target)
+                    .map_err(|_| Failure::Unavailable)?,
+                None => lease.st.blobs.clone(),
+            };
+            let bytes = store
+                .get_range(key, 0, row.size)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            if bytes.len() as u64 != row.size || fsync_crypto::chunk::chunk_id(&bytes) != id {
+                return Err(Failure::Protection);
+            }
+            append(&id)?;
+            append(
+                &u32::try_from(bytes.len())
+                    .map_err(|_| Failure::Unsupported)?
+                    .to_be_bytes(),
+            )?;
+            append(&bytes)?;
+        }
+    }
+    stage.digest = *hash.finalize().as_bytes();
+    stage.file.rewind()?;
+    Ok(stage)
+}
+
+async fn ack(lease: &Lease, seq: u64, tag: NodeTag, next: Option<Published>) -> Checked<()> {
+    let space = lease.space;
+    lease
+        .commit(move |tx| {
+            if head(tx, &space)? != Some(seq) {
+                return Err(Failure::Changed);
+            }
+            let id = key(&space, &tag);
+            let mut item = get::<Item>(tx, ITEM, &id)?.ok_or(Failure::Changed)?;
+            if let Some(v) = &next {
+                if item.seq != seq || item.version != v.version {
+                    return Err(Failure::Changed);
+                }
+                item.issued = Some(v.clone());
+                put(tx, ITEM, &id, &item)?;
+            } else {
+                if item.seq == seq {
+                    return Err(Failure::Changed);
+                }
+                tx.delete(Table::Host, &[ITEM, &id].concat())?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+async fn reconcile(
+    lease: &Lease,
+    tree: &Tree,
+    seq: u64,
+    item: Item,
+    paths: &mut tree::Snapshot,
+) -> Checked<()> {
+    let path = format!("{}.fsync", item.tag);
+    let existing = paths.get(&path);
+    if item.seq != seq {
+        if let (Some(current), Some(issued)) = (existing, item.issued.as_ref()) {
+            if *current != issued.external
+                && tree.read(&path, current).await?.digest != issued.digest
+            {
+                return Err(Failure::Protection);
+            }
+            lease.fence().await?;
+            tree.change(&path, Some((current, issued.digest)), None)
+                .await?;
+            paths.remove(&path);
+        }
+        return ack(lease, seq, item.tag, None).await;
+    }
+    if let (Some(ext), Some(prior)) = (existing, item.issued.as_ref())
+        && item.version == prior.version
+        && *ext == prior.external
+    {
+        return Ok(());
+    }
+    let data = package(lease, &item).await?;
+    let expected = if let Some(ext) = existing {
+        if ext.folder {
+            return Err(Failure::Protection);
+        }
+        let actual = tree.read(&path, ext).await?.digest;
+        if actual == data.digest {
+            // Includes a previous publication interrupted before its ack.
+            return ack(
+                lease,
+                seq,
+                item.tag,
+                Some(Published {
+                    version: item.version,
+                    external: ext.clone(),
+                    digest: actual,
+                }),
+            )
+            .await;
+        }
+        if !item.issued.as_ref().is_some_and(|p| p.digest == actual) {
+            return Err(Failure::Protection);
+        }
+        Some((ext, actual))
+    } else {
+        None
+    };
+    lease.fence().await?;
+    let revision = tree
+        .change(&path, expected, Some(&data))
+        .await?
+        .ok_or(Failure::Changed)?;
+    paths.insert(path, revision.clone());
+    ack(
+        lease,
+        seq,
+        item.tag,
+        Some(Published {
+            version: item.version,
+            external: revision,
+            digest: data.digest,
+        }),
+    )
+    .await
+}
+
+pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
+    let space = lease.space;
+    let Some(seq) = run_read(lease.st.meta.clone(), move |tx| head(tx, &space)).await? else {
+        return Ok(None);
+    };
+    let tree = Tree::open(lease).await?;
+    let mut files = tree.scan().await?;
+    let mut after = None::<Vec<u8>>;
+    loop {
+        let rows = run_read(lease.st.meta.clone(), move |tx| {
+            if head(tx, &space)? != Some(seq) {
+                return Err(Failure::Changed);
+            }
+            let prefix = [ITEM, &space].concat();
+            let mut end = vec![];
+            let mut range = KeyRange::prefix(&prefix, &mut end);
+            if let Some(key) = &after {
+                range = range.with_start(std::ops::Bound::Excluded(key));
+            }
+            Ok(tx.scan(Table::Host, range, PAGE, Dir::Asc)?)
+        })
+        .await?;
+        after = rows.last().map(|(k, _)| k.clone());
+        let done = rows.len() < PAGE;
+        for (_, value) in rows {
+            let item = decode_row(Table::Host, &value)?;
+            reconcile(lease, &tree, seq, item, &mut files).await?;
+        }
+        if done {
+            break;
+        }
+    }
+    if tree.scan().await? != files {
+        return Err(Failure::Changed);
+    }
+    Ok(Some(seq))
+}

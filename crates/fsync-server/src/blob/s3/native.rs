@@ -1,0 +1,412 @@
+//! Conditional operations on ordinary bucket keys. A disposable capability
+//! check is mandatory: some compatible providers silently ignore If-Match.
+use super::*;
+use crate::pools::native::tree::{self, Checked, Digest, Failure, Revision, Snapshot, Staged};
+use object_store::{
+    ObjectMeta,
+    aws::AmazonS3,
+    signer::{SignedUrlOptions, Signer},
+};
+use reqwest::{
+    Method, StatusCode,
+    header::{CONTENT_LENGTH, IF_MATCH, IF_NONE_MATCH},
+};
+use std::{
+    io::{Seek, Write},
+    time::Duration,
+};
+use tokio::sync::OnceCell;
+
+pub(super) struct Wire {
+    objects: Arc<AmazonS3>,
+    client: reqwest::Client,
+    qualified: OnceCell<()>,
+}
+
+impl Wire {
+    pub(super) async fn new(cfg: &S3Config, objects: Arc<AmazonS3>) -> Result<Self, BlobError> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(!cfg.allow_http)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(600));
+        if let Some(ca) = &cfg.ca_file {
+            let pem = tokio::fs::read(ca)
+                .await
+                .map_err(|_| BlobError::Config("cannot read S3 CA file"))?;
+            builder = builder.add_root_certificate(
+                reqwest::Certificate::from_pem(&pem)
+                    .map_err(|_| BlobError::Config("invalid S3 CA certificate"))?,
+            );
+        }
+        let client = builder
+            .build()
+            .map_err(|_| BlobError::Config("cannot initialize native S3"))?;
+        Ok(Self {
+            objects,
+            client,
+            qualified: OnceCell::new(),
+        })
+    }
+}
+
+impl Wire {
+    /// Use conditional single-object requests. The URL is built by the same
+    /// credential provider as the managed pool, stays local and is never logged.
+    async fn request(
+        &self,
+        key: &Path,
+        expected: Option<&str>,
+        data: Option<&Staged>,
+    ) -> Checked<()> {
+        let (header, value) = match expected {
+            Some(tag) if !tag.is_empty() && tag != "*" => (IF_MATCH, tag),
+            None if data.is_some() => (IF_NONE_MATCH, "*"),
+            _ => return Err(Failure::Unsupported),
+        };
+        let method = if data.is_some() {
+            Method::PUT
+        } else {
+            Method::DELETE
+        };
+        let options = SignedUrlOptions::new().with_signed_header(
+            header.clone(),
+            value.parse().map_err(|_| Failure::Unsupported)?,
+        );
+        let url = self
+            .objects
+            .signed_url_opts(method.clone(), key, Duration::from_secs(900), &options)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        let mut request = self.client.request(method, url).header(header, value);
+        if let Some(bytes) = data {
+            // Single-part PutObject is the portable conditional write. Do
+            // not silently drop the condition on multipart completion.
+            if bytes.size > 5 * 1024 * 1024 * 1024 {
+                return Err(Failure::Unsupported);
+            }
+            let file = tokio::fs::File::from_std(bytes.file.reopen()?);
+            request = request.header(CONTENT_LENGTH, bytes.size).body(file);
+        }
+        let response = request.send().await.map_err(|_| Failure::Unavailable)?;
+        match response.status() {
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(Failure::Changed),
+            code if code.is_success() => Ok(()),
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    async fn qualify(&self, prefix: &Path) -> Checked<()> {
+        self.qualified
+            .get_or_try_init(|| async {
+                let probe = crate::ids::random_bytes::<16>().map_err(|_| Failure::Unavailable)?;
+                let key = prefix.clone().join("checks").join(hex::encode(probe));
+                let original = Staged::from_reader(&mut b"one".as_slice())?;
+                let replacement = Staged::from_reader(&mut b"two".as_slice())?;
+                let attempt = async {
+                    self.request(&key, None, Some(&original)).await?;
+                    let tag = self
+                        .objects
+                        .head(&key)
+                        .await
+                        .map_err(|_| Failure::Unavailable)?
+                        .e_tag
+                        .ok_or(Failure::Unsupported)?;
+                    let wrong = Some("\"00000000000000000000000000000000\"");
+                    for (expected, body) in [
+                        (None, Some(&replacement)),
+                        (wrong, Some(&replacement)),
+                        (wrong, None),
+                    ] {
+                        if self.request(&key, expected, body).await != Err(Failure::Changed) {
+                            return Err(Failure::Unsupported);
+                        }
+                    }
+                    self.request(&key, Some(&tag), Some(&replacement)).await?;
+                    let new_tag = self
+                        .objects
+                        .head(&key)
+                        .await
+                        .map_err(|_| Failure::Unavailable)?
+                        .e_tag
+                        .ok_or(Failure::Unsupported)?;
+                    if new_tag == tag {
+                        return Err(Failure::Unsupported);
+                    }
+                    self.request(&key, Some(&new_tag), None).await?;
+                    if !matches!(self.objects.head(&key).await, Err(Error::NotFound { .. })) {
+                        return Err(Failure::Unsupported);
+                    }
+                    Ok(())
+                }
+                .await;
+                if attempt.is_err() {
+                    // Only the fresh private probe key, never an ordinary file.
+                    let _ = self.objects.delete(&key).await;
+                }
+                attempt
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Keys {
+    store: S3BlobStore,
+    wire: Arc<Wire>,
+    files: Path,
+    dirs: Path,
+    pub identity: String,
+}
+
+fn file(meta: ObjectMeta) -> Checked<Revision> {
+    let tag = meta
+        .e_tag
+        .filter(|t| t.starts_with('"') && t.ends_with('"'))
+        .ok_or(Failure::Unsupported)?;
+    Ok(Revision {
+        folder: false,
+        size: meta.size,
+        identity: tag.clone(),
+        tag,
+        version: None,
+    })
+}
+
+fn directory() -> Revision {
+    Revision {
+        folder: true,
+        identity: String::new(),
+        size: 0,
+        tag: String::new(),
+        version: None,
+    }
+}
+
+fn ordinary(root: &Path, path: &str) -> Checked<Path> {
+    tree::parts(path)?;
+    let raw = format!("{root}/{path}");
+    if raw.len() > 1024 {
+        return Err(Failure::Unsupported);
+    }
+    let key = Path::parse(&raw).map_err(|_| Failure::Unsupported)?;
+    if key.as_ref() != raw {
+        return Err(Failure::Unsupported);
+    }
+    Ok(key)
+}
+
+impl Keys {
+    pub async fn open(store: S3BlobStore, known: Option<&str>) -> Checked<Self> {
+        let wire = store.native.clone().ok_or(Failure::Unsupported)?;
+        store.check().await.map_err(|_| Failure::Identity)?;
+        wire.qualify(&store.prefix).await?;
+        let identity = blake3::hash(&store.identity).to_hex().to_string();
+        if known.is_some_and(|k| k != identity) {
+            return Err(Failure::Identity);
+        }
+        let files = store.prefix.clone().join("files");
+        let dirs = store.prefix.clone().join("directories");
+        let keys = Self {
+            store,
+            wire,
+            files,
+            dirs,
+            identity,
+        };
+        if known.is_none() && !keys.scan().await?.is_empty() {
+            return Err(Failure::Identity);
+        }
+        Ok(keys)
+    }
+
+    pub async fn scan(&self) -> Checked<Snapshot> {
+        self.store.check().await.map_err(|_| Failure::Identity)?;
+        let mut snapshot = Snapshot::new();
+        let _slot = self
+            .store
+            .permit()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        for (prefix, is_dir) in [(&self.files, false), (&self.dirs, true)] {
+            let mut objects = self.store.objects.list(Some(prefix));
+            let start = format!("{prefix}/");
+            while let Some(next) = objects.next().await {
+                let meta = next.map_err(|_| Failure::Incomplete)?;
+                let path = meta
+                    .location
+                    .as_ref()
+                    .strip_prefix(&start)
+                    .ok_or(Failure::Incomplete)?
+                    .to_string();
+                if ordinary(prefix, &path)? != meta.location {
+                    return Err(Failure::Incomplete);
+                }
+                let mut ancestor = path.as_str();
+                while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                    if !snapshot
+                        .entry(parent.to_owned())
+                        .or_insert_with(directory)
+                        .folder
+                    {
+                        return Err(Failure::Collision);
+                    }
+                    ancestor = parent;
+                }
+                let revision = if is_dir { directory() } else { file(meta)? };
+                if let Some(old) = snapshot.insert(path, revision)
+                    && (!old.folder || !is_dir)
+                {
+                    return Err(Failure::Collision);
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    // Some S3 implementations disagree on escaping spaces and plus signs
+    // in a ListObjects prefix. Never interpret an error as an empty list.
+    // For these keys list the fixed private prefix, then compare path parts.
+    async fn has_children(&self, root: &Path, key: &Path) -> Checked<bool> {
+        let ordinary = key
+            .as_ref()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b));
+        let mut rows = self
+            .store
+            .objects
+            .list(Some(if ordinary { key } else { root }));
+        while let Some(row) = rows.next().await {
+            let other = row.map_err(|_| Failure::Incomplete)?.location;
+            if other != *key && other.prefix_matches(key) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub async fn confirm_missing(&self, path: &str) -> Checked<()> {
+        self.store.check().await.map_err(|_| Failure::Identity)?;
+        let _slot = self
+            .store
+            .permit()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        for root in [&self.files, &self.dirs] {
+            let key = ordinary(root, path)?;
+            match self.store.objects.head(&key).await {
+                Err(Error::NotFound { .. }) => {}
+                Ok(_) => return Err(Failure::Changed),
+                Err(_) => return Err(Failure::Unavailable),
+            }
+            if self.has_children(root, &key).await? {
+                return Err(Failure::Collision);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn read(&self, path: &str, expected: &Revision) -> Checked<Staged> {
+        let key = ordinary(&self.files, path)?;
+        let _slot = self
+            .store
+            .permit()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        let opts = GetOptions::new().with_if_match(Some(expected.tag.clone()));
+        let result = self
+            .store
+            .objects
+            .get_opts(&key, opts)
+            .await
+            .map_err(|_| Failure::Changed)?;
+        if file(result.meta.clone())? != *expected {
+            return Err(Failure::Changed);
+        }
+        let mut stage = Staged::new()?;
+        let mut hash = blake3::Hasher::new();
+        let mut stream = result.into_stream();
+        while let Some(buf) = stream.next().await {
+            let buf = buf.map_err(|_| Failure::Unavailable)?;
+            hash.update(&buf);
+            stage.file.write_all(&buf)?;
+            stage.size += buf.len() as u64;
+        }
+        if stage.size != expected.size {
+            return Err(Failure::Changed);
+        }
+        stage.file.rewind()?;
+        stage.digest = *hash.finalize().as_bytes();
+        Ok(stage)
+    }
+
+    pub async fn mkdir(&self, path: &str) -> Checked<Revision> {
+        self.confirm_missing(path).await?;
+        let key = ordinary(&self.dirs, path)?;
+        let _slot = self
+            .store
+            .permit()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        self.wire.request(&key, None, Some(&Staged::new()?)).await?;
+        Ok(directory())
+    }
+
+    pub async fn change(
+        &self,
+        path: &str,
+        expected: Option<(&Revision, Digest)>,
+        next: Option<&Staged>,
+    ) -> Checked<Option<Revision>> {
+        self.store.check().await.map_err(|_| Failure::Identity)?;
+        let key = ordinary(&self.files, path)?;
+        if expected.is_some_and(|(e, _)| e.folder) {
+            if next.is_some() {
+                return Err(Failure::Changed);
+            }
+            let _slot = self
+                .store
+                .permit()
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let marker = ordinary(&self.dirs, path)?;
+            if self.has_children(&self.files, &key).await?
+                || self.has_children(&self.dirs, &marker).await?
+            {
+                return Err(Failure::Changed);
+            }
+            // Virtual S3 directories only need a private marker when empty.
+            match self.store.objects.head(&marker).await {
+                Ok(meta) => {
+                    self.wire
+                        .request(&marker, meta.e_tag.as_deref(), None)
+                        .await?
+                }
+                Err(Error::NotFound { .. }) => {}
+                Err(_) => return Err(Failure::Unavailable),
+            }
+            return Ok(None);
+        }
+        if expected.is_none() {
+            self.confirm_missing(path).await?;
+        }
+        let tag = expected.map(|(v, _)| v.tag.as_str());
+        let new = {
+            let _slot = self
+                .store
+                .permit()
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            self.wire.request(&key, tag, next).await?;
+            match (next, self.store.objects.head(&key).await) {
+                (None, Err(Error::NotFound { .. })) => return Ok(None),
+                (Some(_), Ok(meta)) => file(meta)?,
+                _ => return Err(Failure::Changed),
+            }
+        };
+        if Some(self.read(path, &new).await?.digest) != next.map(|n| n.digest) {
+            return Err(Failure::Changed);
+        }
+        Ok(Some(new))
+    }
+}

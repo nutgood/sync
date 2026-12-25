@@ -425,6 +425,7 @@ async fn bulk_deletion_requires_a_complete_receipt() {
         ..config()
     };
     let store = S3BlobStore {
+        native: None,
         objects: Arc::new(cfg.client().await.unwrap()),
         prefix: Path::from(cfg.prefix),
         slots: Arc::new(Semaphore::new(1)),

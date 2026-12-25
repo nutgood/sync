@@ -50,7 +50,7 @@ fn root_at(path: &PathBuf, expected: Mount) -> Result<File, BlobError> {
 }
 
 #[derive(Clone)]
-pub(super) struct Disk {
+pub(crate) struct Disk {
     root: PathBuf,
     mount: Mount,
     identity: (u64, u64),
@@ -59,7 +59,11 @@ pub(super) struct Disk {
 }
 
 impl Disk {
-    pub fn open(
+    #[cfg(test)]
+    pub(crate) fn disposable(path: PathBuf) -> Self {
+        Self::open(path, Mount::Local, [3; 32], true).unwrap()
+    }
+    pub(super) fn open(
         root: PathBuf,
         mount: Mount,
         id: [u8; 32],
@@ -84,6 +88,12 @@ impl Disk {
         }
         disk.open_checked()?;
         Ok(disk)
+    }
+
+    pub(crate) fn native_root(&self, space: &[u8; 16], create: bool) -> Result<File, BlobError> {
+        let root = self.open_checked()?;
+        let parent = directory(&root, "spaces", create)?;
+        Ok(directory(&parent, &hex::encode(space), create)?)
     }
 
     fn open_checked(&self) -> Result<File, BlobError> {
@@ -117,7 +127,7 @@ impl Disk {
         .map_err(|_| BlobError::Unavailable("filesystem pool worker"))?
     }
 
-    pub fn for_space(&self, space: &[u8; 16]) -> Arc<dyn BlobStore> {
+    pub(super) fn for_space(&self, space: &[u8; 16]) -> Arc<dyn BlobStore> {
         Arc::new(Scoped {
             disk: self.clone(),
             space: hex::encode(space),

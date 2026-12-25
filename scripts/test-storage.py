@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the managed space matrix with disposable storage. Requires Docker and boto3."""
+"""Run the space storage matrix with disposable storage. Requires Docker and boto3."""
 
 import contextlib
 import itertools
@@ -36,7 +36,8 @@ def run():
         for k, v in os.environ.items()
         if not k.startswith(("FSYNC_", "DRIVE_", "AWS_"))
     }
-    subprocess.run([executable, "storage::managed_disk_"], env=clean, check=True)
+    for case in ["storage::managed_disk_", "storage::native_"]:
+        subprocess.run([executable, case], env=clean, check=True)
     with contextlib.ExitStack() as cleanup:
         tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         _, container = containers(tmp, cleanup)
@@ -52,7 +53,9 @@ def run():
         )
         s3 = provision_s3(tmp, container)
         for metadata, backend in (("sqlite", "s3"), ("postgres", "disk"), ("postgres", "s3")):
-            for mode, pool in itertools.product(("e2ee", "plaintext"), ("default", "named")):
+            managed = itertools.product(("e2ee", "plaintext"), ("default", "named"))
+            for mode, pool in [*managed, ("plaintext", "native"), ("e2ee", "native")]:
+                layout = "native" if pool == "native" else "managed"
                 name = f"storage_{metadata}_{backend}_{mode}_{pool}"
                 env = dict(clean, FSYNC_TEST_PROFILE=mode, FSYNC_TEST_POOL=pool)
                 if metadata == "postgres":
@@ -64,9 +67,9 @@ def run():
                     env["FSYNC_TEST_S3_SQLITE"] = "true"
                 if backend == "s3":
                     env.update(s3, FSYNC_TEST_S3_PREFIX=name)
-                print(f"managed / {metadata} / {backend} / {mode} / {pool}", flush=True)
+                print(f"{layout} / {metadata} / {backend} / {mode} / {pool}", flush=True)
                 subprocess.run(
-                    [executable, "--ignored", "--exact", "storage::managed_external", "--nocapture"],
+                    [executable, "--ignored", "--exact", f"storage::{layout}_external", "--nocapture"],
                     env=env, check=True,
                 )
 

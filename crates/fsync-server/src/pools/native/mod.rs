@@ -1,6 +1,12 @@
 //! A space's immutable objects remain its recovery copy. This module
 //! publishes an independent tree and imports external edits through Sync.
+pub(crate) mod protected;
+mod receipts;
+mod reconcile;
 mod replica;
+mod work;
+pub(crate) use work::{run, wake};
+pub(crate) mod tree;
 
 use super::*;
 use crate::{
@@ -22,6 +28,12 @@ const STATE: &[u8] = b"native/status/1/";
 struct State {
     writer: Option<AccountId>,
     enabled: bool,
+    #[serde(default)]
+    due: Option<Ms>,
+    #[serde(default)]
+    lease: Option<[u8; 16]>,
+    #[serde(default)]
+    root: Option<String>,
     published: Option<u64>,
     checked_ms: Option<u64>,
     reason: Option<String>,
@@ -183,6 +195,7 @@ pub(crate) async fn activate(
 ) -> ApiResult<StorageStatus> {
     let ctx = st.clone();
     let who = principal.clone();
+    let scheduled = st.now_ms();
     run_write(st.meta.clone(), move |tx| {
         let now = ctx.now_ms();
         let auth = authorize_space(&ctx.chains, tx, &who, space, Need::Owner, now)?;
@@ -195,10 +208,11 @@ pub(crate) async fn activate(
         }
         if !state.enabled {
             state.enabled = true;
-            put(tx, STATE, &space, &state)?;
+            state.schedule(tx, &space, Some(scheduled))?;
         }
         Ok::<_, ApiError>(())
     })
     .await?;
+    st.kicks.kick(crate::Worker::NativeFiles);
     status(st, principal, space).await
 }

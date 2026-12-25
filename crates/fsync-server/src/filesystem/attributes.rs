@@ -105,6 +105,16 @@ pub(super) fn inherit(
     parent: &File,
     old: Option<&File>,
 ) -> Result<()> {
+    inherit_from(Some(mapping), file, parent, old)
+}
+
+pub(super) fn inherit_from(
+    mapping: Option<&Mapping>,
+    file: &File,
+    parent: &File,
+    old: Option<&File>,
+) -> Result<()> {
+    let preserve_owner = mapping.is_none_or(|m| m.preserve_owner);
     let folder = file.metadata()?.is_dir();
     for name in keys(file)? {
         set(file, &name, None)?;
@@ -116,11 +126,7 @@ pub(super) fn inherit(
                 "A privileged file cannot be replaced through Sync.",
             ));
         }
-        apply_owner(
-            file,
-            mapping.preserve_owner.then_some(md.uid()),
-            Some(md.gid()),
-        )?;
+        apply_owner(file, preserve_owner.then_some(md.uid()), Some(md.gid()))?;
         for name in keys(previous)? {
             let value = attr(previous, &name)?.ok_or(Fault::Conflict)?;
             set(file, &name, Some(&value))?;
@@ -138,7 +144,7 @@ pub(super) fn inherit(
         let after = file.metadata()?;
         if after.mode() & 0o777 != md.mode() & 0o777
             || after.gid() != md.gid()
-            || mapping.preserve_owner && after.uid() != md.uid()
+            || preserve_owner && after.uid() != md.uid()
             || attr(file, ACCESS)? != access
             || attr(file, NFS4)? != network
         {
@@ -154,7 +160,9 @@ pub(super) fn inherit(
         }
         let parent_md = parent.metadata()?;
         let setgid = parent_md.mode() & 0o2000 != 0;
-        let gid = mapping.gid.or_else(|| setgid.then_some(parent_md.gid()));
+        let gid = mapping
+            .and_then(|m| m.gid)
+            .or_else(|| setgid.then_some(parent_md.gid()));
         apply_owner(file, None, gid)?;
         let default = attr(parent, DEFAULT)?;
         set(file, ACCESS, default.as_deref())?;
@@ -162,10 +170,12 @@ pub(super) fn inherit(
             set(file, DEFAULT, default.as_deref())?;
         }
         let mode = if folder {
-            mapping.dir_mode.unwrap_or(0o700 | parent_md.mode() & 0o070)
+            mapping
+                .and_then(|m| m.dir_mode)
+                .unwrap_or(0o700 | parent_md.mode() & 0o070)
         } else {
             mapping
-                .file_mode
+                .and_then(|m| m.file_mode)
                 .unwrap_or(0o600 | parent_md.mode() & 0o060)
         };
         // POSIX default ACL entries are limited by the creation mode.

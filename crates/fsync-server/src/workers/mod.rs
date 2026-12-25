@@ -36,12 +36,13 @@ pub enum Worker {
     Gc,
     BlobDeletes,
     StorageMoves,
+    NativeFiles,
     NamespaceRefresh,
     Housekeeping,
 }
 
 impl Worker {
-    pub const ALL: [Worker; 13] = [
+    pub const ALL: [Worker; 14] = [
         Worker::Reservations,
         Worker::Resets,
         Worker::Purge,
@@ -53,6 +54,7 @@ impl Worker {
         Worker::Gc,
         Worker::BlobDeletes,
         Worker::StorageMoves,
+        Worker::NativeFiles,
         Worker::NamespaceRefresh,
         Worker::Housekeeping,
     ];
@@ -67,6 +69,7 @@ impl Worker {
             Worker::Reservations | Worker::Resets => Duration::from_secs(60),
             Worker::ManifestDrops => Duration::from_secs(10),
             Worker::BlobDeletes => Duration::from_secs(60),
+            Worker::NativeFiles => Duration::from_secs(5),
             Worker::StorageMoves => Duration::from_secs(15),
             Worker::Housekeeping => Duration::from_secs(300),
             _ => Duration::from_secs(3600),
@@ -86,6 +89,7 @@ impl Worker {
             Worker::Gc => "gc",
             Worker::BlobDeletes => "blob_deletes",
             Worker::StorageMoves => "storage_moves",
+            Worker::NativeFiles => "native_files",
             Worker::NamespaceRefresh => "namespace_refresh",
             Worker::Housekeeping => "housekeeping",
         }

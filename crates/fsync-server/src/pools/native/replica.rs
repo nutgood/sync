@@ -11,10 +11,20 @@ use fsync_client::{
     Host, HttpRequest, HttpResponse, LocalStore, MemoryStore, RealtimeConnection, Sync, SyncConfig,
     Transport, TransportError, store::table,
 };
-use fsync_client_native::NativeClock;
+struct LocalClock(AppState);
+
+impl fsync_client::Clock for LocalClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.0.now_ms().max(0) as u64
+    }
+    async fn sleep_ms(&self, ms: u64) {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
 use tower::ServiceExt;
 
 struct Local {
+    lease: Option<work::Lease>,
     origin: String,
     api: Router,
 }
@@ -27,6 +37,14 @@ impl Transport for Local {
     }
 
     async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if req.method.as_str() != "GET"
+            && let Some(lease) = &self.lease
+        {
+            lease
+                .fence()
+                .await
+                .map_err(|_| TransportError::Unsupported)?;
+        }
         let path = req
             .url
             .strip_prefix(&self.origin)
@@ -103,6 +121,7 @@ async fn open(
     space: Space,
     ns: &str,
     store: impl LocalStore + 'static,
+    lease: Option<work::Lease>,
 ) -> Result<Sync, fsync_client::Error> {
     let origin = st.cfg.public_url.trim_end_matches('/').to_owned();
     let mut cfg = SyncConfig::new(
@@ -113,10 +132,11 @@ async fn open(
     );
     cfg.allow_http = origin.starts_with("http://");
     let transport = Local {
+        lease,
         origin,
         api: crate::http::router(st.clone()),
     };
-    Sync::open(cfg, Host::new(transport, store, NativeClock)).await
+    Sync::open(cfg, Host::new(transport, store, LocalClock(st.clone()))).await
 }
 
 pub(super) async fn generate(
@@ -128,7 +148,7 @@ pub(super) async fn generate(
     tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {
             let store = MemoryStore::new();
-            let sync = open(&st, space, &ns, store.clone())
+            let sync = open(&st, space, &ns, store.clone(), None)
                 .await
                 .map_err(|_| ApiError::internal("cannot open native replica"))?;
             let request = sync
@@ -161,4 +181,60 @@ pub(super) async fn generate(
     })
     .await
     .map_err(|_| ApiError::internal("native preparation stopped"))?
+}
+
+pub(super) async fn resume(lease: &work::Lease) -> tree::Checked<fsync_client::Space> {
+    use fsync_client::{TableId, WriteBatch, store::meta_key};
+    use tree::Failure;
+    let id = lease.space;
+    let writer = lease.writer.ok_or(Failure::Identity)?;
+    let st = &lease.st;
+    let store = fsync_client_native::FileStore::open(
+        st.cfg
+            .data_dir
+            .join("native-replicas")
+            .join(hex::encode(id)),
+    )
+    .map_err(|_| Failure::Unavailable)?;
+    if store
+        .get(table::META, meta_key::IDENTITY)
+        .await
+        .map_err(|_| Failure::Unavailable)?
+        .is_none()
+    {
+        let identity = run_read(st.meta.clone(), move |tx| {
+            get::<Identity>(tx, IDENTITY, &id)
+        })
+        .await?
+        .filter(|i| i.writer == writer)
+        .ok_or(Failure::Identity)?;
+        let mut batch = WriteBatch::default();
+        for row in identity.rows {
+            batch.put(TableId(row.table), row.key, row.value);
+        }
+        store
+            .commit(batch)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+    }
+    let sync = open(st, id, &lease.ns, store, Some(lease.clone())).await?;
+    if sync
+        .prepare_machine(AccountId(lease.owner))
+        .await?
+        .account_id()
+        != writer
+    {
+        return Err(Failure::Identity);
+    }
+    sync.flush().await?;
+    let space = sync.space_by_id(SpaceId(id)).await?;
+    let info = space.verified_info()?;
+    if info.confidentiality != Some(Confidentiality::Plaintext)
+        || info.owner.0 != lease.owner
+        || info.role != fsync_client::Role::Writer
+        || info.fault.is_some()
+    {
+        return Err(Failure::Identity);
+    }
+    Ok(space)
 }

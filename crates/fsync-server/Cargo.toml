@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 # Exposes `fsync_server::testing` (server.md S-16). Off by default.
-testing = ["dep:tempfile"]
+testing = []
 # Native hosted servers only. The default server and portable clients need no libfdb_c.
 foundationdb = ["dep:foundationdb", "dep:pollster", "dep:rcgen", "dep:tokio-rustls"]
 
@@ -52,13 +52,13 @@ futures-util.workspace = true
 hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 tokio-tungstenite.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 jsonwebtoken.workspace = true
 p256.workspace = true
 sha2.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 r2d2 = "0.8.10"
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
@@ -71,7 +71,6 @@ object_store = { version = "=0.14.2", default-features = false, features = ["aws
 
 [dev-dependencies]
 serde_json.workspace = true
-tempfile.workspace = true
 fsync-server = { path = ".", features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

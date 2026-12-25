@@ -103,9 +103,16 @@ async fn catch_up_listed(
 ) -> Result<bool, Error> {
     cell.check_not_faulted()?;
     let mut st = cell.state.lock().await;
-    let r = catch_up_locked(inner, cell, &mut st, listed).await;
+    let mut inventory = None;
+    let r = catch_up_locked(inner, cell, &mut st, listed, &mut inventory).await;
     drop(st);
-    guard(inner, cell, r).await
+    let covered = guard(inner, cell, r).await?;
+    if let Some(seq) = inventory {
+        // Publication is independent of accepting a signed log batch.
+        // The server requests this again until a complete listing arrives.
+        let _ = crate::native::inventory(inner, cell, seq).await;
+    }
+    Ok(covered)
 }
 
 async fn space_summary(inner: &Inner, cell: &SpaceCell) -> Result<SpaceSummary, Error> {
@@ -126,6 +133,7 @@ async fn catch_up_locked(
     cell: &SpaceCell,
     st: &mut crate::inner::SpaceState,
     listed: Option<&SpaceSummary>,
+    inventory: &mut Option<u64>,
 ) -> Result<bool, Error> {
     let s = cell.id;
     // Step 1: position and rollback checks (C-8.1 step 3, C-9.4).
@@ -287,6 +295,9 @@ async fn catch_up_locked(
     crate::checkpoint::process(inner, cell, st).await?;
     // C-5.3 item 5: rewrap intents of this device's verified history breaks.
     crate::membership::run_duties_for(inner, cell, st).await?;
+    if summary.inventory_at == Some(summary.seq) && summary.seq == cell.rec.borrow().seq {
+        *inventory = summary.inventory_at;
+    }
     Ok(cell.rec.borrow().seq >= summary.seq)
 }
 

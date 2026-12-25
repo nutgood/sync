@@ -2,6 +2,7 @@
 //! chooses the live generation. Bucket listing is used only for first attach.
 mod config;
 mod delete;
+pub(crate) mod native;
 use super::{BlobError, BlobKey, BlobStore, BoxFut};
 use crate::{MetaStore, StorageOpenError, StoreError, Table, run_read, run_write, store::volume};
 use bytes::Bytes;
@@ -18,6 +19,7 @@ const MISMATCH: &str = "Metadata and the S3 prefix do not match. Restore the pai
 
 #[derive(Clone)]
 pub(crate) struct S3BlobStore {
+    native: Option<Arc<native::Wire>>,
     volume_key: Arc<[u8]>,
     marker: Path,
     objects: Arc<dyn ObjectStore>,
@@ -91,14 +93,11 @@ impl S3BlobStore {
         active: bool,
     ) -> Result<Self, StorageOpenError> {
         cfg.validate()?;
-        Self::attach_at(
-            cfg,
-            db,
-            Arc::new(cfg.client().await?),
-            volume_key.into(),
-            active,
-        )
-        .await
+        let objects = Arc::new(cfg.client().await?);
+        let mut store =
+            Self::attach_at(cfg, db, objects.clone(), volume_key.into(), active).await?;
+        store.native = Some(Arc::new(native::Wire::new(cfg, objects).await?));
+        Ok(store)
     }
 
     async fn attach_at(
@@ -187,6 +186,7 @@ impl S3BlobStore {
             identity
         };
         Ok(Self {
+            native: None,
             objects,
             prefix,
             db,

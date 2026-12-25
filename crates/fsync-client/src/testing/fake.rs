@@ -1701,6 +1701,7 @@ fn summary(id: &SpaceId, sp: &FakeSpace, me: &AccountId) -> SpaceSummary {
     let k = sp.keyring.len();
     let rec = sp.keyring.member_at(k, &MemberId::from(*me));
     SpaceSummary {
+        inventory_at: None,
         space_id: *id,
         namespace: sp.keyring.namespace().to_string(),
         owner: sp.keyring.owner(),

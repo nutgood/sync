@@ -77,3 +77,39 @@ pub struct Activate {
     /// Must match both the prepared registration and the space's keyring.
     pub writer: AccountId,
 }
+
+/// A current encrypted file. Both values are already part of the signed
+/// log envelope. Names, node IDs, hierarchy and keys remain with members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedFile {
+    /// Opaque space-scoped file tag.
+    pub tag: crate::ids::NodeTag,
+    /// Winner of the verified version DAG at this head.
+    pub version: crate::ids::VersionId,
+}
+
+/// A sorted page of the live file set at a verified encrypted head.
+/// The server checks these references against the existing version index.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    /// Log sequence.
+    pub seq: u64,
+    /// Head digest. An obsolete page cannot replace a newer listing.
+    pub head: crate::ids::Head,
+    /// Last tag on the preceding page. Absent on the first page.
+    pub after: Option<crate::ids::NodeTag>,
+    /// The final page makes the inventory eligible for publication.
+    pub complete: bool,
+    /// Entries in ascending tag order.
+    pub files: Vec<ProtectedFile>,
+}
+
+/// Maximum entries per transaction.
+pub const PAGE: usize = 256;
+
+/// Magic and format version of an encrypted native file. The header is
+/// followed by the space ID, node tag, version ID, manifest ID and a sequence
+/// of (chunk ID, u32 big-endian length, unmodified sealed container) records.
+pub const MAGIC: &[u8; 8] = b"FSYNCN1\0";

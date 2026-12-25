@@ -2354,7 +2354,7 @@ impl Node {
 
     /// Writes a new version (C-10.1).
     pub async fn write(&self, data: PutSource, opts: PutOptions) -> Result<VersionId, Error> {
-        self.write_checked(data, opts, None).await
+        self.write_checked(data, opts, None, None).await
     }
 
     /// Write an edit based on a version the user opened. A new winner during editing
@@ -2365,7 +2365,20 @@ impl Node {
         data: PutSource,
         opts: PutOptions,
     ) -> Result<VersionId, Error> {
-        self.write_checked(data, opts, Some(expected)).await
+        self.write_checked(data, opts, Some(expected), None).await
+    }
+
+    /// Save a revision derived from a particular retained version. If
+    /// another writer advanced the head, this creates a normal conflict
+    /// instead of adopting the intervening changes as parents of this edit.
+    pub async fn write_from_version(
+        &self,
+        base: VersionId,
+        data: PutSource,
+        opts: PutOptions,
+    ) -> Result<VersionId, Error> {
+        self.at(base).await?;
+        self.write_checked(data, opts, None, Some(base)).await
     }
 
     async fn write_checked(
@@ -2373,6 +2386,7 @@ impl Node {
         data: PutSource,
         opts: PutOptions,
         expected: Option<VersionId>,
+        base: Option<VersionId>,
     ) -> Result<VersionId, Error> {
         let n = self.id;
         let current = self.space.directory().await?.entry(n).await?;
@@ -2401,7 +2415,8 @@ impl Node {
                         return Err(stale_write());
                     }
                 }
-                st.write_version(inner, c, n, &name, data, opts).await
+                st.write_version_after(inner, c, (n, &name), data, opts, base)
+                    .await
             })
             .await
     }

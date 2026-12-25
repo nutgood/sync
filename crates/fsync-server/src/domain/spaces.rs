@@ -42,12 +42,17 @@ pub const MAX_WAIT_SECS: u64 = 30;
 pub const LEASE_MS: Ms = 5_000;
 
 /// `SpaceSummary` from an authorization (S-10.5.3).
-pub fn summary(a: &SpaceAuth) -> ApiResult<SpaceSummary> {
+fn summary(st: &AppState, tx: &mut dyn crate::ReadTx, a: &SpaceAuth) -> ApiResult<SpaceSummary> {
     let h = a
         .head
         .as_ref()
         .ok_or_else(|| ApiError::internal("space without head").space_id(a.space_id))?;
     Ok(SpaceSummary {
+        inventory_at: if st.pools.enabled() {
+            crate::pools::native::protected::requested(tx, a, h)?
+        } else {
+            None
+        },
         space_id: SpaceId(a.space_id),
         namespace: a.space.namespace.clone(),
         owner: AccountId(a.space.owner),
@@ -73,7 +78,7 @@ pub async fn get_space(
     let p = p.clone();
     run_read(state.meta.clone(), move |tx| {
         let a = authorize_space(&st.chains, tx, &p, space, Need::Read, st.now_ms())?;
-        summary(&a)
+        summary(&st, tx, &a)
     })
     .await
 }
@@ -147,7 +152,7 @@ pub(crate) async fn list_space_page(
                 let item = if partial && a.head.is_none() {
                     Err(SpaceId(sid))
                 } else {
-                    Ok(summary(&a)?)
+                    Ok(summary(&st, tx, &a)?)
                 };
                 out.push((hex::encode(sid), item));
                 if out.len() > page.limit {

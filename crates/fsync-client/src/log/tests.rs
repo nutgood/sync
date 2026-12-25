@@ -1062,6 +1062,7 @@ fn bootstrap_from_checkpoint_when_truncated() {
     let cell = inner.space_cell(&a.sp.space_id).unwrap();
     let view = cell.view().unwrap();
     let summary = fsync_proto::api::SpaceSummary {
+        inventory_at: None,
         space_id: a.sp.space_id,
         namespace: "org.example.app".into(),
         owner: a.acct.account_id,
@@ -1205,6 +1206,7 @@ fn key_limited_replica_starts_from_checkpoint() {
         let cell = inner.space_cell(&a.sp.space_id).unwrap();
         let view = cell.view().unwrap();
         let summary = fsync_proto::api::SpaceSummary {
+            inventory_at: None,
             space_id: a.sp.space_id,
             namespace: "org.example.app".into(),
             owner: a.acct.account_id,
