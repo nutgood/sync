@@ -79,6 +79,8 @@ async def run(args):
                 median = statistics.median(samples[4:])
                 print(f"POSTGRES added_ms={args.delay_ms} probe_ms={median:.3f}", flush=True)
             test = "subscribe_while_appending" if args.appending else "subscribe"
+            if args.listing:
+                test = "list_spaces"
             child = await asyncio.create_subprocess_exec(
                 args.test_bin, "--ignored", "--exact", f"reconnect::{test}_across_replicas",
                 "--nocapture", env={**os.environ, key: str(file)},
@@ -89,6 +91,8 @@ async def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test-bin", type=Path, required=True)
-    parser.add_argument("--appending", action="store_true", help="Check live writes during reconnect")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--appending", action="store_true", help="Check live writes during reconnect")
+    mode.add_argument("--listing", action="store_true", help="Time the initial inventory request")
     parser.add_argument("--delay-ms", type=int, choices=range(1, 21), default=1)
     raise SystemExit(asyncio.run(run(parser.parse_args())))

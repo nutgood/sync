@@ -24,6 +24,38 @@ fn conflicts(writer: &H, reader: &H) -> u64 {
         .sum()
 }
 
+/// Measure the authenticated inventory read that precedes a subscription.
+/// Seed at one replica and compare every ID returned through the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "reconnect inventory with disposable PostgreSQL or FoundationDB and S3"]
+async fn list_spaces_across_replicas() {
+    let (writer, reader) = H::cluster_pair().await;
+    let (owner, session) = person(&writer, "inventory@example.org").await;
+    let mut expected = Vec::new();
+    for _ in 0..1_000 {
+        expected.push(SpaceId(seed_space(&writer, &owner, NS).await).to_hex());
+    }
+    expected.sort_unstable();
+    for trial in 0..=5 {
+        let start = Instant::now();
+        let response = reader.sget(&session, "/v1/spaces?limit=1000").await;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let page = response.ok();
+        assert!(page.get("next").is_none());
+        let ids = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["space_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected);
+        println!(
+            "INVENTORY trial={trial} spaces={} list_ms={ms:.2}",
+            ids.len()
+        );
+    }
+}
+
 /// Exercise the handoff from backlog to pushes with active writes in the
 /// first and last pages, and on both sides of the usual page boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
