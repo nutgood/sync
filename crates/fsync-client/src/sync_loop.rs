@@ -1,6 +1,7 @@
 //! The background loop (client.md C-15): followed spaces, HTTP catch-up, realtime and
 //! long-poll modes, notifications and periodic work.
 
+mod resume;
 mod subscriptions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,9 +93,17 @@ pub(crate) async fn catch_up(inner: &Inner, cell: &SpaceCell) -> Result<(), Erro
 /// A successful partial pull is useful for browsing, but cannot rule out an
 /// accepted write. Only return true after verifying through the advertised tip.
 pub(crate) async fn catch_up_covered(inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
+    catch_up_listed(inner, cell, None).await
+}
+
+async fn catch_up_listed(
+    inner: &Inner,
+    cell: &SpaceCell,
+    listed: Option<&SpaceSummary>,
+) -> Result<bool, Error> {
     cell.check_not_faulted()?;
     let mut st = cell.state.lock().await;
-    let r = catch_up_locked(inner, cell, &mut st).await;
+    let r = catch_up_locked(inner, cell, &mut st, listed).await;
     drop(st);
     guard(inner, cell, r).await
 }
@@ -116,10 +125,30 @@ async fn catch_up_locked(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut crate::inner::SpaceState,
+    listed: Option<&SpaceSummary>,
 ) -> Result<bool, Error> {
     let s = cell.id;
     // Step 1: position and rollback checks (C-8.1 step 3, C-9.4).
-    let summary = space_summary(inner, cell).await?;
+    // On reconnect an unchanged, verified tip needs no second HTTP request.
+    // Compare under the lock. A local write or push can outpace a list page.
+    // An explicit coverage check always needs a new read from the space.
+    let current = listed.filter(|summary| {
+        let rec = cell.rec.borrow();
+        summary.space_id == s
+            && rec.api.is_none()
+            && summary.seq == rec.seq
+            && summary.head == rec.head
+            && i64::from(summary.keyring_n) == rec.keyring_n
+            && summary.keyring_hash == rec.keyring_hash
+    });
+    let direct;
+    let summary = match current {
+        Some(summary) => summary,
+        None => {
+            direct = space_summary(inner, cell).await?;
+            &direct
+        }
+    };
     let rec = cell.rec();
     crate::keyring::check_summary_keyring(&s, &rec, summary.keyring_n, &summary.keyring_hash)?;
     if summary.seq < rec.seq {
@@ -178,7 +207,7 @@ async fn catch_up_locked(
         && base.seq.saturating_add(1) < summary.oldest_seq
         && summary.oldest_seq <= rec.seq.saturating_add(1)
     {
-        crate::checkpoint::recover_base(inner, cell, st, base, &summary).await?;
+        crate::checkpoint::recover_base(inner, cell, st, base, summary).await?;
     }
     let rec = cell.rec();
     if rec.seq < summary.seq {
@@ -340,24 +369,32 @@ pub(crate) async fn refresh_spaces(inner: &Inner) -> Result<Vec<SpaceSummary>, E
 
 /// Read the space list after pending creates have been handled.
 pub(crate) async fn list_and_follow(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
+    list_for_sync(inner, false).await
+}
+
+async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>, Error> {
     let ns = match inner.config.policy.follow {
         crate::config::Follow::Namespace => Some(inner.config.namespace.clone()),
         crate::config::Follow::All => None,
     };
     let mut all = Vec::new();
+    let mut listed = BTreeSet::new();
     let mut after: Option<String> = None;
     loop {
         let page = inner
             .api
-            .spaces_page(ns.as_deref(), after.as_deref(), SPACE_PAGE_LIMIT)
+            .space_listing(ns.as_deref(), after.as_deref(), SPACE_PAGE_LIMIT, partial)
             .await?;
-        all.extend(page.items);
-        match page.next {
+        // A temporarily unavailable space is not a revocation. Preserve
+        // its existing record without inventing one for an unseen space.
+        listed.extend(page.unavailable);
+        all.extend(page.page.items);
+        match page.page.next {
             Some(n) => after = Some(n),
             None => break,
         }
     }
-    let listed: BTreeSet<SpaceId> = all.iter().map(|s| s.space_id).collect();
+    listed.extend(all.iter().map(|s| s.space_id));
     let mut b = WriteBatch::default();
     let mut added = Vec::new();
     let mut newly_followed = false;
@@ -620,7 +657,7 @@ pub(crate) async fn handle_notify(inner: &Inner, kind: &str, r: &str) -> Result<
             crate::invites::complete_pending(inner).await?;
         }
         "space_added" => {
-            refresh_spaces(inner).await?;
+            resume::list(inner).await?;
             if let Some(s) = SpaceId::from_hex(r)
                 && let Some(c) = inner.space_cell(&s)
             {
@@ -664,6 +701,7 @@ pub(crate) async fn handle_notify(inner: &Inner, kind: &str, r: &str) -> Result<
 // ------------------------------------------------------------------ run()
 
 enum Tick {
+    Failed(Error),
     Frame(Result<Option<Message>, Error>),
     Wake(Option<Wake>),
     Timer,
@@ -853,25 +891,27 @@ async fn realtime_body(
     expires_ms: &mut u64,
 ) -> Result<bool, Error> {
     // 2. Catch up over HTTP, then subscribe (at most 10,000 per connection).
-    refresh_spaces(inner).await?;
-    catch_up_all(inner).await?;
+    resume::run(inner, |pulls| {
+        realtime_session(inner, rt, wake_rx, backoff, expires_ms, pulls)
+    })
+    .await
+}
+
+async fn realtime_session(
+    inner: &Inner,
+    rt: &RtConn,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+    expires_ms: &mut u64,
+    mut pulls: resume::Pulls<'_>,
+) -> Result<bool, Error> {
     // C-13.4: notifications sent while disconnected are lost; the space-list refresh
     // completes accepted invitations.
     complete_invites(inner).await?;
-    let all = followed(inner);
-    let (subscribed, polled): (Vec<_>, Vec<_>) = {
-        let mut v = all.clone();
-        v.sort_by_key(|c| c.id);
-        let rest = v.split_off(v.len().min(SUBSCRIBE_PER_CONNECTION));
-        (v, rest)
-    };
+    let subscribed = pulls.follow(&BTreeSet::new(), SUBSCRIBE_PER_CONNECTION);
     let mut subscribed_ids: BTreeSet<SpaceId> = subscribed.iter().map(|c| c.id).collect();
     let mut pending_subs = subscriptions::Subscriptions::default();
     pending_subs.add(rt, &subscribed).await?;
-    let mut polls: FuturesUnordered<PollFuture<'_>> = FuturesUnordered::new();
-    for c in &polled {
-        polls.push(poll_one(inner, c.clone(), 0));
-    }
     let mut poll_backoff = Backoff::new();
     let mut redirected: BTreeSet<SpaceId> = BTreeSet::new();
     // C-15.2 step 4: the outbox flush runs as its own future next to the receive path, so
@@ -937,12 +977,7 @@ async fn realtime_body(
             deadline = deadline.min(t);
         }
         let sleep = inner.host.clock.sleep_ms(deadline.saturating_sub(now));
-        let poll_next = async {
-            if polls.is_empty() {
-                return futures::future::pending().await;
-            }
-            polls.next().await
-        };
+        let poll_next = pulls.next();
         let flush_next = async {
             match flush_fut.as_mut() {
                 Some(f) => f.await,
@@ -959,8 +994,7 @@ async fn realtime_body(
                 .await
                 {
                     Either::Left((Either::Left(_), _)) => Tick::Timer,
-                    Either::Left((Either::Right((Some((s, r)), _)), _)) => Tick::Poll(s, r),
-                    Either::Left((Either::Right((None, _)), _)) => Tick::Timer,
+                    Either::Left((Either::Right((event, _)), _)) => event,
                     Either::Right(((r, fb), _)) => Tick::Flushed(r, fb),
                 }
             }),
@@ -995,6 +1029,7 @@ async fn realtime_body(
         // would otherwise wait forever, since the flush is only polled here.
         let handle = async {
             match tick {
+                Tick::Failed(e) => return Err(e),
                 Tick::Frame(Err(Error::Protocol(_))) => return Ok(Some(false)), // reconnect
                 Tick::Frame(Err(e)) => return Err(e),
                 Tick::Frame(Ok(None)) => return Ok(Some(false)),
@@ -1055,14 +1090,10 @@ async fn realtime_body(
                         Frame::Notify(n) => {
                             let _ = handle_notify(inner, &n.kind, &n.r#ref).await;
                             if n.kind == "space_added" {
-                                let new: Vec<Rc<SpaceCell>> = followed(inner)
-                                    .into_iter()
-                                    .filter(|c| !subscribed_ids.contains(&c.id))
-                                    .take(
-                                        SUBSCRIBE_PER_CONNECTION
-                                            .saturating_sub(subscribed_ids.len()),
-                                    )
-                                    .collect();
+                                let new = pulls.follow(
+                                    &subscribed_ids,
+                                    SUBSCRIBE_PER_CONNECTION.saturating_sub(subscribed_ids.len()),
+                                );
                                 if !new.is_empty() {
                                     subscribed_ids.extend(new.iter().map(|c| c.id));
                                     pending_subs.add(rt, &new).await?;
@@ -1109,14 +1140,13 @@ async fn realtime_body(
                 Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(Some(true)),
                 Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
                     if w == Wake::Refresh {
-                        refresh_spaces(inner).await?;
+                        resume::list(inner).await?;
                     }
                     // C-15.1: subscribe the spaces followed since the connection started.
-                    let new: Vec<Rc<SpaceCell>> = followed(inner)
-                        .into_iter()
-                        .filter(|c| !subscribed_ids.contains(&c.id))
-                        .take(SUBSCRIBE_PER_CONNECTION.saturating_sub(subscribed_ids.len()))
-                        .collect();
+                    let new = pulls.follow(
+                        &subscribed_ids,
+                        SUBSCRIBE_PER_CONNECTION.saturating_sub(subscribed_ids.len()),
+                    );
                     if !new.is_empty() {
                         subscribed_ids.extend(new.iter().map(|c| c.id));
                         pending_subs.add(rt, &new).await?;
@@ -1132,7 +1162,7 @@ async fn realtime_body(
                         && let Some(d) =
                             after_poll(inner, &c, r, &mut poll_backoff, &mut redirected).await?
                     {
-                        polls.push(poll_one(inner, c, d));
+                        pulls.poll(c, d);
                     }
                 }
                 Tick::Timer => {
@@ -1163,7 +1193,7 @@ async fn realtime_body(
                     }
                     if now >= last_refresh + SPACE_LIST_REFRESH_MS {
                         last_refresh = now;
-                        refresh_spaces(inner).await?;
+                        resume::list(inner).await?;
                         complete_invites(inner).await?;
                     }
                     if now >= last_quota + QUOTA_RETRY_MS {
@@ -1211,29 +1241,6 @@ async fn realtime_body(
 
 /// A running outbox flush of the realtime loop, returning its backoff with the result.
 type FlushFuture<'a> = LocalBoxFuture<'a, (Result<Option<u64>, Error>, FlushRetries)>;
-
-/// A pending long poll: the space and the raw log response.
-type PollFuture<'a> = LocalBoxFuture<'a, (SpaceId, Result<Vec<u8>, Error>)>;
-
-/// One long poll of a space's log (C-15.4), started after `delay_ms` (a retry's backoff or
-/// `Retry-After`, slept inside the future so the loop keeps serving everything else).
-fn poll_one(
-    inner: &Inner,
-    c: Rc<SpaceCell>,
-    delay_ms: u64,
-) -> LocalBoxFuture<'_, (SpaceId, Result<Vec<u8>, Error>)> {
-    Box::pin(async move {
-        if delay_ms > 0 {
-            inner.host.clock.sleep_ms(delay_ms).await;
-        }
-        let seq = c.rec.borrow().seq;
-        let r = inner
-            .api
-            .log_get(&c.id, seq, LOG_PAGE_LIMIT, Some(LONG_POLL_WAIT_S), c.base())
-            .await;
-        (c.id, r)
-    })
-}
 
 /// Handles one long-poll result (C-15.4, C-17.4) in either mode; returns the delay before
 /// the space's next poll, or `None` to stop polling it (no longer followed, or faulted).
@@ -1357,22 +1364,28 @@ async fn long_poll(
     backoff: &mut Backoff,
     retry_live: bool,
 ) -> Result<Option<Connected>, Error> {
-    refresh_spaces(inner).await?;
-    catch_up_all(inner).await?;
+    resume::run(inner, |pulls| {
+        poll_session(inner, wake_rx, backoff, retry_live, pulls)
+    })
+    .await
+}
+
+async fn poll_session(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+    retry_live: bool,
+    mut pulls: resume::Pulls<'_>,
+) -> Result<Option<Connected>, Error> {
     complete_invites(inner).await?;
     inner.set_online(true);
     backoff.reset();
     let probe = reconnect(inner, retry_live);
     futures::pin_mut!(probe);
-    let mut polls: FuturesUnordered<PollFuture<'_>> = FuturesUnordered::new();
-    let mut polling: BTreeSet<SpaceId> = BTreeSet::new();
     // Spaces whose last poll was redirected (`wrong_region`): a second redirect in a row
     // waits for backoff instead of re-polling at once.
     let mut redirected: BTreeSet<SpaceId> = BTreeSet::new();
-    for c in followed(inner) {
-        polling.insert(c.id);
-        polls.push(poll_one(inner, c, 0));
-    }
+    pulls.follow(&BTreeSet::new(), 0);
     let mut retries = FlushRetries::new();
     let mut retry_at = flush_all(inner, &mut retries)
         .await?
@@ -1395,37 +1408,27 @@ async fn long_poll(
             .host
             .clock
             .sleep_ms(deadline.saturating_sub(now).max(1));
-        let poll_next = async {
-            if polls.is_empty() {
-                return futures::future::pending().await;
-            }
-            polls.next().await
-        };
+        let poll_next = pulls.next();
         let next = select(
             Box::pin(wake_rx.next()),
             Box::pin(select(Box::pin(sleep), Box::pin(poll_next))),
         );
         let tick = match select(&mut probe, next).await {
             Either::Left((connection, _)) => return connection.map(Some),
-            Either::Right((tick, _)) => tick,
-        };
-        let tick = match tick {
-            Either::Left((w, _)) => Tick::Wake(w),
-            Either::Right((Either::Left(_), _)) => Tick::Timer,
-            Either::Right((Either::Right((Some((s, r)), _)), _)) => Tick::Poll(s, r),
-            Either::Right((Either::Right((None, _)), _)) => Tick::Timer,
+            Either::Right((tick, _)) => match tick {
+                Either::Left((w, _)) => Tick::Wake(w),
+                Either::Right((Either::Left(_), _)) => Tick::Timer,
+                Either::Right((Either::Right((event, _)), _)) => event,
+            },
         };
         match tick {
+            Tick::Failed(e) => return Err(e),
             Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(None),
             Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
                 if w == Wake::Refresh {
-                    refresh_spaces(inner).await?;
+                    resume::list(inner).await?;
                 }
-                for c in followed(inner) {
-                    if polling.insert(c.id) {
-                        polls.push(poll_one(inner, c, 0));
-                    }
-                }
+                pulls.follow(&BTreeSet::new(), 0);
             }
             Tick::Wake(Some(Wake::Outbox(_))) => {
                 retry_at = flush_all(inner, &mut retries)
@@ -1434,30 +1437,20 @@ async fn long_poll(
             }
             Tick::Wake(Some(Wake::Live)) => {} // long-poll has no live path
             Tick::Poll(s, r) => {
-                let Some(c) = inner.space_cell(&s) else {
-                    polling.remove(&s);
-                    continue;
-                };
-                match after_poll(inner, &c, r, backoff, &mut redirected).await? {
-                    Some(d) => polls.push(poll_one(inner, c, d)),
-                    None => {
-                        polling.remove(&s);
-                    }
+                if let Some(c) = inner.space_cell(&s)
+                    && let Some(d) = after_poll(inner, &c, r, backoff, &mut redirected).await?
+                {
+                    pulls.poll(c, d);
                 }
             }
             Tick::Timer => {
                 let now = inner.now_ms();
                 if now >= last_refresh + SPACE_LIST_REFRESH_MS {
                     last_refresh = now;
-                    refresh_spaces(inner).await?;
-                    // Keyring changes are detected through GET /v1/spaces/{id} once per
-                    // refresh, and enrollments/invitations are polled (C-15.4).
-                    catch_up_all(inner).await?;
-                    for c in followed(inner) {
-                        if polling.insert(c.id) {
-                            polls.push(poll_one(inner, c, 0));
-                        }
-                    }
+                    // Pick up missed keyring changes without issuing a
+                    // second request for every unchanged space.
+                    pulls.refresh().await?;
+                    pulls.follow(&BTreeSet::new(), 0);
                 }
                 if now >= last_quota + QUOTA_RETRY_MS {
                     // C-16.4: `quota_exceeded` intents are retried every 15 min.
@@ -1525,6 +1518,156 @@ mod flush_tests {
     use super::*;
     use crate::objects::tests::setup;
     use pollster::block_on;
+
+    #[test]
+    fn a_local_commit_after_listing_rechecks_the_space_instead_of_reporting_rollback() {
+        let (srv, sync, space) = setup("newer@drive.invalid");
+        block_on(async {
+            let listed = resume::list(&sync.inner).await.unwrap();
+            let cell = sync.inner.space_cell(&space.id()).unwrap();
+            let direct = format!("/v1/spaces/{}", space.id().to_hex());
+            let calls = || {
+                srv.state
+                    .borrow()
+                    .log
+                    .iter()
+                    .filter(|(_, path)| path.ends_with(&direct))
+                    .count()
+            };
+            srv.state.borrow_mut().log.clear();
+            assert!(
+                catch_up_listed(&sync.inner, &cell, listed.first())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(calls(), 0);
+            space.mkdir("/later").await.unwrap();
+            space.flush().await.unwrap();
+            assert!(cell.rec.borrow().seq > listed[0].seq);
+            let before = calls();
+            assert!(
+                catch_up_listed(&sync.inner, &cell, listed.first())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(calls(), before + 1);
+            assert!(!cell.is_faulted());
+        });
+    }
+
+    #[test]
+    fn a_missing_head_does_not_block_other_spaces_in_either_transport() {
+        use crate::host::{HttpResponse, Method};
+        use fsync_proto::api::SpacePage;
+        use std::cell::Cell;
+        for live in [true, false] {
+            let (srv, sync, broken) = setup("resume@drive.invalid");
+            let good = block_on(sync.create_space("ready")).unwrap();
+            block_on(sync.flush()).unwrap();
+            let id = broken.id();
+            let fail = Rc::new(Cell::new(true));
+            let attempts = Rc::new(Cell::new(0));
+            let blocked = fail.clone();
+            let count = attempts.clone();
+            srv.set_intercept(move |req| {
+                if !blocked.get() || !req.url.ends_with(&format!("/v1/spaces/{}", id.to_hex())) {
+                    return None;
+                }
+                count.set(count.get() + 1);
+                let mut p = fsync_proto::Problem::new(
+                    if live {
+                        ErrorCode::Internal
+                    } else {
+                        ErrorCode::Unavailable
+                    },
+                    "try again",
+                );
+                p.retry_after = Some(2);
+                Some(HttpResponse {
+                    status: p.status,
+                    headers: vec![],
+                    body: serde_json::to_vec(&p).unwrap(),
+                })
+            });
+            let blocked = fail.clone();
+            srv.set_tamper(move |req, response| {
+                if blocked.get() && req.url.contains("partial=true") {
+                    let mut page: SpacePage = serde_json::from_slice(&response.body).unwrap();
+                    page.page.items.retain(|s| s.space_id != id);
+                    page.unavailable.push(id);
+                    response.body = serde_json::to_vec(&page).unwrap();
+                }
+            });
+            // Foreground callers still get a failure.
+            assert!(matches!(block_on(sync.flush()), Err(Error::Server { .. })));
+            attempts.set(0);
+            srv.state.borrow_mut().log.clear();
+            srv.enable_realtime();
+            block_on(async {
+                let (_tx, mut rx) = futures::channel::mpsc::unbounded();
+                let mut backoff = Backoff::new();
+                let mut task = Box::pin(async {
+                    if live {
+                        let Connected { rt, mut expires_ms } =
+                            connect(&sync.inner).await.unwrap().unwrap();
+                        realtime_body(&sync.inner, &rt, &mut rx, &mut backoff, &mut expires_ms)
+                            .await
+                            .unwrap();
+                    } else {
+                        long_poll(&sync.inner, &mut rx, &mut backoff, false)
+                            .await
+                            .unwrap();
+                    }
+                });
+                let receiving = |space: SpaceId| {
+                    let state = srv.state.borrow();
+                    if live {
+                        state
+                            .subscriptions
+                            .iter()
+                            .any(|(_, _, batch)| batch.iter().any(|s| s.space_id == space))
+                    } else {
+                        state.log.iter().any(|(method, path)| {
+                            *method == Method::Get
+                                && path.ends_with(&format!("/{}/log", space.to_hex()))
+                        })
+                    }
+                };
+                let start = srv.clock.now.get();
+                for _ in 0..120 {
+                    assert!(futures::poll!(&mut task).is_pending());
+                    if receiving(good.id()) && attempts.get() >= 2 {
+                        break;
+                    }
+                }
+                assert!(receiving(good.id()));
+                assert!(!receiving(id));
+                assert!(attempts.get() >= 2);
+                assert!(srv.clock.now.get() >= start + 2000);
+                assert!(sync.inner.space_cell(&id).unwrap().rec.borrow().followed);
+                let direct = format!("/v1/spaces/{}", good.id().to_hex());
+                assert!(
+                    !srv.state
+                        .borrow()
+                        .log
+                        .iter()
+                        .any(|(_, path)| path.ends_with(&direct))
+                );
+                fail.set(false);
+                for _ in 0..120 {
+                    assert!(futures::poll!(&mut task).is_pending());
+                    if receiving(id) {
+                        break;
+                    }
+                }
+                assert!(receiving(id));
+                if live {
+                    assert_eq!(srv.rt_connects(), 1);
+                    assert_eq!(srv.state.borrow().subscriptions.len(), 2);
+                }
+            });
+        }
+    }
 
     #[test]
     fn busy_subscription_backs_off_without_polling_each_space() {

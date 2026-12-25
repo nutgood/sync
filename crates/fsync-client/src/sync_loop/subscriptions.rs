@@ -98,6 +98,7 @@ impl Subscriptions {
         } else {
             None
         };
+        let named_split = named.is_some() && separate.is_some();
         if let Some(ids) = separate {
             self.waiting.insert(
                 (due, id, true),
@@ -107,7 +108,15 @@ impl Subscriptions {
                 },
             );
         }
-        self.waiting.insert((due, id, false), batch);
+        // Removing a specific bad space is progress. Consecutive named
+        // failures must not make unrelated spaces inherit a long backoff.
+        let next = if named_split {
+            batch.retry.backoff.reset();
+            now.saturating_add(hinted)
+        } else {
+            due
+        };
+        self.waiting.insert((next, id, false), batch);
         None
     }
 
@@ -214,6 +223,33 @@ mod tests {
             assert_eq!(state.subscriptions[2].2.len(), 1);
             assert_eq!(state.subscriptions[2].2[0].space_id, first.id());
         });
+    }
+
+    #[test]
+    fn named_failures_reset_the_remaining_batch_but_keep_the_retry_hint() {
+        let mut pending = Subscriptions::default();
+        let ids = (0..20u128)
+            .map(|n| SpaceId(n.to_be_bytes()))
+            .collect::<Vec<_>>();
+        let mut batch = Batch {
+            ids: ids.clone(),
+            retry: Retry::default(),
+        };
+        let mut now = 0;
+        for id in 1..=12 {
+            let mut problem = Problem::new(ErrorCode::Internal, "missing log");
+            problem.space_id = Some(batch.ids[0]);
+            let hint = if id == 6 { 60 } else { 0 };
+            problem.retry_after = Some(hint);
+            pending.sent.insert(id, batch);
+            assert!(pending.reject(id, &problem, now).is_none());
+            now += hint * 1000;
+            batch = pending.waiting.remove(&(now, id, false)).unwrap();
+            assert_eq!(batch.ids, ids[id as usize..]);
+            now += 100;
+        }
+        assert_eq!(pending.waiting.len(), 12);
+        assert!(pending.waiting.values().all(|b| b.ids.len() == 1));
     }
 
     #[test]

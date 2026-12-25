@@ -15,8 +15,8 @@ use fsync_proto::api::{
     EdgesResponse, Enrollment, EnrollmentCreateRequest, EnrollmentCreateResponse, HaveRequest,
     HaveResponse, IdTokenRequest, InstanceDocument, InviteAdmin, InvitePublic, InviteSendRequest,
     KeyringAppendResponse, Lease, MasterBlob, MasterBlobPut, Me, MyInvite, NamespaceInfo, Page,
-    ReadRequest, Reservation, ReservationRequest, ResetResponse, SpaceCreateResponse, SpaceSummary,
-    SpaceUsage, UploadResponse, Usage,
+    ReadRequest, Reservation, ReservationRequest, ResetResponse, SpaceCreateResponse, SpacePage,
+    SpaceSummary, SpaceUsage, UploadResponse, Usage,
 };
 use fsync_proto::ids::{AccountId, InviteId, ManifestId, SpaceId};
 use fsync_proto::json::b64_encode;
@@ -592,6 +592,19 @@ impl Api {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Page<SpaceSummary>, Error> {
+        Ok(self
+            .space_listing(namespace, after, limit, false)
+            .await?
+            .page)
+    }
+
+    pub(crate) async fn space_listing(
+        &self,
+        namespace: Option<&str>,
+        after: Option<&str>,
+        limit: u32,
+        partial: bool,
+    ) -> Result<SpacePage, Error> {
         let mut q = Vec::new();
         if let Some(n) = namespace {
             q.push(format!("namespace={n}"));
@@ -600,8 +613,16 @@ impl Api {
             q.push(format!("after={a}"));
         }
         q.push(format!("limit={limit}"));
-        self.json_resp(Req::new(Method::Get, format!("/v1/spaces?{}", q.join("&"))))
-            .await
+        if partial {
+            q.push("partial=true".to_owned());
+        }
+        let listing: SpacePage = self
+            .json_resp(Req::new(Method::Get, format!("/v1/spaces?{}", q.join("&"))))
+            .await?;
+        if !partial && !listing.unavailable.is_empty() {
+            return Err(Error::Protocol("incomplete space list".into()));
+        }
+        Ok(listing)
     }
 
     pub(crate) async fn space_get(

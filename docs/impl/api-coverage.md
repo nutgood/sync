@@ -67,7 +67,7 @@ Server links point to the Rust handlers. The last column names one
 | `GET /v1/me/usage` | `usage` | [`namespaces::me_usage`][namespaces] | [`namespaces_and_usage_dedup`][spaces] |
 | `GET /v1/spaces/{space_id}/usage` | `space_usage` | [`namespaces::space_usage`][namespaces] | [`invite_without_history_new_account`][sharing] |
 | `POST /v1/spaces` | `space_create` | [`spaces::create`][spacessrv] | [`create_and_find_space`][spaces] |
-| `GET /v1/spaces` | `spaces_page` | [`spaces::list`][spacessrv] | [`create_and_find_space`][spaces] |
+| `GET /v1/spaces` | `spaces_page`, `space_listing` | [`spaces::list`][spacessrv] | [`create_and_find_space`][spaces], [`partial_listing_preserves_cursors_and_requires_authorization`][http-spaces] |
 | `GET /v1/spaces/{space_id}` | `space_get` | [`spaces::get_one`][spacessrv] | [`create_and_find_space`][spaces] |
 | `GET /v1/spaces/{space_id}/keyring` | `keyring_get` | [`keyring::read`][keyring] | [`create_and_find_space`][spaces] |
 | `POST /v1/keyring` | `keyring_append` | [`keyring::append`][keyring] | [`promotion_with_lease`][membership] |
@@ -157,6 +157,7 @@ demonstrate the signed log, a reducer and immutable blobs.
 [enrollments]: ../../crates/fsync-server/src/http/enrollments.rs
 [namespaces]: ../../crates/fsync-server/src/http/namespaces.rs
 [spacessrv]: ../../crates/fsync-server/src/http/spaces.rs
+[http-spaces]: ../../crates/fsync-server/tests/http_spaces.rs
 [keyring]: ../../crates/fsync-server/src/http/keyring.rs
 [log]: ../../crates/fsync-server/src/http/log.rs
 [invites]: ../../crates/fsync-server/src/http/invites.rs

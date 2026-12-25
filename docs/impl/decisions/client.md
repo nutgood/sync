@@ -2419,6 +2419,19 @@ Refreshed at start, every `SPACE_LIST_REFRESH`, and on `NOTIFY space_added`. A s
 longer listed (removed member, deleted space) stops being followed; its local data stays
 readable until the host deletes it.
 
+Background refresh requests `partial=true` (server.md S-10.5.2). Retain a
+known space named in `unavailable` and fetch its summary separately. An ID
+alone never creates a local record or grants access. Continue to the
+next page even when the current page has no readable summaries. An
+explicit flush and membership operations still require a complete list.
+
+During reconnect and long-poll refresh, defer a space whose catch-up
+reports `internal` or `unavailable`. Continue subscribing, polling and
+sending edits for the remaining spaces. Retry each deferred space with
+its own backoff and respect `retry_after`. At most eight retries can run
+in parallel. When a space recovers, subscribe or poll it in the same
+session. Account-wide and transport failures still reach the outer loop.
+
 ### C-15.2 Realtime mode
 
 1. Ensure a session; connect (C-7.4).
@@ -2432,7 +2445,8 @@ readable until the host deletes it.
    SUBSCRIBE affects only its own spaces. On `unavailable`, `rate_limited` or `internal`,
    retry that message from the latest verified positions on the same connection. Keep a
    separate C-17.2 backoff per message and wait at least `retry_after` seconds when present.
-   Retry a named space separately. After two consecutive `internal` errors without
+   Retry a named space separately. Reset the remaining batch's backoff on
+   that split, preserving the server's delay. After two consecutive `internal` errors without
    a matching space ID, divide the request in half to isolate a broken space. Both halves
    inherit the delay. Space retries on a connection are at least 100 ms apart. Other
    subscriptions and the outbox continue. For other rejections, catch the spaces up
@@ -2460,7 +2474,11 @@ readable until the host deletes it.
 
 ### C-15.3 Catch-up of one space over HTTP
 
-1. `GET /v1/spaces/{id}` → `SpaceSummary`; rollback checks (C-8.1 step 3, C-9.4).
+1. Read a `SpaceSummary` and run rollback checks (C-8.1 step 3, C-9.4).
+   Background catch-up can reuse a freshly listed summary only if the
+   space ID, verified sequence, head, keyring index and hash still match
+   under the space lock and there is no regional override. Otherwise use
+   `GET /v1/spaces/{id}`. Explicit write reconciliation always reads directly.
 2. If `keyring_n > pinned`: fetch keyring (C-8.1).
 3. If `summary.oldest_seq > space.seq + 1` (and `space.seq < summary.seq`): bootstrap
    (C-9.7). Otherwise `GET .../log?after=<space.seq>&limit=1000` repeatedly until
@@ -2472,7 +2490,7 @@ readable until the host deletes it.
 When `use_realtime = false` or `connect_realtime` returns `Unsupported`: per followed space a
 loop `GET .../log?after=<space.seq>&limit=1000&wait=25` (timeout 40 s); keyring changes are
 detected through batches whose `keyring_len` exceeds the pinned keyring (C-9.2 step 2) and
-through `GET /v1/spaces/{id}` once per space-list refresh. Notifications are not available;
+through the summary check in C-15.3 at each space-list refresh. Notifications are not available;
 enrollments and invitations are polled on the space-list refresh.
 
 ### C-15.5 Notifications
