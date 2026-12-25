@@ -328,7 +328,9 @@ pub(crate) async fn fence_file_deletion(
         let mut retained = Vec::with_capacity(ids.len());
         let mut intents = Vec::new();
         for id in &ids {
-            let keep = tables::blob::T.exists(tx, &tables::blob::key(id))?;
+            let keep = tables::blob::T
+                .get(tx, &tables::blob::key(id))?
+                .is_some_and(|row| row.object.is_none());
             retained.push(keep);
             if !keep {
                 intents.push(*id);

@@ -76,7 +76,7 @@ async fn prepare(
         prefetch_intents(tx, &plan)?;
         for item in &mut plan {
             if let Some(intent) = item.intent {
-                if existing(tx, &item.id)? {
+                if existing(tx, &item.id, &sc)? {
                     item.intent = None;
                 } else {
                     intent.save(tx)?;
@@ -107,7 +107,7 @@ impl Plan {
         // First occurrence must be visible in this transaction. A previous
         // generation could have disappeared since prepare; never invent a
         // blob row with no backing object.
-        if !existing(tx, &self.id)? {
+        if !existing(tx, &self.id, ctx)? {
             return Err(ApiError::unavailable());
         }
         stage_stored(tx, ctx, &self.id, self.size, now, None)?;

@@ -76,7 +76,7 @@ impl Intent {
         {
             return Err(ApiError::unavailable());
         }
-        if !existing(tx, id)? {
+        if !existing(tx, id, ctx)? {
             object_reap::T.delete(tx, &key)?;
         }
         // A losing PUT leaves its intent queued. The object's fresh random
@@ -86,9 +86,11 @@ impl Intent {
     }
 }
 
-fn existing(tx: &mut dyn WriteTx, id: &[u8; 32]) -> ApiResult<bool> {
+fn existing(tx: &mut dyn WriteTx, id: &[u8; 32], ctx: &StageCtx) -> ApiResult<bool> {
     match tables::blob::T.get(tx, &tables::blob::key(id))? {
-        Some(row) if row.object.is_none() => {
+        // While a legacy disk space moves, existing chunks may still be
+        // content-addressed files. Duplicates keep that original mapping.
+        Some(row) if row.object.is_none() && ctx.placement.is_none() => {
             Err(ApiError::internal("missing shared object mapping"))
         }
         row => Ok(row.is_some()),

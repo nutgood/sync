@@ -35,12 +35,13 @@ pub enum Worker {
     StagedChunks,
     Gc,
     BlobDeletes,
+    StorageMoves,
     NamespaceRefresh,
     Housekeeping,
 }
 
 impl Worker {
-    pub const ALL: [Worker; 12] = [
+    pub const ALL: [Worker; 13] = [
         Worker::Reservations,
         Worker::Resets,
         Worker::Purge,
@@ -51,6 +52,7 @@ impl Worker {
         Worker::StagedChunks,
         Worker::Gc,
         Worker::BlobDeletes,
+        Worker::StorageMoves,
         Worker::NamespaceRefresh,
         Worker::Housekeeping,
     ];
@@ -65,6 +67,7 @@ impl Worker {
             Worker::Reservations | Worker::Resets => Duration::from_secs(60),
             Worker::ManifestDrops => Duration::from_secs(10),
             Worker::BlobDeletes => Duration::from_secs(60),
+            Worker::StorageMoves => Duration::from_secs(15),
             Worker::Housekeeping => Duration::from_secs(300),
             _ => Duration::from_secs(3600),
         }
@@ -82,6 +85,7 @@ impl Worker {
             Worker::StagedChunks => "staged_chunks",
             Worker::Gc => "gc",
             Worker::BlobDeletes => "blob_deletes",
+            Worker::StorageMoves => "storage_moves",
             Worker::NamespaceRefresh => "namespace_refresh",
             Worker::Housekeeping => "housekeeping",
         }
@@ -106,7 +110,7 @@ impl WorkReport {
 }
 
 /// One wake-up handle per worker.
-pub struct Kicks([Notify; 12]);
+pub struct Kicks([Notify; Worker::ALL.len()]);
 
 impl Default for Kicks {
     fn default() -> Self {

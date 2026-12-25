@@ -2,6 +2,10 @@
 //! profile. Existing spaces never consult defaults. Each object generation and
 //! cleanup intent carries its own immutable destination, even during a move.
 mod config;
+mod control;
+pub(crate) mod moves;
+pub use control::{Change, ControlError, OperatorPage, OperatorSpace};
+pub use moves::{Progress, Stage};
 #[cfg(target_os = "linux")]
 mod disk;
 #[cfg(all(test, target_os = "linux"))]

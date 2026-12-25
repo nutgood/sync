@@ -1,0 +1,275 @@
+//! Operator actions run in the same write transaction as the admin audit
+//! event. A move updates placement only. Names, signed logs, grants, quotas
+//! and the verified confidentiality profile are never rewritten here.
+use super::*;
+use crate::{
+    Ms,
+    store::tables::{self as t, AccountKind, AccountStatus},
+};
+use moves::{Job, Stage};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("The account or space no longer exists.")]
+    Missing,
+    #[error("Storage settings changed. Refresh and review them again.")]
+    Stale,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+type Result<T> = std::result::Result<T, ControlError>;
+
+#[derive(Serialize)]
+pub struct OperatorSpace {
+    pub id: String,
+    pub namespace: String,
+    pub parent: Option<String>,
+    pub confidentiality: Confidentiality,
+    pub created_ms: Ms,
+    pub home: bool,
+    pub assignment: Option<Assignment>,
+    pub operation: Option<moves::Progress>,
+}
+
+#[derive(Serialize)]
+pub struct OperatorPage {
+    pub pools: Vec<PoolInfo>,
+    pub policy: SpacePolicy,
+    pub inherited: Defaults,
+    pub overrides: Defaults,
+    pub spaces: Vec<OperatorSpace>,
+    pub next: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Change {
+    Review { destination: Option<Assignment> },
+    Start,
+    Pause,
+    Resume,
+    Dismiss,
+}
+
+fn check_account(tx: &mut dyn ReadTx, owner: &Account) -> Result<()> {
+    let row = t::account::T
+        .get(tx, &t::account::key(owner))?
+        .filter(|row| row.status != AccountStatus::Reset)
+        .ok_or(ControlError::Missing)?;
+    if row.kind != AccountKind::Person {
+        return Err(ControlError::Invalid(
+            "Choose the person who owns the space.",
+        ));
+    }
+    Ok(())
+}
+
+impl Pools {
+    fn inherited(&self, policy: SpacePolicy, owner: &Account) -> Defaults {
+        let mut inherited = self.defaults.clone();
+        if let Some(user) = self.configured.get(owner) {
+            inherited.overlay(user);
+        }
+        inherited.home.get_or_insert(policy.home);
+        inherited
+    }
+
+    pub fn account(
+        &self,
+        tx: &mut dyn ReadTx,
+        policy: SpacePolicy,
+        owner: Account,
+        after: Option<Space>,
+    ) -> Result<OperatorPage> {
+        check_account(tx, &owner)?;
+        const PAGE: usize = 48;
+        let mut end = Vec::new();
+        let prefix = t::space_by_owner::prefix1(&owner);
+        let mut range = KeyRange::prefix(&prefix, &mut end);
+        let start = after.map(|id| t::space_by_owner::key(&owner, &id));
+        if let Some(start) = &start {
+            range = range.with_start(std::ops::Bound::Excluded(start));
+        }
+        let keys = t::space_by_owner::T.scan_keys(tx, range, PAGE + 1, Dir::Asc)?;
+        let more = keys.len() > PAGE;
+        let ids = keys
+            .iter()
+            .take(PAGE)
+            .map(|k| t::space_by_owner::decode_key(k).map(|k| k.space_id))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        tx.prefetch(&mut ids.iter().flat_map(|id| {
+            [
+                (Table::Space, t::space::key(id)),
+                (Table::Host, [BINDING, id].concat()),
+                (Table::Host, [moves::JOB, id].concat()),
+            ]
+        }))?;
+        let mut spaces = Vec::with_capacity(ids.len());
+        let next = if more {
+            ids.last().map(hex::encode)
+        } else {
+            None
+        };
+        let mut homes = BTreeMap::new();
+        for space in ids {
+            if let Some(row) = t::space::T.get(tx, &t::space::key(&space))?
+                && row.owner == owner
+                && row.status == "active"
+            {
+                if !homes.contains_key(&row.namespace) {
+                    let key = crate::domain::home::key(&owner, &row.namespace);
+                    homes.insert(row.namespace.clone(), tx.get(Table::Host, &key)?);
+                }
+                spaces.push(OperatorSpace {
+                    home: homes[&row.namespace].as_deref() == Some(space.as_slice()),
+                    id: hex::encode(space),
+                    namespace: row.namespace,
+                    parent: row.parent.map(hex::encode),
+                    created_ms: row.created_ms,
+                    confidentiality: row.confidentiality,
+                    assignment: get(tx, BINDING, &space)?,
+                    operation: get::<Job>(tx, moves::JOB, &space)?.map(|job| job.progress),
+                });
+            }
+        }
+        Ok(OperatorPage {
+            pools: self.list().cloned().collect(),
+            policy,
+            inherited: self.inherited(policy, &owner),
+            overrides: get(tx, USER, &owner)?.unwrap_or_default(),
+            spaces,
+            next,
+        })
+    }
+
+    pub fn set_defaults(
+        &self,
+        tx: &mut dyn WriteTx,
+        policy: SpacePolicy,
+        owner: Account,
+        previous: &Defaults,
+        next: &Defaults,
+    ) -> Result<()> {
+        check_account(tx, &owner)?;
+        if !self.enabled() {
+            return Err(ControlError::Invalid(
+                "Configure storage pools before assigning them.",
+            ));
+        }
+        self.validate(policy, next).map_err(|_| {
+            ControlError::Invalid("Choose an allowed home profile and a configured pool.")
+        })?;
+        if get::<Defaults>(tx, USER, &owner)?.unwrap_or_default() != *previous {
+            return Err(ControlError::Stale);
+        }
+        if *next == Defaults::default() {
+            tx.delete(Table::Host, &[USER, &owner].concat())?;
+        } else {
+            put(tx, USER, &owner, next)?;
+        }
+        Ok(())
+    }
+
+    /// Return an audit description without paths, filenames or credentials.
+    pub fn change(
+        &self,
+        tx: &mut dyn WriteTx,
+        owner: Account,
+        space: Space,
+        revision: Option<&str>,
+        cmd: &Change,
+        now: Ms,
+    ) -> Result<String> {
+        check_account(tx, &owner)?;
+        t::space::T
+            .get(tx, &t::space::key(&space))?
+            .filter(|s| s.owner == owner && s.status == "active")
+            .ok_or(ControlError::Missing)?;
+        let existing = get::<Job>(tx, moves::JOB, &space)?;
+        if existing.as_ref().map(|job| job.progress.revision.as_str()) != revision {
+            return Err(ControlError::Stale);
+        }
+        let current = get::<Assignment>(tx, BINDING, &space)?;
+        let stamp = hex::encode(
+            crate::ids::random_bytes::<16>().map_err(|_| invalid("operation ID unavailable"))?,
+        );
+        let id = hex::encode(space);
+        let mut job = match cmd {
+            Change::Review { destination } => {
+                if existing
+                    .as_ref()
+                    .is_some_and(|j| !matches!(j.progress.stage, Stage::Ready | Stage::Complete))
+                {
+                    return Err(ControlError::Stale);
+                }
+                if let Some(dest) = destination {
+                    if !self.names.contains_key(&dest.pool) {
+                        return Err(ControlError::Invalid("Select a configured pool."));
+                    }
+                    if current.as_ref() == Some(dest) {
+                        return Err(ControlError::Invalid("Select a different destination."));
+                    }
+                }
+                Job::new(owner, current.clone(), destination.clone(), now)
+            }
+            _ => existing.ok_or(ControlError::Stale)?,
+        };
+        let status = job.progress.stage;
+        let description = match cmd {
+            Change::Review { destination } => {
+                if destination.is_some() {
+                    "Review move"
+                } else {
+                    "Measure usage"
+                }
+            }
+            Change::Start if status == Stage::Ready && current == job.progress.source => {
+                let dest = job
+                    .progress
+                    .destination
+                    .as_ref()
+                    .ok_or(ControlError::Stale)?;
+                if !self.names.contains_key(&dest.pool) {
+                    return Err(ControlError::Stale);
+                }
+                // New allocations go straight to the new pool. A previously
+                // authorized upload must recheck this binding before commit.
+                put(tx, BINDING, &space, dest)?;
+                job.begin();
+                "Start move"
+            }
+            Change::Pause if status == Stage::Copying => {
+                job.progress.stage = Stage::Paused;
+                "Pause move"
+            }
+            Change::Resume
+                if matches!(status, Stage::Paused | Stage::Failed)
+                    && current == job.progress.destination =>
+            {
+                job.progress.stage = Stage::Copying;
+                job.progress.problem = None;
+                "Resume move"
+            }
+            Change::Dismiss
+                if matches!(status, Stage::Reviewing | Stage::Ready | Stage::Complete) =>
+            {
+                job.remove(tx, space)?;
+                return Ok(format!("Dismiss storage report · {id}"));
+            }
+            _ => return Err(ControlError::Stale),
+        };
+        job.progress.revision = stamp;
+        job.progress.updated_ms = now;
+        let destination = job
+            .progress
+            .destination
+            .as_ref()
+            .map_or("usage only", |dest| dest.pool.as_str());
+        let description = format!("{description} · {id} · {destination}");
+        job.save(tx, space, job.runnable().then_some(now))?;
+        Ok(description)
+    }
+}

@@ -15,7 +15,7 @@ use crate::store::{
 use fsync_proto::api::{HomeRoot, HomeSettings};
 use fsync_proto::ids::SpaceId;
 
-fn key(owner: &[u8; 32], namespace: &str) -> Vec<u8> {
+pub(crate) fn key(owner: &[u8; 32], namespace: &str) -> Vec<u8> {
     [b"space/home/1/".as_slice(), owner, namespace.as_bytes()].concat()
 }
 

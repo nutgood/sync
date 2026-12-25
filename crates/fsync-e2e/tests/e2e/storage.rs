@@ -198,6 +198,72 @@ async fn inspect_checkpoint(
     assert!(found > 0);
 }
 
+async fn relocate(st: &AppState, space: SpaceId, destination: &str) {
+    use fsync_server::{
+        Worker, Workers,
+        pools::{Assignment, Change, ControlError, Layout, Stage},
+        run_write,
+    };
+    let owner = run_read(st.meta.clone(), move |tx| {
+        Ok::<_, StoreError>(
+            tables::space::T
+                .get(tx, &tables::space::key(&space.0))?
+                .unwrap()
+                .owner,
+        )
+    })
+    .await
+    .unwrap();
+    let page = || {
+        let st = st.clone();
+        run_read(st.meta.clone(), move |tx| {
+            let page = st.pools.account(tx, st.cfg.spaces, owner, None)?;
+            Ok::<_, ControlError>(
+                page.spaces
+                    .into_iter()
+                    .find(|r| r.id == space.to_hex())
+                    .unwrap(),
+            )
+        })
+    };
+    let send = |cmd: Change, revision: Option<String>| {
+        let st = st.clone();
+        run_write(st.meta.clone(), move |tx| {
+            st.pools
+                .change(tx, owner, space.0, revision.as_deref(), &cmd, st.now_ms())
+        })
+    };
+    let dest = Assignment {
+        pool: destination.into(),
+        layout: Layout::Managed,
+    };
+    let current = page().await.unwrap();
+    send(
+        Change::Review {
+            destination: Some(dest.clone()),
+        },
+        current.operation.map(|o| o.revision),
+    )
+    .await
+    .unwrap();
+    let workers = Workers::new(st.clone());
+    workers.run(Worker::StorageMoves).await.unwrap();
+    let preview = page().await.unwrap();
+    assert_eq!(preview.assignment, current.assignment);
+    let review = preview.operation.unwrap();
+    assert_eq!(review.stage, Stage::Ready);
+    assert_eq!(review.planned_bytes, review.reviewed_bytes);
+    assert!(review.planned_bytes > 4_000_000);
+    send(Change::Start, Some(review.revision)).await.unwrap();
+    workers.run(Worker::StorageMoves).await.unwrap();
+    let after = page().await.unwrap();
+    assert_eq!(after.assignment, Some(dest));
+    assert_eq!(after.confidentiality, current.confidentiality);
+    let done = after.operation.unwrap();
+    assert_eq!(done.stage, Stage::Complete, "{:?}", done.problem);
+    assert_eq!(done.copied_bytes, review.planned_bytes);
+}
+
 async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
     let policy = &mut opts.config.get_or_insert_with(Default::default).spaces;
     policy.allow_plaintext = true;
@@ -313,9 +379,20 @@ async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
     desktop.flush().await;
     let cp = a.checkpoint_now().await.unwrap();
     peer.flush().await;
-    inspect_checkpoint(env.server.server().state(), mode, s, cp).await;
+    inspect_checkpoint(env.server.server().state(), mode, s, cp.clone()).await;
     let replica = b.doc("/Reports/Targets").await.unwrap();
     assert_eq!(replica.read().await.unwrap().text(), DRAFT);
+    let st = env.server.server().state();
+    if st.cfg.storage_file.is_some() {
+        for target in ["archive", "library"] {
+            relocate(st, s, target).await;
+            inspect_checkpoint(st, mode, s, cp.clone()).await;
+            for (head, bytes) in heads.iter().zip([&offline, &web]) {
+                inspect(st, mode, s, head.seq.unwrap(), head.id, bytes).await;
+            }
+            assert_eq!(peer.sync.home(HOME, mode).await.unwrap().id(), s);
+        }
+    }
     assert!(m.read_all().await.unwrap() == base);
 }
 
@@ -350,6 +427,8 @@ async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
             path.canonicalize().unwrap()
         )
     };
+    let archive = dir.path().join("archive");
+    std::fs::create_dir(&archive).unwrap();
     let file = dir.path().join("storage.toml");
     std::fs::write(
         &file,
@@ -357,6 +436,10 @@ async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
             r#"[defaults]
 e2ee = {{ pool = "library" }}
 plaintext = {{ pool = "library" }}
+[pools.archive]
+driver = "filesystem"
+mount = "local"
+root = {archive:?}
 [pools.library]
 {driver}
 "#
