@@ -197,6 +197,10 @@ These numbers exclude sockets, TLS, forwarding tasks and messages in flight. For
 
 ## Measure Drive in a browser
 
+For two separate origins using published Drive and Sync images, see
+[the PostgreSQL and NFS release comparison](impl/drive-transfers.md#compare-split-releases-on-postgresql-and-nfs).
+The runner creates the test database and writes an offline report.
+
 Install the [local build prerequisites](../drive/INSTALL.md#host-prerequisites-and-commands), then run a first pair of transfers. The benchmark creates and pairs two independent browser profiles. It only runs with the opt-in variable set.
 
 ```sh

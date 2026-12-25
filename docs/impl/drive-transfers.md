@@ -2,7 +2,10 @@
 
 For new applications, see [Sync transfers](transfers.md) and the
 [standalone browser benchmark](transfers.md#measure-the-browser-client).
-The measurements below describe the earlier Drive experiments.
+The [release upgrade](benchmarks/README.md#release-upgrade) compares
+two pairs of published images on PostgreSQL 19 and NFS. You can
+[run it on a test export](#compare-split-releases-on-postgresql-and-nfs).
+The measurements below describe the **Earlier clients** view of the report.
 
 On a simulated gigabit link with Drive and Sync on **separate origins**,
 a 1 GB file appeared on the other device in **10.412 seconds**, down
@@ -260,7 +263,8 @@ keep the server fixed and switch only the web bundle. To repeat a single
 file at a specific trial number, use `DRIVE_BENCH_FIRST` with
 `DRIVE_BENCH_REPEAT=1`.
 
-For PostgreSQL and NFS, run the local profile alone with
+For PostgreSQL and NFS, run one profile and trial at a time with
+`DRIVE_BENCH_NFS=1`,
 `DRIVE_BENCH_DATABASE_FILE` pointing to a private connection URL file for
 an **empty disposable database** and `DRIVE_BENCH_DATA_ROOT` pointing
 to a writable directory on the test mount. The harness removes its
@@ -290,6 +294,52 @@ DRIVE_BENCH_REPORT="$DRIVE_BENCH_FILES/split-selections.jsonl" \
 unset DRIVE_BENCH_WEB_BIN DRIVE_BENCH_WEB
 ```
 
-For a comparison, keep the API binary and test inputs fixed. Switch the
+To isolate the client change, keep the API binary and test inputs fixed. Switch the
 web binary and its corresponding asset directory together. The JSON lines
 include `deployment` so results from different configurations stay distinct.
+
+### Compare split releases on PostgreSQL and NFS
+
+Use [the release runner](../../scripts/benchmark-drive.py) on Linux with
+Python 3.11+, Node 24 and a local Docker Engine that supports volume
+subpaths. It starts its own PostgreSQL 19 container on loopback. Use an
+existing Docker volume backed by a **disposable NFS test export**.
+The invoking UID needs permission to create and remove directories there.
+Keep production data and services on a separate export. The setup and
+cleanup containers mount the whole test volume. Each API receives just
+the new directory for its installation. Drive receives neither the volume
+nor the database connection file.
+
+From the repository root, replace `drive-test-nfs` with the test volume's
+name. Set `DRIVE_BROWSER_PATH` to an installed Chromium binary to skip
+the browser installation.
+
+```sh
+(cd drive && npm ci && npx playwright install chromium)
+python3 scripts/benchmark-drive.py --volume drive-test-nfs --out check
+```
+
+Open `check/comparison.html`. Both pairs upload and download a 1 MB file
+and a selection of 24 small files on the local link. The offline report
+shows both times, individual trials and the image digests. Choose a new
+output directory for each run.
+
+```sh
+python3 scripts/benchmark-drive.py --volume drive-test-nfs --out runs --full
+```
+
+The full run takes several hours. It schedules each transfer separately,
+alternates the order of the releases and reuses the same inputs within
+each pair. The published [release study](benchmarks/README.md#release-upgrade)
+ran some slow links concurrently. Use the measured variation between
+trials when comparing results. In addition to the HTML, image references
+and individual JSONL logs, a full run writes `split-transfers.csv` and
+`split-selections.csv`. Keep the raw logs private.
+
+The defaults match the four published image indexes in the study.
+To compare other builds, pass `--before-sync`, `--before-drive`,
+`--after-sync` and `--after-drive` with the corresponding
+[verified image references](../../deploy/images/README.md#pin-verified-images).
+The runner accepts digest pins from the project repositories. It pulls
+missing images and leaves them in the local cache. It removes the
+temporary database and test directories on normal exit.
