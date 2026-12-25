@@ -447,20 +447,54 @@ fn managed_disk_plaintext() {
     ));
 }
 
+/// Only ignored tests may opt into a network mount. Allocate a new child
+/// under the caller's disposable mount and keep metadata on local disk.
+struct Mounted {
+    kind: &'static str,
+    dir: tempfile::TempDir,
+}
+
+fn test_mount() -> Option<Mounted> {
+    let path = std::env::var_os("FSYNC_TEST_MOUNT_PATH")?;
+    let kind = match std::env::var("FSYNC_TEST_MOUNT").as_deref() {
+        Ok("nfs") => "nfs",
+        Ok("smb") => "smb",
+        _ => panic!("choose the mounted storage type explicitly"),
+    };
+    Some(Mounted {
+        kind,
+        dir: tempfile::Builder::new()
+            .prefix("sync-test-")
+            .tempdir_in(path)
+            .unwrap(),
+    })
+}
+
 // Keep the server's ordinary store separate to catch fallback and cleanup mistakes.
-fn pool_config(opts: &mut TestOptions, dir: &tempfile::TempDir, layout: &str) {
+fn disk_root(local: &tempfile::TempDir, mount: Option<&Mounted>) -> std::path::PathBuf {
+    mount.map_or(local, |m| &m.dir).path().join("private")
+}
+
+fn pool_config(
+    opts: &mut TestOptions,
+    dir: &tempfile::TempDir,
+    layout: &str,
+    mount: Option<&Mounted>,
+) {
     let cfg = opts.config.get_or_insert_with(Config::default);
     let driver = if let Some(mut s3) = cfg.s3.take() {
+        assert!(mount.is_none());
         s3.sqlite = false;
         format!(
             "driver = \"s3\"\n[pools.library.config]\n{}",
             toml::to_string(&s3).unwrap()
         )
     } else {
-        let path = dir.path().join("private");
+        let path = disk_root(dir, mount);
+        let medium = mount.map_or("local", |m| m.kind);
         std::fs::create_dir(&path).unwrap();
         format!(
-            "driver = \"filesystem\"\nmount = \"local\"\nroot = {:?}",
+            "driver = \"filesystem\"\nmount = \"{medium}\"\nroot = {:?}",
             path.canonicalize().unwrap()
         )
     };
@@ -486,9 +520,9 @@ root = {archive:?}
     cfg.storage_file = Some(file);
 }
 
-async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
+async fn named_conformance(mut opts: TestOptions, mode: Confidentiality, mount: Option<Mounted>) {
     let dir = tempfile::tempdir().unwrap();
-    pool_config(&mut opts, &dir, "managed");
+    pool_config(&mut opts, &dir, "managed", mount.as_ref());
     conformance(opts, mode).await;
 }
 
@@ -498,6 +532,7 @@ fn managed_disk_pool_e2ee() {
     run_local(named_conformance(
         TestOptions::default(),
         Confidentiality::E2ee,
+        None,
     ));
 }
 
@@ -507,6 +542,7 @@ fn managed_disk_pool_plaintext() {
     run_local(named_conformance(
         TestOptions::default(),
         Confidentiality::Plaintext,
+        None,
     ));
 }
 
@@ -521,11 +557,23 @@ fn external_options() -> TestOptions {
         url_file: std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").map(Into::into),
         ..Default::default()
     };
-    assert!(database.enabled() || s3.as_ref().is_some_and(|s| s.sqlite));
+    let mut foundationdb = fsync_server::store::FoundationConfig::default();
+    if let Some(path) = std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE") {
+        foundationdb.cluster_file = Some(path.into());
+        foundationdb.prefix =
+            Some(hex::encode(fsync_crypto::rng::random32().unwrap())[..16].to_owned());
+    }
+    assert!(
+        database.enabled()
+            || foundationdb.enabled()
+            || s3.as_ref().is_some_and(|s| s.sqlite)
+            || std::env::var_os("FSYNC_TEST_MOUNT_PATH").is_some()
+    );
     TestOptions {
         config: Some(Config {
             s3,
             database,
+            foundationdb,
             ..Default::default()
         }),
         ..Default::default()
@@ -533,7 +581,7 @@ fn external_options() -> TestOptions {
 }
 
 #[test]
-#[ignore = "use scripts/test-storage.py with disposable PostgreSQL and RustFS"]
+#[ignore = "use scripts/test-storage.py with disposable external stores"]
 fn managed_external() {
     let opts = external_options();
     let mode = match std::env::var("FSYNC_TEST_PROFILE").as_deref() {
@@ -542,7 +590,7 @@ fn managed_external() {
         _ => panic!("set the test profile explicitly"),
     };
     if std::env::var("FSYNC_TEST_POOL").as_deref() == Ok("named") {
-        run_local(named_conformance(opts, mode));
+        run_local(named_conformance(opts, mode, test_mount()));
     } else {
         run_local(conformance(opts, mode));
     }
@@ -1111,7 +1159,7 @@ fn identical_offline_files_survive_separate_upload_receipts() {
 
 fn native_options(dir: &tempfile::TempDir) -> TestOptions {
     let mut opts = TestOptions::default();
-    pool_config(&mut opts, dir, "native");
+    pool_config(&mut opts, dir, "native", None);
     let policy = &mut opts.config.as_mut().unwrap().spaces;
     policy.allow_plaintext = true;
     policy.home = Confidentiality::Plaintext;
@@ -1391,9 +1439,9 @@ mod native_peer {
         Bucket(Box<AmazonS3>, String),
     }
     impl Volume {
-        pub fn for_options(opts: &TestOptions, dir: &tempfile::TempDir) -> Self {
+        pub fn for_options(opts: &TestOptions, root: std::path::PathBuf) -> Self {
             let Some(cfg) = opts.config.as_ref().and_then(|c| c.s3.as_ref()) else {
-                return Self::Disk(dir.path().join("private/spaces"));
+                return Self::Disk(root.join("spaces"));
             };
             let secret = |file: &Option<PathBuf>| {
                 fs::read_to_string(file.as_ref().unwrap())
@@ -1453,10 +1501,10 @@ mod native_peer {
 }
 
 #[cfg(target_os = "linux")]
-async fn native_conformance(mut opts: TestOptions) {
+async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     let temp = tempfile::tempdir().unwrap();
-    let external = native_peer::Volume::for_options(&opts, &temp);
-    pool_config(&mut opts, &temp, "native");
+    let external = native_peer::Volume::for_options(&opts, disk_root(&temp, mount.as_ref()));
+    pool_config(&mut opts, &temp, "native", mount.as_ref());
     let cfg = opts.config.as_mut().unwrap();
     cfg.spaces.allow_plaintext = true;
     cfg.spaces.plaintext_login = true;
@@ -1614,26 +1662,26 @@ async fn native_conformance(mut opts: TestOptions) {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_plaintext_disk() {
-    run_local(native_conformance(TestOptions::default()));
+    run_local(native_conformance(TestOptions::default(), None));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "use scripts/test-storage.py with disposable PostgreSQL and RustFS"]
+#[ignore = "use scripts/test-storage.py with disposable external stores"]
 fn native_external() {
     if std::env::var("FSYNC_TEST_PROFILE").as_deref() == Ok("e2ee") {
-        run_local(native_vault(external_options()));
+        run_local(native_vault(external_options(), test_mount()));
     } else {
-        run_local(native_conformance(external_options()));
+        run_local(native_conformance(external_options(), test_mount()));
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn native_vault(mut opts: TestOptions) {
+async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
     use fsync_client::Publication;
     let temp = tempfile::tempdir().unwrap();
-    let external = native_peer::Volume::for_options(&opts, &temp);
-    pool_config(&mut opts, &temp, "native");
+    let external = native_peer::Volume::for_options(&opts, disk_root(&temp, mount.as_ref()));
+    pool_config(&mut opts, &temp, "native", mount.as_ref());
     let env = TestEnv::start(opts.clone()).await;
     let owner = env
         .account(
@@ -1754,5 +1802,5 @@ async fn native_vault(mut opts: TestOptions) {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_e2ee_disk() {
-    run_local(native_vault(TestOptions::default()));
+    run_local(native_vault(TestOptions::default(), None));
 }

@@ -1,8 +1,22 @@
-# FoundationDB and S3
+# FoundationDB storage
 
-Choose this profile for a **new installation** where the operators already run FoundationDB and want distributed metadata. The application serves the same Sync API. Clients keep their keys and use the same protocol. FoundationDB stores metadata, account and coordination records. The [object store](object-storage.md) holds the encrypted objects. Each API server uses local disk for a private upload spool.
+Choose this profile for a **new installation** where the operators already run FoundationDB and want distributed metadata. The application serves the same Sync API. Clients keep their keys and use the same protocol. FoundationDB stores metadata, account and coordination records. The [object store](object-storage.md) holds file objects in the selected privacy profile. Each API server uses local disk for a private upload spool.
 
 For an existing SQLite or PostgreSQL installation, keep its current backend. There is no in-place conversion to FoundationDB. Changing the metadata prefix selects a different installation. An empty database cannot reconstruct the accounts, permissions or history from a bucket. The [native filesystem integration](filesystem.md) is a separate single-API profile.
+
+## Single API with a file volume
+
+For a new installation with one API process, configure the cluster file and
+a fresh metadata prefix as below. Omit the default S3 configuration and
+keep cluster mode off. Sync pairs the directory with that exact FoundationDB
+installation through `foundationdb-volume`. Preserve the marker, metadata
+and all object generations together. A wrong database, missing marker or
+overlapping PostgreSQL configuration prevents startup. To require NFS for
+the default directory use the [NFS mount checks](nfs.md).
+
+[Named pools](space-storage.md) also work with a local data directory.
+They can place different spaces on disk, NFS, SMB and S3. The examples
+below use shared S3 for multiple API replicas.
 
 ## Before starting
 

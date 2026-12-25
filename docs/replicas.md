@@ -2,12 +2,15 @@
 
 For Kubernetes, start with the [Helm cluster profile](../charts/sync/README.md#run-multiple-api-replicas). Choose the deployment by storage type. The Drive website can run on multiple hosts in every case. Browsers use a single stable Sync URL.
 
-| Metadata | Encrypted files | Active API processes |
+| Metadata | Default object store | Active API processes |
 | --- | --- | --- |
 | SQLite | Local filesystem | One |
 | PostgreSQL | Local filesystem or [NFS](nfs.md) | One per installation, including on a shared mount |
 | PostgreSQL | [S3-compatible object store](object-storage.md) | One by default, multiple in cluster mode |
+| [FoundationDB](foundationdb.md) | Local file volume or NFS | One per installation |
 | [FoundationDB](foundationdb.md) | [S3-compatible object store](object-storage.md) | One by default, multiple in cluster mode |
+
+See [space storage](space-storage.md) for named pools, native layouts and per-space assignments. All replicas must use the same pool definitions.
 
 Additional API processes can handle more connections and allow one process to restart while others serve requests. PostgreSQL installations still use **one writable primary**. FoundationDB installations share a distributed database. All servers use the same bucket, prefix and installation marker. Only one runs periodic maintenance at a time. Adding API processes does not split a busy space across databases, raise a shared request limit or multiply deletion throughput. Test [your actual load](scale.md) before and after scaling.
 

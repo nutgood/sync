@@ -103,6 +103,86 @@ Provider credentials and physical paths stay on the API host. Readiness
 checks include all configured pools. Test the exact mount or object-store
 implementation with disposable data before entrusting it with real data.
 
+## Native files
+
+Set `layout = "native"` on a named pool assignment, or choose **Native**
+in Sync admin. Managed storage remains the durable source of signed
+revisions, including versions, conflicts and Trash. Native publication
+adds a second copy for external applications. Budget for that copy and
+the largest file a worker needs to stage. The account quota measures Sync
+objects and history. Monitor the physical volume separately.
+
+For a server-readable S3 home, enable the three policy options above, use
+the S3 pool configuration above and change the corresponding default.
+
+```toml
+[defaults]
+plaintext = { pool = "cloud", layout = "native" }
+e2ee = { pool = "nas", layout = "managed" }
+```
+
+Only expose the `spaces/<space-id>/files/` subtree of that pool to other
+applications. Keep everything else private, including the object store,
+publication journal, volume markers, directory records and API scratch
+directory. The API has to be able to list and read the full space prefix.
+Do not grant anonymous access. A bucket or mount writer can change files
+independently of any Drive permissions.
+
+### Server-readable spaces
+
+Open **External files → Review access** in Drive on a device with the
+owner's primary key. Approval registers a separate writer for that space
+with access to history. External creates, replacements, renames and removals
+enter the signed log through this writer. Use **Service accounts** to
+revoke access. A replacement must be approved explicitly. An OIDC-only
+device can keep using normal files without receiving the primary key.
+
+An upload to `Reports/April.pdf` publishes the original PDF bytes to the
+same relative path. Sync tracks stable IDs and observed revisions, compares
+the last published state with both sides, and retains competing edits.
+A second complete scan and an independent absence check are required to
+move a missing file to Trash. A lost mount, replaced root or incomplete
+listing stops publication. Restore the original storage and check the
+last published revision before resuming outside writers. Stop outside
+writers for backup or relocation. A legitimate bulk deletion by another
+application is still a deletion.
+
+### Encrypted spaces
+
+A current owner, admin or writer supplies an inventory of opaque tags and
+version IDs from the verified tree. A connected client with this feature
+is needed to publish a new encrypted head. No machine key is issued.
+Each regular file is represented by one `<tag>.fsync` object, without its
+name or parent path. Copying or backing up those objects is supported.
+Edit through an authorized client. Unknown modifications to an existing
+protected object stop replacement. Keep the damaged copy and restore the
+correct object. Retain the original Sync metadata and account keys for
+recovery.
+
+Both native layouts leave collaborative records, application streams and
+SQLite changes in Sync. Editing a regular database file outside Drive
+creates a file revision. Use the SQLite SDK for row-level reconciliation.
+
+### Publication and limits
+
+A completed Sync write means its immutable bytes and revision are
+recoverable. A worker publishes afterward. Disk readers see an atomic
+rename and object-store readers see a conditional PUT. Neither guarantees
+atomic visibility of a multi-file operation. **External files** or
+**Protected files** shows the durable head, the last completely published
+revision and the last check. Publication is independent of an offline
+device's pending writes. Workers normally recheck an active tree every five
+seconds. A failed check schedules a retry. A renewable two-minute lease
+limits a publication pass to one API worker per space.
+
+The filesystem must support descriptor-relative operations, consistent
+listings, exclusive locks, durable renames and stable file identities.
+Native S3 additionally verifies conditional create, replace and delete
+against disposable probe objects. Single-part native PUTs have a 5 GiB
+limit including the protected envelope. Reject unsupported providers or
+use a managed layout. Scans currently keep a directory inventory in
+memory. Measure large directories on the intended hardware.
+
 ## Moving a space
 
 In **Sync admin → Users**, open the owner and find **Space storage**.
@@ -114,19 +194,26 @@ records the operator and the affected account.
 1. Choose an existing space and select **Measure usage** for an inventory.
    This counts staged objects and history. Account quota also includes
    log and keyring bytes. An inventory is a measurement taken over time.
-2. Select another pool and **Review move**. Check the estimate and that
+2. Select a pool and layout, then **Review move**. Check the estimate and that
    both pools have adequate headroom. The review copies no bytes.
 3. **Start move** changes the assignment for new uploads. Old objects
    stay readable. Sync checks each source and reads back the entire new
    generation before switching the reference in metadata. The same
    transaction records progress and schedules retirement of the old key.
-   The managed layout and the signed profile, IDs and permissions stay
-   the same. Referenced chunks belonging to a different space stay there.
+   The signed profile, IDs and permissions stay the same. Referenced
+   chunks belonging to a different space stay there.
 4. **Pause move** stops background copying while new writes continue
    at the destination. **Resume move** retries a failed page after repair.
    After a crash another worker can take over an expired five-minute lease.
    A failed check leaves the live generation alone. To reverse a completed
    move, review a new move back to the original named pool.
+
+Switching layouts within a named pool transfers zero managed objects.
+Moving from native storage requires **Disconnect and move**. Check both
+revisions and all outside edits first. The old externally visible files and
+their permissions remain in place. Archive them separately. The destination
+has a fresh publication history and a server-readable destination needs
+owner approval. Revoke the old service account if retiring it.
 
 The operation requires enabled workers. A copied generation is retained at
 its original location for seven days before automatic cleanup. Preserve the
@@ -165,6 +252,13 @@ no primary account key. To open an existing vault, use conventional device
 approval or recovery with the user's master key. Losing the last primary
 device before saving its recovery key can prevent future access to that
 primary identity. Plaintext sign-in alone cannot restore it.
+
+Rust exposes `space.storage_status()` and `space.enable_native()`. Browser
+applications call `space.storageStatus()` and `space.enableNative()`. Obtain
+explicit owner consent before enabling an external writer. Use
+`node.protected_filename()` and `node.read_protected_to()` in Rust to verify
+and open a protected copy using a locally synchronized client. Write to a
+temporary destination and publish it only after successful verification.
 
 ## Wire extension to Draft 0.3
 
@@ -235,3 +329,35 @@ edits with an updated client against a temporary local server and verifies
 that the old client refuses to read or write an unsupported space even
 when it holds the same membership key. It requires that commit in local
 history. Test credentials and storage are temporary.
+
+### Conformance results
+
+[Recorded cases](impl/benchmarks/storage-conformance.csv) cover both
+confidentiality profiles on a single Linux API. Each row below includes
+both managed and native layouts. Local disk and S3 also cover the original
+default managed store.
+
+| Metadata | Local disk | RustFS 1.1.0 | NFS 4.2 | SMB 3.1.1 |
+| --- | --- | --- | --- | --- |
+| SQLite | 6 passed | 6 passed | 4 passed | 4 passed |
+| PostgreSQL 19 | 6 passed | 6 passed | 4 passed | 4 passed |
+| FoundationDB 7.4.8 | 6 passed | 6 passed | 4 passed | 4 passed |
+
+The local and S3 runs used a temporary database and private RustFS prefixes.
+The 24 mount cases ran the same Rust tests inside a KVM guest with Linux
+6.18, a kernel NFS server, and Samba with an authenticated, sealed SMB
+mount. SQLite metadata stayed on local disk. The mount tests exercise real
+filesystem calls on loopback. WAN interruptions, physical NAS failover,
+other S3 providers and petabyte-scale loads are untested by this matrix.
+
+To repeat the full matrix, provide empty test directories on actual mounts,
+the FoundationDB C client at build and runtime, and `fdbserver` and `fdbcli`
+on PATH. Only run against disposable storage. The script uses a fresh
+temporary directory inside each mount, a separate PostgreSQL database
+for each case and a random prefix in a temporary FoundationDB instance.
+Omit optional flags to mark their combinations as untested.
+
+```sh
+python3 scripts/test-storage.py --foundationdb \
+  --nfs /mnt/test-nfs --smb /mnt/test-smb --report /tmp/results.csv
+```
