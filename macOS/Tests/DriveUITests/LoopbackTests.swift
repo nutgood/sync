@@ -28,7 +28,7 @@ extension DriveUITests {
         let folder = base.appendingPathComponent("Drive")
         let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
         let workspace = NotificationCenter()
-        let model = DriveModel(workspace: workspace)
+        var model = DriveModel(workspace: workspace)
         defer { model.clearPreview() }
 
         func waitFor(_ label: String, _ done: () -> Bool) async throws {
@@ -63,10 +63,12 @@ extension DriveUITests {
             let binding = try XCTUnwrap(model.status?.binding)
             XCTAssertEqual(try binding.checkedRoot().path, folder.path)
             XCTAssertEqual(try binding.checkedRoot(recovered: true).lastPathComponent, "Recovered")
-            let lastCheck = try XCTUnwrap(model.status?.lastGood)
-            workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
-            try await waitFor("rescan after wake") {
-                (model.status?.lastGood ?? 0) > lastCheck && model.status?.state == "synced"
+            for event in [NSWorkspace.didWakeNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didMountNotification] {
+                let lastCheck = try XCTUnwrap(model.status?.lastGood)
+                workspace.post(name: event, object: nil)
+                try await waitFor("rescan after \(event.rawValue)") {
+                    (model.status?.lastGood ?? 0) > lastCheck && model.status?.state == "synced"
+                }
             }
             let reference = try Data(contentsOf: base.appendingPathComponent("original.bin"))
             let referenceURL = folder.appendingPathComponent("Reference.bin")
@@ -74,6 +76,17 @@ extension DriveUITests {
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
             let instruction = try FinderFiles.existing("Design/Instructions.txt", under: folder)
             XCTAssertEqual(try String(contentsOf: instruction, encoding: .utf8), "Updated on the first device")
+            // Run the cancel action on the next main-actor turn. The first
+            // call has queued its request and is suspended awaiting the helper.
+            let large = try XCTUnwrap(model.library.roots.first { $0.name == "Reference.bin" })
+            let cancelled = base.appendingPathComponent("cancelled.bin")
+            let cancel = Task { @MainActor [model] in await model.run("cancelTransfer") }
+            let download = await model.run("download", ["node": large.id, "destination": cancelled.path])
+            let acknowledgement = await cancel.value
+            XCTAssertNotNil(acknowledgement)
+            XCTAssertNil(download)
+            XCTAssertNil(model.error)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
             let star = try XCTUnwrap(model.library.items.first { $0.name == "Field notes.md" })
             try await send("star", ["node": star.id, "on": true])
             try await waitFor("star") { model.library.byID[star.id]?.starred == true }
@@ -90,8 +103,17 @@ extension DriveUITests {
             try await Task.sleep(for: .milliseconds(650))
             XCTAssertTrue(model.status?.paused == true && model.library.byID[star.id]?.version == star.version)
             await model.stop()
+            // A fresh view model cannot retain the old directory in memory.
+            // While paused it must repopulate the list from the disk cache.
+            model = DriveModel(workspace: workspace)
+            XCTAssertTrue(model.library.items.isEmpty)
             try await model.connect(executable: child, directory: directory, key: key)
             XCTAssertEqual(model.status?.paused, true)
+            try await waitFor("cached directory while paused") {
+                model.library.byID[star.id]?.version == star.version && model.library.roots.count == 8
+            }
+            XCTAssertNil(model.status?.lastGood)
+            XCTAssertTrue(model.library.byID[archive.id]?.selected == false)
             try await send("pause", ["on": false])
             try await waitFor("resume edit") {
                 model.status?.state == "synced" && model.library.byID[star.id]?.version != star.version &&
