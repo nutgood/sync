@@ -222,7 +222,9 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
     if state.cfg.shared_refs {
         record(
             crate::store::run_write(db.clone(), move |tx| {
-                Ok(crate::domain::references::cleanup_page(tx, now, 128)? as u64)
+                let removed = crate::domain::references::cleanup_page(tx, now, 128)?;
+                let expired = crate::domain::references::expire_cursors(tx, now, 128)?;
+                Ok((removed + expired) as u64)
             })
             .await,
         );

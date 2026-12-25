@@ -23,6 +23,10 @@ pub(super) fn unlink(
     k: &LinkKey,
     mut row: Association,
 ) -> DbResult<()> {
+    tx.delete(
+        T,
+        path_key(id, k.object.id, Recipient::Link, k.id).as_slice(),
+    )?;
     for index in [by_object(id, k), by_album(id, k), by_policy(id, k)] {
         remove_if_same(tx, index, k.id)?;
     }
@@ -36,6 +40,10 @@ pub(super) fn revoke(
     g: &Direct,
     mut row: Association,
 ) -> DbResult<()> {
+    tx.delete(
+        T,
+        path_key(id, g.object.id, Recipient::Direct, g.id).as_slice(),
+    )?;
     remove_if_same(
         tx,
         endpoint(DIRECT_OBJECT, id, &g.object).id(&g.audience.space.0),

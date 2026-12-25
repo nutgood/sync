@@ -105,14 +105,20 @@ pub fn deliver(
         posted |= commit_once(tx, opening_key(id, event, &e.path), opening)?;
     }
     if posted {
-        lib.published = lib.published.checked_add(1).ok_or(StoreError::TooLarge)?;
-        put(tx, key(LIBRARY, id), &lib)?;
+        let object = match &s.action {
+            Action::Link(l) => l.key.object.id,
+            Action::Grant(g) => g.object.id,
+            Action::Refresh(r) => r.object.id,
+            Action::Update(r) => r.object.id,
+            _ => return Err(bad().into()),
+        };
+        feed::publish(tx, id, &mut lib, Some(object))?;
     }
     Ok(receipt)
 }
 
 impl Request<'_> {
-    fn material(
+    pub(super) fn material(
         &self,
         tx: &mut (impl ReadTx + ?Sized),
         obj: &Object,

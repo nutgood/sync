@@ -108,3 +108,60 @@ fn filtered_branches_cover_odd_trees_without_other_ids() {
         }
     }
 }
+
+#[test]
+fn batched_paths_match_individual_proofs() {
+    for count in 0..=67 {
+        let leaves = (0..count).map(|i| committed(&[i])).collect::<Vec<_>>();
+        let (same, paths) = Branch::prove_all(&leaves).unwrap();
+        assert_eq!(same, root(&leaves));
+        assert_eq!(paths.len(), leaves.len());
+        for (i, path) in paths.into_iter().enumerate() {
+            assert_eq!(path, Branch::prove(&leaves, i).unwrap());
+            assert!(path.verifies(leaves[i], same));
+        }
+    }
+}
+
+#[test]
+fn coverage_binds_epochs_and_both_maps_even_after_last_link() {
+    let id = RefId([12; 16]);
+    let h = Hash32([1; 32]);
+    let alpha = Epoch {
+        space: SpaceId([8; 16]),
+        length: 3,
+        hash: h,
+        epoch: 2,
+    };
+    let beta = Epoch {
+        space: SpaceId([9; 16]),
+        ..alpha.clone()
+    };
+    let rows = || {
+        let mut c = Coverage::default();
+        assert!(c.collection(id, h));
+        assert!(c.direct(id, h));
+        assert!(c.link(id, h, h, h));
+        assert!(c.object(id, h));
+        assert!(c.object(id, h));
+        c
+    };
+    let (checkpoint, w) = Coverage::checkpoint(
+        8,
+        [(beta.clone(), Coverage::default()), (alpha.clone(), rows())],
+    )
+    .unwrap();
+    let mut c = rows();
+    assert!(c.verifies(&alpha, &w[0], &checkpoint));
+    assert!(!c.verifies(&beta, &w[0], &checkpoint));
+    assert!(Coverage::default().verifies(&beta, &w[1], &checkpoint));
+    assert!(!Coverage::default().verifies(&alpha, &w[0], &checkpoint));
+    assert!(!c.object(id, Hash32::default()));
+    assert!(!c.verifies(&alpha, &w[0], &checkpoint));
+    let mut c = rows();
+    assert!(!c.link(id, h, h, Hash32::default()));
+    assert!(!c.verifies(&alpha, &w[0], &checkpoint));
+    let mut tampered = w[0].clone();
+    tampered.heads = w[1].heads.clone();
+    assert!(!rows().verifies(&alpha, &tampered, &checkpoint));
+}

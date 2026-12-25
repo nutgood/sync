@@ -21,6 +21,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/references/commit", post(commit))
         .route("/v1/references/history", post(history))
         .route("/v1/references/deliver", post(deliver))
+        .route("/v1/references/attest", post(attest))
+        .route("/v1/references/follow", post(follow))
+        .route("/v1/references/acknowledge", post(acknowledge))
         .route("/v1/references/current", post(current))
         .route("/v1/references/fetch", post(fetch))
         .route_layer(Extension(BodyLimit::new(MAX_SIGNED_BYTES)))
@@ -67,6 +70,33 @@ async fn deliver(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let d: Delivery = body(&st, &a)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
         references::deliver(&st, tx, &a.principal, &d)
+    })
+    .await?;
+    Ok(reply(receipt))
+}
+
+async fn attest(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let d: Attest = body(&st, &a)?;
+    let receipt = run_write(st.meta.clone(), move |tx| {
+        references::attest(&st, tx, &a.principal, &d)
+    })
+    .await?;
+    Ok(reply(receipt))
+}
+
+async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let d: Follow = body(&st, &a)?;
+    let receipt = run_write(st.meta.clone(), move |tx| {
+        references::follow(&st, tx, &a.principal, &d)
+    })
+    .await?;
+    Ok(reply(receipt))
+}
+
+async fn acknowledge(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let d: Acknowledge = body(&st, &a)?;
+    let receipt = run_write(st.meta.clone(), move |tx| {
+        references::acknowledge(&st, tx, &a.principal, &d)
     })
     .await?;
     Ok(reply(receipt))

@@ -15,6 +15,9 @@ pub(super) struct Graph {
     pub objects: BTreeMap<RefId, Statement>,
     pub links: BTreeMap<RefId, (Hash32, Link)>,
     pub attributes: BTreeMap<RefId, Hash32>,
+    // Ordered exactly like Path::order. No scan of unrelated objects when
+    // rotating a popular object or checking a replacement distribution.
+    by_object: BTreeMap<RefId, BTreeSet<(u8, RefId)>>,
     pub direct: BTreeMap<RefId, (Hash32, Direct)>,
     pub certificates: BTreeMap<SpaceId, (Hash32, Certificate)>,
     pub trash: BTreeMap<RefId, (Endpoint, Hash32, Statement)>,
@@ -60,33 +63,31 @@ impl Graph {
     }
     pub fn grants(&self, object: &Endpoint) -> Result<Vec<(Path, Epoch)>, Error> {
         let mut paths = Vec::new();
-        for (id, (_, l)) in &self.links {
-            if l.key.object == *object
-                && self.albums.contains_key(&l.key.collection.id)
-                && self
-                    .policies
-                    .get(&l.key.policy)
-                    .is_some_and(|(_, p)| p.access == Access::ReadCurrent)
-            {
-                let path = Path {
+        for &(kind, id) in self.by_object.get(&object.id).into_iter().flatten() {
+            let path = if kind == Recipient::Link as u8 {
+                let l = &self.links.get(&id).ok_or_else(invalid)?.1;
+                if l.key.object != *object
+                    || !self.albums.contains_key(&l.key.collection.id)
+                    || !self
+                        .policies
+                        .get(&l.key.policy)
+                        .is_some_and(|(_, p)| p.access == Access::ReadCurrent)
+                {
+                    continue;
+                }
+                Path {
                     kind: Recipient::Link,
-                    id: *id,
-                };
-                paths.push((path, self.audience(&l.key.collection)?.clone()));
-            }
-        }
-        for (id, (_, d)) in &self.direct {
-            if d.object == *object {
-                paths.push((
-                    Path {
-                        kind: Recipient::Direct,
-                        id: *id,
-                    },
-                    self.epochs
-                        .get(&d.audience.space)
-                        .ok_or_else(changed)?
-                        .clone(),
-                ));
+                    id,
+                }
+            } else {
+                Path {
+                    kind: Recipient::Direct,
+                    id,
+                }
+            };
+            let (bound, epoch) = self.path(&path)?;
+            if *bound == *object {
+                paths.push((path, epoch.clone()));
             }
         }
         Ok(paths)
@@ -168,6 +169,7 @@ impl Graph {
                     return Err(invalid());
                 }
                 let revision = self.objects.remove(&t.object.id).ok_or_else(invalid)?;
+                self.by_object.remove(&t.object.id);
                 self.trash
                     .insert(t.object.id, (t.object.clone(), hash, revision));
             }
@@ -200,6 +202,10 @@ impl Graph {
                 {
                     return Err(invalid());
                 }
+                self.by_object
+                    .entry(l.key.object.id)
+                    .or_default()
+                    .insert((Recipient::Link as u8, l.key.id));
                 self.links.insert(l.key.id, (hash, l.clone()));
                 self.attributes.insert(l.key.id, hash);
             }
@@ -208,6 +214,10 @@ impl Graph {
                 if l.key != *k {
                     return Err(invalid());
                 }
+                self.by_object
+                    .entry(k.object.id)
+                    .or_default()
+                    .remove(&(Recipient::Link as u8, k.id));
                 self.attributes.remove(&k.id);
             }
             Action::Annotate(a) => {
@@ -229,10 +239,18 @@ impl Graph {
                 if self.revision(&g.object)?.digest() != g.revision {
                     return Err(invalid());
                 }
+                self.by_object
+                    .entry(g.object.id)
+                    .or_default()
+                    .insert((Recipient::Direct as u8, g.id));
                 self.direct.insert(g.id, (hash, g.clone()));
             }
             Action::Revoke(r) => {
                 let (_, d) = self.direct.remove(&r.id).ok_or_else(invalid)?;
+                self.by_object
+                    .entry(r.object.id)
+                    .or_default()
+                    .remove(&(Recipient::Direct as u8, r.id));
                 if d.object != r.object {
                     return Err(invalid());
                 }

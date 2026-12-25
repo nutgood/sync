@@ -113,3 +113,97 @@ impl Change {
         Hash32(hash::hash(ctx::REF_RECORD, &[b"closed", space.as_ref()]))
     }
 }
+
+choice! {
+    /// Operations for the subscriber, each bounded to the advertised cut.
+    FeedKind {
+        /// Reauthorize the projection before use. Omission is never a source tombstone.
+        1 => Snapshot,
+        /// Complete replacements of changed current content for an unchanged policy.
+        2 => Delta,
+        /// The subscription is already at this cut and publication position.
+        3 => Idle,
+    }
+}
+
+record! {
+    /// Current reader-visible audience and optional signed-root witness.
+    Membership {
+        /// Current keyring head.
+        audience: Epoch,
+        /// Only available for a complete audience projection.
+        proof: Option<Scope>,
+    }
+}
+
+record! {
+    /// One authorized path. The first such path to an object carries its revision.
+    FeedPath {
+        /// Object in the referenced lifetime.
+        object: Endpoint,
+        /// Canonical current head.
+        revision: Hash32,
+        /// Omitted only after delivery within this window.
+        item: Option<Signed>,
+        /// Exact signed link or direct grant.
+        approval: Signed,
+        /// Signed declaration of a granting relation.
+        policy: Option<Signed>,
+        /// Newest signed annotation if it supersedes the link.
+        attributes: Option<Signed>,
+        /// Current authorized path.
+        audience: Epoch,
+        /// Scoped opening, absent for readable or preparing paths.
+        material: Option<Material>,
+    }
+}
+
+variants! {
+    /// Length-delimited FS-CBOR. Records for other audiences must be omitted.
+    Frame {
+        /// Authorize one current audience.
+        1 => Audience(Membership),
+        /// Signed collection, including an empty collection.
+        2 => Collection(Bytes),
+        /// Encoded FeedPath.
+        3 => Path(Bytes),
+    }
+}
+
+record! {
+    /// One part of a consistent logical window. The cursor is never an authorization.
+    Page {
+        /// Library bound to the request.
+        library: LibraryId,
+        /// Replacement, delta or idle.
+        kind: FeedKind,
+        /// Zero-based page index to detect gaps and replay.
+        part: u32,
+        /// Previously completed cut for a delta.
+        base: u64,
+        /// Last event included.
+        cut: u64,
+        /// Last envelope or checkpoint proof publication included.
+        published: u64,
+        /// Current control head.
+        policy: Head,
+        /// Owner checkpoint supplied on the first page if current.
+        checkpoint: Option<Signed>,
+        /// Authorized records only.
+        frames: Vec<Frame>,
+        /// Last page in this window.
+        done: bool,
+        /// Continuation bound to the session principal and subscription.
+        cursor: Bytes,
+    }
+}
+
+record! {
+    /// A cursor may be acknowledged repeatedly, including after a lost response.
+    Acknowledged {
+        /// Window cut.
+        cut: u64,
+        /// Acknowledged part.
+        part: u32,
+    }
+}

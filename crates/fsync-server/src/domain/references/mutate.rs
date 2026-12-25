@@ -250,6 +250,16 @@ impl Request<'_> {
         }
         fresh(tx, alias(LINK, id, k.id))?;
         put(tx, alias(LINK, id, k.id), &association(event, hash))?;
+        if rel.grants {
+            put_cbor(
+                tx,
+                path_key(id, k.object.id, Recipient::Link, k.id),
+                &Path {
+                    kind: Recipient::Link,
+                    id: k.id,
+                },
+            )?;
+        }
         for index in [by_object(id, k), by_album(id, k), by_policy(id, k)] {
             put_cbor(tx, index, &k.id)?;
         }
@@ -427,6 +437,14 @@ impl Request<'_> {
                     endpoint(DIRECT_OBJECT, id, &g.object).id(&g.audience.space.0),
                 )?;
                 put(tx, alias(DIRECT, id, g.id), &association(event, hash))?;
+                put_cbor(
+                    tx,
+                    path_key(id, g.object.id, Recipient::Direct, g.id),
+                    &Path {
+                        kind: Recipient::Direct,
+                        id: g.id,
+                    },
+                )?;
                 put_cbor(
                     tx,
                     endpoint(DIRECT_OBJECT, id, &g.object).id(&g.audience.space.0),

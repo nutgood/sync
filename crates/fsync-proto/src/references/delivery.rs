@@ -147,6 +147,36 @@ fn join(left: Hash32, right: Hash32) -> Hash32 {
 }
 
 impl Branch {
+    /// Build all paths together, hashing each internal node once. Siblings are
+    /// appended on the way back up in the same order as `prove`.
+    pub fn prove_all(leaves: &[Hash32]) -> Option<(Hash32, Vec<Self>)> {
+        fn walk(leaves: &[Hash32], paths: &mut [Branch]) -> Hash32 {
+            if leaves.len() <= 1 {
+                return root(leaves);
+            }
+            let k = split(leaves.len());
+            let (left, right) = paths.split_at_mut(k);
+            let l = walk(&leaves[..k], left);
+            let r = walk(&leaves[k..], right);
+            for p in left {
+                p.siblings.push(r);
+            }
+            for p in right {
+                p.siblings.push(l);
+            }
+            join(l, r)
+        }
+        let count = u32::try_from(leaves.len()).ok()?;
+        let mut paths = (0..count)
+            .map(|index| Self {
+                index,
+                count,
+                siblings: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        Some((walk(leaves, &mut paths), paths))
+    }
+
     /// Construct a proof for one leaf without exposing siblings' contents.
     pub fn prove(leaves: &[Hash32], index: usize) -> Option<Self> {
         let count = u32::try_from(leaves.len()).ok()?;

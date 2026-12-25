@@ -117,6 +117,19 @@ pub(super) const DIRECT_AUDIENCE: u8 = 18;
 pub(super) const GENERATION: u8 = 19;
 pub(super) const DELIVERY: u8 = 20;
 pub(super) const WRAP: u8 = 21;
+pub(super) const AUDIENCES: u8 = 22;
+pub(super) const PATHS: u8 = 23;
+pub(super) const PROOF: u8 = 24;
+pub(super) const PUBLICATION: u8 = 25;
+
+// Neighbouring paths for the same object let a subscriber resume without
+// materializing an unbounded set of all revisions already sent.
+pub(super) fn path_key(id: LibraryId, object: RefId, kind: Recipient, token: RefId) -> K {
+    alias(PATHS, id, object).id(&[kind as u8]).id(&token.0)
+}
+pub(super) fn audience_key(id: LibraryId, space: SpaceId) -> K {
+    key(AUDIENCES, id).id(&space.0)
+}
 
 pub(super) fn key(kind: u8, id: LibraryId) -> K {
     K::new().id(&[kind]).id(&id.0)

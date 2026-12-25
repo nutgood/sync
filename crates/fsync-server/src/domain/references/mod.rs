@@ -3,9 +3,11 @@
 mod cleanup;
 mod db;
 mod delivery;
+mod feed;
 mod mutate;
 pub use cleanup::page as cleanup_page;
 pub use delivery::{current, deliver, fetch};
+pub use feed::{acknowledge, attest, expire_cursors, follow};
 
 use self::db::*;
 use super::state::{Need, SpaceAuth, authorize_space};
@@ -144,6 +146,11 @@ impl Request<'_> {
             return Err(changed());
         }
         put_cbor(tx, origin(plan.source.space), &self.id)?;
+        put_cbor(
+            tx,
+            audience_key(self.id, plan.source.space),
+            &plan.source.space,
+        )?;
         Ok(Library {
             owner: self.account()?,
             source: plan.source.space,
@@ -171,7 +178,10 @@ impl Request<'_> {
             return Err(changed());
         }
         match cbor::<LibraryId>(tx, origin(expected.space))? {
-            None => put_cbor(tx, origin(expected.space), &self.id)?,
+            None => {
+                put_cbor(tx, origin(expected.space), &self.id)?;
+                put_cbor(tx, audience_key(self.id, expected.space), &expected.space)?;
+            }
             Some(id) if id != self.id => return Err(conflict()),
             _ => (),
         }

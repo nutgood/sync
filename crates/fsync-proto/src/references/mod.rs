@@ -89,9 +89,11 @@ macro_rules! variants {
     }
 }
 
+mod coverage;
 mod delivery;
 mod feed;
 mod validation;
+pub use coverage::*;
 pub use delivery::*;
 pub use feed::*;
 

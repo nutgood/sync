@@ -549,13 +549,14 @@ impl Library {
                             })
                             .collect::<Result<Vec<_>, Error>>()?;
                         let leaves = envelopes.iter().map(Envelope::digest).collect::<Vec<_>>();
-                        for (i, envelope) in envelopes.into_iter().enumerate() {
-                            openings.push(Opening {
-                                envelope,
-                                branch: Branch::prove(&leaves, i).ok_or_else(invalid)?,
-                            });
-                        }
-                        Some((dk, generation, root(&leaves), true))
+                        let (root, proofs) = Branch::prove_all(&leaves).ok_or_else(invalid)?;
+                        openings.extend(
+                            envelopes
+                                .into_iter()
+                                .zip(proofs)
+                                .map(|(envelope, branch)| Opening { envelope, branch }),
+                        );
+                        Some((dk, generation, root, true))
                     }
                 };
                 if let Some((dk, generation, root, rotate)) = distribution {
