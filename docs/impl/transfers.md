@@ -591,7 +591,9 @@ a fresh pair each time, so run those with `DRIVE_BENCH_REPEAT=1` and
 increment `DRIVE_BENCH_FIRST` to select the next input. Both apps support
 `DRIVE_BENCH_DATA_ROOT` for external file storage or `DRIVE_BENCH_S3=1`
 with a dedicated [test bucket and prefix](../scale.md). Each result
-records the storage backend. Keep the input directory across comparisons.
+records the storage backend. To require NFS or use FoundationDB with S3,
+follow the [storage selection instructions](../scale.md#measure-drive-in-a-browser).
+Keep the input directory across comparisons.
 
 ### Measure an attachment in an application database
 

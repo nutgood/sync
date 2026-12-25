@@ -8,8 +8,9 @@ if [[ ! $trials =~ ^([1-9][0-9]?|100)$ ]]; then
     echo 'Set DRIVE_BENCH_REPEAT to a number from 1 to 100.' >&2
     exit 2
 fi
-if [[ -n ${DRIVE_BENCH_DATABASE_FILE:-} || -n ${DRIVE_BENCH_DATA_ROOT:-} || ${DRIVE_BENCH_S3:-} == 1 ]]; then
-    echo 'This command creates disposable local stores. For PostgreSQL and S3 see docs/impl/transfers.md.' >&2
+if [[ -n ${DRIVE_BENCH_DATABASE_FILE:-} || -n ${DRIVE_BENCH_DATA_ROOT:-} ||
+      ${DRIVE_BENCH_S3:-} == 1 || ${DRIVE_BENCH_FDB:-} == 1 || ${DRIVE_BENCH_NFS:-} == 1 ]]; then
+    echo 'This command creates disposable local stores. For PostgreSQL, FoundationDB and S3 see docs/impl/transfers.md.' >&2
     exit 2
 fi
 unset DRIVE_TEST_BUNDLE DRIVE_BENCH_WEB

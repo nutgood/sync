@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { driveWeb } from "../drive-web";
 import { Instance } from "../fixtures";
 import { relay } from "./link";
@@ -7,27 +7,42 @@ export type StorageTarget = { settings: NodeJS.ProcessEnv; root?: string };
 
 // Each test creates a new installation. Ordinary browser tests always get
 // local storage, even if the parent shell has benchmark variables set.
-export function benchmarkStorage(installations: number): StorageTarget {
-  const env = process.env;
+export function benchmarkStorage(installations: number, env = process.env): StorageTarget {
   const settings: NodeJS.ProcessEnv = {};
-  if (env.DRIVE_BENCH_DATABASE_FILE) {
+  const foundation = env.DRIVE_BENCH_FDB === "1";
+  if (foundation || env.DRIVE_BENCH_DATABASE_FILE) {
     if (installations !== 1 || (env.DRIVE_TRANSFER_BENCH === "1" && env.DRIVE_SELECTION_BENCH === "1")) {
       throw Error("Use a fresh disposable database for each benchmark installation");
     }
+  }
+  if (foundation) {
+    const cluster = env.FSYNC_TEST_FDB_CLUSTER_FILE;
+    const prefix = env.FSYNC_TEST_FDB_PREFIX;
+    if (env.DRIVE_BENCH_DATABASE_FILE || env.DRIVE_BENCH_DATA_ROOT || env.DRIVE_BENCH_S3 !== "1")
+      throw Error("Select FoundationDB with a dedicated S3 prefix and no other storage backend");
+    if (!cluster || !isAbsolute(cluster) || !prefix || !/^[a-f0-9]{16}$/i.test(prefix))
+      throw Error("Supply a disposable FoundationDB cluster file and a fresh 16-digit hex prefix");
+    settings.FSYNC_FDB_CLUSTER_FILE = cluster;
+    settings.FSYNC_FDB_PREFIX = prefix;
+  } else if (env.DRIVE_BENCH_DATABASE_FILE) {
     settings.FSYNC_DATABASE_URL_FILE = env.DRIVE_BENCH_DATABASE_FILE;
   }
   if (env.DRIVE_BENCH_S3 === "1") {
     for (const [key, value] of Object.entries(env)) {
       if (key.startsWith("FSYNC_TEST_S3_")) settings[key.replace("FSYNC_TEST_", "FSYNC_")] = value;
     }
-    if (!settings.FSYNC_DATABASE_URL_FILE || !settings.FSYNC_S3_BUCKET ||
+    if ((!foundation && !settings.FSYNC_DATABASE_URL_FILE) || !settings.FSYNC_S3_BUCKET ||
         !settings.FSYNC_S3_PREFIX?.replaceAll("/", "").trim()) {
       throw Error("Supply a disposable benchmark database, test bucket and unique prefix");
     }
   }
   const root = env.DRIVE_BENCH_DATA_ROOT;
-  if (root && !settings.FSYNC_DATABASE_URL_FILE) {
+  if (root && (!settings.FSYNC_DATABASE_URL_FILE || settings.FSYNC_S3_BUCKET)) {
     throw Error("Use a disposable PostgreSQL database with an external storage root");
+  }
+  if (env.DRIVE_BENCH_NFS === "1") {
+    if (!root) throw Error("Select an NFS storage root with a fresh PostgreSQL database");
+    settings.FSYNC_REQUIRE_NFS = "true";
   }
   return {settings, root};
 }
@@ -35,7 +50,8 @@ export function benchmarkStorage(installations: number): StorageTarget {
 // Both deployments run on loopback with a fresh account. In split mode,
 // only Sync traffic uses the shaped link. The UI loads before timing.
 export async function transferHost({settings, root}: StorageTarget = {settings: {}}, clientId?: string) {
-  const backend = settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
+  const backend = settings.FSYNC_REQUIRE_NFS ? "postgres-nfs" : settings.FSYNC_FDB_CLUSTER_FILE ? "foundationdb-s3" :
+    settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
   const { DRIVE_BENCH_WEB: assets, DRIVE_BENCH_WEB_BIN, DRIVE_WEB_BIN } = process.env;
   const bin = DRIVE_BENCH_WEB_BIN || (clientId ? DRIVE_WEB_BIN : undefined);
   if (clientId && !bin) throw Error("A standalone browser app requires a separate web server");
