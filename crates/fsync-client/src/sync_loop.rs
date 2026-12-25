@@ -84,6 +84,12 @@ pub(crate) fn parse_log(s: &SpaceId, body: &[u8]) -> Result<Vec<(u64, Head, Vec<
 
 /// C-15.3: catches one space up over HTTP (rollback checks, keyring, log pages).
 pub(crate) async fn catch_up(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    catch_up_covered(inner, cell).await.map(|_| ())
+}
+
+/// A successful partial pull is useful for browsing, but cannot rule out an
+/// accepted write. Only return true after verifying through the advertised tip.
+pub(crate) async fn catch_up_covered(inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
     cell.check_not_faulted()?;
     let mut st = cell.state.lock().await;
     let r = catch_up_locked(inner, cell, &mut st).await;
@@ -108,7 +114,7 @@ async fn catch_up_locked(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut crate::inner::SpaceState,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let s = cell.id;
     // Step 1: position and rollback checks (C-8.1 step 3, C-9.4).
     let summary = space_summary(inner, cell).await?;
@@ -141,7 +147,7 @@ async fn catch_up_locked(
     // Do not install an opaque, unsupported checkpoint on a cold device.
     // Keep this space paused without blocking other spaces in the account.
     if cell.view().is_none() || cell.check_engine().is_err() {
-        return Ok(());
+        return Ok(false);
     }
     // Step 3: bootstrap (C-9.7) or log pages.
     let rec = cell.rec();
@@ -156,12 +162,12 @@ async fn catch_up_locked(
         match f {
             Some(f) => {
                 if !crate::checkpoint::bootstrap(inner, cell, st, f).await? {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             None => {
                 *cell.status.borrow_mut() = SpaceStatus::KeyUnavailable;
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -182,12 +188,12 @@ async fn catch_up_locked(
         let key_limited = fresh && f.is_some_and(|f| f > 0);
         if f.is_none() {
             *cell.status.borrow_mut() = SpaceStatus::KeyUnavailable;
-            return Ok(());
+            return Ok(false);
         }
         if (truncated || key_limited)
             && !crate::checkpoint::bootstrap(inner, cell, st, f.unwrap_or(0)).await?
         {
-            return Ok(());
+            return Ok(false);
         }
     }
     let mut redirected = false;
@@ -229,7 +235,7 @@ async fn catch_up_locked(
                 {
                     continue;
                 }
-                return Ok(());
+                return Ok(false);
             }
             r => r?,
         };
@@ -250,7 +256,7 @@ async fn catch_up_locked(
     crate::checkpoint::process(inner, cell, st).await?;
     // C-5.3 item 5: rewrap intents of this device's verified history breaks.
     crate::membership::run_duties_for(inner, cell, st).await?;
-    Ok(())
+    Ok(cell.rec.borrow().seq >= summary.seq)
 }
 
 /// C-13.4 trigger "on each space-list refresh": completes accepted invitations of spaces

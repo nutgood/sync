@@ -2,6 +2,10 @@
 //! (C-12.3), verifying other members' checkpoints with rebase or objection (C-12.4), and
 //! bootstrapping a space from one (C-9.7).
 
+pub(crate) mod pending;
+#[cfg(test)]
+mod receipt_tests;
+
 use std::rc::Rc;
 
 use fsync_prolly::{
@@ -22,7 +26,8 @@ use crate::events::Event;
 use crate::host::{BlobKind, WriteBatch};
 use crate::inner::{Inner, KeyringView, SpaceCell, SpaceState, SpaceStatus};
 use crate::keyring::keys::{Deriver, EpochKeys};
-use crate::store::{TreeBase, put_rec, seq_key, table};
+use crate::log::receipts::Receipts;
+use crate::store::{Intent, TreeBase, outbox_key, put_rec, seq_key, table};
 use crate::tree::{ClientPages, VerifiedTree};
 
 /// One checkpoint eligible for C-9.7 step 1, with its epoch `e(c)`.
@@ -378,9 +383,11 @@ async fn adopt(
             // A network or storage error is not evidence against this checkpoint.
             Err(e) => return Err(e),
         };
-        if pinned.is_some() {
-            verify_replacement_head(inner, cell, &view, c).await?;
-        }
+        let extension = if pinned.is_some() {
+            verify_replacement_head(inner, cell, &view, c).await?
+        } else {
+            skipped_prefix(inner, cell, &view, c.info.seq).await?
+        };
         if pinned.is_some() && c.info.seq <= rec.seq {
             rebase(
                 inner,
@@ -395,7 +402,7 @@ async fn adopt(
             )
             .await?;
         } else {
-            install(inner, cell, st, c, tree).await?;
+            install(inner, cell, st, c, tree, extension).await?;
         }
         *cell.status.borrow_mut() = if disputed {
             SpaceStatus::Disputed
@@ -417,6 +424,186 @@ async fn adopt(
     Ok(false)
 }
 
+/// The outbox sends only one unverified batch per space. Do not modify
+/// durable state until its entire extension matches the checkpoint head.
+#[derive(Default)]
+struct Extension {
+    device_seq: u64,
+    own: Option<OwnWrite>,
+    expired: Option<Intent>,
+    orphan: Option<u64>,
+    heads: std::collections::BTreeMap<u64, fsync_proto::ids::Head>,
+}
+
+struct OwnWrite {
+    id: u64,
+    seq: u64,
+    ops: Vec<crate::log::apply::DecodedOp>,
+}
+
+impl OwnWrite {
+    /// We cannot replay the reducer against a base whose pages were
+    /// released. Only release staged files still provable at their exact
+    /// positions in the new tree. A compacted document or a superseded
+    /// upload stays exportable rather than assuming the edit took effect.
+    async fn visible(&self, tree: &VerifiedTree, intent: &Intent) -> Result<bool, Error> {
+        use crate::tree::terr;
+        if crate::document::has_draft(intent) {
+            return Ok(false);
+        }
+        if intent.uploads.is_empty() {
+            return Ok(true);
+        }
+        for (i, local) in intent.ops.iter().enumerate() {
+            if local.kind != "version" {
+                continue;
+            }
+            let index = i as u32;
+            let Some(v) = self
+                .ops
+                .get(i)
+                .filter(|op| op.index == index)
+                .and_then(|op| op.version.as_ref())
+            else {
+                return Ok(false);
+            };
+            let pos = OpPos {
+                seq: self.seq,
+                idx: index,
+            };
+            if tree.state.path(v.node_id).await.map_err(terr)?.is_none()
+                || !tree
+                    .state
+                    .record(v.node_id)
+                    .await
+                    .map_err(terr)?
+                    .is_some_and(|r| {
+                        r.heads.iter().any(|h| {
+                            h.pos == pos
+                                && h.version_id == v.version_id.0
+                                && h.manifest_id == v.manifest_id.map(|id| id.0)
+                        })
+                    })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn settle(
+        self,
+        inner: &Inner,
+        s: SpaceId,
+        tree: &VerifiedTree,
+        b: &mut WriteBatch,
+        receipts: &mut Receipts,
+    ) -> Result<(), Error> {
+        let intent = inner
+            .db
+            .get_rec::<Intent>(table::OUTBOX, &outbox_key(&s, self.id))
+            .await?
+            .ok_or_else(|| Error::Protocol("missing outbox entry for verified batch".into()))?;
+        for op in &self.ops {
+            crate::log::receipts::record_version(b, &s, self.seq, op);
+        }
+        if self.visible(tree, &intent).await? {
+            receipts.confirm(inner, b, s, &intent, self.seq).await?;
+        } else {
+            receipts.retain(b, s, intent, crate::outbox::WRITE_CONFLICT);
+        }
+        Ok(())
+    }
+}
+
+/// When the server has removed a log prefix, the first keyring entry
+/// after signing bounds the positions at which it could accept the write.
+/// If only one record is missing through that signed anchor, verify our
+/// exact stored bytes as usual. Never infer success from a POST reply.
+async fn skipped_prefix(
+    inner: &Inner,
+    cell: &SpaceCell,
+    view: &KeyringView,
+    through: u64,
+) -> Result<Extension, Error> {
+    use crate::log::verify::{GroupCtx, Outcome, verify_record};
+    use crate::store::{OwnBatch, own_batch_key};
+    let s = cell.id;
+    let rec = cell.rec();
+    let mut extension = Extension::default();
+    if through <= rec.seq || rec.device_seq == 0 {
+        return Ok(extension);
+    }
+    let Some(row) = inner
+        .db
+        .get_rec::<OwnBatch>(table::OWN_BATCH, &own_batch_key(&s, rec.device_seq))
+        .await?
+    else {
+        return Ok(extension);
+    };
+    let Some(intent) = inner
+        .db
+        .get_rec::<Intent>(table::OUTBOX, &outbox_key(&s, row.intent_id))
+        .await?
+    else {
+        extension.orphan = Some(rec.device_seq);
+        return Ok(extension);
+    };
+    let Some(signed) = &intent.signed else {
+        extension.orphan = Some(rec.device_seq);
+        return Ok(extension);
+    };
+    if signed.keyring_len >= view.state.len() {
+        return Ok(extension);
+    }
+    let (seq, head) = view.state.log_anchor(signed.keyring_len);
+    if seq <= rec.seq || seq > through {
+        // No earlier possible slot, or the batch may still appear in the
+        // suffix. In the latter case resolve only after verifying that tail.
+        return Ok(extension);
+    }
+    if seq == rec.seq + 1 {
+        if fsync_proto::log::log_head(&rec.head, &signed.bytes.0) == head {
+            let me = inner.identity.borrow().as_ref().map(|i| i.device_id());
+            let mut ctx = GroupCtx::new(s, rec, me);
+            let Outcome::Verified(record) =
+                verify_record(inner, &mut ctx, view, seq, head, &signed.bytes.0).await?
+            else {
+                return Err(Error::Protocol("cannot verify last anchored write".into()));
+            };
+            if record.own_intent != Some(intent.id) {
+                return Err(Error::Protocol(
+                    "anchored batch has no matching write".into(),
+                ));
+            }
+            let ops = decode_extension(inner, &s, view, &record)?;
+            extension.own = Some(OwnWrite {
+                id: intent.id,
+                seq,
+                ops,
+            });
+        }
+    } else {
+        extension.expired = Some(intent);
+    }
+    Ok(extension)
+}
+
+fn decode_extension(
+    inner: &Inner,
+    s: &SpaceId,
+    view: &KeyringView,
+    record: &crate::log::verify::VerifiedRecord,
+) -> Result<Vec<crate::log::apply::DecodedOp>, Error> {
+    let epoch = record.batch.ops.first().map_or(0, |op| op.epoch);
+    let keys = Deriver::new(inner).epoch_keys(s, epoch);
+    crate::log::apply::decode_ops(inner, s, view, keys.as_deref(), &record.batch, record.seq)
+        .map_err(|stop| match stop {
+            crate::log::verify::Stop::KeyUnavailable => Error::KeyUnavailable,
+            _ => Error::Protocol("cannot decode checkpoint log extension".into()),
+        })
+}
+
 /// Unlike a cold bootstrap, the log still extends our verified position. Check
 /// that extension in scratch space without reading any pages from the old tree.
 async fn verify_replacement_head(
@@ -424,11 +611,12 @@ async fn verify_replacement_head(
     cell: &SpaceCell,
     view: &KeyringView,
     c: &Candidate,
-) -> Result<(), Error> {
+) -> Result<Extension, Error> {
     use crate::log::verify::{GroupCtx, Outcome, verify_record};
     let s = cell.id;
     let me = inner.identity.borrow().as_ref().map(|i| i.device_id());
     let mut ctx = GroupCtx::new(s, cell.rec(), me);
+    let mut own = None;
     while ctx.rec.seq < c.info.seq {
         let after = ctx.rec.seq;
         let body = inner
@@ -438,20 +626,10 @@ async fn verify_replacement_head(
         for (seq, head, bytes) in crate::sync_loop::parse_log(&s, &body)? {
             match verify_record(inner, &mut ctx, view, seq, head, &bytes).await? {
                 Outcome::Verified(record) => {
-                    let epoch = record.batch.ops.first().map_or(0, |op| op.epoch);
-                    let keys = Deriver::new(inner).epoch_keys(&s, epoch);
-                    crate::log::apply::decode_ops(
-                        inner,
-                        &s,
-                        view,
-                        keys.as_deref(),
-                        &record.batch,
-                        seq,
-                    )
-                    .map_err(|stop| match stop {
-                        crate::log::verify::Stop::KeyUnavailable => Error::KeyUnavailable,
-                        _ => Error::Protocol("cannot decode checkpoint log extension".into()),
-                    })?;
+                    let ops = decode_extension(inner, &s, view, &record)?;
+                    if let Some(id) = record.own_intent {
+                        own = Some(OwnWrite { id, seq, ops });
+                    }
                     ctx.advance(&record);
                 }
                 Outcome::Skip => continue,
@@ -479,7 +657,13 @@ async fn verify_replacement_head(
             .at_n(c.info.keyring_n),
         ));
     }
-    Ok(())
+    Ok(Extension {
+        device_seq: ctx.rec.device_seq,
+        own,
+        expired: None,
+        orphan: None,
+        heads: ctx.heads,
+    })
 }
 
 /// C-9.7 step 2: the new position and base, committed together; rows of the old range
@@ -490,9 +674,11 @@ async fn install(
     st: &mut SpaceState,
     c: &Candidate,
     tree: VerifiedTree,
+    extension: Extension,
 ) -> Result<(), Error> {
     let s = cell.id;
     let mut rec = cell.rec();
+    rec.device_seq = rec.device_seq.max(extension.device_seq);
     rec.seq = c.info.seq;
     rec.head = c.info.head;
     rec.base_seq = c.info.seq;
@@ -518,6 +704,11 @@ async fn install(
             b.delete(table::ANCHOR_CHECK, k);
         }
     }
+    // Keep the record-by-record evidence for a sent write that is
+    // absent from a fully verified extension, including across restart.
+    for (seq, head) in extension.heads {
+        b.put(table::LOG_HEAD, seq_key(&s, seq), head.0.to_vec());
+    }
     if c.info.seq > 0 {
         b.put(
             table::LOG_HEAD,
@@ -525,11 +716,23 @@ async fn install(
             c.info.head.0.to_vec(),
         );
     }
+    let mut receipts = Receipts::default();
+    if let Some(slot) = extension.orphan {
+        b.delete(table::OWN_BATCH, crate::store::own_batch_key(&s, slot));
+    }
+    if let Some(intent) = extension.expired {
+        receipts.expire(inner, &mut b, s, &mut rec, intent).await?;
+    }
+    if let Some(write) = extension.own {
+        write.settle(inner, s, &tree, &mut b, &mut receipts).await?;
+    }
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
     inner.db.commit(b).await?;
     *cell.rec.borrow_mut() = rec;
     st.tree = Some(tree);
     crate::tree::invalidate(cell);
+    receipts.finish(inner, s).await?;
+    inner.wake(crate::inner::Wake::Outbox(s));
     let seq = c.info.seq;
     inner.emit(crate::events::Event::SpaceUpdated { space: s, seq });
     Ok(())
@@ -1100,6 +1303,44 @@ pub(crate) async fn upload(
     .await
 }
 
+/// Sign the prepared tree and the current log anchor as distinct positions.
+fn checkpoint_request(
+    cell: &SpaceCell,
+    id: &crate::inner::Identity,
+    p: &Prepared,
+    lease: Option<String>,
+) -> Result<(u32, Vec<u8>), Error> {
+    let s = cell.id;
+    let view = cell.view().ok_or(Error::KeyUnavailable)?;
+    let rec = cell.rec();
+    let entry = crate::keyring::build::sign_entry(
+        crate::keyring::build::Position {
+            space_id: s,
+            n: view.state.len(),
+            prev: fsync_proto::ids::Hash32(view.state.head_hash().0),
+            log_seq: rec.seq,
+            log_head: rec.head,
+        },
+        KeyringBody::Checkpoint(fsync_proto::keyring::CheckpointBody {
+            seq: p.seq,
+            head: p.head,
+            edges_hash: fsync_proto::ids::EdgesHash(p.edges_hash),
+            state_hash: fsync_proto::ids::Hash32(p.state_hash),
+            manifest_id: p.manifest_id,
+        }),
+        &crate::keyring::build::Signer {
+            account_id: id.account_id(),
+            device_id: id.device_id(),
+            dsig: &id.creds.keys.sig,
+        },
+    )?;
+    let n = entry.n;
+    let mut expect = std::collections::BTreeMap::new();
+    expect.insert(s, rec.head);
+    let body = crate::keyring::build::encode_append(vec![entry], Vec::new(), expect, lease)?;
+    Ok((n, body))
+}
+
 /// C-12.2: writes a checkpoint of the space at its verified position, retrying
 /// `head_conflict`/`stale_keyring` after catching up and taking a lease (admins) after
 /// `HEAD_CONFLICT_RETRIES`; the entry is verified from the server like any other and the
@@ -1145,34 +1386,7 @@ pub(crate) async fn write(
         )
         .await?;
         // Step 5.
-        let view = cell.view().ok_or(Error::KeyUnavailable)?;
-        let rec = cell.rec();
-        let entry = crate::keyring::build::sign_entry(
-            crate::keyring::build::Position {
-                space_id: s,
-                n: view.state.len(),
-                prev: fsync_proto::ids::Hash32(view.state.head_hash().0),
-                log_seq: rec.seq,
-                log_head: rec.head,
-            },
-            KeyringBody::Checkpoint(fsync_proto::keyring::CheckpointBody {
-                seq: p.seq,
-                head: p.head,
-                edges_hash: fsync_proto::ids::EdgesHash(p.edges_hash),
-                state_hash: fsync_proto::ids::Hash32(p.state_hash),
-                manifest_id: p.manifest_id,
-            }),
-            &crate::keyring::build::Signer {
-                account_id: id.account_id(),
-                device_id: id.device_id(),
-                dsig: &id.creds.keys.sig,
-            },
-        )?;
-        let n = entry.n;
-        let mut expect = std::collections::BTreeMap::new();
-        expect.insert(s, rec.head);
-        let body =
-            crate::keyring::build::encode_append(vec![entry], Vec::new(), expect, lease.take())?;
+        let (n, body) = checkpoint_request(cell, &id, &p, lease.take())?;
         let r = inner.api.keyring_append(body).await;
         match r {
             Ok(_) => {}

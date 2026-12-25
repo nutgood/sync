@@ -234,6 +234,18 @@ pub fn outbox_key(s: &SpaceId, intent: u64) -> Vec<u8> {
     cat(&[&s.0, &intent.to_be_bytes()])
 }
 
+/// Small display hint for a portable, unsigned `write_conflict` row.
+pub(crate) const RECOVERY_PREFIX: &[u8] = b"recovery-reason\0";
+
+pub(crate) fn recovery_key(s: &SpaceId, id: u64) -> Vec<u8> {
+    cat(&[RECOVERY_PREFIX, &outbox_key(s, id)])
+}
+
+/// A receipt whose log proof has expired, never an active signing slot.
+pub(crate) fn archived_signature_key(s: &SpaceId, id: u64) -> Vec<u8> {
+    cat(&[b"recovery-signature\0", &outbox_key(s, id)])
+}
+
 /// `space_id || invite_id` (table 14).
 pub fn invite_secret_key(s: &SpaceId, i: &InviteId) -> Vec<u8> {
     cat(&[&s.0, &i.0])

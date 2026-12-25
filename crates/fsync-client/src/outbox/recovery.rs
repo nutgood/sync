@@ -238,3 +238,160 @@ fn removed_device_can_export_its_own_staged_bytes_after_reopen() {
     assert_eq!(recovered[0].1, body);
     assert_eq!(recovered[1], ("draft.txt".into(), b"draft".to_vec()));
 }
+
+/// An HTTP rejection arrives after a parallel catch-up has already
+/// committed. Exercise the response handler with its pre-request copy.
+#[test]
+fn late_rejection_cannot_resurrect_or_requeue_a_settled_write() {
+    use crate::log::receipts::Receipts;
+    use crate::store::{put_rec, table};
+    use fsync_proto::{ErrorCode, Problem};
+    for expired in [false, true] {
+        let (_, sync, space) = setup("receipt@example.org");
+        let s = space.id();
+        put(&space, "/draft", b"saved");
+        let cell = sync.inner.space_cell(&s).unwrap();
+        let id = block_on(space.pending()).unwrap()[0].intent;
+        block_on(super::sign_intent(&sync.inner, &cell, id)).unwrap();
+        let original = block_on(super::load_intent(&sync.inner, &s, id))
+            .unwrap()
+            .unwrap();
+        let signed = original.signed.as_ref().unwrap();
+        let mut receipts = Receipts::default();
+        let mut b = crate::host::WriteBatch::default();
+        let mut rec = cell.rec();
+        if expired {
+            block_on(receipts.expire(&sync.inner, &mut b, s, &mut rec, original.clone())).unwrap();
+        } else {
+            block_on(receipts.confirm(&sync.inner, &mut b, s, &original, rec.seq + 1)).unwrap();
+        }
+        put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+        block_on(sync.inner.db.commit(b)).unwrap();
+        *cell.rec.borrow_mut() = rec;
+        block_on(receipts.finish(&sync.inner, s)).unwrap();
+        let before = block_on(super::intents(&sync.inner, &s)).unwrap();
+        assert_eq!(before.len(), usize::from(expired));
+        for code in [
+            ErrorCode::QuotaExceeded,
+            ErrorCode::MissingChunk,
+            ErrorCode::InvalidRequest,
+            ErrorCode::NotWriter,
+            ErrorCode::StaleKeyring,
+            ErrorCode::BadDeviceSeq,
+        ] {
+            let result = block_on(super::handle_append_error(
+                &sync.inner,
+                &cell,
+                original.clone(),
+                signed,
+                crate::Error::server(Problem::new(code, "late response")),
+                &mut super::Retries::default(),
+                &mut crate::retry::Backoff::new(),
+            ))
+            .unwrap();
+            assert!(result.is_none());
+            assert_eq!(block_on(super::intents(&sync.inner, &s)).unwrap(), before);
+        }
+        if expired {
+            assert_eq!(
+                block_on(sync.export_pending_files(s, id)).unwrap()[0].1,
+                b"saved"
+            );
+        }
+    }
+}
+
+#[test]
+fn expired_maintenance_never_waits_for_user_recovery() {
+    use crate::log::receipts::Receipts;
+    use crate::store::{BreakDuty, Derivative, epoch_key, put_rec, table};
+    use fsync_proto::ids::{NodeTag, VersionId};
+    for kind in ["preview", "discard", "rewrap"] {
+        let (server, sync, space) = setup("duty@example.org");
+        let s = space.id();
+        if kind == "discard" {
+            let folder = block_on(space.mkdir("/example")).unwrap();
+            put(&space, "/example/to-remove", b"previous");
+            block_on(folder.delete()).unwrap();
+            let plan = block_on(space.plan_trash(&[folder.id()])).unwrap();
+            server.set_intercept(|req| {
+                (req.method == crate::host::Method::Post && req.url.ends_with("/log")).then(|| {
+                    crate::testing::flows::problem_resp(fsync_proto::ErrorCode::Unavailable)
+                })
+            });
+            assert!(block_on(space.discard_trash(plan)).is_err());
+        } else {
+            block_on(space.mkdir("/example")).unwrap();
+        }
+        let cell = sync.inner.space_cell(&s).unwrap();
+        let id = block_on(space.pending()).unwrap()[0].intent;
+        block_on(super::sign_intent(&sync.inner, &cell, id)).unwrap();
+        let mut row = block_on(super::load_intent(&sync.inner, &s, id))
+            .unwrap()
+            .unwrap();
+        match kind {
+            "discard" => assert!(row.discard_base_head.is_some()),
+            "preview" => {
+                row.derivative = Some(Derivative {
+                    tag: NodeTag([1; 32]),
+                    slot: 0,
+                    version: VersionId([2; 32]),
+                })
+            }
+            _ => {
+                let duty = BreakDuty {
+                    state: "checkpoint".into(),
+                    intents: vec![id],
+                    anchor_seq: cell.rec().seq,
+                };
+                let mut b = crate::host::WriteBatch::default();
+                put_rec(&mut b, table::BREAK_DUTY, epoch_key(&s, 1), &duty);
+                block_on(sync.inner.db.commit(b)).unwrap();
+            }
+        }
+        let tombstone = row
+            .ops
+            .iter()
+            .find(|op| op.kind == "tombstone")
+            .and_then(crate::store::plain_version_id)
+            .map(|v| crate::store::version_idx_key(&s, &v));
+        if kind == "discard" {
+            assert!(
+                block_on(
+                    sync.inner
+                        .db
+                        .get(table::VERSION_IDX, tombstone.as_ref().unwrap())
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+        let mut receipts = Receipts::default();
+        let mut b = crate::host::WriteBatch::default();
+        let mut rec = cell.rec();
+        block_on(receipts.expire(&sync.inner, &mut b, s, &mut rec, row)).unwrap();
+        block_on(sync.inner.db.commit(b)).unwrap();
+        block_on(receipts.finish(&sync.inner, s)).unwrap();
+        assert!(
+            block_on(sync.inner.db.scan_prefix(table::OWN_BATCH, &s.0))
+                .unwrap()
+                .is_empty()
+        );
+        if let Some(key) = tombstone {
+            assert!(
+                block_on(sync.inner.db.get(table::VERSION_IDX, &key))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let rows = block_on(super::intents(&sync.inner, &s)).unwrap();
+        if kind == "rewrap" {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, id);
+            assert!(rows[0].signed.is_none());
+            assert_eq!(rows[0].state, crate::store::IntentState::Ready);
+        } else {
+            assert!(rows.is_empty());
+        }
+    }
+}

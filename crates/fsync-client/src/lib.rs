@@ -465,6 +465,7 @@ impl Sync {
         sync_loop::collect_blobs(&inner).await?;
         pins::load(&inner).await?;
         objects::cache::load(&inner).await?;
+        outbox::prune_recovery(&inner).await?;
         outbox::refresh_counts(&inner).await?;
         // C-5.3 item 5: pending history-break duties resume at open (the local rewrap
         // stage; the checkpoint stage runs with the sync loop).

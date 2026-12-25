@@ -74,9 +74,7 @@ impl crate::Sync {
             let space = key.get(..16).and_then(SpaceId::from_bytes).ok_or_else(|| {
                 Error::Store(crate::host::StoreError::Corrupt("outbox key".into()))
             })?;
-            let intent: Intent = fsync_proto::from_slice(&bytes).map_err(|e| {
-                Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}")))
-            })?;
+            let intent = decode_intent(&self.inner, &space, &bytes).await?;
             writes.push((space, PendingWrite::from(&intent)));
         }
         Ok(writes)
@@ -292,16 +290,21 @@ async fn unreachable(
                 return Ok(DESTINATION_DISCARDED);
             }
         }
-    } else if intents(inner, space).await?.iter().any(|row| {
+    } else if let Some(parent) = intents(inner, space).await?.iter().find(|row| {
         row.id < intent
-            && row.blocked.as_deref() == Some(DESTINATION_DISCARDED)
             && recovery_only(row)
             && row.ops.iter().any(|op| {
                 matches!(crate::tree::plain_input(op),
                     Some(Input::Tree(TreeOp::Create { node: created, .. })) if created == node)
             })
     }) {
-        return Ok(DESTINATION_DISCARDED);
+        return Ok(
+            if parent.blocked.as_deref() == Some(DESTINATION_DISCARDED) {
+                DESTINATION_DISCARDED
+            } else {
+                DEPENDENCY_UNAVAILABLE
+            },
+        );
     }
     Ok(DESTINATION_UNREACHABLE)
 }
@@ -399,15 +402,72 @@ async fn invalid_destination(
     Ok(None)
 }
 
+/// The on-disk conflict stays readable and non-retryable by earlier
+/// clients. Newer clients retrieve the more specific reason separately.
+pub(crate) fn put_recovery(b: &mut WriteBatch, s: &SpaceId, i: &mut Intent) {
+    debug_assert!(recovery_only(i));
+    if i.blocked.as_deref().is_some_and(|r| {
+        matches!(
+            r,
+            CONFIRMATION_EXPIRED | DESTINATION_DISCARDED | RESTORE_EXPIRED | DEPENDENCY_UNAVAILABLE
+        )
+    }) && let Some(reason) = i.blocked.replace(WRITE_CONFLICT.into())
+    {
+        put_rec(b, table::META, crate::store::recovery_key(s, i.id), &reason);
+    }
+    put_rec(b, table::OUTBOX, outbox_key(s, i.id), i);
+}
+
+fn forget_recovery(b: &mut WriteBatch, s: &SpaceId, id: u64) {
+    b.delete(table::META, crate::store::recovery_key(s, id));
+    b.delete(table::META, crate::store::archived_signature_key(s, id));
+}
+
+/// A previous version can discard a conflict without knowing about
+/// its display hint. Drop those orphan hints and signatures on open.
+pub(crate) async fn prune_recovery(inner: &Inner) -> Result<(), Error> {
+    use crate::store::RECOVERY_PREFIX;
+    let mut b = WriteBatch::default();
+    for (key, _) in inner.db.scan_prefix(table::META, RECOVERY_PREFIX).await? {
+        let key = &key[RECOVERY_PREFIX.len()..];
+        let (space, id) = key
+            .split_at_checked(16)
+            .and_then(|(s, id)| {
+                Some((
+                    SpaceId::from_bytes(s)?,
+                    u64::from_be_bytes(id.try_into().ok()?),
+                ))
+            })
+            .ok_or_else(|| crate::StoreError::Corrupt("recovery key".into()))?;
+        if inner.db.get(table::OUTBOX, key).await?.is_none() {
+            forget_recovery(&mut b, &space, id);
+        }
+    }
+    if !b.ops.is_empty() {
+        inner.db.commit(b).await?;
+    }
+    Ok(())
+}
+
+async fn decode_intent(inner: &Inner, s: &SpaceId, bytes: &[u8]) -> Result<Intent, Error> {
+    let mut i: Intent = fsync_proto::from_slice(bytes)
+        .map_err(|e| crate::StoreError::Corrupt(format!("intent: {e}")))?;
+    if i.blocked.as_deref() == Some(WRITE_CONFLICT)
+        && let Some(reason) = inner
+            .db
+            .get_rec::<String>(table::META, &crate::store::recovery_key(s, i.id))
+            .await?
+    {
+        i.blocked = Some(reason);
+    }
+    Ok(i)
+}
+
 /// Every intent of a space, in `id` order (C-16.3).
 pub(crate) async fn intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, Error> {
     let mut v = Vec::new();
     for (_, b) in inner.db.scan_prefix(table::OUTBOX, &s.0).await? {
-        v.push(
-            fsync_proto::from_slice::<Intent>(&b).map_err(|e| {
-                Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}")))
-            })?,
-        );
+        v.push(decode_intent(inner, s, &b).await?);
     }
     Ok(v)
 }
@@ -415,7 +475,9 @@ pub(crate) async fn intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, E
 /// An acknowledged write that could not take effect keeps its staged data
 /// for local export. It consumed a device sequence and must never be resent.
 pub(crate) const WRITE_CONFLICT: &str = "write_conflict";
+pub(crate) const CONFIRMATION_EXPIRED: &str = "confirmation_expired";
 const RESTORE_EXPIRED: &str = "restore_expired";
+const DEPENDENCY_UNAVAILABLE: &str = "dependency_unavailable";
 const DESTINATION_DISCARDED: &str = "destination_discarded";
 const DESTINATION_UNREACHABLE: &str = "destination_unreachable";
 
@@ -428,6 +490,8 @@ fn recovery_only(i: &Intent) -> bool {
             i.blocked.as_deref(),
             Some(
                 WRITE_CONFLICT
+                    | CONFIRMATION_EXPIRED
+                    | DEPENDENCY_UNAVAILABLE
                     | RESTORE_EXPIRED
                     | DESTINATION_DISCARDED
                     | crate::document::CONFLICT
@@ -585,13 +649,14 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
     let mut bytes = 0u64;
     let mut blocked = Vec::new();
     for (k, v) in inner.db.scan(table::OUTBOX, &[], None, usize::MAX).await? {
-        let i: Intent = fsync_proto::from_slice(&v)
-            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}"))))?;
+        let s = k
+            .get(..16)
+            .and_then(SpaceId::from_bytes)
+            .ok_or_else(|| crate::StoreError::Corrupt("outbox key".into()))?;
+        let i = decode_intent(inner, &s, &v).await?;
         n += 1;
         bytes += i.pending_bytes;
-        if i.state == IntentState::Blocked
-            && let Some(s) = SpaceId::from_bytes(&k[..16])
-        {
+        if i.state == IntentState::Blocked {
             blocked.push((
                 s,
                 i.id,
@@ -628,13 +693,15 @@ pub(crate) async fn block(
     i.state = IntentState::Blocked;
     i.blocked = Some(code.as_str().to_string());
     if recovery_only(&i) {
+        let mut b = WriteBatch::default();
         i.pending_bytes = 0;
-    }
-    put_intent(inner, s, &i).await?;
-    if recovery_only(&i)
-        && let Some(cell) = inner.space_cell(s)
-    {
-        crate::tree::invalidate(&cell);
+        put_recovery(&mut b, s, &mut i);
+        inner.db.commit(b).await?;
+        if let Some(cell) = inner.space_cell(s) {
+            crate::tree::invalidate(&cell);
+        }
+    } else {
+        put_intent(inner, s, &i).await?;
     }
     refresh_counts(inner).await?;
     inner.emit(Event::WriteBlocked {
@@ -752,19 +819,23 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
 /// Re-signing (C-9.5): deletes the `own_batch` row, sets `space.device_seq` back to
 /// `signed.device_seq - 1` (or to `device_seq_floor` when the server is ahead), clears
 /// `signed`, in one commit. Only for definitive rejections.
-pub(crate) async fn unsign(
+async fn unsign(
     inner: &Inner,
     cell: &SpaceCell,
-    id: u64,
+    original: &Intent,
     device_seq_floor: Option<u64>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
+    let id = original.id;
     let s = cell.id;
     let _g = cell.state.lock().await;
     let Some(mut intent) = load_intent(inner, &s, id).await? else {
-        return Ok(());
+        return Ok(false);
     };
+    if recovery_only(&intent) || intent.signed != original.signed {
+        return Ok(false);
+    }
     let Some(signed) = intent.signed.take() else {
-        return Ok(());
+        return Ok(false);
     };
     let mut rec = cell.rec();
     rec.device_seq = match device_seq_floor {
@@ -778,6 +849,35 @@ pub(crate) async fn unsign(
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
     inner.db.commit(b).await?;
     *cell.rec.borrow_mut() = rec;
+    Ok(true)
+}
+
+/// Remove a provisional version. A confirmed batch writes its durable
+/// index in the same commit, so a read of the old index cannot decide
+/// whether to delete it. A discarded batch has no replacement index.
+pub(crate) async fn forget_staged_versions(
+    inner: &Inner,
+    b: &mut WriteBatch,
+    s: &SpaceId,
+    intent: &Intent,
+    confirmed: bool,
+) -> Result<(), Error> {
+    let seq = crate::objects::local_seq(intent.id);
+    for (i, op) in intent.ops.iter().enumerate() {
+        if let (Some(n), "version" | "tombstone" | "moved") = (op.node_id, op.kind.as_str()) {
+            b.delete(table::VERSION, version_key(s, &n, seq, i as u32));
+            if !confirmed && let Some(v) = crate::store::plain_version_id(op) {
+                // A verified record can already supersede this local index,
+                // including the acknowledged version of a hidden file.
+                let key = crate::store::version_idx_key(s, &v);
+                if inner.db.get(table::VERSION_IDX, &key).await?
+                    == Some(crate::store::version_idx_value(&n, seq, i as u32))
+                {
+                    b.delete(table::VERSION_IDX, key);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -796,6 +896,9 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
     }
     let mut b = WriteBatch::default();
     b.delete(table::OUTBOX, outbox_key(&s, id));
+    if recovery_only(&intent) {
+        forget_recovery(&mut b, &s, id);
+    }
     if crate::document::has_draft(&intent) {
         b.delete(table::DOCUMENT_DRAFT, outbox_key(&s, id));
     }
@@ -814,22 +917,7 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
     for m in &intent.uploads {
         b.delete(table::PENDING_OBJ, crate::store::pending_obj_key(&s, m));
     }
-    let seq = crate::objects::local_seq(intent.id);
-    for (i, op) in intent.ops.iter().enumerate() {
-        if let (Some(n), "version" | "tombstone" | "moved") = (op.node_id, op.kind.as_str()) {
-            b.delete(table::VERSION, version_key(&s, &n, seq, i as u32));
-            if let Some(v) = crate::store::plain_version_id(op) {
-                // A verified record can already supersede this local index,
-                // including the acknowledged version of a hidden file.
-                let key = crate::store::version_idx_key(&s, &v);
-                if inner.db.get(table::VERSION_IDX, &key).await?
-                    == Some(crate::store::version_idx_value(&n, seq, i as u32))
-                {
-                    b.delete(table::VERSION_IDX, key);
-                }
-            }
-        }
-    }
+    forget_staged_versions(inner, &mut b, &s, &intent, false).await?;
     // Pending blobs of the cancelled jobs go after their rows (C-2.4 rule).
     let mut blobs = Vec::new();
     for m in &intent.uploads {
@@ -999,8 +1087,11 @@ async fn flush_locked(
                                 >= 2
                         })
                         && needs_validation(&i)
-                        && let Some(code @ (DESTINATION_DISCARDED | RESTORE_EXPIRED)) =
-                            invalid_destination(inner, cell, &mut st, &i).await?
+                        && let Some(
+                            code @ (DESTINATION_DISCARDED
+                            | RESTORE_EXPIRED
+                            | DEPENDENCY_UNAVAILABLE),
+                        ) = invalid_destination(inner, cell, &mut st, &i).await?
                     {
                         block(inner, &s, i, ErrorCode::Other(code.into())).await?;
                         continue;
@@ -1092,13 +1183,13 @@ async fn flush_locked(
         match r {
             Ok(_) => {
                 inner.set_online(true);
-                // C-9.6: the response is not trusted; fetch and verify.
-                crate::sync_loop::catch_up(inner, cell).await?;
+                // C-9.6: the response is not trusted. Fetch and verify.
+                let covered = crate::sync_loop::catch_up_covered(inner, cell).await?;
+                if !covered {
+                    return Ok(Flushed::RetryAfter(backoff.next_delay()));
+                }
                 backoff.reset();
-                if load_intent(inner, &s, first.id)
-                    .await?
-                    .is_some_and(|i| !recovery_only(&i))
-                {
+                if !reconciled(inner, cell, first.id, &signed).await? {
                     return Ok(Flushed::Waiting);
                 }
             }
@@ -1123,6 +1214,35 @@ struct Retries {
     redirects: u32,
 }
 
+async fn reconciled(
+    inner: &Inner,
+    cell: &SpaceCell,
+    id: u64,
+    signed: &SignedBatch,
+) -> Result<bool, Error> {
+    let r = crate::checkpoint::pending::reconcile(inner, cell, id, signed).await;
+    crate::log::guard(inner, cell, r).await
+}
+
+/// A realtime pull can settle the request while the HTTP response is
+/// in flight. Never restore a stale copy of the sent row on rejection.
+async fn block_sent(
+    inner: &Inner,
+    cell: &SpaceCell,
+    original: &Intent,
+    code: &ErrorCode,
+) -> Result<Option<Flushed>, Error> {
+    let _st = cell.state.lock().await;
+    if let Some(current) = load_intent(inner, &cell.id, original.id).await?
+        && current.signed == original.signed
+        && !recovery_only(&current)
+    {
+        block(inner, &cell.id, current, code.clone()).await?;
+        return Ok(Some(Flushed::Blocked));
+    }
+    Ok(None)
+}
+
 /// C-17.4 rows for log appends. `Ok(None)` = loop again.
 async fn handle_append_error(
     inner: &Inner,
@@ -1142,6 +1262,15 @@ async fn handle_append_error(
         return Err(e);
     };
     inner.set_online(true);
+    {
+        let _st = cell.state.lock().await;
+        if load_intent(inner, &s, intent.id)
+            .await?
+            .is_none_or(|i| recovery_only(&i) || i.signed.as_ref() != Some(signed))
+        {
+            return Ok(None);
+        }
+    }
     // Derived objects are disposable. A stale source or unsupported host
     // must not leave a preview blocking the original or later user writes.
     if intent.derivative.is_some()
@@ -1182,11 +1311,22 @@ async fn handle_append_error(
     match code {
         ErrorCode::StaleKeyring => {
             retries.stale += 1;
+            // The server may have retired its replay row while we were
+            // away. Verify any intervening checkpoint before re-signing.
+            let covered = crate::sync_loop::catch_up_covered(inner, cell).await?;
+            cell.check_engine()?;
+            if !covered
+                || cell.view().is_none_or(|v| {
+                    v.state.len() <= signed.keyring_len
+                        || cell.rec.borrow().seq < v.state.log_anchor(signed.keyring_len).0
+                })
             {
-                let _g = cell.state.lock().await;
-                crate::keyring::fetch_keyring(inner, cell).await?;
+                return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
             }
-            unsign(inner, cell, intent.id, None).await?;
+            if reconciled(inner, cell, intent.id, signed).await? {
+                return Ok(None);
+            }
+            unsign(inner, cell, &intent, None).await?;
             if retries.stale >= crate::config::STALE_KEYRING_RETRIES {
                 return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
             }
@@ -1202,19 +1342,18 @@ async fn handle_append_error(
             if server >= signed.device_seq {
                 cell.restored_seq.set(Some(signed.device_seq));
             }
-            let r = crate::sync_loop::catch_up(inner, cell).await;
+            let r = crate::sync_loop::catch_up_covered(inner, cell).await;
             cell.restored_seq.set(None);
-            r?;
-            if load_intent(inner, &s, intent.id)
-                .await?
-                .is_none_or(|i| recovery_only(&i))
-            {
-                return Ok(None); // it was committed
+            if !r? {
+                return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
+            }
+            if reconciled(inner, cell, intent.id, signed).await? {
+                return Ok(None);
             }
             if server >= signed.device_seq {
                 // Local store behind the server: re-sign above everything known.
                 let floor = server.max(cell.rec().device_seq);
-                unsign(inner, cell, intent.id, Some(floor)).await?;
+                unsign(inner, cell, &intent, Some(floor)).await?;
                 return Ok(None);
             }
             if server + 1 < signed.device_seq {
@@ -1246,8 +1385,7 @@ async fn handle_append_error(
         ErrorCode::MissingChunk if crate::streams::pending::is_blob_rewrap(&intent) => {
             // The grant's checkpoint depends on a current catalogue row
             // for every immutable blob. Keep this duty pending on failure.
-            block(inner, &s, intent, code.clone()).await?;
-            Ok(Some(Flushed::Blocked))
+            block_sent(inner, cell, &intent, code).await
         }
         ErrorCode::MissingChunk if intent.uploads.is_empty() => {
             // Restore/rewrap of a removed manifest: drop with VersionGone.
@@ -1262,10 +1400,12 @@ async fn handle_append_error(
         ErrorCode::MissingChunk => {
             // C-17.4: reset the jobs and redo have/upload/edges, at most 3 times.
             if intent.attempts >= 3 {
-                block(inner, &s, intent, code.clone()).await?;
-                return Ok(Some(Flushed::Blocked));
+                return block_sent(inner, cell, &intent, code).await;
             }
-            unsign(inner, cell, intent.id, None).await?;
+            if !unsign(inner, cell, &intent, None).await? {
+                return Ok(None);
+            }
+            let _st = cell.state.lock().await;
             let mut b = WriteBatch::default();
             for m in &intent.uploads {
                 let key = crate::store::pending_obj_key(&s, m);
@@ -1295,13 +1435,14 @@ async fn handle_append_error(
                 let _g = cell.state.lock().await;
                 let _ = crate::keyring::fetch_keyring(inner, cell).await;
             }
-            block(inner, &s, intent, code.clone()).await?;
-            Ok(Some(Flushed::Blocked))
+            block_sent(inner, cell, &intent, code).await
         }
         ErrorCode::QuotaExceeded => {
             // A definitive rejection did not consume this device sequence.
             // Release it so an owner-confirmed deletion can free space.
-            unsign(inner, cell, intent.id, None).await?;
+            if !unsign(inner, cell, &intent, None).await? {
+                return Ok(None);
+            }
             let _guard = cell.state.lock().await;
             if let Some(current) = load_intent(inner, &s, intent.id).await? {
                 block(inner, &s, current, code.clone()).await?;
@@ -1310,20 +1451,15 @@ async fn handle_append_error(
                 Ok(None)
             }
         }
-        ErrorCode::BatchTooLarge | ErrorCode::InvalidRequest => {
-            block(inner, &s, intent, code.clone()).await?;
-            Ok(Some(Flushed::Blocked))
-        }
-        _ => {
-            block(inner, &s, intent, code.clone()).await?;
-            Ok(Some(Flushed::Blocked))
-        }
+        _ => block_sent(inner, cell, &intent, code).await,
     }
 }
 
 async fn cancel_sent(inner: &Inner, cell: &SpaceCell, intent: &Intent) -> Result<(), Error> {
-    unsign(inner, cell, intent.id, None).await?;
-    cancel(inner, cell, intent.id).await
+    if unsign(inner, cell, intent, None).await? {
+        cancel(inner, cell, intent.id).await?;
+    }
+    Ok(())
 }
 
 /// `Sync::retry_blocked` (C-16.4): blocked intents become ready again.
@@ -1338,15 +1474,33 @@ pub(crate) async fn unblock_quota(inner: &Inner) -> Result<(), Error> {
 }
 
 async fn unblock(inner: &Inner, quota_only: bool) -> Result<(), Error> {
-    let mut b = WriteBatch::default();
-    let mut spaces = Vec::new();
-    for (k, v) in inner.db.scan(table::OUTBOX, &[], None, usize::MAX).await? {
-        let mut i: Intent = fsync_proto::from_slice(&v)
-            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("intent: {e}"))))?;
-        if i.state == IntentState::Blocked
-            && !recovery_only(&i)
+    let retryable = |i: &Intent| {
+        i.state == IntentState::Blocked
+            && !recovery_only(i)
             && (!quota_only || i.blocked.as_deref() == Some(ErrorCode::QuotaExceeded.as_str()))
-        {
+    };
+    // The scan is a hint only. Cancellation, a checkpoint or a log pull
+    // may settle a row while we wait for its space lock.
+    let mut spaces = std::collections::BTreeSet::new();
+    for (k, v) in inner.db.scan(table::OUTBOX, &[], None, usize::MAX).await? {
+        let i: Intent = fsync_proto::from_slice(&v)
+            .map_err(|e| crate::StoreError::Corrupt(format!("intent: {e}")))?;
+        if retryable(&i) {
+            let s = k
+                .get(..16)
+                .and_then(SpaceId::from_bytes)
+                .ok_or_else(|| crate::StoreError::Corrupt("outbox key".into()))?;
+            spaces.insert(s);
+        }
+    }
+    for s in spaces {
+        let Some(cell) = inner.space_cell(&s) else {
+            continue;
+        };
+        let _g = cell.state.lock().await;
+        let mut b = WriteBatch::default();
+        let mut pending = Vec::new();
+        for mut i in intents(inner, &s).await?.into_iter().filter(retryable) {
             i.state = if i.signed.is_some() {
                 IntentState::Sent
             } else if i.uploads.is_empty() {
@@ -1355,21 +1509,21 @@ async fn unblock(inner: &Inner, quota_only: bool) -> Result<(), Error> {
                 IntentState::Queued
             };
             i.blocked = None;
-            put_rec(&mut b, table::OUTBOX, k.clone(), &i);
-            if let Some(s) = SpaceId::from_bytes(&k[..16]) {
-                spaces.push((s, i.id, i.pending_bytes));
-            }
+            put_rec(&mut b, table::OUTBOX, outbox_key(&s, i.id), &i);
+            pending.push((i.id, i.pending_bytes));
         }
-    }
-    inner.db.commit(b).await?;
-    refresh_counts(inner).await?;
-    for (s, id, bytes) in spaces {
-        inner
-            .transfers
-            .update(s, id, crate::TransferPhase::Pending, Some(bytes));
+        if pending.is_empty() {
+            continue;
+        }
+        inner.db.commit(b).await?;
+        for (id, bytes) in pending {
+            inner
+                .transfers
+                .update(s, id, crate::TransferPhase::Pending, Some(bytes));
+        }
         inner.wake(Wake::Outbox(s));
     }
-    Ok(())
+    refresh_counts(inner).await
 }
 
 #[cfg(test)]
@@ -1404,6 +1558,15 @@ mod tests {
         let inner =
             crate::testing::fixtures::test_inner(crate::api::testing::ScriptedTransport::new());
         let s = SpaceId([1; 16]);
+        let cell = SpaceCell::new(
+            s,
+            crate::store::SpaceRecord::new(
+                "example".into(),
+                fsync_proto::ids::AccountId([0; 32]),
+                None,
+            ),
+        );
+        inner.spaces.borrow_mut().insert(s, cell.clone());
         let mk = |id: u64, code: &str| Intent {
             id,
             ops: vec![],
@@ -1439,7 +1602,27 @@ mod tests {
                     .unwrap();
             i.state
         };
-        pollster::block_on(unblock_quota(&inner)).unwrap();
+        // Hold the space lock across the initial retry scan. A concurrent
+        // discard must not be undone by that stale snapshot.
+        pollster::block_on(async {
+            let mut extra = WriteBatch::default();
+            put_rec(
+                &mut extra,
+                table::OUTBOX,
+                outbox_key(&s, 3),
+                &mk(3, "quota_exceeded"),
+            );
+            inner.db.commit(extra).await.unwrap();
+            let lock = cell.state.lock().await;
+            let mut retry = std::pin::pin!(unblock_quota(&inner));
+            assert!(futures::poll!(&mut retry).is_pending());
+            let mut discard = WriteBatch::default();
+            discard.delete(table::OUTBOX, outbox_key(&s, 3));
+            inner.db.commit(discard).await.unwrap();
+            drop(lock);
+            retry.await.unwrap();
+            assert!(load_intent(&inner, &s, 3).await.unwrap().is_none());
+        });
         assert_eq!(state(1), IntentState::Ready);
         assert_eq!(state(2), IntentState::Blocked);
         pollster::block_on(unblock_all(&inner)).unwrap();

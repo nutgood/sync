@@ -20,6 +20,7 @@ use super::apply::DecodedOp;
 #[derive(Default)]
 pub(crate) struct Receipts {
     committed: Vec<(u64, u64)>,
+    removed: bool,
     moved_blobs: Vec<(ChunkId, bool)>,
     pub events: Vec<Event>,
 }
@@ -51,16 +52,69 @@ impl Receipts {
     ) {
         if let Some(signed) = intent.signed.take() {
             b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
+            if code == crate::outbox::CONFIRMATION_EXPIRED {
+                put_rec(
+                    b,
+                    table::META,
+                    crate::store::archived_signature_key(&s, intent.id),
+                    &signed,
+                );
+            }
         }
         intent.state = IntentState::Blocked;
         intent.pending_bytes = 0;
         intent.blocked = Some(code.into());
-        put_rec(b, table::OUTBOX, outbox_key(&s, intent.id), &intent);
+        crate::outbox::put_recovery(b, &s, &mut intent);
         self.events.push(Event::WriteBlocked {
             space: s,
             intent: intent.id,
             code: fsync_proto::ErrorCode::Other(code.into()),
         });
+    }
+
+    /// An expired append is never a confirmation. Preserve user changes
+    /// for export. Regenerable jobs have different recovery semantics.
+    pub async fn expire(
+        &mut self,
+        inner: &Inner,
+        b: &mut WriteBatch,
+        s: SpaceId,
+        rec: &mut crate::store::SpaceRecord,
+        mut intent: Intent,
+    ) -> Result<(), Error> {
+        let signed = intent
+            .signed
+            .as_ref()
+            .ok_or_else(|| Error::Protocol("missing expired signature".into()))?;
+        // Reuse only the last verified floor. If the server consumed the
+        // uncertain slot, the next independent write follows ordinary
+        // BadDeviceSeq reconciliation. Never re-sign the expired user edit.
+        if rec.device_seq == signed.device_seq {
+            rec.device_seq = rec.device_seq.saturating_sub(1);
+        }
+        if intent.derivative.is_some() || intent.discard_base_head.is_some() {
+            // A preview can be regenerated. A Trash decision is bound to
+            // one head. Its caller checks the receipt in the verified tree.
+            return self.remove(inner, b, s, &intent, false).await;
+        }
+        if intent.uploads.is_empty() {
+            for (_, bytes) in inner.db.scan_prefix(table::BREAK_DUTY, &s.0).await? {
+                let duty = fsync_proto::from_slice::<crate::store::BreakDuty>(&bytes)
+                    .map_err(|e| crate::StoreError::Corrupt(format!("history duty: {e}")))?;
+                if duty.intents.contains(&intent.id) {
+                    // Rewraps are idempotent. Preserve the duty's intent
+                    // ID and let the worker seal it with the current keys.
+                    b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
+                    intent.signed = None;
+                    intent.state = IntentState::Ready;
+                    intent.blocked = None;
+                    put_rec(b, table::OUTBOX, outbox_key(&s, intent.id), &intent);
+                    return Ok(());
+                }
+            }
+        }
+        self.retain(b, s, intent, crate::outbox::CONFIRMATION_EXPIRED);
+        Ok(())
     }
 
     pub async fn confirm(
@@ -71,16 +125,23 @@ impl Receipts {
         intent: &Intent,
         seq: u64,
     ) -> Result<(), Error> {
+        self.remove(inner, b, s, intent, true).await?;
+        self.committed.push((intent.id, seq));
+        Ok(())
+    }
+
+    async fn remove(
+        &mut self,
+        inner: &Inner,
+        b: &mut WriteBatch,
+        s: SpaceId,
+        intent: &Intent,
+        confirmed: bool,
+    ) -> Result<(), Error> {
         if let Some(signed) = &intent.signed {
             b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
         }
-        let local = crate::objects::local_seq(intent.id);
-        for (index, op) in intent.ops.iter().enumerate() {
-            if let (Some(node), "version" | "tombstone" | "moved") = (op.node_id, op.kind.as_str())
-            {
-                b.delete(table::VERSION, version_key(&s, &node, local, index as u32));
-            }
-        }
+        crate::outbox::forget_staged_versions(inner, b, &s, intent, confirmed).await?;
         b.delete(table::OUTBOX, outbox_key(&s, intent.id));
         if intent.ops.iter().any(|op| op.kind == "doc") {
             b.delete(table::DOCUMENT_DRAFT, outbox_key(&s, intent.id));
@@ -100,13 +161,13 @@ impl Receipts {
             }
             b.delete(table::PENDING_OBJ, key);
         }
-        self.committed.push((intent.id, seq));
+        self.removed = true;
         Ok(())
     }
 
     pub async fn finish(self, inner: &Inner, space: SpaceId) -> Result<(), Error> {
         crate::objects::upload::pending_to_cache(inner, &self.moved_blobs).await?;
-        if !self.committed.is_empty()
+        if self.removed
             || self
                 .events
                 .iter()

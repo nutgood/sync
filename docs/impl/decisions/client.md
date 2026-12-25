@@ -4388,6 +4388,24 @@ that could never sync. An ordinary move to Trash stays retryable as
 `destination_unreachable`. If a later permanent deletion is verified,
 the next flush reclassifies that blocked write. A restore that expired
 without staged data becomes `restore_expired`.
+
+On a checkpoint jump, verify the retained extension before installing the
+new tree. Match the exact signed batch and save the position, outbox,
+version indexes and upload jobs atomically. A superseded file or a draft
+whose effect cannot be verified stays exportable. A partial pull cannot
+authorize re-signing after a stale keyring or device counter rejection.
+
+If retention removed the entry, the first keyring entry after signing
+bounds the possible positions of the write. A complete chain of adjacent
+verified heads can identify the accepted batch or rule it out. If the
+history cannot establish the outcome, archive the original signature
+under `meta` and keep the draft as `confirmation_expired`. A dependent
+write whose parent was never published becomes `dependency_unavailable`.
+Older clients see unsigned `write_conflict` rows, so Retry cannot replay
+these changes. The specific reason lives separately in `meta`. Discard
+removes the local draft, reason and any archived signature. Opening the
+store collects orphaned hints left by older clients.
+
 Blocked intents stay visible in `Sync::pending_writes`. Entries with
 `recovery_only` are excluded from the active projection and let subsequent
 changes sync. Retrying leaves them available locally. Export the staged content or recovery
