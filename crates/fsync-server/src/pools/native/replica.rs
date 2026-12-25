@@ -131,6 +131,10 @@ async fn open(
         format!("Native files · {}", SpaceId(space)),
     );
     cfg.allow_http = origin.starts_with("http://");
+    // A native writer is colocated with the authoritative immutable store.
+    // It needs a durable outbox, but a separate download cache would write
+    // every exported file twice and consume up to 1 GiB per active space.
+    cfg.policy.cache_limit_bytes = 0;
     let transport = Local {
         lease,
         origin,

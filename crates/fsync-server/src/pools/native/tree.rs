@@ -74,8 +74,8 @@ pub(crate) struct Revision {
     pub version: Option<String>,
 }
 
-/// Private, restart-disposable storage. The replica handles one stream at a
-/// time, even for files larger than available RAM.
+/// Private, restart-disposable storage. Each export uses one stream backed
+/// by a temporary file, even for files larger than available RAM.
 pub(crate) struct Staged {
     pub file: File,
     pub digest: Digest,

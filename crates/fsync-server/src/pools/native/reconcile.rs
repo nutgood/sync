@@ -495,45 +495,109 @@ impl Pass<'_> {
         Ok(false)
     }
 
+    async fn export_file(&self, path: &str) -> Checked<Receipt> {
+        let item = &self.view.live[path];
+        let expected = self
+            .disk
+            .get(path)
+            .map(|v| {
+                let r = self
+                    .previous
+                    .get(path)
+                    .filter(|r| &r.external == v)
+                    .ok_or(Failure::Changed)?;
+                Ok::<_, Failure>((v, r.digest))
+            })
+            .transpose()?;
+        let bytes = read(&self.tree, &self.space, item).await?;
+        self.lease.fence().await?;
+        let external = self
+            .tree
+            .change(path, expected, Some(&bytes))
+            .await?
+            .ok_or(Failure::Changed)?;
+        Ok(Receipt {
+            path: path.into(),
+            node: item.id,
+            version: item.version,
+            external,
+            digest: bytes.digest,
+            missing: false,
+        })
+    }
+
     async fn export(&mut self) -> Checked<()> {
-        for path in self.view.live.keys().cloned().collect::<Vec<_>>() {
-            let item = &self.view.live[&path];
-            let prior = self.previous.get(&path);
-            let actual = self.disk.get(&path);
-            if let Some(old) = prior
-                && old.matches(item)
-                && Some(&old.external) == actual
-                && !old.missing
-            {
-                continue;
-            }
+        let paths: Vec<_> = self
+            .view
+            .live
+            .iter()
+            .filter_map(|(path, item)| {
+                if let Some(old) = self.previous.get(path)
+                    && old.matches(item)
+                    && Some(&old.external) == self.disk.get(path)
+                    && !old.missing
+                {
+                    return None;
+                }
+                Some(path.clone())
+            })
+            .collect();
+        let mut rest = paths.as_slice();
+        while let Some((path, tail)) = rest.split_first() {
             self.lease.fence().await?;
-            let (revision, hash) = if item.kind == NodeKind::Folder {
-                let stamp = match actual {
+            let item = &self.view.live[path];
+            if item.kind == NodeKind::Folder {
+                let revision = match self.disk.get(path) {
                     Some(ext) if ext.folder => ext.clone(),
                     Some(_) => return Err(Failure::Collision),
-                    None => self.tree.mkdir(&path).await?,
+                    None => self.tree.mkdir(path).await?,
                 };
-                (stamp, [0; 32])
-            } else {
-                let expected = actual
-                    .map(|v| {
-                        let r = prior.filter(|r| &r.external == v).ok_or(Failure::Changed)?;
-                        Ok::<_, Failure>((v, r.digest))
-                    })
-                    .transpose()?;
-                let bytes = read(&self.tree, &self.space, item).await?;
-                self.lease.fence().await?;
-                let stamp = self
-                    .tree
-                    .change(&path, expected, Some(&bytes))
-                    .await?
-                    .ok_or(Failure::Changed)?;
-                (stamp, bytes.digest)
-            };
-            self.disk.insert(path.clone(), revision.clone());
-            self.remember(&path, item.id, item.version, revision, hash)
-                .await?;
+                self.disk.insert(path.clone(), revision.clone());
+                self.remember(path, item.id, item.version, revision, [0; 32])
+                    .await?;
+                rest = tail;
+                continue;
+            }
+            // Resolve directories in order. Overlap independent reads of
+            // small files, with one anonymous stage per in-flight file.
+            // Large or unknown sizes are always streamed alone.
+            let count = rest
+                .iter()
+                .take(8)
+                .take_while(|p| {
+                    let file = &self.view.live[*p];
+                    file.kind != NodeKind::Folder && file.size.is_some_and(|n| n <= 1 << 20)
+                })
+                .count()
+                .max(1);
+            let (group, next) = rest.split_at(count);
+            rest = next;
+            let results =
+                futures_util::future::join_all(group.iter().map(|p| self.export_file(p))).await;
+            // Keep receipts for successful conditional writes even when a
+            // sibling changed concurrently. The following scan reconciles
+            // any writes that raced a crash before the durable receipt.
+            let mut error = None;
+            let mut receipts = Vec::with_capacity(count);
+            for result in results {
+                match result {
+                    Ok(receipt) => receipts.push(receipt),
+                    Err(e) => {
+                        error.get_or_insert(e);
+                    }
+                }
+            }
+            if !receipts.is_empty() {
+                self.lease.record_group(&receipts).await?;
+                for receipt in receipts {
+                    self.disk
+                        .insert(receipt.path.clone(), receipt.external.clone());
+                    self.previous.insert(receipt.path.clone(), receipt);
+                }
+            }
+            if let Some(e) = error {
+                return Err(e);
+            }
         }
         for (path, old) in self.previous.iter().rev() {
             if self.view.live.contains_key(path) {

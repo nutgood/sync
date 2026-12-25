@@ -249,7 +249,9 @@ impl Lease {
                         .get(tx, &t::space_head::key(&self.space))?
                         .map_or(0, |h| h.seq);
                     if seq.is_some_and(|published| published != current) {
-                        1
+                        // A commit raced the scan. The kick can be consumed in
+                        // this very millisecond, before a future due key exists.
+                        0
                     } else {
                         SCAN_MS
                     }
@@ -260,7 +262,7 @@ impl Lease {
                 }
             };
             state.schedule(tx, &self.space, Some(now + delay))?;
-            Ok(delay == 1)
+            Ok(delay == 0)
         })
         .await?;
         if immediate {
@@ -416,7 +418,17 @@ mod tests {
         assert_ne!(next.token, old.token);
         assert_eq!(old.fence().await, Err(Failure::Lease));
         assert_eq!(old.commit(|_| Ok(())).await, Err(Failure::Lease));
-        next.finish(Ok(reconcile::Scan::untracked(Some(0))))
+        // The tree changed during publication. A replacement pass can be
+        // claimed on the same clock tick without waiting for a periodic scan.
+        next.finish(Ok(reconcile::Scan::untracked(Some(1))))
+            .await
+            .unwrap();
+        let catch_up = claim()
+            .await
+            .unwrap()
+            .expect("follow-up should already be due");
+        catch_up
+            .finish(Ok(reconcile::Scan::untracked(Some(0))))
             .await
             .unwrap();
         old.finish(Ok(reconcile::Scan::untracked(Some(1234))))

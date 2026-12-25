@@ -221,7 +221,17 @@ atomic visibility of a multi-file operation. **External files** or
 revision and the last check. Publication is independent of an offline
 device's pending writes. Workers normally recheck an active tree every five
 seconds. A failed check schedules a retry. A renewable two-minute lease
-limits a publication pass to one API worker per space.
+limits a publication pass to one API worker per space. A pass that
+finishes behind a newer head schedules a follow-up immediately.
+
+The plaintext writer retains its replica and pending operations. It
+streams verified bytes from the immutable store without retaining a
+second download cache. Up to eight independent files of at most 1 MiB
+are staged concurrently. Larger files stream individually. External
+imports can group up to 64 new siblings and 8 MiB in one operation.
+Replacements use their own base revisions. An unchanged full listing
+can skip reopening the replica only when its last successful scan,
+mount identity, permission checks and Sync head still agree.
 
 The filesystem must support descriptor-relative operations, consistent
 listings, exclusive locks, durable renames and stable file identities.
