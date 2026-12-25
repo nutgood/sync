@@ -11,7 +11,7 @@ jobs=${JOBS:-6}
 # every invocation, including the independently launched loopback tests.
 # Keep Cargo and rustup in the caller's already configured toolchain home.
 drive_test_swift() (
-    local profile
+    local profile drive_test_login_home="$HOME"
     profile=$(mktemp -d "${TMPDIR:-/tmp}/drive-tests.XXXXXXXX")
     trap 'rm -rf -- "$profile"' EXIT
     mkdir -p "$profile/Library/Preferences" "$profile/Library/Caches" "$profile/tmp"

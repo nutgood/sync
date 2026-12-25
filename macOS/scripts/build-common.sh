@@ -17,7 +17,18 @@ drive_mac_sdk() {
 drive_mac_swift() {
     local action=$1
     shift
-    swift "$action" --package-path macOS --sdk "$SDKROOT" \
+    local -a compiler=(swift)
+    # Some AppKit services resolve the login home independently of HOME
+    # while rendering offscreen controls. Keep the real address book out
+    # of reach of the test runner and its children on hosts with Seatbelt.
+    if [[ "$action" == test && -n "${drive_test_login_home:-}" && -x /usr/bin/sandbox-exec ]]; then
+        compiler=(/usr/bin/sandbox-exec
+            -D "BOOK=$drive_test_login_home/Library/Application Support/AddressBook"
+            -D "CONTACTS=$drive_test_login_home/Library/Contacts"
+            -p '(version 1)(allow default)(deny file-read* file-write* (subpath (param "BOOK")) (subpath (param "CONTACTS")))'
+            "$(command -v swift)")
+    fi
+    "${compiler[@]}" "$action" --package-path macOS --sdk "$SDKROOT" \
         -Xswiftc -Xclang-linker -Xswiftc -isysroot \
         -Xswiftc -Xclang-linker -Xswiftc "$SDKROOT" "$@"
 }
