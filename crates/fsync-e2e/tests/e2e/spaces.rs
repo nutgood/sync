@@ -500,10 +500,27 @@ fn checked_folder_changes_refuse_a_stale_listing() {
         let space = d.sync.space("Files").await.unwrap();
         let folder = space.mkdir("/Pictures").await.unwrap();
         let first = space.directory().await.unwrap();
-        folder
-            .create_file("Trip", PutSource::Bytes(vec![1, 2, 3]), Default::default())
+        let (trip, original) = folder
+            .create_file_streaming_with_version(
+                "Trip",
+                PutSource::Bytes(vec![1, 2, 3]),
+                Default::default(),
+            )
             .await
             .unwrap();
+        let edited = trip
+            .write_if_current(
+                original,
+                PutSource::Bytes(vec![4, 5, 6]),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(original, edited);
+        assert_eq!(
+            trip.at(original).await.unwrap().read_all().await.unwrap(),
+            [1, 2, 3]
+        );
         let old = space.directory().await.unwrap();
         assert!(
             !space
@@ -560,7 +577,7 @@ fn checked_folder_changes_refuse_a_stale_listing() {
                 .read_all()
                 .await
                 .unwrap(),
-            vec![1, 2, 3]
+            vec![4, 5, 6]
         );
     });
 }

@@ -761,17 +761,13 @@ impl Mirror {
             let (source, hash) = self.root.upload(path, stamp)?;
             let tx = self.sync.transfer();
             self.control.start(path, stamp.len, Some(tx.clone()));
-            let created = tx
-                .run(target.create_file_streaming(leaf(path), source, options(path, stamp, None)))
+            let (created, version) = tx
+                .run(target.create_file_streaming_with_version(
+                    leaf(path),
+                    source,
+                    options(path, stamp, None),
+                ))
                 .await?;
-            let version = self
-                .space
-                .directory()
-                .await?
-                .entry(created.id())
-                .await?
-                .version
-                .ok_or(Error::Changed)?;
             (created.id(), Some(version), Some(hash.value()?))
         };
         Ok(Base {

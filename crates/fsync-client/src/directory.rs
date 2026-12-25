@@ -289,7 +289,9 @@ impl Node {
         data: PutSource,
         opts: PutOptions,
     ) -> Result<Node, Error> {
-        self.create_file_inner(name, data, opts, false).await
+        self.create_file_inner(name, data, opts, false)
+            .await
+            .map(|(node, _)| node)
     }
 
     /// Like [`Node::create_file`], requesting early upload even for short
@@ -302,6 +304,20 @@ impl Node {
         data: PutSource,
         opts: PutOptions,
     ) -> Result<Node, Error> {
+        self.create_file_streaming_with_version(name, data, opts)
+            .await
+            .map(|(node, _)| node)
+    }
+
+    /// Stream a new file and also return the version committed by this call.
+    /// A mirror must associate the source bytes with this version, even if a
+    /// second device edits the new file before the next directory lookup.
+    pub async fn create_file_streaming_with_version(
+        &self,
+        name: &str,
+        data: PutSource,
+        opts: PutOptions,
+    ) -> Result<(Node, VersionId), Error> {
         self.create_file_inner(name, data, opts, true).await
     }
 
@@ -311,11 +327,12 @@ impl Node {
         data: PutSource,
         opts: PutOptions,
         stream: bool,
-    ) -> Result<Node, Error> {
+    ) -> Result<(Node, VersionId), Error> {
         let node = objects::new_node_id()?;
-        self.create_with_ids(vec![(node, name.to_owned(), data, opts)], stream)
+        let versions = self
+            .create_with_ids(vec![(node, name.to_owned(), data, opts)], stream)
             .await?;
-        Ok(self.space.node_handle(node))
+        Ok((self.space.node_handle(node), versions[0]))
     }
 
     /// Create several new files in this folder as a single local transaction.
@@ -340,9 +357,9 @@ impl Node {
         &self,
         files: Vec<(NodeId, String, PutSource, PutOptions)>,
         stream: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<VersionId>, Error> {
         let label = match files.as_slice() {
-            [] => return Ok(()),
+            [] => return Ok(vec![]),
             [(_, name, _, _)] => format!("upload {name}"),
             _ => format!("upload {} files", files.len()),
         };
@@ -392,6 +409,7 @@ impl Node {
         }
         self.space
             .staged(label, async move |inner, c, st| {
+                let mut versions = Vec::with_capacity(ready.len());
                 for (node, name, data, opts) in ready {
                     check_target(st, parent, &name, None).await?;
                     st.tree(TreeOp::Create {
@@ -401,9 +419,9 @@ impl Node {
                         kind: kind::FILE,
                     })
                     .await?;
-                    st.write_version(inner, c, node, &name, data, opts).await?;
+                    versions.push(st.write_version(inner, c, node, &name, data, opts).await?);
                 }
-                Ok(())
+                Ok(versions)
             })
             .await
     }
