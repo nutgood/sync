@@ -169,6 +169,12 @@ impl SpaceCell {
         Ok(())
     }
 
+    /// Only verified policies count. An unsupported space can have neither
+    /// pending writes nor a new log record to announce the policy change.
+    pub(crate) fn needs_update(&self) -> bool {
+        self.rec.borrow().followed && !self.is_faulted() && self.check_engine().is_err()
+    }
+
     /// A remote page read might be the first to observe a released base.
     /// Force the next catch-up to recheck retention even if this read fails.
     pub(crate) fn page_fetch_base(&self) -> Option<String> {
@@ -372,5 +378,18 @@ impl Inner {
             self.recent_read.reset();
         }
         self.update_status(|s| s.online = online);
+    }
+
+    pub(crate) fn refresh_engine_status(&self, cell: &SpaceCell) {
+        let required = cell.needs_update();
+        if self.status.borrow().update_required.contains(&cell.id) != required {
+            self.update_status(|s| {
+                if required {
+                    s.update_required.insert(cell.id);
+                } else {
+                    s.update_required.remove(&cell.id);
+                }
+            });
+        }
     }
 }

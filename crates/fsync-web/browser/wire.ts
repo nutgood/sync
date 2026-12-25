@@ -15,6 +15,8 @@ export const replicaName = (config: DeviceConfig) =>
 
 export type Status = {
   online: boolean; realtime: boolean; pending: number; bytes: number; blocked: number; faults: number;
+  /** Space IDs paused until the app updates, even when the local queue is empty. */
+  updateRequired: string[];
 };
 export type WriteId = { space: string; intent: string };
 export type Receipt = WriteId & { bytes: number; pendingBytes: number };

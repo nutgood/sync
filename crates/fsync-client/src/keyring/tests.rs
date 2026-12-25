@@ -69,34 +69,41 @@ fn only_the_owner_enables_tree_v2_once_and_preserves_unrelated_engine_minima() {
     });
 }
 
+async fn require_future_engine(space: &crate::Space) {
+    use crate::keyring::change::{Built, Draft, run};
+    let cell = space.cell().unwrap();
+    run(&space.inner, space.id(), false, async |inner, _| {
+        let mut draft = Draft::of(&cell)?;
+        let mut change = draft.state.current_policy();
+        change.min_engine.insert(
+            fsync_proto::op::TREE_ENGINE.into(),
+            fsync_tree::ENGINE_VERSION + 1,
+        );
+        draft.push(
+            inner,
+            KeyringBody::Policy(change),
+            inner.ready_identity()?.as_ref(),
+        )?;
+        Ok(Built {
+            drafts: vec![draft],
+            batches: vec![],
+        })
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn a_future_engine_pauses_cached_directories_but_other_spaces_still_sync() {
-    use crate::keyring::change::{Built, Draft, run};
     let (server, client, space) = crate::objects::tests::setup("owner@example.org");
     block_on(async {
         space.mkdir("/draft").await.unwrap();
         space.flush().await.unwrap();
-        let cell = space.cell().unwrap();
         let _cached = space.directory().await.unwrap();
-        run(&space.inner, space.id(), false, async |inner, _| {
-            let mut draft = Draft::of(&cell)?;
-            let mut change = draft.state.current_policy();
-            change.min_engine.insert(
-                fsync_proto::op::TREE_ENGINE.into(),
-                fsync_tree::ENGINE_VERSION + 1,
-            );
-            draft.push(
-                inner,
-                KeyringBody::Policy(change),
-                inner.ready_identity()?.as_ref(),
-            )?;
-            Ok(Built {
-                drafts: vec![draft],
-                batches: vec![],
-            })
-        })
-        .await
-        .unwrap();
+        require_future_engine(&space).await;
+        assert_eq!(client.status().pending_batches, 0);
+        assert_eq!(client.status().update_required, [space.id()].into());
+        assert_eq!(space.status(), crate::SpaceStatus::UnsupportedEngine);
         assert!(matches!(
             space.directory().await,
             Err(crate::Error::UnsupportedEngine)
@@ -124,7 +131,98 @@ fn a_future_engine_pauses_cached_directories_but_other_spaces_still_sync() {
             cold.space("files").await,
             Err(crate::Error::UnsupportedEngine)
         ));
+        assert_eq!(cold.status().update_required, [space.id()].into());
     });
+}
+
+#[test]
+fn a_verification_fault_takes_precedence_over_a_required_update() {
+    let (_server, client, space) = crate::objects::tests::setup("owner@example.org");
+    block_on(async {
+        require_future_engine(&space).await;
+        let id = space.id();
+        let report = crate::TamperReport::space(id, TamperCheck::NotExtending, "unexpected head");
+        crate::log::fault_space(&client.inner, &space.cell().unwrap(), report)
+            .await
+            .unwrap();
+        assert_eq!(client.status().faulted, [id]);
+        assert!(client.status().update_required.is_empty());
+        assert!(matches!(space.status(), crate::SpaceStatus::Faulted(_)));
+        client.clear_fault(id).await.unwrap();
+        assert!(client.status().faulted.is_empty());
+        assert_eq!(client.status().update_required, [id].into());
+        assert_eq!(space.status(), crate::SpaceStatus::UnsupportedEngine);
+    });
+}
+
+#[test]
+fn update_status_follows_verified_policy_and_preserves_offline_writes_on_reopen() {
+    use crate::store::memory::MemoryStore;
+    use crate::testing::flows::{open, second_device, server, signed_up};
+    use crate::{Event, PutOptions, PutSource};
+
+    let email = "updates@example.org";
+    let server = server();
+    let store = MemoryStore::new();
+    let client = open(&server, &store, email, "original");
+    signed_up(&client);
+    let space = block_on(client.create_space("files")).unwrap();
+    block_on(client.flush()).unwrap();
+    let peer = second_device(&server, &client, email);
+    let other = block_on(peer.space("files")).unwrap();
+    let id = space.id();
+    let bytes = b"created while offline".to_vec();
+    block_on(space.put(
+        "/draft.txt",
+        PutSource::Bytes(bytes.clone()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    let intent = block_on(space.pending()).unwrap()[0].intent;
+    let mut events = client.events();
+    block_on(require_future_engine(&other));
+    assert!(client.status().update_required.is_empty());
+    // A policy change need not advance the log. Notify observers even if
+    // the outbox and the connection stay exactly the same.
+    block_on(crate::sync_loop::catch_up(
+        &client.inner,
+        &space.cell().unwrap(),
+    ))
+    .unwrap();
+    let status = client.status();
+    assert_eq!(status.update_required, [id].into());
+    assert_eq!(status.pending_batches, 1);
+    assert!(status.faulted.is_empty() && status.blocked.is_empty());
+    let notified = std::iter::from_fn(|| events.try_next())
+        .any(|e| matches!(e, Event::StatusChanged(s) if s.update_required.contains(&id)));
+    assert!(notified);
+    drop(space);
+    drop(client);
+
+    let restored = open(&server, &store, email, "original");
+    assert_eq!(restored.status().update_required, [id].into());
+    assert_eq!(restored.status().pending_batches, 1);
+    assert_eq!(
+        block_on(restored.export_pending_files(id, intent)).unwrap()[0].1,
+        bytes
+    );
+    // Only followed spaces count. Listing a cached space again must recover
+    // the warning even when there are no new keyring entries to fetch.
+    server.set_intercept(|req| {
+        (req.method == Method::Get && req.url.contains("/v1/spaces?")).then(|| {
+            crate::host::HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"items":[],"next":null}"#.to_vec(),
+            }
+        })
+    });
+    block_on(restored.spaces()).unwrap();
+    assert!(restored.status().update_required.is_empty());
+    assert_eq!(restored.status().pending_batches, 1);
+    server.set_intercept(|_| None);
+    block_on(restored.spaces()).unwrap();
+    assert_eq!(restored.status().update_required, [id].into());
 }
 
 struct Env {

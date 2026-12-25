@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 pub(crate) fn status(s: &Status) -> Value {
     json!({"online":s.online, "realtime":s.realtime, "pending":s.pending_batches,
-           "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len()})
+           "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len(),
+           "updateRequired":s.update_required})
 }
 
 pub(crate) async fn phase(s: &Sync) -> Result<Value, Error> {

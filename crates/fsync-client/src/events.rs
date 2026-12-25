@@ -26,6 +26,9 @@ pub struct Status {
     pub blocked: Vec<(SpaceId, u64, ErrorCode)>,
     /// Faulted spaces.
     pub faulted: Vec<SpaceId>,
+    /// Followed spaces whose verified policy requires a newer client.
+    /// These spaces can stop receiving changes even with an empty outbox.
+    pub update_required: BTreeSet<SpaceId>,
 }
 
 /// A warning shown before completing an invitation to a new account (C-13.4).

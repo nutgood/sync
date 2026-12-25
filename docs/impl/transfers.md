@@ -201,7 +201,13 @@ devices may still make concurrent edits. Check `stat().conflict`.
   bytes can still mean a manifest or log entry needs confirmation.
 * `space.flush()` rejects on a connection failure or a blocked write.
   `sync.flush()` covers all followed spaces and returns status. Check
-  `pending`, `blocked` and `faults`. Keep the client open to make progress.
+  `pending`, `blocked`, `faults` and `updateRequired`. The last field lists
+  IDs of spaces whose verified policy needs a newer app. Show an update
+  warning even with an empty queue and a connected WebSocket. Other spaces
+  can still sync. Preserve local data when updating the client.
+  Rust exposes the same set as `Status::update_required`. Check the initial
+  status and subsequent status events. A policy change can leave the file
+  log unchanged. Keep the client open to make progress.
   A closed browser resumes durable work when reopened.
 * An `AbortSignal` can stop a read or cancel staging. Once the local
   commit begins, await the result. Use `sync.discard(write)` for a

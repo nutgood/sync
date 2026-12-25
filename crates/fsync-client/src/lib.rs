@@ -500,8 +500,9 @@ impl Sync {
         self.inner.wake(inner::Wake::Shutdown);
     }
 
-    /// Drives sync and the outbox until every followed space is caught up and the outbox
-    /// is empty or blocked (C-3.1).
+    /// Drives catch-up and the outbox for followed spaces (C-3.1).
+    /// Check [`Sync::status`] for blocked writes, faults and spaces that
+    /// require an update. Other spaces can progress while these are paused.
     pub async fn flush(&self) -> Result<(), Error> {
         sync_loop::flush(&self.inner).await
     }
@@ -839,8 +840,12 @@ impl Sync {
         self.inner.db.commit(b).await?;
         *cell.rec.borrow_mut() = rec;
         *cell.status.borrow_mut() = SpaceStatus::Ok;
-        self.inner
-            .update_status(|s| s.faulted.retain(|x| *x != space));
+        self.inner.update_status(|s| {
+            s.faulted.retain(|x| *x != space);
+            if cell.needs_update() {
+                s.update_required.insert(space);
+            }
+        });
         Ok(())
     }
 
@@ -1681,6 +1686,7 @@ impl Space {
         put_rec(&mut b, table::SPACE, self.id.0.to_vec(), &rec);
         self.inner.db.commit(b).await?;
         *c.rec.borrow_mut() = rec;
+        self.inner.refresh_engine_status(&c);
         self.inner.pins.wake();
         Ok(())
     }

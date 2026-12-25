@@ -398,6 +398,7 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
     let mut b = WriteBatch::default();
     let mut added = Vec::new();
     let mut newly_followed = false;
+    let mut membership_changes = Vec::new();
     for sum in &all {
         match inner.space_cell(&sum.space_id) {
             Some(c) => {
@@ -407,6 +408,7 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
                     r.followed = true;
                     put_rec(&mut b, table::SPACE, sum.space_id.0.to_vec(), &r);
                     *c.rec.borrow_mut() = r;
+                    membership_changes.push(c);
                 }
             }
             None => {
@@ -431,9 +433,13 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
             r.followed = false;
             put_rec(&mut b, table::SPACE, c.id.0.to_vec(), &r);
             *c.rec.borrow_mut() = r;
+            membership_changes.push(c);
         }
     }
     inner.db.commit(b).await?;
+    for c in membership_changes {
+        inner.refresh_engine_status(&c);
+    }
     inner.pins.wake();
     inner.live.prune(inner);
     if !added.is_empty() || newly_followed {
@@ -448,6 +454,8 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
 
 /// Loads every space of the local store at open (records, keyring views, epoch keys).
 pub(crate) async fn load_spaces(inner: &Inner) -> Result<(), Error> {
+    let mut update_required = BTreeSet::new();
+    let mut faulted = Vec::new();
     for (k, v) in inner.db.scan(table::SPACE, &[], None, usize::MAX).await? {
         let Some(s) = SpaceId::from_bytes(&k) else {
             continue;
@@ -461,14 +469,15 @@ pub(crate) async fn load_spaces(inner: &Inner) -> Result<(), Error> {
         inner.spaces.borrow_mut().insert(s, cell.clone());
         crate::keyring::load_epoch_keys(inner, &cell).await?;
         if cell.is_faulted() {
-            let id = cell.id;
-            inner.update_status(|st| {
-                if !st.faulted.contains(&id) {
-                    st.faulted.push(id);
-                }
-            });
+            faulted.push(s);
+        } else if cell.needs_update() {
+            update_required.insert(s);
         }
     }
+    inner.update_status(|st| {
+        st.faulted = faulted;
+        st.update_required = update_required;
+    });
     Ok(())
 }
 

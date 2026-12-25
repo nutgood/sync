@@ -48,6 +48,7 @@ pub(crate) async fn fault_space(
     *cell.rec.borrow_mut() = rec;
     *cell.status.borrow_mut() = SpaceStatus::Faulted(report.clone());
     inner.update_status(|s| {
+        s.update_required.remove(&cell.id);
         if !s.faulted.contains(&cell.id) {
             s.faulted.push(cell.id);
         }

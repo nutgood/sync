@@ -759,7 +759,8 @@ impl Sync {
     pub async fn sign_out(&self) -> Result<(), Error>;   // DELETE /v1/sessions/current
 }
 pub struct Status { pub online: bool, pub realtime: bool, pub pending_batches: u64,
-    pub pending_bytes: u64, pub blocked: Vec<(SpaceId, u64, ErrorCode)>, pub faulted: Vec<SpaceId> }
+    pub pending_bytes: u64, pub blocked: Vec<(SpaceId, u64, ErrorCode)>, pub faulted: Vec<SpaceId>,
+    pub update_required: BTreeSet<SpaceId> }
 impl EventStream { pub async fn next(&mut self) -> Option<Event>; }
 pub enum Event {
     SpaceUpdated { space: SpaceId, seq: u64 },

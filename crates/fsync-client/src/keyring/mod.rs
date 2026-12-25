@@ -850,6 +850,7 @@ pub(crate) async fn commit_entries(
     }
     *cell.rec.borrow_mut() = rec;
     *cell.view.borrow_mut() = Some(view);
+    inner.refresh_engine_status(cell);
     Ok((true, pending))
 }
 
