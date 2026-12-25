@@ -16,6 +16,20 @@ export type { Transfers } from "./meter.js";
 
 /** Selected explicitly for new spaces and verified against each signed root. */
 export type Confidentiality = "e2ee" | "plaintext";
+/** Sync acknowledges durable commits before exporting the native copy.
+ * Native plaintext uses an explicitly approved writer with history access. */
+export interface StorageStatus {
+  space_id: string;
+  confidentiality: Confidentiality;
+  layout: "managed" | "native";
+  head: number;
+  published: number | null;
+  checked_ms: number | null;
+  state: "managed" | "awaiting_approval" | "pending" | "published" | "paused" | "failed";
+  reason: string | null;
+  writer: string | null;
+  can_activate: boolean;
+}
 export interface SpacePolicy {
   home: Confidentiality;
   allow_e2ee: boolean;
@@ -198,6 +212,10 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
   return {
     id: space,
     confidentiality: () => call<Confidentiality>("spaceProfile"),
+    storageStatus: () => call<StorageStatus>("storageStatus"),
+    /** Ask for explicit owner consent before calling. Grants a long-lived service
+     * write access and history, including use by external storage writers. */
+    enableNative: () => call<StorageStatus>("enableNative"),
     sqlite: sqlite(invoke, space),
     list,
     /** Deliver the current directory and re-read it after changes. Returns an unsubscribe function. */

@@ -41,6 +41,7 @@
   import ShareDialog from "./ShareDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
   import SpaceDialog from "./SpaceDialog.svelte";
+  import NativeFiles from "./NativeFiles.svelte";
   import VaultSetup from "./VaultSetup.svelte";
   import ServerLibrary from "./filesystem/Library.svelte";
   import SyncDialog from "./SyncDialog.svelte";
@@ -528,6 +529,12 @@
           </div>
           {#if otherTrash}
             <p class="notice banner">Only owners can permanently delete items. Trash in another person’s drive will stay there.</p>
+          {/if}
+          {#if !viewer && view==="drive" && !searching && drive.current?.root && !drive.current.parent}
+            {#key drive.current.id}
+              <NativeFiles {bridge} space={drive.current} online={!drive.paused && status?.online!==false}
+                pending={!!status?.pending} changed={act.changed}/>
+            {/key}
           {/if}
           {#if view === "offline" && drive.offline}
             <OfflineSummary offline={drive.offline} {home} busy={!!job || drive.checking}

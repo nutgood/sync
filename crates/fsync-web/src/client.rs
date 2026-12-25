@@ -60,6 +60,12 @@ enum Command {
     Begin,
     StoragePolicy,
     StorageOptions,
+    StorageStatus {
+        space: SpaceId,
+    },
+    EnableNative {
+        space: SpaceId,
+    },
     SignInPlaintext,
     GrantPlaintext,
     OpenHome {
@@ -358,6 +364,10 @@ impl BrowserClient {
             }
             StoragePolicy => Ok(json!(s.space_policy()?)),
             StorageOptions => Ok(json!(s.sign_in_options().await?)),
+            StorageStatus { space } => {
+                Ok(json!(s.space_by_id(space).await?.storage_status().await?))
+            }
+            EnableNative { space } => Ok(json!(s.space_by_id(space).await?.enable_native().await?)),
             SignInPlaintext => {
                 s.sign_in_plaintext().await?;
                 phase(s).await

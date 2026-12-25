@@ -1,9 +1,12 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, choose, dialog, field, heading, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, Instance, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
-async function host(allowVault = true) {
+async function host(allowVault = true, storage?:string) {
   const drive = new Instance([], {
     FSYNC_OIDC_REGISTRATION: "open",
     FSYNC_LOCAL_LOGIN: "false",
@@ -12,6 +15,7 @@ async function host(allowVault = true) {
     FSYNC_ALLOW_E2EE: String(allowVault),
     FSYNC_HOME_CONFIDENTIALITY: "plaintext",
   });
+  if (storage) drive.environment.FSYNC_STORAGE_FILE=storage;
   const provider = new Provider();
   const close = async () => { await drive.cleanup(); await provider.close(); };
   try {
@@ -182,4 +186,74 @@ test("copying across spaces requires an explicit destination and keeps independe
     await open(page, "Copy of Journal").click();
     await expect(editor).toHaveText("Private entry");
   } finally { await close(); }
+});
+
+test("native files require owner approval and publish protected vault files separately", async ({page}) => {
+  test.skip(process.platform!=="linux","Native filesystem tests require Linux");
+  test.setTimeout(150_000);
+  const temp=mkdtempSync(join(tmpdir(),"drive-publication-"));
+  const pool=join(temp,"studio");
+  const roots=join(pool,"spaces");
+  const config=join(temp,"storage.toml");
+  mkdirSync(pool);
+  writeFileSync(config,'[defaults]\nplaintext = {pool="studio", layout="native"}\n'+
+    'e2ee = {pool="studio", layout="native"}\n[pools.studio]\ndriver="filesystem"\n'+
+    'mount="local"\nroot='+JSON.stringify(pool)+'\n');
+  const files=()=>existsSync(roots) ? readdirSync(roots).map(id=>join(roots,id,"files")).filter(p=>existsSync(p)) : [];
+  try {
+    const {drive,close}=await host(true,config);
+    try {
+      await readable(page,drive.origin);
+      const publication=page.locator(".publication button");
+      await expect(publication).toContainText("Review access");
+      await add(page,"Spring release.txt","Shared with the studio");
+      await sync(page);
+      await publication.click();
+      await expect(dialog(page)).toContainText("write access");
+      await screenshot(page,"native-permission");
+      await button(page,"Cancel").click();
+      expect(files()).toEqual([]);
+      await publication.click();
+      await button(page,"Allow external access").click();
+      await expect(dialog(page)).toHaveCount(0);
+      const plain=()=>files().find(path=>existsSync(join(path,"Spring release.txt")));
+      await expect.poll(plain,{timeout:30_000}).toBeTruthy();
+      expect(readFileSync(join(plain()!,"Spring release.txt"),"utf8")).toBe("Shared with the studio");
+      writeFileSync(join(plain()!,"Schedule.txt"),"Added on disk");
+      await expect(open(page,"Schedule.txt")).toBeVisible({timeout:35_000});
+      const file=await bytes(page,()=>action(page,"Schedule.txt","Download"));
+      expect(file.data.toString()).toBe("Added on disk");
+      await expect(publication).toContainText("Published",{timeout:25_000});
+      await screenshot(page,"native-published");
+      await publication.click();
+      await expect(dialog(page)).toContainText("Published externally");
+      await button(page,"Close").first().click();
+      await button(page,"Unlock encrypted spaces").click();
+      await finishSetup(page,true);
+      await create(page,"Private archive",true);
+      await expect(publication).toContainText("Protected files");
+      await add(page,"Personal letter.txt","The vault is private");
+      await sync(page);
+      const vault=()=>files().find(path=>path!==plain() && readdirSync(path).some(n=>n.endsWith(".fsync")));
+      await expect.poll(vault,{timeout:35_000}).toBeTruthy();
+      const names=readdirSync(vault()!);
+      expect(names).toEqual([expect.stringMatching(/^[a-f0-9]+\.fsync$/)]);
+      const sealed=readFileSync(join(vault()!,names[0]));
+      expect(sealed.subarray(0,8).toString()).toBe("FSYNCN1\0");
+      expect(sealed.includes("Personal letter.txt")).toBe(false);
+      expect(sealed.includes("The vault is private")).toBe(false);
+      expect(readdirSync(plain()!).sort()).toEqual(["Schedule.txt","Spring release.txt"]);
+      await expect(publication).toContainText("Published",{timeout:25_000});
+      await publication.click();
+      await expect(dialog(page)).toContainText("An authorized client");
+      await screenshot(page,"native-protected");
+      await drive.stop();
+      await drive.start(false);
+      await page.reload();
+      await expect(open(page,"Schedule.txt")).toBeVisible();
+      await expect(publication).toContainText("Published",{timeout:25_000});
+      await button(page,"Private archive").click();
+      await expect(open(page,"Personal letter.txt")).toBeVisible();
+    } finally { await close(); }
+  } finally { rmSync(temp,{recursive:true,force:true}); }
 });

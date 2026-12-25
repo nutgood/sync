@@ -313,6 +313,12 @@ enum Command {
     BeginPlaintext,
     BeginPrimary,
     VaultSetup,
+    StorageStatus {
+        space: SpaceId,
+    },
+    EnableNative {
+        space: SpaceId,
+    },
     CreateSpace {
         name: String,
         confidentiality: fsync_client::Confidentiality,
@@ -769,6 +775,12 @@ impl Drive {
                 return Ok(
                     json!({"phase":"pairing","code":request.code,"fingerprint":request.fingerprint}),
                 );
+            }
+            StorageStatus { space } => {
+                return Ok(json!(self.space(space).await?.storage_status().await?));
+            }
+            EnableNative { space } => {
+                return Ok(json!(self.space(space).await?.enable_native().await?));
             }
             CreateSpace {
                 name,

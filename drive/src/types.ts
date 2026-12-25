@@ -16,6 +16,7 @@ export interface Offline {
 }
 export type Role = "reader" | "writer" | "admin" | "owner";
 export type Confidentiality = "e2ee" | "plaintext";
+export type StorageStatus = import("../../crates/fsync-web/browser/index").StorageStatus;
 export interface SpacePolicy {
   home: Confidentiality;
   allow_e2ee: boolean;
@@ -203,6 +204,8 @@ export type CallMap = {
   beginPrimary: [None, Phase];
   vaultSetup: [None, Phase];
   createSpace: [{name:string; confidentiality:Confidentiality}, Id];
+  storageStatus: [{space:Id}, StorageStatus];
+  enableNative: [{space:Id}, StorageStatus];
   forgetRemoved: [None, void];
   confirm: [{ answers: [number, string][] }, Phase];
   pair: [None, Phase];

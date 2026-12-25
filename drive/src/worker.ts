@@ -497,7 +497,7 @@ function lane({request, preview, stream, libraryEdit}: Packet) {
     case "docPresence": return "presence";
     case "scan": case "list": case "viewIndex": case "logPage": case "blobList": return "pages";
     case "wait": case "cancelPair": case "signOut": case "renew": case "defer":
-    case "usage": case "pending": case "cancel": case "spaces": case "entry": case "offline":
+    case "storageStatus": case "usage": case "pending": case "cancel": case "spaces": case "entry": case "offline":
     case "approve": case "decline": case "devices": case "invitations":
     case "versions": case "checkpoints": case "access": case "sync": case "trashPlan":
       return;
@@ -507,7 +507,7 @@ function lane({request, preview, stream, libraryEdit}: Packet) {
 // Local outbox changes must reach other tabs even while the server is
 // unreachable. A later network acknowledgement may update the same row.
 const changes = new Set<RequestData["op"]>([
-  "createSpace","confirm","wait","saveOffice","publishPreview","mkdir","upload","copyEntry","relocate","star","trash","discardTrash","pin","restore","cancel","retry","accept",
+  "createSpace","enableNative","confirm","wait","saveOffice","publishPreview","mkdir","upload","copyEntry","relocate","star","trash","discardTrash","pin","restore","cancel","retry","accept",
   "editDocument","createDocument","restoreDocument","tagDocument","complete","setRole",
   "removeLink","removeMember","grantService","runService","removeService","revokeService",
 ]);

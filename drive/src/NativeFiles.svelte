@@ -1,0 +1,144 @@
+<script lang="ts">
+  import { CircleAlert, CircleCheck, Clock3, FolderSync, LockKeyhole } from "@lucide/svelte";
+  import { message, type Bridge } from "./bridge";
+  import type { Space, StorageStatus } from "./types";
+  import Button from "./ui/Button.svelte";
+  import Modal from "./ui/Modal.svelte";
+  import Spinner from "./ui/Spinner.svelte";
+
+  let {bridge,space,online,pending,changed}:{
+    bridge:Bridge; space:Space; online:boolean; pending:boolean; changed:()=>void;
+  } = $props();
+  let status=$state.raw<StorageStatus>();
+  let open=$state(false);
+  let busy=$state(false);
+  let stale=$state(false);
+  let error=$state("");
+  let refresh=$state(0);
+  const plain=$derived(space.confidentiality==="plaintext");
+  const title=$derived(plain ? "External files" : "Protected files");
+  const phase=$derived(status?.state);
+  const ready=$derived(online && !stale && phase==="published");
+  const approval=$derived(phase==="awaiting_approval" && status?.can_activate);
+  const label=$derived(!online || stale ? "Last known status" :
+    ready ? "Published" : phase==="failed" ? "Retrying" :
+    phase==="paused" ? "Paused" : phase==="pending" ? "Publication pending" :
+    approval ? "Review access" : "Owner approval needed");
+
+  // Recheck on reconnect, on returning to a tab and after a local write.
+  // Only native spaces need a regular publication check.
+  $effect(()=>{
+    const spaceId=space.id;
+    const profile=space.confidentiality;
+    const active=open;
+    const syncing=pending;
+    void refresh;
+    if (!online || busy || !profile) return;
+    let stopped=false, reading=false;
+    let timer:ReturnType<typeof setTimeout>;
+    async function read() {
+      if (stopped || reading || document.hidden) return;
+      clearTimeout(timer);
+      reading=true;
+      try {
+        const value=await bridge.call("storageStatus",{space:spaceId});
+        if (stopped || value.space_id!==spaceId || value.confidentiality!==profile) return;
+        status=value;
+        stale=false;
+        if (value.layout==="managed") { open=false; return; }
+      } catch {
+        if (stopped) return;
+        stale=true;
+        // Existing servers without the optional status endpoint still work.
+        if (!status) return;
+      } finally { reading=false; }
+      timer=setTimeout(read,active || syncing || status?.state==="pending" ? 2000 : 12000);
+    }
+    document.addEventListener("visibilitychange",read);
+    void read();
+    return ()=>{ stopped=true; clearTimeout(timer); document.removeEventListener("visibilitychange",read); };
+  });
+
+  function close() { open=false; error=""; }
+  async function enable() {
+    if (!approval || busy || !online || stale) return;
+    busy=true; error="";
+    try {
+      status=await bridge.call("enableNative",{space:space.id});
+      changed();
+      close();
+    } catch (err) { error=message(err); }
+    finally { busy=false; }
+  }
+</script>
+
+{#if status && status.layout==="native"}
+  <div class="publication">
+    <button onclick={()=>open=true} aria-haspopup="dialog">
+      {#if plain}<FolderSync size={16}/>{:else}<LockKeyhole size={15}/>{/if}
+      {title}
+      <span class={["mark",{ready,attention:approval || phase==="failed" || phase==="paused"}]}>
+        {#if ready}<CircleCheck size={14}/>
+        {:else if phase==="pending"}<Clock3 size={14}/>
+        {:else}<CircleAlert size={14}/>{/if}
+        {label}
+      </span>
+    </button>
+  </div>
+  {#if open}
+    <Modal title={approval ? "Allow external file access?" : title} onClose={close} {busy}>
+      <div class="details">
+        <strong><bdi>{space.root?.name || "My Drive"}</bdi></strong>
+        {#if approval}
+          <p>Drive will publish regular files and folders in their original format. Anyone with access to the folder or bucket can read them, even outside Drive.</p>
+          <p>External edits, renames and deletions will sync back here. A dedicated service account will have write access to this space and its history until you revoke it under Service accounts.</p>
+          <p>Cloud documents and app data stay in Sync. Turning off access later leaves existing external copies in place.</p>
+        {:else}
+          <p>{plain ? "Regular files and folders sync both ways. The folder or bucket has its own access permissions. Cloud documents and app data stay in Sync." : "The storage pool receives a protected .fsync file for each regular file. Names stay hidden. An authorized client is required to read a copy."}</p>
+          <dl>
+            <dt>Saved in Sync</dt><dd>Revision {status.head}</dd>
+            <dt>Published externally</dt><dd>{status.published===null ? "Waiting" : "Revision "+status.published}</dd>
+            <dt>Last checked by server</dt><dd>{status.checked_ms ? new Date(status.checked_ms).toLocaleString() : "No completed scan"}</dd>
+          </dl>
+          {#if phase==="pending"}
+            <p>Changes saved in Sync are available to other Drive users while publication finishes.</p>
+          {:else if phase==="paused"}
+            <p>External changes are paused. The owner can check the writer in Service accounts.</p>
+          {:else if phase==="awaiting_approval"}
+            <p>The space owner must approve external access first.</p>
+          {:else if phase==="failed"}
+            <p role="alert">{status.reason || "The last check failed."} The server will retry automatically.</p>
+          {/if}
+        {/if}
+        {#if !online || stale}<p role="status">Reconnect to check the latest publication status.</p>{/if}
+        {#if error}<p role="alert">{error}</p>{/if}
+        <footer>
+          <Button onclick={close} disabled={busy}>{approval ? "Cancel" : "Close"}</Button>
+          {#if approval}
+            <Button class="primary" onclick={enable} disabled={!online || busy || stale}>
+              {#if busy}<Spinner size={15}/>{/if}Allow external access
+            </Button>
+          {:else}
+            <Button onclick={()=>refresh++} disabled={!online}>Check again</Button>
+          {/if}
+        </footer>
+      </div>
+    </Modal>
+  {/if}
+{/if}
+
+<style>
+  .publication { display:flex; margin:2px 0 14px }
+  .publication button, .mark { display:inline-flex; align-items:center; gap:6px }
+  .publication button { gap:8px; flex-wrap:wrap; color:var(--muted); font-size:13px; font-weight:550; border-radius:7px; padding:4px 6px; margin-left:-6px }
+  .publication button:hover { background:var(--hover) }
+  .mark { padding:4px 8px; border-radius:20px; background:#4667cc11; color:#375fb6; font-size:12px }
+  .ready { color:#167158; background:#177b5d12 }
+  .attention { color:#935513; background:#b66d100f }
+  .details { display:grid; gap:15px; line-height:1.5; overflow-wrap:anywhere }
+  .details p, dl { margin:0; color:var(--muted); font-size:14px }
+  dl { display:grid; grid-template-columns:1fr 1fr; gap:10px 15px; padding:16px; background:var(--hover); border-radius:12px; font-size:13px }
+  dd { text-align:right; margin:0; font-weight:600; font-variant-numeric:tabular-nums }
+  footer { display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-top:6px }
+  p[role="alert"] { color:#b33838 }
+</style>
