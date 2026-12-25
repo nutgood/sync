@@ -34,6 +34,7 @@ jobs:
       - name: Test storage and transaction boundaries
         run: |
           python3 scripts/test-plan-capacity.py
+          python3 scripts/test-transfer-results.py
           cargo test --locked -p fsync-client --lib
           cargo test --locked -p fsync-server --lib --test store_sqlite --test http_filesystem \
             --test storage_http --test storage_hardening --test garbage_collection \

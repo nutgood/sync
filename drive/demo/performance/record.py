@@ -226,23 +226,39 @@ LINKS = {"local": (0, 0, 0), "fiber": (1000, 1000, 10), "home": (50, 250, 40),
          "remote": (200, 200, 150), "mobile": (10, 40, 90)}
 
 
-def encrypted(paths):
+def encrypted(paths, *, edition=None, selection=False):
+    """A combined host by storage backend, or two split releases on the same storage."""
     for sample in lines(paths):
         label = sample["network"]
-        key = (sample["backend"], label, sample["mb"], sample["trial"])
-        require((sample["deployment"], sample["profile"]) == ("combined", "disk"), key)
+        backend = sample["backend"]
+        trial = sample["trial"]
+        split = edition is not None
+        key = (edition, label, trial) if selection else (edition or backend, label, sample["mb"], trial)
+        require(sample["deployment"] == ("split" if split else "combined"), key)
+        require(sample["profile"] == "disk" and (not split or backend == "postgres-nfs"), key)
         require(not sample.get("output") and not sample.get("slowProfile"), key)
         require((sample["up"], sample["down"], sample["rtt"]) == LINKS[label], key)
-        require(min(sample["received"], sample["sent"]) >= sample["mb"] * 1_000_000, key)
-        require(0 <= sample["sentAtLocal"] <= sample["sent"], key)
-        require(0 <= sample["feedbackMs"] <= sample["localMs"] <= sample["uploadMs"], key)
-        require(sample["downloadMs"] > 0 and sample["localMs"] > 0, key)
-        yield key, dict(backend=sample["backend"], profile=label, size_mb=sample["mb"], trial=sample["trial"],
-                        upload_mbps=sample["up"], download_mbps=sample["down"], rtt_ms=sample["rtt"],
-                        feedback_ms=sample["feedbackMs"], local_ms=sample["localMs"],
-                        upload_ms=sample["uploadMs"], download_ms=sample["downloadMs"],
-                        sent_at_local_bytes=sample["sentAtLocal"],
-                        upload_wire_bytes=sample["sent"], download_wire_bytes=sample["received"])
+        require(0 < sample["localMs"] <= sample["uploadMs"] and sample["downloadMs"] > 0, key)
+        row = {"build": edition} if split else {}
+        row.update(backend=backend, profile=label)
+        if selection:
+            require("mb" not in sample and (sample["count"], sample["size"]) == (24, 64_000), key)
+            row.update(file_count=sample["count"], bytes_per_file=sample["size"])
+            size = sample["count"] * sample["size"]
+        else:
+            require("count" not in sample and 0 <= sample["sentAtLocal"] <= sample["sent"], key)
+            require(0 <= sample["feedbackMs"] <= sample["localMs"], key)
+            row.update(size_mb=sample["mb"])
+            size = sample["mb"] * 1_000_000
+        require(min(sample["received"], sample["sent"]) >= size, key)
+        row.update(trial=trial, upload_mbps=sample["up"], download_mbps=sample["down"], rtt_ms=sample["rtt"])
+        if not selection:
+            row.update(feedback_ms=sample["feedbackMs"])
+        row.update(local_ms=sample["localMs"], upload_ms=sample["uploadMs"], download_ms=sample["downloadMs"])
+        if not selection:
+            row.update(sent_at_local_bytes=sample["sentAtLocal"])
+        row.update(upload_wire_bytes=sample["sent"], download_wire_bytes=sample["received"])
+        yield key, row
 
 
 def libraries(edition, paths):
@@ -310,18 +326,18 @@ def reconnects(edition, paths):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("study", choices=("postgres", "foundationdb", "clusters", "libraries", "encrypted",
-                                           "recovery", "bursts", "reconnects"))
+                                           "split-transfers", "split-selections", "recovery", "bursts", "reconnects"))
     parser.add_argument("inputs", type=Path, nargs="+")
     parser.add_argument("--before", type=Path, nargs="+", help="Earlier build results")
     args = parser.parse_args()
     trials = range(1, 4)
-    if args.study in ("libraries", "bursts", "reconnects"):
+    if args.study in ("libraries", "split-transfers", "split-selections", "bursts", "reconnects"):
         if not args.before:
             parser.error(f"{args.study} requires --before")
         require(not set(map(Path.resolve, args.inputs)).intersection(map(Path.resolve, args.before)),
                 "cannot reuse a file across editions")
     elif args.before:
-        parser.error("--before is only valid for libraries, bursts and reconnects")
+        parser.error(f"{args.study} does not use --before")
     if args.study == "reconnects":
         sets = list(reconnects("before", args.before)) + list(reconnects("after", args.inputs))
         output(sets, [(edition, profile, work, spaces, clients, trial, client)
@@ -338,6 +354,12 @@ def main():
         backends = ("sqlite-files", "postgres-nfs", "postgres-s3", "foundationdb-s3")
         output(encrypted(args.inputs), list(product(backends, ("local", "fiber", "remote"),
                                                      (1, 10, 100, 1000), trials)))
+    elif args.study in ("split-transfers", "split-selections"):
+        selection = args.study == "split-selections"
+        records = [r for build, paths in (("before", args.before), ("after", args.inputs))
+                   for r in encrypted(paths, edition=build, selection=selection)]
+        sizes = [] if selection else [(1, 10, 100, 1000)]
+        output(records, list(product(("before", "after"), LINKS, *sizes, trials)))
     elif args.study == "recovery":
         output(recovery(args.inputs), list(product(("postgres", "stalled", "foundationdb"), trials)))
     elif args.study == "clusters":
