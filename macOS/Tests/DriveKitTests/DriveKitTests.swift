@@ -3,6 +3,25 @@ import Foundation
 import XCTest
 
 final class DriveKitTests: XCTestCase {
+    func testRecoveryFileMatchesNumberedGroupsOnScreen() throws {
+        let key = (["FSMK1"] + (1...15).map { String(format: "%04d", $0) }).joined(separator: "-")
+        let recovery = try XCTUnwrap(RecoverySheet(text: key, challenge: [2, 16]))
+        XCTAssertNil(RecoverySheet(text: key, challenge: [1, 16]))
+        XCTAssertNil(RecoverySheet(text: key, challenge: [3, 3]))
+        XCTAssertNil(RecoverySheet(text: "missing", challenge: [2, 16]))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        for _ in 1...2 {
+            try recovery.save(to: url)
+            let contents = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertTrue(contents.hasPrefix(key + "\n"))
+            XCTAssertTrue(contents.contains("Group 1   FSMK1\nGroup 2   0001\n"))
+            XCTAssertTrue(contents.hasSuffix("Group 16  0015\n"))
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        }
+    }
+
     func testServiceHandshakeAloneDoesNotEnableFinder() {
         var state = FinderDomain.State()
         XCTAssertFalse(state.registered)

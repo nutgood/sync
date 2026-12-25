@@ -17,7 +17,7 @@ private struct FolderBranch: View {
         let current = model.tab == .drive && model.parent == item.id && model.search.isEmpty
         return Button { model.go(.drive, folder: item.id) } label: {
             HStack(spacing: 7) {
-                Image(systemName: item.shareRoot ? "folder.fill.badge.person.crop" : "folder.fill")
+                Image(systemName: item.ownedSpace ? (item.confidentiality?.icon ?? "square.stack.3d.up") : item.shareRoot ? "folder.fill.badge.person.crop" : "folder.fill")
                     .symbolRenderingMode(.hierarchical).foregroundStyle(Color.accentColor).frame(width: 18)
                 Text(item.name).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(Color(nsColor: .labelColor))
@@ -82,9 +82,21 @@ private struct Sidebar: View {
                         link(.offline)
                     }
                     let roots = model.library.folders(in: Item.root)
-                    if !roots.isEmpty {
+                    let spaces = roots.filter(\.ownedSpace)
+                    let folders = roots.filter { !$0.ownedSpace }
+                    if !spaces.isEmpty || status.storage?.canUnlock == true {
                         Section {
-                            ForEach(roots) { item in FolderBranch(item: item) }
+                            ForEach(spaces) { item in FolderBranch(item: item) }
+                            if status.storage?.canUnlock == true {
+                                row("Unlock encrypted spaces…", icon: "lock.open") { model.panel = .unlockSpaces }
+                            }
+                        } header: {
+                            Text("Spaces").foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        }
+                    }
+                    if !folders.isEmpty {
+                        Section {
+                            ForEach(folders) { item in FolderBranch(item: item) }
                         } header: {
                             Text("Folders").foregroundStyle(Color(nsColor: .secondaryLabelColor))
                         }

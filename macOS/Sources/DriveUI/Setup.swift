@@ -5,6 +5,7 @@ import SwiftUI
 
 private struct WelcomePanel: View {
     let step: Int
+    @EnvironmentObject private var model: DriveModel
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         ZStack {
@@ -31,7 +32,7 @@ private struct WelcomePanel: View {
                 Text("Drive").font(.system(size: 33, weight: .bold, design: .rounded)).padding(.top, 10)
                 Spacer()
                 VStack(alignment: .leading, spacing: 18) {
-                    ForEach(Array(["Connect your account", "Approve this Mac", "Choose files"].enumerated()), id: \.offset) { n, text in
+                    ForEach(Array(["Connect your account", "Set up access", "Choose files"].enumerated()), id: \.offset) { n, text in
                         HStack(spacing: 10) {
                             ZStack {
                                 Circle().fill(n <= step ? Color.accentColor : .secondary.opacity(0.12))
@@ -44,8 +45,15 @@ private struct WelcomePanel: View {
                     }
                 }
                 Spacer()
-                Label("End-to-end encrypted", systemImage: "lock.fill")
-                    .font(.caption).foregroundStyle(.secondary).padding(.bottom, 28)
+                Group {
+                    if let privacy = model.status?.storage?.confidentiality {
+                        PrivacyBadge(mode: privacy)
+                    } else if model.status?.phase == "storage" {
+                        PrivacyBadge(mode: .plaintext)
+                    } else {
+                        Label("Drive for Mac", systemImage: "laptopcomputer")
+                    }
+                }.font(.caption).foregroundStyle(.secondary).padding(.bottom, 28)
             }
         }
         .frame(width: 265)
@@ -58,7 +66,7 @@ struct SetupView: View {
     private var step: Int {
         switch model.status?.phase {
         case "folder": return 2
-        case "pairing", "device", "restricted": return 1
+        case "storage", "pairing", "device", "restricted": return 1
         default: return 0
         }
     }
@@ -79,6 +87,7 @@ struct SetupView: View {
                             switch status.phase {
                             case "server": ServerStep()
                             case "login": AccountStep(status: status)
+                            case "storage": StorageStep(status: status)
                             case "device": UnlockStep()
                             case "pairing": ApprovalStep(status: status)
                             case "folder": FolderStep()
@@ -93,7 +102,7 @@ struct SetupView: View {
                                 Notice(text: detail)
                                 if status.phase == "opening" { Button("Try again") { model.send("retry") } }
                             }
-                            if status.hasProfile && ["login", "device", "pairing", "removed", "restricted", "folder", "opening"].contains(status.phase) {
+                            if status.hasProfile && ["login", "storage", "device", "pairing", "removed", "restricted", "folder", "opening"].contains(status.phase) {
                                 Button("Disconnect this account") { model.disconnectPrompt = true }
                                     .buttonStyle(.link).foregroundStyle(.secondary).disabled(model.authorizing || model.blocked)
                             }
@@ -211,6 +220,21 @@ private struct AccountStep: View {
     }
 }
 
+private struct StorageStep: View {
+    let status: Status
+    @EnvironmentObject private var model: DriveModel
+    var body: some View {
+        SectionTitle(title: "Open My Drive", detail: "This drive is server-readable. The operator and anyone with storage access can read file names, contents and version history.")
+        if let host = status.host {
+            Label(host, systemImage: "server.rack").font(.headline)
+        }
+        if status.storage?.readableLogin == true && status.storage?.allowEncrypted == true {
+            Text("Your encrypted spaces stay locked. You can unlock them separately on this Mac.").foregroundStyle(.secondary)
+        }
+        Prominent(label: "Open server-readable drive") { model.send("openReadable") }
+    }
+}
+
 private struct UnlockStep: View {
     @EnvironmentObject private var model: DriveModel
     @State private var recovery = false
@@ -241,7 +265,7 @@ private struct UnlockStep: View {
             }.disabled(key.isEmpty)
             Button("Pair with another device") { key = ""; recovery = false }.buttonStyle(.link)
         } else {
-            SectionTitle(title: "Approve this Mac", detail: "Use a browser that’s already signed in to Drive to give this Mac access to your encrypted files.")
+            SectionTitle(title: "Approve this Mac", detail: "Use a browser that’s already signed in to Drive to give this Mac access to your account.")
             Label("You’ll compare a pairing code and a fingerprint on both devices.", systemImage: "laptopcomputer.and.iphone")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Prominent(label: "Pair with another device") { model.error = nil; model.send("pair") }

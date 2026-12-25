@@ -66,6 +66,10 @@ private struct Trail: View {
                     }
                 }
             }
+            if model.tab == .drive && model.search.isEmpty,
+               let privacy = model.current?.confidentiality ?? model.status?.storage?.confidentiality {
+                PrivacyBadge(mode: privacy)
+            }
             Spacer(minLength: 10)
             if let selected = model.chosen {
                 if selected.file && selected.available {
@@ -83,6 +87,11 @@ private struct Trail: View {
                         .disabled(model.status?.paused == true || model.current?.writable == false)
                     Button { model.panel = .newFolder } label: { Label("New folder…", systemImage: "folder.badge.plus") }
                         .disabled(model.status?.paused == true || model.current?.writable == false)
+                    if let storage = model.status?.storage, !storage.choices.isEmpty {
+                        Divider()
+                        Button { model.panel = .newSpace } label: { Label("New space…", systemImage: "square.stack.3d.up.badge.plus") }
+                            .disabled(model.status?.paused == true)
+                    }
                 } label: { Label("Add", systemImage: "plus") }
                 .fixedSize().help("Add files, a document or a folder")
             }
@@ -127,6 +136,10 @@ struct FileActions: View {
         }
         if item.file && item.available {
             Divider()
+            if item.version != nil && model.status?.storage?.confidentiality != nil {
+                Button { model.panel = .copyEntry(item) } label: { Label("Make a copy…", systemImage: "doc.on.doc") }
+                    .disabled(model.transferring || model.status?.paused == true)
+            }
             Button { model.save(item) } label: { Label("Download a copy…", systemImage: "arrow.down.to.line") }
                 .disabled(model.transferring || model.status?.paused == true)
             if !item.document {
@@ -151,10 +164,18 @@ private struct FileName: View {
     let showLocation: Bool
     var body: some View {
         HStack(spacing: 9) {
-            ItemIcon(name: item.name, kind: item.shareRoot && item.folder ? "shared" : item.kind, size: 28)
+            if item.ownedSpace {
+                Image(systemName: item.confidentiality?.icon ?? "square.stack.3d.up")
+                    .font(.title2).foregroundStyle(.tint).frame(width: 28, height: 28)
+            } else {
+                ItemIcon(name: item.name, kind: item.shareRoot && item.folder ? "shared" : item.kind, size: 28)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(item.name).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                    if item.ownedSpace, let privacy = item.confidentiality {
+                        Text(privacy.shortName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                     if item.folder {
                         Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary)
                     }

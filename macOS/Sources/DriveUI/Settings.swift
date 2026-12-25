@@ -53,6 +53,9 @@ struct Preferences: View {
                     if status.unverified {
                         Label("Email not verified by provider", systemImage: "exclamationmark.triangle")
                     }
+                    if let privacy = status.storage?.confidentiality {
+                        LabeledContent("My Drive") { PrivacyBadge(mode: privacy) }
+                    }
                     Capacity(status: status)
                 }
                 FinderSettings(state: model.finder, removeFinder: $removeFinder)

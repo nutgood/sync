@@ -10,7 +10,7 @@ final class DriveUITests: XCTestCase {
         try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: payload))
     }
 
-    private func example(phase: String = "ready", locations: [[String: Any]] = []) throws -> DriveModel {
+    private func example(phase: String = "ready", mixed: Bool = false, locations: [[String: Any]] = []) throws -> DriveModel {
         let model = DriveModel()
         let now = Int(Date().timeIntervalSince1970 * 1000)
         let status: [String: Any] = [
@@ -23,6 +23,8 @@ final class DriveUITests: XCTestCase {
             "pending": 0, "lastGood": now - 12000, "used": 18500000000, "quota": 100000000000,
             "issues": [], "queue": [],
             "locations": locations,
+            "storage": ["confidentiality": mixed ? "plaintext" : "e2ee", "allowPlaintext": mixed,
+                        "plaintextOnly": phase == "storage", "allowEncrypted": true, "readableLogin": mixed, "unlocking": false] as [String: Any],
         ]
         model.receive(.status(try decode(status, as: Status.self)))
         let names = ["Archive", "Design", "Studio recordings", "Trip photos", "Annual report.pdf",
@@ -34,9 +36,21 @@ final class DriveUITests: XCTestCase {
                 "id": String(i), "top": String(i), "parent": Item.root, "path": name,
                 "kind": i < 4 ? "folder" : "file", "size": [0,0,0,0,5100411,84231,4135,380333,270040011,3781624][i],
                 "modified": now - [21,40,1200,4000,8,50,10,123,3000,12560][i] * 60000,
+                "confidentiality": mixed ? "plaintext" : "e2ee",
                 "available": true, "local": local, "selected": local, "conflict": false, "starred": [1,6,7].contains(i),
             ]
             rows.append(row)
+        }
+        if mixed {
+            for (space, mode) in [("Vault", "e2ee"), ("Family library", "plaintext")] {
+                rows.append(["id":space,"top":space,"parent":Item.root,"path":space,
+                             "share":space,"spaceRoot":true,"kind":"folder","size":0,
+                             "available":true,"local":false,"selected":false,"conflict":false,
+                             "starred":false,"confidentiality":mode])
+            }
+            rows.append(["id":"note","top":"Vault","parent":"Vault","path":"Vault/Research notes.txt",
+                         "share":"Vault","kind":"document","size":712,"version":"revision","available":true,
+                         "local":false,"selected":false,"conflict":false,"starred":false,"confidentiality":"e2ee"])
         }
         let events: [[String: Any]] = [
             ["id": 1, "time": now - 10000, "path": "Field notes.md", "detail": "", "kind": "download", "bytes": 4135],
@@ -61,6 +75,23 @@ final class DriveUITests: XCTestCase {
         XCTAssertEqual(model.parent, Item.root)
         model.go(.favorites)
         XCTAssertFalse(model.canImport)
+    }
+
+    func testStorageAndVaultNavigation() async throws {
+        _ = NSApplication.shared
+        let model = try example(mixed: true)
+        XCTAssertEqual(model.status?.storage?.choices, [.e2ee, .plaintext])
+        XCTAssertEqual(model.library.roots.count, 10)
+        XCTAssertEqual(model.library.folders(in: Item.root).filter(\.ownedSpace).count, 2)
+        try await renderWindow(MainWindow().environmentObject(model), name:"spaces", width:1080, height:685)
+        model.go(.drive, folder:"Vault")
+        XCTAssertEqual(model.current?.confidentiality, .e2ee)
+        XCTAssertEqual(model.browserItems().map(\.name), ["Research notes.txt"])
+        try await renderWindow(MainWindow().environmentObject(model), name:"vault", width:1040, height:640, appearance:.darkAqua)
+        try await render(NewSpace().environmentObject(model), name:"new-space", width:490, height:440)
+        let initial = try example(phase:"storage",mixed:true)
+        XCTAssertEqual(initial.status?.storage?.choices, [.plaintext])
+        try await renderWindow(MainWindow().environmentObject(initial), name:"readable-login", width:898, height:588)
     }
 
     func testDriveWindow() async throws {

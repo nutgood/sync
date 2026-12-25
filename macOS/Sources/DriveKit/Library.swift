@@ -26,6 +26,9 @@ package struct Item: Decodable, Identifiable, Hashable {
     package let conflict, starred, available, local, selected: Bool
     private let linked: Bool?
     package let share: String?
+    private let spaceRoot: Bool?
+    package let confidentiality: SpacePrivacy?
+    package var ownedSpace: Bool { spaceRoot == true }
     private let readOnly: Bool?
     package var writable: Bool { available && readOnly != true }
     package var shareRoot: Bool { share == id }
@@ -223,6 +226,7 @@ package struct LocationPreview: Decodable {
 
 package struct Status: Decodable {
     package let phase, state, label: String
+    package let storage: StorageSettings?
     package let name, drive, api, provider, detail: String?
     package let unverified, local, hasProfile: Bool
     package let account, device, space, folder: String?
@@ -287,6 +291,8 @@ package struct Status: Decodable {
 package struct Reply: Decodable {
     package let finder: FinderReply?
     package let url, node: String?
+    package let backup, code, fingerprint: String?
+    package let groups: [Int]?
     package let token, name: String?
     package let selection: LocationPreview?
     package let cancelled: Bool?

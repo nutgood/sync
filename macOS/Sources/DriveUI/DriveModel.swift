@@ -30,12 +30,16 @@ enum FileChange: String {
 
 enum Panel: Identifiable {
     case choose, review(Review), history(Item), newFolder, newDocument, availability(Item), account
+    case newSpace, unlockSpaces, copyEntry(Item)
     case change(Item, FileChange, UInt64)
     var id: String {
         switch self {
         case .choose: return "choose"
         case .review(let value): return "review-" + value.token
         case .history(let item): return "history-" + item.id
+        case .newSpace: return "newSpace"
+        case .unlockSpaces: return "unlockSpaces"
+        case .copyEntry(let item): return "copy-" + item.id
         case .newFolder: return "newFolder"
         case .newDocument: return "newDocument"
         case .availability(let item): return "availability-" + item.id

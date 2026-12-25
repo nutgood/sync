@@ -272,6 +272,9 @@ struct PanelHost: View {
             }
         case .availability(let item): Availability(item: item)
         case .review(let review): Deletions(review: review)
+        case .newSpace: NewSpace()
+        case .unlockSpaces: UnlockSpaces()
+        case .copyEntry(let item): CopyEntry(item: item)
         case .newFolder: NewItem(document: false)
         case .newDocument: NewItem(document: true)
         case .history(let item): VersionList(item: item)
