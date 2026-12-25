@@ -28,7 +28,7 @@
 <Modal title="Version history" onClose={close} busy={task.busy}>
   <p class="single-line">{file.name}</p>
   {#if file.conflict}
-    <p class="notice">Several devices edited this file at once. Choose which version to keep. Earlier versions stay in history while retained.</p>
+    <p class="notice">There are conflicting versions of this file. Download a copy of each to compare them, then choose which version to keep. Earlier versions stay in history while retained.</p>
   {/if}
   {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
   {#if !versions && !task.error}<Spinner/>{/if}

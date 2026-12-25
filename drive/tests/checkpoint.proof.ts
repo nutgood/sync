@@ -217,3 +217,77 @@ test("a lost reply after retention keeps the draft across retry and rollback",as
   expect(saved.data.equals(original)).toBe(true);
   expect(await revision()).toBe(head+1);
 });
+
+test("two offline saves with an expired first attempt keep every version recoverable",async ({browser,page,context,proof:{setup,send}})=>{
+  const origin = new URL(setup).origin;
+  const user = "river";
+  const name = "Soundings.bin";
+  const type = "application/octet-stream";
+  const [first,middle,last] = [150_000,260_000,370_000].map(n=>randomBytes(n));
+  await inspectWorker(page);
+  await register(page,setup,user);
+  const peer = await browser.newPage();
+  try {
+    await pair(page,peer,origin,user);
+    await add(page,name,first,type);
+    await sync(page);
+    await sync(peer);
+    let held = 0;
+    await page.route(url => url.pathname.endsWith("/log"),async route=>{
+      if (route.request().method() !== "POST") return route.continue();
+      held++;
+      await route.abort("failed");
+    });
+    for (const [i,buffer] of [middle,last].entries()) {
+      const choosing = page.waitForEvent("filechooser");
+      await action(page,name,"Upload new version");
+      await (await choosing).setFiles({name,mimeType:type,buffer});
+      await expect.poll(()=>held).toBeGreaterThan(0);
+      await button(page,"Sync details").click();
+      await expect(button(page,"Export")).toHaveCount(i+1);
+      await button(page,"Close").click();
+    }
+    await page.close();
+    for (const label of ["West.bin","East.bin"]) await add(peer,label,randomBytes(32),type);
+    await sync(peer);
+    await button(peer,"Sync details").click();
+    await button(peer,"Create checkpoint").click();
+    await expect(dialog(peer).getByText(/^Revision \d+$/)).toBeVisible();
+  } finally { await peer.close(); }
+  const head = Number(await send("truncate","PROOF_TRUNCATED "));
+  const tab = await context.newPage();
+  await tab.goto(origin);
+  await credentials(tab,user,false);
+  await button(tab,"Review changes").click();
+  await button(tab,"Retry sync").click();
+  await expect(button(tab,"Retry sync")).toBeEnabled();
+  await expect(button(tab,"Export")).toHaveCount(1);
+  const saved = await bytes(tab,()=>button(tab,"Export").click());
+  expect(saved.data.equals(middle)).toBe(true);
+  expect(Number(await send("revision","PROOF_REVISION "))).toBe(head+1);
+  await button(tab,"Close").click();
+
+  // No record of the middle save survived on the server. The later
+  // version must not silently overwrite the other branch.
+  await action(tab,name,"Version history");
+  const row = (title:string)=>dialog(tab).locator(".activity-row").filter({hasText:title});
+  const current = row("Current version");
+  const older = row("Conflicting version");
+  await expect(older).toHaveCount(1);
+  for (const [version,expected] of [[current,last],[older,first]] as const) {
+    const result = await bytes(tab,()=>version.getByRole("button",{name:"Download"}).click());
+    expect(result.data.equals(expected)).toBe(true);
+  }
+  await screenshot(tab,"retained-versions");
+  await current.getByRole("button",{name:"Keep"}).click();
+  await button(tab,"Confirm restore").click();
+  await expect(dialog(tab)).toHaveCount(0);
+  await sync(tab);
+  await tab.reload();
+  await action(tab,name,"Version history");
+  await expect(current).toHaveCount(1);
+  await expect(older).toHaveCount(0);
+  await button(tab,"Close").click();
+  const kept = await bytes(tab,()=>action(tab,name,"Download"));
+  expect(kept.data.equals(last)).toBe(true);
+});

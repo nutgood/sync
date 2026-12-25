@@ -20,13 +20,18 @@ Reading a file without publishing a preview leaves the policy alone.
 
 If an old tab still has an upload in progress, keep its browser profile
 and reload at the same address. Choose **Review changes** or open
-**Sync details**. A draft whose
-destination was permanently removed stays available for export while
-unrelated files sync. If the device was away long enough for the original
-log entry to expire, it can sometimes verify the exact change from the
-remaining history. When it cannot, compare the local export with the
-current version before applying it again. **Retry sync** leaves these
-recovery copies alone.
+**Sync details**. A draft whose destination was permanently removed
+stays available for export while unrelated files sync. If the device
+was away long enough for the original log entry to expire, Drive tries
+to verify the change from the remaining history. When it cannot,
+compare the local export with the current version before applying it
+again. **Retry sync** leaves these recovery copies alone.
+
+If you saved the same file several times offline, **Version history**
+may show a conflict even on a single device. This can happen when
+Drive cannot tell whether an intermediate save reached the server
+before the log expired. Download the versions to compare them, then
+choose **Keep** on the version you want.
 
 For a file whose preview predates the upgrade, Drive also checks the
 previous encrypted preview stream. It requires the same file version and
@@ -149,9 +154,11 @@ Drive commits groups of pending containers in strict IndexedDB transactions. Onl
 Drive opens older, locally wrapped objects without a database rewrite.
 A rollback build must support both local formats and the space's current
 tree engine. The pre-upgrade build `9f555ee` can read both local formats
-but only supports tree engine 1. Once a space uses engine 2, roll forward
-or use a compatible engine 2 build. Keep the browser profile and export
-unsent work before any rollback.
+but only supports tree engine 1. A pending permanent deletion or preview
+in one upgraded space can prevent the older build from opening the
+entire local profile, including other spaces. Once a space uses
+engine 2, roll forward or use a compatible engine 2 build. Keep the
+browser profile and export unsent work before any rollback.
 
 The worker keeps the short-lived login token in memory. A signed device challenge can renew an unlocked session during the host's 30-day device proof window. A fresh sign-in challenge prompts for a local account password or opens a provider sign-in window. Signing out stops the worker and leaves the encrypted local replica on that browser. Web Locks permit a single writer per account and browser profile.
 
