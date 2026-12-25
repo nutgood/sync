@@ -624,8 +624,7 @@ test("two native OIDC apps pair with Drive and appear under one user in Sync adm
     for (const ns of ["org.fsync.drive","org.example.trails","org.example.books"]) {
       await expect(spaces.getByRole("link",{name:ns,exact:true})).toBeVisible();
     }
-    await spaces.scrollIntoViewIfNeeded();
-    await screenshot(admin,"admin-native-apps");
+    await screenshot(admin,"admin-native-apps",spaces);
     await spaces.getByRole("link",{name:"org.example.books"}).click();
     await expect(admin.getByRole("table",{name:"Users"})).toContainText(provider.email);
 

@@ -191,8 +191,7 @@ test("operator and Drive OIDC callbacks return to their own origins", async ({ p
     const apps = page.getByRole("region", { name: "Browser apps" });
     await expect(apps).toContainText(notes + "/sync/oidc/callback");
     await expect(apps).toContainText(app + "/drive/oidc/callback");
-    await apps.scrollIntoViewIfNeeded();
-    await screenshot(page, "separate-admin");
+    await screenshot(page, "separate-admin", apps);
   } finally { await cleanup(); }
 });
 

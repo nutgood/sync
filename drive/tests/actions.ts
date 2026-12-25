@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { credentials, expect } from "./fixtures";
 
 export const button = (page: Page,name: string) => page.getByRole("button",{name,exact:true});
@@ -22,8 +22,9 @@ export async function action(page: Page, name: string, option: string) {
   await button(page,"More actions for " + name).click();
   await choose(page,option);
 }
-export async function screenshot(page: Page, name: string) {
+export async function screenshot(page: Page, name: string, region?:Locator) {
   if (!process.env.DRIVE_SCREENSHOTS) return;
+  if (region) await region.scrollIntoViewIfNeeded();
   await page.mouse.move(1,1);
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({path:process.env.DRIVE_SCREENSHOTS + "/" + name + ".png",animations:"disabled"});
