@@ -50,12 +50,8 @@ impl NodeInfo {
         if !crate::trash::discarded(&r) {
             r.meta.remove(crate::trash::FIELD);
         }
-        let document_revision = (r.kind == fsync_tree::kind::DOCUMENT).then(|| {
-            r.doc.as_ref().map_or_else(
-                || fsync_document::Replica::default().state_hash(),
-                |doc| doc.state,
-            )
-        });
+        let document_revision =
+            (r.kind == fsync_tree::kind::DOCUMENT).then(|| crate::document::revision(&r));
         let winner = r.winner();
         let size = winner.and_then(|h| h.size);
         let version = winner.map(|h| VersionId(h.version_id));

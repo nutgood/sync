@@ -157,6 +157,13 @@ async fn live(state: &TreeState<ClientPages>, id: NodeId) -> Result<NodeRecord, 
     Ok(r)
 }
 
+pub(crate) fn revision(record: &NodeRecord) -> [u8; 32] {
+    record
+        .doc
+        .as_ref()
+        .map_or_else(|| Replica::default().state_hash(), |doc| doc.state)
+}
+
 fn engine(err: fsync_document::Error) -> Error {
     use fsync_document::Error as E;
     match err {
@@ -218,6 +225,15 @@ impl Document {
         Ok(current.replica.content().clone())
     }
 
+    /// Read content and the directory's opaque change token from the same
+    /// snapshot. No remote edit can land between those two observations.
+    pub async fn read_revision(&self) -> Result<([u8; 32], Content), Error> {
+        let cell = self.0.space.cell()?;
+        let mut st = cell.state.lock().await;
+        let current = self.current(&cell, &mut st).await?;
+        Ok((revision(&current.record), current.replica.content().clone()))
+    }
+
     /// Recover the exact revision an external editor originally received.
     /// A stale or unrelated frontier fails rather than selecting a newer base.
     pub async fn read_at(&self, frontier: &Frontier) -> Result<Content, Error> {
@@ -232,7 +248,10 @@ impl Document {
         {
             return Ok(old.content().clone());
         }
-        current.replica.version(frontier).map_err(engine)
+        current.replica.version(frontier).map_err(|err| match err {
+            fsync_document::Error::History => Error::VersionGone,
+            other => engine(other),
+        })
     }
 
     /// Apply one group of edits to the latest locally visible revision.

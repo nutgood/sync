@@ -3,7 +3,7 @@
 //! text marks aren't part of a text file and are never written by this path.
 use super::{Content, Document, Edit, Frontier, Style};
 use crate::Error;
-use similar::{Algorithm, DiffTag, capture_diff_slices};
+use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 
 impl Document {
     /// Merge a text editor's save against the exact revision it opened.
@@ -37,7 +37,14 @@ fn changes(base: &Content, text: &str) -> Vec<Edit> {
     }
     let after: Vec<_> = text.chars().collect();
     let mut edits = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, &before, &after) {
+    // A paste replacing a whole 512 KiB document can otherwise spend
+    // minutes searching for the shortest possible edit script. Keep the
+    // equal regions already found and replace the remaining changed text.
+    #[cfg(not(target_arch = "wasm32"))]
+    let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(150));
+    #[cfg(target_arch = "wasm32")]
+    let deadline = None;
+    for op in capture_diff_slices_deadline(Algorithm::Myers, &before, &after, deadline) {
         if op.tag() == DiffTag::Equal {
             continue;
         }
