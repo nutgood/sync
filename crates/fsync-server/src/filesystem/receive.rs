@@ -286,10 +286,24 @@ async fn write_part(
                 }
                 Ok(step)
             })
-            .await?;
+            .await;
         let current = match step {
-            Part::Stored(reply, _) => return Ok(json(&reply)),
-            Part::Waiting(current) => current,
+            Ok(Part::Stored(reply, _)) => return Ok(json(&reply)),
+            Ok(Part::Waiting(current)) => current,
+            Err(error) => {
+                // A previous batch can finish this part while this waiter
+                // is queued behind an unrelated slow operation.
+                if error.code() == &ErrorCode::Unavailable
+                    && let Some(&offset) = request.confirmed.get()
+                {
+                    lookup_session(&state, session.token_hash).await?;
+                    return Ok(json(&Reply::Upload {
+                        upload: key,
+                        offset,
+                    }));
+                }
+                return Err(error);
+            }
         };
         // No catalog lock or blocking thread while idle. Duplicate replies
         // wake us but cannot extend the deadline without durable progress.

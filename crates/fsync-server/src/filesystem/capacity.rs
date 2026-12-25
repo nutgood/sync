@@ -9,7 +9,7 @@ use super::uploads::Principal;
 use crate::clock::DAY;
 
 impl Catalog {
-    fn available(&self) -> Result<u64> {
+    pub(super) fn available(&self) -> Result<u64> {
         let fs = rustix::fs::fstatvfs(&self.dirs.state)?;
         Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
     }

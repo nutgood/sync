@@ -2,6 +2,7 @@
 //! only after the corresponding bytes are flushed. A lost Finish response may
 //! be retried without publishing another version.
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
 use fsync_proto::filesystem::{Entry, IN_FLIGHT, MAX_SIZE, PART, Reply, Target, UploadAttempt};
 use rusqlite::{OptionalExtension, params};
@@ -12,6 +13,43 @@ use super::paths;
 use crate::clock::DAY;
 
 pub(super) type Principal = [u8; 48];
+
+/// Bound the time an opportunistic batch spends holding the catalog.
+/// Start with at most one full part, and forget speeds across idle periods.
+#[derive(Default)]
+pub(super) struct WriteRate(std::cell::Cell<Option<(Instant, u64)>>);
+
+impl WriteRate {
+    fn budget(&self, now: Instant) -> u64 {
+        self.0
+            .get()
+            .filter(|(last, _)| now.saturating_duration_since(*last) < Duration::from_secs(5))
+            .map_or(u64::from(PART), |(_, bytes)| bytes)
+    }
+
+    fn observe(&self, start: Instant, end: Instant, bytes: u64) {
+        // A 250 ms target keeps the fair queue moving on a slow NAS.
+        // The initiating part must always be allowed to finish on its own.
+        let millis = end.duration_since(start).as_millis().max(1);
+        let capacity = (u128::from(bytes) * 250 / millis).min(u128::from(PART) * IN_FLIGHT as u128);
+        self.0.set(Some((end, capacity as u64)));
+    }
+}
+
+fn batch_size(next: u64, through: u64, following: &[(u64, &[u8])]) -> usize {
+    let mut pos = next;
+    following
+        .iter()
+        .take(IN_FLIGHT - 1)
+        .take_while(|&&(at, bytes)| {
+            if at != pos || bytes.is_empty() || bytes.len() > PART as usize {
+                return false;
+            }
+            pos += bytes.len() as u64;
+            pos <= through
+        })
+        .count()
+}
 
 pub(super) enum Part {
     /// A durable reply for this request and the number of adjacent
@@ -240,27 +278,40 @@ impl Catalog {
         // On a fast link the next few signed PUTs can already be queued
         // behind this catalog lock. Append only a contiguous prefix from
         // the active stream. Never let a malformed tail invalidate the head.
+        let started = Instant::now();
+        let free = if self.info.min_free_bytes > 0 {
+            self.available()?.saturating_sub(self.info.min_free_bytes)
+        } else {
+            MAX_SIZE
+        };
+        if next - upload.offset > free {
+            return Err(Fault::Full);
+        }
+        let limit = upload
+            .size
+            .min(upload.offset + free.min(self.upload_rate.budget(started)));
+        let planned = if stream.is_some() && overlap == 0 {
+            batch_size(next, limit, following)
+        } else {
+            0
+        };
         let mut through = next;
         let mut count = 0;
-        if stream.is_some() && overlap == 0 {
-            for &(at, tail) in following.iter().take(IN_FLIGHT - 1) {
-                if at != through
-                    || tail.is_empty()
-                    || tail.len() > PART as usize
-                    || tail.len() as u64 > upload.size - through
-                {
+        file.write_all_at(&bytes[overlap..], upload.offset)?;
+        for &(at, tail) in &following[..planned] {
+            if let Err(e) = file.write_all_at(tail, at) {
+                // Another writer may have consumed the available space.
+                // Preserve successful parts only if the flush still succeeds.
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) {
                     break;
                 }
-                through += tail.len() as u64;
-                count += 1;
+                return Err(e.into());
             }
-        }
-        if self.info.min_free_bytes > 0 {
-            self.require_free(through - upload.offset)?;
-        }
-        file.write_all_at(&bytes[overlap..], upload.offset)?;
-        for &(at, tail) in &following[..count] {
-            file.write_all_at(tail, at)?;
+            through += tail.len() as u64;
+            count += 1;
         }
         // A failure before the SQLite commit leaves every unreported byte
         // outside the durable prefix. A retry overwrites that tail in place.
@@ -285,6 +336,8 @@ impl Catalog {
             )?;
             Ok(())
         })?;
+        self.upload_rate
+            .observe(started, Instant::now(), through - upload.offset);
         Ok(Part::Stored(
             Reply::Upload {
                 upload: key,
@@ -443,4 +496,26 @@ impl Prefix {
         }
         Ok(Reply::Checksums { checksums })
     }
+}
+
+#[test]
+fn spare_space_and_recent_flush_speed_bound_only_followers() {
+    let start = Instant::now();
+    let rate = WriteRate::default();
+    let bytes = u64::from(PART);
+    let mut now = start;
+    assert_eq!(rate.budget(now), bytes);
+    now += Duration::from_millis(50);
+    rate.observe(start, now, bytes);
+    assert_eq!(rate.budget(now), bytes * IN_FLIGHT as u64);
+    let slow = now + Duration::from_secs(2);
+    rate.observe(now, slow, bytes);
+    assert_eq!(rate.budget(slow), bytes / 8);
+    assert_eq!(rate.budget(slow + Duration::from_secs(6)), bytes);
+    let adjacent = &[(10, &b"abc"[..]), (13, &b"de"[..])];
+    assert_eq!(batch_size(10, 8, adjacent), 0);
+    assert_eq!(batch_size(10, 10, adjacent), 0);
+    assert_eq!(batch_size(10, 12, adjacent), 0);
+    assert_eq!(batch_size(10, 13, adjacent), 1);
+    assert_eq!(batch_size(10, 15, adjacent), 2);
 }

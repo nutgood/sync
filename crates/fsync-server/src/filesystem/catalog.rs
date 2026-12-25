@@ -25,6 +25,7 @@ pub(super) struct Catalog {
     pub clock: Arc<dyn Clock>,
     pub ticket: std::cell::Cell<Option<super::receipts::Ticket>>,
     link_uid: std::cell::OnceCell<Option<u32>>,
+    pub(super) upload_rate: super::uploads::WriteRate,
     _index_lock: File,
 }
 
@@ -257,6 +258,7 @@ impl Catalog {
             clock,
             ticket: std::cell::Cell::new(None),
             link_uid: std::cell::OnceCell::new(),
+            upload_rate: Default::default(),
             _index_lock: guard,
         })
     }
