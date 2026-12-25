@@ -1,7 +1,7 @@
 # Performance samples
 
 The [offline report](../../../drive/demo/performance/Performance.svelte)
-reads fourteen CSV files in this directory. It works directly from disk, with
+reads twenty CSV files in this directory. It works directly from disk, with
 no Sync account or network connection. From the project root, run these
 commands with Node 24 and npm.
 
@@ -16,13 +16,13 @@ to compare links at one file size. Select **File sizes** to see elapsed
 times and effective rates on a single link. Choose a row label to inspect
 it in the charts. Expand the timing details for the individual runs.
 **CSV** saves the data for the current view. The capacity page also
-links to the chunk samples.
+links to the chunk samples and FoundationDB space measurements.
 
 Install Chromium with `./node_modules/.bin/playwright install chromium`
 or set `DRIVE_BROWSER_PATH` to an existing Chromium executable. From
 `drive`, run `npm run report:check` to exercise the offline report and
 compare the exported CSV data with the sources. Run `npm run report:pdf`
-for a 35-page summary at `dist/sync-performance.pdf`. For only the six Drive
+for the 82-page report at `dist/sync-performance.pdf`. For only the six Drive
 pages, pass `--drive` to the exporter after building the HTML.
 
 ```sh
@@ -37,6 +37,15 @@ commands from `drive`. The PDF contains the fourteen SDK pages.
 ```sh
 npm run report:sdk
 node demo/performance/export.mjs ../dist/sync-sdk-transfers.html --sdk
+```
+
+For a report that opens on the self-hosting studies, run the following
+commands from `drive`. The HTML includes every view. The 48-page PDF includes
+the hosting studies and capacity chart.
+
+```sh
+npm run report:hosting
+node demo/performance/export.mjs ../dist/sync-hosting.html --hosting
 ```
 
 ## What was measured
@@ -59,6 +68,12 @@ its own scale. Small differences can reflect variation between runs.
 | [Slow readers](realtime.csv) | 6 | Two 40-second runs for each queue and allocator setting. 1,900 readers pause for 25 seconds while 20 remain active. Resident memory includes the clients. The table reports TCP memory separately. |
 | [Realtime throughput](pushes.csv) | 27 | Three runs per payload and setting with one active reader. Rates have the precision of the original run summaries, rounded to 1,000 events/s for smaller records and 100 events/s at 900 KiB. |
 | [API windows](api.csv) | 216 | Four signed HTTP workloads, three concurrency levels, six configurations and three five-second measurement windows per point. Local development builds based on `d507d62`. |
+| [Native libraries](libraries.csv) | 120 | File upload and save in a server-readable directory. Two builds, five links, four sizes and three trials. |
+| [Encrypted files](encrypted.csv) | 144 | Paired browser transfers on four storage configurations, three links and four sizes. |
+| [Cluster API](clusters.csv) | 96 | Two API listeners with S3, one PostgreSQL primary or seven FoundationDB processes. |
+| [Default account bursts](bursts.csv) | 120 | Five paired trials per concurrency level across four traffic patterns. Each trial reads and verifies a 256 KiB object 128 times. |
+| [Database recovery](recovery.csv) | 9 | Three runs per failure scenario with three API listeners and eight writers. |
+| [FoundationDB metadata](capacity-foundationdb.csv) | 24 | Single-copy storage measurements with the same file, chunk, log and account shapes as PostgreSQL. |
 | [PostgreSQL metadata](capacity.csv) | 24 | Three samples each for five chunk distributions, files, signed batches and accounts. Bytes include table and index space. |
 | [Chunk counts](capacity-chunks.csv) | 9 | Browser observations for each file size from 1 MB to 1 GB. The 100 kB scenario assumes a single chunk. |
 
@@ -84,12 +99,158 @@ on glibc. The report averages the two peaks and shows each run.
 The throughput experiment measures event delivery independently of
 Drive uploads and downloads.
 
-For API comparisons, each plotted value is the median of three windows.
+In the **API** view, each plotted value is the median of three windows.
 For p99 this means the median of three 99th percentiles. The 1,747,456
 operations include repeated reads that can benefit from caching.
 The storage comparison uses a single instance with coordination off.
 The API count comparison uses coordination with one, two or four
 instances on the same host. Each instance has a pool of twelve.
+
+## Hosting
+
+The five hosting views measure different parts of a deployment. Use the
+[scale guide](../../scale.md) for setup, environment variables and safety
+checks. The [CSV exporter](../../../drive/demo/performance/record.py)
+rejects missing or duplicate samples and emits only the columns used in the
+report. Keep the raw JSONL and credentials out of published artifacts.
+
+### Browser transfers
+
+The two browser studies use Chromium on Linux x86-64, disk-backed browser
+profiles, and a combined API and Drive server on one Ryzen 9 9950X host.
+The link simulator shares its limit across connections in each direction.
+It adds delay only between the browsers and Sync. Storage and database
+traffic remain local to the host. Other tests shared the machine during
+parts of the runs. The encrypted uncapped and gigabit results use a
+complete second pass with builds and recovery drills stopped. In the
+original pass the 1 GB uncapped FoundationDB upload took a median 18.6 s.
+The same build took 12.7 s in the second pass. Use these measurements to
+identify bottlenecks and remeasure on the target installation.
+
+- **Native files** compares `32b364c` with `8f036ca` on a local Linux
+  directory with managed history. The earlier path sends one part at a
+  time. The later path overlaps parts, adjusts to link speed, and can make
+  adjacent writes durable together. Local pairs ran in alternating build
+  order. Other profiles ran in groups per build. The final 1 GB mobile
+  trial for the earlier build used a new browser after a test interruption.
+  A native upload ends when the published file is visible in Drive. The
+  test checks the file on disk and the copy saved by the browser.
+- **Encrypted files** uses `8f036ca` and two paired profiles. The four
+  configurations are SQLite with local files, PostgreSQL 19 with an NFS 4.1
+  export, PostgreSQL 19 with S3, and FoundationDB 7.4.8 with S3. The NFS
+  export used Ganesha with a disk-backed volume. The S3 tests used RustFS
+  over TLS. These runs use one API per deployment. The FoundationDB
+  deployment uses seven local processes with triple replication. The order
+  of the four configurations rotates between trials. Paired browsers start
+  fresh for each configuration, trial and link. Within one run the file
+  sizes increase from 1 MB to 1 GB. Each new upload is unique within its
+  account. Upload timing ends when the peer can open the file.
+- Feedback measures the first file card after the browser's change event.
+  Local and peer times both start at selection. These intervals overlap.
+  Download timing starts at the menu action and includes saving the file.
+  Files over 64 MiB use a real private file handle in Chromium in place of
+  the operating system's save dialog. The test verifies every block after
+  the timer stops. Browser transfer rates divide the original file size
+  by elapsed time, including application and protocol costs.
+
+Run [the native library benchmark](../../../drive/tests/filesystem-bench.spec.ts)
+against each combined build. For encrypted files, run
+[the paired browser benchmark](../../../drive/tests/transfer-bench.spec.ts)
+with local, fiber and remote links and each storage configuration.
+Use fresh accounts, installation prefixes and object prefixes. Use three
+trials of each size on each link.
+
+### Signed reads and writes
+
+**Cluster API** measures four operations at four concurrency levels with two
+HTTP listeners in one test process. It uses release binaries, loopback HTTP
+and a common local RustFS service over TLS. PostgreSQL 19 uses a single
+primary with twelve connections per API. FoundationDB 7.4.8 uses seven
+processes with triple replication on the same host. The redundancy levels
+differ. Each point is the median of three four-second windows, including
+drain time. Reported latency percentiles are medians of the window
+percentiles. The harness raises request limits to 50,000 to isolate
+system throughput and verifies response contents. Both servers use
+`3b26424`. On reads, clients compare the log record or downloaded chunk
+against the original. After the write windows, each user reads the latest
+record and, for uploads, the latest file back from the other API.
+
+**File steps** shows the median of the three trial means for a single
+256 KiB file. A client generates random bytes and a 512-byte manifest,
+reserves space, sends both objects together, registers the chunk list and
+commits a signed change. Each client timer includes its request and reply.
+The server records the wait for a slot, metadata preparation, parallel
+S3 writes and publication **within** the send step. These intervals
+exclude some work such as reading the body. The four download timers
+cover one session lookup, shared rate check, access check and object
+read per request. They exclude the client and response delivery.
+
+For example, with one PostgreSQL client the send step took 94 ms,
+including 74 ms writing the two objects. With 32 clients it took
+342 ms, including 126 ms waiting for a slot and 160 ms writing objects.
+On FoundationDB with 32 clients the shared limit check took 19 ms per
+download. Increasing the request allowance for this test does not remove
+that check. Compare each step independently. Summing medians or adding the
+server timings to the client timings would give an incorrect total.
+
+**One account** measures [short download bursts](../../scale.md#measure-a-default-account-burst)
+on FoundationDB with the normal 50 requests per second and burst of 200.
+Each 128-request trial uses one account and a warm 256 KiB object. Two
+replicas alternate in the first scenario. Three others use random routing
+across four APIs, with a full allowance, at 40 requests per second,
+or with 64 tokens already debited. The baseline (`811bb7d`) groups callers
+already waiting. The next build (`3b26424`) also prepays a small share of
+the same allowance. Trial order alternates between builds. Five pairs per
+case give 15,360 verified reads in total. A single rate-limit write may
+cover several requests. Both builds use the same gate, authorization,
+byte verification and object store.
+
+For eight readers on four randomly selected APIs the median went from
+65 to 86 reads/s with a full account and from 65 to 80 reads/s with
+a prior debit. The improvement varied by routing and workload. In the
+alternating four-reader test, the median read improved from 40 to 26 ms
+while the 95th percentile rose from 63 to 82 ms. Compare these short
+bursts with sustained loads and ordinary browser transfers before sizing
+a deployment.
+
+### Failure drills
+
+**Recovery** separates a PostgreSQL synchronous promotion, a promotion
+with a stalled connection, and a FoundationDB test with two stages.
+First, one combined log and storage process stops. The test confirms
+100 more writes and waits for replication to recover. Then it stops
+all seven processes for nine seconds. The chart compares the longest
+interval between acknowledgments on any writer during the relevant
+phase. These are different failures. The intervals include detection,
+retries and readmission.
+
+Two API listeners accept requests from eight writers. A third reads back
+the acknowledged records. The test checks one active maintenance leader
+and 16 file transfers per trial. A separate FoundationDB drill restores a
+native backup and matching object data into an isolated installation,
+checks version progression and verifies file contents. All nine trials
+verified every acknowledged write, 46,668 in total. The workloads ran
+for different durations. All tests ran on one physical host and did not
+exercise rack, region or storage-system loss.
+
+### Export recorded results
+
+Keep each set of raw files in a separate directory. For the account
+comparison, run `signed_account_reads` once per build per pair for each
+`FSYNC_BENCH_ACCOUNT_MODE` with `FSYNC_BENCH_TRIALS=1`. Number the files
+from 1 to 5 for each mode in trial order.
+For the other studies, keep the trial numbers emitted by the harness.
+
+```sh
+record=drive/demo/performance/record.py
+python3 "$record" libraries runs/native/after/*.jsonl \
+    --before runs/native/before/*.jsonl > libraries.csv
+python3 "$record" encrypted runs/encrypted/*.jsonl > encrypted.csv
+python3 "$record" clusters runs/clusters/*.jsonl > clusters.csv
+python3 "$record" bursts runs/bursts/after/*.jsonl \
+    --before runs/bursts/before/*.jsonl > bursts.csv
+python3 "$record" recovery runs/recovery/*.json > recovery.csv
+```
 
 ## Sync clients
 
@@ -335,6 +496,21 @@ the median bytes per unit for each type. It uses the mean chunk count
 at each file size and the unit cost for the median chunk count. The
 history setting determines the fraction of files with one retained
 batch. It assumes unique chunks and uniformly sized files.
+
+The PostgreSQL samples measure relation sizes, including indexes, on
+PostgreSQL 19. The FoundationDB samples measure the storage process's
+reported space after loading and reading back the data using 7.4.8 with
+the `ssd-2` engine. The single-copy ratios include the initial store
+footprint, which contributes more per unit in small samples. The CSV
+also includes empty size and growth. Capacity trials measure space,
+not transaction speed.
+
+The two databases use the same synthetic shapes. Each of three seeds
+loads five chunk-reference distributions at one million data chunks
+each, 500,000 file records, 500,000 retained changes and 25,000 accounts.
+See the [capacity commands](../../scale.md#estimate-a-mix-of-file-sizes)
+to reproduce the measurements, mix file sizes and estimate a minimum
+restore rate.
 
 The 1–30 PB scenarios extrapolate from smaller samples. They exclude
 payload storage, additional database copies, backups, transaction logs

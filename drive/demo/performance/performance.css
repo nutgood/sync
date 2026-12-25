@@ -63,7 +63,7 @@ svg, img { display: block; flex: none }
 .top { justify-content: space-between; min-height: 66px; gap: 20px }
 .brand { gap: 9px; font-size: 20px; letter-spacing: -.75px; font-weight: 700 }
 .brand span { font-size: 14px; color: var(--dim); font-weight: 500; letter-spacing: -.22px; margin-left: 4px }
-nav { align-items: stretch; align-self: stretch; column-gap: 22px }
+nav { align-items: stretch; align-self: stretch; column-gap: clamp(12px, 1.38vw, 18px) }
 nav a { gap: 7px; position: relative; color: var(--dim); font-weight: 540; font-size: 13px }
 nav a:hover, .export:hover, .theme:hover { color: var(--link) }
 nav a[aria-current] { color: var(--link); font-weight: 650 }
@@ -86,6 +86,8 @@ h2 span { color: var(--dim); font-weight: 450 }
 .choices button { padding: 6px 14px; min-height: 31px; font-size: 13px; line-height: 1.3; color: var(--secondary); font-weight: 550; border-radius: 7px; white-space: nowrap; flex: 1 }
 .choices button:hover { color: var(--link) }
 @media screen {
+  .choices[aria-label="Hosting benchmarks"] { flex-shrink: 0 }
+  .choices[aria-label="Hosting benchmarks"] button { padding-inline: 9px }
   .choices[aria-label="Client study"] { width: min(100%, 605px); flex-shrink: 0 }
   .choices[aria-label="Client study"] button { padding-inline: 3px; flex-basis: 15% }
 }
@@ -125,6 +127,18 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: none }
 .prior .fill { background: var(--old) }
 .note, .caption, .hint { color: var(--dim); font-size: 13px }
 .note, .caption { margin: 15px 0 0 }
+.encrypted .section-head { margin-bottom: 20px }
+.encrypted .bar-row { grid-template-columns: 86px 1fr 92px }
+.encrypted .bar-row b { min-width: 0 }
+.chart-scale { margin: 12px 2px 0 }
+.encrypted-times .short-name { display: none }
+@media screen and (max-width: 580px) {
+  .choices[aria-label="Hosting benchmarks"] { width: 100% }
+  .choices[aria-label="Hosting benchmarks"] button { flex-basis: 31%; font-size: 12px; padding-inline: 3px }
+  .encrypted-times .short-name { display: inline }
+  .encrypted-times .long-name { display: none }
+  .encrypted .bar-row { gap: 6px; grid-template-columns: 83px 1fr 83px; font-size: 12px }
+}
 .bar-set .section-head { margin-bottom: 23px }
 .bar-set .bar-row { grid-template-columns: 89px 1fr minmax(65px, auto); min-height: 23px }
 .bar-set b { font-weight: 450; min-width: 60px }
@@ -169,9 +183,6 @@ tr:last-child td, tbody tr:last-child th { border-bottom-color: transparent }
 tr.selected { background: var(--tint); color: var(--link) }
 tr.selected th { border-radius: 6px 0 0 6px }
 tr.selected td:last-child { border-radius: 0 6px 6px 0 }
-.sizing { display: grid; grid-template-columns: minmax(240px,.95fr) 2fr; gap: 18px 36px; align-items: center }
-.sizing .headline { margin: 5px 0 }
-.sizing .note { margin-top: 4px }
 .stack { display: flex; height: 31px; border-radius: 6px; overflow: hidden; margin-bottom: 17px }
 .s0 { background: var(--blue) }
 .s1 { background: var(--teal) }
@@ -203,14 +214,14 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   th, td { padding-block: 7px }
   .sizing { padding-block: 15px }
 }
-@media (max-width: 1020px) {
+@media (max-width: 1100px) {
   .shell { width: calc(100% - 44px) }
   .brand span { display:none }
   .panel { padding: 18px }
   nav { column-gap: 15px }
   .top { gap: 12px }
 }
-@media screen and (max-width: 976px) {
+@media screen and (max-width: 1024px) {
   .link-setting { display: none }
   .top { flex-wrap: wrap; gap: 0 }
   .brand { min-height: 58px }
@@ -225,7 +236,6 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   .bar-row b { min-width: 0 }
   .change { font-size: 13px }
   .legend { grid-template-columns: repeat(2,1fr) }
-  .sizing { gap: 15px }
   .sizing .stack { height: 20px; margin-bottom: 12px }
   .two { gap: 12px }
 }
@@ -239,7 +249,6 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   .two { grid-template-columns: 1fr }
   .network { flex: 1 1 100%; gap: 10px }
   .network > span { flex: 1 1 140px; line-height: 1.4 }
-  .sizing { grid-template-columns: 1fr }
   .legend span { display:flex; align-items:center; flex-wrap:wrap }
   .legend b { font-size:13px }
   .bar-row { grid-template-columns: 66px 1fr 96px }
@@ -300,7 +309,7 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   .bar-row { gap: 7px }
   .peaks th, .peaks td, .comparison th, .comparison td { padding-inline: 2px }
 }
-@media screen and (max-width: 410px) {
+@media screen and (max-width: 620px) {
   nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 3px }
   nav a { flex-direction: row; min-height: 44px; padding-bottom: 0; font-size: 12px }
   nav a svg { display: none }

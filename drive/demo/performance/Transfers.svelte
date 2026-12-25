@@ -7,32 +7,32 @@
   import Choice from "./Choice.svelte";
   import Pair from "./Pair.svelte";
 
-  let { drive = false, objects = $bindable(false), mb = $bindable(1000) } = $props();
+  let { drive = false, native = false, objects = $bindable(false), mb = $bindable(1000) } = $props();
   let selected = $state("");
   let compare = $state<"profile" | "size">();
   const group = $derived(drive && mb === 0);
   const source: TransferSource = $derived(
-    drive ? group ? "selections" : "streaming" : objects ? "object-transfers" : "transfers",
+    native ? "libraries" : drive ? group ? "selections" : "streaming" : objects ? "object-transfers" : "transfers",
   );
   const samples = $derived(transferTables[source]);
   const links = $derived(Object.keys(profiles).filter((p) => samples.some((r) => r.profile === p)));
-  const profile = $derived(links.includes(selected) ? selected : drive ? "split-fiber" : "local");
+  const profile = $derived(links.includes(selected) ? selected : native ? "remote" : drive ? "split-fiber" : "local");
   const split = $derived(profile.startsWith("split-"));
-  const byProfile = $derived(group || (compare ? compare === "profile" : drive));
+  const byProfile = $derived(group || (compare ? compare === "profile" : drive || native));
   const label = $derived(group ? "24 files × 64 kB" : fileSize(mb));
   const choices = files.map((n) => ({ key: String(n), label: fileSize(n) }));
   const up = $derived(transferSet(source, profile, mb, "upload_ms"));
   const down = $derived(transferSet(source, profile, mb, "download_ms"));
-  const visible = $derived(transferSet(source, profile, mb, objects ? "visible_ms" : "local_ms"));
+  const visible = $derived(native ? null : transferSet(source, profile, mb, objects ? "visible_ms" : "local_ms"));
   const feedback = $derived(
-    source === "streaming" ? transferSet(source, profile, mb, "feedback_ms") : null,
+    source === "streaming" || native ? transferSet(source, profile, mb, "feedback_ms") : null,
   );
   function rate(times: number[][]) {
     return fmt((mb * 8) / median(times[1])) + " Mbps";
   }
   const runs = $derived([
     ...(feedback ? [{ label: "First feedback", times: feedback }] : []),
-    { label: "Ready locally", times: visible },
+    ...(visible ? [{ label: "Ready locally", times: visible }] : []),
     { label: "Upload", times: up },
     { label: "Download", times: down },
   ]);
@@ -65,7 +65,7 @@
       };
     }),
   );
-  const rateChart = $derived(drive && !byProfile);
+  const rateChart = $derived((drive || native) && !byProfile);
   // Keep both directions and all sizes on the same scale for a given link.
   const fastest = $derived(
     Math.max(...comparisons.flatMap((row) => row.times.flatMap((entry) => entry.speeds))),
@@ -76,6 +76,7 @@
   }
 </script>
 
+{#if !native}
 <header class="intro">
   <div>
     <h1>{drive ? "Drive transfers" : "File transfers"}</h1>
@@ -106,6 +107,7 @@
     />
   {/if}
 </header>
+{/if}
 <div class="controls">
   <div class="network">
     <label class="select">
@@ -130,21 +132,21 @@
 </div>
 <div class="two" aria-live="polite">
   <Pair
-    title={group ? "Upload all 24 files" : "Upload to the other browser"}
+    title={native ? "Upload to the library" : group ? "Upload all 24 files" : "Upload to the other browser"}
     values={up}
     format={clock}
-    note={feedback
+    note={!visible ? rate(up) + " · First feedback in " + clock(median(feedback![1])) : feedback
       ? rate(up) + " · Name shown in " + clock(median(feedback[1])) + " · Ready locally in " + clock(median(visible[1]))
       : (group ? "All files ready locally in " : "Ready locally in ") + clock(median(visible[1])) + "."}
   />
   <Pair
-    title={group ? "Download as ZIP" : "Cold download"}
+    title={native ? "Download and save" : group ? "Download as ZIP" : "Cold download"}
     values={down}
     format={clock}
     tone="teal"
     note={group
       ? "Every archive was unpacked and checked."
-      : (drive ? rate(down) + " · " : "") + "Includes saving. Every block was checked."}
+      : (drive || native ? rate(down) + " · " : "") + "Includes saving. Every block was checked."}
   />
 </div>
 <div class={["panel series transfers", { byProfile }]}>
@@ -228,6 +230,18 @@
       elapsed times for the newer build on controlled links. Negative changes mean less time.
       One MB is one million bytes.
     </p>
+    {#if native}
+    <p>
+      These are server-readable library files with managed history. Upload runs from selection
+      through publication in Drive. Download runs through saving in Chromium. Large downloads
+      stream to a browser-managed file. The test verified both copies against the original.
+    </p>
+    <p>
+      Three trials per build used disk-backed browser profiles on one machine. A loopback relay
+      shared the simulated bandwidth across requests in each direction. Some profiles ran
+      concurrently. The tests exclude Internet routing, packet loss and TLS.
+    </p>
+    {:else}
     <p>
       Upload runs from file selection until the other browser lists {group ? "all files" : "the file"}.
       Download runs from the menu command through saving. Both include the work of encryption or
@@ -266,6 +280,7 @@
         Each setup kept its API fixed. A relay simulated bandwidth and delay on one host.
         Some trials overlapped. Timings exclude Internet routing and TLS.
       </p>
+    {/if}
     {/if}
     <table>
       <thead>

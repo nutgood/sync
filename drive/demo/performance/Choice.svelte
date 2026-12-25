@@ -6,7 +6,7 @@
     select,
   }: {
     label: string;
-    options: { label: string; key: string }[];
+    options: readonly { label: string; key: string }[];
     value: string;
     select: (key: string) => void;
   } = $props();

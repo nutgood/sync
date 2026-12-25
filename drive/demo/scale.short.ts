@@ -260,20 +260,20 @@ test("Distinguish a capacity estimate from a deployment", async ({ browser }) =>
   await storage(
     1,
     "Planning for a petabyte",
-    "The capacity calculator projects from smaller measured samples. At one petabyte of user data, a million one-gigabyte files need about two terabytes of metadata.",
+    "The capacity calculator projects from smaller measured samples. At one petabyte of user data, a million one-gigabyte files need about 1.8 terabytes of metadata in PostgreSQL, or one in FoundationDB.",
     p,
     async () => {
       await visit(p, "Capacity");
       await point(volume, 0.98);
       await volume.press("Home");
       await expect(volume).toHaveValue("1");
-      await expect(p.locator(".sizing .note")).toContainText("1M files");
+      await expect(p.locator(".intro p")).toContainText("1M files");
     },
   );
   await storage(
     2,
     "Scale up to thirty petabytes",
-    "Move the slider to thirty petabytes. The estimate rises to fifty-five terabytes for one metadata database. The references to encrypted chunks account for most of it.",
+    "Move the slider to thirty petabytes. The estimate rises to fifty-five terabytes in PostgreSQL and about thirty-one in FoundationDB. The references to encrypted chunks account for most of it.",
     p,
     async () => {
       await point(volume, 0.01);
@@ -281,21 +281,21 @@ test("Distinguish a capacity estimate from a deployment", async ({ browser }) =>
       await point(volume, 0.99);
       await p.mouse.up();
       await volume.press("End");
-      await values(p, "55 TB");
-      await point(p.locator(".stack"), 0.68);
+      await values(p, "55 TB", "30.7 TB");
+      await point(p.locator(".stack").first(), 0.68);
     },
   );
   await storage(
     3,
     "The same volume in smaller files",
-    "Keep the data volume fixed and choose one-megabyte files. Now choose a hundred kilobytes. Three hundred billion files would take over three petabytes of metadata.",
+    "Keep the data volume fixed and choose one-megabyte files. Now choose a hundred kilobytes. Three hundred billion files would take over three petabytes of PostgreSQL metadata and about 2.6 in FoundationDB.",
     p,
     async () => {
       await tap(p, "1 MB");
-      await values(p, "384 TB");
+      await values(p, "385 TB", "291 TB");
       await wait(380);
       await tap(p, "100 kB");
-      await values(p, "3.38 PB");
+      await values(p, "3.39 PB", "2.64 PB");
       await point(p.locator("tr.selected"), 0.66);
     },
   );
@@ -311,7 +311,7 @@ test("Distinguish a capacity estimate from a deployment", async ({ browser }) =>
       await wait(540);
       await hit(p.locator("summary"));
       await p.locator(".method").scrollIntoViewIfNeeded();
-      await expect(p.locator(".method")).toContainText("planning scenario");
+      await expect(p.locator(".method")).toContainText("projections do not establish a tested capacity");
       await wait(560);
     },
   );

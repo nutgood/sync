@@ -10,7 +10,13 @@ import drafts from "../../../docs/impl/benchmarks/office-saves.csv?raw";
 import realtime from "../../../docs/impl/benchmarks/realtime.csv?raw";
 import pushes from "../../../docs/impl/benchmarks/pushes.csv?raw";
 import api from "../../../docs/impl/benchmarks/api.csv?raw";
+import bursts from "../../../docs/impl/benchmarks/bursts.csv?raw";
+import cluster from "../../../docs/impl/benchmarks/clusters.csv?raw";
+import recovery from "../../../docs/impl/benchmarks/recovery.csv?raw";
+import encrypted from "../../../docs/impl/benchmarks/encrypted.csv?raw";
+import libraries from "../../../docs/impl/benchmarks/libraries.csv?raw";
 import storage from "../../../docs/impl/benchmarks/capacity.csv?raw";
+import foundation from "../../../docs/impl/benchmarks/capacity-foundationdb.csv?raw";
 import chunks from "../../../docs/impl/benchmarks/capacity-chunks.csv?raw";
 import clients from "../../../docs/impl/benchmarks/clients.csv?raw";
 import destinations from "../../../docs/impl/benchmarks/destinations.csv?raw";
@@ -30,7 +36,13 @@ export const sources = {
   realtime,
   pushes,
   api,
+  bursts,
+  clusters: cluster,
+  libraries,
+  encrypted,
+  recovery,
   capacity: storage,
+  "capacity-foundationdb": foundation,
   "capacity-chunks": chunks,
 };
 
@@ -52,6 +64,7 @@ function rows(name: Source, count: number): Row[] {
 }
 
 export const transferTables = {
+  libraries: rows("libraries", 120),
   streaming: rows("streaming", 168),
   selections: rows("selections", 42),
   transfers: rows("transfers", 144),
@@ -66,7 +79,18 @@ export const docSamples = rows("office-saves", 6);
 export const peakSamples = rows("realtime", 6);
 export const pushSamples = rows("pushes", 27);
 export const requests = rows("api", 216);
-const prices = rows("capacity", 24);
+export const burstSamples = rows("bursts", 120);
+export const clusterSamples = rows("clusters", 96);
+export const encryptedSamples = rows("encrypted", 144);
+export const recoverySamples = rows("recovery", 9);
+export const studies = [
+  {key: "libraries", label: "Native files", title: "Native library transfers", note: "Drive in Chromium · Ordinary files on a Linux host"},
+  {key: "encrypted", label: "Encrypted files", title: "Encrypted transfers by storage", note: "Two paired browsers · Four self-hosted configurations"},
+  {key: "clusters", label: "Cluster API", title: "Cluster throughput and latency", note: "Two APIs · Shared object store · One physical test host"},
+  {key: "bursts", label: "One account", title: "FoundationDB account limits", note: "One signed session · 128 verified reads · S3 storage"},
+  {key: "recovery", label: "Recovery", title: "Write availability during recovery", note: "Eight signed clients · Three trials per scenario · One physical test host"},
+] as const;
+const prices = { postgres: rows("capacity", 24), foundationdb: rows("capacity-foundationdb", 24) };
 const pieces = rows("capacity-chunks", 9);
 export const metrics = ["ops_per_sec", "median_ms", "p95_ms", "p99_ms"] as const;
 
@@ -102,8 +126,8 @@ export function transferSet(source: TransferSource, profile: string, mb: number,
   );
 }
 
-export function network(source: TransferSource, profile: string, compact = false) {
-  const data = transferTables[source].find((r) => r.profile === profile);
+export function network(source: TransferSource | "encrypted", profile: string, compact = false) {
+  const data = (source === "encrypted" ? encryptedSamples : transferTables[source]).find((r) => r.profile === profile);
   if (!data) throw new Error("Unknown network profile");
   const up = data.up_mbit_s ?? data.upload_mbps;
   const down = data.down_mbit_s ?? data.download_mbps;
@@ -114,8 +138,16 @@ export function network(source: TransferSource, profile: string, compact = false
     : up + " Mbps up · " + down + " Mbps down · " + data.rtt_ms + " ms RTT";
 }
 
-const price = (sample: string) => median(values(prices, "bytes_per_unit", { sample }));
-export function estimate(pb: number, mb: number, gb: number, keep: number) {
+export function estimate(
+  backend: keyof typeof prices,
+  pb: number,
+  mb: number,
+  gb: number,
+  keep: number,
+  copies: number,
+) {
+  const price = (sample: string) =>
+    copies * median(values(prices[backend], "bytes_per_unit", { sample }));
   const bytes = pb * 1e15;
   const count = bytes / (mb * 1e6);
   const users = bytes / (gb * 1e9);

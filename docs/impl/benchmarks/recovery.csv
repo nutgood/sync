@@ -1,0 +1,10 @@
+scenario,trial,clients,api_replicas,acknowledged,verified,files_checked,acks_before_readmission,worker_leaders,longest_ack_gap_ms,restart_ack_gap_ms,both_readmitted_ms,after_restart_signal_ms,retries,single_loss_ack_gap_ms,hundred_acks_after_log_loss_ms,replicas_after_repair,promotion_ms,backup_ms,restore_ms,takeover_ms,restored_files,restored_users,verified_payload_bytes
+postgres,1,8,3,370,370,16,0,1,2597,2597,2498,842,328,,,,1707,,,,,,
+postgres,2,8,3,477,477,16,0,1,2979,2979,4150,1893,484,,,,2355,,,,,,
+postgres,3,8,3,381,381,16,0,1,2705,2705,2568,1307,340,,,,1323,,,,,,
+stalled,1,8,3,389,389,16,0,1,5093,5093,1297,3410,58,,,,1980,,,,,,
+stalled,2,8,3,359,359,16,0,1,3994,3994,830,2237,119,,,,1643,,,,,,
+stalled,3,8,3,366,366,16,0,1,5095,5095,924,3019,136,,,,1994,,,,,,
+foundationdb,1,8,3,13909,13909,16,0,1,12438,12438,7183,4201,936,4839,6055,3,,37068,12809,7814,4,4,12582912
+foundationdb,2,8,3,14841,14841,16,0,1,12840,12840,7669,4614,992,4744,5455,3,,37223,12796,8818,4,4,12582912
+foundationdb,3,8,3,15676,15676,16,0,1,10856,10856,6017,3025,744,4654,5352,3,,37179,14308,8816,4,4,12582912

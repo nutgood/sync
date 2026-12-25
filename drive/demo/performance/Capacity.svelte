@@ -7,15 +7,25 @@
   let mb = $state(1000);
   let gb = $state(100);
   let keep = $state(100);
+  let copies = $state(1);
   const sizes = [0.1, ...files];
-  const model = $derived(estimate(pb, mb, gb, keep));
-  const all = $derived(sizes.map((value) => ({ mb: value, ...estimate(pb, value, gb, keep) })));
+  const databases = [
+    { key: "postgres", name: "PostgreSQL 19", short: "PG 19" },
+    { key: "foundationdb", name: "FoundationDB", short: "FDB" },
+  ] as const;
+  const all = $derived(sizes.map((value) => ({
+    mb: value,
+    models: databases.map((db) => estimate(db.key, pb, value, gb, keep, copies)),
+  })));
+  const current = $derived(all[sizes.indexOf(mb)].models);
+  const maximum = $derived(Math.max(...current.map((model) => model.total)));
+  const counts = $derived(current[0]);
 </script>
 
 <header class="intro">
   <div>
     <h1>Metadata capacity</h1>
-    <p>PostgreSQL 19 · One database copy · Assumes files of the selected size</p>
+    <p>{num(counts.count)} files · {num(counts.chunks + counts.count)} objects · {num(counts.users)} accounts</p>
   </div>
   <span class="pill violet"><Calculator size={17} /> Model estimate</span>
 </header>
@@ -38,29 +48,38 @@
     options={sizes.map((n) => ({ key: String(n), label: fileSize(n) }))}
   />
 </div>
-<section class="panel sizing" aria-live="polite">
-  <div class="breakout">
-    <h2>Estimated metadata</h2>
-    <div class="headline"><strong>{size(model.total)}</strong></div>
-    <p class="note">{fmt(model.percent, 3)}% of user data · {num(model.count)} files</p>
-  </div>
-  <div class="costs">
-    <div class="stack" aria-hidden="true">
-      {#each model.costs as cost, i}
-        <div class="item s{i}" style:width={(100 * cost.bytes) / model.total + "%"}></div>
-      {/each}
-    </div>
-    <div class="legend">
-      {#each model.costs as cost, i}
-        <span><i class="s{i}"></i>{cost.name}<b>{size(cost.bytes)}</b></span>
-      {/each}
-    </div>
-  </div>
-</section>
+<div class="two" aria-live="polite">
+  {#each current as model, index}
+    <section class="panel sizing">
+      <h2>{databases[index].name}</h2>
+      <div class="headline">
+        <strong>{size(model.total)}</strong>
+        <span class="hint">{fmt(model.percent, 3)}% of user data</span>
+      </div>
+      <div class="stack" aria-hidden="true">
+        {#each model.costs as cost, i}
+          <div class="item s{i}" style:width={(100 * cost.bytes) / maximum + "%"}></div>
+        {/each}
+      </div>
+      <div class="legend">
+        {#each model.costs as cost, i}
+          <span><i class="s{i}"></i>{cost.name}<b>{size(cost.bytes)}</b></span>
+        {/each}
+      </div>
+    </section>
+  {/each}
+</div>
 <div class="panel series">
   <div class="section-head">
     <h2>Same data, different file sizes</h2>
     <div class="model-choices">
+      <label class="select">
+        <span class="sr-only">Database copies</span>
+        <select bind:value={copies}>
+          {#each [1, 2, 3] as n}<option value={n}>{n} {n === 1 ? "copy" : "copies"}</option>{/each}
+        </select>
+        <ChevronDown size={14} />
+      </label>
       <label class="select">
         <span class="sr-only">Storage per account</span>
         <select bind:value={gb}>
@@ -77,44 +96,72 @@
       </label>
     </div>
   </div>
-  <table>
+  <table class="comparison">
     <thead>
       <tr>
-        <th scope="col">File size</th><th scope="col">Files</th><th scope="col">Chunks</th>
-        <th scope="col">Metadata</th><th scope="col">Share</th>
+        <th scope="col">File size</th><th scope="col">Files</th><th scope="col">Objects</th>
+        {#each databases as db}
+          <th scope="col">
+            <span class="long">{db.name}</span><abbr title={db.name}>{db.short}</abbr>
+          </th>
+        {/each}
       </tr>
     </thead>
     <tbody>
       {#each all as row}
+        {const m = $derived(row.models[0])}
         <tr class={{ selected: mb === row.mb }}>
-          <th scope="row">{fileSize(row.mb)}</th><td>{num(row.count)}</td><td>{num(row.chunks)}</td>
-          <td>{size(row.total)}</td><td>{fmt(row.percent, 3)}%</td>
+          <th scope="row">
+            <button
+              type="button"
+              aria-label={"Model " + fileSize(row.mb)}
+              aria-pressed={mb === row.mb}
+              onclick={() => mb = row.mb}
+            >{fileSize(row.mb)}</button>
+          </th>
+          <td>{num(m.count)}</td><td>{num(m.chunks + m.count)}</td>
+          {#each row.models as model}<td>{size(model.total)}</td>{/each}
         </tr>
       {/each}
     </tbody>
   </table>
 </div>
 <p class="caption">
-  This extrapolation excludes standby copies, backups, transaction logs and growth headroom.
+  {copies === 1 ? "One metadata copy" : copies + " identical metadata copies"} · Both bars use the same scale. Excludes file contents, backups, database logs and growth headroom.
 </p>
 <details>
   <summary>How the estimate is calculated</summary>
   <div class="method">
     <p>
-      These are decimal units. At {pb} PB and {gb} GB per user the model assumes {num(model.users)} accounts.
-      It multiplies the number of files, data chunks, log entries and accounts by the measured median bytes
-      for each type. The history percentage sets the fraction of files with one retained signed batch.
+      All units are decimal. Each file has a manifest plus unique data chunks. Those objects live
+      in the bucket. The charts show their database records, plus file versions, signed batches
+      and accounts. History is the share of files with one retained signed batch.
     </p>
     <p>
-      Fifteen PostgreSQL samples contained one million unique data chunks each. Separate samples
-      measured manifests, batches and accounts. Each file size from 1 MB to 1 GB has nine browser
-      samples. The model uses the average chunk count and the unit cost for the median number of
-      chunks per file. A 100 kB file is assumed to use one chunk.
+      Each database has three samples for each of five chunk distributions, with a million chunks
+      per sample. Nine browser transfers per file size give the mean chunk count. The median count
+      selects the distribution for estimating cost. A 100 kB file uses one chunk in this model.
     </p>
     <p>
-      One database copy includes indexes. Projected sizes exclude the encrypted payload itself. Real
-      workloads vary with sharing, file history and reuse. The largest data volume here is a planning
-      scenario.
+      Each cost uses the median bytes per unit. PostgreSQL includes indexes and overflow storage.
+      FoundationDB 7.4.8 includes the storage engine’s initial allocation in each sample.
+      Multiplying by copies approximates replication. These projections do not establish a tested
+      capacity or account for sharing, churn, compaction or recovery space.
     </p>
   </div>
 </details>
+
+<style>
+  abbr { display: none }
+  .sizing .headline { margin-block: 6px 14px }
+  .sizing .stack { background: var(--line) }
+  @media (max-width: 685px) {
+    abbr { display: inline; text-decoration: none }
+    .long { display: none }
+  }
+  @media (max-width: 460px) {
+    .model-choices { display: grid; width: 100%; grid-template-columns: 2fr 3fr }
+    .model-choices .select:last-child { grid-column: 1 / -1 }
+    .model-choices select { width: 100%; min-width: 0 }
+  }
+</style>

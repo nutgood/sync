@@ -52,10 +52,12 @@ try {
     assert.deepEqual(await page.locator(".headline strong").allInnerTexts(), values);
   };
   await page.goto(pathToFileURL(input).href);
-  // The portable SDK edition opens on the new report. Both editions
-  // include the same views and source data.
-  if (await page.locator("html").getAttribute("data-report") === "clients") {
-    await page.getByRole("heading", { name: "Sync clients" }).waitFor();
+  // Each edition starts on its own tab and includes all other views and data.
+  const landing = await page.locator("html").getAttribute("data-report");
+  if (landing !== "drive") {
+    const title = { clients: "Sync clients", hosting: "Native library transfers" }[landing];
+    assert.ok(title);
+    await page.getByRole("heading", { name: title }).waitFor();
     await enter("drive");
   }
   const network = page.getByLabel("Network profile");
@@ -307,31 +309,173 @@ try {
       }
     }
   }
+  await enter("hosting");
+  const native = rawRuns(await samples("libraries"));
+  assert.equal(await network.inputValue(), "remote");
+  assert.equal(native.length, 120);
+  for (const profile of ["local", "fiber", "remote", "home", "mobile"]) {
+    await network.selectOption(profile);
+    for (const size of sizes) {
+      await click(size);
+      const mb = size === "1 GB" ? 1000 : parseInt(size);
+      const matching = native.filter((row) => row.profile === profile && Number(row.size_mb) === mb);
+      const elapsed = [];
+      for (const build of ["before", "after"]) {
+        const trials = matching.filter((row) => row.build === build);
+        assert.deepEqual(trials.map((r) => r.trial), ["1", "2", "3"]);
+        for (const field of ["feedback_ms", "upload_ms", "download_ms"])
+          elapsed.push(trials.map((row) => Number(row[field]) / 1000));
+      }
+      const actual = await page.locator(".method tbody tr").evaluateAll((all) =>
+        all.map((tr) => Array.from(tr.querySelectorAll("td"), (td) => parseFloat(td.textContent))),
+      );
+      assert.deepEqual(actual, elapsed, profile + " " + size);
+      await checkRows(5);
+      const now = matching.filter((row) => row.build === "after");
+      await figures(format(median(now, "upload_ms")), format(median(now, "download_ms")));
+      await click("File sizes");
+      await checkRows(4);
+      await click("Profiles");
+    }
+  }
+  await click("Encrypted files");
+  const encrypted = rawRuns(await samples("encrypted"));
+  assert.equal(encrypted.length, 144);
+  for (const profile of ["local", "fiber", "remote"]) {
+    await network.selectOption(profile);
+    for (const size of sizes) {
+      await click(size);
+      const mb = size === "1 GB" ? 1000 : parseInt(size);
+      const fields = ["feedback_ms", "local_ms", "upload_ms", "download_ms"];
+      const trials = [];
+      const rows = ["sqlite-files", "postgres-nfs", "postgres-s3", "foundationdb-s3"].map((backend) => {
+        const matches = encrypted.filter((r) => r.backend === backend && r.profile === profile && +r.size_mb === mb);
+        assert.deepEqual(matches.map((r) => r.trial), ["1", "2", "3"]);
+        trials.push(...matches.map((r) => fields.map((key) => +r[key])));
+        return fields.map((key) => median(matches, key));
+      });
+      const actual = await page.locator(".method tbody tr").evaluateAll((all) =>
+        all.map((tr) => Array.from(tr.querySelectorAll("td"), (td) => Number(td.textContent))),
+      );
+      assert.deepEqual(actual, trials);
+      assert.deepEqual(await page.locator(".encrypted-times td").allInnerTexts(), rows.flat().map(format));
+      const bars = [2, 3].flatMap((field) => rows.map((row) => row[field]));
+      const totals = page.locator(".encrypted .bar-row b");
+      assert.deepEqual(await totals.allInnerTexts(), bars.map(format));
+      await click("Effective speed");
+      assert.deepEqual(await totals.allInnerTexts(), bars.map((ms) =>
+        (mb * 1000 / ms).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " MB/s"));
+      await click("Elapsed time");
+    }
+  }
+  await click("Cluster API");
+  const clustered = rawRuns(await samples("clusters"));
+  assert.equal(clustered.length, 96);
+  for (const clients of ["1", "8", "32", "96"]) {
+    await click(clients);
+    for (const [name, field] of Object.entries({
+      "Ops/s": "ops_per_sec", Median: "median_ms", p95: "p95_ms", p99: "p99_ms",
+    })) {
+      await click(name);
+      const expected = [];
+      for (const work of ["append", "read", "upload", "download"]) {
+        for (const backend of ["cluster", "foundationdb-cluster"]) {
+          const trials = clustered.filter((r) => r.clients === clients && r.work === work && r.backend === backend);
+          assert.equal(trials.length, 3);
+          const n = median(trials, field);
+          expected.push(n.toLocaleString("en-US", { maximumFractionDigits: n < 10 ? 2 : 1 }));
+        }
+      }
+      assert.deepEqual(await page.locator(".bar-row b").allInnerTexts(), expected);
+    }
+    await click("File steps");
+    const times = [];
+    for (const [prefix, fields] of Object.entries({
+      upload: ["prepare", "reserve", "put", "edges", "commit"],
+      download: ["session_lookup", "session_budget", "chunk_authorize", "object_read"],
+      group: ["wait", "prepare", "put", "publish"],
+    })) {
+      const work = prefix === "download" ? "download" : "upload";
+      for (const field of fields) {
+        for (const backend of ["cluster", "foundationdb-cluster"]) {
+          const key = prefix + "_" + field + "_ms";
+          const trials = clustered.filter((r) => r.clients === clients && r.work === work && r.backend === backend);
+          assert.ok(trials.every((r) => r[key] && Number.isFinite(+r[key]) && +r[key] >= 0));
+          const n = median(trials, key);
+          times.push(n > 0 && n < .01 ? "<0.01" : n.toLocaleString("en-US", { maximumFractionDigits: 2 }));
+        }
+      }
+    }
+    assert.deepEqual(await page.locator(".stages .measure span").allInnerTexts(), times);
+  }
+  await click("One account");
+  const bursts = rawRuns(await samples("bursts"));
+  assert.equal(bursts.length, 120);
+  for (const [mode, title] of Object.entries({
+    alternate: "Alternating", random: "Random", steady: "Steady", busy: "Busy",
+  })) {
+    await click(title);
+    for (const parallel of ["1", "4", "8"]) {
+      await click(parallel);
+      const runs = ["before", "after"].map((build) =>
+        bursts.filter((row) => row.mode === mode && row.parallel === parallel && row.build === build));
+      for (const set of runs) assert.deepEqual(set.map((r) => r.trial), ["1", "2", "3", "4", "5"]);
+      const times = runs.map((set) => mode === "steady" ?
+        median(set, "p95_ms").toLocaleString("en-US", { maximumFractionDigits: 2 }) + " ms" :
+        format(median(set, "seconds") * 1000));
+      const writes = runs.map((set) => String(median(set, "traffic_commits")));
+      await figures(times[1], writes[1]);
+      assert.deepEqual(await page.locator(".bar-row b").allInnerTexts(), [...times, ...writes]);
+    }
+  }
+  await click("Recovery");
+  const drills = rawRuns(await samples("recovery"));
+  assert.equal(drills.length, 9);
+  assert.ok(drills.every((r) => r.verified === r.acknowledged && Number(r.verified) > 0));
+  for (const label of ["Median", "Worst trial"]) {
+    await click(label);
+    const expected = [
+      ["postgres", "restart_ack_gap_ms"], ["stalled", "restart_ack_gap_ms"],
+      ["foundationdb", "single_loss_ack_gap_ms"], ["foundationdb", "restart_ack_gap_ms"],
+    ].map(([scenario, field]) => {
+      const trials = drills.filter((r) => r.scenario === scenario);
+      assert.equal(trials.length, 3);
+      return format(label === "Median" ? median(trials, field) : Math.max(...trials.map((r) => +r[field])));
+    });
+    assert.deepEqual(await page.locator(".bar-row b").allInnerTexts(), expected);
+  }
   await enter("capacity");
   await samples("capacity");
-  await samples("capacity-chunks", ".secondary");
-  await figures("55 TB");
+  await samples("capacity-chunks", '[download="sync-capacity-chunks.csv"]');
+  await samples("capacity-foundationdb", '[download="sync-capacity-foundationdb.csv"]');
+  await figures("55 TB", "30.7 TB");
   await click("100 kB");
-  await figures("3.38 PB");
+  await figures("3.39 PB", "2.64 PB");
   await page.getByRole("slider").press("Home");
-  await figures("113 TB");
+  await figures("113 TB", "88 TB");
   await page.getByLabel("Retained log entries").selectOption("0");
   await page.getByLabel("Storage per account").selectOption("10");
+  await page.getByLabel("Database copies").selectOption({ label: "3 copies" });
+  await click("Model 1 GB");
+  assert.match(await page.locator(".caption").innerText(), /^3 identical metadata copies/);
   await click("Dark theme");
-  for (const width of [320, 390, 740, 1024, 1440]) {
+  for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "capacity"]) {
-      await enter(["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+    for (const tab of ["drive", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "recovery", "capacity"]) {
+      const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", recovery: "Recovery" }[tab];
+      await enter(hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      if (hosting) await click(hosting);
+      if (tab === "stages") await click("File steps");
       if (tab === "clients") await click("Installed");
       if (tab === "links") await click("Slow links");
       if (tab === "destinations") await click("Destinations");
       if (tab === "exports") await click("Exports");
       if (tab === "servers") await click("API builds");
-      if (tab === "drive" && width < 740) await click("File sizes");
+      if (["drive", "native"].includes(tab) && width < 740) await click("File sizes");
       await page.locator("details").evaluate((details) => (details.open = true));
       const overflow = await page.evaluate(() => {
         const sizes = document.querySelectorAll(
-          "body,nav,main,.panel,.choices,.choices button,.bar-row,table,.method",
+          "body,.top,nav,main,.panel,.legend,.choices,.choices button,.bar-row,table,.method",
         );
         return Array.from(sizes)
           .filter((el) => el.scrollWidth > el.clientWidth + 2)
@@ -350,7 +494,7 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     engine.name(),
-    "verified SDK, Drive, link, storage and API choices, charts, CSV data and widths",
+    "verified SDK, Drive, link, storage, API, hosting and capacity charts, CSV data and widths",
   );
 } finally {
   await browser.close();

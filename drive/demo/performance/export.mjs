@@ -7,11 +7,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 const args = process.argv.slice(2);
-const driveOnly = args.includes("--drive");
-const sdkOnly = args.includes("--sdk");
-if (driveOnly && sdkOnly) throw new Error("Use --drive or --sdk separately");
+const sections = args.filter((arg) => arg.startsWith("--"));
+if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting"].includes(arg)))
+  throw new Error("Choose one of --drive, --sdk or --hosting, or omit for all sections");
+const show = (section) => !sections.length || sections.includes("--" + section);
 const input = resolve(
-  args.find((arg) => arg !== "--drive" && arg !== "--sdk") ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
+  args.find((arg) => !arg.startsWith("--")) ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
 );
 const output = input.replace(/\.html$/, ".pdf");
 if (input === output) throw new Error("Expected a report ending in .html");
@@ -54,7 +55,7 @@ try {
       window.sheets.append(copy);
     }, title);
   };
-  if (!sdkOnly) {
+  if (show("drive")) {
     await go("drive");
     // Compare both links on the first page using the interactive File sizes charts.
     await click("File sizes");
@@ -98,7 +99,7 @@ try {
       await capture("Drive · " + name);
     }
   }
-  if (!driveOnly) {
+  if (show("sdk")) {
     await go("clients");
     for (const view of ["Installed", "Static", "Current API", "API builds", "Slow links", "Rust", "SQLite", "Cache", "Batches", "Exports"]) {
       const browser = ["Installed", "Static", "Current API"].includes(view);
@@ -123,7 +124,7 @@ try {
     await click("Destinations");
     await capture("Sync SDK · Save destinations");
   }
-  if (!driveOnly && !sdkOnly) {
+  if (show("storage")) {
     await go("transfers");
     // Show all 36 file size and link combinations. The highlighted rows
     // provide one before/after example per size and storage experiment.
@@ -152,6 +153,54 @@ try {
     await click("Storage");
     await click("Ops/s");
     await capture("API · Storage");
+  }
+  if (show("hosting")) {
+    await go("hosting");
+    await click("Native files");
+    await click("Profiles");
+    for (const [label, profile] of [
+      ["1 GB", "remote"], ["100 MB", "fiber"], ["10 MB", "home"], ["1 MB", "mobile"],
+    ]) {
+      await click(label);
+      await page.getByLabel("Network profile").selectOption(profile);
+      await capture("Native files · " + label);
+    }
+    await click("1 GB");
+    await click("File sizes");
+    for (const link of ["local", "fiber", "remote", "home", "mobile"]) {
+      await page.getByLabel("Network profile").selectOption(link);
+      await capture("Native files · Throughput");
+    }
+    await click("Encrypted files");
+    for (const profile of ["local", "fiber", "remote"]) {
+      await page.getByLabel("Network profile").selectOption(profile);
+      for (const size of ["1 MB", "10 MB", "100 MB", "1 GB"]) {
+        await click(size);
+        await capture("Encrypted files · " + size);
+      }
+    }
+    await click("Cluster API");
+    for (const clients of ["1", "8", "32", "96"]) {
+      await click(clients);
+      for (const metric of ["Ops/s", "p95"]) {
+        await click(metric);
+        await capture("Cluster API · " + (metric === "Ops/s" ? "Throughput" : "Latency"));
+      }
+      await click("File steps");
+      await capture("Cluster API · File steps");
+    }
+    await click("One account");
+    for (const mode of ["Alternating", "Random", "Steady", "Busy"]) {
+      await click(mode);
+      for (const readers of ["1", "4", "8"]) {
+        await click(readers);
+        await capture("FoundationDB · " + mode);
+      }
+    }
+    await click("Recovery");
+    await capture("Recovery · Median of three trials");
+    await click("Worst trial");
+    await capture("Recovery · Worst of three trials");
     await go("capacity");
     await capture("Capacity · Planning scenario");
   }

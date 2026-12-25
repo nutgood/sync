@@ -8,6 +8,7 @@ import argparse
 import csv
 from itertools import product
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -21,6 +22,16 @@ def output(records, expected):
     observed = {}
     for key, row in records:
         require(key not in observed, f"duplicate {key}")
+        # These are local measurements, not arbitrary strings from a log.
+        # Fail on non-finite numbers and unparseable CSV fields before
+        # writing even the header, including for an interrupted export.
+        for field, value in row.items():
+            if field in {"mode", "build", "backend", "scenario", "profile", "work",
+                         "unit", "sample", "seed", "database", "engine"}:
+                require(isinstance(value, str) and value[:1].isalnum()
+                        and value.isprintable() and not set(',"').intersection(value), (key, field))
+            elif value is not None and not (field == "chunks_per_manifest" and value == ""):
+                require(type(value) in (int, float) and math.isfinite(value) and value >= 0, (key, field))
         observed[key] = row
     diff = set(expected) ^ set(observed)
     require(not diff, f"missing or extra samples {diff}")
@@ -85,20 +96,95 @@ def lines(paths):
             yield json.loads(line)
 
 
+BURST_MODES = {"alternate": 2, "random": 4, "steady": 4, "busy": 4}
+
+
+def bursts(edition, paths):
+    # Alternate builds between trials. Each independent invocation starts
+    # with fresh users and reports trial=1, so number files in CLI order.
+    require(len({p.resolve() for p in paths}) == len(paths), "expected distinct account trials")
+    trials = {key: 0 for key in BURST_MODES}
+    for path in paths:
+        samples = list(lines([path]))
+        require(len(samples) == 3, path)
+        mode = samples[0]["account_mode"]
+        trials[mode] += 1
+        trial = trials[mode]
+        for sample in samples:
+            key = (mode, edition, trial, sample["parallel"])
+            require(sample["trial"] == 1 and sample["backend"] == "foundationdb-cluster", key)
+            require(sample["account_mode"] == mode and sample["replicas"] == BURST_MODES[mode], key)
+            require(sample["accounts"] == 1 and sample["work"] == "download", key)
+            require(sample["rate"] == 50 and sample["burst"] == 200 and sample["n"] == 128, key)
+            require(sample["data_bytes_per_op"] == 262144 and sample["prepaid_grants"] >= 0, key)
+            require(0 < sample["traffic_commits"] <= 128 - sample["prepaid_grants"], key)
+            require(edition == "after" or sample["prepaid_grants"] == 0, key)
+            require(0 < sample["median_ms"] <= sample["p95_ms"] <= sample["p99_ms"], key)
+            require(sample["mean_budget_ms"] > 0 and sample["seconds"] > 0, key)
+            require(abs(sample["ops_per_sec"] * sample["seconds"] - 128) < 0.001, key)
+            row = dict(mode=mode, replicas=sample["replicas"], build=edition, trial=trial)
+            row.update({k: sample[k] for k in ("parallel", "rate", "burst", "data_bytes_per_op", "n",
+                                                "traffic_commits", "prepaid_grants")})
+            row.update({k: round(sample[k], 6) for k in ("seconds", "ops_per_sec", "median_ms", "p95_ms",
+                                                          "p99_ms", "mean_budget_ms")})
+            yield key, row
+
+
+def file_timings(sample, key):
+    """Means for one complete file. Never add nested server and client timers."""
+    n = sample["n"]
+    upload, download = sample["work"] == "upload", sample["work"] == "download"
+    result = {}
+    for step in ("prepare", "reserve", "put", "edges", "commit"):
+        result["upload_" + step + "_ms"] = round(sample["upload_stages"][step]["mean_ms"], 6) if upload else None
+
+    def change(metric, field, step=None):
+        def value(phase):
+            entries = sample[metric][phase]
+            require(len(entries) == 2, key)
+            if step is None:
+                return sum(api[field] for api in entries)
+            matching = [r[field] for api in entries for r in api if r["step"] == step]
+            require(len(matching) == 2, (key, step))
+            return sum(matching)
+        delta = value("after") - value("before")
+        require(delta >= 0, (key, field))
+        return delta
+
+    # Each data chunk and its manifest share one server publication group.
+    require(change("objects", "groups") == (n if upload else 0), key)
+    for step in ("wait", "prepare", "put", "publish"):
+        result["group_" + step + "_ms"] = (
+            round(change("objects", step + "Us") / n / 1000, 6) if upload else None
+        )
+    for step in ("session_lookup", "session_budget", "chunk_authorize", "object_read"):
+        if download:
+            require(change("stages", "operations", step) == n, (key, step))
+        result["download_" + step + "_ms"] = (
+            round(change("stages", "elapsed_us", step) / n / 1000, 6) if download else None
+        )
+    return result
+
+
 def clusters(paths):
     for sample in lines(paths):
         key = tuple(sample[k] for k in ("backend", "clients", "trial", "work"))
         require(sample["replicas"] == 2 and sample["chunks_per_file"] == 1, key)
         require(sample["data_bytes_per_op"] == (262144 if key[-1] in ("upload", "download") else 0), key)
         require(sample["concurrent"] is None and sample["n"] > 0, key)
+        require(sample["pool_per_replica"] == (12 if key[0] == "cluster" else None), key)
+        require(sample["requested_partitions"] is None, key)
+        require(abs(sample["ops_per_sec"] * sample["seconds"] - sample["n"]) < 0.001, key)
         require(sample["seconds"] >= 4 and 0 < sample["median_ms"] <= sample["p95_ms"] <= sample["p99_ms"], key)
         row = {k: sample[k] for k in ("backend", "replicas", "clients", "work", "trial", "data_bytes_per_op",
                                       "n", "seconds", "ops_per_sec", "median_ms", "p95_ms", "p99_ms")}
         row.update(ops_per_sec=round(sample["ops_per_sec"], 4), seconds=round(sample["seconds"], 6))
+        row.update(file_timings(sample, key))
         yield key, row
 
 
 def recovery(paths):
+    require(len({p.resolve() for p in paths}) == len(paths), "expected distinct recovery trials")
     trials = {}
     for path in sorted(paths):
         source = json.loads(path.read_text())
@@ -111,7 +197,10 @@ def recovery(paths):
             require(data["replaced_storage"] and data["replicas_after_repair"] >= 3 and
                     not any(data["offline_after_log_loss"]) and data["single_loss_ack_gap_ms"] > 0, path)
             require(restore["native_version_checked"] and restore["regression_rejected"] and
-                    restore["worker_leaders"] == 1 and restore["restored_files"] > 0, path)
+                    restore["restored_budget"] and restore["worker_leaders"] == 1, path)
+            require(restore["independent_apis"] == 2 and restore["leader_killed"], path)
+            require(restore["restored_files"] == restore["restored_users"] == restore["new_files"] == 4, path)
+            require(restore["verified_payload_bytes"] == 12 * 1024 * 1024, path)
         else:
             require(data["case"] == "promotion_preserves_acknowledged_writes" and data["partitions"] == 1, path)
             scenario = "stalled" if data["stall"] else "postgres"
@@ -136,6 +225,25 @@ LINKS = {"local": (0, 0, 0), "fiber": (1000, 1000, 10), "home": (50, 250, 40),
          "remote": (200, 200, 150), "mobile": (10, 40, 90)}
 
 
+def encrypted(paths):
+    for sample in lines(paths):
+        label = sample["network"]
+        key = (sample["backend"], label, sample["mb"], sample["trial"])
+        require((sample["deployment"], sample["profile"]) == ("combined", "disk"), key)
+        require(not sample.get("output") and not sample.get("slowProfile"), key)
+        require((sample["up"], sample["down"], sample["rtt"]) == LINKS[label], key)
+        require(min(sample["received"], sample["sent"]) >= sample["mb"] * 1_000_000, key)
+        require(0 <= sample["sentAtLocal"] <= sample["sent"], key)
+        require(0 <= sample["feedbackMs"] <= sample["localMs"] <= sample["uploadMs"], key)
+        require(sample["downloadMs"] > 0 and sample["localMs"] > 0, key)
+        yield key, dict(backend=sample["backend"], profile=label, size_mb=sample["mb"], trial=sample["trial"],
+                        upload_mbps=sample["up"], download_mbps=sample["down"], rtt_ms=sample["rtt"],
+                        feedback_ms=sample["feedbackMs"], local_ms=sample["localMs"],
+                        upload_ms=sample["uploadMs"], download_ms=sample["downloadMs"],
+                        sent_at_local_bytes=sample["sentAtLocal"],
+                        upload_wire_bytes=sample["sent"], download_wire_bytes=sample["received"])
+
+
 def libraries(edition, paths):
     for sample in lines(paths):
         label = sample["network"]
@@ -152,16 +260,28 @@ def libraries(edition, paths):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=("postgres", "foundationdb", "clusters", "libraries", "recovery"))
+    parser.add_argument("study", choices=("postgres", "foundationdb", "clusters", "libraries", "encrypted", "recovery", "bursts"))
     parser.add_argument("inputs", type=Path, nargs="+")
-    parser.add_argument("--before", type=Path, nargs="+", help="Earlier library results")
+    parser.add_argument("--before", type=Path, nargs="+", help="Earlier build results")
     args = parser.parse_args()
     trials = range(1, 4)
-    if args.study == "libraries":
+    if args.study in ("libraries", "bursts"):
         if not args.before:
-            parser.error("libraries requires --before")
+            parser.error(f"{args.study} requires --before")
+        require(not set(map(Path.resolve, args.inputs)).intersection(map(Path.resolve, args.before)),
+                "cannot reuse a file across editions")
+    elif args.before:
+        parser.error("--before is only valid for libraries and bursts")
+    if args.study == "bursts":
+        sets = list(bursts("before", args.before)) + list(bursts("after", args.inputs))
+        output(sets, list(product(BURST_MODES, ("before", "after"), range(1, 6), (1, 4, 8))))
+    elif args.study == "libraries":
         sets = list(libraries("before", args.before)) + list(libraries("after", args.inputs))
         output(sets, list(product(("before", "after"), LINKS, (1, 10, 100, 1000), trials)))
+    elif args.study == "encrypted":
+        backends = ("sqlite-files", "postgres-nfs", "postgres-s3", "foundationdb-s3")
+        output(encrypted(args.inputs), list(product(backends, ("local", "fiber", "remote"),
+                                                     (1, 10, 100, 1000), trials)))
     elif args.study == "recovery":
         output(recovery(args.inputs), list(product(("postgres", "stalled", "foundationdb"), trials)))
     elif args.study == "clusters":

@@ -3,6 +3,7 @@
     ArrowLeftRight,
     Braces,
     HardDrive,
+    Server,
     FileText,
     Radio,
     Activity,
@@ -12,7 +13,7 @@
     Sun,
   } from "@lucide/svelte";
   import mark from "../../src/art/mark.svg?inline";
-  import { sources, type Source } from "./data";
+  import { sources, studies, type Source } from "./data";
   import { suites } from "./clients";
   import Choice from "./Choice.svelte";
   import Transfers from "./Transfers.svelte";
@@ -21,6 +22,9 @@
   import Documents from "./Documents.svelte";
   import Realtime from "./Realtime.svelte";
   import Api from "./Api.svelte";
+  import Encrypted from "./Encrypted.svelte";
+  import Burst from "./Burst.svelte";
+  import Recovery from "./Recovery.svelte";
   import Capacity from "./Capacity.svelte";
   import "./performance.css";
 
@@ -31,10 +35,13 @@
     { name: "Office", icon: FileText, key: "office" },
     { name: "Realtime", icon: Radio, key: "realtime" },
     { name: "API", icon: Activity, key: "api" },
+    { name: "Hosting", icon: Server, key: "hosting" },
     { name: "Capacity", icon: Database, key: "capacity" },
   ];
   const tabName = () => tabs.find((t) => t.key === (location.hash.slice(1) || document.documentElement.dataset.report))?.key ?? "drive";
   let selection = $state(tabName());
+  let hosting = $state("libraries");
+  const active = $derived(studies.find((view) => view.key === hosting)!);
   let study = $state("browser");
   let dark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   let objects = $state(false);
@@ -52,6 +59,8 @@
         return throughput ? "pushes" : "realtime";
       case "api":
         return "api";
+      case "hosting":
+        return active.key;
       case "capacity":
         return "capacity";
       default:
@@ -86,7 +95,7 @@
           class="export"
           href={csv(file)}
           download={"sync-" + file + ".csv"}
-          aria-label="Download measurements as CSV"
+          aria-label={selection === "capacity" ? "Download PostgreSQL measurements as CSV" : "Download measurements as CSV"}
         >
           <Download size={17} />CSV
         </a>
@@ -125,10 +134,37 @@
       <Realtime bind:throughput />
     {:else if selection === "api"}
       <Api />
+    {:else if selection === "hosting"}
+      <header class="intro">
+        <div>
+          <h1>{active.title}</h1>
+          <p>{active.note}</p>
+        </div>
+        <Choice
+          label="Hosting benchmarks"
+          value={hosting}
+          options={studies}
+          select={(key) => (hosting = key)}
+        />
+      </header>
+      {#if hosting === "libraries"}
+        <Transfers native />
+      {:else if hosting === "encrypted"}
+        <Encrypted />
+      {:else if hosting === "clusters"}
+        <Api hosted />
+      {:else if hosting === "bursts"}
+        <Burst />
+      {:else}
+        <Recovery />
+      {/if}
     {:else if selection === "capacity"}
       <Capacity />
       <a class="secondary" download="sync-capacity-chunks.csv" href={csv("capacity-chunks")}>
         <Download size={15} />Chunk samples
+      </a>
+      <a class="secondary" download="sync-capacity-foundationdb.csv" href={csv("capacity-foundationdb")}>
+        <Download size={15} />FoundationDB measurements
       </a>
     {/if}
     <footer>Sync · December 2026 <span>Offline report</span></footer>

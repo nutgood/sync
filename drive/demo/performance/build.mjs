@@ -1,6 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { bundle } from "./bundle.mjs";
 
-const path = process.argv.slice(2).find((arg) => arg !== "--sdk");
+const args = process.argv.slice(2);
+const flags = args.filter((arg) => arg.startsWith("--"));
+if (flags.length > 1 || flags.some((arg) => !["--sdk", "--hosting"].includes(arg)))
+  throw new Error("Choose one of --sdk or --hosting, or omit for the Drive edition");
+const path = args.find((arg) => !arg.startsWith("--"));
 const output = path ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url));
-await bundle(output, process.argv.includes("--sdk") ? "clients" : "drive");
+await bundle(output, flags[0] === "--sdk" ? "clients" : flags[0] === "--hosting" ? "hosting" : "drive");
