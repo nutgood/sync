@@ -4,7 +4,7 @@
 use crate::{
     Error, Result,
     cloud::{self, Cloud, Item, node},
-    disk::{Root, Scan, Stamp, child, conflict_name, fold, leaf, parent, under},
+    disk::{Root, Scan, Stamp, child, conflict_name, fold, leaf, parent},
     index::{Base, Index, Profile},
     message, random,
 };
@@ -108,11 +108,24 @@ pub struct Mirror {
 struct Pass {
     profile: Profile,
     bases: BTreeMap<NodeId, Base>,
+    base_paths: BTreeMap<String, NodeId>,
     cloud: Cloud,
     scan: Scan,
     out: Outcome,
     skip: BTreeSet<String>,
 }
+// Start at "name/" so siblings like "name.txt" cannot terminate the walk
+// early. Reading a subtree must not scan every other file in the account.
+fn descendants<'a, T>(
+    entries: &'a BTreeMap<String, T>,
+    path: &str,
+) -> impl Iterator<Item = (&'a String, &'a T)> + use<'a, T> {
+    let prefix = format!("{path}/");
+    entries
+        .range(prefix.clone()..)
+        .take_while(move |(key, _)| key.starts_with(&prefix))
+}
+
 impl Pass {
     fn blocked(&self, path: &str) -> bool {
         if self.scan.blocked(path) || self.cloud.blocked(path) {
@@ -132,29 +145,37 @@ impl Pass {
         self.out.warn(path, reason);
     }
     fn subtree(&self, path: &str) -> Vec<NodeId> {
-        self.bases
-            .values()
-            .filter(|b| under(&b.path, path))
-            .map(|b| b.id)
+        self.base_paths
+            .get(path)
+            .copied()
+            .into_iter()
+            .chain(descendants(&self.base_paths, path).map(|(_, &id)| id))
             .collect()
     }
     fn untouched(&self, base: &Base) -> bool {
-        self.scan
+        if !self
+            .scan
             .files
             .get(&base.path)
             .is_some_and(|s| s.matches(base.stamp))
-            && (!base.stamp.folder
-                || self
-                    .scan
-                    .files
-                    .iter()
-                    .filter(|(path, _)| under(path, &base.path))
-                    .all(|(path, s)| {
-                        self.bases
-                            .values()
-                            .any(|b| b.path == *path && s.matches(b.stamp))
-                    }))
-            && !self.scan.blocked.iter().any(|p| under(p, &base.path))
+        {
+            return false;
+        }
+        if !base.stamp.folder {
+            return true;
+        }
+        let prefix = format!("{}/", base.path);
+        !self
+            .scan
+            .blocked
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&prefix))
+            && descendants(&self.scan.files, &base.path).all(|(path, stamp)| {
+                self.base_paths
+                    .get(path)
+                    .is_some_and(|id| stamp.matches(self.bases[id].stamp))
+            })
     }
     fn current(&self, base: &Base) -> bool {
         if !self
@@ -168,18 +189,17 @@ impl Pass {
         if !base.stamp.folder {
             return true;
         }
-        self.cloud
-            .items
-            .values()
-            .filter(|r| under(&r.path, &base.path))
-            .all(|r| {
-                r.available && r.selected && self.bases.get(&r.id).is_some_and(|b| r.matches(b))
-            })
-            && self
-                .bases
-                .values()
-                .filter(|b| under(&b.path, &base.path))
-                .all(|b| self.cloud.items.get(&b.id).is_some_and(|r| r.matches(b)))
+        let mut expected = descendants(&self.base_paths, &base.path);
+        for (path, id) in descendants(&self.cloud.paths, &base.path) {
+            if expected.next() != Some((path, id)) {
+                return false;
+            }
+            let item = &self.cloud.items[id];
+            if !item.available || !item.selected || !item.matches(&self.bases[id]) {
+                return false;
+            }
+        }
+        expected.next().is_none()
     }
 }
 const COLLISION: &str = "Another item has this name. Rename one of them to resume sync.";
@@ -215,6 +235,12 @@ impl Mirror {
             return Err(message("Choose your personal My drive space."));
         }
         let bases = self.db.bases()?;
+        let base_paths: BTreeMap<_, _> = bases.values().map(|b| (b.path.clone(), b.id)).collect();
+        if base_paths.len() != bases.len() {
+            return Err(message(
+                "Two files in the local index have the same path. Sync has stopped.",
+            ));
+        }
         let (cloud, scan) = tokio::try_join!(
             Cloud::read(&self.sync, &self.space, &profile.selection, &bases),
             self.root.scan()
@@ -222,6 +248,7 @@ impl Mirror {
         let mut p = Pass {
             profile,
             bases,
+            base_paths,
             cloud,
             scan,
             out: Outcome::default(),
@@ -724,12 +751,11 @@ impl Mirror {
 
     async fn additions(&self, p: &mut Pass) -> Result<()> {
         let mut names: BTreeSet<_> = p.cloud.paths.keys().map(|s| fold(s)).collect();
-        let tracked: BTreeSet<_> = p.bases.values().map(|b| b.path.as_str()).collect();
         for (path, &stamp) in &p.scan.files {
             if self.control.stop.get() {
                 return Err(Error::Changed);
             }
-            if p.blocked(path) || tracked.contains(path.as_str()) {
+            if p.blocked(path) || p.base_paths.contains_key(path) {
                 continue;
             }
             if let Some(existing) = p.cloud.at(path) {
