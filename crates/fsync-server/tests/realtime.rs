@@ -5,6 +5,8 @@ mod backpressure;
 mod common;
 #[path = "realtime/limits.rs"]
 mod limits;
+#[path = "realtime/reconnect.rs"]
+mod reconnect;
 mod storage_util;
 mod support;
 
@@ -80,8 +82,12 @@ impl Ws {
 
     /// The next message that is not a PING.
     async fn recv(&mut self) -> Message {
+        self.recv_with_timeout(Duration::from_secs(5)).await
+    }
+
+    async fn recv_with_timeout(&mut self, within: Duration) -> Message {
         loop {
-            match self.next(Duration::from_secs(5)).await {
+            match self.next(within).await {
                 Some(Got::Msg(m)) if matches!(m.frame, Frame::Ping) => continue,
                 Some(Got::Msg(m)) => return *m,
                 Some(Got::Closed(c)) => panic!("closed: {c:?}"),
@@ -1006,7 +1012,8 @@ async fn resume_spaces(writer: &H, reader: &H, n: usize) {
 #[tokio::test]
 async fn resume_across_position_pages() {
     let h = H::start().await;
-    resume_spaces(&h, &h, 41).await;
+    // Put the invalid position and later backlog beyond the first page.
+    resume_spaces(&h, &h, 257).await;
 }
 
 #[tokio::test]

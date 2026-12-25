@@ -91,7 +91,7 @@ pub async fn seed_space(h: &H, owner: &Acct, ns: &str) -> [u8; 16] {
     s
 }
 
-fn put_member(
+pub(super) fn put_member(
     tx: &mut dyn WriteTx,
     s: &[u8; 16],
     a: &[u8; 32],
