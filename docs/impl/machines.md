@@ -4,6 +4,13 @@ The SDK implements Draft 0.3 §§4.2, 7.2 and 7.9. A machine is a separate Sync 
 
 ## Connect an automation client
 
+Check each folder's `update_required` field in `fsync-service status` before
+using its reported revision. If true, upgrade the service client in place
+and keep the same data directory. A paused folder can have an empty outbox.
+If a pending write prevents an online status check, `fsync-service pending`
+also reports `update_required` for each write using the last verified policy
+on disk. This local check does not contact the server.
+
 Build `fsync-service` with `cargo install --locked --path crates/fsync-client-native --bin fsync-service` from the repository root. It prints JSON to stdout, diagnostics to stderr and returns a nonzero exit status on failure. It uses the native Rust client and a file-backed replica. Run one process at a time per replica.
 
 1. In Drive, open **Account menu → Service accounts → Connect service** on a primary-key device. Copy the setup command and run it in a private directory on the machine that will run the job. The client needs network access to the server for discovery. For a custom service name, append `--name "Invoice exporter"`.

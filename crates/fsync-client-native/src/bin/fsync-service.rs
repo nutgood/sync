@@ -263,6 +263,7 @@ async fn run(cli: Cli) -> Result<Value> {
         );
     }
     if matches!(cli.command, Command::Pending) {
+        let updates = sync.status().update_required;
         let writes = sync
             .pending_writes()
             .await?
@@ -271,7 +272,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 json!({
                     "space":space,"intent":p.intent,"label":p.label,"state":p.state,
                     "blocked":p.blocked.map(|e|e.as_str().to_owned()),"bytes":p.pending_bytes,
-                    "created":p.created_ms
+                    "created":p.created_ms,"update_required":updates.contains(&space)
                 })
             })
             .collect::<Vec<_>>();
@@ -300,6 +301,7 @@ async fn run(cli: Cli) -> Result<Value> {
     }
     let listed = sync.spaces().await?;
     if matches!(cli.command, Command::Status) {
+        let updates = sync.status().update_required;
         let mut folders = Vec::new();
         for info in listed
             .into_iter()
@@ -308,7 +310,7 @@ async fn run(cli: Cli) -> Result<Value> {
             let (_, m) = authorized(&sync, info.space_id, profile.account).await?;
             folders.push(json!({"space":info.space_id,"name":info.name,"role":m.role,
                 "expires":m.expires_at_ms,"limit":m.byte_limit,"checkpoint":m.checkpointer,
-                "inherited":m.inherited,"seq":info.seq}));
+                "inherited":m.inherited,"seq":info.seq,"update_required":updates.contains(&info.space_id)}));
         }
         return Ok(
             json!({"account":profile.account,"origin":profile.origin,"namespace":profile.namespace,"spaces":folders}),
@@ -326,6 +328,9 @@ async fn run(cli: Cli) -> Result<Value> {
         return Err("no current grant for this space".into());
     }
     let (folder, member) = authorized(&sync, space, profile.account).await?;
+    if sync.status().update_required.contains(&space) {
+        return Err(fsync_client::Error::UnsupportedEngine.into());
+    }
     if member.role != Role::Writer
         && !matches!(cli.command, Command::List { .. } | Command::Get { .. })
     {

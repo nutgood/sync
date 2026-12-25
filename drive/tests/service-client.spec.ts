@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { credentials, diagnose, expect, register, test } from "./fixtures";
-import { add, button, choose, dialog, field, newFolder, open, screenshot, signOut, sync } from "./actions";
+import { action, add, button, choose, dialog, field, heading, newFolder, open, screenshot, signOut, sync } from "./actions";
 
 test("a durable native service can only access its approved folders", async ({drive,page}) => {
   test.skip(!process.env.DRIVE_SERVICE_BIN, "requires the fsync-service executable");
@@ -70,6 +70,7 @@ test("a durable native service can only access its approved folders", async ({dr
     await expect(button(page,"Remove access")).toBeEnabled();
     const readSpaces=client("status").spaces;
     expect(readSpaces).toHaveLength(1);
+    expect(readSpaces[0].update_required).toBe(false);
     const reader=readSpaces[0].space;
     const invoices = (...args:string[]) => client("--space",reader,...args);
     expect(invoices("list").entries.map((e:{name:string})=>e.name)).toEqual(["April.txt"]);
@@ -101,6 +102,7 @@ test("a durable native service can only access its approved folders", async ({dr
     const pending = client("pending").writes;
     if (pending.length) {
       expect(pending[0].state).toBe("blocked");
+      expect(pending[0].update_required).toBe(false);
       reports("cancel",String(pending[0].intent));
     }
     expect(client("pending").writes).toEqual([]);
@@ -139,8 +141,10 @@ test("a Drive rule needs explicit consent and can stop without removing current 
   test.skip(!process.env.DRIVE_SERVICE_BIN, "requires the fsync-service executable");
   const exe = resolve(process.env.DRIVE_SERVICE_BIN!);
   const tmp = mkdtempSync(join(tmpdir(), "sync-policy-"));
+  const run = (bin:string,...args:string[]) =>
+    spawnSync(bin,["--data",join(tmp,"private"),...args],{cwd:tmp,encoding:"utf8",timeout:30000});
   const client = (...args:string[]) => {
-    const res = spawnSync(exe,["--data",join(tmp,"private"),...args],{cwd:tmp,encoding:"utf8",timeout:30000});
+    const res = run(exe,...args);
     if (res.status!==0) throw new Error(res.stderr);
     return JSON.parse(res.stdout);
   };
@@ -170,6 +174,32 @@ test("a Drive rule needs explicit consent and can stop without removing current 
     await expect(button(page,"Drive-wide access")).toBeEnabled();
     const entries=client("--space",spaces[0].space,"list").entries;
     expect(entries[0].name).toBe("Budget.txt");
+    const older = process.env.DRIVE_TEST_OLDER_SERVICE;
+    if (older) await test.step("an idle service reports a paused grant and resumes in place",async()=>{
+      const bin = resolve(older);
+      const id = spaces[0].space;
+      expect(run(bin,"--space",id,"list").status).toBe(0);
+      await button(page,"Close").click();
+      await action(page,"Budget.txt","Move to trash");
+      await button(page,"Move to trash").click();
+      await expect(open(page,"Budget.txt")).toHaveCount(0);
+      await button(page,"Trash").click();
+      await button(page,"Empty trash").click();
+      await dialog(page).getByRole("button",{name:"Empty trash",exact:true}).click();
+      await expect(heading(page,"Trash is empty")).toBeVisible();
+      await sync(page);
+      const paused = run(bin,"status");
+      expect(paused.status,paused.stderr).toBe(0);
+      expect(JSON.parse(paused.stdout).spaces).toMatchObject([{space:id,update_required:true}]);
+      const listing = run(bin,"--space",id,"list");
+      expect(listing.status).not.toBe(0);
+      expect(listing.stderr).toContain("Update Sync");
+      expect(client("status").spaces).toMatchObject([{space:id,update_required:false}]);
+      expect(client("--space",id,"list").entries).toEqual([]);
+      await page.getByRole("button",{name:/Account menu for/}).click();
+      await choose(page,"Service accounts");
+      await dialog(page).getByRole("button",{name:/Index builder/}).click();
+    });
     await button(page,"Remove access").click();
     await button(page,"Confirm removal").click();
     await expect(dialog(page)).toContainText("No folders shared");

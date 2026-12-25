@@ -493,19 +493,26 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
             }
             if matches!(sync.account_status(), AccountStatus::Ready { .. }) {
                 let _ = sync.flush().await;
+                let spaces = sync.spaces().await;
                 let st = sync.status();
                 println!(
                     "online: {}  realtime: {}  pending batches: {}  pending bytes: {}",
                     st.online, st.realtime, st.pending_batches, st.pending_bytes
                 );
-                for s in sync.spaces().await.map_err(e)? {
+                for s in spaces.map_err(e)? {
                     println!(
                         "space {}  {:?}  {}  seq {}{}",
                         hex::encode(s.space_id.0),
                         s.role,
                         s.name.as_deref().unwrap_or("-"),
                         s.seq,
-                        if s.fault.is_some() { "  FAULTED" } else { "" }
+                        if s.fault.is_some() {
+                            "  FAULTED"
+                        } else if st.update_required.contains(&s.space_id) {
+                            "  UPDATE REQUIRED"
+                        } else {
+                            ""
+                        }
                     );
                 }
             }
