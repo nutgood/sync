@@ -664,3 +664,222 @@ fn interrupted_feed_requires_all_pages_and_rechecks_scopes() {
         assert_eq!(reloaded.catalog().unwrap().links.len(), 7);
     });
 }
+
+#[test]
+fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
+    use fsync_client::machine::MachineGrant;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = env
+            .account(
+                &env.person("owner@drive.invalid"),
+                "owner",
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let s = owner.sync.space("Automation").await.unwrap();
+        put(&s, "/probe", b"ok").await;
+        owner.flush().await;
+        let (machine, account) = crate::machines::service(&env, &owner).await;
+        let deadline = env.clock(0).now_ms() + 120_000;
+        let g = MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(deadline)
+        };
+        s.delegate_machine(account, g).await.unwrap();
+        machine.flush().await.unwrap();
+        let mut lib = create(&owner).await;
+        let photo = lib.create(b"One").await.unwrap();
+        lib.grant(&photo, s.id()).await.unwrap();
+        let pending = lib.prepare_update(&photo, b"Two").unwrap();
+        assert_eq!(pending.statement().expires_ms, deadline / 1000 * 1000);
+        let m = machine.reference_library(lib.scope()).unwrap();
+        let mut reader = m.subscribe(None, [s.id()]).await.unwrap();
+        assert_eq!(follow(&m, &mut reader, 65536).await, (1, 1, 1));
+        env.advance(Duration::from_secs(121));
+        assert_eq!(
+            lib.submit(pending).await.unwrap_err().code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        assert!(lib.prepare_update(&photo, b"Too late").is_err());
+        assert_eq!(lib.pending().await.unwrap().len(), 1);
+        assert_eq!(follow(&m, &mut reader, 65536).await, (0, 0, 1));
+        assert!(reader.catalog().unwrap().objects.is_empty());
+    });
+}
+
+#[test]
+fn rejected_offline_caption_and_no_history_rejoin() {
+    use crate::sharing::{opts, wait_read};
+    use fsync_client::Delivery;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let s = owner.sync.space("Family").await.unwrap();
+        put(&s, "/probe", b"ok").await;
+        owner.flush().await;
+        let family = invite_and_join(&owner, &s, "/", &bob, Role::Writer, "/probe").await;
+        let mut lib = create(&owner).await;
+        let mut b = bob.sync.reference_library(lib.scope()).unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"Before").await.unwrap();
+        let first = lib.revision(&photo).unwrap();
+        let f = lib.collection(family, b"Family album").await.unwrap();
+        let k = lib
+            .link(policy, &f, &photo, b"Old caption", vec![])
+            .await
+            .unwrap();
+        let path = Path {
+            kind: Recipient::Link,
+            id: k.id,
+        };
+        lib.checkpoint().await.unwrap();
+        let mut sub = b.subscribe(None, [family]).await.unwrap();
+        follow(&b, &mut sub, 65536).await;
+        assert!(sub.prepare_removal(&b, k.id).is_err());
+        let update = sub
+            .prepare_annotation(&b, k.id, b"Caption from writer", vec![])
+            .unwrap();
+        let receipt = b.submit(update).await.unwrap();
+        lib.refresh().await.unwrap();
+        lib.checkpoint().await.unwrap();
+        follow(&b, &mut sub, 65536).await;
+        assert_eq!(sub.catalog().unwrap().links[&k.id].revision, receipt.record);
+        check(sub.catalog().unwrap(), b"Before", &[b"Caption from writer"]);
+        bob.net.set_offline(true);
+        let draft = sub.prepare_annotation(&b, k.id, b"Draft", vec![]).unwrap();
+        b.stage(&draft).await.unwrap();
+        s.remove_member(bob.account()).await.unwrap();
+        owner.flush().await;
+        lib.refresh().await.unwrap();
+        lib.provision(family, 5).await.unwrap();
+        lib.update(&photo, b"After").await.unwrap();
+        lib.annotate(&k, b"New caption", vec![]).await.unwrap();
+        bob.net.set_offline(false);
+        assert!(b.submit(draft).await.is_err());
+        assert_eq!(b.pending().await.unwrap().len(), 1);
+        follow(&b, &mut sub, 65536).await;
+        assert!(sub.catalog().unwrap().objects.is_empty());
+        fsync_e2e::eventually(&[&bob], "removed before rejoin", || async {
+            (!bob
+                .sync
+                .spaces()
+                .await
+                .ok()?
+                .iter()
+                .any(|v| v.space_id == family))
+            .then_some(())
+        })
+        .await;
+        // A retained offline probe predating removal cannot demonstrate
+        // successful re-enrollment. Wait for a file from the new epoch.
+        put(&s, "/rejoined", b"new").await;
+        owner.flush().await;
+        let inv = s
+            .share(
+                "/",
+                opts(
+                    &bob.person.email,
+                    Role::Reader,
+                    false,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap();
+        bob.sync.accept_invite(&inv.link, None).await.unwrap();
+        assert_eq!(wait_read(&bob, family, "/rejoined").await, b"new");
+        lib.refresh().await.unwrap();
+        let current = lib.revision(&photo).unwrap();
+        assert!(b.read(&photo, first, Some(&path)).await.is_err());
+        assert!(matches!(
+            b.read(&photo, current, Some(&path)).await.unwrap(),
+            ReadState::Preparing
+        ));
+        let mut work = 0;
+        for _ in 0..5 {
+            let result = lib.provision(family, 1).await.unwrap();
+            work += result.collections + result.annotations + result.deliveries;
+            if !result.more {
+                break;
+            }
+        }
+        assert_eq!(work, 3);
+        assert!(!lib.provision(family, 1).await.unwrap().more);
+        lib.checkpoint().await.unwrap();
+        follow(&b, &mut sub, 65536).await;
+        assert!(sub.progress().verified);
+        check(sub.catalog().unwrap(), b"After", &[b"New caption"]);
+        assert_eq!(
+            sub.catalog().unwrap().collections[&f.id]
+                .metadata
+                .as_deref(),
+            Some(&b"Family album"[..])
+        );
+        assert!(
+            sub.prepare_annotation(&b, k.id, b"Read only now", vec![])
+                .is_err()
+        );
+        assert_eq!(b.pending().await.unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn committed_update_repairs_only_the_surviving_direct_grant() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let alice = device(&env, "alice").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&alice, &bob]).await;
+        let independent = space(&owner, "Personal", &[&alice]).await;
+        let mut lib = create(&owner).await;
+        let a = alice.sync.reference_library(lib.scope()).unwrap();
+        let b = bob.sync.reference_library(lib.scope()).unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"Before").await.unwrap();
+        let f = lib.collection(family, b"Family album").await.unwrap();
+        let k = lib
+            .link(policy, &f, &photo, b"Caption", vec![])
+            .await
+            .unwrap();
+        let path = Path {
+            kind: Recipient::Link,
+            id: k.id,
+        };
+        let direct = lib.grant(&photo, independent).await.unwrap();
+        let pending = lib.prepare_update(&photo, b"During").unwrap();
+        let approved = lib.authorize(&pending).await.unwrap();
+        lib.unlink(&k).await.unwrap();
+        assert_eq!(lib.submit(pending).await.unwrap(), approved);
+        assert!(lib.pending().await.unwrap().is_empty());
+        assert!(b.read(&photo, approved.record, Some(&path)).await.is_err());
+        assert_eq!(
+            title(
+                a.read(&photo, approved.record, Some(&direct))
+                    .await
+                    .unwrap()
+            ),
+            b"During"
+        );
+        let after = lib.update(&photo, b"After").await.unwrap();
+        assert_eq!(
+            title(a.read(&photo, after.record, Some(&direct)).await.unwrap()),
+            b"After"
+        );
+        lib.revoke(&direct).await.unwrap();
+        assert!(a.read(&photo, after.record, Some(&direct)).await.is_err());
+    });
+}

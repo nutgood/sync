@@ -32,7 +32,7 @@ fn host(env: &TestEnv, net: TamperHandle) -> Host {
     Host::new(TamperTransport::new(net), MemoryStore::new(), env.clock(0))
 }
 
-async fn service(env: &TestEnv, owner: &TestDevice) -> (Sync, AccountId) {
+pub(crate) async fn service(env: &TestEnv, owner: &TestDevice) -> (Sync, AccountId) {
     let sync = Sync::open(
         env.config("Service", &quiet()),
         host(env, TamperHandle::default()),

@@ -55,15 +55,21 @@ fn space_epoch(s: &SpaceAuth) -> ApiResult<Epoch> {
 pub(crate) fn keyring_changed(
     tx: &mut (impl WriteTx + ?Sized),
     space: [u8; 16],
-    h: Option<&tables::HeadRow>,
+    h: Option<(&tables::HeadRow, &fsync_proto::keyring::state::KeyringState)>,
 ) -> DbResult<()> {
     let space = SpaceId(space);
     let Some(id) = cbor::<LibraryId>(tx, origin(space))? else {
         return Ok(());
     };
     let mut lib: Library = load(tx, key(LIBRARY, id))?.ok_or_else(bad)?;
+    set_deadline(
+        tx,
+        id,
+        space,
+        h.and_then(|(_, state)| audience_deadline(state, state.len())),
+    )?;
     let (change, hash) = match h {
-        Some(row) => {
+        Some((row, _)) => {
             let epoch = head(space, row);
             let digest = epoch.digest();
             (Change::Keyring(epoch), digest)
@@ -145,6 +151,7 @@ impl Request<'_> {
         {
             return Err(changed());
         }
+        self.first_deadline(tx, plan.source.space)?;
         put_cbor(tx, origin(plan.source.space), &self.id)?;
         put_cbor(
             tx,
@@ -167,6 +174,15 @@ impl Request<'_> {
 
     // A v1 library has one common administrative owner. One current device must
     // hold both grants. Never infer share authority from object write access.
+    fn first_deadline(&self, tx: &mut dyn WriteTx, space: SpaceId) -> ApiResult<()> {
+        let view = self
+            .state
+            .keyrings
+            .load(tx, &space.0)?
+            .ok_or_else(changed)?;
+        set_deadline(tx, self.id, space, audience_deadline(&view, view.len()))?;
+        Ok(())
+    }
     fn bind(&self, tx: &mut dyn WriteTx, lib: &Library, expected: &Epoch) -> ApiResult<()> {
         let auth = self.auth(tx, expected.space, Need::Owner)?;
         if auth.space.owner != lib.owner.0
@@ -179,6 +195,7 @@ impl Request<'_> {
         }
         match cbor::<LibraryId>(tx, origin(expected.space))? {
             None => {
+                self.first_deadline(tx, expected.space)?;
                 put_cbor(tx, origin(expected.space), &self.id)?;
                 put_cbor(tx, audience_key(self.id, expected.space), &expected.space)?;
             }
@@ -254,6 +271,9 @@ pub fn commit(
         return Err(changed());
     }
     let existing = req.apply(tx, &mut lib, &s.action, record)?;
+    if s.action.releases_content() {
+        check_deadline(tx, id, req.now)?;
+    }
     if existing.is_none() {
         lib.append(
             tx,

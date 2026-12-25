@@ -121,6 +121,50 @@ pub(super) const AUDIENCES: u8 = 22;
 pub(super) const PATHS: u8 = 23;
 pub(super) const PROOF: u8 = 24;
 pub(super) const PUBLICATION: u8 = 25;
+const DEADLINE: u8 = 26;
+const DEADLINE_BY_SPACE: u8 = 27;
+
+pub(super) fn set_deadline(
+    tx: &mut (impl WriteTx + ?Sized),
+    id: LibraryId,
+    space: SpaceId,
+    expires: Option<u64>,
+) -> DbResult<()> {
+    let at = key(DEADLINE_BY_SPACE, id).id(&space.0);
+    let by_time = |n| key(DEADLINE, id).u64(n).id(&space.0);
+    let old = cbor::<u64>(tx, at.clone())?;
+    if old == expires {
+        return Ok(());
+    }
+    if let Some(n) = old {
+        tx.delete(T, by_time(n).as_slice())?;
+    }
+    if let Some(n) = expires {
+        put_cbor(tx, at, &n)?;
+        put_cbor(tx, by_time(n), &n)?;
+    } else {
+        tx.delete(T, at.as_slice())?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_deadline(tx: &mut dyn WriteTx, id: LibraryId, now: Ms) -> ApiResult<()> {
+    let mut end = Vec::new();
+    let prefix = key(DEADLINE, id);
+    if let Some((_, v)) = tx
+        .scan(
+            T,
+            KeyRange::prefix(prefix.as_slice(), &mut end),
+            1,
+            Dir::Asc,
+        )?
+        .pop()
+        && decode::<u64>(&v)? <= now.max(0) as u64
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
 
 // Neighbouring paths for the same object let a subscriber resume without
 // materializing an unbounded set of all revisions already sent.

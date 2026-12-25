@@ -56,13 +56,34 @@ impl Library {
             chain_length: chain.len(),
             chain_hash: chain.head_hash(),
         };
+        let mut expires_ms = self.inner.host.now_ms().saturating_add(7 * 86_400_000);
+        if action.releases_content() {
+            expires_ms = expires_ms.min(self.graph.deadline());
+            let audience = match &action {
+                Action::Collect(c) => Some(&c.audience),
+                Action::Link(l) => Some(&l.audience),
+                Action::Annotate(a) => Some(&a.audience),
+                Action::Grant(g) => Some(&g.audience),
+                Action::Refresh(r) => Some(&r.audience),
+                Action::Certify(c) => Some(&c.audience),
+                _ => None,
+            };
+            if let Some(e) = audience {
+                let view = self.view(e.space)?;
+                expires_ms =
+                    expires_ms.min(audience_deadline(&view.state, e.length).unwrap_or(u64::MAX));
+            }
+            if expires_ms <= self.inner.host.now_ms() {
+                return Err(changed());
+            }
+        }
         let statement = Statement {
             minimum: VERSION,
             library: self.scope.library,
             author,
             operation: random_id()?,
             policy,
-            expires_ms: self.inner.host.now_ms().saturating_add(7 * 86_400_000),
+            expires_ms,
             action,
         };
         if !statement.valid() {
@@ -181,7 +202,9 @@ impl Library {
         if receipt.existing.is_some() || !p.deliveries() {
             return Ok(());
         }
-        if self.graph.policy() != receipt.policy {
+        if self.graph.policy() != receipt.policy
+            || self.graph.deadline() <= self.inner.host.now_ms()
+        {
             return Err(changed());
         }
         let action = &p.statement().action;
@@ -222,7 +245,54 @@ impl Library {
     /// Submit or resume a staged mutation. An obsolete delivery is never retried.
     pub async fn submit(&mut self, p: Pending) -> Result<Receipt, Error> {
         let receipt = self.authorize(&p).await?;
-        self.release(&p, &receipt).await?;
+        if let Err(e) = self.release(&p, &receipt).await {
+            // Only an operation proven committed above can be repaired. Never
+            // rebase or silently re-submit a rejected edit. Re-derive current
+            // access from signed history, never from the old delivery batch.
+            if !matches!(
+                e.code(),
+                Some(ErrorCode::PolicyChanged | ErrorCode::Gone | ErrorCode::RevisionConflict)
+            ) {
+                return Err(e);
+            }
+            self.refresh().await?;
+            let object = match &p.statement().action {
+                Action::Link(l) => &l.key.object,
+                Action::Grant(g) => &g.object,
+                Action::Refresh(r) => &r.object,
+                Action::Update(r) => &r.object,
+                _ => return Err(e),
+            };
+            if let Ok(current) = self.graph.revision(object) {
+                let digest = current.digest();
+                let undelivered: BTreeSet<_> = self
+                    .pending()
+                    .await?
+                    .iter()
+                    .filter_map(|p| match &p.statement().action {
+                        Action::Refresh(r) => Some(r.path.order()),
+                        _ => None,
+                    })
+                    .collect();
+                for (path, epoch) in self.graph.grants(object)? {
+                    if self
+                        .graph
+                        .replacements
+                        .get(&path.order())
+                        .is_some_and(|(d, e)| *d == digest && *e == epoch)
+                        && !undelivered.contains(&path.order())
+                    {
+                        continue;
+                    }
+                    // A blocked refresh remains a durable operation. Retry only
+                    // on the next invocation if policy changes again mid-repair.
+                    let pending = self.prepare_refresh(&path).await?;
+                    let accepted = self.authorize(&pending).await?;
+                    self.release(&pending, &accepted).await?;
+                    self.discard(pending.id()).await?;
+                }
+            }
+        }
         self.discard(p.id()).await?;
         Ok(receipt)
     }
@@ -267,6 +337,7 @@ impl Library {
             )?
         };
         self.action(Action::Collect(Collection {
+            previous: None,
             endpoint: endpoint.clone(),
             audience,
             metadata,
@@ -291,8 +362,9 @@ impl Library {
                 .get(&space)
                 .is_some_and(|(_, c)| c.audience == audience)
         {
-            self.action(Action::Certify(self.issue(audience.clone())?))
-                .await?;
+            let p = self.prepare(Action::Certify(self.issue(audience.clone())?), None, vec![])?;
+            self.authorize(&p).await?;
+            self.discard(p.id()).await?;
         }
         Ok(audience)
     }
@@ -494,14 +566,28 @@ impl Library {
 
     /// Deliver only the current revision after a membership change.
     pub async fn refresh_access(&mut self, path: &Path) -> Result<Receipt, Error> {
+        let p = self.prepare_refresh(path).await?;
+        self.submit(p).await
+    }
+
+    async fn prepare_refresh(&mut self, path: &Path) -> Result<Pending, Error> {
         let (o, e) = self.graph.path(path)?;
         let object = o.clone();
-        let audience = self.certify(e.space).await?;
+        let audience = if self
+            .graph
+            .certificates
+            .get(&e.space)
+            .is_some_and(|(_, c)| c.audience == *e)
+        {
+            e.clone()
+        } else {
+            self.certify(e.space).await?
+        };
         let revision = self.graph.revision(&object)?.digest();
         let (digest, openings) = self.current_opening(&object, path.clone(), audience.clone())?;
         let delivery =
             digest.ok_or_else(|| Error::InvalidArgument("readable source needs no keys".into()))?;
-        let p = self.prepare(
+        self.prepare(
             Action::Refresh(Replacement {
                 object,
                 path: path.clone(),
@@ -511,8 +597,7 @@ impl Library {
             }),
             None,
             openings,
-        )?;
-        self.submit(p).await
+        )
     }
 
     pub(super) fn edition(
@@ -546,7 +631,9 @@ impl Library {
                 if old.digest() != rev.previous {
                     return Err(service(ErrorCode::RevisionConflict));
                 }
-                let stable = prior.distribution.as_ref().filter(|_| old.policy == policy);
+                let stable = prior.distribution.as_ref().filter(|_| {
+                    old.policy == policy && !self.graph.refreshed.contains(&rev.object.id)
+                });
                 // The common case needs no traversal over the object's albums.
                 let distribution = if let Some(d) = stable {
                     Some((self.recover(old, true)?, d.generation, d.root, false))

@@ -78,7 +78,14 @@ impl Action {
     pub fn controls_access(&self) -> bool {
         !matches!(
             self,
-            Self::Update(_) | Self::Annotate(_) | Self::Refresh(_) | Self::Checkpoint(_)
+            Self::Update(_)
+                | Self::Annotate(_)
+                | Self::Refresh(_)
+                | Self::Checkpoint(_)
+                | Self::Collect(Collection {
+                    previous: Some(_),
+                    ..
+                })
         )
     }
 
@@ -126,6 +133,7 @@ impl Statement {
                 c.endpoint.valid()
                     && c.endpoint.incarnation == 1
                     && c.audience.valid()
+                    && c.previous.is_none_or(|h| !h.is_zero())
                     && c.metadata.0.len() <= MAX_ATTRIBUTES
             }
             DeleteCollection(c) => c.valid(),
@@ -173,5 +181,32 @@ impl Statement {
             }
             Checkpoint(c) => c.cut > 0 && !c.collections.is_zero() && !c.objects.is_zero(),
         }
+    }
+}
+
+/// The first expiring grant in this authenticated audience at the specified
+/// point, converted from keyring seconds to protocol milliseconds. Publishers
+/// and servers both enforce it, independent of background membership cleanup.
+pub fn audience_deadline(view: &crate::keyring::state::KeyringState, length: u32) -> Option<u64> {
+    view.members_at(length)
+        .filter_map(|m| m.expires)
+        .min()
+        .map(|s| s.saturating_mul(1000))
+}
+
+impl Action {
+    /// Expiration must not block an owner from withdrawing access or cleaning up.
+    pub fn releases_content(&self) -> bool {
+        matches!(
+            self,
+            Self::Collect(_)
+                | Self::Link(_)
+                | Self::Refresh(_)
+                | Self::Annotate(_)
+                | Self::Update(_)
+                | Self::Grant(_)
+                | Self::Certify(_)
+                | Self::Checkpoint(_)
+        )
     }
 }

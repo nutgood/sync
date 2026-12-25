@@ -49,6 +49,7 @@ pub fn deliver(
     let id = d.library;
     let mut lib = req.library(tx)?;
     req.owner(tx, &lib)?;
+    check_deadline(tx, id, req.now)?;
     if lib.readable {
         return Err(ApiError::invalid("no envelopes for a readable source"));
     }

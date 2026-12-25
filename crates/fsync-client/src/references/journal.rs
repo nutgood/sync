@@ -7,6 +7,11 @@ use super::*;
 pub(super) struct Graph {
     pub cut: u64,
     pub initialized: bool,
+    deadlines: BTreeSet<(u64, SpaceId)>,
+    by_deadline: BTreeMap<SpaceId, u64>,
+    pub refreshed: BTreeSet<RefId>,
+    pub approved_epochs: BTreeMap<(u8, RefId), Epoch>,
+    pub replacements: BTreeMap<(u8, RefId), (Hash32, Epoch)>,
     pub head: Option<Head>,
     pub enrollment: Option<Enrollment>,
     pub epochs: BTreeMap<SpaceId, Epoch>,
@@ -25,6 +30,18 @@ pub(super) struct Graph {
 }
 
 impl Graph {
+    pub fn deadline(&self) -> u64 {
+        self.deadlines.first().map_or(u64::MAX, |row| row.0)
+    }
+    fn set_deadline(&mut self, space: SpaceId, deadline: Option<u64>) {
+        if let Some(old) = self.by_deadline.remove(&space) {
+            self.deadlines.remove(&(old, space));
+        }
+        if let Some(n) = deadline {
+            self.deadlines.insert((n, space));
+            self.by_deadline.insert(space, n);
+        }
+    }
     pub fn policy(&self) -> Head {
         self.head.clone().unwrap_or(Head::ZERO)
     }
@@ -126,7 +143,17 @@ impl Graph {
                 self.policies.remove(id).ok_or_else(invalid)?;
             }
             Action::Collect(c) => {
-                self.fresh(2, c.endpoint.id)?;
+                if let Some(previous) = c.previous {
+                    let (hash, old) = self.albums.get(&c.endpoint.id).ok_or_else(invalid)?;
+                    if *hash != previous
+                        || old.endpoint != c.endpoint
+                        || old.audience.space != c.audience.space
+                    {
+                        return Err(invalid());
+                    }
+                } else {
+                    self.fresh(2, c.endpoint.id)?;
+                }
                 self.bind(&c.audience)?;
                 self.albums.insert(c.endpoint.id, (hash, c.clone()));
             }
@@ -162,6 +189,7 @@ impl Graph {
                         self.fresh(6, d.generation)?;
                     }
                 }
+                self.refreshed.remove(&r.object.id);
                 self.objects.insert(r.object.id, s.clone());
             }
             Action::Trash(t) => {
@@ -170,6 +198,7 @@ impl Graph {
                 }
                 let revision = self.objects.remove(&t.object.id).ok_or_else(invalid)?;
                 self.by_object.remove(&t.object.id);
+                self.refreshed.remove(&t.object.id);
                 self.trash
                     .insert(t.object.id, (t.object.clone(), hash, revision));
             }
@@ -206,6 +235,8 @@ impl Graph {
                     .entry(l.key.object.id)
                     .or_default()
                     .insert((Recipient::Link as u8, l.key.id));
+                self.approved_epochs
+                    .insert((Recipient::Link as u8, l.key.id), l.audience.clone());
                 self.links.insert(l.key.id, (hash, l.clone()));
                 self.attributes.insert(l.key.id, hash);
             }
@@ -218,6 +249,8 @@ impl Graph {
                     .entry(k.object.id)
                     .or_default()
                     .remove(&(Recipient::Link as u8, k.id));
+                self.approved_epochs.remove(&(Recipient::Link as u8, k.id));
+                self.replacements.remove(&(Recipient::Link as u8, k.id));
                 self.attributes.remove(&k.id);
             }
             Action::Annotate(a) => {
@@ -231,7 +264,13 @@ impl Graph {
                 {
                     return Err(invalid());
                 }
+                if l.audience.space != a.audience.space
+                    || self.epochs.get(&a.audience.space) != Some(&a.audience)
+                {
+                    return Err(invalid());
+                }
                 l.attributes = a.attributes.clone();
+                l.audience = a.audience.clone();
             }
             Action::Grant(g) => {
                 self.fresh(5, g.id)?;
@@ -243,6 +282,8 @@ impl Graph {
                     .entry(g.object.id)
                     .or_default()
                     .insert((Recipient::Direct as u8, g.id));
+                self.approved_epochs
+                    .insert((Recipient::Direct as u8, g.id), g.audience.clone());
                 self.direct.insert(g.id, (hash, g.clone()));
             }
             Action::Revoke(r) => {
@@ -251,6 +292,9 @@ impl Graph {
                     .entry(r.object.id)
                     .or_default()
                     .remove(&(Recipient::Direct as u8, r.id));
+                self.approved_epochs
+                    .remove(&(Recipient::Direct as u8, r.id));
+                self.replacements.remove(&(Recipient::Direct as u8, r.id));
                 if d.object != r.object {
                     return Err(invalid());
                 }
@@ -268,6 +312,11 @@ impl Graph {
                 {
                     return Err(invalid());
                 }
+                self.approved_epochs
+                    .insert(r.path.order(), r.audience.clone());
+                self.refreshed.insert(r.object.id);
+                self.replacements
+                    .insert(r.path.order(), (r.revision, r.audience.clone()));
             }
             Action::Checkpoint(c) => {
                 if c.cut != self.cut {
@@ -283,7 +332,7 @@ impl Graph {
 }
 
 impl Library {
-    async fn verify_epoch(&self, e: &Epoch) -> Result<(), Error> {
+    async fn verify_epoch(&mut self, e: &Epoch) -> Result<(), Error> {
         if self
             .inner
             .space_cell(&e.space)
@@ -292,7 +341,13 @@ impl Library {
         {
             self.epoch(e.space, true).await?;
         }
-        self.check_epoch(e)
+        self.check_epoch(e)?;
+        if self.graph.epochs.get(&e.space) != Some(e) {
+            let view = self.view(e.space)?;
+            self.graph
+                .set_deadline(e.space, audience_deadline(&view.state, e.length));
+        }
+        Ok(())
     }
 
     async fn replay(&mut self, event: Change) -> Result<(), Error> {

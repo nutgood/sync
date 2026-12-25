@@ -718,7 +718,12 @@ struct Received {
 }
 
 impl Library {
-    fn project(&self, e: &Epoch, ad: &[u8; 32], body: &Bytes) -> Result<Option<Vec<u8>>, Error> {
+    pub(super) fn project(
+        &self,
+        e: &Epoch,
+        ad: &[u8; 32],
+        body: &Bytes,
+    ) -> Result<Option<Vec<u8>>, Error> {
         if self.readable() || body.0.is_empty() {
             return Ok(Some(body.0.clone()));
         }

@@ -465,6 +465,7 @@ fn changes(tx: &mut dyn WriteTx, lib: &Library, c: &Cursor) -> DbResult<Option<V
                 ids.insert(r.object.id);
             }
             Action::Checkpoint(_) => (),
+            Action::Collect(_) => return Ok(None),
             _ => return Err(bad()),
         }
     }

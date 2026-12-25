@@ -333,7 +333,16 @@ impl Request<'_> {
                 if !lib.readable && !c.metadata.0.is_empty() && c.metadata.0.len() < 40 {
                     return Err(ApiError::invalid("unprotected collection metadata"));
                 }
-                fresh(tx, alias(ALBUM, id, c.endpoint.id))?;
+                if let Some(previous) = c.previous {
+                    let album = live_album(tx, id, &c.endpoint)?;
+                    if album.audience != c.audience.space
+                        || signed(tx, id, album.event)?.statement.digest() != previous
+                    {
+                        return Err(conflict());
+                    }
+                } else {
+                    fresh(tx, alias(ALBUM, id, c.endpoint.id))?;
+                }
                 put(
                     tx,
                     alias(ALBUM, id, c.endpoint.id),

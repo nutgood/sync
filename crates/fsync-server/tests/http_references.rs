@@ -131,6 +131,7 @@ impl Graph {
     async fn create_album(&mut self, i: u8) {
         self.commit(Action::Collect(Collection {
             endpoint: collection(i),
+            previous: None,
             audience: epoch(&self.album),
             metadata: Bytes::default(),
         }))

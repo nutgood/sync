@@ -96,6 +96,7 @@ mod validation;
 pub use coverage::*;
 pub use delivery::*;
 pub use feed::*;
+pub use validation::audience_deadline;
 
 record! {
     /// Verified prefix of the library control log.
@@ -236,6 +237,9 @@ record! {
         endpoint: Endpoint,
         /// Audience approved for the collection, including future members.
         audience: Epoch,
+        /// The prior collection statement, for an in-place label or epoch change.
+        /// An initial approval has no predecessor. The audience space cannot change.
+        previous: Option<Hash32>,
         /// Album-local descriptor. Protected under its audience epoch.
         metadata: Bytes,
     }
