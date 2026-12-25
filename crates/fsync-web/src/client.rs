@@ -63,6 +63,13 @@ enum Command {
     StorageStatus {
         space: SpaceId,
     },
+    ReviewNative {
+        space: SpaceId,
+    },
+    AdoptNative {
+        space: SpaceId,
+        plan: fsync_client::ImportPlan,
+    },
     EnableNative {
         space: SpaceId,
     },
@@ -366,6 +373,10 @@ impl BrowserClient {
             StorageOptions => Ok(json!(s.sign_in_options().await?)),
             StorageStatus { space } => {
                 Ok(json!(s.space_by_id(space).await?.storage_status().await?))
+            }
+            ReviewNative { space } => Ok(json!(s.space_by_id(space).await?.review_native().await?)),
+            AdoptNative { space, plan } => {
+                Ok(json!(s.space_by_id(space).await?.adopt_native(plan).await?))
             }
             EnableNative { space } => Ok(json!(s.space_by_id(space).await?.enable_native().await?)),
             SignInPlaintext => {

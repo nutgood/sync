@@ -29,6 +29,16 @@ export interface StorageStatus {
   reason: string | null;
   writer: string | null;
   can_activate: boolean;
+  import?: string;
+}
+/** Exact listing returned by reviewNative. Keep the ticket unchanged. */
+export interface ImportPlan {
+  space_id: string;
+  name: string;
+  files: number;
+  folders: number;
+  bytes: number;
+  ticket: string;
 }
 export interface SpacePolicy {
   home: Confidentiality;
@@ -216,6 +226,10 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
     /** Ask for explicit owner consent before calling. Grants a long-lived service
      * write access and history, including use by external storage writers. */
     enableNative: () => call<StorageStatus>("enableNative"),
+    /** Present counts, label and two-way write access to the primary owner. */
+    reviewNative: () => call<ImportPlan>("reviewNative"),
+    /** Call only after explicit approval of the reviewed source. */
+    adoptNative: (plan: ImportPlan) => call<StorageStatus>("adoptNative", {plan}),
     sqlite: sqlite(invoke, space),
     list,
     /** Deliver the current directory and re-read it after changes. Returns an unsubscribe function. */

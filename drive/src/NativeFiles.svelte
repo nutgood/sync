@@ -1,7 +1,8 @@
 <script lang="ts">
   import { CircleAlert, CircleCheck, Clock3, FolderSync, LockKeyhole } from "@lucide/svelte";
   import { message, type Bridge } from "./bridge";
-  import type { Space, StorageStatus } from "./types";
+  import type { ImportPlan, Space, StorageStatus } from "./types";
+  import { readable } from "./common";
   import Button from "./ui/Button.svelte";
   import Modal from "./ui/Modal.svelte";
   import Spinner from "./ui/Spinner.svelte";
@@ -10,6 +11,10 @@
     bridge:Bridge; space:Space; online:boolean; pending:boolean; changed:()=>void;
   } = $props();
   let status=$state.raw<StorageStatus>();
+  let plan=$state.raw<ImportPlan>();
+  let reviewing=$state(false);
+  let scan=0;
+  const source=$derived(status?.import);
   let open=$state(false);
   let busy=$state(false);
   let stale=$state(false);
@@ -23,7 +28,7 @@
   const label=$derived(!online || stale ? "Last known status" :
     ready ? "Published" : phase==="failed" ? "Retrying" :
     phase==="paused" ? (approval ? "Paused · Review access" : "Paused") : phase==="pending" ? "Publication pending" :
-    approval ? "Review access" : space.role==="owner" ? "Primary device needed" : "Owner approval needed");
+    approval ? (source ? "Review import" : "Review access") : space.role==="owner" ? "Primary device needed" : "Owner approval needed");
 
   // Recheck on reconnect, on returning to a tab and after a local write.
   // Only native spaces need a regular publication check.
@@ -43,6 +48,7 @@
       try {
         const value=await bridge.call("storageStatus",{space:spaceId});
         if (stopped || value.space_id!==spaceId || value.confidentiality!==profile) return;
+        if (open && status?.import!==value.import) close();
         status=value;
         stale=false;
         if (value.layout==="managed") { open=false; return; }
@@ -59,22 +65,46 @@
     return ()=>{ stopped=true; clearTimeout(timer); document.removeEventListener("visibilitychange",read); };
   });
 
-  function close() { open=false; error=""; }
+  function close() { open=false; error=""; plan=undefined; reviewing=false; scan++; }
+
+  async function review() {
+    if (!source || busy || !online || stale) return;
+    const ticket=++scan;
+    reviewing=true; error=""; plan=undefined;
+    try {
+      const value=await bridge.call("reviewNative",{space:space.id});
+      if (scan!==ticket) return;
+      if (value.space_id!==space.id || value.name!==source) {
+        error="The selected source changed. Close this window and check again.";
+        refresh++;
+      } else plan=value;
+    } catch (err) {
+      if (scan===ticket) error=message(err);
+    } finally { if (scan===ticket) reviewing=false; }
+  }
+
+  function details() {
+    open=true;
+    if (approval && source) void review();
+  }
+
   async function enable() {
-    if (!approval || busy || !online || stale) return;
+    if (!approval || busy || !online || stale || (source && !plan)) return;
     busy=true; error="";
     try {
-      status=await bridge.call("enableNative",{space:space.id});
+      status=source && plan
+        ? await bridge.call("adoptNative",{space:space.id,plan})
+        : await bridge.call("enableNative",{space:space.id});
       changed();
       close();
-    } catch (err) { error=message(err); }
+    } catch (err) { plan=undefined; error=message(err); }
     finally { busy=false; }
   }
 </script>
 
 {#if status && status.layout==="native"}
   <div class="publication">
-    <button onclick={()=>open=true} aria-haspopup="dialog">
+    <button onclick={details} aria-haspopup="dialog">
       {#if plain}<FolderSync size={16}/>{:else}<LockKeyhole size={15}/>{/if}
       {title}
       <span class={["mark",{ready,attention:approval || phase==="failed" || phase==="paused"}]}>
@@ -86,12 +116,30 @@
     </button>
   </div>
   {#if open}
-    <Modal title={approval ? "Allow external file access?" : title} onClose={close} {busy}>
+    <Modal title={approval ? (source ? "Review import" : "Allow external file access?") : title} onClose={close} {busy}>
       <div class="details">
-        <strong><bdi>{space.root?.name || "My Drive"}</bdi></strong>
+        {#if approval && source}
+          <p class="route"><bdi>{source}</bdi> → <bdi>{space.root?.name || "My Drive"}</bdi></p>
+          {#if reviewing}
+            <p role="status" class="reviewing"><Spinner size={16}/> Checking files and folders…</p>
+          {:else if plan}
+            <dl aria-label="Import summary">
+              <dt>Files</dt><dd>{plan.files.toLocaleString()}</dd>
+              <dt>Folders</dt><dd>{plan.folders.toLocaleString()}</dd>
+              <dt>Total size</dt><dd title={plan.bytes.toLocaleString()+" bytes"}>{readable(plan.bytes)}</dd>
+            </dl>
+          {/if}
+          {#if status.reason && !error}<p role="status">{status.reason}</p>{/if}
+        {:else}
+          <strong><bdi>{space.root?.name || "My Drive"}</bdi></strong>
+        {/if}
         {#if approval}
           {#if phase==="paused"}<p>Publication is paused. Approving will {status.writer ? "restore the writer’s access" : "create a replacement writer"}. Files edited while paused will be checked again.</p>{/if}
-          <p>Drive will publish regular files and folders in their original format. Anyone with access to the folder or bucket can read them, even outside Drive.</p>
+          {#if source}
+            <p>Drive will import the existing files and keep both locations in sync. Anyone with access to the original folder or bucket can still read and change the files.</p>
+          {:else}
+            <p>Drive will publish regular files and folders in their original format. Anyone with access to the folder or bucket can read them, even outside Drive.</p>
+          {/if}
           <p>External edits, renames and deletions will sync back here. A dedicated service account will have write access to this space and its history until you revoke it under Service accounts.</p>
           <p>Cloud documents and app data stay in Sync. Turning off access later leaves existing external copies in place.</p>
         {:else}
@@ -120,9 +168,13 @@
         <footer>
           <Button onclick={close} disabled={busy}>{approval ? "Cancel" : "Close"}</Button>
           {#if approval}
-            <Button class="primary" onclick={enable} disabled={!online || busy || stale}>
-              {#if busy}<Spinner size={15}/>{/if}Allow external access
-            </Button>
+            {#if source && !plan}
+              <Button class="primary" onclick={review} disabled={!online || busy || stale || reviewing}>Check again</Button>
+            {:else}
+              <Button class="primary" onclick={enable} disabled={!online || busy || stale || reviewing}>
+                {#if busy}<Spinner size={15}/>{/if}{source ? "Import and allow access" : "Allow external access"}
+              </Button>
+            {/if}
           {:else}
             <Button onclick={()=>refresh++} disabled={!online}>Check again</Button>
           {/if}
@@ -143,6 +195,8 @@
   .details { display:grid; gap:15px; line-height:1.5; overflow-wrap:anywhere }
   .details p, dl { margin:0; color:var(--muted); font-size:14px }
   dl { display:grid; grid-template-columns:1fr 1fr; gap:10px 15px; padding:16px; background:var(--hover); border-radius:12px; font-size:13px }
+  .details .route { color:inherit; font-size:16px; font-weight:600 }
+  .reviewing { display:flex; gap:8px; align-items:center }
   dd { text-align:right; margin:0; font-weight:600; font-variant-numeric:tabular-nums }
   footer { display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-top:6px }
   p[role="alert"] { color:#b33838 }

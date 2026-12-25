@@ -316,6 +316,13 @@ enum Command {
     StorageStatus {
         space: SpaceId,
     },
+    ReviewNative {
+        space: SpaceId,
+    },
+    AdoptNative {
+        space: SpaceId,
+        plan: fsync_client::ImportPlan,
+    },
     EnableNative {
         space: SpaceId,
     },
@@ -778,6 +785,12 @@ impl Drive {
             }
             StorageStatus { space } => {
                 return Ok(json!(self.space(space).await?.storage_status().await?));
+            }
+            ReviewNative { space } => {
+                return Ok(json!(self.space(space).await?.review_native().await?));
+            }
+            AdoptNative { space, plan } => {
+                return Ok(json!(self.space(space).await?.adopt_native(plan).await?));
             }
             EnableNative { space } => {
                 return Ok(json!(self.space(space).await?.enable_native().await?));

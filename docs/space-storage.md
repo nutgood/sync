@@ -121,7 +121,7 @@ plaintext = { pool = "cloud", layout = "native" }
 e2ee = { pool = "nas", layout = "managed" }
 ```
 
-Only expose the `spaces/<space-id>/files/` subtree of that pool to other
+For a new tree, expose only the `spaces/<space-id>/files/` subtree to other
 applications. Keep everything else private, including the object store,
 publication journal, volume markers, directory records and API scratch
 directory. The API has to be able to list and read the full space prefix.
@@ -146,6 +146,54 @@ listing stops publication. Restore the original storage and check the
 last published revision before resuming outside writers. Stop outside
 writers for backup or relocation. A legitimate bulk deletion by another
 application is still a deletion.
+
+### Attach an existing directory or S3 prefix
+
+1. Back up the source. Stop external writers for the initial import. For
+   an existing server library, check its migration blockers first. Never
+   let two publishers manage the same files.
+2. Create an empty, unshared top-level **server-readable** space assigned
+   to a native pool. Leave external access off. Copy the account and space
+   IDs from the account in Sync Admin. The operator selects the exact
+   existing directory or prefix, and gives it a recognizable label.
+3. Add an entry to `FSYNC_STORAGE_FILE` on every API replica. For example,
+   the `nas` pool might keep its private objects in `/mnt/nas/sync-store`.
+
+```toml
+[imports.1234567890abcdef1234567890abcdef]
+name = "Studio archive"
+owner = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+pool = "nas"
+root = "/mnt/nas/studio"
+```
+
+For S3, select the named S3 pool and use a prefix such as
+`root = "studio/archive"` in the same bucket. Omit the bucket name,
+leading and trailing slashes. Grant the service list, read and conditional
+write access to that prefix as well as its private storage. A filesystem
+directory must already exist on the same mount as the private pool to
+support atomic moves. Keep it separate from private storage, credentials,
+server data, other imports and any legacy library. Avoid aliases including
+bind mounts. Do not grant the service any unnecessary filesystem access.
+
+4. Restart with the new settings. On the primary device open **External
+   files → Review import**. Check the label, target, counts and byte
+   total. Select **Import and allow access**. Wait for **Published**
+   and verify a sample before resuming outside writers.
+
+The signed request includes a digest of the reviewed paths and provider
+revisions. The owner sees totals and the configured label. Host paths and
+credentials stay on the server. A different listing before the first pass
+requires a fresh review. The service registers as a writer, imports the
+current files into Sync history and uses the original directory or prefix
+for ongoing two-way sync. Allow space and quota for both the original files
+and Sync history. This copies current file contents, not pre-existing
+versions, permissions, links or other application metadata.
+
+Keep the mapping on restart. Losing it stops startup. A changed directory
+identity pauses the publisher. To retire an approved source, first use
+**Disconnect and move** in Sync Admin, then remove its import entry before
+restarting. The original files remain in place.
 
 ### Encrypted spaces
 
@@ -255,7 +303,10 @@ primary identity. Plaintext sign-in alone cannot restore it.
 
 Rust exposes `space.storage_status()` and `space.enable_native()`. Browser
 applications call `space.storageStatus()` and `space.enableNative()`. Obtain
-explicit owner consent before enabling an external writer. Use
+explicit owner consent before enabling an external writer. When status
+includes `import`, show the result of `space.review_native()` or
+`space.reviewNative()` and pass that same plan to `space.adopt_native(plan)`
+or `space.adoptNative(plan)` only after approval. Use
 `node.protected_filename()` and `node.read_protected_to()` in Rust to verify
 and open a protected copy using a locally synchronized client. Write to a
 temporary destination and publish it only after successful verification.

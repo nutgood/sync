@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { action, add, button, bytes, choose, dialog, field, heading, open, scree
 import { expect, finishSetup, Instance, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
-async function host(allowVault = true, storage?:string) {
+async function host(allowVault = true, storage?:string, operator?:string) {
   const drive = new Instance([], {
     FSYNC_OIDC_REGISTRATION: "open",
     FSYNC_LOCAL_LOGIN: "false",
@@ -16,6 +17,7 @@ async function host(allowVault = true, storage?:string) {
     FSYNC_HOME_CONFIDENTIALITY: "plaintext",
   });
   if (storage) drive.environment.FSYNC_STORAGE_FILE=storage;
+  if (operator) drive.environment.FSYNC_ADMIN_TOKEN_FILE=operator;
   const provider = new Provider();
   const close = async () => { await drive.cleanup(); await provider.close(); };
   try {
@@ -254,6 +256,72 @@ test("native files require owner approval and publish protected vault files sepa
       await expect(publication).toContainText("Published",{timeout:25_000});
       await button(page,"Private archive").click();
       await expect(open(page,"Personal letter.txt")).toBeVisible();
+    } finally { await close(); }
+  } finally { rmSync(temp,{recursive:true,force:true}); }
+});
+
+test("native files import requires a fresh review of the operator-selected source", async ({page,request}) => {
+  test.skip(process.platform!=="linux","Native filesystem tests require Linux");
+  test.setTimeout(135_000);
+  const temp=mkdtempSync(join(tmpdir(),"drive-import-"));
+  const pool=join(temp,"private"), source=join(temp,"archive");
+  const config=join(temp,"storage.toml"), operator=join(temp,"operator");
+  const key=randomBytes(32).toString("hex");
+  const original='[defaults]\nplaintext = {pool="studio", layout="native"}\n'+
+    '[pools.studio]\ndriver="filesystem"\nmount="local"\nroot='+JSON.stringify(pool)+'\n';
+  try {
+    mkdirSync(pool);
+    mkdirSync(join(source,"Reports"),{recursive:true});
+    writeFileSync(join(source,"Reports","May.txt"),"Hello");
+    writeFileSync(join(source,"Budget.csv"),"Date,Amount\nDecember,1250\n");
+    writeFileSync(config,original);
+    writeFileSync(operator,key+"\n",{mode:0o600});
+    const {drive,close}=await host(true,config,operator);
+    try {
+      await readable(page,drive.origin);
+      await expect(page.locator(".publication button")).toContainText("Review access");
+      const api=drive.origin+"/admin/api";
+      const session=await request.post(api+"/login",{headers:{Authorization:"Bearer "+key}});
+      expect(session.status()).toBe(200);
+      const headers={Authorization:"Bearer "+(await session.json()).session};
+      const people=await (await request.get(api+"/users?kind=person",{headers})).json();
+      const owner=people.users[0].id;
+      const detail=await (await request.get(api+"/users/"+owner+"/storage",{headers})).json();
+      const id=detail.spaces[0].id;
+      await drive.stop();
+      writeFileSync(config,original+'[imports.'+id+']\nowner="'+owner+'"\npool="studio"\nname="Studio archive"\nroot='+JSON.stringify(source)+'\n');
+      await drive.start(false);
+      await page.reload();
+      const publication=page.locator(".publication button");
+      await expect(publication).toContainText("Review import");
+      await publication.click();
+      const modal=dialog(page);
+      await expect(modal).toContainText("Studio archive");
+      await expect(modal).not.toContainText(temp);
+      await expect(modal.locator("dd")).toHaveText(["2","1","31 B"]);
+      await screenshot(page,"native-import");
+      // Approval from a stale dialog must not adopt the new contents.
+      writeFileSync(join(source,"Reports","May.txt"),"Changed");
+      await button(page,"Import and allow access").click();
+      await expect(modal.getByRole("alert")).toBeVisible();
+      await expect(button(page,"Import and allow access")).toHaveCount(0);
+      await expect(open(page,"Budget.csv")).toHaveCount(0);
+      await button(page,"Check again").click();
+      await expect(modal.locator("dd")).toHaveText(["2","1","33 B"]);
+      await button(page,"Import and allow access").click();
+      await expect(modal).toHaveCount(0);
+      await expect(publication).toContainText("Published",{timeout:30_000});
+      await expect(open(page,"Budget.csv")).toBeVisible({timeout:25_000});
+      await expect(open(page,"Reports")).toBeVisible();
+      await screenshot(page,"native-imported");
+      await open(page,"Reports").click();
+      await expect(open(page,"May.txt")).toBeVisible();
+      await add(page,"June.txt","From the browser");
+      await sync(page);
+      await expect.poll(()=>existsSync(join(source,"Reports","June.txt")),{timeout:25_000}).toBe(true);
+      expect(readFileSync(join(source,"Reports","June.txt"),"utf8")).toBe("From the browser");
+      expect(readFileSync(join(source,"Reports","May.txt"),"utf8")).toBe("Changed");
+      expect(existsSync(join(pool,"spaces",id,"files"))).toBe(false);
     } finally { await close(); }
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });
