@@ -13,6 +13,7 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 const CALLBACK: &str = "org.fsync.drive.mac://login/callback";
+const MAC_STATE: &str = "drive-mac-v1.";
 const INVALID: &str = "Enter a Drive address such as https://drive.example.org.";
 const WRONG: &str = "This sign-in doesn’t match this Mac. Start again from Drive for Mac.";
 
@@ -196,7 +197,7 @@ impl Site {
             browser: String,
         }
         let start: Start = request(&self.api, "oidc/start", Some(json!({}))).await?;
-        let url = parse(&start.url)?;
+        let mut url = parse(&start.url)?;
         let value = |k: &str| {
             url.query_pairs()
                 .filter(|(n, _)| n == k)
@@ -214,8 +215,23 @@ impl Site {
                 "The sign-in provider is not configured for this Drive address.",
             ));
         }
+        // Wrap the opaque server state so the callback page can distinguish
+        // desktop requests from an expired web login. The entire value is
+        // checked here on return. Only the original state is sent to Sync.
+        let query: Vec<_> = url
+            .query_pairs()
+            .map(|(k, v)| {
+                let value = if k == "state" {
+                    format!("{MAC_STATE}{v}")
+                } else {
+                    v.into_owned()
+                };
+                (k.into_owned(), value)
+            })
+            .collect();
+        url.query_pairs_mut().clear().extend_pairs(query);
         Ok((
-            start.url,
+            url.into(),
             Attempt {
                 state: start.state,
                 binding: Zeroizing::new(start.browser),
@@ -303,7 +319,7 @@ impl Attempt {
                 return Err(err());
             }
         }
-        if query.get("state").is_none_or(|v| v != &self.state)
+        if query.get("state").and_then(|s| s.strip_prefix(MAC_STATE)) != Some(&self.state)
             || query.get("code").is_none_or(|v| v.is_empty())
             || query.get("iss").is_some_and(|v| v != issuer)
         {
@@ -354,7 +370,8 @@ mod tests {
             state: "s".into(),
             created: Instant::now(),
         };
-        let valid = format!("{CALLBACK}?code=hello%2Bworld&state=s&iss=https%3A%2F%2Ftest");
+        let valid =
+            format!("{CALLBACK}?code=hello%2Bworld&state={MAC_STATE}s&iss=https%3A%2F%2Ftest");
         assert_eq!(
             a.reply(&valid, "https://test").unwrap()["code"],
             "hello+world"
@@ -370,7 +387,11 @@ mod tests {
         }
         assert!(a.reply(&valid, "https://wrong").is_err());
         assert!(
-            a.reply(&valid.replace("state=s", "state=wrong"), "https://test")
+            a.reply(&valid.replace(MAC_STATE, ""), "https://test")
+                .is_err()
+        );
+        assert!(
+            a.reply(&valid.replace("v1.s", "v1.wrong"), "https://test")
                 .is_err()
         );
     }

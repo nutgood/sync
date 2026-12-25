@@ -1,7 +1,7 @@
 <script lang="ts">
   import { numberedGroups, recoveryFile, restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
-  import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, macReturn, redirectToProvider, type ServerConfig } from "./oidc";
   import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Download, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
@@ -34,6 +34,7 @@
   let repeat=$state("");
   let loading=$state(true);
   let returned=$state(false);
+  let macCallback=$state<string>();
   let popup=$state.raw<AbortController>();
   const setup = $derived(!!invite);
   const showSetup=$derived(options?.local || provider?.registration==="invite");
@@ -86,6 +87,7 @@
       }
       options=await configuration();
       if (url) {
+        if (options.oidc && (macCallback=macReturn(url.searchParams,options.oidc.issuer))) return;
         const grant=await finishSignIn(url.searchParams);
         if (grant) await prepare(grant);
         else returned=true;
@@ -245,6 +247,12 @@
 <AuthFrame>
   {#if loading}
     <p class="inline"><Spinner/>Connecting to Drive…</p>
+  {:else if macCallback}
+    <div class="symbol"><MonitorSmartphone/></div>
+    <h1>Continue on your Mac</h1>
+    <p>Only open the app if you started signing in from Drive for Mac on this computer.</p>
+    <a class="button primary wide" href={macCallback} rel="noreferrer">Open Drive for Mac</a>
+    <button type="button" class="text-button" onclick={()=>{macCallback=undefined;}}>Sign in here instead</button>
   {:else if returned}
     <h1>Return to Drive</h1><p>Go back to the original window to continue.</p>
   {:else if !options}

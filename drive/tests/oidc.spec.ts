@@ -300,6 +300,26 @@ test("two tabs share one OIDC grant, with no provider visit on attach or refresh
   } finally {await close();}
 });
 
+test("only an explicit desktop authorization can offer a Mac callback",async({page})=>{
+  const {drive,provider,close}=await start({only:true,open:true});
+  try {
+    const base=drive.origin+"/drive/oidc/callback?";
+    const link=page.getByRole("link",{name:"Open Drive for Mac"});
+    for (const query of ["state=web&code=test","state=drive-mac-v1.&code=test",
+                         "state=drive-mac-v1.test&code=a&code=b","state=drive-mac-v1.test&code=a&iss=wrong"]) {
+      await page.goto(base+query);
+      await expect(page.getByRole("alert")).toContainText("expired");
+      await expect(link).toHaveCount(0);
+    }
+    await page.goto(base+"state=drive-mac-v1.test&code=first%2Bsecond&target=untrusted");
+    await expect(link).toHaveAttribute("href","org.fsync.drive.mac://login/callback?state=drive-mac-v1.test&code=first%2Bsecond");
+    expect(new URL(page.url()).search).toBe("");
+    await button(page,"Sign in here instead").click();
+    await expect(authButton(page)).toBeVisible();
+    expect(provider.exchanges).toBe(0);
+  } finally { await close(); }
+});
+
 test("public OIDC clients can require provider login, cancel and recover from state loss",async({page,request,browser})=>{
   const operator=randomBytes(32).toString("hex");
   const {drive,provider,close}=await start({only:true,public:true,open:true,operator});

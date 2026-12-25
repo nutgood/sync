@@ -9,6 +9,7 @@ export interface ServerConfig extends LoginOptions {salt:string}
 type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean};
 type Result = {grant:OidcGrant} | {error:string};
 const storageKey="drive.oidc.pending";
+const macState="drive-mac-v1.";
 
 async function request<T>(path:string,data?:unknown) {
   const res=await fetch(identityURL+path,{
@@ -23,6 +24,25 @@ async function request<T>(path:string,data?:unknown) {
 }
 
 export function configuration() { return request<ServerConfig>("config"); }
+
+// Drive for Mac starts the same authorization flow, but keeps the per-request
+// browser binding in the native process. Only an explicitly marked state
+// offers a return to the Mac app. Neither the binding nor a
+// Drive grant is sent to an application URL handler.
+export function macReturn(params:URLSearchParams, issuer:string) {
+  if (sessionStorage.getItem(storageKey)!==null || params.has("error") ||
+      params.getAll("state").length!==1 || params.getAll("code").length!==1 ||
+      params.getAll("iss").length>1 || (params.has("iss") && params.get("iss")!==issuer)) return;
+  const state=params.get("state");
+  const code=params.get("code");
+  if (!state?.startsWith(macState) || state.length===macState.length || !code ||
+      state.length>1024+macState.length || code.length>8192) return;
+  const url=new URL("org.fsync.drive.mac://login/callback");
+  url.searchParams.set("state",state);
+  url.searchParams.set("code",code);
+  if (params.has("iss")) url.searchParams.set("iss",issuer);
+  return url.href;
+}
 
 export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false) {
   const {url,state,browser}=await request<Pending & {url:string}>("oidc/start",{invite:invite||undefined});

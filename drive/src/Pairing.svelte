@@ -18,7 +18,7 @@
 <section class="vertical pairing" aria-label="Pairing request">
   <div class="inline"><MonitorSmartphone size={17}/><b><bdi>{req.deviceLabel || req.clientId}</bdi></b></div>
   {#if drive}
-    <p>Pairing this browser gives it your primary key, including access to your files and device settings.</p>
+    <p>Pairing this device gives it your primary key, including access to your files and device settings.</p>
   {:else}
     <dl>
       <dt>Client ID</dt><dd><bdi>{req.clientId}</bdi></dd>

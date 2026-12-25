@@ -1,0 +1,168 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { readFile, writeFile, rename } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { action, add, button, bytes, dialog, field, open, sync } from "./actions";
+import { Instance, expect, finishSetup, password, register, test } from "./fixtures";
+import { Provider } from "./oidc-provider";
+import { recoveryFile } from "../src/recovery";
+
+// Native and browser clients share the server and no storage or credentials.
+// Keep authorization codes, pairing values and secrets out of test reports.
+test.skip(!process.env.DRIVE_DESKTOP_BIN, "Set DRIVE_DESKTOP_BIN to test the bundled Mac helper.");
+const assets = resolve(process.env.DRIVE_DESKTOP_WEB || "dist");
+type Status = {
+  phase: string; state: string; name: string; paused: boolean; online: boolean;
+  detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
+};
+type Item = { id: string; path: string; local: boolean; starred: boolean; top: string };
+type Reply = { url?: string; versions?: { id: string }[]; bytes?: number };
+const all = { all: true, exceptions: [] };
+
+class Desktop {
+  private readonly proc;
+  private id = 0;
+  private pending = new Map<number, { ok: (value: Reply) => void; fail: (error: Error) => void }>();
+  status?: Status;
+  items: Item[] = [];
+  constructor(data: string) {
+    this.proc = spawn(resolve(process.env.DRIVE_DESKTOP_BIN!), [join(data, "mac")], {
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    createInterface({ input: this.proc.stdout }).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.event === "status") this.status = msg;
+      if (msg.event === "library") this.items = [...(msg.first ? [] : this.items), ...msg.items];
+      const waiter = this.pending.get(msg.id);
+      if (!waiter) return;
+      this.pending.delete(msg.id);
+      if (msg.error) waiter.fail(new Error(msg.error));
+      else waiter.ok(msg.result);
+    });
+    this.proc.on("close", () => {
+      for (const waiter of this.pending.values()) waiter.fail(new Error("Desktop stopped"));
+      this.pending.clear();
+    });
+  }
+  send(action: string, fields: Record<string, unknown> = {}) {
+    const id = ++this.id;
+    return new Promise<Reply>((ok, fail) => {
+      this.pending.set(id, { ok, fail });
+      this.proc.stdin.write(JSON.stringify({ id, action, ...fields }) + "\n");
+    });
+  }
+  unlock(key: string) { return this.send("unlock", { key, label: "Drive for Mac · Studio" }); }
+  async stop() {
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) return;
+    const exit = once(this.proc, "exit");
+    this.proc.stdin.end();
+    const timer = setTimeout(() => this.proc.kill("SIGKILL"), 8000);
+    try { await exit; } finally { clearTimeout(timer); }
+  }
+}
+
+test("pair a Mac, mirror both ways, pause, reopen and export a version", async ({ page }) => {
+  const host = new Instance();
+  const folder = join(host.data, "Drive");
+  const key = randomBytes(32).toString("hex");
+  let app = new Desktop(host.data);
+  try {
+    await host.start(true, assets);
+    await register(page, host.setup);
+    await add(page, "Welcome.txt", "Sent by the browser");
+    await sync(page);
+    await app.unlock(key);
+    await app.send("inspect", { drive: host.origin });
+    await app.send("password", { username: "robin", password });
+    expect(app.status?.phase).toBe("device");
+    await app.send("pair");
+    expect(app.status?.phase).toBe("pairing");
+    await button(page, "Devices").click();
+    const received = dialog(page).locator(".pair-values strong");
+    await expect(received).toHaveCount(2);
+    const approval = app.status?.approval;
+    expect(!!approval && approval.code === await received.nth(0).innerText() &&
+      approval.fingerprint === await received.nth(1).innerText()).toBe(true);
+    await field(page, "Both values match my other device").check();
+    await button(page, "Approve device").click();
+    await expect.poll(() => app.status?.detail || app.status?.phase).toBe("folder");
+    await button(page, "Close").click();
+    await app.send("configure", { path: folder, selection: all });
+    await expect.poll(() => readFile(join(folder, "Welcome.txt"), "utf8").catch(() => app.status?.detail)).toBe("Sent by the browser");
+    const body = randomBytes(9 * 1024 * 1024 + 73);
+    await writeFile(join(folder, "Studio.bin"), body);
+    await app.send("changed");
+    await expect(open(page, "Studio.bin")).toBeVisible({ timeout: 30_000 });
+    const receivedFile = await bytes(page, () => action(page, "Studio.bin", "Download"));
+    expect(receivedFile.data.equals(body)).toBe(true);
+    await expect.poll(() => app.items.find(i => i.path === "Studio.bin")?.local).toBe(true);
+    const node = app.items.find(i => i.path === "Studio.bin")!.id;
+    expect(typeof node).toBe("string");
+    await app.send("star", { node, on: true });
+    await expect.poll(() => app.items.some(i => i.id === node && i.starred)).toBe(true);
+    await app.send("pause", { on: true });
+    await rename(join(folder, "Studio.bin"), join(folder, "Mix.bin"));
+    await app.stop();
+    app = new Desktop(host.data);
+    await app.unlock(key);
+    expect(app.status?.phase).toBe("ready");
+    expect(app.status?.paused).toBe(true);
+    await app.send("pause", { on: false });
+    await expect(open(page, "Mix.bin")).toBeVisible({ timeout: 30_000 });
+    await expect(open(page, "Studio.bin")).toHaveCount(0);
+    const version = (await app.send("history", { node })).versions?.[0]?.id;
+    expect(typeof version).toBe("string");
+    const destination = join(host.data, "export.bin");
+    await app.send("download", { node, destination, version });
+    expect((await readFile(destination)).equals(body)).toBe(true);
+    await expect.poll(() => app.status?.detail || app.status?.state).toBe("synced");
+    await app.send("disconnect");
+    expect((await readFile(join(folder, "Mix.bin"))).equals(body)).toBe(true);
+  } finally {
+    await app.stop();
+    await host.cleanup();
+  }
+});
+
+test("return from system browser SSO and enroll with a downloaded recovery file", async ({ browser, page }) => {
+  const provider = new Provider();
+  const host = new Instance();
+  const app = new Desktop(host.data);
+  const system = await browser.newPage();
+  try {
+    await provider.start();
+    provider.configure(host);
+    host.environment.FSYNC_LOCAL_LOGIN = "false";
+    await host.start(true, assets);
+    await page.goto(host.setup);
+    await button(page, "Continue with Northwind").click();
+    const key = await finishSetup(page);
+    await add(page, "Shared.txt", "Created after SSO");
+    await sync(page);
+    await app.unlock(randomBytes(32).toString("hex"));
+    await app.send("inspect", { drive: host.origin });
+    const { url } = await app.send("beginOidc");
+    await system.goto(url!);
+    const link = system.getByRole("link", { name: "Open Drive for Mac" });
+    await expect(link).toBeVisible();
+    const callback = await link.getAttribute("href");
+    expect(callback?.startsWith("org.fsync.drive.mac://login/callback?")).toBe(true);
+    await app.send("finishOidc", { callback });
+    expect(app.status?.name).toBe(provider.email);
+    expect(app.status?.phase).toBe("device");
+    await expect(app.send("finishOidc", { callback })).rejects.toThrow();
+    expect(provider.exchanges).toBe(2);
+    await app.send("recover", { key: recoveryFile(key) });
+    expect(app.status?.phase).toBe("folder");
+    const path = join(host.data, "Drive");
+    await app.send("configure", { path, selection: all });
+    await expect.poll(() => readFile(join(path, "Shared.txt"), "utf8").catch(() => app.status?.detail)).toBe("Created after SSO");
+  } finally {
+    await system.close();
+    await app.stop();
+    await host.cleanup();
+    await provider.close();
+  }
+});
