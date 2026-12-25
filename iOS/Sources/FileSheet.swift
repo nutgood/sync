@@ -2,12 +2,14 @@ import SwiftUI
 import QuickLook
 
 enum FilePanel: Identifiable {
-    case folder, document
+    case folder, document, space, copy(Item)
     case preview(Item), edit(Item), details(Item), rename(Item, UInt64)
     var id: String {
         switch self {
         case .folder: "folder"
         case .document: "document"
+        case .space: "space"
+        case .copy(let item): "copy-" + item.id
         case .preview(let item): "preview-" + item.id
         case .edit(let item): "edit-" + item.id
         case .details(let item): "details-" + item.id
@@ -38,6 +40,8 @@ struct FileSheet: View {
                 case .details(let item): ItemDetails(item: item)
                 case .preview(let item): Preview(item: item)
                 case .edit(let item): DocumentEditor(item: item, edited: $edited, saving: $saving)
+                case .space: SpaceForm(saving: $saving)
+                case .copy(let item): SpaceForm(source: item, saving: $saving)
                 }
             }
             .toolbar {
@@ -106,6 +110,9 @@ struct ItemDetails: View {
                 if item.knownSize { LabeledContent("Size", value: fileSize(item.size)) }
                 LabeledContent("Access", value: item.writable ? "Can edit" : "Read only")
                 if let mode = drive.privacy(of: item.id) { PrivacyBox(mode: mode) }
+            }
+            if item.ownedSpace {
+                NavigationLink("Storage and publication") { StorageView(node: item.id) }
             }
             if item.file && !item.document {
                 NavigationLink("Version history") { Versions(item: item) }

@@ -156,6 +156,10 @@ struct FileList: View {
                             .disabled(drive.transferring)
                         Button("New folder", systemImage: "folder.badge.plus") { panel = .folder }
                         Button("New document", systemImage: "doc.badge.plus") { panel = .document }
+                        if root, drive.status?.storage?.choices.isEmpty == false {
+                            Divider()
+                            Button("New space", systemImage: "square.stack.3d.up.badge.plus") { panel = .space }
+                        }
                     } label: {
                         Label("Add to \(title)", systemImage: "plus")
                     }
@@ -215,7 +219,7 @@ struct FileList: View {
                 if item.folder {
                     drive.searches[area] = ""
                     drive.trails[area, default: []].append(item.id)
-                } else if item.document && item.writable { panel = .edit(item) }
+                } else if item.document && item.canEditText { panel = .edit(item) }
                 else { panel = .preview(item) }
             } label: {
                 FileLabel(item: item, showPath: !query.isEmpty || (root && area == .starred))
@@ -237,6 +241,9 @@ struct FileList: View {
                 Button("Edit text", systemImage: "square.and.pencil") { panel = .edit(item) }
             }
             Button("Preview and share", systemImage: "eye") { panel = .preview(item) }
+            if item.version != nil && !item.conflict {
+                Button("Copy to space", systemImage: "doc.on.doc") { panel = .copy(item) }
+            }
         }
         if item.available { star(item) }
         if item.topLevel && item.share == nil && item.available {

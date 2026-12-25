@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(DriveStore.self) private var drive
     @State private var disconnect = false
+    @State private var unlocking = false
     var body: some View {
         List {
             if let status = drive.status {
@@ -29,6 +30,10 @@ struct SettingsView: View {
                 if let mode = status.storage?.confidentiality {
                     Section("My Drive") {
                         PrivacyBox(mode: mode)
+                        NavigationLink("Storage and publication") { StorageView(node: Item.root) }
+                        if status.storage?.canUnlock == true {
+                            Button("Unlock encrypted spaces", systemImage: "lock.open") { unlocking = true }
+                        }
                         if let url = status.drive.flatMap(URL.init(string:)) {
                             Link(destination: url) { Label("Open Drive on the web", systemImage: "safari") }
                         }
@@ -44,6 +49,7 @@ struct SettingsView: View {
         }
         .navigationTitle("Settings")
         .confirmDisconnect($disconnect)
+        .sheet(isPresented: $unlocking) { UnlockSpaces().driveErrors() }
     }
 }
 
