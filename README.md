@@ -2,7 +2,7 @@
 
 **Sync** is a portable Rust client and self-hosted server for [Draft 0.3](PROTOCOL.md). It supports files and versions, collaborative documents, typed metadata, indexes, application event streams, blobs and end-to-end encrypted SQLite data.
 
-**Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. The host stores the encrypted changes. The clients reconcile them.
+**Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. End-to-end encryption is the default. The [space storage guide](docs/space-storage.md) covers the optional server-readable profile and its compatibility checks.
 
 **[Drive for Mac](macOS/README.md)** is a native SwiftUI client for the same account. Browse files online, sync selected folders with Finder, work offline and review transfers from the menu bar. Requires macOS 27 or later.
 

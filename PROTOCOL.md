@@ -4,7 +4,9 @@ Draft 0.3 · Dec 16, 2026 · Antoine Lecompte
 
 ## 1. Introduction
 
-Sync is an end-to-end encrypted protocol for storing, versioning, sharing and synchronizing objects of any size, their metadata, and collaborative documents. The server is an untrusted, ordered log plus a ciphertext blob store; every semantic decision (merging, indexing, access) is made by clients holding keys.
+Sync stores, versions, shares and synchronizes objects, metadata and collaborative documents. The default profile is end-to-end encrypted. Its server is an untrusted, ordered log plus a ciphertext blob store. Clients holding keys merge and index the data.
+
+This draft describes the encrypted profile unless specified otherwise. The [space confidentiality extension](docs/space-storage.md) defines an opt-in server-readable profile with the same signed log and replica rules. Its visibility and enrollment rules differ. An operator cannot convert an existing space by changing a setting.
 
 ### 1.1 Goals
 
@@ -445,7 +447,7 @@ KeyringEntry {
 
 | Kind | Body |
 | --- | --- |
-| `genesis` | Namespace, owner account, minimum suite, mount public key, parent space if mounted |
+| `genesis` | Namespace, owner account, minimum suite, mount public key, parent space if mounted, optional `confidentiality` for the plaintext extension |
 | `invite` | Invite ID, invited email address, role, with or without history, expiry, optional verification key (7.4) |
 | `member` | Add, remove or change the role of a person, machine account or link; first readable epoch; direct or inherited; expiry for machine accounts; per-writer byte limit; key wraps for a member added with history |
 | `epoch` | Epoch number; `SEK_e` wrapped to each member's AKem; history wrap or bridge (4.4); STK, DK and mount private key under `K_meta`; `SEK_e` wrapped to the parent's mount key if mounted |

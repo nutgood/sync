@@ -1,0 +1,143 @@
+# Space storage and confidentiality
+
+End-to-end encryption is the default on new installations and on upgrade.
+A **plaintext** space lets the operator, anyone with access to the underlying
+storage and anyone with a readable backup see file names, bytes, metadata,
+history and application records. It still requires authentication, grants,
+HTTPS and signed writes. A plaintext space does not make a bucket public.
+
+Use a different space for data with a different confidentiality requirement.
+Changing an operator default never reinterprets existing data. A mounted
+subtree always inherits its signed parent profile. A file moved between
+profiles must be read and explicitly copied into the target by an authorized
+client. Resolve conflicts, verify the destination and retain the source until
+the owner accepts the result.
+
+## Operator defaults
+
+| Variable | On upgrade | Meaning |
+| --- | --- | --- |
+| `FSYNC_ALLOW_E2EE` | `true` | Permit creation of encrypted roots |
+| `FSYNC_ALLOW_PLAINTEXT` | `false` | Permit creation of readable roots |
+| `FSYNC_HOME_CONFIDENTIALITY` | `e2ee` | Suggest `e2ee` or `plaintext` for a new home |
+| `FSYNC_PLAINTEXT_LOGIN` | `false` | Permit OIDC enrollment for readable spaces without primary key approval |
+
+The server rejects a forbidden default or plaintext enrollment without the
+plaintext creation policy. Both Drive and the standalone API read these
+settings. Existing spaces retain their memberships. Removing a creation
+permission does not remove data or current access. The discovery document
+advertises the policy in `spaces`. An absent policy means encrypted defaults.
+The discovery document is advisory. Clients must select a profile explicitly
+and enforce the authenticated profile on lookup.
+
+For example, on a **disposable** installation with private object storage
+configured according to [the S3 guide](object-storage.md), enable both
+profiles and choose a readable home.
+
+```sh
+export FSYNC_ALLOW_PLAINTEXT=true
+export FSYNC_PLAINTEXT_LOGIN=true
+export FSYNC_HOME_CONFIDENTIALITY=plaintext
+```
+
+A managed pool stores immutable containers, including manifests and revisions.
+An S3 reader can reconstruct plaintext files from them. A file is generally
+spread across multiple objects. A managed prefix is exclusively owned by Sync.
+
+## Application API
+
+Call `sync.space_policy()?` before presenting the choice. A host that implements
+the plaintext sign-in option calls `sync.sign_in_plaintext().await?` with its
+OIDC token source configured. A fully enrolled client can also opt into the
+same readable spaces with `sync.request_plaintext_access().await?`.
+
+```rust
+use fsync_client::{Confidentiality, Error, Space, Sync};
+
+async fn readable_home(sync: &Sync) -> Result<Space, Error> {
+    sync.sign_in_plaintext().await?;
+    let home = sync.space_with_confidentiality("My Drive", Confidentiality::Plaintext).await?;
+    assert_eq!(home.confidentiality()?, Confidentiality::Plaintext);
+    Ok(home)
+}
+```
+
+Use `create_space_with_confidentiality` for a distinct root. Existing
+`space(name)` calls retain the application's default from `SyncPolicy`, which
+defaults to E2EE. A name collision with a different profile returns an error.
+Use verified IDs when showing known spaces. A missing `SpaceInfo.confidentiality`
+means the client has yet to verify the keyring.
+
+On the first device the pending recovery ceremony stays local. A user can
+save and confirm it to enable an encrypted vault. A new OIDC device receives
+no primary account key. To open an existing vault, use conventional device
+approval or recovery with the user's master key. Losing the last primary
+device before saving its recovery key can prevent future access to that
+primary identity. Plaintext sign-in alone cannot restore it.
+
+## Wire extension to Draft 0.3
+
+* A five-field genesis is E2EE. For a readable space the signed genesis
+  gains exactly one field, the text key `confidentiality` with text value
+  `plaintext`, in canonical FS-CBOR order. The full signed entry determines
+  the space ID. An explicit `e2ee`, null, unknown value or duplicate field
+  is invalid. Existing encrypted genesis and snapshot bytes remain unchanged.
+  The reserved final slot of the keyring state snapshot is null for E2EE
+  and text `plaintext` for the extension.
+* Verify the chain, keyring, batch, signatures, sequence and commitments in
+  both profiles. Select the decoder using the verified genesis alone. The
+  clear op uses the same envelope with a zero 24-byte nonce. Its `ct` holds
+  the 16 ASCII bytes `fsync-plain-op-1` and the canonical padded payload.
+  Reject any other nonce, prefix, type or padding. Encrypted spaces continue
+  to use the original AEAD. Never retry a failed verification as plaintext.
+* A readable object's committed bytes are version byte 2, a one-byte kind,
+  a little-endian 32-bit payload length, a 16-byte originating space ID, the
+  payload and zero padding to the usual container size. Kinds 1 through 6
+  denote file data, root manifest, continuation, tree page, document snapshot
+  and checkpoint. The existing chunk ID covers the entire container.
+  Reserved chunk key and nonce slots are zero. Verify the origin, kind,
+  length, padding and commitment before using the bytes. An authorized copy
+  within the profile may reference the original immutable manifest.
+* The payload of a readable manifest or continuation is a little-endian
+  32-bit CBOR length, the canonical manifest bytes and the 32-byte digest
+  of each referenced data segment in order. Each digest covers the full
+  physical segment, including any framing and padding. A data list has at
+  most 1,800 references before continuation. Check the manifest commitment
+  before verifying a range. Require all expected digests and no trailing bytes.
+* `POST /v1/me/plaintext` has an empty body, requires an authenticated person
+  session and an idempotency key, and grants only the calling device.
+  The returned account, device, key and issuer IDs are checked against
+  the verified account chain. The service signer is identified by
+  `org.fsync.plaintext.enrollment.v1` and its dedicated key is non-primary,
+  non-recoverable and labelled with that role. A primary key or recovery
+  credential is never sent to the signer. The server retains only its
+  signing credential and the dedicated plaintext account key in the paired
+  metadata backup. The signer cannot open a session. Removing or disabling
+  it stops new grants. Removing a device invalidates its access, without
+  erasing copies of readable data it already downloaded.
+* Membership creation, invite completion and rotation must reject a
+  plaintext enrollment key for an E2EE space before wrapping any keys.
+  Both clients and servers enforce this rule. A device's existing approval
+  and recovery flows for encrypted spaces are unchanged.
+
+[Operation fixture](../testvectors/encoding.json) includes
+`plaintext_operation`. [Storage fixtures](../testvectors/plaintext-storage.json)
+cover exact containers and segment boundaries.
+
+## Reproducing checks
+
+Run from a full checkout with the Rust toolchain. The matrix additionally
+uses Docker, Python and boto3 for disposable PostgreSQL and RustFS instances.
+
+```sh
+cargo test --locked -p fsync-e2e --test e2e
+FSYNC_TEST_PROFILE=plaintext cargo test --locked -p fsync-e2e --test e2e
+python3 scripts/test-storage.py
+scripts/test-storage-compat.sh
+```
+
+The compatibility check builds the actual client at `9edf80f`, exchanges
+edits with an updated client against a temporary local server and verifies
+that the old client refuses to read or write an unsupported space even
+when it holds the same membership key. It requires that commit in local
+history. Test credentials and storage are temporary.
