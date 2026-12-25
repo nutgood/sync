@@ -86,7 +86,7 @@ impl NodeInfo {
 /// A read-only snapshot of the verified tree and local pending writes in a space.
 /// A single folder lookup only fetches the paths and records it needs.
 #[derive(Clone)]
-pub struct Directory(Rc<ProvTree>);
+pub struct Directory(Rc<ProvTree>, SpaceId);
 
 impl Directory {
     /// Look up a node, including a trashed one.
@@ -148,7 +148,38 @@ impl Space {
     pub async fn directory(&self) -> Result<Directory, Error> {
         Ok(Directory(
             tree::prov(&self.inner, self.cell()?.as_ref()).await?,
+            self.id(),
         ))
+    }
+
+    /// Move a selection to Trash only if the local tree, including pending
+    /// edits and descendants of the selection, still matches the listing.
+    /// Returns false without queuing anything if the caller needs to rescan.
+    /// This is a local precondition. Other devices can still edit offline.
+    pub async fn trash_if_current(
+        &self,
+        listing: &Directory,
+        nodes: &[NodeId],
+    ) -> Result<bool, Error> {
+        if listing.1 != self.id() || nodes.is_empty() {
+            return Err(Error::InvalidArgument(
+                "expected a nonempty selection in this space".into(),
+            ));
+        }
+        let expected = listing.0.state.state_hash().await.map_err(terr)?;
+        self.staged(
+            format!("move {} items to Trash", nodes.len()),
+            async |_, _, st| {
+                if st.state.state_hash().await.map_err(terr)? != expected {
+                    return Ok(false);
+                }
+                for &node in nodes {
+                    crate::versions::delete(st, node).await?;
+                }
+                Ok(true)
+            },
+        )
+        .await
     }
 }
 
@@ -380,12 +411,39 @@ impl Node {
     /// Move and/or rename by ID in this space. Reject a local collision or
     /// cycle before queueing. Concurrent moves still follow spec 7.1.
     pub async fn relocate(&self, parent: NodeId, name: &str) -> Result<(), Error> {
+        self.relocate_checked(parent, name, None).await.map(|_| ())
+    }
+
+    /// As in [`Self::relocate`], but decline a stale move if the source or
+    /// destination changed since the caller inspected the local directory.
+    pub async fn relocate_if_current(
+        &self,
+        parent: NodeId,
+        name: &str,
+        listing: &Directory,
+    ) -> Result<bool, Error> {
+        self.relocate_checked(parent, name, Some(listing)).await
+    }
+
+    async fn relocate_checked(
+        &self,
+        parent: NodeId,
+        name: &str,
+        listing: Option<&Directory>,
+    ) -> Result<bool, Error> {
         let node = self.id;
         if node == ROOT {
             return Err(Error::InvalidArgument("cannot move the root".into()));
         }
         self.space
             .staged(format!("move to {name}"), async |_, _, st| {
+                if let Some(dir) = listing
+                    && (dir.1 != self.space.id()
+                        || dir.0.state.state_hash().await.map_err(terr)?
+                            != st.state.state_hash().await.map_err(terr)?)
+                {
+                    return Ok(false);
+                }
                 check_target(st, parent, name, Some(node)).await?;
                 let r = st.record(node).await?.ok_or(Error::NotFound)?;
                 if !r.listed(node) {
@@ -415,7 +473,8 @@ impl Node {
                         name: (r.name.as_deref() != Some(name)).then(|| name.to_owned()),
                     }
                 };
-                st.tree(op).await
+                st.tree(op).await?;
+                Ok(true)
             })
             .await
     }

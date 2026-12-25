@@ -481,3 +481,86 @@ fn native_download_selection_publishes_each_revision_atomically() {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), files.len());
     });
 }
+
+#[test]
+fn checked_folder_changes_refuse_a_stale_listing() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let d = env
+            .account(
+                &alice,
+                "Mac",
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let space = d.sync.space("Files").await.unwrap();
+        let folder = space.mkdir("/Pictures").await.unwrap();
+        let first = space.directory().await.unwrap();
+        folder
+            .create_file("Trip", PutSource::Bytes(vec![1, 2, 3]), Default::default())
+            .await
+            .unwrap();
+        let old = space.directory().await.unwrap();
+        assert!(
+            !space
+                .trash_if_current(&first, &[folder.id()])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !folder
+                .relocate_if_current(fsync_tree::ROOT, "Photos", &first)
+                .await
+                .unwrap()
+        );
+        assert!(space.node("/Pictures/Trip").await.unwrap().is_some());
+        assert!(
+            folder
+                .relocate_if_current(fsync_tree::ROOT, "Photos", &old)
+                .await
+                .unwrap()
+        );
+        d.flush().await;
+        assert!(!space.trash_if_current(&old, &[folder.id()]).await.unwrap());
+        let current = space.directory().await.unwrap();
+        let other = d.sync.space("Other").await.unwrap();
+        assert!(
+            other
+                .trash_if_current(&current, &[folder.id()])
+                .await
+                .is_err()
+        );
+        // A later invalid target rolls back the full selection.
+        assert!(
+            space
+                .trash_if_current(&current, &[folder.id(), fsync_tree::ROOT])
+                .await
+                .is_err()
+        );
+        assert!(space.node("/Photos/Trip").await.unwrap().is_some());
+        assert!(
+            space
+                .trash_if_current(&current, &[folder.id()])
+                .await
+                .unwrap()
+        );
+        d.flush().await;
+        assert!(space.node("/Photos/Trip").await.unwrap().is_none());
+        folder.undelete().await.unwrap();
+        assert_eq!(
+            space
+                .node("/Photos/Trip")
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            vec![1, 2, 3]
+        );
+    });
+}
