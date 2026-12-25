@@ -2478,3 +2478,61 @@ fn grouped_jobs_recover_from_quota_and_missing_edges_or_cancel_together() {
         assert!(block_on(node.versions()).unwrap()[0].seq.is_some());
     }
 }
+
+#[test]
+fn managed_modes_share_a_replica_and_plaintext_is_an_explicit_choice() {
+    use crate::Confidentiality::{E2ee, Plaintext};
+    let (srv, a, encrypted) = setup("modes@example.org");
+    let clear = block_on(a.space_with_confidentiality("Media", Plaintext)).unwrap();
+    assert_eq!(clear.confidentiality().unwrap(), Plaintext);
+    assert_eq!(encrypted.confidentiality().unwrap(), E2ee);
+    assert!(block_on(a.space("Media")).is_err());
+    assert!(block_on(a.space_with_confidentiality("files", Plaintext)).is_err());
+    const NAME: &str = "reports-for-2026.txt";
+    const MARK: &[u8] = b"readable data in an operator-managed space";
+    let bytes = MARK.repeat(100000);
+    let contains = |b: &[u8], needle: &[u8]| b.windows(needle.len()).any(|s| s == needle);
+    let path = format!("/{NAME}");
+    let secret = put(&encrypted, &path, bytes.clone());
+    block_on(a.flush()).unwrap();
+    assert!(
+        srv.state
+            .borrow()
+            .chunks
+            .values()
+            .all(|v| !contains(v, MARK))
+    );
+    let named = |s: &Space| {
+        (0..srv.log_len(&s.id())).any(|i| contains(&srv.log_bytes(&s.id(), i), NAME.as_bytes()))
+    };
+    assert!(!named(&encrypted));
+    let shared = put(&clear, &path, bytes.clone());
+    put(&clear, "/same.txt", bytes.clone());
+    put(&clear, "/empty.txt", Vec::new());
+    assert!(block_on(shared.read_all()).unwrap() == bytes);
+    block_on(a.flush()).unwrap();
+    assert!(named(&clear));
+    assert!(
+        srv.state
+            .borrow()
+            .chunks
+            .values()
+            .any(|v| contains(v, MARK))
+    );
+    let b = crate::testing::flows::second_device(&srv, &a, "modes@example.org");
+    assert!(block_on(b.space("Media")).is_err());
+    for (name, mode, id) in [
+        ("files", E2ee, secret.id()),
+        ("Media", Plaintext, shared.id()),
+    ] {
+        let chosen = block_on(b.space_with_confidentiality(name, mode)).unwrap();
+        assert_eq!(chosen.verified_info().unwrap().confidentiality, Some(mode));
+        let n = block_on(chosen.node(&path)).unwrap().unwrap();
+        assert_eq!(n.id(), id);
+        for (x, y) in [(0, 1), (65532, 65546), (1289001, 1289030), (65000, 2600000)] {
+            let mut range = n.read(Some((x, y)));
+            assert!(block_on(range.read_to_end()).unwrap() == bytes[x as usize..y as usize]);
+        }
+        assert!(block_on(n.read_all()).unwrap() == bytes);
+    }
+}

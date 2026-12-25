@@ -335,8 +335,14 @@ impl<'a> ChunkSink<'a> {
     ) -> Result<Self, Error> {
         let fk = FileKey::generate()?;
         let chunking = cell.obj_chunking.borrow_mut().get(dk);
+        let w = match cell.confidentiality()? {
+            crate::Confidentiality::E2ee => ObjectWriter::new(chunking, fk.clone()),
+            crate::Confidentiality::Plaintext => {
+                ObjectWriter::plaintext(chunking, fsync_chunk::plaintext::Plaintext(cell.id))
+            }
+        };
         Ok(Self {
-            w: ObjectWriter::new(chunking, fk.clone()),
+            w,
             fk,
             pending: PendingWrites::new(inner, stream),
         })

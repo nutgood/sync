@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use fsync_chunk::consts::{FRAME_LEN_PREFIX, SEGMENT};
+use fsync_chunk::plaintext::Plaintext;
 use fsync_chunk::{
     ChunkRef, Content, Manifest, ReadSpan, SubManifest, edge_list, edges_hash, open_data_chunk,
     open_data_segments, plan_range,
@@ -128,6 +129,7 @@ async fn containers(
 
 /// An opened object: its root manifest and every data chunk ref in order.
 pub(crate) struct Opened {
+    plaintext: Option<Plaintext>,
     pub manifest_id: ManifestId,
     pub manifest: Manifest,
     pub refs: Vec<ChunkRef>,
@@ -157,8 +159,22 @@ async fn open_with(
     let container = got
         .remove(&root_id)
         .ok_or_else(|| Error::Protocol("root manifest missing".into()))?;
-    let manifest = Manifest::open_root(&m.fk, &m.manifest_id, &container)
-        .map_err(|e| Error::Protocol(format!("root manifest: {e}")))?;
+    let mode = inner
+        .space_cell(s)
+        .ok_or(Error::NotFound)?
+        .confidentiality()?;
+    let plaintext = match mode {
+        crate::Confidentiality::E2ee => None,
+        crate::Confidentiality::Plaintext => Some(
+            Plaintext::for_manifest(m.manifest_id, &container)
+                .map_err(|e| Error::Protocol(format!("plaintext manifest: {e}")))?,
+        ),
+    };
+    let manifest = match plaintext {
+        Some(scope) => scope.read_manifest(m.manifest_id, &container),
+        None => Manifest::open_root(&m.fk, &m.manifest_id, &container),
+    }
+    .map_err(|e| Error::Protocol(format!("root manifest: {e}")))?;
     if let Some(sink) = pin {
         if m.size != manifest.size {
             return Err(Error::FaultyWriter("file and manifest sizes differ".into()));
@@ -190,8 +206,11 @@ async fn open_with(
                     let c = got
                         .get(id)
                         .ok_or_else(|| Error::Protocol("sub-manifest missing".into()))?;
-                    let sm = SubManifest::open(sr, c)
-                        .map_err(|e| Error::Protocol(format!("sub-manifest: {e}")))?;
+                    let sm = match plaintext {
+                        Some(scope) => scope.read_sub(sr, c),
+                        None => SubManifest::open(sr, c),
+                    }
+                    .map_err(|e| Error::Protocol(format!("sub-manifest: {e}")))?;
                     if fetched.contains(id) {
                         crate::objects::cache::put_verified_read(inner, &id.0, c).await?;
                     }
@@ -219,6 +238,7 @@ async fn open_with(
         inner.edges_checked.borrow_mut().insert(key);
     }
     Ok(Opened {
+        plaintext,
         manifest_id: m.manifest_id,
         manifest,
         refs,
@@ -365,6 +385,7 @@ impl crate::ReadStream {
             .cache_limit_bytes
             .min(16 << 20);
         if let Some(reader) = self.state.reader.as_mut()
+            && reader.source.opened.plaintext.is_none()
             && reader.stream_bytes > local_limit
         {
             reader.verifier = Some(Rc::new(verifier));
@@ -431,6 +452,7 @@ impl Reader {
         #[cfg(target_arch = "wasm32")]
         let capacity = capacity.min(3);
         if self.verifier.is_none()
+            && self.source.opened.plaintext.is_none()
             && let Some(workers) = &inner.host.workers
         {
             self.verifier = workers.verifier(self.stream_bytes);
@@ -603,8 +625,20 @@ impl Source {
     /// Whole chunks when the read needs more than half of the chunk, else its
     /// first through last segments (C-10.4, C-20.3 E-10).
     fn whole(&self, sp: &ReadSpan) -> bool {
+        // Plaintext ranges need the full hash-bound chunk. Never trust a
+        // segment returned by storage without its enclosing signed reference.
+        if self.opened.plaintext.is_some() {
+            return true;
+        }
         let len = u64::from(self.opened.refs[sp.chunk].len);
         u64::from(sp.take) * 2 > len
+    }
+
+    fn read_chunk(&self, r: &ChunkRef, bytes: &[u8]) -> Result<Vec<u8>, fsync_chunk::ChunkError> {
+        match self.opened.plaintext {
+            Some(scope) => scope.read_data(r, bytes).map(<[u8]>::to_vec),
+            None => open_data_chunk(r, bytes),
+        }
     }
 
     async fn prepare(
@@ -747,7 +781,8 @@ impl Source {
             let x = (data_start + u64::from(sp.skip)) as usize;
             let y = x + sp.take as usize;
             if let Some(b) = have.get(&sp.id) {
-                let plain = open_data_chunk(r, b)
+                let plain = self
+                    .read_chunk(r, b)
                     .map_err(|e| Error::Protocol(format!("data chunk: {e}")))?;
                 if let Some(sink) = pin {
                     sink.keep(inner, sp.id, b).await?;
@@ -773,7 +808,8 @@ impl Source {
                 let b = fetched
                     .remove(&sp.id)
                     .ok_or_else(|| Error::Protocol("chunk missing".into()))?;
-                let plain = open_data_chunk(r, &b)
+                let plain = self
+                    .read_chunk(r, &b)
                     .map_err(|e| Error::Protocol(format!("data chunk: {e}")))?;
                 if let Some(sink) = pin {
                     sink.keep(inner, sp.id, &b).await?;
@@ -1022,6 +1058,7 @@ mod tests {
         }
         let size = (refs.len() as u64) << 20;
         let opened = Opened {
+            plaintext: None,
             manifest_id: ManifestId([1; 32]),
             manifest: Manifest {
                 size,

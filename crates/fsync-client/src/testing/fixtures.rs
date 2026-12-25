@@ -222,6 +222,7 @@ impl SpaceFixture {
     pub(crate) fn new(acct: &AccountFixture) -> Self {
         let chain = acct.chain();
         let ns = new_space(
+            fsync_proto::Confidentiality::E2ee,
             "org.example.app",
             &acct.keyring_signer(),
             &acct.primary_recipient(),

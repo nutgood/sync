@@ -142,6 +142,13 @@ impl SpaceCell {
         self.view.borrow().clone()
     }
 
+    pub(crate) fn confidentiality(&self) -> Result<fsync_proto::Confidentiality, Error> {
+        self.check_not_faulted()?;
+        self.view()
+            .map(|v| v.state.confidentiality())
+            .ok_or(Error::KeyUnavailable)
+    }
+
     pub(crate) fn is_faulted(&self) -> bool {
         self.rec.borrow().fault.is_some()
     }

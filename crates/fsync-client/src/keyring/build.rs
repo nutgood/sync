@@ -338,6 +338,7 @@ pub(crate) struct NewSpace {
 
 /// C-18.5: genesis (with `space_id = 0^16`, C-22 SI-3) and epoch 0.
 pub(crate) fn new_space(
+    confidentiality: fsync_proto::Confidentiality,
     namespace: &str,
     signer: &Signer<'_>,
     owner_key: &Recipient,
@@ -373,7 +374,7 @@ pub(crate) fn new_space(
             log_head: HEAD_0,
         },
         KeyringBody::Genesis(GenesisBody {
-            confidentiality: fsync_proto::Confidentiality::E2ee,
+            confidentiality,
             parent: None,
             members: vec![owner],
             min_suite: 1,
@@ -462,6 +463,7 @@ mod tests {
         let f = AccountFixture::new("dev");
         let chain = Arc::new(f.chain());
         let ns = new_space(
+            fsync_proto::Confidentiality::E2ee,
             "org.example.app",
             &f.keyring_signer(),
             &f.primary_recipient(),
@@ -489,6 +491,7 @@ mod tests {
         let f = AccountFixture::new("dev");
         let chain = f.chain();
         let ns = new_space(
+            fsync_proto::Confidentiality::E2ee,
             "org.example.app",
             &f.keyring_signer(),
             &f.primary_recipient(),

@@ -64,7 +64,7 @@ pub use fsync_proto::api::{
 pub use fsync_proto::ids::{
     AccountId, ChunkId, DeviceId, InviteId, KeyId, ManifestId, MemberId, NodeId, SpaceId, VersionId,
 };
-pub use fsync_proto::keyring::{MemberKind, Role};
+pub use fsync_proto::keyring::{Confidentiality, MemberKind, Role};
 pub use fsync_proto::{ErrorCode as ProtoErrorCode, Problem};
 use futures::future::LocalBoxFuture;
 
@@ -113,6 +113,8 @@ impl core::fmt::Debug for Sync {
 /// Space metadata (C-3.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// Fixed by the signed genesis. Unknown until the keyring has been verified.
+    pub confidentiality: Option<Confidentiality>,
     /// Space.
     pub space_id: SpaceId,
     /// Namespace.
@@ -575,6 +577,17 @@ impl Sync {
     /// This account's root space named `name` in the configured namespace, created if
     /// none exists (C-11.4).
     pub async fn space(&self, name: &str) -> Result<Space, Error> {
+        self.space_with_confidentiality(name, Confidentiality::E2ee)
+            .await
+    }
+
+    /// Look up a named space or create it in the requested mode. An existing
+    /// space with a different profile is never silently converted or replaced.
+    pub async fn space_with_confidentiality(
+        &self,
+        name: &str,
+        expected: Confidentiality,
+    ) -> Result<Space, Error> {
         let inner = &self.inner;
         let id = inner.ready_identity()?;
         let ns = inner.config.namespace.clone();
@@ -587,7 +600,7 @@ impl Sync {
             && let Some(s) = SpaceId::from_bytes(&v)
             && inner.space_cell(&s).is_some()
         {
-            return Ok(self.handle(s));
+            return self.handle(s).require_confidentiality(expected);
         }
         let listed = sync_loop::list_and_follow(inner).await?;
         let mut matches = Vec::new();
@@ -635,21 +648,33 @@ impl Sync {
         }
         matches.sort();
         if let Some(s) = matches.first() {
+            let space = self.handle(*s).require_confidentiality(expected)?;
             let mut b = WriteBatch::default();
             b.put(table::SPACE_NAME, space_name_key(&ns, name), s.0.to_vec());
             inner.db.commit(b).await?;
-            return Ok(self.handle(*s));
+            return Ok(space);
         }
         // A root we could not check may be the requested drive. Creating a
         // second empty one here would hide the real drive behind SPACE_NAME.
         if let Some(e) = unresolved {
             return Err(e);
         }
-        self.create_space(name).await
+        self.create_space_with_confidentiality(name, expected).await
     }
 
     /// Creates a new root space (C-18.5).
     pub async fn create_space(&self, name: &str) -> Result<Space, Error> {
+        self.create_space_with_confidentiality(name, Confidentiality::E2ee)
+            .await
+    }
+
+    /// Create a distinct space. The user must consent to storing readable
+    /// content before an application requests `Confidentiality::Plaintext`.
+    pub async fn create_space_with_confidentiality(
+        &self,
+        name: &str,
+        confidentiality: Confidentiality,
+    ) -> Result<Space, Error> {
         let inner = &self.inner;
         let id = inner.ready_identity()?;
         let chain = account::onboard::own_chain(inner).await?;
@@ -677,6 +702,7 @@ impl Sync {
             (k.key_id, k.current().generation, k.current().public.clone())
         };
         let ns = keyring::build::new_space(
+            confidentiality,
             &inner.config.namespace,
             &keyring::build::Signer {
                 account_id: id.account_id(),
@@ -1070,6 +1096,7 @@ fn space_info(
     let view = c.view();
     let me_role = sum.map(|s| (s.role, s.checkpointer));
     SpaceInfo {
+        confidentiality: view.as_ref().map(|v| v.state.confidentiality()),
         space_id: c.id,
         namespace: rec.namespace.clone(),
         name,
@@ -1261,6 +1288,23 @@ impl Space {
     /// The space ID.
     pub fn id(&self) -> SpaceId {
         self.id
+    }
+
+    /// Read the verified profile without contacting the server.
+    pub fn confidentiality(&self) -> Result<Confidentiality, Error> {
+        self.cell()?.confidentiality()
+    }
+
+    fn require_confidentiality(self, expected: Confidentiality) -> Result<Self, Error> {
+        let actual = self.confidentiality()?;
+        if expected != actual {
+            return Err(Error::InvalidArgument(format!(
+                "This space uses {} storage. Requested {}. Select the existing mode or a different space.",
+                actual.as_str(),
+                expected.as_str()
+            )));
+        }
+        Ok(self)
     }
 
     fn other(&self, id: SpaceId) -> Space {

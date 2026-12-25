@@ -46,6 +46,20 @@ fn reserved(key: &ChunkKey, nonce: &[u8; 19]) -> bool {
 }
 
 impl Plaintext {
+    /// A folder promotion reuses the exact signed manifest from its parent.
+    /// Recover the original packing scope from that *authenticated* ID. The
+    /// scope is never used to select the access policy or authorize storage.
+    pub fn for_manifest(id: ManifestId, bytes: &[u8]) -> Result<Self, ManifestError> {
+        if bytes.len() < PREFIX
+            || bytes.len() as u64 > MAX_MANIFEST_BYTES
+            || bytes[..2] != [2, Kind::Manifest as u8]
+            || chunk_id(bytes).0 != id.0
+        {
+            return Err(ManifestError::IdMismatch);
+        }
+        Ok(Self(SpaceId(bytes[6..PREFIX].try_into().unwrap())))
+    }
+
     /// Build an immutable, clear container. Preserve the existing upper bounds
     /// and accounting, including the padding policy, for both formats.
     pub fn pack(self, kind: Kind, bytes: &[u8]) -> Result<SealedChunk, ChunkError> {

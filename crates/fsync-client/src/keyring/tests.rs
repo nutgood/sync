@@ -454,6 +454,7 @@ fn account_key_reference() {
     let mut r = env.acct.primary_recipient();
     r.key_gen = 3;
     let ns = crate::keyring::build::new_space(
+        fsync_proto::Confidentiality::E2ee,
         "org.example.app",
         &env.acct.keyring_signer(),
         &r,
