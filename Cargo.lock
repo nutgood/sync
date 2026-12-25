@@ -1670,6 +1670,8 @@ dependencies = [
  "ciborium",
  "clap",
  "foundationdb",
+ "fsync-client",
+ "fsync-client-native",
  "fsync-crypto",
  "fsync-proto",
  "fsync-server",

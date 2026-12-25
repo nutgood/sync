@@ -4,6 +4,7 @@
 mod config;
 mod control;
 pub(crate) mod moves;
+pub(crate) mod native;
 pub use control::{Change, ControlError, OperatorPage, OperatorSpace};
 pub use moves::{Progress, Stage};
 #[cfg(target_os = "linux")]
@@ -77,12 +78,7 @@ pub struct Assignment {
     pub layout: Layout,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Layout {
-    #[default]
-    Managed,
-}
+pub use fsync_proto::native::Layout;
 
 impl Assignment {
     fn target(&self, space: Space) -> Target {

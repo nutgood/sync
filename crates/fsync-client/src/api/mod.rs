@@ -605,6 +605,38 @@ impl Api {
             .await
     }
 
+    pub(crate) async fn storage_status(
+        &self,
+        id: SpaceId,
+    ) -> Result<fsync_proto::native::StorageStatus, Error> {
+        self.json_resp(Req::new(Method::Get, format!("/v1/spaces/{id}/storage")))
+            .await
+    }
+
+    pub(crate) async fn publisher_offer(
+        &self,
+        id: SpaceId,
+    ) -> Result<fsync_proto::native::PublisherOffer, Error> {
+        self.json_resp(
+            Req::new(Method::Post, format!("/v1/spaces/{id}/storage"))
+                .idem(crate::retry::idempotency_key()?),
+        )
+        .await
+    }
+
+    pub(crate) async fn activate_publisher(
+        &self,
+        id: SpaceId,
+        writer: AccountId,
+    ) -> Result<fsync_proto::native::StorageStatus, Error> {
+        self.json_resp(
+            Req::new(Method::Put, format!("/v1/spaces/{id}/storage"))
+                .json(&fsync_proto::native::Activate { writer })?
+                .idem(crate::retry::idempotency_key()?),
+        )
+        .await
+    }
+
     pub(crate) async fn adopt_home(
         &self,
         namespace: &str,

@@ -24,6 +24,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/spaces", post(create).get(list))
         .route("/v1/me/homes", post(create_home))
         .route("/v1/me/homes/{namespace}", get(home).put(adopt))
+        .route(
+            "/v1/spaces/{space_id}/storage",
+            get(storage).post(prepare).put(activate),
+        )
         .route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)))
         .route("/v1/spaces/{space_id}", get(get_one).delete(delete))
 }
@@ -122,4 +126,43 @@ async fn delete(
     let space = super::parse_hex::<16>(&space, "space_id")?;
     spaces::delete_space(&st, &a.principal, space).await?;
     Ok(super::empty(StatusCode::ACCEPTED))
+}
+
+async fn storage(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::status(&st, a.principal, id).await?,
+    ))
+}
+
+async fn prepare(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::prepare(&st, a.principal, id).await?,
+    ))
+}
+
+async fn activate(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    let body = a.json::<fsync_proto::native::Activate>()?;
+    Ok(super::json(
+        &crate::pools::native::activate(&st, a.principal, id, body.writer).await?,
+    ))
 }

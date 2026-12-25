@@ -206,6 +206,11 @@ impl Pools {
                     return Err(ControlError::Stale);
                 }
                 if let Some(dest) = destination {
+                    if current.as_ref().is_some_and(|a| a.layout == Layout::Native) {
+                        return Err(ControlError::Invalid(
+                            "Detach the native tree before moving the storage pool.",
+                        ));
+                    }
                     if !self.names.contains_key(&dest.pool) {
                         return Err(ControlError::Invalid("Select a configured pool."));
                     }

@@ -410,8 +410,7 @@ fn managed_disk_plaintext() {
 }
 
 // Keep the server's ordinary store separate to catch fallback and cleanup mistakes.
-async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
-    let dir = tempfile::tempdir().unwrap();
+fn pool_config(opts: &mut TestOptions, dir: &tempfile::TempDir, layout: &str) {
     let cfg = opts.config.get_or_insert_with(Config::default);
     let driver = if let Some(mut s3) = cfg.s3.take() {
         s3.sqlite = false;
@@ -434,8 +433,8 @@ async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
         &file,
         format!(
             r#"[defaults]
-e2ee = {{ pool = "library" }}
-plaintext = {{ pool = "library" }}
+e2ee = {{ pool = "library", layout = "{layout}" }}
+plaintext = {{ pool = "library", layout = "{layout}" }}
 [pools.archive]
 driver = "filesystem"
 mount = "local"
@@ -447,6 +446,11 @@ root = {archive:?}
     )
     .unwrap();
     cfg.storage_file = Some(file);
+}
+
+async fn named_conformance(mut opts: TestOptions, mode: Confidentiality) {
+    let dir = tempfile::tempdir().unwrap();
+    pool_config(&mut opts, &dir, "managed");
     conformance(opts, mode).await;
 }
 
@@ -1060,5 +1064,70 @@ fn identical_offline_files_survive_separate_upload_receipts() {
                     }
             );
         }
+    });
+}
+
+fn native_options(dir: &tempfile::TempDir) -> TestOptions {
+    let mut opts = TestOptions::default();
+    pool_config(&mut opts, dir, "native");
+    let policy = &mut opts.config.as_mut().unwrap().spaces;
+    policy.allow_plaintext = true;
+    policy.home = Confidentiality::Plaintext;
+    policy.plaintext_login = true;
+    opts
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_approval() {
+    use fsync_client::{Layout, Publication};
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = native_options(&dir);
+        let env = TestEnv::start(opts.clone()).await;
+        let person = env.person("owner@example.org");
+        let device = env.device(&person, "Home", DeviceOpts::http_only()).await;
+        device.sync.sign_in_plaintext().await.unwrap();
+        let a = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let waiting = a.storage_status().await.unwrap();
+        assert_eq!(waiting.layout, Layout::Native);
+        assert_eq!(waiting.state, Publication::AwaitingApproval);
+        assert!(waiting.can_activate && waiting.writer.is_none());
+        let active = a.enable_native().await.unwrap();
+        let id = active.writer.unwrap();
+        assert_eq!(active.state, Publication::Pending);
+        assert_eq!(a.machine_members().unwrap()[0].account_id, id);
+        assert!(!active.can_activate);
+        assert_eq!(device.sync.machines().list().await.unwrap().len(), 1);
+        let other = env.person("vault@example.org");
+        let vault = env.account(&other, "Vault", DeviceOpts::http_only()).await;
+        let b = vault
+            .sync
+            .home("Vault", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        assert!(b.enable_native().await.is_err());
+        assert!(b.storage_status().await.unwrap().writer.is_none());
+        assert!(b.machine_members().unwrap().is_empty());
+        drop((a, b));
+        drop(vault.stop().await);
+        let stopped = device.stop().await;
+        let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server still borrowed"));
+        let env = TestEnv {
+            server: Rc::new(server.restart(opts).await.unwrap()),
+        };
+        let device = stopped.start(&env).await;
+        let a = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        assert_eq!(a.storage_status().await.unwrap().writer, Some(id));
+        device.sync.machines().revoke(id).await.unwrap();
+        assert_eq!(a.storage_status().await.unwrap().state, Publication::Paused);
     });
 }

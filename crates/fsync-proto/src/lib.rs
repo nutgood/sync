@@ -25,6 +25,7 @@ pub mod json;
 pub mod keyring;
 pub mod live;
 pub mod log;
+pub mod native;
 pub mod op;
 pub mod pin;
 pub mod plain;

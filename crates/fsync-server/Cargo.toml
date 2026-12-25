@@ -25,6 +25,8 @@ pollster = { workspace = true, optional = true }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "zeroize"], optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"], optional = true }
 fsync-proto.workspace = true
+fsync-client.workspace = true
+fsync-client-native.workspace = true
 fsync-crypto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
