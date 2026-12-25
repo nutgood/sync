@@ -80,6 +80,7 @@ package final class DriveModel: ObservableObject {
     private var profile: Profile?
     private var watcher: FolderWatch?
     private var locationWatches: [String: FolderWatch] = [:]
+    @Published private(set) var watchIssues: [String: String] = [:]
     private var watched: URL?
     private var workspaceEvents: AnyCancellable?
     private var closing = false
@@ -104,6 +105,7 @@ package final class DriveModel: ObservableObject {
         // watches and let the helper re-check the original folder identity.
         watcher = nil
         locationWatches = [:]
+        watchIssues = [:]
         watched = nil
         if status.paused { return }
         Task { _ = try? await worker.call("refresh") }
@@ -135,6 +137,7 @@ package final class DriveModel: ObservableObject {
             guard let self, !self.closing, self.status?.phase != "disconnected" else { return }
             self.watcher = nil
             self.locationWatches = [:]
+            self.watchIssues = [:]
             self.watched = nil
             self.worker = nil
             self.offlineError = error.localizedDescription
@@ -156,11 +159,16 @@ package final class DriveModel: ObservableObject {
             let links = worker != nil && next.ready && !next.paused ? (next.locations ?? []).filter { !$0.paused } : []
             let live = Set(links.map(\.id))
             locationWatches = locationWatches.filter { live.contains($0.key) }
-            for link in links where locationWatches[link.id] == nil {
+            if !watchIssues.keys.allSatisfy(live.contains) {
+                watchIssues = watchIssues.filter { live.contains($0.key) }
+            }
+            for link in links where locationWatches[link.id] == nil && watchIssues[link.id] == nil {
                 let directory = URL(fileURLWithPath: link.binding.path, isDirectory: true)
-                locationWatches[link.id] = try? FolderWatch(root: directory, file: link.binding.only) { [weak self] in
-                    self?.notifyChange()
-                }
+                do {
+                    locationWatches[link.id] = try FolderWatch(root: directory, file: link.binding.only) { [weak self] in
+                        self?.notifyChange()
+                    }
+                } catch { watchIssues[link.id] = error.localizedDescription }
             }
             if root != watched {
                 watcher = nil

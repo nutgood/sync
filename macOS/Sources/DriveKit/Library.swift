@@ -213,6 +213,7 @@ package struct Status: Decodable {
 
     package var lastSync: Date? { lastGood.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
     package var ready: Bool { phase == "ready" }
+    package var pausedLocations: Int { locations?.filter(\.paused).count ?? 0 }
     package var root: URL? { folder.map { URL(fileURLWithPath: $0, isDirectory: true) } }
     package var host: String? { drive.flatMap { URL(string: $0)?.host } }
     package var headline: String {
@@ -226,6 +227,8 @@ package struct Status: Decodable {
             }
         }
         switch state {
+        case "synced" where pausedLocations == 1: return "1 location paused"
+        case "synced" where pausedLocations > 1: return "\(pausedLocations) locations paused"
         case "synced": return "Up to date"
         case "syncing": return progress.map { $0.uploading ? "Uploading" : "Downloading" } ?? "Syncing changes"
         case "checking": return "Checking for changes"
@@ -240,6 +243,7 @@ package struct Status: Decodable {
     package var explanation: String? {
         if let detail { return detail }
         switch state {
+        case "synced" where pausedLocations > 0: return "Other locations are up to date. Resume paused items in Synced locations."
         case "offline": return "Your Finder files stay available. Sync resumes when Drive reconnects."
         case "blocked": return "One or more changes couldn’t be sent. Check the queue, then try again."
         case "update": return "Install a newer version of Drive to continue syncing."

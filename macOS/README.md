@@ -17,6 +17,14 @@ Use macOS 27 or later. This is a preview. Start with a disposable account and ke
 
 Use **Settings** to change the selection, start Drive at login, request confirmation for individual deletions or reconnect a moved folder. Disconnecting removes this Mac’s profile and Keychain item and leaves Finder copies in place. Wait for uploads to finish first. A new connection needs an empty folder.
 
+### Sync a file or folder where it already lives
+
+Choose **Synced locations → Add file or folder** in the sidebar or **Sync in place** in Settings. Review the original path, item count, skipped entries and size. Pick a new name in My Drive and choose **Start Syncing**. You can add several locations, one at a time. Selecting a file syncs just that file, even when another app replaces it during a save. Selecting a folder includes new files and folders added on either device. Neither creates a second copy in the regular Drive folder.
+
+Use the location menu to pause it, reveal the original or stop syncing while keeping both copies. The linked root must stay at the top level of My Drive. Losing a disk, replacing a folder or moving the linked root to Trash suspends that location. Restore the original location to reconnect it. Drive asks before applying local deletions to the cloud. A simultaneous edit leaves a conflict copy next to the original. For a single-file location that extra copy stays local.
+
+Each writable location has a hidden `.drive-local-…` directory for verification, temporary transfers and recovery. For a single file it sits in the same directory as the file. Use **Show Recovered Files** from that location’s menu to find items removed remotely. Hidden entries, links, nested mounts, protected folders and folders already managed by a file provider are unsuitable sources.
+
 ### Try it without a hosted account
 
 The optional **Drive Demo** ZIP contains a separate server with the web app built in. To build it from source, install the [web build prerequisites](../drive/INSTALL.md) and run `./macOS/build-demo.sh`. Unzip `macOS/build/Drive-Demo-<architecture>.zip` and open **Start Drive Demo.command** in Terminal. Keep the Terminal window open. Open the private setup link it prints, create a test account and add a small file. Enter `http://127.0.0.1:47421` in Drive.app and pair with the browser as above. If you already use a Drive account on this Mac, use a separate macOS user for the demo.

@@ -98,6 +98,7 @@ final class DriveUITests: XCTestCase {
             ["id": "2", "name": "Studio recordings", "binding": paths[2], "paused": true],
         ])
         let link = try XCTUnwrap(model.status?.locations?[1])
+        XCTAssertEqual(model.status?.headline, "1 location paused")
         XCTAssertFalse(link.folder)
         XCTAssertEqual(link.url.path, "/Users/Alex/Projects/Studio/Budget.xlsx")
         model.go(.locations)

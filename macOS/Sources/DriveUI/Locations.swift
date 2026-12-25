@@ -50,7 +50,7 @@ struct LocationSettings: View {
     var body: some View {
         Section {
             ForEach(status.locations ?? []) { location in
-                LocationRow(location: location, issue: status.locationIssues?[location.id]) {
+                LocationRow(location: location, issue: status.locationIssues?[location.id] ?? model.watchIssues[location.id]) {
                     stopping = location
                 }
             }
@@ -147,7 +147,7 @@ struct LocationSheet: View {
             SectionTitle(title: selection.folder ? "Sync this folder in place?" : "Sync this file in place?",
                          detail: selection.folder ? "New files added in either location will sync automatically." : "Only this file will sync. Other files in its folder stay on this Mac.")
             VStack(alignment: .leading, spacing: 10) {
-                Label("On this Mac", systemImage: "laptopcomputer").font(.headline)
+                Label("On this Mac", systemImage: "laptopcomputer").font(.headline).labelStyle(.titleAndIcon)
                 Text(Format.shortPath(selection.path)).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                 HStack {
                     Text(Format.count(selection.files, singular: "file"))
@@ -159,7 +159,7 @@ struct LocationSheet: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Divider().padding(.vertical, 4)
-                Label("In My Drive", systemImage: "externaldrive").font(.headline)
+                Label("In My Drive", systemImage: "externaldrive").font(.headline).labelStyle(.titleAndIcon)
                 TextField("Name in My Drive", text: $name).textFieldStyle(.roundedBorder).disabled(adding)
                 if duplicate { Text("This name is taken. Choose another name.").foregroundStyle(.orange) }
             }

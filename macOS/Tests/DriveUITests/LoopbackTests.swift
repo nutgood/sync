@@ -241,6 +241,25 @@ extension DriveUITests {
             try await waitFor("stop location") { model.status?.locations?.isEmpty == true && model.status?.state == "synced" }
             XCTAssertEqual(try String(contentsOf: single, encoding: .utf8), "Final draft")
             XCTAssertNil(model.library.items.first { $0.name == "Private.txt" })
+            let chosen = base.appendingPathComponent("Projects", isDirectory: true)
+            let asset = chosen.appendingPathComponent("Brief.txt")
+            try FileManager.default.createDirectory(at: chosen, withIntermediateDirectories: false)
+            try Data("Brief".utf8).write(to: asset)
+            let dirCheck = await model.run("previewLocation", ["path": chosen.path])
+            XCTAssertEqual(dirCheck?.selection?.folder, true)
+            let dirLink = await model.run("addLocation", ["name": "Projects", "token": try XCTUnwrap(dirCheck?.token)])
+            let dirID = try XCTUnwrap(dirLink?.node)
+            try await waitFor("folder watcher") {
+                model.library.items.contains { $0.path == "Projects/Brief.txt" && $0.local && $0.inPlace } &&
+                    model.status?.state == "synced"
+            }
+            let project = try XCTUnwrap(model.library.byID[dirID])
+            XCTAssertEqual(try model.localURL(project).path, chosen.path)
+            let brief = try XCTUnwrap(model.library.items.first { $0.path == "Projects/Brief.txt" })
+            XCTAssertEqual(try model.localURL(brief).path, asset.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Projects").path))
+            try await send("stopLocation", ["node": dirID])
+            try await waitFor("stop folder") { model.status?.locations?.isEmpty == true && model.status?.state == "synced" }
             try await send("pause", ["on": true])
             let movedFolder = base.appendingPathComponent("Moved Drive", isDirectory: true)
             let fm = FileManager.default

@@ -77,7 +77,7 @@ extension Status {
     var symbol: String {
         if !ready { return phase == "removed" ? "exclamationmark.triangle.fill" : "paperplane.fill" }
         switch state {
-        case "synced": return "checkmark.circle.fill"
+        case "synced": return pausedLocations > 0 ? "pause.circle.fill" : "checkmark.circle.fill"
         case "paused": return "pause.circle.fill"
         case "offline": return "wifi.slash"
         case "syncing", "checking": return "arrow.triangle.2.circlepath"
@@ -88,7 +88,7 @@ extension Status {
     var color: Color {
         guard ready else { return .accentColor }
         switch state {
-        case "synced": return Color(nsColor: .systemGreen)
+        case "synced": return Color(nsColor: pausedLocations > 0 ? .secondaryLabelColor : .systemGreen)
         case "syncing", "checking": return Color(nsColor: .controlAccentColor)
         case "paused", "offline": return Color(nsColor: .secondaryLabelColor)
         default: return Color(nsColor: .systemOrange)
