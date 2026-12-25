@@ -50,7 +50,13 @@ package final class DriveModel: ObservableObject {
     @Published private(set) var finder = FinderDomain.State()
     private var domain: FinderDomain?
     private var finderPreference: String { "DriveFinderOff." + (profile?.finderID ?? "") }
-    @Published var library = Library()
+    @Published var library = Library() {
+        didSet { updateOfflineIDs() }
+    }
+    private(set) var offlineIDs = Set<String>()
+    @Published var expandedFolders = Set<String>()
+    private var quickLookAccess: URL?
+    private var previewID = UUID()
     @Published var activity: [Activity] = []
     @Published var destination: Destination? = .drive
     @Published var parent = Item.root
@@ -75,7 +81,7 @@ package final class DriveModel: ObservableObject {
     var canImport: Bool {
         guard status?.ready == true, tab == .drive, search.isEmpty, !transferring else { return false }
         if parent == Item.root { return true }
-        guard let current, current.available, current.folder else { return false }
+        guard let current, current.writable, current.folder else { return false }
         return current.selected ? current.local : status?.paused == false
     }
 
@@ -165,7 +171,10 @@ package final class DriveModel: ObservableObject {
             if next.ready && !wasReady, let profile, let worker {
                 let session = FinderDomain(id: profile.finderID, worker: worker)
                 domain = session
-                session.changed = { [weak self] state in self?.finder = state }
+                session.changed = { [weak self, weak session] state in
+                    guard let self, self.domain === session else { return }
+                    self.receiveFinder(state)
+                }
                 if !UserDefaults.standard.bool(forKey: finderPreference) { session.connect() }
             } else if wasReady && !next.ready {
                 domain?.stop()
@@ -197,7 +206,8 @@ package final class DriveModel: ObservableObject {
                 domain?.notify(parents)
             }
             library = value
-            if parent != Item.root, value.byID[parent] == nil { parent = Item.root }
+            if parent != Item.root, value.byID[parent]?.folder != true { parent = Item.root }
+            expandedFolders = expandedFolders.filter { value.byID[$0]?.folder == true }
             if let selected, value.byID[selected] == nil { self.selected = nil }
         case .activity(let list): activity = list
         }
@@ -290,15 +300,52 @@ package final class DriveModel: ObservableObject {
         send("finishOidc", ["callback": url.absoluteString])
     }
 
+    func receiveFinder(_ state: FinderDomain.State) {
+        let previous = finder.materialized
+        finder = state
+        if previous != state.materialized { updateOfflineIDs() }
+    }
+
+    private func updateOfflineIDs() {
+        offlineIDs = library.offlineIDs(materialized: finder.materialized)
+        if tab == .offline, parent != Item.root, !offlineIDs.contains(parent) {
+            parent = library.parents(of: parent).last(where: { offlineIDs.contains($0.id) })?.id ?? Item.root
+        }
+    }
+
+    func downloaded(_ item: Item) -> Bool {
+        item.local || (item.file && finder.materialized.contains(item.id))
+    }
+
+    func browserItems() -> [Item] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty { return library.search(query) }
+        switch tab {
+        case .drive: return library.contents(parent)
+        case .recent: return library.items.filter { !$0.folder && $0.modified != nil }
+        case .offline: return library.contents(parent).filter { offlineIDs.contains($0.id) }
+        case .favorites: return library.items.filter(\.starred)
+        default: return []
+        }
+    }
+
+    func enclosingFolder() {
+        guard let current, search.isEmpty else { return }
+        go(tab, folder: current.parent)
+    }
+
     func go(_ newTab: Destination, folder: String = Item.root) {
         destination = newTab
         search = ""
         selected = nil
         parent = folder
+        if newTab == .drive {
+            expandedFolders.formUnion(library.parents(of: folder).map(\.id))
+        }
     }
 
     func organize(_ item: Item, _ change: FileChange) {
-        guard item.available, !item.conflict, library.byID[item.id] == item else { return }
+        guard item.canOrganize, library.byID[item.id] == item else { return }
         error = nil
         panel = .change(item, change, library.workerRevision)
     }
@@ -369,7 +416,10 @@ package final class DriveModel: ObservableObject {
     }
 
     func show(_ item: Item, reveal: Bool = false) {
-        if item.folder && !reveal { go(.drive, folder: item.id); return }
+        if item.folder && !reveal {
+            go(tab == .offline && search.isEmpty ? .offline : .drive, folder: item.id)
+            return
+        }
         guard item.available else { openWeb(); return }
         guard item.local else {
             if finder.connected { showInFinder(item.id, reveal: reveal); return }
@@ -385,14 +435,26 @@ package final class DriveModel: ObservableObject {
 
     func quickLook(_ item: Item) {
         guard item.available, item.file, status?.ready == true else { return }
-        guard item.local || !transferring else { return }
-        guard item.local || status?.paused == false else {
+        guard downloaded(item) || !transferring else { return }
+        guard downloaded(item) || status?.paused == false else {
             error = "Resume sync to preview online-only files."
             return
         }
         do {
             clearPreview()
             if item.local { preview = try localURL(item); return }
+            if downloaded(item), let domain, finder.connected {
+                let id = previewID
+                Task {
+                    do {
+                        let url = try await domain.url(for: item.id)
+                        guard previewID == id, !closing, self.domain === domain else { return }
+                        if url.startAccessingSecurityScopedResource() { quickLookAccess = url }
+                        preview = url
+                    } catch { if previewID == id { self.error = error.localizedDescription } }
+                }
+                return
+            }
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             quickLookDirectory = directory
@@ -412,6 +474,9 @@ package final class DriveModel: ObservableObject {
     }
 
     func clearPreview() {
+        previewID = UUID()
+        quickLookAccess?.stopAccessingSecurityScopedResource()
+        quickLookAccess = nil
         preview = nil
         if let dir = quickLookDirectory { try? FileManager.default.removeItem(at: dir) }
         quickLookDirectory = nil

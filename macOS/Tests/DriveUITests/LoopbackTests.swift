@@ -83,6 +83,55 @@ extension DriveUITests {
             let referenceURL = folder.appendingPathComponent("Reference.bin")
             XCTAssertTrue(try Data(contentsOf: referenceURL) == reference)
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Archive").path))
+            do {
+                try await waitFor("following the shared space") {
+                    model.library.items.contains { $0.path == "Shared project/Research/Field notes.txt" }
+                }
+                let project = try XCTUnwrap(model.browserItems().first { $0.name == "Shared project" })
+                XCTAssertTrue(project.folder && project.shareRoot && project.writable)
+                XCTAssertFalse(project.canOrganize)
+                XCTAssertFalse(project.local)
+                model.show(project)
+                let research = try XCTUnwrap(model.browserItems().first { $0.name == "Research" })
+                model.show(research)
+                XCTAssertEqual(model.library.parents(of: model.parent).map(\.id), [project.id, research.id])
+                let note = try XCTUnwrap(model.browserItems().first { $0.name == "Field notes.txt" })
+                XCTAssertTrue(note.canOrganize)
+                XCTAssertTrue(model.canImport)
+                let empty = try XCTUnwrap(model.browserItems().first { $0.name == "Empty" })
+                XCTAssertTrue(empty.folder)
+                model.show(empty)
+                XCTAssertTrue(model.browserItems().isEmpty)
+                model.enclosingFolder()
+                XCTAssertEqual(model.parent, research.id)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Shared project").path))
+                XCTAssertEqual(BrowserRow(note, model: model).stateLabel, "Online only")
+                var finderState = FinderDomain.State()
+                finderState.userEnabled = true
+                finderState.channelReady = true
+                // Simulate the system's downloaded set. Enumerated folders
+                // alone are not proof of a downloaded file.
+                finderState.materialized = [project.id, research.id, empty.id, note.id]
+                model.receiveFinder(finderState)
+                XCTAssertEqual(BrowserRow(note, model: model).stateLabel, "On this Mac")
+                XCTAssertEqual(BrowserRow(research, model: model).stateLabel, "Some offline")
+                XCTAssertEqual(BrowserRow(empty, model: model).stateLabel, "Online only")
+                try await renderWindow(MainWindow().environmentObject(model), name: "shared-folder", width: 998, height: 600, appearance: .darkAqua)
+                model.go(.offline)
+                XCTAssertTrue(model.browserItems().contains(project))
+                model.show(project)
+                model.show(research)
+                XCTAssertEqual(model.tab, .offline)
+                XCTAssertEqual(model.browserItems().map(\.id), [note.id])
+                try await renderWindow(MainWindow().environmentObject(model), name: "offline-folder", width: 1010, height: 600)
+                finderState.materialized = [project.id, research.id]
+                model.receiveFinder(finderState)
+                XCTAssertEqual(model.parent, Item.root)
+                XCTAssertFalse(model.browserItems().contains(project))
+                XCTAssertEqual(BrowserRow(note, model: model).stateLabel, "Online only")
+                model.receiveFinder(FinderDomain.State())
+                model.go(.drive)
+            }
             let instruction = try FinderFiles.existing("Design/Instructions.txt", under: folder)
             XCTAssertEqual(try String(contentsOf: instruction, encoding: .utf8), "Updated on the first device")
             // Run the cancel action on the next main-actor turn. The first

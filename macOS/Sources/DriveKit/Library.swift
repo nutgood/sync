@@ -25,6 +25,11 @@ package struct Item: Decodable, Identifiable, Hashable {
     package let version: String?
     package let conflict, starred, available, local, selected: Bool
     private let linked: Bool?
+    package let share: String?
+    private let readOnly: Bool?
+    package var writable: Bool { available && readOnly != true }
+    package var shareRoot: Bool { share == id }
+    package var canOrganize: Bool { writable && !shareRoot && !conflict }
     package var inPlace: Bool { linked == true }
 
     package var folder: Bool { kind == "folder" }
@@ -50,17 +55,39 @@ package struct Library {
     package let items: [Item]
     package let byID: [String: Item]
     private let children: [String: [Item]]
+    private let folders: [String: [Item]]
 
     package init(_ items: [Item] = [], workerRevision: UInt64 = 0) {
         self.workerRevision = workerRevision
         self.items = items
         self.byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
         self.children = Dictionary(grouping: items, by: \.parent)
+        self.folders = Dictionary(grouping: items.filter(\.folder), by: \.parent)
+            .mapValues { $0.sorted(by: Item.ordered) }
     }
 
     package func contents(_ parent: String = Item.root) -> [Item] { children[parent] ?? [] }
 
-    package var roots: [Item] { contents().filter(\.available).sorted(by: Item.ordered) }
+    // The separate offline mirror is limited to My Drive. A shared
+    // folder's local contents are managed by File Provider.
+    package var roots: [Item] { contents().filter { $0.available && $0.share == nil }.sorted(by: Item.ordered) }
+
+    package func folders(in parent: String) -> [Item] {
+        folders[parent] ?? []
+    }
+
+    /// Show the path to each local file without inferring that an enumerated
+    /// folder, or any of the file’s siblings, has been downloaded.
+    package func offlineIDs(materialized: Set<String>) -> Set<String> {
+        var result = Set<String>()
+        for item in items where (item.local && (item.selected || item.inPlace)) || (item.file && materialized.contains(item.id)) {
+            var id = item.id
+            while id != Item.root, result.insert(id).inserted, let parent = byID[id]?.parent {
+                id = parent
+            }
+        }
+        return result
+    }
 
     package func parents(of id: String) -> [Item] {
         var result: [Item] = []

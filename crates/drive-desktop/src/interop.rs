@@ -126,6 +126,40 @@ async fn run(finder: bool) {
     }
     owner.flush().await.unwrap();
 
+    if !finder {
+        // Sharing an ordinary folder promotes it to a separate space.
+        // This is the same transition as Create view-only link in Drive.
+        for name in [
+            "/Shared project",
+            "/Shared project/Research",
+            "/Shared project/Research/Empty",
+        ] {
+            home.mkdir(name).await.unwrap();
+        }
+        for (name, text) in [
+            ("Field notes.txt", "Verified in the child space"),
+            ("Budget.csv", "Phase,Amount\nStudio,1245"),
+            ("Schedule.md", "# Delivery schedule"),
+        ] {
+            home.put(
+                &format!("/Shared project/Research/{name}"),
+                PutSource::Bytes(text.as_bytes().to_vec()),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        }
+        owner.flush().await.unwrap();
+        home.node("/Shared project")
+            .await
+            .unwrap()
+            .unwrap()
+            .share_link(fsync_client::LinkRights::Read)
+            .await
+            .unwrap();
+        owner.flush().await.unwrap();
+    }
+
     // Only pass a path to the test process. The fixture is in a temporary
     // directory private to this test and never enters argv or the logs.
     let fixture = base.join("fixture.json");

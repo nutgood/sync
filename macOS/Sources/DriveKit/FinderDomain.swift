@@ -75,7 +75,8 @@ package final class FinderDomain {
         if changes == nil {
             let center = NotificationCenter.default
             changes = center.publisher(for: .fileProviderDomainDidChange)
-                .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification))
+                .merge(with: center.publisher(for: .fileProviderMaterializedSetDidChange),
+                       center.publisher(for: NSApplication.didBecomeActiveNotification))
                 .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
                 .sink { [weak self] _ in self?.refresh() }
         }

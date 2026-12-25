@@ -84,6 +84,8 @@ private final class LocalFiles: NSObject, NSFileProviderEnumerator {
     let sample: ProviderItem
     var initial = true
     var evict = false
+    var hang = false
+    var more = false
     var stale = false
     var failed = false
     var pages = 0
@@ -94,7 +96,7 @@ private final class LocalFiles: NSObject, NSFileProviderEnumerator {
     init(_ item: ProviderItem) { sample = item }
     func invalidate() { invalidated += 1 }
     func currentSyncAnchor(completionHandler: @escaping @Sendable (NSFileProviderSyncAnchor?) -> Void) {
-        completionHandler(first)
+        if !hang { completionHandler(first) }
     }
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         pages += 1
@@ -112,7 +114,7 @@ private final class LocalFiles: NSObject, NSFileProviderEnumerator {
             stale = false
             observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
         } else if anchor == first {
-            observer.finishEnumeratingChanges(upTo: second, moreComing: false)
+            observer.finishEnumeratingChanges(upTo: second, moreComing: more)
         } else {
             if evict { observer.didDeleteItems(withIdentifiers: [sample.itemIdentifier]) }
             else { observer.didUpdate([sample]) }
@@ -146,5 +148,20 @@ extension ProviderTests {
         try await downloads.refresh(local)
         XCTAssertTrue(downloads.identifiers.isEmpty)
         XCTAssertEqual(local.invalidated, 5)
+        local.more = true
+        var catchup = FinderDownloads()
+        try await catchup.refresh(local)
+        XCTAssertEqual(catchup.identifiers, [id])
+        local.hang = true
+        let stalled = Task {
+            var retry = FinderDownloads()
+            try await retry.refresh(local)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        stalled.cancel()
+        do {
+            try await stalled.value
+            XCTFail("Cancelled scan succeeded")
+        } catch is CancellationError {}
     }
 }

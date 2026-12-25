@@ -5,13 +5,41 @@ import FinderKit
 import Foundation
 import XCTest
 
+private final class FinderPage: NSObject, NSFileProviderEnumerationObserver {
+    private var items: [ProviderItem] = []
+    private var reply: CheckedContinuation<[ProviderItem], Error>?
+
+    static func read(_ parent: NSFileProviderItemIdentifier, link: ProviderLink) async throws -> [ProviderItem] {
+        let enumerator = try ProviderEnumerator(parent, link: link)
+        defer { enumerator.invalidate() }
+        let page = FinderPage()
+        return try await withCheckedThrowingContinuation { result in
+            page.reply = result
+            enumerator.enumerateItems(for: page, startingAt: NSFileProviderPage(NSFileProviderPage.initialPageSortedByName as Data))
+        }
+    }
+    func didEnumerate(_ batch: [NSFileProviderItem]) {
+        items.append(contentsOf: batch.compactMap { $0 as? ProviderItem })
+    }
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        XCTAssertNil(nextPage)
+        reply?.resume(returning: items)
+        reply = nil
+    }
+    func finishEnumeratingWithError(_ error: Error) {
+        reply?.resume(throwing: error)
+        reply = nil
+    }
+}
+
 extension DriveUITests {
     /// Exercise the actual extension and its restricted XPC interface with
     /// real SDK data. Never add a system domain from the ordinary test suite.
     func exerciseFinderBridge(_ worker: Worker, root: URL, onlineOnly: String) async throws {
         let link = ProviderLink("test")
         let connection = NSXPCConnection(listenerEndpoint: try link.makeListenerEndpoint())
-        let host = FinderHost(worker)
+        let downloadsChanged = expectation(description: "File Provider signalled a materialization change")
+        let host = FinderHost(worker, changed: { downloadsChanged.fulfill() })
         defer { host.invalidate(); connection.invalidate(); link.invalidate() }
         connection.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
         connection.remoteObjectInterface = NSXPCInterface(with: DriveFinderHandshake.self)
@@ -27,6 +55,27 @@ extension DriveUITests {
         XCTAssertEqual(file.name, "Outline.txt")
         let folder = root.appendingPathComponent("Provider", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        link.signalDownloads()
+        await fulfillment(of: [downloadsChanged], timeout: 3)
+        let top = try await FinderPage.read(.rootContainer, link: link)
+        let shared = try XCTUnwrap(top.first { $0.filename == "Shared project" })
+        XCTAssertTrue(shared.contentType.conforms(to: .folder))
+        XCTAssertTrue(shared.capabilities.contains(.allowsContentEnumerating))
+        XCTAssertFalse(shared.capabilities.contains(.allowsDeleting))
+        XCTAssertTrue(shared.capabilities.contains(.allowsAddingSubItems))
+        let children = try await FinderPage.read(shared.itemIdentifier, link: link)
+        let research = try XCTUnwrap(children.first { $0.filename == "Research" })
+        XCTAssertEqual(research.parentItemIdentifier, shared.itemIdentifier)
+        let entries = try await FinderPage.read(research.itemIdentifier, link: link)
+        let empty = try XCTUnwrap(entries.first { $0.filename == "Empty" })
+        let none = try await FinderPage.read(empty.itemIdentifier, link: link)
+        XCTAssertTrue(none.isEmpty)
+        let note = try XCTUnwrap(entries.first { $0.filename == "Field notes.txt" })
+        XCTAssertEqual(note.parentItemIdentifier, research.itemIdentifier)
+        let (noteURL, _) = try await ProviderFiles.fetch(note.itemIdentifier, version: note.itemVersion, to: folder,
+                                                        link: link, progress: Progress(totalUnitCount: 1))
+        XCTAssertEqual(try String(contentsOf: noteURL, encoding: .utf8), "Verified in the child space")
+        try FileManager.default.removeItem(at: noteURL)
         let item = ProviderItem(file)
         let (url, loaded) = try await ProviderFiles.fetch(item.itemIdentifier, version: item.itemVersion, to: folder,
                                                           link: link, progress: Progress(totalUnitCount: 1))

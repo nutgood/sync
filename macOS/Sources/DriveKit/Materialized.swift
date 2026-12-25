@@ -29,11 +29,11 @@ package struct FinderDownloads {
 
         // Capture the anchor before walking pages, then catch up with any
         // downloads and evictions that raced that walk.
-        let start: NSFileProviderSyncAnchor? = await withCheckedContinuation { continuation in
-            if enumerator.currentSyncAnchor?(completionHandler: { continuation.resume(returning: $0) }) == nil {
-                continuation.resume(returning: nil)
+        let start = try await MaterializedPage.read { page in
+            if enumerator.currentSyncAnchor?(completionHandler: { page.captured($0) }) == nil {
+                page.captured(nil)
             }
-        }
+        }.anchor
         var ids = Set<String>()
         var page: NSFileProviderPage? = NSFileProviderPage(Data())
         while let token = page {
@@ -74,7 +74,7 @@ package struct FinderDownloads {
     }
 }
 
-private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserver, NSFileProviderChangeObserver {
+private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserver, NSFileProviderChangeObserver, @unchecked Sendable {
     struct Batch {
         var added = Set<String>()
         var removed = Set<String>()
@@ -88,11 +88,23 @@ private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserve
 
     static func read(_ begin: (MaterializedPage) -> Void) async throws -> Batch {
         let observer = MaterializedPage()
-        defer { withExtendedLifetime(observer) {} }
-        return try await withCheckedThrowingContinuation { continuation in
-            observer.pending = continuation
-            begin(observer)
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            observer.finishEnumeratingWithError(URLError(.timedOut))
         }
+        defer { deadline.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                observer.lock.withLock { observer.pending = continuation }
+                if Task.isCancelled { observer.finishEnumeratingWithError(CancellationError()) }
+                else { begin(observer) }
+            }
+        } onCancel: {
+            observer.finishEnumeratingWithError(CancellationError())
+        }
+    }
+    func captured(_ anchor: NSFileProviderSyncAnchor?) {
+        finish { $0.anchor = anchor; return .success($0) }
     }
 
     func didEnumerate(_ items: [NSFileProviderItem]) { didUpdate(items) }

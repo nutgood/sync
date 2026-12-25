@@ -23,7 +23,7 @@ struct Organize: View {
     private var stale: Bool { model.library.workerRevision != revision }
     private var choices: [Item] {
         model.library.items.filter {
-            $0.folder && $0.available && $0.id != item.id && !$0.path.hasPrefix(item.path + "/") &&
+            $0.folder && $0.writable && $0.share == item.share && $0.id != item.id && !$0.path.hasPrefix(item.path + "/") &&
             (query.isEmpty || $0.path.localizedStandardContains(query))
         }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
@@ -66,7 +66,7 @@ struct Organize: View {
             case .move:
                 TextField("Find a destination", text: $query).autocorrectionDisabled()
                 List(selection: $destination) {
-                    Label("My Drive", systemImage: "externaldrive.fill").tag(Item.root)
+                    if item.share == nil { Label("My Drive", systemImage: "externaldrive.fill").tag(Item.root) }
                     ForEach(choices) { folder in
                         HStack {
                             ItemIcon(name: folder.name, kind: "folder", size: 22)

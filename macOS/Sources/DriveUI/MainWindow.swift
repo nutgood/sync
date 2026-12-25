@@ -2,6 +2,46 @@ import AppKit
 import DriveKit
 import SwiftUI
 
+private struct FolderBranch: View {
+    @EnvironmentObject private var model: DriveModel
+    let item: Item
+
+    private var expanded: Binding<Bool> {
+        Binding(get: { model.expandedFolders.contains(item.id) }, set: { isOpen in
+            if isOpen { model.expandedFolders.insert(item.id) }
+            else { model.expandedFolders.remove(item.id) }
+        })
+    }
+
+    private var label: some View {
+        let current = model.tab == .drive && model.parent == item.id && model.search.isEmpty
+        return Button { model.go(.drive, folder: item.id) } label: {
+            HStack(spacing: 7) {
+                Image(systemName: item.shareRoot ? "folder.fill.badge.person.crop" : "folder.fill")
+                    .symbolRenderingMode(.hierarchical).foregroundStyle(Color.accentColor).frame(width: 18)
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                    .fontWeight(current ? .semibold : .regular)
+                Spacer(minLength: 0)
+            }
+            .frame(height: 26).padding(.horizontal, 5).contentShape(Rectangle())
+            .background(current ? Color.accentColor.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(current ? .isSelected : [])
+        .help(item.path).contextMenu { FileActions(item: item) }
+    }
+
+    var body: some View {
+        let folders = model.library.folders(in: item.id)
+        if folders.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: expanded) {
+                ForEach(folders) { child in FolderBranch(item: child) }
+            } label: { label }
+        }
+    }
+}
+
 private struct Sidebar: View {
     @EnvironmentObject private var model: DriveModel
     let status: Status
@@ -26,7 +66,7 @@ private struct Sidebar: View {
     }
 
     private func link(_ tab: Destination, count: Int = 0) -> some View {
-        row(tab.rawValue, icon: tab.icon, current: model.tab == tab, count: count) { model.go(tab) }
+        row(tab.rawValue, icon: tab.icon, current: model.tab == tab && (tab != .drive || model.parent == Item.root), count: count) { model.go(tab) }
     }
 
     var body: some View {
@@ -36,6 +76,12 @@ private struct Sidebar: View {
                 link(.recent)
                 link(.favorites)
                 link(.offline)
+            }
+            let roots = model.library.folders(in: Item.root)
+            if !roots.isEmpty {
+                Section("Folders") {
+                    ForEach(roots) { item in FolderBranch(item: item) }
+                }
             }
             Section {
                 link(.activity, count: status.pending)
@@ -116,7 +162,7 @@ private struct ConnectedDrive: View {
             .frame(minWidth: 550, minHeight: 415)
             .toolbar {
                 ToolbarItem(placement: .navigation) {
-                    Button { model.go(.drive, folder: model.current?.parent ?? Item.root) } label: {
+                    Button { model.enclosingFolder() } label: {
                         Label("Enclosing folder", systemImage: "chevron.left")
                     }
                     .disabled(model.parent == Item.root || !model.search.isEmpty)
@@ -162,8 +208,18 @@ package struct AppCommands: Commands {
             Divider()
             Button("New Folder…") { openWindow(id: "drive"); model.panel = .newFolder }
                 .keyboardShortcut("n", modifiers: [.shift, .command])
-                .disabled(model.status?.ready != true || model.tab != .drive || model.status?.paused == true)
+                .disabled(!model.canImport || model.status?.paused == true)
             Button("Add Files…") { model.chooseImport() }.keyboardShortcut("o").disabled(!model.canImport)
+        }
+        CommandMenu("Go") {
+            Button("Open Selection") { if let item = model.chosen { model.show(item) } }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+                .disabled(model.chosen == nil || !model.tab.showsItems)
+            Button("Enclosing Folder") { model.enclosingFolder() }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+                .disabled(model.parent == Item.root || !model.search.isEmpty)
+            Button("My Drive") { model.go(.drive); openWindow(id: "drive") }
+                .keyboardShortcut("1").disabled(model.status?.ready != true)
         }
         CommandMenu("Sync") {
             Button("Sync Now") { model.send("refresh") }.keyboardShortcut("r")
