@@ -105,6 +105,12 @@ async fn subscribe_while_appending_across_replicas() {
 #[ignore = "reconnect benchmark with disposable PostgreSQL or FoundationDB and S3"]
 async fn subscribe_across_replicas() {
     let (writer, reader) = H::cluster_pair().await;
+    let backend = if writer.srv.server().state().meta.postgres().is_some() {
+        "postgres"
+    } else {
+        "foundationdb"
+    };
+    println!("REPLICAS database={backend}");
     let (owner, session) = person(&writer, "owner@example.org").await;
     let mut clients = vec![(owner, session)];
     for i in 1..8 {
