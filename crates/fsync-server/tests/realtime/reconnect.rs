@@ -26,6 +26,9 @@ async fn subscribe_across_replicas() {
             keyring_n: 1,
         });
     }
+    // Clients reconnect in space ID order. Every device presents the
+    // same page boundaries, including when it connects to a different API.
+    spaces.sort_unstable_by_key(|s| s.space_id.0);
     for page in spaces.chunks(16) {
         let ids = page.iter().map(|s| s.space_id.0).collect::<Vec<_>>();
         let members = clients[1..]
@@ -46,8 +49,10 @@ async fn subscribe_across_replicas() {
     for (count, width) in [(20, 1), (1_000, 1), (1_000, 8)] {
         // Round zero populates missing device positions and warms the caches.
         for trial in 0..=5 {
-            let sockets =
-                join_all(clients[..width].iter().map(|(_, s)| Ws::login(&reader, s))).await;
+            let sockets = join_all(clients[..width].iter().enumerate().map(|(index, (_, s))| {
+                Ws::login(if index % 2 == 0 { &reader } else { &writer }, s)
+            }))
+            .await;
             let payload = Message::new(
                 3,
                 Frame::Subscribe(Subscribe {
