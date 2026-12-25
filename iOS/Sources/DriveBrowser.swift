@@ -47,7 +47,7 @@ struct DriveBrowser: View {
             .navigationTitle("Drive")
             .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
         } detail: {
-            section(drive.area)
+            section(drive.area).id(drive.area)
         }
         .navigationSplitViewStyle(.balanced)
     }
@@ -56,7 +56,9 @@ struct DriveBrowser: View {
         // Keep one typed stack in the detail column. Switching between a bound
         // folder stack and an unbound stack can trap inside NavigationSplitView.
         NavigationStack(path: Binding(
-            get: { drive.trails[area] ?? [] }, set: { drive.trails[area] = $0 }
+            get: { drive.trails[area] ?? [] },
+            // A section being replaced writes an empty path on its way out.
+            set: { if area == drive.area { drive.trails[area] = $0 } }
         )) {
             Group {
                 switch area {
