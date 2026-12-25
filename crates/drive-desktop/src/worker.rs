@@ -32,6 +32,7 @@ mod activity;
 mod devices;
 mod editor;
 pub(crate) mod locations;
+mod ranges;
 mod spaces;
 mod status;
 mod transfers;
@@ -146,6 +147,16 @@ enum Command {
         node: NodeId,
         on: bool,
     },
+    ReadRange {
+        ticket: String,
+        node: NodeId,
+        version: fsync_client::VersionId,
+        offset: u64,
+        length: u32,
+    },
+    CancelRange {
+        ticket: String,
+    },
     OpenText {
         node: NodeId,
         version: fsync_client::VersionId,
@@ -229,6 +240,7 @@ enum Notice {
     Paired(u64, Result<EnrollmentOutcome>),
     Scanned(Result<Outcome>),
     Usage(u64, u64),
+    RangeReady(String, u64, Result<Vec<u8>>),
     StorageRead(u64, NodeId, fsync_client::SpaceId, Result<Value>),
     Refreshed(Result<()>),
     Transferred(u64, Result<Value>),
@@ -279,6 +291,7 @@ struct Worker {
     pair_ticket: u64,
     transfer: Option<TransferJob>,
     editor: Option<editor::Draft>,
+    ranges: BTreeMap<String, ranges::Job>,
     finder: Option<crate::finder::Finder>,
     finder_jobs: BTreeMap<String, activity::FinderJob>,
     recorded: BTreeMap<NodeId, (&'static str, Instant)>,
@@ -332,6 +345,7 @@ impl Worker {
             pair_ticket: 0,
             transfer: None,
             editor: None,
+            ranges: BTreeMap::new(),
             finder: None,
             finder_jobs: BTreeMap::new(),
             recorded: BTreeMap::new(),
@@ -729,6 +743,7 @@ impl Worker {
                 Event::DeviceRemoved => {
                     self.removed = true;
                     self.phase = "removed";
+                    self.cancel_ranges()?;
                     self.cancel_transfer();
                     self.cancel_finder();
                     self.control.stop.set(true);
@@ -740,6 +755,7 @@ impl Worker {
                     self.library()?;
                 }
                 Event::DeviceVerificationRequired => {
+                    self.cancel_ranges()?;
                     self.creds.requested.set(true);
                 }
                 Event::EnrollmentRequested { .. } => {
@@ -785,6 +801,7 @@ impl Worker {
                 reply?;
             }
             Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::RangeReady(ticket, id, result) => self.range_ready(ticket, id, result)?,
             Notice::StorageRead(id, node, space, result) => {
                 // A slow network request can finish after logout, a pool
                 // change or a shortcut being repointed.
@@ -907,6 +924,7 @@ impl Worker {
     }
     async fn shut_down(&mut self) {
         self.control.stop.set(true);
+        self.ranges.clear();
         self.cancel_transfer();
         self.cancel_finder();
         if let Some(h) = self.pairing.take() {

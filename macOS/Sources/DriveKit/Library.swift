@@ -325,6 +325,7 @@ package struct Reply: Decodable {
     package let backup, code, fingerprint: String?
     package let groups: [Int]?
     package let token, name, text: String?
+    package let rangeData: Data?
     #if os(macOS)
     package let selection: LocationPreview?
     #endif

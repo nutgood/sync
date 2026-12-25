@@ -89,7 +89,13 @@ impl Worker {
         if self.linking
             && !matches!(
                 cmd,
-                CancelTransfer | CancelFinder { .. } | Activity | Library | Changed | Devices
+                CancelTransfer
+                    | CancelRange { .. }
+                    | CancelFinder { .. }
+                    | Activity
+                    | Library
+                    | Changed
+                    | Devices
             )
         {
             return Err(message("Wait for the current location check to finish."));
@@ -249,6 +255,7 @@ impl Worker {
             Pause { on } => {
                 self.phase_is(&["ready"])?;
                 if on {
+                    self.cancel_ranges()?;
                     self.cancel_finder();
                 }
                 let mut p = self.profile()?;
@@ -363,6 +370,17 @@ impl Worker {
                 }
                 self.schedule(Duration::ZERO);
             }
+            ReadRange {
+                ticket,
+                node,
+                version,
+                offset,
+                length,
+            } => {
+                self.read_range(id, ticket, node, version, offset, length)?;
+                return Ok(None);
+            }
+            CancelRange { ticket } => self.cancel_range(&ticket)?,
             OpenText { node, version } => return Ok(Some(self.open_text(node, version).await?)),
             SaveText { node, token, text } => self.save_text(node, token, text).await?,
             CreateDocument { parent, name } => {
@@ -567,6 +585,7 @@ impl Worker {
                         "Wait for pending changes to finish before disconnecting.",
                     ));
                 }
+                self.cancel_ranges()?;
                 self.control.stop.set(true);
                 if let Some(h) = self.pairing.take() {
                     h.abort();

@@ -42,7 +42,7 @@ type Reply = {
   };
   plan?: {space_id: string; name: string; files: number; folders: number; bytes: number; ticket: string};
   code?: string; fingerprint?: string; backup?: string; groups?: number[];
-  node?: string; token?: string; text?: string;
+  node?: string; token?: string; text?: string; rangeData?: string;
   finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; refetch?: boolean; anchor?: string; bytes?: number };
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
   items?: { id: string; name: string }[]; snapshot?: string;
@@ -597,6 +597,57 @@ for (const shared of [false, true]) {
     }
   });
 }
+
+test("native media seeks read exact bytes and stop on pause or replacement", async ({ page }) => {
+  const host = server("FILES");
+  const phone = new Desktop(host.data);
+  const mirror = join(host.data, "Offline");
+  const name = "Project.bin";
+  const current = () => phone.items.find(i => i.path === name);
+  try {
+    await host.start(true, assets);
+    await register(page, host.setup);
+    const data = randomBytes(5 * 1024 * 1024 + 29);
+    await add(page, name, data, "application/octet-stream");
+    await sync(page);
+    await phone.unlock(randomBytes(32).toString("hex"));
+    await phone.send("inspect", {drive: host.origin});
+    await phone.send("password", {username: "robin", password});
+    await openHome(phone);
+    await approveMac(phone, page);
+    await phone.send("configure", {path:mirror,selection:{all:false,exceptions:[]}});
+    await expect.poll(() => current()?.version).toBeTruthy();
+    const file = current()!;
+    let serial = 0;
+    const seek = (offset: number, length: number, ticket = String(++serial)) =>
+      phone.send("readRange", {node:file.id,version:file.version,offset,length,ticket});
+    const check = async (offset: number, length: number) => {
+      const result = await seek(offset,length);
+      expect(Buffer.from(result.rangeData!, "base64").equals(data.subarray(offset,offset+length))).toBe(true);
+    };
+    await Promise.all([check(data.length-512,512), check(0,2), check(1048573,1048576)]);
+    await expect(seek(data.length-1,2)).rejects.toThrow(/range/);
+    await expect(seek(0,1048577)).rejects.toThrow(/range/);
+    const pending = seek(3145728, 1048576, "previous");
+    await phone.send("cancelRange", {ticket:"previous"});
+    const result = await pending;
+    expect(result.cancelled || Buffer.from(result.rangeData!, "base64").equals(data.subarray(3145728,4194304))).toBeTruthy();
+    await phone.send("pause", {on:true});
+    await expect(seek(0,2)).rejects.toThrow(/Resume sync/);
+    await phone.send("pause", {on:false});
+    await check(data.length-1,1);
+    await expect(readFile(join(mirror,name))).rejects.toThrow(/ENOENT/);
+    const choosing = page.waitForEvent("filechooser");
+    await action(page,name,"Upload new version");
+    await (await choosing).setFiles({name,mimeType:"application/octet-stream",buffer:Buffer.from("New version")});
+    await sync(page);
+    await expect.poll(() => current()?.version).not.toBe(file.version);
+    await expect(seek(0,2)).rejects.toThrow(/changed/);
+  } finally {
+    await phone.stop();
+    await host.cleanup();
+  }
+});
 
 test("native text edits merge concurrent document changes and keep a replaced file intact", async ({ page }) => {
   const host = server("FILES");
