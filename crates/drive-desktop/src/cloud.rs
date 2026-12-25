@@ -42,6 +42,9 @@ pub struct Item {
     /// home mirror or a linked local folder.
     pub share: Option<NodeId>,
     pub read_only: bool,
+    /// A separate, owned top-level space, projected after mirror reconciliation.
+    pub space_root: bool,
+    pub confidentiality: fsync_client::Confidentiality,
     #[serde(skip)]
     pub mount: Option<fsync_client::SpaceId>,
     #[serde(skip)]
@@ -107,6 +110,7 @@ impl Cloud {
         location: Option<&Location>,
     ) -> Result<Self> {
         require_ready(space)?;
+        let confidentiality = space.confidentiality()?;
         let listing = space.directory().await?;
         let mut single = None;
         let mut start = ROOT;
@@ -207,6 +211,8 @@ impl Cloud {
                     linked: false,
                     share: None,
                     read_only: false,
+                    space_root: false,
+                    confidentiality,
                     mount: row.mount,
                     size: row
                         .size

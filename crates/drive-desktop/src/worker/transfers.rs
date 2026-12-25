@@ -45,6 +45,86 @@ impl Worker {
         });
     }
 
+    pub(super) fn copy_entry(
+        &mut self,
+        id: u64,
+        node: NodeId,
+        version: VersionId,
+        parent: NodeId,
+        name: String,
+        mode: fsync_client::Confidentiality,
+    ) -> Result<()> {
+        self.can_transfer()?;
+        let item = self
+            .items
+            .iter()
+            .find(|i| {
+                i.id == node
+                    && i.available
+                    && i.version == Some(version)
+                    && (i.file() || i.document())
+            })
+            .ok_or(Error::Changed)?;
+        let document = item.document();
+        let name = name.trim().to_string();
+        if !crate::disk::usable(&name) || (document && !crate::documents::is_document_name(&name)) {
+            return Err(message(
+                "Choose a name Finder can display. Keep .txt for collaborative documents.",
+            ));
+        }
+        // Destination choices are owned roots only. Child spaces may have a
+        // different set of readers, even when the confidentiality matches.
+        let path = if parent == fsync_tree::ROOT {
+            name.clone()
+        } else {
+            let dest = self
+                .items
+                .iter()
+                .find(|i| i.id == parent && i.space_root && i.folder() && !i.read_only)
+                .ok_or(Error::Changed)?;
+            child(&dest.path, &name)
+        };
+        let folded = fold(&name);
+        if self
+            .items
+            .iter()
+            .any(|i| i.parent == parent && fold(leaf(&i.path)) == folded)
+        {
+            return Err(message(
+                "An item with this name already exists in that space.",
+            ));
+        }
+        let from = self.target(node, false)?;
+        let to = self.target(parent, true)?;
+        let size = item.size;
+        let job = TransferJob {
+            upload: true,
+            path,
+            total: Rc::new(Cell::new(size)),
+            transfer: self.session()?.transfer(),
+        };
+        self.transfer(id, job, async move {
+            let source = get_node(from.space, from.node).await?;
+            let folder = get_node(to.space.clone(), to.node).await?;
+            let new_id = if document {
+                source
+                    .document()
+                    .await?
+                    .copy_to(version.0, &folder, &name, mode)
+                    .await?
+                    .node()
+                    .id()
+            } else {
+                source
+                    .copy_file_to(version, &folder, &name, mode)
+                    .await?
+                    .id()
+            };
+            Ok(json!({"node":to.visible(new_id),"bytes":size}))
+        });
+        Ok(())
+    }
+
     pub(super) fn upload(&mut self, id: u64, parent: NodeId, source: PathBuf) -> Result<()> {
         self.can_transfer()?;
         // The picker supplied one source. Never enumerate its containing

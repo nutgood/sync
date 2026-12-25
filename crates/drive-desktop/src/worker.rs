@@ -30,6 +30,7 @@ mod actions;
 mod activity;
 mod devices;
 pub(crate) mod locations;
+mod spaces;
 mod status;
 mod transfers;
 mod trash;
@@ -53,6 +54,16 @@ enum Command {
     BeginOidc,
     FinishOidc {
         callback: String,
+    },
+    OpenReadable,
+    UnlockSpaces,
+    CancelUnlock,
+    ConfirmBackup {
+        answers: Vec<(u8, String)>,
+    },
+    CreateSpace {
+        name: String,
+        confidentiality: fsync_client::Confidentiality,
     },
     Pair,
     CancelPair,
@@ -139,6 +150,13 @@ enum Command {
         node: NodeId,
         revision: u64,
     },
+    CopyEntry {
+        node: NodeId,
+        version: fsync_client::VersionId,
+        parent: NodeId,
+        name: String,
+        confidentiality: fsync_client::Confidentiality,
+    },
     Upload {
         parent: NodeId,
         source: PathBuf,
@@ -185,7 +203,7 @@ const SAFETY_SCAN: Duration = Duration::from_secs(90);
 enum Notice {
     Event(Event),
     Stopped,
-    Paired(Result<EnrollmentOutcome>),
+    Paired(u64, Result<EnrollmentOutcome>),
     Scanned(Result<Outcome>),
     Usage(u64, u64),
     Refreshed(Result<()>),
@@ -233,6 +251,7 @@ struct Worker {
     network: Network,
     runner: Option<JoinHandle<()>>,
     pairing: Option<JoinHandle<()>>,
+    pair_ticket: u64,
     transfer: Option<TransferJob>,
     finder: Option<crate::finder::Finder>,
     finder_jobs: BTreeMap<String, activity::FinderJob>,
@@ -281,6 +300,7 @@ impl Worker {
             network: Network::default(),
             runner: None,
             pairing: None,
+            pair_ticket: 0,
             transfer: None,
             finder: None,
             finder_jobs: BTreeMap::new(),
@@ -384,7 +404,7 @@ impl Worker {
         self.site = Some(p.site);
         self.label = p.label;
         self.phase = "login";
-        if p.has_primary {
+        if p.has_primary || (p.readable_home && p.space.is_some()) {
             self.phase = "opening";
             self.open().await?;
             self.activate().await?;
@@ -413,6 +433,7 @@ impl Worker {
             selection: Selection::default(),
             paused: false,
             has_primary: false,
+            readable_home: false,
             ask_before_delete: false,
         });
         p.name = login.name;
@@ -421,7 +442,9 @@ impl Worker {
         self.detail = None;
         let s = self.session()?;
         match s.account_status() {
-            AccountStatus::Ready { .. } if p.has_primary => {
+            AccountStatus::Ready { .. }
+                if p.has_primary || (p.readable_home && s.plaintext_only()) =>
+            {
                 self.network.pause(false);
                 s.me().await?;
                 self.activate().await
@@ -431,7 +454,16 @@ impl Worker {
                 Ok(())
             }
             AccountStatus::NoAccount if !p.has_primary => {
-                self.phase = "device";
+                self.phase = if self.needs_readable_consent().await? {
+                    "storage"
+                } else {
+                    "device"
+                };
+                Ok(())
+            }
+            AccountStatus::MasterKeyUnconfirmed { .. } if p.readable_home => {
+                // Recover an interrupted first login without discarding its pending key.
+                self.phase = "storage";
                 Ok(())
             }
             AccountStatus::Ready { .. } => {
@@ -448,10 +480,15 @@ impl Worker {
         if self.pairing.is_some() {
             return Err(message("Already waiting for approval."));
         }
-        self.phase = "pairing";
+        if !s.plaintext_only() {
+            self.phase = "pairing";
+        }
+        self.pair_ticket += 1;
+        let ticket = self.pair_ticket;
         let tx = self.tx.clone();
         self.pairing = Some(tokio::task::spawn_local(async move {
             let _ = tx.send(Notice::Paired(
+                ticket,
                 s.await_enrollment().await.map_err(Error::from),
             ));
         }));
@@ -461,25 +498,54 @@ impl Worker {
         let mut p = self.profile()?;
         p.has_primary = true;
         self.db.configure(&p)?;
+        if self.home.is_some() {
+            // Adding the primary key must not replace the running home,
+            // reset its mirror, or discard offline work.
+            self.schedule(Duration::ZERO);
+            self.detail = None;
+            return self.refresh(false);
+        }
         self.phase = "opening";
         self.activate().await
     }
     async fn activate(&mut self) -> Result<()> {
         let mut profile = self.profile()?;
         let sync = self.session()?.clone();
-        if !profile.has_primary || !matches!(sync.account_status(), AccountStatus::Ready { .. }) {
+        if !(profile.has_primary || (profile.readable_home && sync.plaintext_only()))
+            || !matches!(sync.account_status(), AccountStatus::Ready { .. })
+        {
             self.phase = "restricted";
             return Ok(());
         }
         let space = match profile.space {
             Some(id) => sync.space_by_id(id).await?,
             None => {
-                let home = sync.space(client::HOME).await?;
+                let mode = if profile.readable_home {
+                    fsync_client::Confidentiality::Plaintext
+                } else {
+                    fsync_client::Confidentiality::E2ee
+                };
+                let home = sync.home(client::HOME, mode).await?;
+                if home.confidentiality()? != mode {
+                    if !profile.readable_home {
+                        self.phase = "storage";
+                        return Ok(());
+                    }
+                    return Err(message(
+                        "My Drive changed. Verify this account on the web before continuing.",
+                    ));
+                }
                 profile.space = Some(home.id());
                 self.db.configure(&profile)?;
                 home
             }
         };
+        if !profile.readable_home
+            && space.confidentiality()? == fsync_client::Confidentiality::Plaintext
+        {
+            self.phase = "storage";
+            return Ok(());
+        }
         self.home = Some(space);
         self.phase = if profile.binding.is_some() {
             "ready"
@@ -646,12 +712,15 @@ impl Worker {
                 self.detail = Some("The sync engine stopped. Quit and reopen Drive.".into());
                 self.control.stop.set(true);
             }
-            Notice::Paired(result) => {
-                self.pairing.take();
-                if self.phase != "pairing" {
+            Notice::Paired(ticket, result) => {
+                if self.pair_ticket != ticket || self.pairing.take().is_none() {
                     return Ok(());
                 }
-                self.phase = "device";
+                if self.phase == "pairing" {
+                    self.phase = "device";
+                } else if self.phase != "ready" {
+                    return Ok(());
+                }
                 match result? {
                     EnrollmentOutcome::Approved {
                         key: KeyChoice::Primary,

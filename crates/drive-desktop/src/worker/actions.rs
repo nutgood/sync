@@ -139,6 +139,14 @@ impl Worker {
                 let login = attempt.complete(self.site()?, &callback).await?;
                 self.authenticated(login).await?;
             }
+            OpenReadable => self.open_readable().await?,
+            UnlockSpaces => return Ok(Some(self.unlock_spaces().await?)),
+            CancelUnlock => self.cancel_unlock().await?,
+            ConfirmBackup { answers } => self.confirm_backup(answers).await?,
+            CreateSpace {
+                name,
+                confidentiality,
+            } => return Ok(Some(self.new_space(name, confidentiality).await?)),
             Pair => {
                 self.phase_is(&["device"])?;
                 self.session()?
@@ -457,6 +465,16 @@ impl Worker {
                     return Err(Error::Changed);
                 }
                 self.schedule(Duration::ZERO);
+            }
+            CopyEntry {
+                node,
+                version,
+                parent,
+                name,
+                confidentiality,
+            } => {
+                self.copy_entry(id, node, version, parent, name, confidentiality)?;
+                return Ok(None);
             }
             Upload { parent, source } => {
                 self.upload(id, parent, source)?;

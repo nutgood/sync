@@ -7,7 +7,7 @@
 use crate::{
     Error, Result,
     cloud::{self, Cloud, Item},
-    disk::child,
+    disk::{child, fold, usable},
     message,
 };
 use fsync_client::{Directory, NodeId, NodeKind, Space, SpaceId, Sync};
@@ -22,6 +22,7 @@ struct Branch {
 
 #[derive(Default)]
 pub(crate) struct Mounts {
+    roots: BTreeSet<SpaceId>,
     branches: BTreeMap<SpaceId, Branch>,
     routes: BTreeMap<NodeId, (SpaceId, NodeId, NodeId)>,
     missing: BTreeSet<SpaceId>,
@@ -59,6 +60,61 @@ fn project(root: NodeId, space: SpaceId, node: NodeId) -> NodeId {
     hash.update(space.as_bytes());
     hash.update(node.as_bytes());
     NodeId::from_bytes(&hash.finalize().as_bytes()[..16]).expect("16 bytes")
+}
+
+/// An owned space has no shortcut node in the home directory. Use a stable
+/// identity even when a home item claims the space's preferred display name.
+pub fn root_id(space: SpaceId) -> NodeId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"drive:owned-space:v1");
+    hash.update(space.as_bytes());
+    NodeId::from_bytes(&hash.finalize().as_bytes()[..16]).expect("16 bytes")
+}
+
+fn reserve_name(names: &mut BTreeSet<String>, proposed: &str) -> String {
+    let base = if usable(proposed) { proposed } else { "Space" };
+    if names.insert(fold(base)) {
+        return base.to_owned();
+    }
+    for n in 1.. {
+        let tag = if n == 1 {
+            " (space)".to_owned()
+        } else {
+            format!(" (space {n})")
+        };
+        let mut stem = base;
+        while stem.len() + tag.len() > 255 {
+            stem = &stem[..stem.char_indices().next_back().expect("nonempty").0];
+        }
+        let candidate = format!("{stem}{tag}");
+        if names.insert(fold(&candidate)) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn owned_roots<'a>(
+    sync: &Sync,
+    home: &Space,
+    spaces: impl Iterator<Item = &'a fsync_client::SpaceInfo>,
+) -> Result<BTreeSet<SpaceId>> {
+    let fsync_client::AccountStatus::Ready { account_id, .. } = sync.account_status() else {
+        return Err(message("Sign in again."));
+    };
+    Ok(spaces
+        .filter(|s| {
+            s.space_id != home.id()
+                && s.parent.is_none()
+                && s.owner == account_id
+                && s.namespace == crate::client::NAMESPACE
+                && s.fault.is_none()
+                && s.confidentiality.is_some_and(|c| {
+                    !sync.plaintext_only() || c == fsync_client::Confidentiality::Plaintext
+                })
+        })
+        .map(|s| s.space_id)
+        .collect())
 }
 
 impl Mounts {
@@ -107,12 +163,10 @@ impl Mounts {
     }
 
     /// Home and its mounted spaces have independent change streams.
-    pub async fn current(&self, sync: &Sync) -> Result<bool> {
-        if !self.missing.is_empty()
-            && sync
-                .followed_spaces()?
-                .iter()
-                .any(|s| self.missing.contains(&s.space_id))
+    pub async fn current(&self, sync: &Sync, home: &Space) -> Result<bool> {
+        let followed = sync.followed_spaces()?;
+        if self.roots != owned_roots(sync, home, followed.iter())?
+            || followed.iter().any(|s| self.missing.contains(&s.space_id))
         {
             return Ok(false);
         }
@@ -134,36 +188,49 @@ impl Mounts {
     }
 
     pub async fn expand(sync: &Sync, home: &Space, items: &mut Vec<Item>) -> Result<Self> {
-        let mut view = Self::default();
+        let followed: BTreeMap<_, _> = sync
+            .followed_spaces()?
+            .into_iter()
+            .map(|s| (s.space_id, s))
+            .collect();
+        let mut view = Self {
+            roots: owned_roots(sync, home, followed.values())?,
+            ..Default::default()
+        };
+        let mut names: BTreeSet<_> = items
+            .iter()
+            .filter(|i| i.parent == ROOT)
+            .map(|i| fold(&i.path))
+            .collect();
         let mut queue = VecDeque::new();
         for (index, item) in items.iter().enumerate() {
             if let Some(id) = item.mount {
-                queue.push_back((index, home.id(), id, 1));
+                queue.push_back((Some(index), Some(home.id()), id, 1));
             }
+        }
+        for &id in &view.roots {
+            queue.push_back((None, None, id, 1));
         }
         if queue.is_empty() {
             return Ok(view);
         }
         let mut occupied: BTreeSet<_> = items.iter().map(|i| i.id).collect();
         occupied.insert(ROOT);
-        let followed: BTreeMap<_, _> = sync
-            .followed_spaces()?
-            .into_iter()
-            .map(|s| (s.space_id, s))
-            .collect();
         while let Some((index, parent, sid, depth)) = queue.pop_front() {
-            let anchor = &mut items[index];
-            anchor.local = false;
-            anchor.selected = false;
-            anchor.linked = false;
-            anchor.read_only = true;
+            if let Some(index) = index {
+                let anchor = &mut items[index];
+                anchor.local = false;
+                anchor.selected = false;
+                anchor.linked = false;
+                anchor.read_only = true;
+            }
             let Some(info) = followed.get(&sid) else {
                 view.missing.insert(sid);
                 continue;
             };
             // Only the verified parent can introduce this space into the tree.
             // Never follow an arbitrary reference to another account space.
-            if info.parent != Some(parent)
+            if info.parent != parent
                 || info.namespace != crate::client::NAMESPACE
                 || sid == home.id()
                 || depth > 64
@@ -188,6 +255,45 @@ impl Mounts {
                 _ => continue,
             };
             let writable = info.role.can_write();
+            let confidentiality = space.confidentiality()?;
+            let anchor = match index {
+                Some(index) => &mut items[index],
+                None => {
+                    if kind != "folder" || !view.roots.contains(&sid) {
+                        continue;
+                    }
+                    let id = root_id(sid);
+                    if !occupied.insert(id) {
+                        return Err(Error::Changed);
+                    }
+                    let name = reserve_name(&mut names, &entry.name);
+                    items.push(Item {
+                        id,
+                        top: id,
+                        parent: ROOT,
+                        path: name,
+                        kind,
+                        local: false,
+                        selected: false,
+                        linked: false,
+                        size: 0,
+                        modified: None,
+                        version: None,
+                        conflict: false,
+                        available: true,
+                        read_only: !writable,
+                        starred: entry.meta.get(&cloud::star_field(sync)?)
+                            == Some(&fsync_client::MetaValue::Bool(true)),
+                        confidentiality,
+                        space_root: true,
+                        share: Some(id),
+                        mount: None,
+                        content_type: None,
+                    });
+                    items.last_mut().expect("inserted the space root")
+                }
+            };
+            anchor.confidentiality = confidentiality;
             let root = anchor.id;
             let path = anchor.path.clone();
             let top = anchor.top;
@@ -204,8 +310,10 @@ impl Mounts {
             anchor.modified = entry.mtime_ms;
             anchor.content_type = entry.media_type;
             let original = view.routes.insert(root, (sid, root, ROOT));
-            view.shortcuts
-                .insert(root, (parent, original.map_or(root, |(_, _, n)| n)));
+            if let Some(parent) = parent {
+                view.shortcuts
+                    .insert(root, (parent, original.map_or(root, |(_, _, n)| n)));
+            }
             view.branches.insert(
                 sid,
                 Branch {
@@ -230,7 +338,7 @@ impl Mounts {
                 item.selected = false;
                 item.read_only = !writable;
                 if let Some(nested) = item.mount {
-                    queue.push_back((items.len(), sid, nested, depth + 1));
+                    queue.push_back((Some(items.len()), Some(sid), nested, depth + 1));
                 }
                 view.routes.insert(item.id, (sid, root, node));
                 items.push(item);

@@ -120,7 +120,7 @@ impl Catalog {
         cloud::require_ready(space)?;
         if let Some(previous) = &self.listing
             && previous.same_state(&space.directory().await?).await?
-            && self.mounts.current(sync).await?
+            && self.mounts.current(sync, space).await?
         {
             return Ok(());
         }

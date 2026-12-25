@@ -6,7 +6,7 @@ import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { action, add, button, bytes, choose, dialog, field, newFolder, open, sync } from "./actions";
-import { credentials, Instance, expect, finishSetup, password, register, test } from "./fixtures";
+import { credentials, readableHome, Instance, expect, finishSetup, password, register, test } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { Provider } from "./oidc-provider";
 import { split } from "./split";
@@ -29,11 +29,13 @@ function server(scenario: "PAIR" | "OIDC" | "FILES" | "DEVICES") {
 type Status = {
   phase: string; state: string; name: string; paused: boolean; online: boolean; pending: number;
   drive?: string; api?: string;
+  storage?: { confidentiality?: string; plaintextOnly: boolean; readableLogin: boolean; unlocking: boolean };
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
-type Item = { id: string; path: string; parent: string; kind: string; version?: string; available: boolean; local: boolean; starred: boolean; top: string };
+type Item = { spaceRoot?: boolean; confidentiality?: string; id: string; path: string; parent: string; kind: string; version?: string; available: boolean; local: boolean; starred: boolean; top: string };
 type FinderChild = { id: string; parent: string; folder: boolean; name: string; version?: string; metadata: string; shareRoot: boolean; document: boolean };
 type Reply = {
+  code?: string; fingerprint?: string; backup?: string; groups?: number[];
   node?: string;
   finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; refetch?: boolean; anchor?: string; bytes?: number };
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
@@ -95,6 +97,14 @@ class Desktop {
   }
 }
 
+async function openHome(mac: Desktop) {
+  if (readableHome) {
+    expect(mac.status?.phase).toBe("storage");
+    expect(mac.status?.storage?.readableLogin).toBe(false);
+    await mac.send("openReadable");
+  }
+  expect(mac.status?.phase).toBe("device");
+}
 async function approveMac(app: Desktop, page: Page) {
   await app.send("pair");
   expect(app.status?.phase).toBe("pairing");
@@ -123,6 +133,7 @@ test("pair a Mac, mirror both ways, pause, reopen and export a version", async (
     await app.unlock(key);
     await app.send("inspect", { drive: host.origin });
     await app.send("password", { username: "robin", password });
+    await openHome(app);
     expect(app.status?.phase).toBe("device");
     await approveMac(app, page);
     await app.send("configure", { path: folder, selection: all });
@@ -212,6 +223,7 @@ test("return from SSO, recover, restart offline and reconnect without another lo
     const callback = await link.getAttribute("href");
     expect(callback?.startsWith("org.fsync.drive.mac://login/callback?")).toBe(true);
     await app.send("finishOidc", { callback });
+    await openHome(app);
     expect(app.status?.name).toBe(provider.email);
     expect(app.status?.phase).toBe("device");
     await expect(app.send("finishOidc", { callback })).rejects.toThrow();
@@ -283,6 +295,7 @@ test("organize online-only files, reject stale operations and restore from Drive
     await mac.unlock(randomBytes(32).toString("hex"));
     await mac.send("inspect", { drive: host.origin });
     await mac.send("password", { username: "robin", password });
+    await openHome(mac);
     await mac.send("recover", { key });
     const path = join(host.data, "Drive");
     await mac.send("configure", { path, selection: { all: false, exceptions: [] } });
@@ -364,6 +377,7 @@ test("a paired Mac can review and approve a new browser and remove it later", as
     await mac.unlock(randomBytes(32).toString("hex"));
     await mac.send("inspect", { drive: host.origin });
     await mac.send("password", { username: "robin", password });
+    await openHome(mac);
     await mac.send("recover", { key });
     const path = join(host.data, "Drive");
     await mac.send("configure", { path, selection: all });
@@ -422,6 +436,7 @@ test("discover a separate Sync API, pair via OIDC and keep syncing during a Driv
     const link = system.getByRole("link", { name: "Open Drive for Mac" });
     await expect(link).toBeVisible();
     await mac.send("finishOidc", { callback: await link.getAttribute("href") });
+    await openHome(mac);
     expect(mac.status?.name).toBe(provider.email);
     await approveMac(mac, page);
     const path = join(deployment.server.data, "My Drive");
@@ -476,6 +491,7 @@ for (const shared of [false, true]) {
       await mac.unlock(secret);
       await mac.send("inspect", { drive: host.origin });
       await mac.send("password", { username: "robin", password });
+      await openHome(mac);
       await approveMac(mac, page);
       const path = join(host.data, "Drive");
       await mac.send("configure", { path, selection: { all: false, exceptions: [] } });
@@ -612,6 +628,7 @@ test("Finder text saves merge with the rich web document after restart", async (
     await mac.unlock(secret);
     await mac.send("inspect", { drive: host.origin });
     await mac.send("password", { username: "robin", password });
+    await openHome(mac);
     await approveMac(mac, page);
     await mac.send("configure", { path: join(host.data, "Drive"), selection: all });
     await expect.poll(() => mac.status?.state === "synced" && mac.items.map(i => i.path)).toContain("Journal.txt");
@@ -664,4 +681,142 @@ test("Finder text saves merge with the rich web document after restart", async (
     await mac.stop();
     await host.cleanup();
   }
+});
+
+async function mixedHost() {
+  const provider = new Provider();
+  const host = new Instance([], {
+    FSYNC_ALLOW_PLAINTEXT:"true", FSYNC_HOME_CONFIDENTIALITY:"plaintext",
+    FSYNC_PLAINTEXT_LOGIN:"true", FSYNC_LOCAL_LOGIN:"false", FSYNC_OIDC_REGISTRATION:"open",
+  });
+  try {
+    await provider.start();
+    provider.configure(host);
+    await host.start(true, assets);
+    return {host, provider};
+  } catch (error) { await host.cleanup(); await provider.close(); throw error; }
+}
+
+async function readableMac(app: Desktop, key: string, host: Instance, system: Page) {
+  await app.unlock(key);
+  await app.send("inspect", { drive:host.origin });
+  const { url } = await app.send("beginOidc");
+  await system.goto(url!);
+  const link = system.getByRole("link", {name:"Open Drive for Mac"});
+  const callback = await link.getAttribute("href");
+  await app.send("finishOidc", { callback });
+  expect(app.status?.phase).toBe("storage");
+  expect(app.status?.storage?.readableLogin).toBe(true);
+  await app.send("openReadable");
+  expect(app.status?.phase).toBe("folder");
+  expect(app.status?.storage).toMatchObject({plaintextOnly:true, confidentiality:"plaintext"});
+  await app.send("configure", {path:join(host.data, "Drive"), selection:all});
+  await expect.poll(() => app.status?.state).toBe("synced");
+}
+
+test("a readable Mac can start with OIDC, confirm a recovery file and create its own vault", async ({ page }) => {
+  const {host,provider} = await mixedHost();
+  const mac = new Desktop(host.data);
+  try {
+    await readableMac(mac, randomBytes(32).toString("hex"), host, page);
+    const unlock = await mac.send("unlockSpaces");
+    const key = unlock.backup?.split("-");
+    expect(key?.length).toBe(16);
+    expect(JSON.stringify(mac.status).includes("FSMK1")).toBe(false);
+    expect(unlock.groups?.length).toBe(2);
+    expect(unlock.groups!.every(n => n >= 2 && n <= 16)).toBe(true);
+    await expect(mac.send("confirmBackup", {answers:unlock.groups!.map(g=>[g,"?"])})).rejects.toThrow();
+    expect(mac.status?.storage?.plaintextOnly).toBe(true);
+    const challenge = await mac.send("unlockSpaces");
+    await mac.send("confirmBackup", {answers:challenge.groups!.map(g=>[g,key![g-1]])});
+    expect(mac.status?.storage?.plaintextOnly).toBe(false);
+    await mac.send("createSpace", {name:"Vault", confidentiality:"e2ee"});
+    await mac.send("createSpace", {name:"Family", confidentiality:"plaintext"});
+    for (const [name,mode] of [["Vault","e2ee"], ["Family","plaintext"]]) {
+      await expect.poll(() => mac.items.find(i => i.path===name && i.spaceRoot)?.confidentiality).toBe(mode);
+    }
+  } finally { await mac.stop(); await host.cleanup(); await provider.close(); }
+});
+
+test("a fresh Mac opens only the readable home until vault approval, then browses the vault in Finder", async ({ page,browser }) => {
+  const {host,provider} = await mixedHost();
+  const system = await browser.newPage();
+  const key = randomBytes(32).toString("hex");
+  let mac = new Desktop(host.data);
+  const root = "0".repeat(32);
+  async function finder(query: Record<string, unknown>, file?: string) {
+    const reply = await mac.send("finder", { ticket:randomBytes(16).toString("hex"), query, file });
+    expect(reply.finder?.fault).toBeUndefined();
+    return reply.finder!;
+  }
+  try {
+    await page.goto(host.origin);
+    await button(page, "Continue with Northwind").click();
+    await button(page, "Open server-readable drive").click();
+    await add(page, "Welcome.txt", "Visible before vault approval");
+    await sync(page);
+    await button(page, "Unlock encrypted spaces").click();
+    await finishSetup(page, true);
+    await button(page, "New space").click();
+    await field(page, "Space name").fill("Vault");
+    await dialog(page).locator("input[value=e2ee]").check();
+    await button(page, "Create encrypted space").click();
+    await expect(page.getByRole("heading", {name:"Vault",exact:true})).toBeVisible();
+    await add(page, "Private.txt", "My private note");
+    await sync(page);
+
+    await readableMac(mac, key, host, system);
+    const path = join(host.data, "Drive", "Welcome.txt");
+    await expect.poll(() => readFile(path,"utf8").catch(() => "")).toBe("Visible before vault approval");
+    expect(mac.items.map(i=>i.path)).toEqual(["Welcome.txt"]);
+    expect((await finder({op:"page",parent:root})).items!.map(i=>i.name)).toEqual(["Welcome.txt"]);
+    await expect(mac.send("createSpace",{name:"Second",confidentiality:"e2ee"})).rejects.toThrow();
+    await mac.send("unlockSpaces");
+    await mac.send("cancelUnlock");
+    expect(mac.status?.storage?.plaintextOnly).toBe(true);
+    expect(mac.items.map(i=>i.path)).toEqual(["Welcome.txt"]);
+
+    const unlock = await mac.send("unlockSpaces");
+    await button(page,"Devices").click();
+    const approval = dialog(page).locator(".pair-values strong");
+    await expect(approval).toHaveCount(2);
+    expect(unlock.code === await approval.nth(0).innerText() && unlock.fingerprint === await approval.nth(1).innerText()).toBe(true);
+    await field(page, "Both values match my other device").check();
+    await button(page, "Approve device").click();
+    await button(page, "Close").click();
+    await expect.poll(() => mac.status?.storage?.plaintextOnly).toBe(false);
+    await expect.poll(() => mac.items.find(i=>i.path==="Vault/Private.txt")?.confidentiality).toBe("e2ee");
+    const vault = mac.items.find(i=>i.spaceRoot)!;
+    const folder = (await finder({op:"page",parent:root})).items!.find(i=>i.id===vault.id)!;
+    expect(folder).toMatchObject({name:"Vault",folder:true,shareRoot:true});
+    const file = (await finder({op:"page",parent:folder.id})).items!.find(i=>i.name==="Private.txt")!;
+    const dest = join(host.data,"Fetched.txt");
+    await finder({op:"fetch",node:file.id,version:file.version},dest);
+    expect(await readFile(dest,"utf8")).toBe("My private note");
+    await writeFile(dest,"Edited in Finder");
+    await finder({op:"write",node:file.id,metadata:file.metadata,version:file.version},dest);
+    await expect.poll(() => mac.status?.state).toBe("synced");
+    await sync(page);
+    const downloaded = await bytes(page, () => action(page,"Private.txt","Download"));
+    expect(downloaded.data.toString()).toBe("Edited in Finder");
+    const version = mac.items.find(i=>i.id===file.id)?.version;
+    const destination = {node:file.id,version,parent:root,name:"Shared copy.txt"};
+    await expect(mac.send("copyEntry", {...destination,confidentiality:"e2ee"})).rejects.toThrow();
+    await mac.send("copyEntry", {...destination,confidentiality:"plaintext"});
+    await expect.poll(() => readFile(join(host.data,"Drive","Shared copy.txt"),"utf8").catch(()=>"")).toBe("Edited in Finder");
+    await expect.poll(() => mac.status?.state).toBe("synced");
+    await button(page,"My drive").first().click();
+    await sync(page);
+    await expect(open(page,"Shared copy.txt")).toBeVisible();
+    await newFolder(page,"Vault");
+    await sync(page);
+    await expect.poll(() => mac.items.find(i=>i.id===vault.id)?.path).toBe("Vault (space)");
+    expect(mac.items.some(i=>i.path==="Vault" && !i.spaceRoot)).toBe(true);
+    await mac.stop();
+    await host.stop();
+    mac = new Desktop(host.data);
+    await mac.unlock(key);
+    await expect.poll(() => mac.items.find(i=>i.id===file.id)?.path).toBe("Vault (space)/Private.txt");
+    expect(mac.status?.storage).toMatchObject({plaintextOnly:false,confidentiality:"plaintext"});
+  } finally { await mac.stop(); await system.close(); await host.cleanup(); await provider.close(); }
 });

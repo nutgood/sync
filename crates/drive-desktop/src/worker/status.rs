@@ -162,7 +162,9 @@ impl Worker {
             }
         }
         let space = self.home.as_ref().map(Space::id);
-        let next = json!({
+        let privacy = self.home.as_ref().and_then(|s| s.confidentiality().ok());
+        let policy = self.conn.as_ref().and_then(|sync| sync.space_policy().ok());
+        let mut next = json!({
             "event":"status","phase":self.phase,"state":state,"detail":self.detail,
             "enrollmentRevision":self.enrollment_revision,
             "label":self.label,"name":p.map(|p|p.name.as_str()),"unverified":p.is_some_and(|p|p.unverified),
@@ -177,6 +179,14 @@ impl Worker {
             "pending":pending,"pendingBytes":status.pending_bytes,"queue":self.pending,
             "uploadRate":upload,"downloadRate":download,"verified":self.verified,"lastGood":self.last_good,
             "review":self.review,"issues":self.issues,"used":self.usage.map(|(used,_)|used),"quota":self.usage.map(|(_,quota)|quota),
+        });
+        next["storage"] = json!({
+            "confidentiality":privacy,
+            "readableLogin":policy.is_some_and(|p| p.plaintext_login),
+            "allowPlaintext":policy.is_some_and(|p| p.allow_plaintext),
+            "allowEncrypted":policy.is_some_and(|p| p.allow_e2ee),
+            "plaintextOnly":self.conn.as_ref().is_some_and(Sync::plaintext_only),
+            "unlocking":self.phase == "ready" && self.pairing.is_some(),
         });
         if force || self.prev != next {
             self.prev = next;

@@ -62,6 +62,10 @@ pub struct Profile {
     pub selection: Selection,
     pub paused: bool,
     pub has_primary: bool,
+    /// Set only on explicit consent to a readable home. Upgrades of older
+    /// profiles must never opt a user into sending plaintext to the host.
+    #[serde(default)]
+    pub readable_home: bool,
     pub ask_before_delete: bool,
 }
 

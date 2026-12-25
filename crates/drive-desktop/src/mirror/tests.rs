@@ -62,6 +62,7 @@ impl Setup {
             selection: Selection::default(),
             paused: false,
             has_primary: true,
+            readable_home: false,
             ask_before_delete: false,
         })
         .unwrap();
