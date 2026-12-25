@@ -150,7 +150,7 @@ package final class Worker {
         let sink = input.fileHandleForWriting
         return try await withCheckedThrowingContinuation { continuation in
             waiting[id] = continuation
-            if action != "download" && action != "upload" {
+            if !["download", "upload", "previewLocation", "addLocation"].contains(action) {
                 timers[id] = Task { [weak self] in
                     do { try await Task.sleep(for: .seconds(90)) } catch { return }
                     self?.timers.removeValue(forKey: id)

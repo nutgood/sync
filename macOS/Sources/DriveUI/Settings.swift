@@ -47,6 +47,7 @@ struct Preferences: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Show Recovered Files") { model.showFolder(recovered: true) }
                 }
+                LocationSettings(status: status)
             }
             Section("General") {
                 Toggle("Open Drive at login", isOn: Binding(

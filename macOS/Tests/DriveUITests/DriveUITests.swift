@@ -10,7 +10,7 @@ final class DriveUITests: XCTestCase {
         try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: payload))
     }
 
-    private func example(phase: String = "ready") throws -> DriveModel {
+    private func example(phase: String = "ready", locations: [[String: Any]] = []) throws -> DriveModel {
         let model = DriveModel()
         let now = Int(Date().timeIntervalSince1970 * 1000)
         let status: [String: Any] = [
@@ -22,6 +22,7 @@ final class DriveUITests: XCTestCase {
             "uploadRate": 0, "downloadRate": 0, "pendingBytes": 0, "verified": 156,
             "pending": 0, "lastGood": now - 12000, "used": 18500000000, "quota": 100000000000,
             "issues": [], "queue": [],
+            "locations": locations,
         ]
         model.receive(.status(try decode(status, as: Status.self)))
         let names = ["Archive", "Design", "Studio recordings", "Trip photos", "Annual report.pdf",
@@ -83,6 +84,29 @@ final class DriveUITests: XCTestCase {
         _ = NSApplication.shared
         try await render(DriveMenu().environmentObject(try example()), name: "menu", width: 356, height: 469)
         try await render(DriveMenu().environmentObject(try example()), name: "menu-dark", width: 356, height: 469, appearance: .darkAqua)
+    }
+
+    func testSyncInPlace() async throws {
+        let paths: [[String: Any]] = [
+            ["path": "/Users/Alex/Documents/Design", "inode": 101, "marker": "example", "external": true],
+            ["path": "/Users/Alex/Projects/Studio", "only": "Budget.xlsx", "inode": 102, "marker": "example", "external": true],
+            ["path": "/Volumes/Fieldwork/Studio recordings", "inode": 103, "marker": "example", "external": true],
+        ]
+        let model = try example(locations: [
+            ["id": "1", "name": "Design", "binding": paths[0], "paused": false],
+            ["id": "5", "name": "Budget.xlsx", "binding": paths[1], "paused": false],
+            ["id": "2", "name": "Studio recordings", "binding": paths[2], "paused": true],
+        ])
+        let link = try XCTUnwrap(model.status?.locations?[1])
+        XCTAssertFalse(link.folder)
+        XCTAssertEqual(link.url.path, "/Users/Alex/Projects/Studio/Budget.xlsx")
+        model.go(.locations)
+        try await render(MainWindow().environmentObject(model), name: "locations", width: 1020, height: 648)
+        try await render(MainWindow().environmentObject(model), name: "locations-dark", width: 830, height: 600, appearance: .darkAqua)
+        let preview = try decode(["path": "/Users/Alex/Documents/Contracts", "folder": true, "files": 32,
+                                  "folders": 4, "skipped": 0, "bytes": 12342102] as [String: Any], as: LocationPreview.self)
+        try await render(LocationSheet(selection: preview, token: "example", name: "Contracts")
+            .environmentObject(model), name: "location-preview", width: 460, height: 413)
     }
 
     func testConnectionForm() async throws {

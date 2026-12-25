@@ -39,6 +39,7 @@ private struct Sidebar: View {
             }
             Section {
                 link(.activity, count: status.pending)
+                link(.locations)
                 if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
                     link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
                 }
@@ -100,6 +101,7 @@ private struct ConnectedDrive: View {
                 } else {
                     switch model.tab {
                     case .activity: ActivityView(status: status)
+                    case .locations: LocationsView(status: status)
                     case .issues: IssuesView(status: status)
                     case .devices: DevicesView()
                     default: TrashView()

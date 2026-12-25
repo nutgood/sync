@@ -153,6 +153,17 @@ async fn run() {
     assert_eq!(from_mac.len(), 32 * 1024 * 1024 + 47);
     assert_eq!(blake3::hash(&from_mac), original);
     assert_eq!(
+        home.node("/Outline.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap(),
+        b"Final draft"
+    );
+    assert!(home.node("/Private.txt").await.unwrap().is_none());
+    assert_eq!(
         home.node("/Archive/Upload.txt")
             .await
             .unwrap()

@@ -23,6 +23,8 @@ package struct Item: Decodable, Identifiable, Hashable {
     package let modified: Int64?
     package let version: String?
     package let conflict, starred, available, local, selected: Bool
+    private let linked: Bool?
+    package var inPlace: Bool { linked == true }
 
     package var folder: Bool { kind == "folder" }
     package var file: Bool { kind == "file" }
@@ -157,12 +159,45 @@ package struct TrashDeletion: Decodable {
     package let count, shortcuts: Int
 }
 
+package struct SyncLocation: Decodable, Identifiable {
+    package let id, name: String
+    package let binding: FolderIdentity
+    package let paused: Bool
+    package var folder: Bool { binding.only == nil }
+    package var url: URL {
+        let root = URL(fileURLWithPath: binding.path, isDirectory: true)
+        return binding.only.map { root.appendingPathComponent($0, isDirectory: false) } ?? root
+    }
+    package func existing(_ item: Item? = nil) throws -> URL {
+        let root = try binding.checkedRoot()
+        if let item, item.top != id { throw DriveError.protocolError }
+        if let name = binding.only {
+            if let item, !item.topLevel || item.id != id { throw DriveError.protocolError }
+            let file = try FinderFiles.existing(name, under: root)
+            try FinderFiles.validateFile(file)
+            return file
+        }
+        guard let item, !item.topLevel else { return root }
+        guard let slash = item.path.firstIndex(of: "/") else { throw DriveError.protocolError }
+        return try FinderFiles.existing(String(item.path[item.path.index(after: slash)...]), under: root)
+    }
+}
+
+package struct LocationPreview: Decodable {
+    package let path: String
+    package let folder: Bool
+    package let files, folders, skipped: Int
+    package let bytes: UInt64
+}
+
 package struct Status: Decodable {
     package let phase, state, label: String
     package let name, drive, api, provider, detail: String?
     package let unverified, local, hasProfile: Bool
     package let account, device, space, folder: String?
     package let binding: FolderIdentity?
+    package let locations: [SyncLocation]?
+    package let locationIssues: [String: String]?
     package let selection: Selection?
     package let busy, paused, askBeforeDelete, realtime, online: Bool
     package let uploadRate, downloadRate, pendingBytes: UInt64
@@ -216,6 +251,8 @@ package struct Status: Decodable {
 
 package struct Reply: Decodable {
     package let url, node: String?
+    package let token, name: String?
+    package let selection: LocationPreview?
     package let cancelled: Bool?
     package let versions: [Version]?
     package let items: [Trashed]?

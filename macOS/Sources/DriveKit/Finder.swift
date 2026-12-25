@@ -10,13 +10,15 @@ package final class FolderWatch {
     private var directoryEvents: DispatchSourceFileSystemObject?
     private var pending: DispatchWorkItem?
     private let changed: () -> Void
+    private let selectedFile: String?
 
-    package init(root: URL, changed: @escaping () -> Void) throws {
+    package init(root: URL, file: String? = nil, changed: @escaping () -> Void) throws {
         self.changed = changed
+        selectedFile = file.map { root.appendingPathComponent($0).path }
         let path = root.path
         // Direct vnode notifications do not depend on fseventsd catching up
         // with activity elsewhere on the volume. FSEvents covers descendants.
-        let fd = Darwin.open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        let fd = file == nil ? Darwin.open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1
         if fd >= 0 {
             let source = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .revoke], queue: .main)
@@ -38,7 +40,8 @@ package final class FolderWatch {
                     let mustScan = flags[i] & FSEventStreamEventFlags(
                         kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
                     ) != 0
-                    if !mustScan && (path.contains("/.drive-local/") || path.hasSuffix("/.DS_Store")) {
+                    if !mustScan, let selected = object.selectedFile, path != selected { continue }
+                    if !mustScan && (path.contains("/.drive-local/") || path.contains("/.drive-local-") || path.hasSuffix("/.DS_Store")) {
                         continue
                     }
                     object.signal()
@@ -87,13 +90,16 @@ package final class FolderWatch {
 /// The same path can refer to a new directory after a move or disk change.
 /// Verify the worker's saved identity before opening or copying Finder files.
 package struct FolderIdentity: Decodable, Sendable {
-    let path: String
+    package let path: String
+    package let only: String?
+    let external: Bool?
     let inode: UInt64
     let marker: String
 
     package func checkedRoot(recovered: Bool = false) throws -> URL {
         let root = URL(fileURLWithPath: path, isDirectory: true)
-        let folder = root.appendingPathComponent(".drive-local", isDirectory: true)
+        let privateName = external == true ? ".drive-local-" + marker.prefix(12) : ".drive-local"
+        let folder = root.appendingPathComponent(privateName, isDirectory: true)
         let identity = folder.appendingPathComponent("identity")
         let missing = DriveError.message("Reconnect the original Drive folder using Locate moved folder in Settings.")
         func metadata(_ url: URL, _ type: FileAttributeType) throws -> [FileAttributeKey: Any] {

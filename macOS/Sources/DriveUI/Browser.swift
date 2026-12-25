@@ -10,16 +10,18 @@ private extension Item {
     var stateLabel: String {
         if conflict { return "Conflict" }
         if !available { return kind == "document" || kind == "shared" ? "Web" : "Unavailable" }
+        if inPlace { return local ? "Linked" : "Check link" }
         if !selected { return "Online only" }
         return local ? "On this Mac" : "Syncing"
     }
     var stateImage: String {
         if conflict { return "exclamationmark.triangle.fill" }
         if !available { return "globe" }
+        if inPlace { return "link" }
         if !selected { return "icloud" }
         return local ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath"
     }
-    var stateColor: Color { conflict ? .orange : (local && selected ? .green : .secondary) }
+    var stateColor: Color { conflict ? .orange : (local && (selected || inPlace) ? .green : .secondary) }
 }
 
 private struct Trail: View {
@@ -97,7 +99,9 @@ struct FileActions: View {
         Button { model.send("star", ["node": item.id, "on": !item.starred]) } label: {
             Label(item.starred ? "Remove from Starred" : "Add to Starred", systemImage: item.starred ? "star.slash" : "star")
         }
-        if item.available {
+        if item.inPlace {
+            Button { model.go(.locations) } label: { Label("Manage synced locations", systemImage: "link") }
+        } else if item.available {
             Button { model.panel = .availability(item) } label: {
                 Label(item.selected ? "Make online only…" : "Keep on this Mac…",
                       systemImage: item.selected ? "icloud" : "arrow.down.circle")
@@ -181,7 +185,7 @@ struct BrowserView: View {
             switch model.tab {
             case .drive: part = model.library.contents(model.parent)
             case .recent: part = model.library.items.filter { !$0.folder && $0.modified != nil }
-            case .offline: part = model.library.contents().filter { $0.local && $0.selected }
+            case .offline: part = model.library.contents().filter { $0.local && ($0.selected || $0.inPlace) }
             case .favorites: part = model.library.items.filter(\.starred)
             default: part = []
             }
@@ -203,19 +207,19 @@ struct BrowserView: View {
         Table(rows, selection: $model.selected, sortOrder: $order) {
             TableColumn("Name", value: \.sortName) { item in
                 FileName(item: item, showLocation: !query.isEmpty || [.recent, .favorites].contains(model.tab))
-            }.width(min: 170, ideal: 380)
+            }.width(min: 150, ideal: 200)
             TableColumn("Availability", value: \.localSort) { item in
                 HStack(spacing: 6) {
                     Image(systemName: item.stateImage).foregroundStyle(item.stateColor).frame(width: 16)
                     Text(item.stateLabel).foregroundStyle(.secondary)
                 }.font(.callout)
-            }.width(min: 108, ideal: 125, max: 156)
+            }.width(min: 102, ideal: 112, max: 156)
             TableColumn("Modified", value: \.modifiedForSort) { item in
                 Text(item.date.map(Format.short) ?? "—").foregroundStyle(.secondary).monospacedDigit()
-            }.width(min: 84, ideal: 115, max: 178)
+            }.width(min: 84, ideal: 100, max: 154)
             TableColumn("Size", value: \.size) { item in
                 Text(item.file ? Format.bytes(item.size) : "—").monospacedDigit().foregroundStyle(.secondary)
-            }.width(min: 68, ideal: 94, max: 130)
+            }.width(min: 62, ideal: 74, max: 108)
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: String.self) { ids in

@@ -15,7 +15,7 @@ struct ChooseFiles: View {
     }
 
     var body: some View {
-        let roots = model.library.roots
+        let roots = model.library.roots.filter { !$0.inPlace }
         let rows = roots.filter { search.isEmpty || $0.name.localizedStandardContains(search) }
         let count = roots.filter { selection.includes($0.id) }.count
         VStack(alignment: .leading, spacing: 14) {

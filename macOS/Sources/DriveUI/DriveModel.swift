@@ -6,6 +6,7 @@ import SwiftUI
 enum Destination: String, Identifiable, CaseIterable {
     case drive = "My Drive", recent = "Recent", favorites = "Starred", offline = "On This Mac"
     case activity = "Activity", issues = "Sync issues", devices = "Devices", trash = "Trash"
+    case locations = "Synced locations"
     var id: Self { self }
     var icon: String {
         switch self {
@@ -13,6 +14,7 @@ enum Destination: String, Identifiable, CaseIterable {
         case .recent: return "clock"
         case .favorites: return "star"
         case .offline: return "laptopcomputer"
+        case .locations: return "folder.badge.gearshape"
         case .activity: return "arrow.up.arrow.down"
         case .issues: return "exclamationmark.triangle"
         case .devices: return "laptopcomputer.and.iphone"
@@ -77,6 +79,7 @@ package final class DriveModel: ObservableObject {
     private var worker: Worker?
     private var profile: Profile?
     private var watcher: FolderWatch?
+    private var locationWatches: [String: FolderWatch] = [:]
     private var watched: URL?
     private var workspaceEvents: AnyCancellable?
     private var closing = false
@@ -100,6 +103,7 @@ package final class DriveModel: ObservableObject {
         // A volume at the old path can have a new vnode. Reattach both
         // watches and let the helper re-check the original folder identity.
         watcher = nil
+        locationWatches = [:]
         watched = nil
         if status.paused { return }
         Task { _ = try? await worker.call("refresh") }
@@ -130,6 +134,7 @@ package final class DriveModel: ObservableObject {
         service.stopped = { [weak self] error in
             guard let self, !self.closing, self.status?.phase != "disconnected" else { return }
             self.watcher = nil
+            self.locationWatches = [:]
             self.watched = nil
             self.worker = nil
             self.offlineError = error.localizedDescription
@@ -148,6 +153,15 @@ package final class DriveModel: ObservableObject {
                 if next.phase == "removed" || next.phase == "login" { activity = [] }
             }
             let root = next.ready ? next.root : nil
+            let links = worker != nil && next.ready && !next.paused ? (next.locations ?? []).filter { !$0.paused } : []
+            let live = Set(links.map(\.id))
+            locationWatches = locationWatches.filter { live.contains($0.key) }
+            for link in links where locationWatches[link.id] == nil {
+                let directory = URL(fileURLWithPath: link.binding.path, isDirectory: true)
+                locationWatches[link.id] = try? FolderWatch(root: directory, file: link.binding.only) { [weak self] in
+                    self?.notifyChange()
+                }
+            }
             if root != watched {
                 watcher = nil
                 watched = root
@@ -244,22 +258,32 @@ package final class DriveModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
+    func localURL(_ item: Item) throws -> URL {
+        guard item.local, let status else { throw DriveError.protocolError }
+        if item.inPlace {
+            guard let link = status.locations?.first(where: { $0.id == item.top }) else { throw DriveError.protocolError }
+            return try link.existing(item)
+        }
+        guard let binding = status.binding else { throw DriveError.protocolError }
+        return try FinderFiles.existing(item.path, under: binding.checkedRoot())
+    }
+
     func show(_ item: Item, reveal: Bool = false) {
         if item.folder && !reveal { go(.drive, folder: item.id); return }
         guard item.available else { openWeb(); return }
-        guard item.local, let binding = status?.binding else {
+        guard item.local else {
             if item.file && !reveal { quickLook(item) }
             return
         }
         do {
-            let url = try FinderFiles.existing(item.path, under: binding.checkedRoot())
+            let url = try localURL(item)
             if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             else if !NSWorkspace.shared.open(url) { error = "No app could open this file. Try Show in Finder." }
         } catch { self.error = error.localizedDescription }
     }
 
     func quickLook(_ item: Item) {
-        guard item.available, item.file, let binding = status?.binding else { return }
+        guard item.available, item.file, status?.ready == true else { return }
         guard item.local || !transferring else { return }
         guard item.local || status?.paused == false else {
             error = "Resume sync to preview online-only files."
@@ -267,7 +291,7 @@ package final class DriveModel: ObservableObject {
         }
         do {
             clearPreview()
-            if item.local { preview = try FinderFiles.existing(item.path, under: binding.checkedRoot()); return }
+            if item.local { preview = try localURL(item); return }
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             quickLookDirectory = directory
@@ -384,6 +408,7 @@ package final class DriveModel: ObservableObject {
         closing = true
         cancelLogin()
         watcher = nil
+        locationWatches = [:]
         watched = nil
         await worker?.waitForExit()
         worker = nil

@@ -214,6 +214,33 @@ extension DriveUITests {
             try await send("discardTrash", ["confirmation": confirmed])
             let after = await model.run("trash")
             XCTAssertFalse(try XCTUnwrap(after?.items).contains { $0.id == itinerary.id })
+            try await waitFor("before linking a file") { model.status?.state == "synced" }
+            let originals = base.appendingPathComponent("Originals", isDirectory: true)
+            try FileManager.default.createDirectory(at: originals, withIntermediateDirectories: false)
+            let single = originals.appendingPathComponent("Outline.txt")
+            try Data("First draft".utf8).write(to: single)
+            try Data("Sibling".utf8).write(to: originals.appendingPathComponent("Private.txt"))
+            let check = await model.run("previewLocation", ["path": single.path])
+            XCTAssertEqual(check?.selection?.files, 1)
+            let linked = await model.run("addLocation", ["name": "Outline.txt", "token": try XCTUnwrap(check?.token)])
+            let linkedID = try XCTUnwrap(linked?.node)
+            try await waitFor("in-place upload") {
+                model.library.byID[linkedID]?.local == true && model.status?.state == "synced"
+            }
+            let linkedItem = try XCTUnwrap(model.library.byID[linkedID])
+            XCTAssertTrue(linkedItem.inPlace)
+            XCTAssertEqual(try model.localURL(linkedItem).path, single.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Outline.txt").path))
+            try Data("Final draft".utf8).write(to: single, options: .atomic)
+            try await waitFor("file watcher") {
+                model.library.byID[linkedID]?.version != linkedItem.version && model.status?.state == "synced"
+            }
+            try await send("pauseLocation", ["node": linkedID, "on": true])
+            try await waitFor("pause location") { model.status?.locations?.first?.paused == true && model.status?.state == "synced" }
+            try await send("stopLocation", ["node": linkedID])
+            try await waitFor("stop location") { model.status?.locations?.isEmpty == true && model.status?.state == "synced" }
+            XCTAssertEqual(try String(contentsOf: single, encoding: .utf8), "Final draft")
+            XCTAssertNil(model.library.items.first { $0.name == "Private.txt" })
             try await send("pause", ["on": true])
             let movedFolder = base.appendingPathComponent("Moved Drive", isDirectory: true)
             let fm = FileManager.default
