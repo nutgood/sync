@@ -6,9 +6,9 @@ import Foundation
 import XCTest
 
 private let id = String(repeating: "a", count: 32)
-private func sampleRecord() throws -> FinderRecord {
+private func sampleRecord(folder: Bool = false, pinned: Bool = false) throws -> FinderRecord {
     let fields: [String: Any] = ["id": id, "parent": FinderWire.root, "name": "Online.txt",
-        "folder": false, "size": 12, "version": "v1", "metadata": "meta", "pinned": false, "readOnly": false]
+        "folder": folder, "size": 12, "version": "v1", "metadata": "meta", "pinned": pinned, "readOnly": false]
     return try JSONDecoder().decode(FinderRecord.self, from: JSONSerialization.data(withJSONObject: fields))
 }
 
@@ -36,6 +36,10 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(item.parentItemIdentifier, .rootContainer)
         XCTAssertEqual(item.itemVersion.contentVersion, Data("v1".utf8))
         XCTAssertEqual(item.contentPolicy, .downloadLazily)
+        XCTAssertEqual(item.namespacePolicy, .inherited)
+        let pinned = ProviderItem(try sampleRecord(folder: true, pinned: true))
+        XCTAssertEqual(pinned.contentPolicy, .downloadEagerlyAndKeepDownloaded)
+        XCTAssertEqual(pinned.namespacePolicy, .materializeEagerly)
         XCTAssertTrue(item.capabilities.contains(.allowsWriting))
         XCTAssertThrowsError(try FinderWire.node(.workingSet))
         XCTAssertEqual(try FinderWire.node(.rootContainer), FinderWire.root)

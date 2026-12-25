@@ -38,5 +38,9 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     var contentPolicy: NSFileProviderContentPolicy {
         record.pinned ? .downloadEagerlyAndKeepDownloaded : .downloadLazily
     }
+    var namespacePolicy: NSFileProviderNamespacePolicy {
+        if record.folder && record.pinned { return .materializeEagerly }
+        return record.id == FinderWire.root ? .materializeLazily : .inherited
+    }
     var userInfo: [AnyHashable: Any]? { ["drivePinned": record.pinned] }
 }
