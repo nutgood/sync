@@ -121,6 +121,10 @@ enum Command {
         node: NodeId,
         on: bool,
     },
+    CreateDocument {
+        parent: NodeId,
+        name: String,
+    },
     CreateFolder {
         parent: NodeId,
         name: String,

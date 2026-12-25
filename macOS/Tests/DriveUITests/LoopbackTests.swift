@@ -96,6 +96,9 @@ extension DriveUITests {
                 model.show(research)
                 XCTAssertEqual(model.library.parents(of: model.parent).map(\.id), [project.id, research.id])
                 let note = try XCTUnwrap(model.browserItems().first { $0.name == "Field notes.txt" })
+                let launch = try XCTUnwrap(model.browserItems().first { $0.name == "Launch plan.txt" })
+                XCTAssertTrue(launch.file && launch.document && launch.writable)
+                XCTAssertFalse(note.document)
                 XCTAssertTrue(note.canOrganize)
                 XCTAssertTrue(model.canImport)
                 let empty = try XCTUnwrap(model.browserItems().first { $0.name == "Empty" })
@@ -326,6 +329,9 @@ extension DriveUITests {
                 model.activity.contains { $0.path == "Outline.txt" && $0.kind == "download" && $0.detail == "Finder" } &&
                 model.activity.contains { $0.path == "Outline.txt" && $0.kind == "uploaded" && $0.detail == "Finder" }
             }
+            model.go(.activity)
+            try await renderWindow(MainWindow().environmentObject(model), name: "finder-activity", width: 1050, height: 770)
+            model.go(.drive)
             try await waitFor("Finder write from extension") {
                 model.library.byID[linkedID]?.size == 24 &&
                     model.library.items.contains { $0.name.hasPrefix("New title (Mac conflict ") } &&

@@ -4,6 +4,7 @@ import FileProvider
 import FinderKit
 import Foundation
 import XCTest
+import UniformTypeIdentifiers
 
 private final class FinderPage: NSObject, NSFileProviderEnumerationObserver {
     private var items: [ProviderItem] = []
@@ -70,6 +71,26 @@ extension DriveUITests {
         let empty = try XCTUnwrap(entries.first { $0.filename == "Empty" })
         let none = try await FinderPage.read(empty.itemIdentifier, link: link)
         XCTAssertTrue(none.isEmpty)
+        let doc = try XCTUnwrap(entries.first { $0.filename == "Launch plan.txt" })
+        XCTAssertEqual(doc.record.document, true)
+        XCTAssertEqual(doc.parentItemIdentifier, research.itemIdentifier)
+        XCTAssertTrue(doc.contentType.conforms(to: .plainText))
+        XCTAssertTrue(doc.capabilities.contains(.allowsWriting))
+        let (bodyURL, loadedDoc) = try await ProviderFiles.fetch(doc.itemIdentifier, version: doc.itemVersion, to: folder,
+                                                                link: link, progress: Progress(totalUnitCount: 1))
+        XCTAssertEqual(try String(contentsOf: bodyURL, encoding: .utf8), "Book studio")
+        XCTAssertEqual(loadedDoc.documentSize?.intValue, 11)
+        try Data("Book studio on Friday".utf8).write(to: bodyURL, options: .atomic)
+        var save = FinderQuery("write", node: doc.record.id)
+        save.metadata = loadedDoc.record.metadata
+        save.version = loadedDoc.record.version
+        let saved = try await ProviderFiles.saveEdit(save, from: bodyURL, requestedName: doc.filename,
+            failOnConflict: true, link: link, progress: Progress(totalUnitCount: 1))
+        XCTAssertFalse(saved.refetch)
+        XCTAssertEqual(saved.record.id, doc.record.id)
+        XCTAssertTrue(saved.record.document == true)
+        XCTAssertNotEqual(saved.record.version, doc.record.version)
+        try FileManager.default.removeItem(at: bodyURL)
         let note = try XCTUnwrap(entries.first { $0.filename == "Field notes.txt" })
         XCTAssertEqual(note.parentItemIdentifier, research.itemIdentifier)
         let (noteURL, _) = try await ProviderFiles.fetch(note.itemIdentifier, version: note.itemVersion, to: folder,

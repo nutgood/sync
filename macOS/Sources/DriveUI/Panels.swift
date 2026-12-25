@@ -36,7 +36,7 @@ struct ChooseFiles: View {
                         ItemIcon(name: item.name, kind: item.kind, size: 23)
                         Text(item.name).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        if item.file { Text(Format.bytes(item.size)).foregroundStyle(.secondary) }
+                        if item.knownSize { Text(Format.bytes(item.size)).foregroundStyle(.secondary) }
                     }.padding(.vertical, 2)
                 }.toggleStyle(.checkbox)
             }
@@ -105,22 +105,37 @@ private struct Availability: View {
     }
 }
 
-private struct NewFolder: View {
+private struct NewItem: View {
+    let document: Bool
     @EnvironmentObject private var model: DriveModel
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @FocusState private var focused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SectionTitle(title: "New folder", detail: "In \(model.current?.path ?? "My Drive")")
-            TextField("Folder name", text: $name).autocorrectionDisabled().controlSize(.large).focused($focused)
+            SectionTitle(title: document ? "New collaborative document" : "New folder", detail: "In \(model.current?.path ?? "My Drive")")
+            HStack {
+                TextField(document ? "Document name" : "Folder name", text: $name)
+                    .autocorrectionDisabled().controlSize(.large).focused($focused)
+                if document && !name.lowercased().hasSuffix(".txt") {
+                    Text(".txt").foregroundStyle(.secondary)
+                }
+            }
+            if document {
+                Text("Edit the text in any text editor. Drive keeps rich formatting, fields and lists with the original document.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             ErrorBanner()
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Create") {
                     Task {
-                        if await model.run("createFolder", ["parent": model.parent, "name": name]) != nil { dismiss() }
+                        if let result = await model.run(document ? "createDocument" : "createFolder",
+                                                        ["parent": model.parent, "name": name]) {
+                            model.selected = result.node
+                            dismiss()
+                        }
                     }
                 }.keyboardShortcut(.defaultAction).disabled(model.blocked || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -257,7 +272,8 @@ struct PanelHost: View {
             }
         case .availability(let item): Availability(item: item)
         case .review(let review): Deletions(review: review)
-        case .newFolder: NewFolder()
+        case .newFolder: NewItem(document: false)
+        case .newDocument: NewItem(document: true)
         case .history(let item): VersionList(item: item)
         case .account: AccountPane()
         case .change(let item, let change, let revision):

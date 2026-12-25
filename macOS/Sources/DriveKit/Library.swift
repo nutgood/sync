@@ -33,7 +33,9 @@ package struct Item: Decodable, Identifiable, Hashable {
     package var inPlace: Bool { linked == true }
 
     package var folder: Bool { kind == "folder" }
-    package var file: Bool { kind == "file" }
+    package var document: Bool { kind == "document" }
+    package var file: Bool { kind == "file" || document }
+    package var knownSize: Bool { file && (!document || local || size > 0) }
     package var name: String { (path as NSString).lastPathComponent }
     package var location: String { (path as NSString).deletingLastPathComponent }
     package var date: Date? { modified.map { Date(timeIntervalSince1970: Double($0) / 1000) } }

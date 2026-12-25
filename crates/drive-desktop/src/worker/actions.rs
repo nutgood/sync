@@ -344,6 +344,40 @@ impl Worker {
                 }
                 self.schedule(Duration::ZERO);
             }
+            CreateDocument { parent, name } => {
+                self.phase_is(&["ready"])?;
+                if self.profile()?.paused {
+                    return Err(message(
+                        "Resume sync before creating a collaborative document.",
+                    ));
+                }
+                let name = name.trim();
+                let visible = if crate::documents::is_document_name(name) {
+                    name.to_string()
+                } else {
+                    format!("{name}.txt")
+                };
+                if name.is_empty() || !crate::disk::usable(&visible) {
+                    return Err(message("Choose a document name Finder can display."));
+                }
+                let folded = crate::disk::fold(&visible);
+                if self.items.iter().any(|i| {
+                    i.parent == parent && crate::disk::fold(crate::disk::leaf(&i.path)) == folded
+                }) {
+                    return Err(message("This folder already has an item with that name."));
+                }
+                let target = self.target(parent, true)?;
+                let dir = cloud::node(&target.space, target.node).await?;
+                let doc = dir.create_document(&visible).await?;
+                let id = target.visible(doc.node().id());
+                if parent == ROOT {
+                    let mut profile = self.profile()?;
+                    profile.selection.include(id);
+                    self.db.configure(&profile)?;
+                }
+                self.schedule(Duration::ZERO);
+                return Ok(Some(json!({"node":id})));
+            }
             CreateFolder { parent, name } => {
                 self.phase_is(&["ready"])?;
                 if !crate::disk::usable(&name) {

@@ -34,6 +34,7 @@ type Status = {
 type Item = { id: string; path: string; parent: string; kind: string; version?: string; available: boolean; local: boolean; starred: boolean; top: string };
 type FinderChild = { id: string; parent: string; folder: boolean; name: string; version?: string; metadata: string; shareRoot: boolean; document: boolean };
 type Reply = {
+  node?: string;
   finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; refetch?: boolean; anchor?: string; bytes?: number };
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
   items?: { id: string; name: string }[]; snapshot?: string;
@@ -542,6 +543,15 @@ for (const shared of [false, true]) {
         expect((await request({ op: "delete", node: projects, metadata: entry.metadata })).fault).toBe("readonly");
         expect((await request({ op: "move", node: nestedID, parent: root, name: "Outside", metadata: nested.item!.metadata })).fault).toBe("readonly");
       }
+      const created = await mac.send("createDocument", { parent: nestedID, name: "Collaborative" });
+      await expect.poll(() => mac.items.find(i => i.id === created.node)?.path).toBe("Projects/From Finder/Collaborative.txt");
+      const draft = (await listing(nestedID)).find(i => i.id === created.node)!;
+      expect(draft).toMatchObject({ document: true, name: "Collaborative.txt", folder: false });
+      await expect(mac.send("createDocument", { parent: nestedID, name: "Collaborative.txt" })).rejects.toThrow(/already/);
+      await writeFile(file, "First line from the Mac");
+      const initial = await request({ op: "write", node: draft.id, version: draft.version, metadata: draft.metadata }, file);
+      expect(initial.fault).toBeFalsy();
+      expect(initial.item?.version).not.toBe(draft.version);
       await mac.send("createFolder", { parent: nestedID, name: "More" });
       const more = await check("Projects/From Finder/More", nestedID);
       await expect.poll(() => mac.activity.find(e => e.id === saveID)?.kind).toBe("uploaded");

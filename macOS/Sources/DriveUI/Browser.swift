@@ -79,10 +79,12 @@ private struct Trail: View {
                 Menu {
                     Button { model.chooseImport() } label: { Label("Add files…", systemImage: "square.and.arrow.up") }
                         .disabled(!model.canImport)
+                    Button { model.panel = .newDocument } label: { Label("New collaborative document…", systemImage: "doc.badge.plus") }
+                        .disabled(model.status?.paused == true || model.current?.writable == false)
                     Button { model.panel = .newFolder } label: { Label("New folder…", systemImage: "folder.badge.plus") }
                         .disabled(model.status?.paused == true || model.current?.writable == false)
                 } label: { Label("Add", systemImage: "plus") }
-                .fixedSize().help("Add files or create a folder")
+                .fixedSize().help("Add files, a document or a folder")
             }
         }
         .labelStyle(.iconOnly).padding(.horizontal, 20).padding(.vertical, 12)
@@ -127,7 +129,9 @@ struct FileActions: View {
             Divider()
             Button { model.save(item) } label: { Label("Download a copy…", systemImage: "arrow.down.to.line") }
                 .disabled(model.transferring || model.status?.paused == true)
-            Button { model.panel = .history(item) } label: { Label("Version history…", systemImage: "clock.arrow.circlepath") }
+            if !item.document {
+                Button { model.panel = .history(item) } label: { Label("Version history…", systemImage: "clock.arrow.circlepath") }
+            }
         }
         if item.canOrganize {
             Divider()
@@ -154,10 +158,18 @@ private struct FileName: View {
                     if item.folder {
                         Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary)
                     }
+                    if item.document {
+                        Image(systemName: "person.2").font(.caption).foregroundStyle(.secondary)
+                            .accessibilityLabel("Collaborative document")
+                            .help("Edit the text in any text editor. Formatting, fields and lists stay in Drive.")
+                    }
                     if item.starred {
                         Image(systemName: "star.fill").font(.caption).foregroundStyle(.yellow)
                             .accessibilityLabel("Starred")
                     }
+                }
+                if item.document && !showLocation {
+                    Text("Collaborative document").font(.caption).foregroundStyle(.secondary)
                 }
                 if showLocation {
                     Text(item.location.isEmpty ? "My Drive" : item.location)
@@ -234,7 +246,7 @@ struct BrowserView: View {
                 Text(row.item.date.map(Format.short) ?? "—").foregroundStyle(.secondary).monospacedDigit()
             }.width(min: 84, ideal: 100, max: 154)
             TableColumn("Size", value: \.size) { row in
-                Text(row.item.file ? Format.bytes(row.size) : "—").monospacedDigit().foregroundStyle(.secondary)
+                Text(row.item.knownSize ? Format.bytes(row.size) : "—").monospacedDigit().foregroundStyle(.secondary)
             }.width(min: 62, ideal: 74, max: 108)
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
@@ -243,6 +255,8 @@ struct BrowserView: View {
                 FileActions(item: item)
             } else if model.canImport {
                 Button("Add files…") { model.chooseImport() }
+                Button("New collaborative document…") { model.panel = .newDocument }
+                    .disabled(model.status?.paused == true)
                 Button("New folder…") { model.panel = .newFolder }
             }
         } primaryAction: { ids in

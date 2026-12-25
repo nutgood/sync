@@ -68,47 +68,53 @@ private struct Sidebar: View {
 
     private func link(_ tab: Destination, count: Int = 0) -> some View {
         row(tab.rawValue, icon: tab.icon, current: model.tab == tab && (tab != .drive || model.parent == Item.root), count: count) { model.go(tab) }
+            .id(tab.rawValue)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            List {
-                Section {
-                    link(.drive)
-                    link(.recent)
-                    link(.favorites)
-                    link(.offline)
-                }
-                let roots = model.library.folders(in: Item.root)
-                if !roots.isEmpty {
+            ScrollViewReader { proxy in
+                List {
                     Section {
-                        ForEach(roots) { item in FolderBranch(item: item) }
+                        link(.drive)
+                        link(.recent)
+                        link(.favorites)
+                        link(.offline)
+                    }
+                    let roots = model.library.folders(in: Item.root)
+                    if !roots.isEmpty {
+                        Section {
+                            ForEach(roots) { item in FolderBranch(item: item) }
+                        } header: {
+                            Text("Folders").foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        }
+                    }
+                    Section {
+                        link(.activity, count: status.pending)
+                        link(.locations)
+                        if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
+                            link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
+                        }
+                        link(.devices)
+                        link(.trash)
                     } header: {
-                        Text("Folders").foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    }
+                    Section {
+                        if model.finder.needsApproval || model.finder.problem != nil {
+                            row("Set up Finder…", icon: "exclamationmark.triangle") { model.panel = .account }
+                        }
+                        row(model.finder.connected ? "Open in Finder" : "Offline folder", icon: "folder") {
+                            model.showInFinder()
+                        }
+                        row("Drive on the web", icon: "safari") { model.openWeb() }
                     }
                 }
-                Section {
-                    link(.activity, count: status.pending)
-                    link(.locations)
-                    if !status.issues.isEmpty || status.review != nil || ["blocked", "attention", "update"].contains(status.state) || model.tab == .issues {
-                        link(.issues, count: status.issues.count + (status.review == nil ? 0 : 1))
-                    }
-                    link(.devices)
-                    link(.trash)
-                } header: {
-                    Text("Sync").foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                }
-                Section {
-                    if model.finder.needsApproval || model.finder.problem != nil {
-                        row("Set up Finder…", icon: "exclamationmark.triangle") { model.panel = .account }
-                    }
-                    row(model.finder.connected ? "Open in Finder" : "Offline folder", icon: "folder") {
-                        model.showInFinder()
-                    }
-                    row("Drive on the web", icon: "safari") { model.openWeb() }
+                .listStyle(.sidebar)
+                .onChange(of: model.tab, initial: true) { _, tab in
+                    proxy.scrollTo(tab.rawValue)
                 }
             }
-            .listStyle(.sidebar)
             VStack(alignment: .leading, spacing: 12) {
                 Button { model.go(.activity) } label: {
                     VStack(alignment: .leading, spacing: 5) {
@@ -209,6 +215,9 @@ package struct AppCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("Open Drive") { openWindow(id: "drive") }.keyboardShortcut("0")
             Divider()
+            Button("New Collaborative Document…") { openWindow(id: "drive"); model.panel = .newDocument }
+                .keyboardShortcut("n")
+                .disabled(!model.canImport || model.status?.paused == true)
             Button("New Folder…") { openWindow(id: "drive"); model.panel = .newFolder }
                 .keyboardShortcut("n", modifiers: [.shift, .command])
                 .disabled(!model.canImport || model.status?.paused == true)

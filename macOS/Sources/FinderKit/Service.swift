@@ -52,6 +52,7 @@ package struct FinderRecord: Codable, Equatable, Sendable {
     package let pinned: Bool
     package let readOnly: Bool
     package let shareRoot: Bool?
+    package let document: Bool?
 }
 
 package struct FinderQuery: Codable, Sendable {

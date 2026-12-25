@@ -149,6 +149,33 @@ async fn run(finder: bool) {
             .await
             .unwrap();
         }
+        use fsync_client::document::{Edit, Style};
+        home.doc("/Shared project/Research/Launch plan")
+            .await
+            .unwrap()
+            .edit(&[
+                Edit::Splice {
+                    at: 0,
+                    delete: 0,
+                    insert: "Book studio".into(),
+                },
+                Edit::Format {
+                    start: 0,
+                    end: 4,
+                    style: Style::Bold,
+                    enabled: true,
+                },
+                Edit::Field {
+                    key: "owner".into(),
+                    value: Some("Robin".into()),
+                },
+                Edit::InsertItem {
+                    at: 0,
+                    value: "Draft".into(),
+                },
+            ])
+            .await
+            .unwrap();
         owner.flush().await.unwrap();
         home.node("/Shared project")
             .await
@@ -203,6 +230,27 @@ async fn run(finder: bool) {
         .unwrap();
     assert!(result.success(), "the SwiftUI integration test failed");
     owner.flush().await.unwrap();
+    let collaborative = home
+        .node("/Shared project/Research/Launch plan")
+        .await
+        .unwrap()
+        .expect("shared document must retain its original path")
+        .document()
+        .await
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    assert_eq!(collaborative.text(), "Book studio on Friday");
+    assert_eq!(collaborative.fields["owner"], "Robin");
+    assert_eq!(collaborative.items, ["Draft"]);
+    assert!(
+        collaborative
+            .runs
+            .iter()
+            .any(|run| run.text.contains("Book")
+                && run.styles.contains(&fsync_client::document::Style::Bold))
+    );
     let from_mac = home
         .node("/From Finder.bin")
         .await

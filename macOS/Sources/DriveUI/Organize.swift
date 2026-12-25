@@ -31,7 +31,9 @@ struct Organize: View {
         if model.blocked || stale || model.status?.paused == true { return false }
         switch action {
         case .move: return destination != nil && destination != item.parent
-        case .rename: return name != item.name && !name.trimmingCharacters(in: .whitespaces).isEmpty && !name.contains("/")
+        case .rename:
+            return name != item.name && !name.trimmingCharacters(in: .whitespaces).isEmpty &&
+                !name.contains("/") && (!item.document || name.lowercased().hasSuffix(".txt"))
         case .trash: return true
         }
     }
@@ -63,6 +65,9 @@ struct Organize: View {
             switch action {
             case .rename:
                 TextField("New name", text: $name).autocorrectionDisabled().controlSize(.large).focused($focused)
+                if item.document {
+                    Text("Keep the .txt extension so text editors can open this document.").font(.caption).foregroundStyle(.secondary)
+                }
             case .move:
                 TextField("Find a destination", text: $query).autocorrectionDisabled()
                 List(selection: $destination) {
