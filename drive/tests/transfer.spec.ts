@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { inspectWorker, expect, register, test } from "./fixtures";
+import { readableHome, inspectWorker, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, sync } from "./actions";
 
 test("a new device saves a file above the streaming threshold intact",async ({drive,page,browser,browserName},info) => {
@@ -46,8 +46,12 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
   await expect(open(page,name)).toBeVisible({timeout:60_000});
   if(upload) {
     const {seals,good,serial}=await upload.jsonValue();
-    expect(seals).toBeGreaterThan(5);
-    expect(good).toBeGreaterThan(0);
+    if (readableHome) {
+      expect(seals).toBe(0);
+    } else {
+      expect(seals).toBeGreaterThan(5);
+      expect(good).toBeGreaterThan(0);
+    }
     expect(serial).toBe(true);
   }
   await button(page,"Sync now").click();
@@ -148,13 +152,15 @@ test("a new device saves a file above the streaming threshold intact",async ({dr
         await verifySave();
         expect((await interruption.jsonValue()).broken).toBe(2);
         const {created,closed}=await probe.jsonValue();
-        expect(created).toBeGreaterThan(0);
+        if (readableHome) expect(created).toBe(0);
+        else expect(created).toBeGreaterThan(0);
         expect(created).toBeLessThanOrEqual(4);
         expect(closed).toBe(created);
         await probe.evaluate(stats=>{stats.blocked=true;});
         await verifySave();
         const blocked=await probe.jsonValue();
-        expect(blocked.failed).toBeGreaterThan(0);
+        if (readableHome) expect(blocked.failed).toBe(0);
+        else expect(blocked.failed).toBeGreaterThan(0);
 
         // On a small device Drive should never try to start the helper pool.
         await next.workers()[0].evaluate(()=>{

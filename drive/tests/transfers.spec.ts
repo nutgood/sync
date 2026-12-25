@@ -5,7 +5,7 @@ import { action, add, button, bytes, dialog, field, newFolder, open, pair, scree
 import { once } from "node:events";
 import { createServer, request } from "node:http";
 import type { Page } from "@playwright/test";
-import { inspectWorker, expect, Instance, register, test } from "./fixtures";
+import { readableHome, inspectWorker, expect, Instance, register, test } from "./fixtures";
 import type { Duplex } from "node:stream";
 import { forwardUpgrade, loopbackPort } from "./ports";
 
@@ -57,7 +57,7 @@ test("sync details measure encrypted reads and distinguish local changes from a 
   }
 });
 
-test("a second selection queues in its own destination while encryption is busy",async({drive,page})=>{
+test("a second selection queues in its own destination while an upload is being prepared",async({drive,page})=>{
   await inspectWorker(page);
   await register(page,drive.setup,"tide");
   await newFolder(page,"Working copies");
@@ -80,7 +80,7 @@ test("a second selection queues in its own destination while encryption is busy"
     await choose("Field study.bin",7*1024*1024);
     await expect.poll(()=>gate.evaluate(s=>s.held)).toBe(true);
     await expect(page.locator("#sync-status")).toHaveText("Preparing file");
-    await expect(page.locator(".transfer")).toContainText("Encrypting on device");
+    await expect(page.locator(".transfer")).toContainText(readableHome ? "Preparing on device" : "Encrypting on device");
     const pending=page.getByRole("group",{name:"Preparing Field study.bin"});
     await expect(pending).toBeVisible();
     await expect(pending.getByRole("progressbar")).not.toHaveAttribute("value","0");
@@ -142,7 +142,7 @@ test("remaining bytes decrease on acknowledgement and the progress panel stays u
         (!toast || toast.getBoundingClientRect().bottom<r.top);
     })).toBe(true);
     await buttonProgress.click();
-    await expect(dialog(page)).toContainText("Uploading encrypted data");
+    await expect(dialog(page)).toContainText(readableHome ? "Uploading data" : "Uploading encrypted data");
     await button(page,"Close").click();
   } finally { first(); release(); }
   await sync(page);

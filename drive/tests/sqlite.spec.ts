@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { WorkerMessage } from "../src/types";
-import { inspectWorker, credentials, diagnose, expect, register, test, type Instance } from "./fixtures";
+import { readableHome, inspectWorker, credentials, diagnose, expect, register, test, type Instance } from "./fixtures";
 import { action, button, bytes, clearCache, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 
 const app = async (page: Page) => {
@@ -122,7 +122,9 @@ test("two disconnected profiles keep independent text, tag and vote edits and re
     await expect(dialog(second).locator(".notes")).toBeVisible();
     expect(await dialog(second).evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
     await screenshot(second,"database-mobile");
-    expect(exposed).toEqual([]);
+    if (readableHome) {
+      expect(exposed).toEqual(expect.arrayContaining(sentinels.slice(0,2)));
+    } else expect(exposed).toEqual([]);
   } finally {await second.close();}
 });
 

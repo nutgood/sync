@@ -10,6 +10,21 @@ import { randomUUID } from "node:crypto";
 
 const bin = resolve(process.env.DRIVE_BIN || "../target/release/drive");
 const web = resolve("dist");
+// Run the same browser flows with a readable home and ordinary device
+// enrollment. Tests of the optional OIDC-only flow set their policy explicitly.
+const profile = process.env.FSYNC_TEST_PROFILE ?? "e2ee";
+if (profile !== "e2ee" && profile !== "plaintext") throw new Error("Unknown FSYNC_TEST_PROFILE");
+export const readableHome = profile === "plaintext";
+const configured = new WeakSet<Page>();
+async function acknowledgeStorage(page: Page) {
+  if (!readableHome || configured.has(page)) return;
+  configured.add(page);
+  const open = page.getByRole("button", {name:"Open server-readable drive", exact:true});
+  await page.addLocatorHandler(open, async () => {
+    await expect(page.getByText("server-readable space", {exact:true})).toBeVisible();
+    await open.click();
+  });
+}
 export const password = randomUUID();
 
 export class Instance {
@@ -29,6 +44,10 @@ export class Instance {
       .filter(([key]) => !/^(DRIVE_|FSYNC_)/.test(key)));
     if (this.environment.FSYNC_DATABASE_URL_FILE && process.env.DRIVE_TEST_DATABASE_CA_FILE) {
       env.FSYNC_DATABASE_CA_FILE=process.env.DRIVE_TEST_DATABASE_CA_FILE;
+    }
+    if (readableHome) {
+      env.FSYNC_ALLOW_PLAINTEXT = "true";
+      env.FSYNC_HOME_CONFIDENTIALITY = "plaintext";
     }
     return { ...env, ...this.environment };
   }
@@ -108,6 +127,7 @@ export function diagnose(page: Page) {
 }
 
 export async function credentials(page: Page, username: string, setup: boolean, label = "") {
+  await acknowledgeStorage(page);
   await page.getByLabel("Username", { exact: true }).fill(username);
   await page.getByLabel("Password", { exact: true }).fill(password);
   if (label) {
@@ -128,6 +148,7 @@ export async function register(page: Page, url: string, username = "robin") {
 }
 
 export async function finishSetup(page: Page, unlockSpaces = false) {
+  if (!unlockSpaces) await acknowledgeStorage(page);
   const backup = page.getByRole("heading", {name:"Save your recovery key"});
   const problem = page.getByRole("alert").or(page.getByRole("heading",{name:"Drive couldn’t start"}));
   await expect(backup.or(problem)).toBeVisible();
@@ -170,6 +191,7 @@ export async function finishSetup(page: Page, unlockSpaces = false) {
   // The shell renders before the root lookup finishes. A real user can start
   // an upload only once the writable folder controls are available.
   await expect(page.getByRole("button", { name: "Upload", exact: true })).toBeEnabled();
+  if (readableHome) await expect(page.locator(".privacy.readable").first()).toBeVisible();
   return key;
 }
 

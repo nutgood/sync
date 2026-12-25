@@ -2,7 +2,7 @@ import { recoveryFile } from "../src/recovery";
 import { randomBytes, randomUUID } from "node:crypto";
 import { cp, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { inspectWorker, credentials, diagnose, expect, Instance, password, register, shortLogin, test } from "./fixtures";
+import { readableHome, inspectWorker, credentials, diagnose, expect, Instance, password, register, shortLogin, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, open, pair, screenshot, signOut, sync } from "./actions";
 
 test("paired profiles sync live, detect a stale edit and revoke a device",async ({drive,page,browser}) => {
@@ -119,7 +119,7 @@ test("a stopped server backup keeps its identity and data at a new browser origi
   }
 });
 
-test("file markers, password and recovery key stay out of requests, disk and raw browser storage", async ({drive,page,context}) => {
+test("file visibility follows the profile and credentials stay out of requests, disk and raw browser storage", async ({drive,page,context}) => {
   await inspectWorker(page);
   const name = "not-public-" + randomUUID() + ".txt";
   const body = "confidential-" + randomUUID();
@@ -134,7 +134,9 @@ test("file markers, password and recovery key stay out of requests, disk and raw
   await sync(page);
   const markers = [name,body,password,key];
   expect(requests.some(b => b.includes("/v1/"))).toBe(true);
-  for (const marker of markers) expect(requests.some(b => b.includes(marker))).toBe(false);
+  for (const marker of markers) {
+    expect(requests.some(b => b.includes(marker))).toBe(readableHome && (marker === name || marker === body));
+  }
   const stored = await page.evaluate(async markers => {
     const databases = await indexedDB.databases();
     const enc = new TextEncoder();
@@ -173,15 +175,17 @@ test("file markers, password and recovery key stay out of requests, disk and raw
   await drive.stop();
   const disk = await readdir(drive.data,{recursive:true,withFileTypes:true});
   let total = 0;
+  const seen = new Set<string>();
   for (const file of disk) {
     if (!file.isFile()) continue;
     const data = await readFile(join(file.parentPath,file.name));
     total += data.length;
     for (const marker of markers) {
-      expect(data.includes(marker)).toBe(false);
+      if (data.includes(marker)) seen.add(marker);
       expect(file.name.includes(marker)).toBe(false);
     }
   }
+  expect(seen).toEqual(new Set(readableHome ? [name,body] : []));
   expect(total).toBeGreaterThan(1024);
 });
 

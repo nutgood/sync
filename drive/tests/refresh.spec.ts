@@ -2,13 +2,13 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, open, reloadDocument, signOut, sync } from "./actions";
-import { inspectWorker, expect, Instance, password, register, test } from "./fixtures";
+import { readableHome, inspectWorker, expect, Instance, password, register, test } from "./fixtures";
 
 const fallback=process.env.DRIVE_TEST_ROLLBACK_WEB;
 const legacy=process.env.DRIVE_TEST_PREVIOUS_WEB;
 const deployed=process.env.DRIVE_TEST_DEPLOYED_WEB;
 const cases=[
-  {name:"a refresh resumes a pending upload without issuing new login credentials",from:legacy,to:undefined,format:legacy?1:2},
+  {name:"a refresh resumes a pending upload without issuing new login credentials",from:legacy,to:undefined,format:legacy || readableHome ? 1 : 2},
   ...(deployed ? [{name:"an upgrade resumes an offline upload from the deployed v2 browser store",from:deployed,to:undefined,format:2}] : []),
   ...(fallback ? [{name:"a rollback can finish this build's encrypted offline upload",from:undefined,to:fallback,format:2}] : []),
 ];
