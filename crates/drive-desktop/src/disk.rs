@@ -764,10 +764,24 @@ impl Drop for Download {
     }
 }
 impl Download {
-    pub fn publish(mut self, path: &str, previous: Option<Stamp>) -> Result<Stamp> {
+    pub fn publish(self, path: &str, previous: Option<Stamp>) -> Result<Stamp> {
+        self.publish_with(path, previous, || {})
+    }
+
+    fn publish_with(
+        mut self,
+        path: &str,
+        previous: Option<Stamp>,
+        after_swap: impl FnOnce(),
+    ) -> Result<Stamp> {
         let root = &self.root;
         root.check()?;
         let dir = root.container(path)?;
+        // Keep a descriptor to the bytes we hashed. Another app can atomically
+        // replace the destination as soon as rename returns, even before the
+        // directory sync. Its inode must never become our download baseline.
+        let staged = read_at(&root.private, &self.name)?;
+        let before = Stamp::read(&staged.metadata()?);
         let flags = if let Some(old) = previous {
             root.unchanged(path, old)?;
             RenameFlags::EXCHANGE
@@ -778,6 +792,8 @@ impl Download {
         // After an exchange the old directory entry belongs to the user.
         // Retain it if the source changed in the final rename window.
         self.discard = false;
+        after_swap();
+        let installed = Stamp::read(&staged.metadata()?);
         dir.sync_all()?;
         if let Some(old) = previous {
             let prior = read_at(&root.private, &self.name)?;
@@ -798,7 +814,15 @@ impl Download {
             }
             self.discard = true;
         }
-        root.stat(path)
+        // Rename can legitimately change ctime. If the editor wrote in
+        // place, retain the earlier stamp so the next scan hashes its edit.
+        Ok(
+            if installed.len == before.len && installed.modified == before.modified {
+                installed
+            } else {
+                before
+            },
+        )
     }
 }
 
@@ -868,6 +892,51 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_editor_save_during_publication_never_becomes_the_download_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let path = temp.path().join("Drive");
+        let drive = Root::create(&path, &data).unwrap();
+        for (name, replace) in [("First.txt", true), ("Second.txt", false)] {
+            let target = path.join(name);
+            for old in [None, Some("before")] {
+                let previous = old.map(|text| {
+                    fs::write(&target, text).unwrap();
+                    drive.stat(name).unwrap()
+                });
+                let staged = drive.stage_text("incoming").await.unwrap();
+                let saved = staged
+                    .publish_with(name, previous, || {
+                        if replace {
+                            let next = temp.path().join("editor.tmp");
+                            // Identical length and timestamp. Only the identity changed.
+                            fs::write(&next, "revision").unwrap();
+                            let time = fs::metadata(&target).unwrap().modified().unwrap();
+                            File::options()
+                                .write(true)
+                                .open(&next)
+                                .unwrap()
+                                .set_modified(time)
+                                .unwrap();
+                            fs::rename(next, &target).unwrap();
+                        } else {
+                            fs::write(&target, "incoming!").unwrap();
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(saved.len, 8);
+                let current = drive.stat(name).unwrap();
+                assert!(!saved.matches(current));
+                assert_eq!(
+                    fs::read_to_string(&target).unwrap(),
+                    if replace { "revision" } else { "incoming!" }
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn never_follows_links_or_adopts_a_replaced_root() {
         use std::os::unix::fs::symlink;
