@@ -17,6 +17,14 @@ Use macOS 14 or later. This is a preview. Start with a disposable account and ke
 
 Use **Settings** to change the selection, start Drive at login, request confirmation for individual deletions or reconnect a moved folder. Disconnecting removes this Mac’s profile and Keychain item and leaves Finder copies in place. Wait for uploads to finish first. A new connection needs an empty folder.
 
+### Try it without a hosted account
+
+The optional **Drive Demo** ZIP contains a separate server with the web app built in. To build it from source, install the [web build prerequisites](../drive/INSTALL.md) and run `./macOS/build-demo.sh`. Unzip `macOS/build/Drive-Demo-<architecture>.zip` and open **Start Drive Demo.command** in Terminal. Keep the Terminal window open. Open the private setup link it prints, create a test account and add a small file. Enter `http://127.0.0.1:47421` in Drive.app and pair with the browser as above. If you already use a Drive account on this Mac, use a separate macOS user for the demo.
+
+The launcher binds only to loopback and ignores deployment environment variables. Press Control-C in Terminal to stop it. The server keeps its test data in `~/Library/Application Support/org.fsync.drive.mac.demo` between runs. Follow the [cleanup steps](Resources/demo.txt) when finished. Drive.app never starts this server automatically.
+
+For a separate web build machine, run `./macOS/build-demo.sh --web-only`, transfer the resulting `macOS/build/demo-web` directory to the same path in a matching Mac checkout, then run `./macOS/build-demo.sh --package-only` there. Use only assets from a trusted build of the same source.
+
 ## Files and storage
 
 - **My Drive** lists folders and files regardless of the offline selection. Search by name, sort the columns, star items, rename or move them, and restore from Drive Trash. Permanent removal uses Drive on the web.

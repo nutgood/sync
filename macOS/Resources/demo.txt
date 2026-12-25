@@ -1,0 +1,34 @@
+Drive demo server for Mac
+
+Try Drive.app and the web app together on one Mac. Use a test account
+and sample files. Keep the whole Drive Demo folder together. The server
+is separate from Drive.app and only listens on this Mac.
+
+1. Open “Start Drive Demo.command” in Terminal. Leave it running.
+2. In a private browser window on this Mac, open the one-time setup link
+   printed in Terminal. Keep that link private. Create a test account,
+   save the recovery key outside Drive, and confirm the numbered groups.
+3. Add a file in the browser. In the separate Drive.app, enter
+
+       http://127.0.0.1:47421
+
+   Sign in with that account. Choose “Pair with another device”.
+4. In the browser, open Devices. Verify the code and fingerprint on both
+   screens. Approve the Mac. Select a new, empty folder in Finder and
+   choose the files to keep on this Mac.
+5. Open the synced file in Finder and edit it. Check Activity and the
+   version history. Try another edit with sync paused, then resume.
+
+Press Control-C in the Terminal window to stop the server. Reopen
+the command to continue. Once registered, visit the address above.
+Use a separate Mac user account if Drive.app already has a connection.
+
+To clean up, first disconnect the demo account in Drive.app and sign
+out in the browser. Stop the demo server. If you no longer need the test
+data, remove the test Finder folder, saved demo recovery key, and
+this server folder using Go to Folder in Finder
+
+    ~/Library/Application Support/org.fsync.drive.mac.demo
+
+Only remove the demo folder. Other Drive profiles use separate storage.
+This preview uses local signing and has no Apple notarization ticket.
