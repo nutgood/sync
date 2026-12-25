@@ -1,23 +1,27 @@
 <script lang="ts">
   import { ArrowDownToLine, ArrowUpFromLine, ChevronDown } from "@lucide/svelte";
   import {
-    clock, files, fileSize, fmt, median, network, profiles, size,
+    clock, driveSource, files, fileSize, fmt, median, network, profiles, size,
     transferSet, transferTables, values, type TransferSource,
   } from "./data";
   import Choice from "./Choice.svelte";
   import Pair from "./Pair.svelte";
 
-  let { drive = false, native = false, objects = $bindable(false), mb = $bindable(1000) } = $props();
+  let {
+    drive = false, native = false, objects = $bindable(false),
+    upgrade = $bindable(false), mb = $bindable(1000),
+  } = $props();
   let selected = $state("");
   let compare = $state<"profile" | "size">();
   const group = $derived(drive && mb === 0);
   const source: TransferSource = $derived(
-    native ? "libraries" : drive ? group ? "selections" : "streaming" : objects ? "object-transfers" : "transfers",
+    native ? "libraries" : drive ? driveSource(mb, upgrade) : objects ? "object-transfers" : "transfers",
   );
   const samples = $derived(transferTables[source]);
   const links = $derived(Object.keys(profiles).filter((p) => samples.some((r) => r.profile === p)));
-  const profile = $derived(links.includes(selected) ? selected : native ? "remote" : drive ? "split-fiber" : "local");
-  const split = $derived(profile.startsWith("split-"));
+  const initial = $derived(upgrade ? "fiber" : native ? "remote" : drive ? "split-fiber" : "local");
+  const profile = $derived(links.includes(selected) ? selected : initial);
+  const split = $derived(upgrade || profile.startsWith("split-"));
   const byProfile = $derived(group || (compare ? compare === "profile" : drive || native));
   const label = $derived(group ? "24 files × 64 kB" : fileSize(mb));
   const choices = files.map((n) => ({ key: String(n), label: fileSize(n) }));
@@ -25,7 +29,7 @@
   const down = $derived(transferSet(source, profile, mb, "download_ms"));
   const visible = $derived(native ? null : transferSet(source, profile, mb, objects ? "visible_ms" : "local_ms"));
   const feedback = $derived(
-    source === "streaming" || native ? transferSet(source, profile, mb, "feedback_ms") : null,
+    (drive && !group) || native ? transferSet(source, profile, mb, "feedback_ms") : null,
   );
   function rate(times: number[][]) {
     return fmt((mb * 8) / median(times[1])) + " Mbps";
@@ -37,13 +41,13 @@
     { label: "Download", times: down },
   ]);
   const sent = $derived(
-    source === "streaming" ?
+    drive && !group ?
       median(values(samples, "sent_at_local_bytes", { profile, size_mb: mb, build: "after" })) : 0,
   );
   const dataset = $derived(
     objects
       ? "PostgreSQL 19 and S3"
-      : profile === "nfs"
+      : upgrade || profile === "nfs"
         ? "PostgreSQL 19 and NFS"
         : "SQLite and local disk",
   );
@@ -120,7 +124,24 @@
     <span>{profile !== "local" && profile !== "nfs" ? "Simulated · " : ""}{network(source, profile)}</span>
   </div>
   {#if drive}
-    <span class="hint">{label} · Median elapsed time</span>
+    <Choice
+      label="Drive comparison"
+      value={upgrade ? "upgrade" : "clients"}
+      options={[
+        { key: "upgrade", label: "Release upgrade" },
+        { key: "clients", label: "Earlier clients" },
+      ]}
+      select={(key) => {
+        const next = key === "upgrade";
+        if (next !== upgrade) {
+          // Keep the link speed when changing studies. Prefer the matching
+          // two-origin sample if the earlier study measured both layouts.
+          const link = profile.replace(/^split-/, "");
+          selected = !next && (link === "fiber" || link === "remote") ? "split-" + link : link;
+          upgrade = next;
+        }
+      }}
+    />
   {:else}
     <Choice
       label="File size"
@@ -222,6 +243,9 @@
   {/if}
 </div>
 
+{#if upgrade}
+  <p class="caption">The earlier release used Drive 9f555ee and Sync 3a3f641. Both services now use d5b6b36. Times are medians of three trials.</p>
+{/if}
 <details>
   <summary>Timing and individual runs</summary>
   <div class="method">
@@ -270,7 +294,14 @@
         RAM-backed NFS 4.1 export. The other profiles use SQLite and local disk.
       </p>
     {/if}
-    {#if drive}
+    {#if upgrade}
+      <p>
+        The two services ran on separate origins with PostgreSQL 19 and NFS 4.1. Each trial used a
+        new installation and two Chromium profiles on disk. Home and Mobile runs overlapped on
+        separate simulated links. The relay models bandwidth and delay on one host. Timings
+        exclude Internet routing, packet loss and TLS.
+      </p>
+    {:else if drive}
       <p>
         Both clients (3a3f641 and 9f555ee) used fresh Chromium profiles on disk.
         <span class="topologies">

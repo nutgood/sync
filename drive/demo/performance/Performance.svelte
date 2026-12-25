@@ -13,7 +13,7 @@
     Sun,
   } from "@lucide/svelte";
   import mark from "../../src/art/mark.svg?inline";
-  import { sources, studies, type Source } from "./data";
+  import { driveSource, sources, studies, type Source } from "./data";
   import { suites } from "./clients";
   import Choice from "./Choice.svelte";
   import Transfers from "./Transfers.svelte";
@@ -39,13 +39,47 @@
     { name: "Hosting", icon: Server, key: "hosting" },
     { name: "Capacity", icon: Database, key: "capacity" },
   ];
-  const tabName = () => tabs.find((t) => t.key === (location.hash.slice(1) || document.documentElement.dataset.report))?.key ?? "drive";
-  let selection = $state(tabName());
+  let selection = $state("drive");
   let hosting = $state("libraries");
   const active = $derived(studies.find((view) => view.key === hosting)!);
   let study = $state("browser");
   let dark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   let objects = $state(false);
+  let upgrade = $state(true);
+  let pendingLink: number;
+  let nextWrite = 0;
+
+  function showStudy(key: string) {
+    if (selection === "hosting" && studies.some(s => s.key === key)) hosting = key;
+    if (selection === "clients" && suites.some(s => s.key === key)) study = key;
+    if (selection === "drive" && ["upgrade", "earlier"].includes(key)) upgrade = key === "upgrade";
+  }
+  function navigate() {
+    clearTimeout(pendingLink);
+    const [section, key] = location.hash.slice(1).split("/");
+    const tab = section || document.documentElement.dataset.report;
+    selection = tabs.find(t => t.key === tab)?.key ?? "drive";
+    if (key) showStudy(key);
+  }
+  function chooseStudy(key: string) {
+    showStudy(key);
+    // Change charts immediately. WebKit limits history writes, so coalesce
+    // rapid switches and never overwrite a subsequent navigation.
+    clearTimeout(pendingLink);
+    const from = location.href;
+    const hash = "#" + selection + "/" + key;
+    if (location.hash === hash) return;
+    const update = () => {
+      if (location.href !== from) return;
+      history.replaceState(null, "", hash);
+      nextWrite = performance.now() + 200;
+    };
+    const wait = nextWrite - performance.now();
+    if (wait <= 0) update();
+    else pendingLink = window.setTimeout(update, wait);
+  }
+  navigate();
+
   let selectionSize = $state(1000);
   let throughput = $state(false);
   let file: Source = $derived.by(() => {
@@ -53,7 +87,7 @@
       case "clients":
         return study === "destinations" || study === "exports" || study === "servers" ? study : "clients";
       case "drive":
-        return selectionSize ? "streaming" : "selections";
+        return driveSource(selectionSize, upgrade);
       case "office":
         return "office-saves";
       case "realtime":
@@ -74,7 +108,7 @@
 
 <svelte:window
   onhashchange={() => {
-    selection = tabName();
+    navigate();
     window.scrollTo(0, 0);
   }}
 />
@@ -113,14 +147,18 @@
 
   <main class="shell">
     {#if selection === "drive"}
-      <Transfers drive bind:mb={selectionSize} />
+      <Transfers
+        drive
+        bind:upgrade={() => upgrade, value => chooseStudy(value ? "upgrade" : "earlier")}
+        bind:mb={selectionSize}
+      />
     {:else if selection === "clients"}
       <header class="intro">
         <div>
           <h1>Sync clients</h1>
           <p>{suites.find(s => s.key === study)?.note}</p>
         </div>
-        <Choice label="Client study" value={study} options={suites} select={key => (study = key)} />
+        <Choice label="Client study" value={study} options={suites} select={chooseStudy} />
       </header>
       {#if study === "destinations"}
         <Destinations />
@@ -145,7 +183,7 @@
           label="Hosting benchmarks"
           value={hosting}
           options={studies}
-          select={(key) => (hosting = key)}
+          select={chooseStudy}
         />
       </header>
       {#if hosting === "libraries"}

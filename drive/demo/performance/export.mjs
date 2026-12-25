@@ -57,7 +57,21 @@ try {
   };
   if (show("drive")) {
     await go("drive");
-    // Compare both links on the first page using the interactive File sizes charts.
+    // Cover all five network settings on the two published pairs.
+    for (const [name, profile] of [
+      ["1 GB", "fiber"],
+      ["100 MB", "remote"],
+      ["10 MB", "home"],
+      ["1 MB", "mobile"],
+      ["24 files", "local"],
+    ]) {
+      await click(name);
+      await page.getByLabel("Network profile").selectOption(profile);
+      await capture("Release upgrade · " + name);
+    }
+    await click("Earlier clients");
+    await click("1 GB");
+    // Compare both links on one page using the interactive File sizes charts.
     await click("File sizes");
     const link = page.getByLabel("Network profile");
     await link.selectOption("split-fiber");

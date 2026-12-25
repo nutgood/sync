@@ -1,7 +1,7 @@
 # Performance samples
 
 The [offline report](../../../drive/demo/performance/Performance.svelte)
-reads 21 CSV files in this directory. It works directly from disk, with
+reads 23 CSV files in this directory. It works directly from disk, with
 no Sync account or network connection. From the project root, run these
 commands with Node 24 and npm.
 
@@ -11,19 +11,25 @@ npm ci
 npm run report
 ```
 
-Open `dist/sync-performance.html` at the repository root. Select **Profiles**
-to compare links at one file size. Select **File sizes** to see elapsed
+Open `dist/sync-performance.html` at the repository root. Drive opens on
+**Release upgrade**, which compares two pairs of published images with
+PostgreSQL and NFS. Choose **Earlier clients** to compare the original
+browser optimization with a fixed API. Select **Profiles** to compare
+links at one file size. Select **File sizes** to see elapsed
 times and effective rates on a single link. Choose a row label to inspect
 it in the charts. Expand the timing details for the individual runs.
 **CSV** saves the data for the current view. The capacity page also
 links to the chunk samples and FoundationDB space measurements.
+The location bar keeps the selected Drive comparison, SDK study or
+hosting study. For example, append `#hosting/reconnects` to open the
+reconnect trials directly or `#drive/earlier` to see the client study.
 
 Install Chromium with `./node_modules/.bin/playwright install chromium`
 or set `DRIVE_BROWSER_PATH` to an existing Chromium executable. From
 `drive`, run `npm run report:check` to exercise the offline report and
 compare the exported CSV data with the sources. Run `npm run report:pdf`
-for the 86-page report at `dist/sync-performance.pdf`. For only the six Drive
-pages, pass `--drive` to the exporter after building the HTML.
+for the 91-page report at `dist/sync-performance.pdf`. For just the 11
+Drive pages, pass `--drive` to the exporter after building the HTML.
 
 ```sh
 node demo/performance/export.mjs ../dist/sync-performance.html --drive
@@ -56,6 +62,8 @@ its own scale. Small differences can reflect variation between runs.
 
 | Data | Samples | Interpretation |
 | --- | ---: | --- |
+| [Release upgrade](split-transfers.csv) | 120 | Four sizes, five links, two pairs of signed images and three trials on PostgreSQL and NFS. See [setup and timing](#release-upgrade). |
+| [Release upgrade selections](split-selections.csv) | 30 | The same setup with one selection of 24 files per trial. Each file contains 64,000 bytes. |
 | [Drive transfers](streaming.csv) | 168 | Four sizes on five combined-host links and two links with separate Drive and Sync origins. Compare `3a3f641` and `9f555ee` with the same API within a given deployment. See [timing and reproduction](../drive-transfers.md). |
 | [Drive selections](selections.csv) | 42 | The same clients and links with 24 files of 64 kB each. Upload ends when the peer lists all names. Download ends when it saves the ZIP. |
 | [Sync clients](clients.csv) | 1,654 | Two standalone browser deployments compared with Drive, native transfers, SQLite attachments and two intermediate optimization studies. See [methods](#sync-clients). |
@@ -78,7 +86,7 @@ its own scale. Small differences can reflect variation between runs.
 | [PostgreSQL metadata](capacity.csv) | 24 | Three samples each for five chunk distributions, files, signed batches and accounts. Bytes include table and index space. |
 | [Chunk counts](capacity-chunks.csv) | 9 | Browser observations for each file size from 1 MB to 1 GB. The 100 kB scenario assumes a single chunk. |
 
-In the Drive report, **split** rows use the signed Linux AMD64 images
+In **Earlier clients**, **split** rows use the signed Linux amd64 images
 for Drive and a separate Sync API. Other rows use a local build of the
 combined server. All of these tests use fresh on-disk Chromium profiles.
 The Storage report uses earlier experiments and its own builds.
@@ -86,8 +94,8 @@ Compare times within a row.
 
 The browser experiments time file selection to peer visibility and the
 peer's download command to completion. A zero link rate means uncapped.
-The NFS profile uses PostgreSQL 19 with a local RAM-backed NFS 4.1
-export. The other file profiles use SQLite. Simulated links model
+In **File transfers**, the NFS profile uses PostgreSQL 19 with a local
+RAM-backed NFS 4.1 export. The other file profiles use SQLite. Simulated links model
 bandwidth and delay on one host. Network rates use decimal megabits per
 second. File sizes and storage estimates use decimal bytes. MiB, GiB
 and KiB use powers of two.
@@ -106,6 +114,42 @@ operations include repeated reads that can benefit from caching.
 The storage comparison uses a single instance with coordination off.
 The API count comparison uses coordination with one, two or four
 instances on the same host. Each instance has a pool of twelve.
+
+## Release upgrade
+
+This study changes both services together. It measures the complete
+upgrade and cannot isolate the effect of a change to one service. Both
+versions ran as separate Linux amd64 containers on a Ryzen 9 9950X host
+with PostgreSQL 19 and a disk-backed NFS 4.1 export served by Ganesha.
+The following image indexes pin each pair.
+
+| Build | Service | Revision | Image |
+| --- | --- | --- | --- |
+| Before | Drive | `9f555ee` | `ghcr.io/nutgood/drive@sha256:83e08435cab61c160aed5bdbf04f8870deb6a5d2fe248868a9ac43ef29811151` |
+| Before | Sync | `3a3f641` | `ghcr.io/nutgood/sync@sha256:840f4c7b2d519488ff69257525f52fc4ff40b1a8c8148d4018f8159f6982e3b7` |
+| After | Drive | `d5b6b36` | `ghcr.io/nutgood/drive@sha256:788b1e8518ca7e1a3970720bf1ea681943c2e736d6f2a34a8a79b4a0d0c4c294` |
+| After | Sync | `d5b6b36` | `ghcr.io/nutgood/sync@sha256:dd3c7ddef885705d8cbd84b66b19279d3b2f03f77525c91ba3031008d8f4041d` |
+
+Each pair used the same random inputs. Each service setup started with
+a fresh database, file directory, account and two paired Chromium profiles
+on disk. A [single-file run](../../../drive/tests/transfer-bench.spec.ts)
+measured 1, 10, 100 and 1,000 MB in that order. The [selection run](../../../drive/tests/selection-bench.spec.ts)
+used a separate installation. Each point shows the median of three trials.
+The harness times selection to listing on the second device, then its
+download command through saving. It verifies the saved bytes, including
+each ZIP member, outside the timed download. The local save and first
+feedback are separate from publication to the peer.
+
+Only API traffic crossed the [loopback relay](../../../drive/tests/benchmark/link.ts).
+The relay models shared bandwidth per direction and round-trip delay.
+Home and mobile trials overlapped on independent links, with at most
+two home and six mobile file runs at once. Distant, local and fiber ran
+one at a time. Other tasks shared the host. These trials exclude the
+public Internet, TLS, packet loss and page load time. Small differences
+can come from run-to-run variation.
+
+See [how to repeat the release comparison](../drive-transfers.md#compare-split-releases-on-postgresql-and-nfs)
+and [export the measurements](#export-recorded-results).
 
 ## Hosting
 
@@ -329,6 +373,10 @@ record=drive/demo/performance/record.py
 python3 "$record" libraries runs/native/after/*.jsonl \
     --before runs/native/before/*.jsonl > libraries.csv
 python3 "$record" encrypted runs/encrypted/*.jsonl > encrypted.csv
+python3 "$record" split-transfers runs/transfer-*-after.jsonl \
+    --before runs/transfer-*-before.jsonl > split-transfers.csv
+python3 "$record" split-selections runs/selection-*-after.jsonl \
+    --before runs/selection-*-before.jsonl > split-selections.csv
 python3 "$record" clusters runs/clusters/*.jsonl > clusters.csv
 python3 "$record" bursts runs/bursts/after/*.jsonl \
     --before runs/bursts/before/*.jsonl > bursts.csv

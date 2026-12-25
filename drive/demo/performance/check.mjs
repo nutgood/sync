@@ -63,65 +63,100 @@ try {
   const network = page.getByLabel("Network profile");
   const sizes = ["1 MB", "10 MB", "100 MB", "1 GB"];
   await page.getByRole("heading", { name: "Drive transfers" }).waitFor();
-  assert.equal(await network.inputValue(), "split-fiber");
-  await figures("10.41 s", "8.51 s");
-  const single = rawRuns(await samples("streaming"));
+  const median = (set, key) => {
+    const sorted = set.map((r) => +r[key]).sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return (sorted[mid] + sorted[sorted.length - 1 - mid]) / 2;
+  };
+  const format = (ms) => {
+    if (ms < 1000) return (ms / 1000 * 1000).toLocaleString("en-US", {maximumFractionDigits: 0}) + " ms";
+    if (ms < 60_000) return (ms / 1000).toLocaleString("en-US", {maximumFractionDigits: 2}) + " s";
+    const seconds = Math.round(ms / 1000);
+    return Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
+  };
   const checkRows = async (count) => {
     const cells = await page.locator("tr.selected td:not(.link-setting)").allInnerTexts();
     await figures(cells[0], cells[2]);
     assert.equal(await page.locator(".comparison tbody tr").count(), count);
   };
-  for (const group of [false, true]) {
-    let rows = single;
-    if (group) {
-      await click("24 files");
-      rows = rawRuns(await samples("selections"));
-      await network.selectOption("split-remote");
-      await figures("3.93 s", "3.24 s");
+  assert.equal(await network.inputValue(), "fiber");
+  for (const upgrade of [true, false]) {
+    if (!upgrade) {
+      await click("Earlier clients");
+      assert.equal(await network.inputValue(), "mobile");
+      await click("Release upgrade");
+      await network.selectOption("fiber");
+      await click("Earlier clients");
+      await click("1 GB");
+      assert.equal(await network.inputValue(), "split-fiber");
+      await figures("10.41 s", "8.51 s");
     }
-    const links = await network.locator("option").evaluateAll((options) => options.map((e) => e.value));
-    assert.deepEqual(links, ["split-fiber", "split-remote", "local", "fiber", "home", "remote", "mobile"]);
-    for (const link of links) {
-      await network.selectOption(link);
-      for (const size of group ? ["24 files"] : sizes) {
-        await click(size);
-        await checkRows(links.length);
-        const mb = size === "1 GB" ? 1000 : parseInt(size);
-        const expected = [];
-        for (const build of ["before", "after"]) {
-          const trials = rows.filter((r) => r.profile === link && r.build === build &&
-            (group || Number(r.size_mb) === mb));
-          assert.deepEqual(trials.map((r) => r.trial), ["1", "2", "3"]);
-          assert.ok(trials.every((r) => r.deployment === (link.startsWith("split-") ? "split" : "combined")));
-          assert.ok(trials.every((r) => r.revision === (build === "before" ? "3a3f641" : "9f555ee")));
-          const fields = ["local_ms", "upload_ms", "download_ms"];
-          if (!group) fields.unshift("feedback_ms");
-          for (const field of fields) {
-            expected.push(trials.map((r) => Number(r[field]) / 1000));
-          }
+    const single = rawRuns(await samples(upgrade ? "split-transfers" : "streaming"));
+    for (const group of [false, true]) {
+      let rows = single;
+      if (group) {
+        await click("24 files");
+        rows = rawRuns(await samples(upgrade ? "split-selections" : "selections"));
+        if (!upgrade) {
+          await network.selectOption("split-remote");
+          await figures("3.93 s", "3.24 s");
         }
-        const displayed = await page.locator(".method tbody tr").evaluateAll((all) =>
-          all.map((tr) => Array.from(tr.querySelectorAll("td"), (td) => parseFloat(td.textContent))),
-        );
-        assert.deepEqual(displayed, expected, link + " " + size);
-        if (!group) {
-          const notes = await page.locator(".pair .note").allTextContents();
-          const rates = expected.slice(-2).map((times) => {
-            const seconds = times.sort((a, b) => a - b)[1];
-            return ((8 * mb) / seconds).toLocaleString("en-US", { maximumFractionDigits: 1 });
-          });
-          assert.deepEqual(notes.map((note) => note.split(" Mbps")[0]), rates);
-          await click("File sizes");
-          await checkRows(sizes.length);
-          const speeds = await page.locator("tr.selected .speed data").allTextContents();
-          const expectedSpeeds = [2, 3].flatMap((field) =>
-            [0, 4].map((start) => {
-              const seconds = [...expected[start + field]].sort((a, b) => a - b)[1];
-              return (mb / seconds).toLocaleString("en-US", { maximumFractionDigits: 2 });
-            }),
+      }
+      const links = await network.locator("option").evaluateAll((options) => options.map((e) => e.value));
+      const common = ["local", "fiber", "home", "remote", "mobile"];
+      assert.deepEqual(links, upgrade ? common : ["split-fiber", "split-remote", ...common]);
+      for (const link of links) {
+        await network.selectOption(link);
+        for (const size of group ? ["24 files"] : sizes) {
+          await click(size);
+          await checkRows(links.length);
+          const mb = size === "1 GB" ? 1000 : parseInt(size);
+          const expected = [];
+          const byBuild = [];
+          for (const build of ["before", "after"]) {
+            const trials = rows.filter((r) => r.profile === link && r.build === build &&
+              (group || Number(r.size_mb) === mb));
+            assert.deepEqual(trials.map((r) => r.trial), ["1", "2", "3"]);
+            if (upgrade) {
+              assert.ok(trials.every((r) => r.backend === "postgres-nfs"));
+            } else {
+              assert.ok(trials.every((r) => r.deployment === (link.startsWith("split-") ? "split" : "combined")));
+              assert.ok(trials.every((r) => r.revision === (build === "before" ? "3a3f641" : "9f555ee")));
+            }
+            byBuild.push(trials);
+            const fields = ["local_ms", "upload_ms", "download_ms"];
+            if (!group) fields.unshift("feedback_ms");
+            for (const field of fields) {
+              expected.push(trials.map((r) => Number(r[field]) / 1000));
+            }
+          }
+          const bars = ["upload_ms", "download_ms"].flatMap((field) =>
+            byBuild.map((rows) => format(median(rows, field))),
           );
-          assert.deepEqual(speeds, expectedSpeeds, link + " " + size + " speeds");
-          await click("Profiles");
+          assert.deepEqual(await page.locator(".pair .bar-row b").allTextContents(), bars, link + " " + size);
+          const displayed = await page.locator(".method tbody tr").evaluateAll((all) =>
+            all.map((tr) => Array.from(tr.querySelectorAll("td"), (td) => parseFloat(td.textContent.replaceAll(",", "")))),
+          );
+          assert.deepEqual(displayed, expected, link + " " + size);
+          if (!group) {
+            const notes = await page.locator(".pair .note").allTextContents();
+            const rates = expected.slice(-2).map((times) => {
+              const seconds = times.sort((a, b) => a - b)[1];
+              return ((8 * mb) / seconds).toLocaleString("en-US", { maximumFractionDigits: 1 });
+            });
+            assert.deepEqual(notes.map((note) => note.split(" Mbps")[0]), rates);
+            await click("File sizes");
+            await checkRows(sizes.length);
+            const speeds = await page.locator("tr.selected .speed data").allTextContents();
+            const expectedSpeeds = [2, 3].flatMap((field) =>
+              [0, 4].map((start) => {
+                const seconds = [...expected[start + field]].sort((a, b) => a - b)[1];
+                return (mb / seconds).toLocaleString("en-US", { maximumFractionDigits: 2 });
+              }),
+            );
+            assert.deepEqual(speeds, expectedSpeeds, link + " " + size + " speeds");
+            await click("Profiles");
+          }
         }
       }
     }
@@ -134,19 +169,17 @@ try {
   assert.equal(await page.getByRole("button", { name: "10 MB", exact: true }).getAttribute("aria-pressed"), "true");
   await checkRows(sizes.length);
   await samples("streaming");
+  await click("Release upgrade");
+  await samples("split-transfers");
+  assert.equal(await network.inputValue(), "home");
+  await network.selectOption("remote");
+  await click("Earlier clients");
+  assert.equal(await network.inputValue(), "split-remote");
+  await click("Release upgrade");
+  assert.equal(await network.inputValue(), "remote");
+  assert.equal(await page.locator(".rate").count(), 8);
   await enter("clients");
   const clients = rawRuns(await samples("clients"));
-  const median = (set, key) => {
-    const sorted = set.map((r) => +r[key]).sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
-    return (sorted[mid] + sorted[sorted.length - 1 - mid]) / 2;
-  };
-  const format = (ms) => {
-    if (ms < 1000) return (ms / 1000 * 1000).toLocaleString("en-US", {maximumFractionDigits: 0}) + " ms";
-    if (ms < 60_000) return (ms / 1000).toLocaleString("en-US", {maximumFractionDigits: 2}) + " s";
-    const seconds = Math.round(ms / 1000);
-    return Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
-  };
   const links = {
     local: "Local", fiber: "Fiber", home: "Home", remote: "Distant", mobile: "Mobile",
     limited: "Slow up", narrow: "Slow down", "fiber-narrow-fiber": "Switch",
@@ -474,6 +507,27 @@ try {
     });
     assert.deepEqual(await page.locator(".bar-row b").allInnerTexts(), expected);
   }
+  await page.waitForURL(/#hosting\/recovery$/);
+  await page.reload();
+  await page.getByRole("heading", { name: "Write availability during recovery" }).waitFor();
+  await samples("recovery");
+  // WebKit rejects a burst of history writes even when they all replace
+  // the same entry. The final selection must still get its own link.
+  await page.getByRole("group", { name: "Hosting benchmarks" }).evaluate((group) => {
+    const buttons = Array.from(group.querySelectorAll("button"));
+    const views = ["Reconnects", "Recovery"].map(label => buttons.find(b => b.textContent.trim() === label));
+    for (let i = 0; i < 151; i++) views[i % 2].click();
+  });
+  await samples("reconnects");
+  await page.waitForURL(/#hosting\/reconnects$/);
+  for (const [path, csv] of [
+    ["drive/earlier", "streaming"], ["drive/upgrade", "split-transfers"],
+    ["clients/exports", "exports"], ["hosting/reconnects", "reconnects"],
+  ]) {
+    await page.goto(pathToFileURL(input).href + "#" + path);
+    await page.locator('.export[download="sync-' + csv + '.csv"]').waitFor();
+    await samples(csv);
+  }
   await enter("capacity");
   await samples("capacity");
   await samples("capacity-chunks", '[download="sync-capacity-chunks.csv"]');
@@ -491,10 +545,12 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
+    for (const tab of ["drive", "earlier", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
       const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", reconnects: "Reconnects", recovery: "Recovery" }[tab];
-      await enter(hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      await enter(tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
       if (hosting) await click(hosting);
+      if (tab === "drive") await click("Release upgrade");
+      if (tab === "earlier") await click("Earlier clients");
       if (tab === "stages") await click("File steps");
       if (tab === "clients") await click("Installed");
       if (tab === "links") await click("Slow links");

@@ -4,6 +4,8 @@ export { clock, fmt, median, profiles, sig, size } from "./format";
 // Each download is the original table used to draw that part of the report.
 import streaming from "../../../docs/impl/benchmarks/streaming.csv?raw";
 import selections from "../../../docs/impl/benchmarks/selections.csv?raw";
+import splitTransfers from "../../../docs/impl/benchmarks/split-transfers.csv?raw";
+import splitSelections from "../../../docs/impl/benchmarks/split-selections.csv?raw";
 import transfers from "../../../docs/impl/benchmarks/transfers.csv?raw";
 import objects from "../../../docs/impl/benchmarks/object-transfers.csv?raw";
 import drafts from "../../../docs/impl/benchmarks/office-saves.csv?raw";
@@ -31,6 +33,8 @@ export const sources = {
   servers,
   streaming,
   selections,
+  "split-transfers": splitTransfers,
+  "split-selections": splitSelections,
   transfers,
   "object-transfers": objects,
   "office-saves": drafts,
@@ -69,6 +73,8 @@ export const transferTables = {
   libraries: rows("libraries", 120),
   streaming: rows("streaming", 168),
   selections: rows("selections", 42),
+  "split-transfers": rows("split-transfers", 120),
+  "split-selections": rows("split-selections", 30),
   transfers: rows("transfers", 144),
   "object-transfers": rows("object-transfers", 72),
 };
@@ -121,11 +127,17 @@ export const num = (n: number) =>
         ? sig(n / 1e6) + "M"
         : fmt(n, 0);
 
+export function driveSource(mb: number, upgrade: boolean): TransferSource {
+  if (upgrade) return mb ? "split-transfers" : "split-selections";
+  return mb ? "streaming" : "selections";
+}
+
 export function transferSet(source: TransferSource, profile: string, mb: number, field: string) {
   const sizeKey = source === "object-transfers" ? "mb" : "size_mb";
+  const group = source === "selections" || source === "split-selections";
   return ["before", "after"].map((build) =>
     values(transferTables[source], field, {
-      profile, build, ...(source === "selections" ? {} : { [sizeKey]: mb }),
+      profile, build, ...(group ? {} : { [sizeKey]: mb }),
     }).map((ms) => ms / 1000),
   );
 }

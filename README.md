@@ -154,6 +154,7 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh proof-web` | Removes the original log on a disposable host and verifies recovery, a 1 MiB download and a later write through a new browser profile. |
 | `cargo test --workspace --locked` | Runs the native workspace tests, including protocol, persistence and multi-device flows. |
 | `(cd drive && npm ci && npm run report:hosting)` | Creates `dist/sync-hosting.html` at the repository root. Open it locally to compare the recorded measurements. |
+| `python3 scripts/benchmark-drive.py --volume drive-test-nfs --out check` | [Compare two releases](docs/impl/drive-transfers.md#compare-split-releases-on-postgresql-and-nfs) with separate Drive and Sync origins, PostgreSQL 19 and a disposable Docker NFS volume. Add `--full` for 150 transfers. |
 | `./drive.sh storage --shape drive --nodes 1e6 --verify` | Builds a million-node tree, seals every page and checks the recovered bytes. |
 | `./drive.sh storage --shape drive --nodes 1e6 --verify --changes 10,100,1000` | Measures extra encrypted pages for a second checkpoint. Temporarily stores the original tree and index. |
 
