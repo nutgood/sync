@@ -45,8 +45,13 @@ test("the static Drive app uses a different Sync host for sign-in, live links an
     const download = await bytes(guest, () => button(guest, "Download").click());
     expect(download.data.toString()).toBe("Two tidal stations and one weather buoy");
     await start();
-    await guest.reload();
-    await guest.goto(link);
+    // Drive removes the link secret from history. Wait for the signed-out
+    // app to finish restoring before opening the original link again.
+    expect(guest.url() === app + "/").toBe(true);
+    await reloadDocument(guest);
+    await expect(button(guest,"Sign in")).toBeEnabled();
+    await expect(reader).toHaveCount(0);
+    await guest.goto(link, {waitUntil:"commit"});
     await expect(reader).toContainText("weather buoy");
     await expect(open(page, name)).toBeVisible();
     expect([...urls]).toEqual([api]);
