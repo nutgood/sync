@@ -49,6 +49,8 @@ pub struct Config {
     /// Discovery `api`; signed into sessions; stored without trailing slash.
     pub public_url: String,
     pub data_dir: PathBuf,
+    /// Default for new spaces only. Existing installations remain encrypted.
+    pub spaces: fsync_proto::api::SpacePolicy,
     /// Explicit mapping for optional server-readable directories.
     pub filesystem_spaces_file: Option<PathBuf>,
     /// Refuse to start on an unmounted local directory in NFS deployments.
@@ -87,6 +89,7 @@ impl Default for Config {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             public_url: "http://127.0.0.1:8080".into(),
             data_dir: PathBuf::from("./data"),
+            spaces: Default::default(),
             filesystem_spaces_file: None,
             require_nfs: false,
             database: Default::default(),
@@ -749,6 +752,7 @@ impl Config {
         self.uploads.apply_env(&env)?;
         self.realtime.apply_env(&env)?;
         self.metrics.apply_env(&env)?;
+        self.apply_space_policy(&env)?;
         if let Some(v) = env(ENV_FILESYSTEM_SPACES) {
             self.filesystem_spaces_file = Some(v.into());
         }
@@ -817,8 +821,50 @@ impl Config {
         Ok(())
     }
 
+    /// Apply the public space policy in both the API and Drive binaries.
+    pub fn apply_space_policy(
+        &mut self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), ConfigError> {
+        use fsync_proto::Confidentiality;
+        if let Some(v) = env("FSYNC_HOME_CONFIDENTIALITY") {
+            self.spaces.home = match v.as_str() {
+                "e2ee" => Confidentiality::E2ee,
+                "plaintext" => Confidentiality::Plaintext,
+                _ => {
+                    return Err(invalid(
+                        "FSYNC_HOME_CONFIDENTIALITY must be e2ee or plaintext",
+                    ));
+                }
+            };
+        }
+        for (var, field) in [
+            ("FSYNC_ALLOW_E2EE", &mut self.spaces.allow_e2ee),
+            ("FSYNC_ALLOW_PLAINTEXT", &mut self.spaces.allow_plaintext),
+            ("FSYNC_PLAINTEXT_LOGIN", &mut self.spaces.plaintext_login),
+        ] {
+            if let Some(v) = env(var) {
+                *field = v.parse().map_err(|_| ConfigError::Env {
+                    var,
+                    msg: "expected true or false".into(),
+                })?;
+            }
+        }
+        self.validate_space_policy()
+    }
+
+    fn validate_space_policy(&self) -> Result<(), ConfigError> {
+        if !self.spaces.valid() {
+            return Err(invalid(
+                "The home profile must be allowed and plaintext login requires plaintext spaces",
+            ));
+        }
+        Ok(())
+    }
+
     /// Start-time validation and normalization (S-15.1).
     pub fn validate(&mut self) -> Result<(), ConfigError> {
+        self.validate_space_policy()?;
         self.public_url = normalize_public_url(&self.public_url)?;
         self.validate_metadata()
             .map_err(|e| invalid(e.to_string()))?;
@@ -1066,6 +1112,36 @@ mod tests {
     }
 
     /// server.md S-15.1: defaults equal the values shown.
+    #[test]
+    fn plaintext_requires_explicit_creation_and_login_settings() {
+        use fsync_proto::Confidentiality::{E2ee, Plaintext};
+        let mut cfg = Config::default();
+        assert!(cfg.spaces.allows(E2ee));
+        assert!(!cfg.spaces.allows(Plaintext));
+        for (var, value) in [
+            ("FSYNC_HOME_CONFIDENTIALITY", "invalid"),
+            ("FSYNC_HOME_CONFIDENTIALITY", "plaintext"),
+            ("FSYNC_ALLOW_E2EE", "false"),
+            ("FSYNC_ALLOW_PLAINTEXT", "yes"),
+            ("FSYNC_PLAINTEXT_LOGIN", "true"),
+        ] {
+            assert!(
+                Config::default()
+                    .apply_space_policy(|k| (k == var).then(|| value.into()))
+                    .is_err()
+            );
+        }
+        cfg.apply_space_policy(|k| match k {
+            "FSYNC_HOME_CONFIDENTIALITY" => Some("plaintext".into()),
+            "FSYNC_ALLOW_PLAINTEXT" | "FSYNC_PLAINTEXT_LOGIN" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.spaces.home, Plaintext);
+        assert!(cfg.spaces.allows(E2ee) && cfg.spaces.allows(Plaintext));
+        assert!(cfg.spaces.plaintext_login);
+    }
+
     #[test]
     fn defaults_match_s15() {
         let mut c = Config::from_toml_str("").unwrap();

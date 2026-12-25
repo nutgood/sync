@@ -58,6 +58,7 @@ mod wasm_tests;
 
 use std::rc::Rc;
 
+pub use fsync_proto::api::SpacePolicy;
 pub use fsync_proto::api::{
     InvitePublic, Me, MyInvite, NamespaceInfo, ResetInfo, SpaceUsage, Usage,
 };
@@ -574,6 +575,16 @@ impl Sync {
 
     // ---------------------------------------------------------------- spaces (C-3.5)
 
+    /// Operator policy for creating a new root. This is advisory for the UI.
+    /// Existing roots always use their original verified genesis.
+    pub fn space_policy(&self) -> Result<SpacePolicy, Error> {
+        let policy = self.inner.api.instance()?.spaces.unwrap_or_default();
+        if !policy.valid() {
+            return Err(Error::Protocol("inconsistent space policy".into()));
+        }
+        Ok(policy)
+    }
+
     /// This account's root space named `name` in the configured namespace, created if
     /// none exists (C-11.4). Requires the profile selected in [`SyncPolicy`]
     /// (E2EE by default).
@@ -681,6 +692,12 @@ impl Sync {
     ) -> Result<Space, Error> {
         let inner = &self.inner;
         let id = inner.ready_identity()?;
+        if !self.space_policy()?.allows(confidentiality) {
+            return Err(Error::InvalidArgument(format!(
+                "This server does not allow new {} spaces.",
+                confidentiality.as_str()
+            )));
+        }
         let chain = account::onboard::own_chain(inner).await?;
         if chain.machine_owner().is_some() {
             return Err(Error::InvalidArgument(

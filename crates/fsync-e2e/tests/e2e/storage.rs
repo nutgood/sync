@@ -183,7 +183,11 @@ async fn inspect_checkpoint(
     assert!(found > 0);
 }
 
-async fn conformance(opts: TestOptions, mode: Confidentiality) {
+async fn conformance(mut opts: TestOptions, mode: Confidentiality) {
+    opts.config
+        .get_or_insert_with(Default::default)
+        .spaces
+        .allow_plaintext = true;
     let env = TestEnv::start(opts.clone()).await;
     let person = env.person("reader@example.org");
     let desktop = env

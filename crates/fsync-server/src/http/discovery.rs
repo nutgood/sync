@@ -37,6 +37,7 @@ pub fn instance_document(st: &AppState) -> InstanceDocument {
         issuers.push(d.issuer().to_string());
     }
     InstanceDocument {
+        spaces: (st.cfg.spaces != Default::default()).then_some(st.cfg.spaces),
         versions: vec!["1".into()],
         api: st.cfg.public_url.clone(),
         realtime: format!("{}/v1/realtime", st.cfg.public_url),

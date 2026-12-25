@@ -654,6 +654,12 @@ pub fn append_tx(
                 return Err(ApiError::internal("genesis did not apply as genesis").into());
             };
             debug_assert_eq!(space_id.0, space);
+            if parent.is_none() && !state.cfg.spaces.allows(st.confidentiality()) {
+                return Err(ApiError::invalid(
+                    "Creation of this space profile is disabled by the operator",
+                )
+                .into());
+            }
             genesis_rules(
                 state, tx, &works, caller, &chain, owner, namespace, *parent, members, mode, e, now,
             )?;

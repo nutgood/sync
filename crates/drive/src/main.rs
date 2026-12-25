@@ -305,6 +305,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         std::env::var_os(fsync_server::config::ENV_FILESYSTEM_SPACES).map(Into::into);
     cfg.replica_name = cli.replica_name.clone();
     cfg.uploads.apply_env(|k| std::env::var(k).ok())?;
+    cfg.apply_space_policy(|k| std::env::var(k).ok())?;
     cfg.realtime.apply_env(|k| std::env::var(k).ok())?;
     cfg.metrics.apply_env(|k| std::env::var(k).ok())?;
     cfg.validate()?;

@@ -490,6 +490,47 @@ pub struct MeteringKey {
     pub public_key: B64,
 }
 
+/// Creation defaults. Older installations advertise no policy and only
+/// support E2EE creation. A policy never changes an existing signed profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpacePolicy {
+    /// Profile offered for a new home after a user signs in.
+    pub home: crate::Confidentiality,
+    /// Allow new encrypted roots.
+    pub allow_e2ee: bool,
+    /// Allow new server-readable roots.
+    pub allow_plaintext: bool,
+    /// Provision a separate account key for plaintext access after sign-in.
+    pub plaintext_login: bool,
+}
+
+impl Default for SpacePolicy {
+    fn default() -> Self {
+        Self {
+            home: crate::Confidentiality::E2ee,
+            allow_e2ee: true,
+            allow_plaintext: false,
+            plaintext_login: false,
+        }
+    }
+}
+
+impl SpacePolicy {
+    /// Whether this operator permits creating a root in the requested profile.
+    pub fn allows(self, profile: crate::Confidentiality) -> bool {
+        match profile {
+            crate::Confidentiality::E2ee => self.allow_e2ee,
+            crate::Confidentiality::Plaintext => self.allow_plaintext,
+        }
+    }
+
+    /// Reject incompatible defaults before opening storage.
+    pub fn valid(self) -> bool {
+        self.allows(self.home) && (!self.plaintext_login || self.allow_plaintext)
+    }
+}
+
 /// `GET /.well-known/fsync.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceDocument {
@@ -497,6 +538,10 @@ pub struct InstanceDocument {
     pub versions: Vec<String>,
     /// Base URL.
     pub api: String,
+    /// The public creation policy. Never selects a decoder or overrides a
+    /// user's local choice. A missing policy is the legacy encrypted profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spaces: Option<SpacePolicy>,
     /// Realtime URL.
     pub realtime: String,
     /// `single-node` / `small` / `hosted` (informative).

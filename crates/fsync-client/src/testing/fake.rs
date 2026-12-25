@@ -49,6 +49,10 @@ pub(crate) const API: &str = "https://sync.test/api";
 /// The discovery document.
 pub(crate) fn discovery_doc() -> InstanceDocument {
     InstanceDocument {
+        spaces: Some(fsync_proto::api::SpacePolicy {
+            allow_plaintext: true,
+            ..Default::default()
+        }),
         versions: vec!["1".into()],
         api: API.into(),
         realtime: "https://sync.test/api/v1/realtime".into(),

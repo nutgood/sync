@@ -129,7 +129,13 @@ pub struct TestEnv {
 
 impl TestEnv {
     /// Starts a server on `127.0.0.1:0` (SQLite + local files in a tempdir, dev issuer).
-    pub async fn start(opts: TestOptions) -> TestEnv {
+    pub async fn start(mut opts: TestOptions) -> TestEnv {
+        if std::env::var("FSYNC_TEST_PROFILE").as_deref() == Ok("plaintext") {
+            opts.config
+                .get_or_insert_with(Default::default)
+                .spaces
+                .allow_plaintext = true;
+        }
         TestEnv {
             server: Rc::new(TestServer::start(opts).await),
         }
