@@ -10,6 +10,7 @@ mod disk;
 mod finder;
 mod index;
 mod mirror;
+mod mounts;
 mod worker;
 
 pub use worker::serve;

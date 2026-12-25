@@ -9,6 +9,7 @@ use crate::{
     index::{Index, Profile, Selection},
     message,
     mirror::{Control, Issue, Mirror, Outcome, Review},
+    mounts::{Mounts, Target},
 };
 use fsync_client::{AccountStatus, EnrollmentOutcome, Event, KeyChoice, NodeId, Space, Sync};
 use serde::Deserialize;
@@ -184,7 +185,7 @@ enum Notice {
     Usage(u64, u64),
     Refreshed(Result<()>),
     Transferred(u64, Result<Value>),
-    CachedLibrary(u64, Result<Vec<Item>>),
+    CachedLibrary(u64, Result<(Vec<Item>, Mounts)>),
     Previewed(u64, Result<crate::disk::Candidate>),
     Linked(u64, Result<Value>),
     Finder(u64, String, bool, Result<Value>),
@@ -237,6 +238,7 @@ struct Worker {
     items: Vec<Item>,
     revision: u64,
     listing: Option<fsync_client::Directory>,
+    mounts: Mounts,
     trash_plan: Option<(fsync_client::TrashPlan, Instant)>,
     review: Option<Review>,
     link_plan: Option<locations::Plan>,
@@ -283,6 +285,7 @@ impl Worker {
             items: vec![],
             revision: 0,
             listing: None,
+            mounts: Mounts::default(),
             trash_plan: None,
             review: None,
             link_plan: None,
@@ -326,6 +329,10 @@ impl Worker {
             .as_ref()
             .ok_or_else(|| message("Drive is starting."))
     }
+    fn target(&self, id: NodeId, write: bool) -> Result<Target> {
+        self.mounts.target(self.space()?, id, write)
+    }
+
     fn schedule(&mut self, after: Duration) {
         let when = Instant::now() + after;
         self.scheduled = Some(self.scheduled.map_or(when, |t| t.min(when)));
@@ -502,13 +509,15 @@ impl Worker {
             let bases = self.db.bases()?;
             let revision = self.revision;
             tokio::task::spawn_local(async move {
-                let cached = Cloud::read(&sync, &home, &profile.selection, &bases);
+                let cached = async {
+                    let cloud = Cloud::read(&sync, &home, &profile.selection, &bases).await?;
+                    let mut items: Vec<_> = cloud.items.into_values().collect();
+                    items.sort_by(|a, b| a.path.cmp(&b.path));
+                    let mounts = Mounts::expand(&sync, &home, &mut items).await?;
+                    Ok((items, mounts))
+                };
                 let items = match tokio::time::timeout(Duration::from_secs(4), cached).await {
-                    Ok(result) => result.map(|cloud| {
-                        let mut items: Vec<_> = cloud.items.into_values().collect();
-                        items.sort_by(|a, b| a.path.cmp(&b.path));
-                        items
-                    }),
+                    Ok(result) => result,
                     Err(_) => Err(message("Resume sync to refresh the file list.")),
                 };
                 let _ = tx.send(Notice::CachedLibrary(revision, items));
@@ -572,16 +581,19 @@ impl Worker {
         self.scanning = true;
         tokio::task::spawn_local(async move {
             let scan = async {
-                if profile.binding.is_some() {
-                    locations::scan(db, sync, space, control).await
+                let mut out = if profile.binding.is_some() {
+                    locations::scan(db, sync.clone(), space.clone(), control).await?
                 } else {
                     let cloud =
                         Cloud::read(&sync, &space, &profile.selection, &BTreeMap::new()).await?;
-                    Ok(Outcome {
+                    Outcome {
                         items: cloud.items.into_values().collect(),
+                        listing: Some(cloud.listing),
                         ..Outcome::default()
-                    })
-                }
+                    }
+                };
+                out.mounts = Mounts::expand(&sync, &space, &mut out.items).await?;
+                Ok(out)
             }
             .await;
             let _ = tx.send(Notice::Scanned(scan));
@@ -600,6 +612,7 @@ impl Worker {
                     self.network.pause(true);
                     self.items.clear();
                     self.listing = None;
+                    self.mounts = Mounts::default();
                     self.revision += 1;
                     self.library()?;
                 }
@@ -609,9 +622,7 @@ impl Worker {
                 Event::EnrollmentRequested { .. } => {
                     self.enrollment_revision = self.enrollment_revision.saturating_add(1);
                 }
-                Event::SpaceUpdated { space, .. } | Event::SpaceAdded { space }
-                    if self.home.as_ref().is_some_and(|s| s.id() == space) =>
-                {
+                Event::SpaceUpdated { .. } | Event::SpaceAdded { .. } => {
                     self.schedule(Duration::from_millis(300));
                 }
                 Event::WriteCommitted { .. }
@@ -676,7 +687,8 @@ impl Worker {
             Notice::CachedLibrary(revision, items) => {
                 if self.phase == "ready" && self.listing.is_none() && revision == self.revision {
                     match items {
-                        Ok(items) => {
+                        Ok((items, mounts)) => {
+                            self.mounts = mounts;
                             self.items = items;
                             self.revision += 1;
                             self.library()?;
@@ -741,6 +753,7 @@ impl Worker {
                     }
                 }
                 self.listing = out.listing;
+                self.mounts = out.mounts;
                 if self.items != out.items {
                     self.items = out.items;
                     self.revision += 1;

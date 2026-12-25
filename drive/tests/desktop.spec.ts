@@ -31,8 +31,10 @@ type Status = {
   drive?: string; api?: string;
   detail?: string; lastGood?: number; approval?: { code: string; fingerprint: string };
 };
-type Item = { id: string; path: string; parent: string; local: boolean; starred: boolean; top: string };
+type Item = { id: string; path: string; parent: string; kind: string; available: boolean; local: boolean; starred: boolean; top: string };
+type FinderChild = { id: string; parent: string; folder: boolean; name: string; version?: string; metadata: string; shareRoot: boolean };
 type Reply = {
+  finder?: { fault?: string; item?: FinderChild; items?: FinderChild[]; anchor?: string; bytes?: number };
   url?: string; versions?: { id: string; head: boolean }[]; bytes?: number; cancelled?: boolean;
   items?: { id: string; name: string }[]; snapshot?: string;
   deletion?: { count: number; shortcuts: number; confirmation: string };
@@ -443,3 +445,100 @@ test("discover a separate Sync API, pair via OIDC and keep syncing during a Driv
     await deployment.cleanup();
   }
 });
+
+for (const shared of [false, true]) {
+  test(`web folders and live subfolders in Drive and Finder (${shared ? "shared" : "personal"})`, async ({ page }) => {
+    const host = server("FILES");
+    let mac = new Desktop(host.data);
+    const secret = randomBytes(32).toString("hex");
+    try {
+      await host.start(true, assets);
+      await register(page, host.setup);
+      await newFolder(page, "Projects");
+      await open(page, "Projects").click();
+      await newFolder(page, "Empty");
+      await newFolder(page, "Research");
+      await open(page, "Research").click();
+      await add(page, "Notes.txt", "field notes");
+      await sync(page);
+      if (shared) {
+        await button(page, "My drive").first().click();
+        await action(page, "Projects", "Share");
+        await button(page, "Create view-only link").click();
+        await button(page, "Done").click();
+        await sync(page);
+        await open(page, "Projects").click();
+        await open(page, "Research").click();
+      }
+      await mac.unlock(secret);
+      await mac.send("inspect", { drive: host.origin });
+      await mac.send("password", { username: "robin", password });
+      await approveMac(mac, page);
+      const path = join(host.data, "Drive");
+      await mac.send("configure", { path, selection: { all: false, exceptions: [] } });
+      const root = "0".repeat(32);
+      async function request(query: Record<string, unknown>, file?: string) {
+        const { finder } = await mac.send("finder", { ticket: randomBytes(16).toString("hex"), query, file });
+        expect(finder).toBeDefined();
+        return finder!;
+      }
+      async function listing(parent: string) {
+        const reply = await request({ op: "page", parent });
+        expect(reply.fault).toBeFalsy();
+        return reply.items!;
+      }
+      async function check(relative: string, parent: string, folder = true) {
+        await expect.poll(() => mac.status?.state === "synced" && mac.items.map(i => i.path)).toContain(relative);
+        const item = mac.items.find(i => i.path === relative)!;
+        expect(item).toMatchObject({ kind: folder ? "folder" : "file", parent, available: true, local: false });
+        expect(await listing(parent)).toContainEqual(expect.objectContaining({ id: item.id, parent, folder, name: relative.split("/").at(-1) }));
+        return item.id;
+      }
+      const projects = await check("Projects", root);
+      const empty = await check("Projects/Empty", projects);
+      expect(await listing(empty)).toEqual([]);
+      const research = await check("Projects/Research", projects);
+      await check("Projects/Research/Notes.txt", research, false);
+      await newFolder(page, "Today");
+      await sync(page);
+      const today = await check("Projects/Research/Today", research);
+      await open(page, "Today").click();
+      await add(page, "Sample.txt", "sample");
+      await sync(page);
+      const sample = await check("Projects/Research/Today/Sample.txt", today, false);
+      const file = join(host.data, "From Finder.txt");
+      const found = (await listing(today)).find(i => i.id === sample)!;
+      expect((await request({ op: "fetch", node: sample, version: found.version }, file)).bytes).toBe(6);
+      expect(await readFile(file, "utf8")).toBe("sample");
+      await writeFile(file, "Saved from Finder");
+      const edited = await request({ op: "write", node: sample, version: found.version, metadata: found.metadata }, file);
+      expect(edited.item?.id).toBe(sample);
+      expect(edited.item?.version).not.toBe(found.version);
+      expect((await request({ op: "write", node: sample, version: found.version }, file)).fault).toBe("stale");
+      const nested = await request({ op: "create", parent: projects, name: "From Finder", folder: true });
+      expect(nested.item?.parent).toBe(projects);
+      const nestedID = await check("Projects/From Finder", projects);
+      expect(nestedID).toBe(nested.item?.id);
+      const { bytes: count } = await mac.send("download", { node: sample, destination: join(host.data, "Copy.txt") });
+      expect(count).toBe(17);
+      expect(await readFile(join(host.data, "Copy.txt"), "utf8")).toBe("Saved from Finder");
+      if (shared) {
+        const entry = (await listing(root)).find(i => i.id === projects)!;
+        expect(entry.shareRoot).toBe(true);
+        expect((await request({ op: "delete", node: projects, metadata: entry.metadata })).fault).toBe("readonly");
+        expect((await request({ op: "move", node: nestedID, parent: root, name: "Outside", metadata: nested.item!.metadata })).fault).toBe("readonly");
+      }
+      await mac.send("createFolder", { parent: nestedID, name: "More" });
+      const more = await check("Projects/From Finder/More", nestedID);
+      await mac.stop();
+      mac = new Desktop(host.data);
+      await mac.unlock(secret);
+      expect(await check("Projects/From Finder/More", nestedID)).toBe(more);
+      expect(await check("Projects/Research/Today/Sample.txt", today, false)).toBe(sample);
+      await expect(readFile(join(path, "Projects/Research/Today/Sample.txt"))).rejects.toThrow(/ENOENT/);
+    } finally {
+      await mac.stop();
+      await host.cleanup();
+    }
+  });
+}

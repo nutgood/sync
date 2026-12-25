@@ -35,6 +35,7 @@ pub struct Issue {
 #[derive(Default)]
 pub struct Outcome {
     pub items: Vec<Item>,
+    pub mounts: crate::mounts::Mounts,
     pub listing: Option<fsync_client::Directory>,
     pub issues: Vec<Issue>,
     pub review: Option<Review>,

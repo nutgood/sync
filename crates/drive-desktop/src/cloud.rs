@@ -38,6 +38,12 @@ pub struct Item {
     pub local: bool,
     pub selected: bool,
     pub linked: bool,
+    /// The visible root of a mounted space. Never bind these IDs to the
+    /// home mirror or a linked local folder.
+    pub share: Option<NodeId>,
+    pub read_only: bool,
+    #[serde(skip)]
+    pub mount: Option<fsync_client::SpaceId>,
     #[serde(skip)]
     pub content_type: Option<String>,
 }
@@ -193,6 +199,9 @@ impl Cloud {
                     available,
                     selected,
                     linked: false,
+                    share: None,
+                    read_only: false,
+                    mount: row.mount,
                     size: row.size.unwrap_or(0),
                     modified: row.mtime_ms,
                     version: row.version,

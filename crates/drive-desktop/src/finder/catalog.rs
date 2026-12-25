@@ -16,6 +16,7 @@ pub(super) struct Catalog {
     db: Connection,
     epoch: String,
     listing: Option<Directory>,
+    mounts: crate::mounts::Mounts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,8 @@ pub(crate) struct Record {
     pub metadata: String,
     pub pinned: bool,
     pub read_only: bool,
+    #[serde(default)]
+    pub share_root: bool,
 }
 
 impl Record {
@@ -46,17 +49,18 @@ impl Record {
             metadata: "root".into(),
             pinned: false,
             read_only: false,
+            share_root: false,
         }
     }
 }
 
-fn names(items: &BTreeMap<NodeId, crate::cloud::Item>) -> BTreeMap<NodeId, String> {
+fn names(items: &[crate::cloud::Item]) -> BTreeMap<NodeId, String> {
     // Keep two concurrent files with the same display name reachable. Only
     // the projection changes, never the encrypted names in the shared tree.
     let mut taken = BTreeSet::new();
     let mut out = BTreeMap::new();
     for item in items
-        .values()
+        .iter()
         .filter(|i| i.folder() || (i.file() && i.version.is_some()))
     {
         let name = leaf(&item.path);
@@ -102,6 +106,7 @@ impl Catalog {
             db,
             epoch,
             listing: None,
+            mounts: Default::default(),
         })
     }
 
@@ -109,10 +114,13 @@ impl Catalog {
         cloud::require_ready(space)?;
         if let Some(previous) = &self.listing
             && previous.same_state(&space.directory().await?).await?
+            && self.mounts.current(sync).await?
         {
             return Ok(());
         }
         let tree = cloud::Cloud::read(sync, space, &Default::default(), &BTreeMap::new()).await?;
+        let mut items: Vec<_> = tree.items.into_values().collect();
+        let mounts = crate::mounts::Mounts::expand(sync, space, &mut items).await?;
         let mut pins = BTreeSet::new();
         {
             let mut stmt = self.db.prepare("SELECT id FROM pins")?;
@@ -121,8 +129,8 @@ impl Catalog {
             }
         }
         let mut records = BTreeMap::new();
-        let mut names = names(&tree.items);
-        let mut order: Vec<_> = tree.items.values().collect();
+        let mut names = names(&items);
+        let mut order: Vec<_> = items.iter().collect();
         order.sort_by_key(|i| i.path.matches('/').count());
         // Inherit a pinned directory's policy, including files added later.
         for item in &order {
@@ -141,7 +149,8 @@ impl Catalog {
                 modified: item.modified,
                 version: item.version,
                 pinned: pins.contains(&item.id),
-                read_only: item.conflict || !item.available,
+                read_only: item.conflict || !item.available || item.read_only,
+                share_root: item.share == Some(item.id),
                 metadata: String::new(),
             };
             records.insert(item.id, r);
@@ -164,6 +173,7 @@ impl Catalog {
         }
         self.publish(records)?;
         self.listing = Some(tree.listing);
+        self.mounts = mounts;
         Ok(())
     }
 
@@ -237,8 +247,15 @@ impl Catalog {
         Ok(data.map(|d| serde_json::from_slice(&d)).transpose()?)
     }
 
-    pub fn snapshot(&self) -> Result<Directory> {
-        self.listing.clone().ok_or(Error::Changed)
+    pub fn target(&self, space: &Space, id: NodeId, write: bool) -> Result<crate::mounts::Target> {
+        self.mounts.target(space, id, write)
+    }
+
+    pub fn snapshot(&self, id: NodeId) -> Result<Directory> {
+        Ok(self
+            .mounts
+            .snapshot(id, self.listing.as_ref().ok_or(Error::Changed)?)
+            .clone())
     }
 
     pub fn pin(&mut self, ids: &[NodeId], keep: bool) -> Result<()> {
@@ -392,6 +409,7 @@ mod tests {
             metadata: i.to_string(),
             pinned: false,
             read_only: false,
+            share_root: false,
         }
     }
 

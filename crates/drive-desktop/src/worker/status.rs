@@ -63,6 +63,7 @@ impl Worker {
             self.detail = Some("Sign in again to resume sync. This Mac keeps its files.".into());
             self.items.clear();
             self.listing = None;
+            self.mounts = Mounts::default();
             self.revision += 1;
             self.library()?;
         }

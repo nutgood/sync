@@ -65,7 +65,7 @@ impl Worker {
                 "An item with this name already exists in the folder.",
             ));
         }
-        let space = self.space()?.clone();
+        let target = self.target(parent, true)?;
         let path = child(&folder.path, &name);
         let opts = crate::mirror::options(&path, stamp, None);
         let job = TransferJob {
@@ -75,9 +75,9 @@ impl Worker {
             transfer: self.session()?.transfer(),
         };
         self.transfer(id, job, async move {
-            let dir = get_node(space, parent).await?;
+            let dir = get_node(target.space.clone(), target.node).await?;
             let file = dir.create_file_streaming(&name, source, opts).await?;
-            Ok(json!({"node":file.id(), "bytes":stamp.len}))
+            Ok(json!({"node":target.visible(file.id()), "bytes":stamp.len}))
         });
         Ok(())
     }
@@ -109,7 +109,7 @@ impl Worker {
             .iter()
             .find(|i| i.id == node && i.file())
             .ok_or(Error::Changed)?;
-        let space = self.space()?.clone();
+        let target = self.target(node, false)?;
         let total = Rc::new(Cell::new(item.size));
         let job = TransferJob {
             upload: false,
@@ -118,7 +118,7 @@ impl Worker {
             total: total.clone(),
         };
         self.transfer(id, job, async move {
-            let n = get_node(space, node).await?;
+            let n = get_node(target.space, target.node).await?;
             let stream = if let Some(v) = version {
                 let view = n.at(v).await?;
                 if let VersionKind::Content { size, .. } = &view.info.kind {

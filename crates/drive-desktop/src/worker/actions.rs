@@ -21,7 +21,7 @@ impl Worker {
             if !self
                 .items
                 .iter()
-                .any(|i| i.id == *id && i.parent == ROOT && i.available)
+                .any(|i| i.id == *id && i.parent == ROOT && i.available && i.share.is_none())
             {
                 return Err(message(
                     "An item changed. Refresh the list and choose your folders again.",
@@ -69,7 +69,14 @@ impl Worker {
                 "Choose a version in Version History before organizing this file.",
             ));
         }
-        Ok((item, self.listing.as_ref().ok_or(Error::Changed)?))
+        if item.share == Some(item.id) || item.read_only {
+            return Err(message("Manage this shared folder in Drive on the web."));
+        }
+        Ok((
+            item,
+            self.mounts
+                .snapshot(node, self.listing.as_ref().ok_or(Error::Changed)?),
+        ))
     }
 
     // A file transfer must never stop the command or event loop. None means
@@ -321,8 +328,8 @@ impl Worker {
                 return Ok(None);
             }
             Star { node, on } => {
-                let s = self.space()?;
-                let n = cloud::node(s, node).await?;
+                let (s, id) = self.mounts.star_target(self.space()?, node)?;
+                let n = cloud::node(&s, id).await?;
                 let key = cloud::star_field(self.session()?)?;
                 if on {
                     n.meta().set(&key, MetaValue::Bool(true)).await?;
@@ -336,8 +343,8 @@ impl Worker {
                 if !crate::disk::usable(&name) {
                     return Err(message("Choose a filename Finder can display."));
                 }
-                let s = self.space()?;
-                let dir = cloud::node(s, parent).await?;
+                let target = self.target(parent, true)?;
+                let dir = cloud::node(&target.space, target.node).await?;
                 let folder = dir.create_folder(&name).await?;
                 if parent == ROOT {
                     let mut p = self.profile()?;
@@ -345,7 +352,7 @@ impl Worker {
                     self.db.configure(&p)?;
                 }
                 self.schedule(Duration::ZERO);
-                return Ok(Some(json!({"node":folder.id()})));
+                return Ok(Some(json!({"node":target.visible(folder.id())})));
             }
             Relocate {
                 node,
@@ -375,8 +382,16 @@ impl Worker {
                         "An item with this name already exists in the folder.",
                     ));
                 }
-                let n = cloud::node(self.space()?, node).await?;
-                if !n.relocate_if_current(parent, &name, listing).await? {
+                let source = self.target(node, true)?;
+                let destination = self.target(parent, true)?;
+                if !source.same_branch(&destination) {
+                    return Err(message("Move items within the same shared space."));
+                }
+                let n = cloud::node(&source.space, source.node).await?;
+                if !n
+                    .relocate_if_current(destination.node, &name, listing)
+                    .await?
+                {
                     return Err(Error::Changed);
                 }
                 if let Some(on) = pin {
@@ -388,7 +403,12 @@ impl Worker {
             }
             MoveToTrash { node, revision } => {
                 let (_, listing) = self.change_target(node, revision)?;
-                if !self.space()?.trash_if_current(listing, &[node]).await? {
+                let target = self.target(node, true)?;
+                if !target
+                    .space
+                    .trash_if_current(listing, &[target.node])
+                    .await?
+                {
                     return Err(Error::Changed);
                 }
                 self.schedule(Duration::ZERO);
@@ -407,7 +427,8 @@ impl Worker {
             }
             CancelTransfer => self.cancel_transfer(),
             History { node } => {
-                let n = cloud::node(self.space()?, node).await?;
+                let target = self.target(node, false)?;
+                let n = cloud::node(&target.space, target.node).await?;
                 let history: Vec<_> = n.versions().await?.into_iter().filter_map(|v| {
                     let VersionKind::Content { size, mtime_ms, name, .. } = v.kind else {
                         return None;
@@ -429,7 +450,8 @@ impl Worker {
                 {
                     return Err(Error::Changed);
                 }
-                let n = cloud::node(self.space()?, node).await?;
+                let target = self.target(node, true)?;
+                let n = cloud::node(&target.space, target.node).await?;
                 let next = n.restore_if_heads(version, &heads).await?;
                 self.schedule(Duration::ZERO);
                 return Ok(Some(json!({"version":next})));

@@ -163,9 +163,10 @@ impl Finder {
                 if catalog.collision(parent, &name, None)? {
                     return Ok(fault("collision"));
                 }
+                let location = catalog.target(space, parent, true)?;
                 drop(catalog);
-                let target = cloud::node(space, parent).await?;
-                if folder {
+                let target = cloud::node(&location.space, location.node).await?;
+                let created = if folder {
                     transfer.run(target.create_folder(&name)).await?.id()
                 } else {
                     let (_, stamp, source) =
@@ -178,7 +179,8 @@ impl Finder {
                         ))
                         .await?
                         .id()
-                }
+                };
+                location.visible(created)
             }
             Fetch { node, version } => {
                 let Some(item) = catalog.entry(node)? else {
@@ -190,8 +192,12 @@ impl Finder {
                 if version.is_some() && version != item.version {
                     return Ok(fault("stale"));
                 }
+                let source = catalog.target(space, node, false)?;
                 drop(catalog);
-                let (record, stream) = cloud::node(space, node).await?.read_snapshot().await?;
+                let (record, stream) = cloud::node(&source.space, source.node)
+                    .await?
+                    .read_snapshot()
+                    .await?;
                 if record.version != item.version {
                     return Ok(fault("stale"));
                 }
@@ -216,14 +222,21 @@ impl Finder {
                 if item.version != Some(version) {
                     return Ok(fault("stale"));
                 }
+                let location = catalog.target(space, node, true)?;
                 drop(catalog);
                 let (_, stamp, source) =
                     disk::import_file(&path.ok_or(Error::Changed)?, &self.data)?;
-                let target = cloud::node(space, node).await?;
+                let target = cloud::node(&location.space, location.node).await?;
                 let opts = mirror::options(
                     &item.name,
                     stamp,
-                    space.directory().await?.entry(node).await?.media_type,
+                    location
+                        .space
+                        .directory()
+                        .await?
+                        .entry(location.node)
+                        .await?
+                        .media_type,
                 );
                 let version = transfer
                     .run(target.write_if_current(version, source, opts))
@@ -261,11 +274,16 @@ impl Finder {
                 if catalog.collision(parent, &name, Some(node))? {
                     return Ok(fault("collision"));
                 }
-                let listing = catalog.snapshot()?;
+                let source = catalog.target(space, node, true)?;
+                let destination = catalog.target(space, parent, true)?;
+                if source.anchor() || !source.same_branch(&destination) {
+                    return Ok(fault("readonly"));
+                }
+                let listing = catalog.snapshot(node)?;
                 drop(catalog);
-                let target = cloud::node(space, node).await?;
+                let target = cloud::node(&source.space, source.node).await?;
                 if !transfer
-                    .run(target.relocate_if_current(parent, &name, &listing))
+                    .run(target.relocate_if_current(destination.node, &name, &listing))
                     .await?
                 {
                     return Ok(fault("stale"));
@@ -282,10 +300,14 @@ impl Finder {
                 if current.metadata != metadata {
                     return Ok(fault("stale"));
                 }
-                let listing = catalog.snapshot()?;
+                let source = catalog.target(space, node, true)?;
+                if source.anchor() {
+                    return Ok(fault("readonly"));
+                }
+                let listing = catalog.snapshot(node)?;
                 drop(catalog);
                 if !transfer
-                    .run(space.trash_if_current(&listing, &[node]))
+                    .run(source.space.trash_if_current(&listing, &[source.node]))
                     .await?
                 {
                     return Ok(fault("stale"));
