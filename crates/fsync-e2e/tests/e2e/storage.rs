@@ -2016,3 +2016,82 @@ fn native_batch() {
         );
     });
 }
+
+/// Measure publication independently from a writer's durable acknowledgement.
+/// Exercise multiple windows, mixed inline data, a replacement and no-op replay.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_selection_export() {
+    use std::time::Instant;
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = TestEnv::start(native_options(&dir)).await;
+        let owner = env.person("export@example.org");
+        let device = env.device(&owner, "Desktop", DeviceOpts::http_only()).await;
+        device.sync.sign_in_plaintext().await.unwrap();
+        let space = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        space.enable_native().await.unwrap();
+        let baseline = published(&env, &space).await;
+        let root = disk_root(&dir, None)
+            .join("spaces")
+            .join(space.id().to_hex())
+            .join("files");
+        let source = |i| data(&format!("file-{i}"), if i == 0 { 0 } else { 64_000 });
+        let files = (0..24)
+            .map(|i| {
+                (
+                    format!("/item-{i}.bin"),
+                    PutSource::Bytes(source(i)),
+                    Default::default(),
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        space.put_many(files).await.unwrap();
+        device.flush().await;
+        let sync = start.elapsed();
+        let start = Instant::now();
+        let committed = published(&env, &space).await;
+        let publish = start.elapsed();
+        assert!(committed.head > baseline.head);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 24);
+        let mut identities = Vec::new();
+        for i in 0..24 {
+            let path = root.join(format!("item-{i}.bin"));
+            assert_eq!(std::fs::read(&path).unwrap(), source(i));
+            identities.push(std::fs::metadata(path).unwrap().modified().unwrap());
+        }
+        space
+            .put(
+                "/item-12.bin",
+                PutSource::Bytes(source(25)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        device.flush().await;
+        let changed = published(&env, &space).await;
+        assert!(changed.head > committed.head);
+        assert_eq!(published(&env, &space).await.head, changed.head);
+        for (i, identity) in identities.into_iter().enumerate() {
+            let path = root.join(format!("item-{i}.bin"));
+            if i == 12 {
+                assert_eq!(std::fs::read(path).unwrap(), source(25));
+            } else {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().modified().unwrap(),
+                    identity
+                );
+            }
+        }
+        println!(
+            "NATIVE_EXPORT files=24 sync_ms={:.2} publish_ms={:.2}",
+            sync.as_secs_f64() * 1000.,
+            publish.as_secs_f64() * 1000.
+        );
+    });
+}
