@@ -19,7 +19,7 @@ use crate::plaintext::{Plaintext, SegmentIndex};
 
 enum Storage {
     E2ee(FileKey),
-    Plaintext(Plaintext),
+    Plaintext(Plaintext, [u8; 32]),
 }
 
 /// Result of one [`ObjectWriter::write`] call.
@@ -88,9 +88,10 @@ impl ObjectWriter {
     }
 
     /// Use the same chunk boundaries and ordered edge list with clear
-    /// containers bound to the signed plaintext space.
-    pub fn plaintext(space: Arc<SpaceChunking>, scope: Plaintext) -> Self {
-        Self::with_storage(space, Storage::Plaintext(scope))
+    /// containers bound to the signed plaintext space. Supply a fresh
+    /// random public revision ID per write, independent of all keys.
+    pub fn plaintext(space: Arc<SpaceChunking>, scope: Plaintext, revision: [u8; 32]) -> Self {
+        Self::with_storage(space, Storage::Plaintext(scope, revision))
     }
 
     fn with_storage(space: Arc<SpaceChunking>, storage: Storage) -> Self {
@@ -158,7 +159,7 @@ impl ObjectWriter {
     fn pack_buffer(&mut self) -> Result<(ChunkRef, SealedChunk), ChunkError> {
         match self.storage {
             Storage::E2ee(_) => seal_data_chunk(&self.space, &self.buf),
-            Storage::Plaintext(scope) => {
+            Storage::Plaintext(scope, _) => {
                 let (reference, chunk) = scope.data(&self.buf)?;
                 self.segments.add(&reference, &chunk)?;
                 Ok((reference, chunk))
@@ -249,7 +250,7 @@ impl ObjectWriter {
         self.pending.push(r);
         let limit = match self.storage {
             Storage::E2ee(_) => MAX_REFS,
-            Storage::Plaintext(_) => crate::plaintext::REFS,
+            Storage::Plaintext(..) => crate::plaintext::REFS,
         };
         if self.pending.len() > limit {
             let rest = self.pending.split_off(limit);
@@ -268,7 +269,7 @@ impl ObjectWriter {
         let sm = SubManifest { refs };
         let (sr, sc) = match &self.storage {
             Storage::E2ee(fk) => sm.seal(fk)?,
-            Storage::Plaintext(scope) => {
+            Storage::Plaintext(scope, _) => {
                 let pair = scope.sub(&sm, &self.segments)?;
                 self.segments.retain(&self.pending);
                 pair
@@ -330,7 +331,9 @@ impl ObjectWriter {
         };
         let root = match &self.storage {
             Storage::E2ee(fk) => manifest.seal_root(fk)?,
-            Storage::Plaintext(scope) => scope.manifest(&manifest, &self.segments)?,
+            Storage::Plaintext(scope, revision) => {
+                scope.manifest(&manifest, &self.segments, revision)?
+            }
         };
         let manifest_id = ManifestId(root.id.0);
         sealed.push(root);

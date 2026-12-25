@@ -101,7 +101,10 @@ primary identity. Plaintext sign-in alone cannot restore it.
 * The payload of a readable manifest or continuation is a little-endian
   32-bit CBOR length, the canonical manifest bytes and the 32-byte digest
   of each referenced data segment in order. Each digest covers the full
-  physical segment, including any framing and padding. A data list has at
+  physical segment, including any framing and padding. Append a fresh public
+  32-byte random revision ID to each root manifest, after all segment
+  digests. This gives identical writes independent upload receipts while
+  retaining shared data chunks and continuations. A data list has at
   most 1,800 references before continuation. Check the manifest commitment
   before verifying a range. Require all expected digests and no trailing bytes.
 * `POST /v1/me/plaintext` has an empty body, requires an authenticated person

@@ -862,3 +862,48 @@ fn copy_between_profiles_is_explicit_version_bound_and_independent() {
         }
     });
 }
+
+#[test]
+fn identical_offline_files_survive_separate_upload_receipts() {
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let user = env.person("revisions@example.org");
+        let owner = env.account(&user, "Owner", DeviceOpts::http_only()).await;
+        let home = owner
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        owner.flush().await;
+        owner.net.set_offline(true);
+        let payload = data("identical uploads", 1_100_000);
+        for path in ["/First.odt", "/Second.odt"] {
+            put(&home, path, &payload).await;
+        }
+        for path in ["/Empty.txt", "/Blank.txt"] {
+            put(&home, path, b"").await;
+        }
+        drop(home);
+        let owner = owner.restart(&env).await;
+        owner.net.set_offline(false);
+        owner.flush().await;
+        let home = owner
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        assert!(home.pending().await.unwrap().is_empty());
+        for path in ["/First.odt", "/Second.odt", "/Empty.txt", "/Blank.txt"] {
+            let file = home.node(path).await.unwrap().unwrap();
+            let bytes = file.read_all().await.unwrap();
+            assert!(
+                bytes
+                    == if path.ends_with(".odt") {
+                        &payload[..]
+                    } else {
+                        &[][..]
+                    }
+            );
+        }
+    });
+}

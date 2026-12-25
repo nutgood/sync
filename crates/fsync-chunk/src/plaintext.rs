@@ -164,13 +164,18 @@ impl Plaintext {
         self,
         m: &Manifest,
         index: &SegmentIndex,
+        revision: &[u8; 32],
     ) -> Result<SealedChunk, ManifestError> {
         crate::manifest::check_root(m)?;
         let refs = match &m.content {
             Content::Chunks(refs) => refs.as_slice(),
             _ => &[],
         };
-        self.metadata(Kind::Manifest, index.encode(m.encode(), refs)?)
+        // The root identifies a particular write, including an empty file.
+        // Content chunks and continuations remain shared across writes.
+        let mut body = index.encode(m.encode(), refs)?;
+        body.extend_from_slice(revision);
+        self.metadata(Kind::Manifest, body)
     }
 
     pub(crate) fn sub(
@@ -208,8 +213,9 @@ impl Plaintext {
         if bytes.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
         }
-        let (cbor, hashes) =
-            SegmentIndex::split(self.unpack(Kind::Manifest, ChunkId(id.0), bytes)?)?;
+        let body = self.unpack(Kind::Manifest, ChunkId(id.0), bytes)?;
+        let (indexed, _revision) = body.split_last_chunk::<32>().ok_or(ManifestError::Format)?;
+        let (cbor, hashes) = SegmentIndex::split(indexed)?;
         let m = Manifest::decode(cbor)?;
         match &m.content {
             Content::Inline(_) if hashes.is_empty() => {}
@@ -266,7 +272,7 @@ mod tests {
         let scope = Plaintext(SpaceId([7; 16]));
         for size in [0, 4095, 4096, 65536, 4_194_304, 4_194_305] {
             let source = vec![0x41; size];
-            let mut w = ObjectWriter::plaintext(keys(), scope);
+            let mut w = ObjectWriter::plaintext(keys(), scope, [0x73; 32]);
             let mut out = Vec::new();
             let mut rest = &source[..];
             while !rest.is_empty() {

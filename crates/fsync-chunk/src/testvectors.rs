@@ -696,7 +696,7 @@ fn plaintext_storage_vectors() {
             content: Content::Chunks(vec![r]),
             media_type: None,
         };
-        let root = space.manifest(&m, &index).unwrap();
+        let root = space.manifest(&m, &index, &[0x73; 32]).unwrap();
         let read = space
             .read_manifest(ManifestId(root.id.0), &root.container)
             .unwrap();
@@ -717,7 +717,7 @@ fn plaintext_storage_vectors() {
     check_or_write(
         "plaintext-storage.json",
         &json!({
-            "space": space.0.to_hex(), "cases": samples,
+            "space": space.0.to_hex(), "revision": hex::encode([0x73; 32]), "cases": samples,
         }),
     );
 }

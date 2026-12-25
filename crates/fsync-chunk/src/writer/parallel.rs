@@ -37,7 +37,7 @@ impl ObjectWriter {
         // Host sealers implement the encrypted profile only.
         let start = match self.storage {
             super::Storage::E2ee(_) => start,
-            super::Storage::Plaintext(_) => None,
+            super::Storage::Plaintext(..) => None,
         };
         ScanPipeline {
             writer: self,

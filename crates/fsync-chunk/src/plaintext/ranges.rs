@@ -213,7 +213,7 @@ mod tests {
                 content: Content::Chunks(vec![r.clone()]),
                 media_type: None,
             };
-            let root = scope.manifest(&m, &writing).unwrap();
+            let root = scope.manifest(&m, &writing, &[0x73; 32]).unwrap();
             let mut index = SegmentIndex::default();
             let opened = scope
                 .read_manifest_indexed(ManifestId(root.id.0), &root.container, &mut index)
