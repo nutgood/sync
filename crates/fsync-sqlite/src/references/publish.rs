@@ -560,23 +560,25 @@ impl Binding {
     async fn cleanup(&self, lib: &Library) -> Result<()> {
         loop {
             self.check(lib)?;
-            let next = self
-                .engine
-                .conn
-                .query_row(
-                    "SELECT operation FROM __fsync_ref_committed LIMIT 1",
-                    [],
-                    |r| Ok(RefId(r.get(0)?)),
-                )
-                .optional()?;
-            let Some(id) = next else {
+            let db = &self.engine.conn;
+            let ids = db
+                .prepare_cached("SELECT operation FROM __fsync_ref_committed LIMIT 64")?
+                .query_map([], |r| Ok(RefId(r.get(0)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if ids.is_empty() {
                 return Ok(());
-            };
-            lib.discard(id).await?;
-            self.engine.conn.execute(
-                "DELETE FROM __fsync_ref_committed WHERE operation=?1",
-                [id.as_ref()],
-            )?;
+            }
+            lib.discard_many(&ids).await?;
+            let tx = db.unchecked_transaction()?;
+            self.check(lib)?;
+            for id in &ids {
+                db.prepare_cached("DELETE FROM __fsync_ref_committed WHERE operation=?1")?
+                    .execute([id.as_ref()])?;
+            }
+            tx.commit()?;
+            if ids.len() < 64 {
+                return Ok(());
+            }
         }
     }
 
@@ -853,8 +855,13 @@ impl Binding {
                 }
                 break;
             }
-            self.cleanup(lib).await?;
+            // The SQLite receipt is already durable. On cancellation the
+            // next pass drains these IDs before processing another draft.
+            if attempted.is_multiple_of(64) {
+                self.cleanup(lib).await?;
+            }
         }
+        self.cleanup(lib).await?;
         let status = self.status()?;
         Ok(Published {
             accepted,

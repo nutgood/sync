@@ -184,8 +184,23 @@ impl Library {
 
     /// Discard only this local draft after the user has resolved a conflict.
     pub async fn discard(&self, id: RefId) -> Result<(), Error> {
+        self.discard_many(&[id]).await
+    }
+
+    /// Retire a bounded group of resolved outbox rows in one store commit.
+    /// Hosts which compact the secret log on deletion still erase every old
+    /// value durably before returning, with a single rewrite for the group.
+    pub async fn discard_many(&self, ids: &[RefId]) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if ids.len() > 256 {
+            return Err(Error::TxTooLarge);
+        }
         let mut batch = WriteBatch::default();
-        batch.delete(table::SECRETS, self.outbox_key(id)?);
+        for &id in ids {
+            batch.delete(table::SECRETS, self.outbox_key(id)?);
+        }
         self.inner.db.commit(batch).await?;
         Ok(())
     }
@@ -222,16 +237,23 @@ impl Library {
                 p.0.to_cbor(),
             );
         }
-        store::put_secret(
-            &mut batch,
-            &self.outbox_key(p.id())?,
-            if p.is_maintenance() {
-                MAINTENANCE
+        let key = self.outbox_key(p.id())?;
+        let kind = if p.is_maintenance() {
+            MAINTENANCE
+        } else {
+            "reference-outbox"
+        };
+        let bytes = p.0.to_cbor();
+        if !matches!(p.statement().action, Action::Enroll(_))
+            && let Some(saved) = self.inner.db.secret(&key).await?
+        {
+            return if saved.kind == kind && saved.data.0 == bytes {
+                Ok(())
             } else {
-                "reference-outbox"
-            },
-            p.0.to_cbor(),
-        );
+                Err(invalid())
+            };
+        }
+        store::put_secret(&mut batch, &key, kind, bytes);
         self.inner.db.commit(batch).await?;
         Ok(())
     }
@@ -573,7 +595,7 @@ impl Library {
         audience: SpaceId,
         name: &[u8],
     ) -> Result<Pending, Error> {
-        let audience = self.epoch(audience, true).await?;
+        let audience = self.publication_epoch(audience).await?;
         let endpoint = Endpoint {
             id: random_id()?,
             incarnation: 1,
@@ -609,6 +631,19 @@ impl Library {
     pub fn prepare_delete_collection(&self, c: &Endpoint) -> Result<Pending, Error> {
         self.graph.audience(c)?;
         self.prepare(Action::DeleteCollection(c.clone()), None, vec![])
+    }
+
+    // The control head commits to every enrolled membership change. Reuse
+    // an already verified epoch only when it matches both local authorities.
+    // The server checks this head and the keyring again in the commit.
+    async fn publication_epoch(&self, space: SpaceId) -> Result<Epoch, Error> {
+        if let Some(current) = self.graph.epochs.get(&space)
+            && self.view(space).is_ok()
+            && self.epoch(space, false).await? == *current
+        {
+            return Ok(current.clone());
+        }
+        self.epoch(space, true).await
     }
 
     /// Issue the current certificate for one authorized audience. This call
@@ -703,11 +738,18 @@ impl Library {
         let (policy_hash, p) = self.graph.policies.get(&policy).ok_or(Error::NotFound)?;
         let (policy_hash, grants) = (*policy_hash, p.access == Access::ReadCurrent);
         let space = self.graph.audience(collection)?.space;
-        let audience = if grants {
-            self.certify(space).await?
-        } else {
-            self.epoch(space, false).await?
-        };
+        let audience = self.publication_epoch(space).await?;
+        if grants
+            && !self.readable()
+            && !self
+                .graph
+                .certificates
+                .get(&space)
+                .is_some_and(|(_, c)| c.audience == audience)
+            && self.certify(space).await? != audience
+        {
+            return Err(changed());
+        }
         let key = LinkKey {
             id: random_id()?,
             policy,
