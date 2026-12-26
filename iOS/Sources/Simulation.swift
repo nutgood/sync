@@ -161,6 +161,10 @@ import SwiftUI
             try await shot(label)
         }
         if UIDevice.current.userInterfaceIdiom == .pad {
+            app.area = .starred
+            try await shot("large-starred")
+            app.area = .offline
+            try await shot("large-offline")
             app.area = .settings
             try await shot("large-settings")
             app.area = .activity

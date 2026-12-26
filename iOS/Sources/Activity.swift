@@ -127,6 +127,7 @@ struct ActivityView: View {
 }
 
 private struct ActivityRow: View {
+    @ScaledMetric(relativeTo: .title2) private var iconWidth: CGFloat = 30
     let event: Activity
     private var label: (String, String) {
         switch event.kind {
@@ -153,7 +154,7 @@ private struct ActivityRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: label.1).font(.title2).foregroundStyle(Color.driveBlue).frame(width: 30)
+            Image(systemName: label.1).font(.title2).foregroundStyle(Color.driveBlue).frame(width: iconWidth)
             VStack(alignment: .leading, spacing: 3) {
                 Text(event.path).lineLimit(1).truncationMode(.middle)
                 Text(label.0 + (event.bytes > 0 ? " · " + fileSize(UInt64(event.bytes)) : ""))

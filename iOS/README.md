@@ -70,8 +70,11 @@ layout on iPad mini. The tablet test also switches between the sidebar
 and compact tabs while a nested folder is open. All three runs navigate
 to Activity, Devices, Trash and Storage, then return to the same folder.
 The harness captures the native My Drive navigation bar and list headers
-at the default text size and at the first three accessibility sizes. Each
-test creates a temporary simulator and removes it on exit. The test uses an isolated local server and a second SDK
+at the default text size and at the first three accessibility sizes.
+The iPad run also uses Vision locally to check that the screenshots show
+the titles under the top tab bar and the My Drive encryption subtitle.
+Each test creates a temporary simulator and removes it on exit. The test
+uses an isolated local server and a second SDK
 client. It checks sign-in, subfolders, collaborative edits, a move, a copy
 across confidentiality modes, relaunch and offline reading. The test driver
 is compiled only for the test configuration on Simulator. The Duo check

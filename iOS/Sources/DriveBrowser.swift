@@ -7,10 +7,10 @@ private struct BrowserTitle: ViewModifier {
     let root: Bool
 
     func body(content: Content) -> some View {
-        // iPad tabs occupy the inline-large title slot. Use the separate
-        // navigation row below them so status and confidentiality stay visible.
+        // iPad tabs occupy both inline title slots at the root. The large
+        // style puts the title and subtitle on their own row below the tabs.
         let tabRow = width == .regular && size >= .accessibility2
-        content.toolbarTitleDisplayMode(root && !tabRow ? .inlineLarge : .inline)
+        content.toolbarTitleDisplayMode(root ? (tabRow ? .large : .inlineLarge) : .inline)
     }
 }
 

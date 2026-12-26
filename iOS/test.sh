@@ -55,4 +55,7 @@ for phone in "${phones[@]}"; do
         xcrun simctl install "$udid" "$DRIVE_IOS_APP"
         cargo test --locked -j "$JOBS" -p drive-desktop --lib native_ios_roundtrip -- --ignored --nocapture
     )
+    if [[ $phone == tablet ]]; then
+        xcrun --sdk macosx swift iOS/Tests/headers.swift "$DRIVE_IOS_SCREENSHOTS"
+    fi
 done
