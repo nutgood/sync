@@ -91,7 +91,7 @@ pub struct Draft {
 /// A bounded publishing pass.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Published {
-    /// Local commands accepted, including retries.
+    /// Local commands accepted, including retries and already satisfied removals.
     pub accepted: usize,
     /// Drafts currently awaiting resolution, including earlier passes.
     pub conflicts: usize,
@@ -166,9 +166,71 @@ impl Draft {
     }
 }
 
-// Normalize edits before any bytes leave this device. In particular, undoing
-// an accidental grant must never send both a grant and its removal. A staged
-// operation has an independent durable identity and is never folded away.
+// Retire staged but undispatched work using the same durable cleanup queue
+// as a confirmed receipt. Never erase the identity of an uncertain request.
+fn retire(db: &Connection, seq: u64) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO __fsync_ref_committed SELECT operation
+        FROM __fsync_ref_queue WHERE seq=?1 AND operation IS NOT NULL AND sent=0",
+    )?
+    .execute([seq])?;
+    if db
+        .prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1 AND sent=0")?
+        .execute([seq])?
+        != 1
+    {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
+// Undoing a local change should neither publish a transient grant nor
+// require resolving an unwanted caption first. Keep independent unlinks:
+// an asset deletion may itself be rejected on a concurrent source edit.
+fn remove_prior(db: &Connection, d: &Draft, kind: u8) -> Result<()> {
+    if kind != 3 {
+        let (field, id) = if kind == 1 {
+            ("asset", d.asset_id()?)
+        } else {
+            ("album", d.album_id()?)
+        };
+        let matching = format!("kind=3 AND {field}=?1 AND seq<?2 AND action!=3 AND sent=0");
+        db.prepare_cached(&format!(
+            "INSERT INTO __fsync_ref_committed SELECT operation
+            FROM __fsync_ref_queue WHERE {matching} AND operation IS NOT NULL"
+        ))?
+        .execute(params![id, d.sequence])?;
+        db.prepare_cached(&format!("DELETE FROM __fsync_ref_queue WHERE {matching}"))?
+            .execute(params![id, d.sequence])?;
+    }
+    loop {
+        let prior = db
+            .prepare_cached(
+                "SELECT seq,action,sent FROM __fsync_ref_queue
+            WHERE kind=?1 AND album IS ?2 AND asset IS ?3 AND seq<?4
+            ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row(params![kind, d.album, d.asset, d.sequence], |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u8>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })
+            .optional()?;
+        match prior {
+            Some((seq, 2, false)) => retire(db, seq)?,
+            Some((seq, 1, false)) => {
+                retire(db, seq)?;
+                retire(db, d.sequence)?;
+                break;
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
 fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
     use Operation::*;
     let kind = match d.kind {
@@ -177,17 +239,8 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
         Rename | DeleteCollection => 2,
         Annotate | Unlink => 3,
     };
-    let removing = matches!(d.kind, Trash | DeleteCollection | Unlink);
-    if removing && kind != 3 {
-        let (field, id) = if kind == 1 {
-            ("asset", d.asset_id()?)
-        } else {
-            ("album", d.album_id()?)
-        };
-        // The parent tombstone already invalidates published relationships.
-        // Suppress both unsent additions and edits to those relationships.
-        db.prepare_cached(&format!("DELETE FROM __fsync_ref_queue WHERE kind=3 AND {field}=?1 AND seq<?2 AND operation IS NULL AND conflict=0"))?
-            .execute(params![id,d.sequence])?;
+    if matches!(d.kind, Trash | DeleteCollection | Unlink) {
+        return remove_prior(db, d, kind);
     }
     let Some((seq, action)) = db
         .prepare_cached(
@@ -211,7 +264,7 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
     else {
         return Ok(());
     };
-    if action == 2 || removing {
+    if action == 2 {
         // Keep the last edit in order. Moving a later edit before a queued
         // removal in another album would publish it to the former audience.
         db.prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1")?
@@ -285,7 +338,9 @@ impl Binding {
                 .catalog()
                 .and_then(|c| c.links.get(&link))
                 .ok_or(Error::Stale)?;
-            if Some(current.revision) != d.expected || current.key.policy != self.policy {
+            if current.key.policy != self.policy
+                || (d.kind == Annotate && Some(current.revision) != d.expected)
+            {
                 return Err(Error::Stale);
             }
             return Ok(match d.kind {
@@ -328,8 +383,15 @@ impl Binding {
             }
             Link => {
                 let (object, head) = asset()?;
-                let (collection, label) = album()?;
-                if lib.revision(&object)? != head || lib.collection_revision(&collection)? != label
+                let (collection, _) = album()?;
+                let space = db
+                    .prepare_cached(
+                        "SELECT audience FROM __fsync_ref_map
+                    WHERE kind=2 AND local=?1 AND active=1",
+                    )?
+                    .query_row([d.album_id()?], |r| r.get::<_, [u8; 16]>(0))?;
+                if lib.revision(&object)? != head
+                    || lib.collection_audience(&collection)? != SpaceId(space)
                 {
                     return Err(Error::Stale);
                 }
@@ -345,8 +407,9 @@ impl Binding {
                     object: asset()?.0,
                 };
                 if d.target.is_some_and(|target| target != id)
-                    || d.expected.is_some_and(|expected| expected != head)
-                    || lib.link_revision(&key)? != head
+                    || (d.kind == Annotate
+                        && (d.expected.is_some_and(|expected| expected != head)
+                            || lib.link_revision(&key)? != head))
                 {
                     return Err(Error::Stale);
                 }
@@ -483,31 +546,8 @@ impl Binding {
                 db.execute("UPDATE __fsync_ref_queue SET expected=?1 WHERE target=?2 AND expected=?3 AND seq>?4",
                     params![head.as_ref(),a.key.id.as_ref(),a.previous.as_ref(),d.sequence])?;
             }
-            Action::Unlink(k) => {
-                db.execute(
-                    "DELETE FROM __fsync_ref_links WHERE token=?1",
-                    [k.id.as_ref()],
-                )?;
-            }
-            Action::Trash(t) => {
-                db.execute(
-                    "DELETE FROM __fsync_ref_links WHERE asset=?1",
-                    [d.asset_id()?],
-                )?;
-                db.execute(
-                    "UPDATE __fsync_ref_map SET active=0 WHERE kind=1 AND alias=?1",
-                    [t.object.id.as_ref()],
-                )?;
-            }
-            Action::DeleteCollection(c) => {
-                db.execute(
-                    "DELETE FROM __fsync_ref_links WHERE album=?1",
-                    [d.album_id()?],
-                )?;
-                db.execute(
-                    "UPDATE __fsync_ref_map SET active=0 WHERE kind=2 AND alias=?1",
-                    [c.id.as_ref()],
-                )?;
+            Action::Unlink(_) | Action::Trash(_) | Action::DeleteCollection(_) => {
+                finish_removal(db, d)?;
             }
             _ => return Err(Error::InvalidChange),
         }
@@ -631,10 +671,21 @@ impl Binding {
             .conn
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM __fsync_ref_queue WHERE seq<?1 AND (
-                (kind=3 AND (?2 IS NULL OR album=?2) AND (?3 IS NULL OR asset=?3))
-                OR (kind=1 AND asset=?3) OR (kind=2 AND album=?2)))",
+                (kind=3 AND (?2 IS NULL OR album=?2) AND (?3 IS NULL OR asset=?3)
+                    AND NOT (?4 AND action=3 AND sent=0))
+                OR (kind=1 AND asset=?3 AND NOT (?5 AND action=2))
+                OR (kind=2 AND album=?2 AND NOT (?5 AND action=2))))",
             )?
-            .query_row(params![d.sequence, d.album, d.asset], |r| r.get(0))?)
+            .query_row(
+                params![
+                    d.sequence,
+                    d.album,
+                    d.asset,
+                    matches!(d.kind, Operation::Trash | Operation::DeleteCollection),
+                    d.kind == Operation::Unlink
+                ],
+                |r| r.get(0),
+            )?)
     }
 
     // A staged row is replaced only when its precondition was explicitly
@@ -801,6 +852,10 @@ impl Binding {
                             "Finish refreshing the shared view before sending an edit",
                         ));
                     }
+                    if self.already_removed(lib, &d)? {
+                        accepted += 1;
+                        break;
+                    }
                 }
                 let p = match self.staged(lib, &d).await {
                     Ok(p) => p,
@@ -832,7 +887,15 @@ impl Binding {
                         let Some(reason) = Conflict::server(&e) else {
                             return Err(e.into());
                         };
-                        let retry = reason == Conflict::Policy && !retried;
+                        let retry = !retried
+                            && (reason == Conflict::Policy
+                                || (e.code() == Some(&ErrorCode::Gone)
+                                    && matches!(
+                                        d.kind,
+                                        Operation::Unlink
+                                            | Operation::Trash
+                                            | Operation::DeleteCollection
+                                    )));
                         self.pause(&d, Some(p.id()), (!retry).then_some(reason))?;
                         if retry {
                             retried = true;
@@ -887,4 +950,117 @@ fn delivery_result(result: std::result::Result<(), fsync_client::Error>) -> Resu
         }
         Err(e) => Err(e.into()),
     }
+}
+
+impl Binding {
+    // The publisher has a verified, complete journal. A reader instead needs
+    // coverage for the specific album. Provisional omission alone is never
+    // a receipt for a queued removal.
+    fn already_removed(&self, lib: &Library, d: &Draft) -> Result<bool> {
+        use Operation::*;
+        let db = &self.engine.conn;
+        let absent = |result: std::result::Result<Hash32, fsync_client::Error>| match result {
+            Ok(_) => Ok(false),
+            Err(e)
+                if matches!(e, fsync_client::Error::NotFound)
+                    || e.code() == Some(&ErrorCode::Gone) =>
+            {
+                Ok(true)
+            }
+            Err(e) => Err(Error::Sync(e)),
+        };
+        let ended = match d.kind {
+            Trash if self.publisher => {
+                absent(lib.revision(&projection::endpoint(db, 1, d.asset_id()?)?.0))?
+            }
+            DeleteCollection if self.publisher => {
+                absent(lib.collection_revision(&projection::endpoint(db, 2, d.album_id()?)?.0))?
+            }
+            Unlink => {
+                let Some(id) = d.target else { return Ok(false) };
+                if self.publisher {
+                    let collection = projection::endpoint(db, 2, d.album_id()?)?.0;
+                    let object = projection::endpoint(db, 1, d.asset_id()?)?.0;
+                    absent(lib.link_revision(&LinkKey {
+                        id,
+                        policy: self.policy,
+                        collection,
+                        object,
+                    }))?
+                } else {
+                    let catalog = self
+                        .subscription
+                        .as_ref()
+                        .and_then(Subscription::catalog)
+                        .ok_or(Error::Stale)?;
+                    let space = db
+                        .query_row(
+                            "SELECT audience FROM __fsync_ref_map WHERE kind=2 AND local=?1",
+                            [d.album_id()?],
+                            |r| r.get::<_, [u8; 16]>(0),
+                        )
+                        .optional()?;
+                    !catalog.links.contains_key(&id)
+                        && space.is_some_and(|s| catalog.verified.contains(&SpaceId(s)))
+                }
+            }
+            _ => false,
+        };
+        if !ended {
+            return Ok(false);
+        }
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        if d.sent || self.drafts(d.sequence - 1, 1)?.first() != Some(d) {
+            return Err(Error::Stale);
+        }
+        retire(db, d.sequence)?;
+        finish_removal(db, d)?;
+        if self.publisher {
+            db.execute(
+                "UPDATE __fsync_ref_state SET position=max(position,?1)",
+                [lib.position()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+// Retire a tombstone's remaining child unlinks only once the parent lifetime
+// has ended. A future re-insertion with the same local key is independent.
+fn finish_removal(db: &Connection, d: &Draft) -> Result<()> {
+    let (kind, field, id) = match d.kind {
+        Operation::Unlink => {
+            db.execute(
+                "DELETE FROM __fsync_ref_links WHERE token=?1",
+                [d.target.ok_or(Error::InvalidChange)?.as_ref()],
+            )?;
+            return Ok(());
+        }
+        Operation::Trash => (1, "asset", d.asset_id()?),
+        Operation::DeleteCollection => (2, "album", d.album_id()?),
+        _ => return Err(Error::InvalidChange),
+    };
+    let old = format!("kind=3 AND action=3 AND {field}=?1 AND seq<?2 AND sent=0");
+    db.execute(
+        &format!(
+            "INSERT INTO __fsync_ref_committed SELECT operation
+        FROM __fsync_ref_queue WHERE {old} AND operation IS NOT NULL"
+        ),
+        params![id, d.sequence],
+    )?;
+    db.execute(
+        &format!("DELETE FROM __fsync_ref_queue WHERE {old}"),
+        params![id, d.sequence],
+    )?;
+    db.execute(
+        &format!("DELETE FROM __fsync_ref_links WHERE {field}=?1"),
+        [id],
+    )?;
+    db.execute(
+        "UPDATE __fsync_ref_map SET active=0 WHERE kind=?1 AND local=?2",
+        params![kind, id],
+    )?;
+    Ok(())
 }

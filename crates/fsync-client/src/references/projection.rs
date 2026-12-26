@@ -111,6 +111,12 @@ impl Library {
         self.graph.policies.get(&id).map(|(_, p)| p)
     }
 
+    /// The audience for this live incarnation. Relabeling or renewing its
+    /// keys never changes which space a link would grant access to.
+    pub fn collection_audience(&self, c: &Endpoint) -> Result<SpaceId, Error> {
+        Ok(self.graph.audience(c)?.space)
+    }
+
     /// Latest signed label. Required for rebasing an offline application edit.
     pub fn collection_revision(&self, c: &Endpoint) -> Result<Hash32, Error> {
         self.graph.audience(c)?;

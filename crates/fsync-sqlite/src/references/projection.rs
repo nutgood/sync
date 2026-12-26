@@ -117,7 +117,7 @@ impl Binding {
         let mut query = db.prepare_cached(
             "SELECT m.album,m.asset,q.action,q.position,q.caption
              FROM __fsync_ref_queue q JOIN __fsync_ref_links m
-                ON m.token=q.target AND m.head=q.expected AND m.active=1
+                ON m.token=q.target AND (q.action=3 OR m.head=q.expected) AND m.active=1
              WHERE (?1 IS NULL OR m.token=?1) AND q.kind=3 ORDER BY q.seq",
         )?;
         let mut edit=db.prepare_cached(&format!(

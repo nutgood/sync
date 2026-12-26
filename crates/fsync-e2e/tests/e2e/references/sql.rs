@@ -1109,3 +1109,146 @@ fn preparing_a_revision_keeps_private_columns_but_hides_stale_values() {
         );
     })
 }
+
+fn change(view: &mut Binding, sql: &str) {
+    view.transaction(|t| t.batch(sql)).unwrap();
+}
+
+#[test]
+fn removals_survive_caption_conflicts_rekey_and_duplicate_tombstones() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Admin; 2], blank()).await;
+        let mut replica = Binding::replica(blank(), &lib, policy, Tables::default()).unwrap();
+        let family = owner.sync.space("Family").await.unwrap();
+        let path = format!("{FAMILY} AND {MORNING}");
+        let unlink = format!("DELETE FROM album_assets WHERE {path}");
+        let annotate = format!("UPDATE album_assets SET caption='Other' WHERE {path}");
+        change(&mut db, &unlink);
+        change(&mut view, &annotate);
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().accepted, 1);
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.refresh().await.unwrap();
+        lib.provision(family.id(), 32).await.unwrap();
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        let unlinked = lib.position();
+        change(&mut replica, &unlink);
+        assert_eq!(replica.flush(&mut lib, 1).await.unwrap().pending, 0);
+        assert_eq!(lib.position(), unlinked);
+        db.refresh(&mut lib).await.unwrap();
+        consume(&mut view, &reader).await;
+        for binding in [&view, &db] {
+            assert_eq!(
+                scalar(binding, &format!("{ALBUM_ROWS} WHERE {path}")),
+                V::Integer(0)
+            );
+        }
+        // A changed annotation remains a draft until its author explicitly
+        // removes this very association. The unlink has no caption precondition.
+        let path = format!("NOT ({FAMILY}) AND {MORNING}");
+        change(
+            &mut view,
+            &format!("UPDATE album_assets SET caption='Mine' WHERE {path}"),
+        );
+        change(
+            &mut db,
+            &format!("UPDATE album_assets SET caption='Theirs' WHERE {path}"),
+        );
+        db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().conflicts, 1);
+        change(&mut view, &format!("DELETE FROM album_assets WHERE {path}"));
+        assert_eq!(view.status().unwrap().pending, 1);
+        change(
+            &mut db,
+            &format!("UPDATE album_assets SET caption='Newer' WHERE {path}"),
+        );
+        db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().pending, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(1));
+        db.refresh(&mut lib).await.unwrap();
+        replica.refresh(&mut lib).await.unwrap();
+        for binding in [&mut db, &mut replica] {
+            change(binding, "DELETE FROM assets WHERE title='Snow'");
+        }
+        assert_eq!(replica.flush(&mut lib, 1).await.unwrap().pending, 0);
+        let end = lib.position();
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        assert_eq!(lib.position(), end);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(0));
+    })
+}
+
+#[test]
+fn rekeyed_add_duplicate_then_remove_and_independent_unlink_before_trash() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        let family = owner.sync.space("Family").await.unwrap();
+        change(&mut db, "DELETE FROM album_assets WHERE album_id=x'01'");
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().pending, 0);
+        let mut replica = Binding::replica(blank(), &lib, policy, Tables::default()).unwrap();
+        change(
+            &mut db,
+            "INSERT INTO album_assets VALUES(x'01',x'10',1,'First')",
+        );
+        change(
+            &mut replica,
+            "UPDATE albums SET name='Friends' WHERE name='Family'",
+        );
+        replica.flush(&mut lib, 1).await.unwrap();
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.refresh().await.unwrap();
+        lib.provision(family.id(), 32).await.unwrap();
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        db.refresh(&mut lib).await.unwrap();
+        change(
+            &mut replica,
+            "INSERT INTO album_assets SELECT albums.id,assets.id,2,'Other'
+            FROM albums,assets WHERE name='Friends' AND title='Morning'",
+        );
+        assert_eq!(replica.flush(&mut lib, 1).await.unwrap().conflicts, 1);
+        change(
+            &mut replica,
+            "DELETE FROM album_assets WHERE album_id IN (SELECT id FROM albums WHERE name='Friends')",
+        );
+        let cut = lib.position();
+        assert_eq!(replica.flush(&mut lib, 2).await.unwrap().pending, 0);
+        assert_eq!(lib.position(), cut + 1);
+        db.refresh(&mut lib).await.unwrap();
+        change(
+            &mut db,
+            "DELETE FROM album_assets WHERE asset_id=x'10';
+            DELETE FROM assets WHERE id=x'10';",
+        );
+        assert_eq!(db.status().unwrap().pending, 2);
+        change(
+            &mut replica,
+            "UPDATE assets SET title='Updated' WHERE title='Morning'",
+        );
+        replica.flush(&mut lib, 1).await.unwrap();
+        let result = db.flush(&mut lib, 4).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.conflicts),
+            (1, 1, 1)
+        );
+        assert_eq!(db.drafts(0, 1).unwrap()[0].kind, Operation::Trash);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(1));
+        assert_eq!(
+            scalar(&view, "SELECT title FROM assets"),
+            V::Text("Snow".into())
+        );
+    })
+}
