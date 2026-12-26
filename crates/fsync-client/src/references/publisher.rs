@@ -104,7 +104,7 @@ impl Library {
         }))
     }
 
-    fn outbox_key(&self, id: RefId) -> Result<Vec<u8>, Error> {
+    pub(super) fn outbox_key(&self, id: RefId) -> Result<Vec<u8>, Error> {
         Ok([self.local(b'o')?.as_slice(), id.as_ref()].concat())
     }
 

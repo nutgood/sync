@@ -338,6 +338,13 @@ impl TamperHandle {
                 "/v1/references/history",
                 "/v1/references/deliver",
                 "/v1/references/follow",
+                "/v1/references/acknowledge",
+                "/v1/references/inspect",
+                "/v1/references/archive",
+                "/v1/references/attest",
+                "/v1/references/current",
+                "/v1/references/fetch",
+                "/v1/references/locate",
             ] {
                 if path == route {
                     return Some(route);

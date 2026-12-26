@@ -119,6 +119,16 @@ pub struct Library {
     graph: Graph,
 }
 
+// Keyring fetch mutates verified pins and the cached view. It must use the
+// same per-space guard as the ordinary sync loop, including on first discovery.
+async fn refresh_keyring(inner: &Inner, cell: &crate::inner::SpaceCell) -> Result<(), Error> {
+    let _guard = cell.state.lock().await;
+    cell.check_not_faulted()?;
+    let result = crate::keyring::fetch_keyring(inner, cell).await;
+    crate::log::guard(inner, cell, result).await?;
+    crate::keyring::load_epoch_keys(inner, cell).await
+}
+
 impl Sync {
     /// Enroll without uploading existing application rows. Retrying on this
     /// device with the same approval returns the original library, even if
@@ -129,8 +139,125 @@ impl Sync {
         approval: Approval,
     ) -> Result<Library, Error> {
         let (mut lib, pending) = self.prepare_reference_library(source, approval).await?;
-        lib.submit(pending).await?;
-        Ok(lib)
+        match lib.submit(pending).await {
+            Ok(_) => Ok(lib),
+            Err(e) if e.code() == Some(&ErrorCode::RevisionConflict) => {
+                // A different device may have lost its receipt. Only adopt an
+                // exact match to the user's original signed approval.
+                let saved = self.recover_reference_library(source).await?.ok_or(e)?;
+                let enrollment = saved.enrollment().ok_or_else(invalid)?;
+                if enrollment.retention_ms != approval.retention_ms
+                    || enrollment.migration != approval.migration
+                    || saved.scope.confidentiality != approval.confidentiality
+                {
+                    return Err(changed());
+                }
+                Ok(saved)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn source_profile(&self, source: &Space) -> Result<Confidentiality, Error> {
+        if !Rc::ptr_eq(&self.inner, &source.inner) {
+            return Err(invalid());
+        }
+        // Discovery can return a space handle before its first keyring sync.
+        let cell = source.cell()?;
+        cell.check_not_faulted()?;
+        if cell.view().is_none() {
+            refresh_keyring(&self.inner, &cell).await?;
+        }
+        source.confidentiality()
+    }
+
+    async fn locate_enrollment(&self, source: &Space) -> Result<Option<Signed>, Error> {
+        if !Rc::ptr_eq(&self.inner, &source.inner) {
+            return Err(invalid());
+        }
+        self.inner.ready_identity()?;
+        if self.inner.api.instance()?.limits.shared_refs != Some(VERSION) {
+            return Err(Error::UnsupportedEngine);
+        }
+        let q = Locate {
+            source: source.id(),
+            minimum: VERSION,
+        };
+        let req = Req::new(Method::Post, "/v1/references/locate").cbor(q.to_cbor());
+        let response = self.inner.api.send(req).await?;
+        from_slice(&response.body).map_err(|_| invalid())
+    }
+
+    /// Recover a committed enrollment after the original device was lost.
+    /// Rebuild and authenticate the owner's history, including the approved
+    /// migration. This does not enroll, grant access or send application rows.
+    pub async fn recover_reference_library(
+        &self,
+        source: &Space,
+    ) -> Result<Option<Library>, Error> {
+        let Some(first) = self.locate_enrollment(source).await? else {
+            return Ok(None);
+        };
+        let owner = self.inner.ready_identity()?.account_id();
+        let statement = &first.statement;
+        let Action::Enroll(plan) = &statement.action else {
+            return Err(invalid());
+        };
+        let confidentiality = self.source_profile(source).await?;
+        if statement.author.account != owner
+            || plan.source.space != source.id()
+            || plan.instance != self.inner.api.api_base()?
+            || plan.namespace != self.inner.config.namespace
+            || plan.readable != (confidentiality == Confidentiality::Plaintext)
+            || !statement.valid()
+            || statement.policy != Head::ZERO
+        {
+            return Err(invalid());
+        }
+        let mut lib = self.reference_library(Scope {
+            owner,
+            library: statement.library,
+            enrollment: statement.digest(),
+            confidentiality,
+        })?;
+        lib.verify(&first, true).await?;
+        lib.refresh().await?;
+        if lib.enrollment() != Some(plan) {
+            return Err(invalid());
+        }
+        Ok(Some(lib))
+    }
+
+    /// Release a staged, uncommitted approval before replacing it. An
+    /// unavailable service is not evidence that an enrollment failed.
+    pub async fn abandon_reference_enrollment(
+        &self,
+        source: &Space,
+        operation: RefId,
+    ) -> Result<(), Error> {
+        if self.locate_enrollment(source).await?.is_some() {
+            return Err(changed());
+        }
+        let _guard = self.inner.reference_lock.lock().await;
+        let (lib, pending) = self
+            .reference_enrollment(source.id())
+            .await?
+            .ok_or(Error::NotFound)?;
+        if pending.id() != operation
+            || self
+                .inner
+                .db
+                .get_rec::<Receipt>(table::META, &lib.local(b'p')?)
+                .await?
+                .is_some()
+        {
+            return Err(changed());
+        }
+        let mut batch = WriteBatch::default();
+        batch.delete(table::SECRETS, self.enrollment_key(source.id())?);
+        batch.delete(table::SECRETS, lib.outbox_key(operation)?);
+        self.inner.db.commit(batch).await?;
+        Ok(())
     }
 
     fn enrollment_key(&self, source: SpaceId) -> Result<Vec<u8>, Error> {
@@ -188,9 +315,8 @@ impl Sync {
         source: &Space,
         approval: Approval,
     ) -> Result<(Library, Pending), Error> {
-        if !Rc::ptr_eq(&self.inner, &source.inner)
-            || source.confidentiality()? != approval.confidentiality
-            || approval.migration.is_zero()
+        if approval.migration.is_zero()
+            || self.source_profile(source).await? != approval.confidentiality
         {
             return Err(Error::InvalidArgument(
                 "verify the migration and source profile first".into(),
@@ -315,8 +441,7 @@ impl Library {
             };
             let cell = sync.space_by_id(space).await?.cell()?;
             cell.check_not_faulted()?;
-            crate::keyring::fetch_keyring(&self.inner, &cell).await?;
-            crate::keyring::load_epoch_keys(&self.inner, &cell).await?;
+            refresh_keyring(&self.inner, &cell).await?;
         }
         let v = self.view(space)?;
         if v.state

@@ -319,6 +319,40 @@ pub fn commit(
     Ok(result)
 }
 
+/// Recover the original owner-approved scope from its source. Check the
+/// current source owner even when the system has no enrollment to return.
+pub fn locate(
+    state: &AppState,
+    tx: &mut dyn ReadTx,
+    principal: &Principal,
+    q: &Locate,
+) -> ApiResult<Option<Signed>> {
+    if !state.cfg.shared_refs || q.minimum != VERSION || q.source.is_zero() {
+        return Err(ApiError::not_found());
+    }
+    let mut req = Request {
+        state,
+        principal,
+        id: LibraryId::default(),
+        now: state.now_ms(),
+    };
+    req.auth(tx, q.source, Need::Owner)?;
+    let Some(id) = cbor::<LibraryId>(tx, origin(q.source))? else {
+        return Ok(None);
+    };
+    req.id = id;
+    let lib = req.library(tx)?;
+    if lib.source != q.source {
+        return Err(conflict());
+    }
+    req.owner(tx, &lib)?;
+    let first = signed(tx, id, 1)?;
+    if !matches!(&first.statement.action,Action::Enroll(e) if e.source.space==q.source) {
+        return Err(bad().into());
+    }
+    Ok(Some(first))
+}
+
 /// Full signed history belongs to the owner. A filtered reader uses the feed.
 pub fn history(
     state: &AppState,

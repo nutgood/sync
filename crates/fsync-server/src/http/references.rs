@@ -19,6 +19,7 @@ use fsync_proto::{Decode, Encode, references::*};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/references/commit", post(commit))
+        .route("/v1/references/locate", post(locate))
         .route("/v1/references/history", post(history))
         .route("/v1/references/archive", post(archive))
         .route("/v1/references/deliver", post(deliver))
@@ -57,6 +58,15 @@ async fn commit(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     })
     .await?;
     Ok(reply(receipt))
+}
+
+async fn locate(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: Locate = body(&st, &a)?;
+    let result = run_read(st.meta.clone(), move |tx| {
+        references::locate(&st, tx, &a.principal, &q)
+    })
+    .await?;
+    Ok(reply(result))
 }
 
 async fn history(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {

@@ -2,6 +2,16 @@
 use super::*;
 
 record! {
+    /// Owner-only lookup after losing a publisher or enrollment receipt.
+    Locate {
+        /// Source of the library. An album space cannot recover its source.
+        source: SpaceId,
+        /// Supported feature version.
+        minimum: u16,
+    }
+}
+
+record! {
     /// Owner-signed commitments to both authenticated maps at one cut.
     Checkpoint {
         /// Last covered event.

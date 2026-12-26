@@ -1509,3 +1509,127 @@ fn snapshot_catches_up_during_continuous_unrelated_edits() {
         assert_eq!(resumed.catalog().unwrap().objects.len(), 1);
     });
 }
+
+#[test]
+fn another_owner_device_recovers_enrollment_and_only_unsent_approvals_can_be_abandoned() {
+    use fsync_client::KeyChoice;
+    use fsync_e2e::{Action, Matcher};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let bob = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let source = owner.sync.space("Source").await.unwrap();
+        put(&source, "/member", b"ok").await;
+        owner.flush().await;
+        invite_and_join(&owner, &source, "/", &bob, Role::Reader, "/member").await;
+        let approval = Approval {
+            migration: Hash32([44; 32]),
+            confidentiality: source.confidentiality().unwrap(),
+            retention_ms: 86_400_000,
+        };
+        let (local, draft) = owner
+            .sync
+            .prepare_reference_library(&source, approval)
+            .await
+            .unwrap();
+        local.stage(&draft).await.unwrap();
+        let lost = owner
+            .net
+            .on_http(Matcher::any("/v1/references/locate"), |_, _| Action::Drop);
+        assert!(
+            owner
+                .sync
+                .abandon_reference_enrollment(&source, draft.id())
+                .await
+                .is_err()
+        );
+        owner.net.remove(lost);
+        assert!(
+            owner
+                .sync
+                .reference_enrollment(source.id())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        owner
+            .sync
+            .abandon_reference_enrollment(&source, draft.id())
+            .await
+            .unwrap();
+        assert!(local.pending().await.unwrap().is_empty());
+        assert!(
+            owner
+                .sync
+                .reference_enrollment(source.id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let next = Approval {
+            retention_ms: 172_800_000,
+            ..approval
+        };
+        let lost = owner
+            .net
+            .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
+        assert!(
+            owner
+                .sync
+                .create_reference_library(&source, next)
+                .await
+                .is_err()
+        );
+        owner.net.remove(lost);
+        let (lib, op) = owner
+            .sync
+            .reference_enrollment(source.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            owner
+                .sync
+                .abandon_reference_enrollment(&source, op.id())
+                .await
+                .is_err()
+        );
+        let foreign = bob.sync.space_by_id(source.id()).await.unwrap();
+        assert!(bob.sync.recover_reference_library(&foreign).await.is_err());
+        let other = env
+            .second_device(&owner, "Backup", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        let s = other.sync.space_by_id(source.id()).await.unwrap();
+        assert!(
+            other
+                .sync
+                .reference_enrollment(s.id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let recovered = other
+            .sync
+            .recover_reference_library(&s)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.scope(), lib.scope());
+        assert_eq!(recovered.enrollment().unwrap().migration, next.migration);
+        assert_eq!(
+            other
+                .sync
+                .create_reference_library(&s, approval)
+                .await
+                .err()
+                .expect("conflicting migration")
+                .code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        let mut retry = other.sync.create_reference_library(&s, next).await.unwrap();
+        assert_eq!(retry.scope(), lib.scope());
+        retry.create(b"New after recovery").await.unwrap();
+        assert!(retry.pending().await.unwrap().is_empty());
+    });
+}
