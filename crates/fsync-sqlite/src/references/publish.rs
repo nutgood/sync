@@ -344,7 +344,10 @@ impl Binding {
                     collection: album()?.0,
                     object: asset()?.0,
                 };
-                if lib.link_revision(&key)? != head {
+                if d.target.is_some_and(|target| target != id)
+                    || d.expected.is_some_and(|expected| expected != head)
+                    || lib.link_revision(&key)? != head
+                {
                     return Err(Error::Stale);
                 }
                 if d.kind == Annotate {
@@ -392,7 +395,7 @@ impl Binding {
         p: &Pending,
         r: &Receipt,
         delivered: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.check(lib)?;
@@ -407,6 +410,7 @@ impl Binding {
             self.overlay(Some(d.target.ok_or(Error::InvalidChange)?))?;
             db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
         }
+        let mut duplicate = None;
         match &p.statement().action {
             Action::Create(a) | Action::Update(a) => {
                 projection::bind(db, lib, d.asset_id()?, &a.object, head, None)?
@@ -420,14 +424,54 @@ impl Binding {
                 Some(c.audience.space),
             )?,
             Action::Link(l) => {
-                let (id, revision) = if let Some(existing) = r.existing {
-                    let mut key = l.key.clone();
+                let mut key = l.key.clone();
+                if let Some(existing) = r.existing {
                     key.id = existing;
-                    (existing, lib.link_revision(&key)?)
-                } else {
-                    (l.key.id, head)
-                };
-                projection::bind_link(db, d.album_id()?, d.asset_id()?, id, revision)?;
+                }
+                let album = d.album_id()?;
+                let asset = d.asset_id()?;
+                match lib.link_revision(&key) {
+                    Ok(current) => {
+                        let revision = if r.existing.is_some() {
+                            if lib.link_attributes(&key)?.as_deref()
+                                != Some(d.payload()?.as_slice())
+                            {
+                                duplicate = Some((key.id, current));
+                            }
+                            current
+                        } else {
+                            head
+                        };
+                        projection::bind_link(db, album, asset, key.id, revision)?;
+                        // Edits to an insert captured before its alias was
+                        // assigned now have an exact signed base. Stop at
+                        // the next lifetime of this local pair.
+                        db.execute("UPDATE __fsync_ref_queue SET target=?1,expected=?2
+                            WHERE kind=3 AND album=?3 AND asset=?4 AND seq>?5 AND action!=1
+                              AND seq<coalesce((SELECT min(seq) FROM __fsync_ref_queue
+                                  WHERE kind=3 AND album=?3 AND asset=?4 AND action=1 AND seq>?5),9223372036854775807)",
+                            params![key.id.as_ref(),revision.as_ref(),album,asset,d.sequence])?;
+                    }
+                    Err(err)
+                        if matches!(err, fsync_client::Error::NotFound)
+                            || err.code() == Some(&ErrorCode::Gone) =>
+                    {
+                        // A receipt proves acceptance at its own cut, not
+                        // continued existence. A lost response can arrive
+                        // after the original or a duplicate was unlinked.
+                        let [_, _, links] = self.tables.names();
+                        db.execute("UPDATE __fsync_ref_state SET applying=1", [])?;
+                        db.execute(&format!("DELETE FROM main.{links} WHERE album_id=?1 AND asset_id=?2 AND NOT EXISTS
+                            (SELECT 1 FROM __fsync_ref_queue WHERE kind=3 AND action=1 AND album=?1 AND asset=?2 AND seq>?3)"),
+                            params![album,asset,d.sequence])?;
+                        db.execute(
+                            "DELETE FROM __fsync_ref_links WHERE token=?1",
+                            [key.id.as_ref()],
+                        )?;
+                        db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             Action::Annotate(a) => {
                 // A reader can lose access after sending a caption. Only
@@ -467,10 +511,28 @@ impl Binding {
             }
             _ => return Err(Error::InvalidChange),
         }
-        let removed = db.execute(
-            "DELETE FROM __fsync_ref_queue WHERE seq=?1 AND operation=?2 AND record=?3 AND sent=1",
-            params![d.sequence, p.id().as_ref(), head.as_ref()],
-        )?;
+        let removed = if let Some((id, revision)) = duplicate {
+            // Idempotent admission did not apply the incoming attributes.
+            // Keep them as a proposed annotation for explicit resolution.
+            db.execute(
+                "UPDATE __fsync_ref_queue SET operation=NULL,record=NULL,sent=0,
+                conflict=?4,action=2,target=?5,expected=?6
+                WHERE seq=?1 AND operation=?2 AND record=?3 AND sent=1",
+                params![
+                    d.sequence,
+                    p.id().as_ref(),
+                    head.as_ref(),
+                    Conflict::Duplicate as u8,
+                    id.as_ref(),
+                    revision.as_ref()
+                ],
+            )?
+        } else {
+            db.execute(
+                "DELETE FROM __fsync_ref_queue WHERE seq=?1 AND operation=?2 AND record=?3 AND sent=1",
+                params![d.sequence, p.id().as_ref(), head.as_ref()],
+            )?
+        };
         if removed != 1 {
             return Err(Error::Stale);
         }
@@ -492,7 +554,7 @@ impl Binding {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(duplicate.is_none())
     }
 
     async fn cleanup(&self, lib: &Library) -> Result<()> {
@@ -610,7 +672,7 @@ impl Binding {
         if draft.operation.is_some()
             || !matches!(
                 draft.conflict,
-                Some(Conflict::Permission | Conflict::Policy)
+                Some(Conflict::Permission | Conflict::Policy | Conflict::Duplicate)
             )
             || self.drafts(draft.sequence.saturating_sub(1), 1)?.first() != Some(draft)
         {
@@ -781,9 +843,12 @@ impl Binding {
                         skipped = true;
                     }
                     Publication::Committed { receipt, delivery } => {
-                        self.accept(lib, &d, &p, &receipt, delivery.is_ok())?;
+                        if self.accept(lib, &d, &p, &receipt, delivery.is_ok())? {
+                            accepted += 1;
+                        } else {
+                            skipped = true;
+                        }
                         delivery_result(delivery)?;
-                        accepted += 1;
                     }
                 }
                 break;

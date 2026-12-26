@@ -106,6 +106,12 @@ pub struct Binding {
     validated: bool,
 }
 
+enum Setup<'a> {
+    Publish(&'a Plan),
+    Replica(Access),
+    Reader(&'a [SpaceId]),
+}
+
 impl Binding {
     /// Bind the initial publisher. Consent must match the exact inventory, the
     /// approved policy must have no public fields, and the library must be empty.
@@ -123,20 +129,54 @@ impl Binding {
         if lib.rows(policy)?.next().transpose()?.is_some() {
             return Err(Error::AlreadyInitialized);
         }
-        Self::install(conn, lib, policy, plan.tables.clone(), Some(&plan), &[])
+        Self::install(
+            conn,
+            lib,
+            policy,
+            plan.tables.clone(),
+            Setup::Publish(&plan),
+        )
+    }
+
+    /// Open another publisher on a verified owner device in the same scope.
+    /// Its empty local tables receive fresh primary keys for the existing
+    /// aliases. No new migration, audience decision or upload is performed.
+    pub fn replica(conn: Connection, lib: &Library, policy: RefId, tables: Tables) -> Result<Self> {
+        let declaration = lib.policy(policy).ok_or(Error::Stale)?;
+        if lib.enrollment().is_none() || !declaration.fields.is_empty() {
+            return Err(Error::Policy("The approved policy is unavailable"));
+        }
+        Self::install(
+            conn,
+            lib,
+            policy,
+            tables,
+            Setup::Replica(declaration.access),
+        )
     }
 
     /// Bind an empty local projection for a reader or an album writer.
+    /// Supply the declaration from the same trusted invitation as the scope.
+    /// This filtered feed contains granting paths only. Index-only policies
+    /// can be projected on the owner's devices using [Self::replica].
     /// The explicit list defines the minimum audiences required for verified
     /// coverage. An empty list always yields provisional results.
     pub fn reader(
         conn: Connection,
         lib: &Library,
-        policy: RefId,
+        declaration: &fsync_client::references::Policy,
         tables: Tables,
         expected: &[SpaceId],
     ) -> Result<Self> {
-        Self::install(conn, lib, policy, tables, None, expected)
+        if declaration.access != Access::ReadCurrent
+            || !declaration.fields.is_empty()
+            || lib.policy(declaration.id).is_some_and(|p| p != declaration)
+        {
+            return Err(Error::Policy(
+                "A shared view requires a current-access relation with private link fields",
+            ));
+        }
+        Self::install(conn, lib, declaration.id, tables, Setup::Reader(expected))
     }
 
     fn install(
@@ -144,9 +184,13 @@ impl Binding {
         lib: &Library,
         policy: RefId,
         tables: Tables,
-        plan: Option<&Plan>,
-        expected: &[SpaceId],
+        setup: Setup<'_>,
     ) -> Result<Self> {
+        let (plan, expected, publisher, access) = match setup {
+            Setup::Publish(p) => (Some(p), &[][..], true, p.access()),
+            Setup::Replica(a) => (None, &[][..], true, a),
+            Setup::Reader(e) => (None, e, false, Access::ReadCurrent),
+        };
         if policy.is_zero() || expected.iter().any(|id| id.is_zero()) {
             return Err(Error::InvalidChange);
         }
@@ -154,10 +198,19 @@ impl Binding {
         let engine = Engine::references(conn)?;
         let identity = lib.projection_id()?;
         let session = random_id()?;
-        let publisher = plan.is_some();
-        let access = plan.map_or(Access::ReadCurrent, Plan::access);
         let config = serde_json::to_string(&tables).map_err(|_| Error::SchemaMismatch)?;
-        let tx = engine.conn.unchecked_transaction()?;
+        let binding = Self {
+            engine,
+            identity,
+            session,
+            tables,
+            policy,
+            publisher,
+            subscription: None,
+            validated: true,
+        };
+        let tables = &binding.tables;
+        let tx = binding.engine.conn.unchecked_transaction()?;
         unbound(&tx)?;
         if let Some(plan) = plan {
             plan.recheck(&tx)?;
@@ -177,18 +230,13 @@ impl Binding {
         if let Some(plan) = plan {
             capture::seed(&tx, plan)?;
         }
-        capture::install(&tx, &tables)?;
+        if publisher && plan.is_none() {
+            binding.project(lib, lib.rows(policy)?)?;
+            tx.execute("UPDATE __fsync_ref_state SET position=?1", [lib.position()])?;
+        }
+        capture::install(&tx, tables)?;
         tx.commit()?;
-        Ok(Self {
-            engine,
-            identity,
-            session,
-            tables,
-            policy,
-            publisher,
-            subscription: None,
-            validated: true,
-        })
+        Ok(binding)
     }
 
     /// Restore the binding on the same device. Reopening supersedes any

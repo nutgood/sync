@@ -188,8 +188,14 @@ async fn shared(
         let path = dir.path().join("reader.sqlite");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        let mut sub =
-            Binding::reader(conn, &reader, relation, Tables::default(), &[family]).unwrap();
+        let mut sub = Binding::reader(
+            conn,
+            &reader,
+            lib.policy(relation).unwrap(),
+            Tables::default(),
+            &[family],
+        )
+        .unwrap();
         let at = start(guest, 0);
         let mut pages = 0;
         let mut items = 0;

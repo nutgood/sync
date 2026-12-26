@@ -137,6 +137,18 @@ impl Library {
             .ok_or(Error::NotFound)
     }
 
+    /// Read the current protected attributes of a live association from
+    /// the owner's verified graph. Useful for reconciling a duplicate add.
+    pub fn link_attributes(&self, key: &LinkKey) -> Result<Option<Vec<u8>>, Error> {
+        self.link_revision(key)?;
+        let link = &self.graph.links.get(&key.id).ok_or(Error::NotFound)?.1;
+        self.project(
+            &link.audience,
+            &self.attribute_ad(key, &link.audience),
+            &link.attributes.body,
+        )
+    }
+
     /// Project the publisher's verified journal, including private objects,
     /// without reading the reader feed or issuing per-album requests.
     pub fn rows(

@@ -134,10 +134,30 @@ fn one_photo_two_albums_durable_drafts_and_implicit_cascades() {
         assert!(Binding::resume(Connection::open(&source).unwrap(), &b).is_err());
         let file = Connection::open(&local).unwrap();
         file.execute_batch(SCHEMA).unwrap();
-        let mut aa =
-            Binding::reader(file, &a, policy, Tables::default(), &[family, vacation]).unwrap();
-        let mut bb = Binding::reader(blank(), &b, policy, Tables::default(), &[family]).unwrap();
-        let mut cc = Binding::reader(blank(), &c, policy, Tables::default(), &[vacation]).unwrap();
+        let mut aa = Binding::reader(
+            file,
+            &a,
+            lib.policy(policy).unwrap(),
+            Tables::default(),
+            &[family, vacation],
+        )
+        .unwrap();
+        let mut bb = Binding::reader(
+            blank(),
+            &b,
+            lib.policy(policy).unwrap(),
+            Tables::default(),
+            &[family],
+        )
+        .unwrap();
+        let mut cc = Binding::reader(
+            blank(),
+            &c,
+            lib.policy(policy).unwrap(),
+            Tables::default(),
+            &[vacation],
+        )
+        .unwrap();
         lib.checkpoint().await.unwrap();
         let lost = alice
             .net
@@ -292,7 +312,14 @@ async fn albums(
     assert_eq!(db.flush(&mut lib, 8).await.unwrap().accepted, 8);
     lib.checkpoint().await.unwrap();
     let guest = reader.sync.reference_library(lib.scope()).unwrap();
-    let mut view = Binding::reader(blank(), &guest, policy, Tables::default(), &spaces).unwrap();
+    let mut view = Binding::reader(
+        blank(),
+        &guest,
+        lib.policy(policy).unwrap(),
+        Tables::default(),
+        &spaces,
+    )
+    .unwrap();
     consume(&mut view, &guest).await;
     (lib, db, guest, view)
 }
@@ -445,8 +472,14 @@ fn undoing_an_offline_share_sends_no_grant_or_content() {
         assert_eq!(db.flush(&mut lib, 8).await.unwrap().accepted, 1);
         lib.checkpoint().await.unwrap();
         let reader = guest.sync.reference_library(lib.scope()).unwrap();
-        let mut view =
-            Binding::reader(blank(), &reader, policy, Tables::default(), &[family]).unwrap();
+        let mut view = Binding::reader(
+            blank(),
+            &reader,
+            lib.policy(policy).unwrap(),
+            Tables::default(),
+            &[family],
+        )
+        .unwrap();
         consume(&mut view, &reader).await;
         assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(0));
         assert_eq!(
@@ -627,5 +660,140 @@ fn rejected_draft_is_rechecked_and_an_unrelated_album_can_advance() {
             ),
             V::Integer(1)
         );
+    })
+}
+
+#[test]
+fn two_owner_devices_reconcile_duplicate_links_and_a_lost_receipt() {
+    use fsync_client::KeyChoice;
+    use fsync_sqlite::references::Conflict;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let conn = blank();
+        conn.execute_batch(
+            "INSERT INTO assets VALUES(x'10','Snow',x'01');
+            INSERT INTO albums VALUES(x'01','Family');",
+        )
+        .unwrap();
+        let plan = Plan::inspect(
+            &conn,
+            Tables::default(),
+            Access::ReadCurrent,
+            [(vec![1], family)].into(),
+        )
+        .unwrap();
+        let saved = plan.save().unwrap();
+        let (mut lib, relation) = approve(&owner, &plan).await;
+        drop(plan);
+        let restored = Plan::restore(&conn, &saved).unwrap();
+        let mut db = Binding::publisher(conn, &lib, relation, restored).unwrap();
+        db.flush(&mut lib, 2).await.unwrap();
+        let second = env
+            .second_device(
+                &owner,
+                "Other device",
+                DeviceOpts::default(),
+                KeyChoice::Primary,
+            )
+            .await;
+        let mut other = second.sync.reference_library(lib.scope()).unwrap();
+        other.refresh().await.unwrap();
+        let mut replica = Binding::replica(blank(), &other, relation, Tables::default()).unwrap();
+        assert_eq!(replica.status().unwrap().pending, 0);
+        let V::Blob(id) = scalar(&replica, "SELECT id FROM assets") else {
+            panic!()
+        };
+        assert_eq!(replica.object(&id).unwrap(), db.object(&[16]).unwrap());
+        assert_ne!(id, vec![16]);
+        let add = |view: &mut Binding, caption: &str| {
+            view.transaction(|t| {
+                t.execute(
+                    "INSERT INTO album_assets SELECT albums.id,assets.id,7,?1 FROM albums,assets",
+                    [caption],
+                )
+            })
+            .unwrap();
+        };
+        let remove = |view: &mut Binding| {
+            view.transaction(|t| t.execute("DELETE FROM album_assets", []))
+                .unwrap();
+        };
+        let caption = |view: &Binding| scalar(view, "SELECT caption FROM album_assets");
+        add(&mut db, "First");
+        add(&mut replica, "Second");
+        db.flush(&mut lib, 1).await.unwrap();
+        let shared = lib.position();
+        let result = replica.flush(&mut other, 1).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.conflicts),
+            (0, 1, 1)
+        );
+        assert_eq!(shared, other.position());
+        let proposal = replica.drafts(0, 1).unwrap().pop().unwrap();
+        assert_eq!(proposal.kind, Operation::Annotate);
+        assert_eq!(proposal.conflict, Some(Conflict::Duplicate));
+        assert_eq!(proposal.caption.as_deref(), Some("Second"));
+        assert_eq!(caption(&db), V::Text("First".into()));
+        replica.retry(&proposal).unwrap();
+        assert_eq!(replica.flush(&mut other, 1).await.unwrap().accepted, 1);
+        db.refresh(&mut lib).await.unwrap();
+        assert_eq!(caption(&db), V::Text("Second".into()));
+        remove(&mut db);
+        db.flush(&mut lib, 1).await.unwrap();
+        replica.refresh(&mut other).await.unwrap();
+        add(&mut db, "Again");
+        add(&mut replica, "Again");
+        db.flush(&mut lib, 1).await.unwrap();
+        let lost = second
+            .net
+            .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
+        assert!(replica.flush(&mut other, 1).await.is_err());
+        second.net.remove(lost);
+        let ambiguous = replica.drafts(0, 1).unwrap();
+        assert!(
+            replica
+                .discard_drafts(&mut other, &ambiguous)
+                .await
+                .is_err()
+        );
+        remove(&mut db);
+        db.flush(&mut lib, 1).await.unwrap();
+        let removed = lib.position();
+        assert_eq!(replica.flush(&mut other, 1).await.unwrap().pending, 0);
+        assert_eq!(scalar(&replica, ALBUM_ROWS), V::Integer(0));
+        assert_eq!(other.position(), removed);
+        // A stale owner edit cannot silently replace the other device's title.
+        db.transaction(|t| t.execute("UPDATE assets SET title='Current'", []))
+            .unwrap();
+        replica
+            .transaction(|t| t.execute("UPDATE assets SET title='Stale'", []))
+            .unwrap();
+        db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!(replica.flush(&mut other, 1).await.unwrap().conflicts, 1);
+        let stale = replica.drafts(0, 1).unwrap();
+        assert_eq!(stale[0].conflict, Some(Conflict::Changed));
+        replica.discard_drafts(&mut other, &stale).await.unwrap();
+        assert_eq!(
+            scalar(&replica, "SELECT title FROM assets"),
+            V::Text("Current".into())
+        );
+        let index = lib.declare(Sharing::IndexOnly, vec![]).await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        assert!(matches!(
+            Binding::reader(
+                blank(),
+                &reader,
+                lib.policy(index).unwrap(),
+                Tables::default(),
+                &[family]
+            ),
+            Err(Error::Policy(_))
+        ));
+        let copy = Binding::replica(blank(), &lib, index, Tables::default()).unwrap();
+        assert_eq!(scalar(&copy, "SELECT count(*) FROM assets"), V::Integer(1));
     })
 }

@@ -42,7 +42,7 @@ use fsync_proto::{
 pub use fsync_proto::{
     ids::{LibraryId, RefId},
     references::{
-        Access, Comparison, Endpoint, Field, Head, LinkKey, Path, Receipt, Recipient, Value,
+        Access, Comparison, Endpoint, Field, Head, LinkKey, Path, Policy, Receipt, Recipient, Value,
     },
 };
 use journal::Graph;
