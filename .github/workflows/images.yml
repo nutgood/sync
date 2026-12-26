@@ -36,9 +36,11 @@ jobs:
           python3 scripts/test-plan-capacity.py
           python3 scripts/test-transfer-results.py
           python3 scripts/test-space-transfer-results.py
-          cargo test --locked -p fsync-client --lib
+          python3 scripts/test-reference-results.py
+          cargo test --locked -p fsync-client -p fsync-sqlite --lib
+          cargo test --locked -p fsync-e2e --test e2e references:: -- --test-threads=4
           cargo test --locked -p fsync-server --lib --test store_sqlite --test http_filesystem \
-            --test storage_http --test storage_hardening --test garbage_collection \
+            --test http_references --test storage_http --test storage_hardening --test garbage_collection \
             --test storage_workers --test storage_e2e --test storage_shared
       - name: Verify file recovery with PostgreSQL 19
         shell: bash
@@ -49,6 +51,17 @@ jobs:
           for mode in files-restart files-switch files; do
             python3 scripts/test-postgres-failover.py "--$mode" --test-bin "$binary"
           done
+
+      - name: Resume album queries after PostgreSQL promotion
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/album-drill"
+          "$RUNNER_TEMP/album-drill/bin/python" -m pip install boto3==1.45.7
+          binary=$(cargo test --locked -p fsync-server --test http_references --no-run \
+            --message-format=json-render-diagnostics |
+            jq -ers '.[] | select(.target.name == "http_references" and .executable != null) | .executable')
+          "$RUNNER_TEMP/album-drill/bin/python" scripts/test-postgres-failover.py \
+            --references --partitions 4 --test-bin "$binary"
 
   foundationdb:
     name: FoundationDB conformance and recovery
