@@ -164,7 +164,7 @@ impl Library {
             let sync = Sync {
                 inner: self.inner.clone(),
             };
-            _guard = Some(self.inner.create_lock.lock().await);
+            _guard = Some(self.inner.reference_lock.lock().await);
             if self.scope.enrollment != p.record()
                 || sync
                     .reference_enrollment(plan.source.space)
@@ -208,7 +208,7 @@ impl Library {
                             let sync = Sync {
                                 inner: self.inner.clone(),
                             };
-                            let _guard = self.inner.create_lock.lock().await;
+                            let _guard = self.inner.reference_lock.lock().await;
                             if sync
                                 .reference_enrollment(plan.source.space)
                                 .await?

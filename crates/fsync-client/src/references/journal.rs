@@ -46,12 +46,18 @@ impl Graph {
         self.head.clone().unwrap_or(Head::ZERO)
     }
     pub fn revision(&self, object: &Endpoint) -> Result<&Statement, Error> {
+        if self.enrollment.is_none() {
+            return Err(Error::KeyUnavailable);
+        }
         self.objects
             .get(&object.id)
             .filter(|s| s.action.revision().is_some_and(|r| r.object == *object))
             .ok_or_else(|| service(ErrorCode::Gone))
     }
     pub fn audience(&self, collection: &Endpoint) -> Result<&Epoch, Error> {
+        if self.enrollment.is_none() {
+            return Err(Error::KeyUnavailable);
+        }
         let album = self
             .albums
             .get(&collection.id)
@@ -332,13 +338,16 @@ impl Graph {
 }
 
 impl Library {
-    async fn verify_epoch(&mut self, e: &Epoch) -> Result<(), Error> {
+    async fn verify_epoch(&mut self, e: &Epoch, local: bool) -> Result<(), Error> {
         if self
             .inner
             .space_cell(&e.space)
             .and_then(|c| c.view())
             .is_none_or(|v| v.state.len() < e.length)
         {
+            if local {
+                return Err(Error::KeyUnavailable);
+            }
             self.epoch(e.space, true).await?;
         }
         self.check_epoch(e)?;
@@ -350,11 +359,18 @@ impl Library {
         Ok(())
     }
 
-    async fn replay(&mut self, event: Change) -> Result<(), Error> {
+    async fn replay(&mut self, event: Change, local: bool) -> Result<(), Error> {
         match event {
             Change::Operation(raw) => {
                 let op: Signed = from_slice(&raw.0).map_err(|_| invalid())?;
                 let s = &op.statement;
+                if local
+                    && crate::account::chain::load_chain(&self.inner, &s.author.account)
+                        .await?
+                        .is_none_or(|c| c.len() < s.author.chain_length)
+                {
+                    return Err(Error::KeyUnavailable);
+                }
                 self.verify(
                     &op,
                     !matches!(s.action, Action::Annotate(_) | Action::Unlink(_)),
@@ -380,7 +396,7 @@ impl Library {
                     _ => None,
                 };
                 if let Some(e) = epoch {
-                    self.verify_epoch(e).await?;
+                    self.verify_epoch(e, local).await?;
                 }
                 if let Some(r) = s.action.revision()
                     && !r.matches_profile(self.readable())
@@ -413,7 +429,7 @@ impl Library {
                 self.graph.apply(op.statement)?;
             }
             Change::Keyring(e) => {
-                self.verify_epoch(&e).await?;
+                self.verify_epoch(&e, local).await?;
                 let previous = self.graph.epochs.get(&e.space).ok_or_else(invalid)?;
                 if e.length <= previous.length || e.epoch < previous.epoch {
                     return Err(invalid());
@@ -437,15 +453,17 @@ impl Library {
         Ok(())
     }
 
-    async fn load_journal(&mut self) -> Result<(), Error> {
+    async fn load_journal(&mut self, local: bool) -> Result<(), Error> {
         let prefix = self.local(b'j')?;
-        let end = store::prefix_end(&prefix);
+
         let pin = self
             .inner
             .db
             .get_rec::<Receipt>(table::META, &self.local(b'p')?)
             .await?;
-        while self.graph.cut < pin.as_ref().map_or(0, |p| p.cut) {
+        let target = pin.as_ref().map_or(0, |p| p.cut);
+        let end = store::prefix_end(&[&prefix[..], &target.to_be_bytes()].concat());
+        while self.graph.cut < target {
             let start = [&prefix[..], &(self.graph.cut + 1).to_be_bytes()].concat();
             let page = self
                 .inner
@@ -459,7 +477,8 @@ impl Library {
                 if k != [&prefix[..], &(self.graph.cut + 1).to_be_bytes()].concat() {
                     return Err(invalid());
                 }
-                self.replay(from_slice(&b).map_err(|_| invalid())?).await?;
+                self.replay(from_slice(&b).map_err(|_| invalid())?, local)
+                    .await?;
             }
         }
         if let Some(pin) = pin
@@ -473,25 +492,45 @@ impl Library {
         Ok(())
     }
 
-    /// Refresh the publisher's signed graph in bounded pages. A rollback,
-    /// unexpected account or unverifiable keyring stops before key release.
-    pub async fn refresh(&mut self) -> Result<Head, Error> {
+    /// Rebuild from the device's signed journal and verified keyrings only.
+    /// This permits offline drafting. Publishing still requires a server
+    /// comparison against current policy and the previous object revision.
+    pub async fn open_local(&mut self) -> Result<Head, Error> {
+        self.check_owner()?;
+        let mut next = self.scratch(Graph::default());
+        next.load_journal(true).await?;
+        if next.graph.enrollment.is_none() {
+            return Err(Error::KeyUnavailable);
+        }
+        self.graph = next.graph;
+        Ok(self.graph.policy())
+    }
+
+    fn check_owner(&self) -> Result<(), Error> {
         if self.inner.ready_identity()?.account_id() != self.scope.owner {
             return Err(Error::NotFound);
         }
-        self.supported(false)?;
-        let result = self.refresh_owner().await;
-        if result.is_err() {
-            self.graph = Graph::default();
-        }
-        result
+        self.supported(false)
     }
 
-    async fn refresh_owner(&mut self) -> Result<Head, Error> {
-        if !self.graph.initialized {
-            self.load_journal().await?;
+    fn scratch(&self, graph: Graph) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scope: self.scope,
+            graph,
         }
-        let prefix = self.local(b'j')?;
+    }
+
+    /// Refresh the publisher's signed graph in bounded pages. A rollback,
+    /// unexpected account or unverifiable keyring stops before key release.
+    /// A failed history request leaves the last verified view available.
+    pub async fn refresh(&mut self) -> Result<Head, Error> {
+        self.check_owner()?;
+        if !self.graph.initialized {
+            let mut next = self.scratch(Graph::default());
+            next.load_journal(false).await?;
+            self.graph = next.graph;
+        }
         loop {
             let q = History {
                 library: self.scope.library,
@@ -505,34 +544,70 @@ impl Library {
             {
                 return Err(invalid());
             }
-            let mut batch = WriteBatch::default();
-            for change in page.changes {
-                let bytes = change.to_cbor();
-                self.replay(change).await?;
-                batch.put(
-                    table::META,
-                    [&prefix[..], &self.graph.cut.to_be_bytes()].concat(),
-                    bytes,
-                );
+            if page.changes.is_empty() {
+                return (page.policy == self.graph.policy())
+                    .then_some(page.policy)
+                    .ok_or_else(invalid);
             }
-            let end = page.cut == self.graph.cut;
-            if end && page.policy != self.graph.policy() {
-                return Err(invalid());
+            // Move, don't clone, the potentially large graph. Cancellation
+            // cannot expose a half-applied page. Only the error path needs
+            // to replay from disk.
+            let graph = std::mem::take(&mut self.graph);
+            let mut next = self.scratch(graph);
+            let target = page.cut;
+            match next.apply_page(page).await {
+                Err(e) => {
+                    let _ = self.open_local().await;
+                    return Err(e);
+                }
+                Ok(false) => {
+                    self.open_local().await?;
+                    continue;
+                }
+                Ok(true) => self.graph = next.graph,
             }
-            if self.graph.cut != q.after {
-                let pin = Receipt {
-                    operation: RefId::default(),
-                    record: self.scope.enrollment,
-                    cut: self.graph.cut,
-                    policy: self.graph.policy(),
-                    existing: None,
-                };
-                store::put_rec(&mut batch, table::META, self.local(b'p')?, &pin);
-                self.inner.db.commit(batch).await?;
-            }
-            if end {
-                return Ok(page.policy);
+            if target == self.graph.cut {
+                return Ok(self.graph.policy());
             }
         }
+    }
+
+    async fn apply_page(&mut self, page: Journal) -> Result<bool, Error> {
+        let prefix = self.local(b'j')?;
+        let start = self.graph.cut;
+        let mut batch = WriteBatch::default();
+        for change in page.changes {
+            let bytes = change.to_cbor();
+            self.replay(change, false).await?;
+            batch.put(
+                table::META,
+                [&prefix[..], &self.graph.cut.to_be_bytes()].concat(),
+                bytes,
+            );
+        }
+        if page.cut == self.graph.cut && page.policy != self.graph.policy() {
+            return Err(invalid());
+        }
+        let pin = Receipt {
+            operation: RefId::default(),
+            record: self.scope.enrollment,
+            cut: self.graph.cut,
+            policy: self.graph.policy(),
+            existing: None,
+        };
+        let key = self.local(b'p')?;
+        let _guard = self.inner.reference_lock.lock().await;
+        let stored = self.inner.db.get_rec::<Receipt>(table::META, &key).await?;
+        let previous = stored.as_ref().map_or(0, |p| p.cut);
+        if stored.is_some_and(|p| p.record != self.scope.enrollment) || previous < start {
+            return Err(invalid());
+        }
+        if previous > start {
+            // Another handle advanced while this page was in flight.
+            return Ok(false);
+        }
+        store::put_rec(&mut batch, table::META, key, &pin);
+        self.inner.db.commit(batch).await?;
+        Ok(true)
     }
 }

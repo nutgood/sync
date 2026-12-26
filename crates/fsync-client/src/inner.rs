@@ -238,6 +238,8 @@ pub(crate) struct Inner {
     /// refreshes only need create_lock and may still run while we list roots.
     pub lookup_lock: Mutex<()>,
     pub chain_lock: Mutex<()>,
+    /// Compare and advance durable journal pins across open library handles.
+    pub reference_lock: Mutex<()>,
     pub chains: RefCell<HashMap<AccountId, Arc<AccountState>>>,
     pub spaces: RefCell<BTreeMap<SpaceId, Rc<SpaceCell>>>,
     pub sek_cache: RefCell<HashMap<(SpaceId, u32), Rc<EpochKeys>>>,
@@ -296,6 +298,7 @@ impl Inner {
             create_lock: Mutex::new(()),
             lookup_lock: Mutex::new(()),
             chain_lock: Mutex::new(()),
+            reference_lock: Mutex::new(()),
             chains: RefCell::new(HashMap::new()),
             spaces: RefCell::new(BTreeMap::new()),
             sek_cache: RefCell::new(HashMap::new()),

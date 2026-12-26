@@ -1012,3 +1012,39 @@ fn space_checkpoints_do_not_change_access_or_invalidate_staged_edits() {
         lib.checkpoint().await.unwrap();
     });
 }
+
+#[test]
+fn offline_owner_can_prepare_edits_after_failure_or_restart() {
+    use fsync_client::Error;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let mut lib = create(&owner).await;
+        let scope = lib.scope();
+        let photo = lib.create(b"Snow").await.unwrap();
+        let revision = lib.revision(&photo).unwrap();
+        let head = lib.refresh().await.unwrap();
+        owner.net.set_offline(true);
+        assert!(lib.refresh().await.is_err());
+        assert_eq!(lib.revision(&photo).unwrap(), revision);
+        let staged = lib.prepare_update(&photo, b"First snow").unwrap();
+        lib.stage(&staged).await.unwrap();
+        drop(lib);
+        let owner = owner.restart(&env).await;
+        owner.net.set_offline(true);
+        let mut lib = owner.sync.reference_library(scope).unwrap();
+        assert!(matches!(lib.revision(&photo), Err(Error::KeyUnavailable)));
+        assert_eq!(lib.open_local().await.unwrap(), head);
+        assert!(lib.refresh().await.is_err());
+        assert_eq!(lib.revision(&photo).unwrap(), revision);
+        lib.prepare_update(&photo, b"Another draft").unwrap();
+        let saved = lib.pending().await.unwrap().pop().unwrap();
+        assert_eq!(saved.record(), staged.record());
+        owner.net.set_offline(false);
+        let receipt = lib.submit(saved).await.unwrap();
+        assert_eq!(
+            title(lib.read(&photo, receipt.record, None).await.unwrap()),
+            b"First snow"
+        );
+    });
+}
