@@ -47,6 +47,7 @@ fn initial() -> Library {
         sequence: 0,
         digest: Hash32::default(),
         cut: 0,
+        access_cut: 0,
         checkpoint: None,
         published: 0,
     }
@@ -227,7 +228,7 @@ fn apply(tx: &mut dyn WriteTx, lib: &mut Library, op: &Signed) -> ApiResult<()> 
             );
             let rel = mutate::relation(tx, ID, l.key.policy)?;
             assert_eq!(
-                mutate::insert_association(tx, ID, &l.key, event, record, rel.grants)?,
+                mutate::insert_association(tx, ID, &l.key, event, record, rel.grants, None)?,
                 None
             );
         }
@@ -359,6 +360,55 @@ async fn scan(db: &Db, which: u8, ep: Endpoint, expect: usize, phase: &str) {
     report(phase, n, started, serde_json::json!({"pages":pages}));
 }
 
+// Same read transactions, page limit and lifetime checks as the HTTP
+// route. Excludes session validation, cursor sealing and transport.
+async fn count_album(db: &Db, size: Size, cut: u64) {
+    let policy = Policy {
+        id: POLICY,
+        access: Access::ReadCurrent,
+        fields: vec![],
+    };
+    let q = SelectLinks {
+        minimum: VERSION,
+        library: ID,
+        collection: endpoint_at(10, size.albums),
+        policy: POLICY,
+        cut,
+        predicate: None,
+        count_only: true,
+        limit: QUERY_ROWS as u16,
+        cursor: None,
+    };
+    let mut count = 0;
+    let mut pages = 0;
+    let mut after: Option<Vec<u8>> = None;
+    let start = Instant::now();
+    loop {
+        let q = q.clone();
+        let policy = policy.clone();
+        let (page, next) = run_read(db.clone(), move |tx| {
+            query::select(tx, &q, &policy, after.as_deref())
+        })
+        .await
+        .unwrap();
+        assert!(page.links.is_empty());
+        count += usize::from(page.matched);
+        pages += 1;
+        if next.is_none() {
+            break;
+        }
+        after = next;
+    }
+    assert_eq!(count, size.hot);
+    assert_eq!(pages, count.div_ceil(QUERY_ROWS));
+    report(
+        "countAlbum",
+        count,
+        start,
+        serde_json::json!({"pages":pages}),
+    );
+}
+
 async fn resolve(db: &Db, first: usize, n: usize, allowed: bool) {
     let mut us = Vec::with_capacity(n);
     let started = Instant::now();
@@ -452,6 +502,7 @@ async fn hot_collection_and_object() {
     )
     .await;
     scan(&db, BY_OBJECT, hot.clone(), size.hot, "hotObject").await;
+    count_album(&db, size, input.number as u64).await;
     let first = size.links() - size.hot;
     resolve(&db, first, size.hot.min(1024), true).await;
     let command = input.next(Action::Trash(Lifecycle {

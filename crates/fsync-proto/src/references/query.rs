@@ -3,7 +3,7 @@
 use super::*;
 
 /// The scan bound applies to candidates, even when none match.
-pub const QUERY_ROWS: usize = 64;
+pub const QUERY_ROWS: usize = 2048;
 
 record! {
     /// Equality by default, or an inclusive range on an ordered field.
@@ -55,6 +55,8 @@ record! {
         predicate: Option<Predicate>,
         /// Suppress identities and return just the number of live matches.
         count_only: bool,
+        /// Candidate budget from 1 through QUERY_ROWS, constant for this query.
+        limit: u16,
         /// Opaque continuation, absent on the first request.
         cursor: Option<Bytes>,
     }

@@ -30,6 +30,8 @@ use crate::workers::{Kicks, Worker};
 /// Everything a handler needs.
 pub struct AppInner {
     pub pools: crate::pools::Pools,
+    /// Shared between replicas. Only protects short-lived index positions.
+    pub(crate) reference_cursor_key: Option<fsync_crypto::secret::AeadKey>,
     #[cfg(target_os = "linux")]
     pub(crate) filesystem: crate::filesystem::Service,
     pub cfg: Config,

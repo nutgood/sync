@@ -6,7 +6,7 @@ use fsync_client::{
 use fsync_e2e::{Action, Matcher};
 use fsync_proto::{
     Encode, from_slice,
-    references::{LinkPage, QUERY_ROWS, SelectLinks},
+    references::{LinkPage, SelectLinks},
 };
 
 const QUERY: &str = "/v1/references/query";
@@ -69,6 +69,11 @@ fn queries_require_live_access_and_signed_coverage() {
             .link(policy, &album, &two, b"Rain", vec![])
             .await
             .unwrap();
+        let winter = lib.collection(family, b"Winter").await.unwrap();
+        let elsewhere = lib
+            .link(policy, &winter, &one, b"Snow", position(-1))
+            .await
+            .unwrap();
         let a = alice.sync.reference_library(lib.scope()).unwrap();
         let mut sub = a.subscribe(None, [family]).await.unwrap();
         follow(&a, &mut sub, 262144).await;
@@ -78,6 +83,28 @@ fn queries_require_live_access_and_signed_coverage() {
         let q = sub.links_in(&a, &album, policy);
         assert_eq!(q.count().await.unwrap(), 2);
         assert_eq!(q.matching(between(-1, 0)).list().await.unwrap(), [k]);
+        // Apps which own the durable cursor (including the SQLite
+        // adapter) can query once their own checkpoint is complete.
+        let mut manual = Subscription::new(a.scope(), None, [family]);
+        while !manual
+            .poll_with::<Error>(&a, 262144, |_| Ok(()))
+            .await
+            .unwrap()
+            .complete
+        {}
+        assert_eq!(
+            manual.links_in(&a, &album, policy).count().await.unwrap(),
+            2
+        );
+        assert!(manual.links_in(&lib, &album, policy).count().await.is_err());
+        assert!(manual.acknowledge(&lib).await.is_err());
+        // An unrelated title edit doesn't invalidate the covered selection.
+        lib.update(&one, b"New title").await.unwrap();
+        lib.annotate(&elsewhere, b"New snow", position(8))
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        assert_eq!(sub.links_in(&a, &album, policy).count().await.unwrap(), 2);
         // Even an identical scope cannot transfer a subscription between devices.
         assert!(sub.links_in(&lib, &album, policy).count().await.is_err());
         let rule = alice.net.on_http(Matcher::any(QUERY), |_, _| {
@@ -212,7 +239,8 @@ fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
         let policy = lib.declare(Sharing::IndexOnly, fields()).await.unwrap();
         let album = lib.collection(family, b"Private index").await.unwrap();
         assert_eq!(lib.links_in(&album, policy).count().await.unwrap(), 0);
-        let n = QUERY_ROWS + 2;
+        const PAGE: usize = 64;
+        let n = PAGE + 2;
         let rows: Vec<_> = (0..n).map(|_| NewRow::Object(b"Title".to_vec())).collect();
         let mut photos = Vec::new();
         while photos.len() < n {
@@ -293,7 +321,7 @@ fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
             if q.cursor.is_none() {
                 assert_eq!(page.matched, 0);
                 let cursor = page.next.unwrap();
-                assert_eq!(cursor.0.len(), 41);
+                assert_eq!(cursor.0.len(), 72);
                 *capture.borrow_mut() = Some(cursor);
             } else {
                 assert_eq!(q.cursor, *capture.borrow());
@@ -302,9 +330,10 @@ fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
             }
             Action::Keep
         });
-        let last = between(QUERY_ROWS as i64, 100);
+        let last = between(PAGE as i64, 100);
         assert_eq!(
             lib.links_in(&album, policy)
+                .page_size(PAGE as u16)
                 .matching(last.clone())
                 .count()
                 .await
@@ -314,18 +343,22 @@ fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
         owner.net.remove(rule);
         assert_eq!(
             lib.links_in(&album, policy)
+                .page_size(PAGE as u16)
                 .matching(last.clone())
                 .list()
                 .await
                 .unwrap(),
-            keys[QUERY_ROWS..]
+            keys[PAGE..]
         );
         let again = first.borrow().clone().unwrap();
-        for i in 0..3 {
-            if i == 2 {
+        for i in 0..5 {
+            if i == 4 {
                 env.advance(Duration::from_secs(301));
             }
-            let token = again.clone();
+            let mut token = again.clone();
+            if i == 3 {
+                token.0[32] ^= 1;
+            }
             owner.net.on_http(Matcher::any(QUERY), move |_, resp| {
                 let mut page: LinkPage = from_slice(&resp.body).unwrap();
                 assert!(page.next.is_some());
@@ -333,13 +366,36 @@ fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
                 resp.body = page.to_cbor();
                 Action::Done
             });
-            let q = lib.links_in(&album, policy);
+            let q = lib.links_in(&album, policy).page_size(PAGE as u16);
             let err = match i {
                 0 => q.count().await.unwrap_err(),
                 1 => q.matching(last.clone()).list().await.unwrap_err(),
+                2 => q
+                    .page_size(63)
+                    .matching(last.clone())
+                    .count()
+                    .await
+                    .unwrap_err(),
                 _ => q.matching(last.clone()).count().await.unwrap_err(),
             };
             assert_eq!(err.code(), Some(&ErrorCode::CursorExpired));
         }
+        // Three pages take longer than a cursor lifetime in total. Each
+        // fresh continuation still has a full idle window.
+        let server = env.server.clone();
+        let rule = owner.net.on_http(Matcher::any(QUERY), move |req, _| {
+            assert_eq!(from_slice::<SelectLinks>(&req.body).unwrap().limit, 24);
+            server.clock.advance(Duration::from_secs(170));
+            Action::Keep
+        });
+        assert_eq!(
+            lib.links_in(&album, policy)
+                .page_size(24)
+                .list()
+                .await
+                .unwrap(),
+            keys
+        );
+        owner.net.remove(rule);
     })
 }

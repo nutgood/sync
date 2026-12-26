@@ -182,6 +182,9 @@ pub struct Subscription {
     retained: Option<(Progress, Catalog)>,
     journal: Option<Journal>,
     live: Option<Arc<AtomicBool>>,
+    // Application-managed subscriptions have no SDK journal handle. Bind
+    // them to the device that verifies their pages, including local replay.
+    device: Option<(AccountId, fsync_proto::ids::DeviceId)>,
     applying: bool,
     suspend: bool,
     cursor: Option<Bytes>,
@@ -218,6 +221,7 @@ impl Subscription {
             retained: None,
             journal: None,
             live: None,
+            device: None,
             applying: false,
             suspend: false,
             cursor: None,
@@ -313,14 +317,27 @@ impl Subscription {
             && self.pages.saturating_sub(self.snapshot_pages) >= self.snapshot_pages.max(64)
     }
 
+    fn check_device(
+        &self,
+        lib: &Library,
+    ) -> Result<(AccountId, fsync_proto::ids::DeviceId), Error> {
+        let id = lib.inner.ready_identity()?;
+        let device = (id.account_id(), id.device_id());
+        if self.scope != lib.scope || self.device.is_some_and(|d| d != device) {
+            return Err(changed());
+        }
+        Ok(device)
+    }
+
     pub(super) async fn query_catalog(
         &self,
         lib: &Library,
         c: &Endpoint,
     ) -> Result<&Catalog, Error> {
+        self.check_device(lib)?;
         let marker = lib.feed_key(self.filter, b'F')?;
-        if self.scope != lib.scope
-            || !lib
+        if self.live.is_some()
+            && !lib
                 .inner
                 .reference_lock
                 .lock()
@@ -785,8 +802,8 @@ impl Subscription {
     }
 
     async fn apply(&mut self, lib: &Library, page: Page, size: usize) -> Result<Progress, Error> {
-        if self.scope != lib.scope
-            || page.library != self.scope.library
+        self.device = Some(self.check_device(lib)?);
+        if page.library != self.scope.library
             || page.cursor.0.len() != 40
             || (page.done && page.catch_up)
         {
@@ -966,9 +983,7 @@ impl Subscription {
         budget: u32,
         mut suspend: impl AsyncFnMut(&mut Self) -> Result<(), E>,
     ) -> Result<Received, E> {
-        if lib.scope != self.scope {
-            return Err(invalid().into());
-        }
+        self.check_device(lib)?;
         lib.supported(true)?;
         if self.applying {
             self.invalidate();
@@ -1057,9 +1072,7 @@ impl Subscription {
     /// Re-send an acknowledgement after a lost response. No operation is
     /// applied twice if the ACK itself is interrupted.
     pub async fn acknowledge(&self, lib: &Library) -> Result<(), Error> {
-        if lib.scope != self.scope {
-            return Err(invalid());
-        }
+        self.check_device(lib)?;
         let q = Acknowledge {
             library: self.scope.library,
             cursor: self.cursor.clone().ok_or_else(invalid)?,
@@ -1422,9 +1435,7 @@ impl Subscription {
         id: RefId,
         admin: bool,
     ) -> Result<(&'a SharedLink, &'a Epoch), Error> {
-        if lib.scope != self.scope {
-            return Err(invalid());
-        }
+        self.check_device(lib)?;
         if !self.progress.complete {
             return Err(changed());
         }

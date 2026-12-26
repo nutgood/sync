@@ -54,7 +54,7 @@ impl LinkIndex {
 }
 
 /// Select live links in one relation and collection lifetime. A new commit
-/// between pages requires refreshing the view and retrying the whole query.
+/// affecting selection requires a refresh and retry of the whole query.
 #[must_use]
 pub struct LinkQuery<'a> {
     library: &'a Library,
@@ -62,6 +62,7 @@ pub struct LinkQuery<'a> {
     collection: Endpoint,
     policy: RefId,
     predicate: Option<Predicate>,
+    limit: u16,
 }
 
 impl Library {
@@ -73,6 +74,7 @@ impl Library {
             collection: collection.clone(),
             policy,
             predicate: None,
+            limit: QUERY_ROWS as u16,
         }
     }
 }
@@ -94,6 +96,13 @@ impl Subscription {
 }
 
 impl LinkQuery<'_> {
+    /// Bound candidate rows per request. The default is the protocol
+    /// maximum. Smaller budgets can help very constrained clients.
+    pub fn page_size(mut self, limit: u16) -> Self {
+        self.limit = limit.clamp(1, QUERY_ROWS as u16);
+        self
+    }
+
     /// Disclose a filter to the server. Only the operators and values in
     /// the signed declaration are permitted. Missing fields do not match.
     pub fn matching(mut self, predicate: Predicate) -> Self {
@@ -175,13 +184,14 @@ impl LinkQuery<'_> {
             cut,
             predicate: self.predicate.clone(),
             count_only,
+            limit: self.limit,
             cursor: None,
         };
         let mut seen = BTreeSet::new();
         let mut total = 0usize;
         // Every physical candidate requires at least one journal entry.
         // Even an empty page must make progress through this fixed cut.
-        for _ in 0..cut.div_ceil(QUERY_ROWS as u64).max(1) {
+        for _ in 0..cut.div_ceil(u64::from(self.limit)).max(1) {
             let page: LinkPage = lib.request("query", &q).await?;
             if self.reader.is_some_and(|sub| sub.catalog().is_none()) {
                 return Err(changed());
@@ -189,7 +199,7 @@ impl LinkQuery<'_> {
             let n = usize::from(page.matched);
             let end = total.checked_add(n).ok_or_else(invalid)?;
             if page.cut != cut
-                || n > QUERY_ROWS
+                || n > usize::from(self.limit)
                 || end > expected
                 || if count_only {
                     !page.links.is_empty()
@@ -211,7 +221,7 @@ impl LinkQuery<'_> {
                     Err(invalid())
                 };
             };
-            if next.0.len() != 41 || !seen.insert(next.0.clone()) {
+            if next.0.is_empty() || next.0.len() > 256 || !seen.insert(next.0.clone()) {
                 return Err(invalid());
             }
             q.cursor = Some(next);

@@ -48,13 +48,15 @@ fn check_version(obj: &Object, revision: Hash32) -> ApiResult<()> {
     Ok(())
 }
 
+type PublicFields = Vec<(RefId, i64)>;
+
 fn fields(
     tx: &mut dyn WriteTx,
     id: LibraryId,
     lib: &Library,
     k: &LinkKey,
     attrs: &Attributes,
-) -> ApiResult<Hash32> {
+) -> ApiResult<(Hash32, Option<PublicFields>)> {
     let rel = relation(tx, id, k.policy)?;
     let record = signed(tx, id, rel.event)?.statement;
     let Action::Declare(p) = &record.action else {
@@ -67,7 +69,9 @@ fn fields(
             "attributes do not match the approved disclosure",
         ));
     }
-    Ok(record.digest())
+    let public =
+        (!p.fields.is_empty()).then(|| attrs.public.iter().map(|v| (v.field, v.value)).collect());
+    Ok((record.digest(), public))
 }
 
 fn association(event: u64, hash: Hash32) -> Association {
@@ -75,6 +79,7 @@ fn association(event: u64, hash: Hash32) -> Association {
         event,
         attributes: event,
         attribute_hash: hash,
+        public: None,
         refresh: None,
         closed: false,
     }
@@ -245,9 +250,8 @@ impl Request<'_> {
     ) -> ApiResult<Option<RefId>> {
         let (id, k) = (self.id, &l.key);
         let album = live_album(tx, id, &k.collection)?;
-        if l.audience.space != album.audience
-            || fields(tx, id, lib, k, &l.attributes)? != l.policy_hash
-        {
+        let (declaration, public) = fields(tx, id, lib, k, &l.attributes)?;
+        if l.audience.space != album.audience || declaration != l.policy_hash {
             return Err(changed());
         }
         let rel = relation(tx, id, k.policy)?;
@@ -260,7 +264,7 @@ impl Request<'_> {
             self.bind(tx, lib, &l.audience)?;
             check_version(&live_object(tx, id, &k.object)?, l.revision)?;
         }
-        insert_association(tx, id, k, event, hash, rel.grants)
+        insert_association(tx, id, k, event, hash, rel.grants, public)
     }
 
     fn edit_link(
@@ -286,7 +290,8 @@ impl Request<'_> {
             if row.attribute_hash != a.previous {
                 return Err(conflict());
             }
-            fields(tx, id, lib, k, &a.attributes)?;
+            row.public = fields(tx, id, lib, k, &a.attributes)?.1;
+            put_cbor(tx, last_annotation(id, &k.collection, k.policy), &event)?;
             row.attributes = event;
             row.attribute_hash = hash;
             put(tx, alias(LINK, id, k.id), &row)?;
@@ -513,6 +518,7 @@ pub(super) fn insert_association(
     event: u64,
     hash: Hash32,
     grants: bool,
+    public: Option<PublicFields>,
 ) -> ApiResult<Option<RefId>> {
     if let Some(original) = cbor::<RefId>(tx, by_album(id, k))? {
         if cbor::<RefId>(tx, by_object(id, k))? != Some(original) {
@@ -521,7 +527,9 @@ pub(super) fn insert_association(
         return Ok(Some(original));
     }
     fresh(tx, alias(LINK, id, k.id))?;
-    put(tx, alias(LINK, id, k.id), &association(event, hash))?;
+    let mut row = association(event, hash);
+    row.public = public;
+    put(tx, alias(LINK, id, k.id), &row)?;
     if grants {
         put_cbor(
             tx,

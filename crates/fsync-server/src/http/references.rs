@@ -177,7 +177,7 @@ async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
 
 async fn query(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let q: SelectLinks = body(&st, &a)?;
-    let page = run_write(st.meta.clone(), move |tx| {
+    let page = run_read(st.meta.clone(), move |tx| {
         references::query(&st, tx, &a.principal, &q)
     })
     .await?;

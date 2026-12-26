@@ -471,8 +471,15 @@ async fn index_queries_enforce_declarations_and_both_endpoints() {
         cut: record.cut,
         predicate: None,
         count_only: false,
+        limit: QUERY_ROWS as u16,
         cursor: None,
     };
+    for limit in [0, QUERY_ROWS as u16 + 1] {
+        let invalid = SelectLinks { limit, ..q.clone() };
+        g.h.scbor(&g.session, QUERY, invalid.to_cbor())
+            .await
+            .expect(400, "invalid_request");
+    }
     let listed: LinkPage = result(g.h.scbor(&g.session, QUERY, q.to_cbor()).await);
     assert_eq!(listed.links, [add.key.id]);
     assert_eq!(listed.matched, 1);

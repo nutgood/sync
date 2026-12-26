@@ -177,8 +177,18 @@ impl Server {
         #[cfg(target_os = "linux")]
         let filesystem = filesystem::Service::open(&cfg, deps.clock.clone()).await?;
         let pools = pools::Pools::open(&cfg, deps.meta.clone()).await?;
+        let reference_cursor_key = if cfg.shared_refs {
+            Some(
+                store::run_write(deps.meta.clone(), domain::references::cursor_key)
+                    .await
+                    .map_err(StorageOpenError::Store)?,
+            )
+        } else {
+            None
+        };
         let inner = state::AppInner {
             pools,
+            reference_cursor_key,
             #[cfg(target_os = "linux")]
             filesystem,
             // Even a single-process shared store needs admission fencing.

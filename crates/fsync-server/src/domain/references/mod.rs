@@ -15,6 +15,7 @@ pub use cleanup::page as cleanup_page;
 pub(crate) use cleanup::{maintain, purge_source};
 pub use delivery::{current, deliver, deliver_batch, deliver_links, fetch, inspect};
 pub use feed::{acknowledge, attest, compact, expire_cursors, follow};
+pub(crate) use query::cursor_key;
 pub use query::query;
 
 use self::db::*;
@@ -199,6 +200,7 @@ impl Request<'_> {
             sequence: 0,
             digest: Hash32::default(),
             cut: 0,
+            access_cut: 0,
             checkpoint: None,
             published: 0,
         })
