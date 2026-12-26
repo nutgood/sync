@@ -199,7 +199,10 @@ impl Subscription {
                 }
                 FeedKind::Delta
                     if (self.catalog().is_some() || self.catch_up)
-                        && self.policy == page.policy
+                        // A control change confined to other audiences may
+                        // advance the policy. It never carries completeness
+                        // forward. A fresh signed proof is still required.
+                        && (self.policy == page.policy || page.cut > self.progress.cut)
                         && page.base == self.progress.cut =>
                 {
                     self.previous = self.audience.keys().copied().collect();

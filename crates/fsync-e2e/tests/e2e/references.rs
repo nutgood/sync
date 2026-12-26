@@ -1702,3 +1702,88 @@ fn alternating_handles_resume_local_history_without_forcing_new_generations() {
 }
 
 mod sql;
+
+#[test]
+fn unrelated_import_does_not_restart_or_expand_a_reader_snapshot() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let bob = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&bob]).await;
+        let vacation = owner.sync.space("Vacation").await.unwrap();
+        let mut lib = create(&owner).await;
+        let relation = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Family").await.unwrap();
+        let mut visible = vec![];
+        for i in 0..8 {
+            let photo = lib.create(&[i]).await.unwrap();
+            let link = lib
+                .link(relation, &album, &photo, b"Seen", vec![])
+                .await
+                .unwrap();
+            visible.push(link);
+        }
+        lib.checkpoint().await.unwrap();
+        let b = bob.sync.reference_library(lib.scope()).unwrap();
+        let mut sub = Subscription::new(lib.scope(), None, [family]);
+        let budget = 32768;
+        let mut other = None;
+        let mut private = vec![];
+        let mut received = (0, 0);
+        for i in 0..24 {
+            let p = b.follow(&mut sub, budget).await.unwrap();
+            received.0 += p.items;
+            received.1 += p.paths;
+            if p.complete {
+                break;
+            }
+            assert!(sub.catalog().is_none());
+            if other.is_none() {
+                other = Some(lib.collection(vacation.id(), b"Vacation").await.unwrap());
+            }
+            let item = lib.create(&[i + 10]).await.unwrap();
+            private.push(
+                lib.link(
+                    relation,
+                    other.as_ref().unwrap(),
+                    &item,
+                    b"Unrelated",
+                    vec![],
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert!(private.len() > 1);
+        assert_eq!(received, (8, 8));
+        assert_eq!(sub.catalog().unwrap().objects.len(), 8);
+        assert_eq!(sub.catalog().unwrap().collections.len(), 1);
+        assert!(!sub.progress().verified);
+        lib.unlink(&private[0]).await.unwrap();
+        let independent = lib.grant(&private[1].object, vacation.id()).await.unwrap();
+        lib.revoke(&independent).await.unwrap();
+        lib.delete_collection(other.as_ref().unwrap())
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        let (items, paths, _) = follow(&b, &mut sub, budget).await;
+        assert_eq!((items, paths), (0, 0));
+        assert!(sub.progress().verified);
+        // A removal in the visible audience must force a fresh view.
+        lib.unlink(&visible[0]).await.unwrap();
+        let first = b.follow(&mut sub, budget).await.unwrap();
+        assert!(!first.complete && sub.catalog().is_none());
+        follow(&b, &mut sub, budget).await;
+        assert_eq!(sub.catalog().unwrap().links.len(), 7);
+        assert!(
+            !sub.catalog()
+                .unwrap()
+                .objects
+                .contains_key(&visible[0].object.id)
+        );
+    });
+}

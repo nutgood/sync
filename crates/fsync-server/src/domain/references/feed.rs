@@ -1,6 +1,6 @@
-//! A cursor is a continuation, never an ACL. Authority changes require
-//! replacement. Content changes during a scan are collected into closing
-//! deltas, each at most CHANGE_LIMIT distinct targets.
+//! A cursor is a continuation, never an ACL. Changes to the reader's
+//! authority require replacement. Unrelated changes and content edits
+//! are reconciled in bounded pages before exposing the final projection.
 use super::*;
 use crate::store::{K, Table};
 use fsync_proto::references::Scope as Proof;
@@ -50,12 +50,50 @@ fn touch(tx: &mut dyn WriteTx, id: LibraryId, lib: &mut Library, target: Target)
     put_cbor(tx, pointer, &lib.published)
 }
 
+// Store one latest control position per affected space. A zero space is
+// a global invalidation (membership, source or policy changes). A moved
+// position remains ahead of every cursor that hasn't checked that change.
+pub(super) fn control(
+    tx: &mut (impl WriteTx + ?Sized),
+    id: LibraryId,
+    lib: &Library,
+    space: Option<SpaceId>,
+) -> DbResult<()> {
+    let space = space.unwrap_or_default();
+    let pointer = key(LAST_CONTROL, id).id(&space.0);
+    if let Some(old) = cbor::<u64>(tx, pointer.clone())? {
+        tx.delete(T, key(CONTROL_CHANGE, id).u64(old).as_slice())?;
+    }
+    let next = lib.sequence.checked_add(1).ok_or(StoreError::TooLarge)?;
+    put_cbor(tx, key(CONTROL_CHANGE, id).u64(next), &space)?;
+    put_cbor(tx, pointer, &next)
+}
+
 pub(super) fn record_change(
     tx: &mut dyn WriteTx,
     id: LibraryId,
     lib: &mut Library,
     action: &Action,
 ) -> DbResult<()> {
+    if action.controls_access() {
+        let space = match action {
+            Action::Collect(c) => Some(c.audience.space),
+            Action::Link(l) => Some(l.audience.space),
+            Action::Grant(g) => Some(g.audience.space),
+            Action::Certify(c) => Some(c.audience.space),
+            Action::DeleteCollection(c) | Action::Unlink(LinkKey { collection: c, .. }) => Some(
+                load::<Album>(tx, alias(ALBUM, id, c.id))?
+                    .ok_or_else(bad)?
+                    .audience,
+            ),
+            Action::Revoke(r) => {
+                let row = load::<Association>(tx, alias(DIRECT, id, r.id))?.ok_or_else(bad)?;
+                Some(grant(tx, id, row.event)?.audience.space)
+            }
+            _ => None,
+        };
+        control(tx, id, lib, space)?;
+    }
     let target = match action {
         Action::Update(r) => Target {
             album: false,
@@ -182,6 +220,10 @@ struct Cursor {
     cut: u64,
     published: u64,
     sequence: u64,
+    #[serde(default)]
+    digest: Hash32,
+    #[serde(default)]
+    checked: u64,
     base: u64,
     delta: Option<Delta>,
     stage: u8,
@@ -219,6 +261,9 @@ impl Cursor {
             || c.library != req.id
             || c.namespace != lib.namespace
             || c.version != VERSION
+            || c.checked < c.sequence
+            || c.checked > lib.sequence
+            || c.digest.is_zero()
             || c.expires <= req.now
             || req
                 .state
@@ -578,7 +623,7 @@ pub fn follow(
     let lib = req.library(tx)?;
     let id = req.id;
     let (account, device) = session(p)?;
-    let prior = q
+    let mut prior = q
         .cursor
         .as_ref()
         .map(|token| Cursor::load(&req, tx, token, &lib))
@@ -587,9 +632,13 @@ pub fn follow(
     let mut base = 0;
     let mut published = lib.published;
     let mut expires = req.now.saturating_add(TTL);
-    if let Some(c) = &prior {
+    if let Some(c) = &mut prior {
         if c.filter != q.filter || c.cut > lib.cut || c.published > lib.published {
             return Err(expired());
+        }
+        let unchanged = c.check_access(tx, &req, &lib)?;
+        if unchanged && c.checked != lib.sequence {
+            return c.check_page(tx);
         }
         let same = (c.cut, c.published) == (lib.cut, lib.published);
         if c.stage == COMPLETE {
@@ -609,14 +658,14 @@ pub fn follow(
                     cursor: q.cursor.clone().ok_or_else(expired)?,
                 });
             }
-            if c.sequence == lib.sequence {
+            if unchanged {
                 let (targets, through) = changes(tx, &lib, c)?;
                 published = through;
                 delta = Some(targets);
                 base = c.cut;
                 expires = c.expires;
             }
-        } else if c.sequence != lib.sequence {
+        } else if !unchanged {
             return Err(expired());
         }
     }
@@ -643,6 +692,8 @@ pub fn follow(
             cut: lib.cut,
             published,
             sequence: lib.sequence,
+            digest: lib.digest,
+            checked: lib.sequence,
             base,
             delta,
             stage: 0,
@@ -675,7 +726,10 @@ pub fn follow(
         base: c.base,
         cut: c.cut,
         published: c.published,
-        policy: lib.head(),
+        policy: Head {
+            sequence: c.sequence,
+            digest: c.digest,
+        },
         checkpoint,
         frames: Vec::new(),
         done: false,
@@ -700,4 +754,86 @@ pub fn follow(
         return Err(ApiError::new(ErrorCode::BatchTooLarge));
     }
     Ok(page)
+}
+
+impl Cursor {
+    // A non-member cannot gain or lose a path through these album-only
+    // changes. Membership itself, policy withdrawals and tombstones always
+    // set a global barrier. Check that barrier before the bounded scan.
+    fn check_access(
+        &mut self,
+        tx: &mut dyn WriteTx,
+        req: &Request<'_>,
+        lib: &Library,
+    ) -> ApiResult<bool> {
+        if self.checked == lib.sequence {
+            return Ok(true);
+        }
+        let barrier = key(LAST_CONTROL, self.library).id(&SpaceId::default().0);
+        if cbor::<u64>(tx, barrier)?.is_none_or(|cut| cut > self.checked) {
+            return Ok(false);
+        }
+        let prefix = key(CONTROL_CHANGE, self.library);
+        let start = prefix.clone().u64(self.checked);
+        let mut end = Vec::new();
+        let range = KeyRange::prefix(prefix.as_slice(), &mut end)
+            .with_start(std::ops::Bound::Excluded(start.as_slice()));
+        let rows = tx.scan(T, range, CHANGE_LIMIT, Dir::Asc)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        for (k, v) in rows {
+            let sequence =
+                u64::from_be_bytes(k.get(17..).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+            if sequence <= self.checked || sequence > lib.sequence {
+                return Err(bad().into());
+            }
+            let space = decode::<SpaceId>(&v)?;
+            if space.is_zero() {
+                return Ok(false);
+            }
+            match req.auth(tx, space, Need::Read) {
+                Ok(_) => return Ok(false),
+                Err(e) => {
+                    hidden(e)?;
+                }
+            }
+            self.checked = sequence;
+        }
+        Ok(true)
+    }
+
+    // More than one batch of distinct audiences changed. Advance only the
+    // opaque continuation. A blank page cannot complete or attest the view.
+    fn check_page(&mut self, tx: &mut dyn WriteTx) -> ApiResult<Page> {
+        if self.stage == COMPLETE {
+            self.delta = Some(Delta::default());
+            self.base = self.cut;
+            self.part = 0;
+        } else {
+            self.part = self.part.checked_add(1).ok_or_else(expired)?;
+        }
+        self.ack = false;
+        Ok(Page {
+            library: self.library,
+            kind: if self.delta.is_some() {
+                FeedKind::Delta
+            } else {
+                FeedKind::Snapshot
+            },
+            part: self.part,
+            base: self.base,
+            cut: self.cut,
+            published: self.published,
+            policy: Head {
+                sequence: self.sequence,
+                digest: self.digest,
+            },
+            checkpoint: None,
+            frames: vec![],
+            done: false,
+            catch_up: self.stage == COMPLETE,
+            cursor: self.issue(tx)?,
+        })
+    }
 }

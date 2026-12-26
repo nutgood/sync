@@ -91,6 +91,9 @@ pub(crate) fn keyring_changed(
             (Change::Closed(space), Change::closed_digest(space))
         }
     };
+    // A user who just lost access will no longer be a current member.
+    // Never skip a membership or closure event based on today's membership.
+    feed::control(tx, id, &lib, None)?;
     lib.append(tx, id, change, Some(hash))
 }
 
