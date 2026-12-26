@@ -5,7 +5,12 @@ use super::*;
 use crate::domain::manifests::unref_manifest;
 use crate::store::K;
 
-pub(super) fn schedule(tx: &mut dyn WriteTx, id: LibraryId, event: u64, prefix: K) -> DbResult<()> {
+pub(super) fn schedule(
+    tx: &mut (impl WriteTx + ?Sized),
+    id: LibraryId,
+    event: u64,
+    prefix: K,
+) -> DbResult<()> {
     let k = key(CLEANUP, id).u64(event).id(&prefix.as_slice()[..1]);
     tx.put(T, k.as_slice(), prefix.as_slice())
 }
@@ -108,7 +113,7 @@ fn drain(
         .ok_or_else(bad)?;
     let length = match kind {
         BY_ALBUM | BY_OBJECT | DIRECT_OBJECT => 41,
-        BY_POLICY | MEDIA => 33,
+        BY_POLICY | MEDIA | BY_AUDIENCE | DIRECT_AUDIENCE => 33,
         DELIVERY | GENERATION_DELIVERY => 25,
         _ => return Err(bad()),
     };
@@ -122,6 +127,20 @@ fn drain(
     let rows = tx.scan(T, KeyRange::prefix(prefix, &mut buf), limit, Dir::Asc)?;
     for (k, value) in &rows {
         match kind {
+            BY_AUDIENCE => {
+                // One album can have millions of links. Queue that prefix
+                // independently, keyed by the unique current label event.
+                let ep = decode::<Endpoint>(value)?;
+                let mut album: Album = load(tx, alias(ALBUM, id, ep.id))?.ok_or_else(bad)?;
+                let expected = key(BY_AUDIENCE, id).id(&album.audience.0).id(&ep.id.0);
+                if k != expected.as_slice() || album.generation != ep.incarnation {
+                    return Err(bad());
+                }
+                album.closed = true;
+                put(tx, alias(ALBUM, id, ep.id), &album)?;
+                schedule(tx, id, album.event, endpoint(BY_ALBUM, id, &ep))?;
+                tx.delete(T, k)?;
+            }
             BY_ALBUM | BY_OBJECT | BY_POLICY => {
                 let alias_id = decode::<RefId>(value)?;
                 let row: Association = load(tx, alias(LINK, id, alias_id))?.ok_or_else(bad)?;
@@ -136,16 +155,16 @@ fn drain(
                 }
                 unlink(tx, id, &l.key, row)?;
             }
-            DIRECT_OBJECT => {
+            DIRECT_OBJECT | DIRECT_AUDIENCE => {
                 let alias_id = decode::<RefId>(value)?;
                 let row: Association = load(tx, alias(DIRECT, id, alias_id))?.ok_or_else(bad)?;
                 let g = grant(tx, id, row.event)?;
-                if g.id != alias_id
-                    || endpoint(DIRECT_OBJECT, id, &g.object)
-                        .id(&g.audience.space.0)
-                        .as_slice()
-                        != k
-                {
+                let expected = if kind == DIRECT_AUDIENCE {
+                    key(DIRECT_AUDIENCE, id).id(&g.audience.space.0).id(&g.id.0)
+                } else {
+                    endpoint(DIRECT_OBJECT, id, &g.object).id(&g.audience.space.0)
+                };
+                if g.id != alias_id || expected.as_slice() != k {
                     return Err(bad());
                 }
                 revoke(tx, id, &g, row)?;

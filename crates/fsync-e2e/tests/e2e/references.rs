@@ -1106,6 +1106,15 @@ fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
             .unwrap();
         reader.submit(change).await.unwrap();
         lib.refresh().await.unwrap();
+        // One closure must clean multiple albums and the direct index,
+        // while preserving access to the same object through Vacation.
+        lib.grant(&photo, family).await.unwrap();
+        for _ in 0..3 {
+            let other = lib.collection(family, b"Sibling").await.unwrap();
+            lib.link(rel, &other, &photo, b"Other", vec![])
+                .await
+                .unwrap();
+        }
         let old = lib.prepare_update(&photo, b"Stale").unwrap();
         a.delete().await.unwrap();
         lib.refresh().await.unwrap();
@@ -1122,6 +1131,31 @@ fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
         check(remaining.catalog().unwrap(), b"Two", &[b"Vacation"]);
         assert!(remaining.progress().verified);
         let state = env.server.server().state();
+        {
+            use fsync_server::{
+                domain::references::cleanup_page,
+                run_read, run_write,
+                store::{Dir, KeyRange, Table},
+            };
+            for _ in 0..32 {
+                let now = state.now_ms();
+                run_write(state.meta.clone(), move |tx| cleanup_page(tx, now, 1))
+                    .await
+                    .unwrap();
+            }
+            let all = run_read(state.meta.clone(), |tx| {
+                tx.scan(Table::Reference, KeyRange::all(), 1000, Dir::Asc)
+            })
+            .await
+            .unwrap();
+            let rows = |tag| all.iter().filter(|(key, _)| key[0] == tag).count();
+            for tag in [14, 17, 18] {
+                assert_eq!(rows(tag), 0, "tag {tag}");
+            }
+            for tag in [9, 10, 11, 12, 23] {
+                assert_eq!(rows(tag), 1, "tag {tag}");
+            }
+        }
         assert!(purge_space(state, family.0).await.unwrap() > 0);
         let cold = env
             .second_device(&owner, "Cold", DeviceOpts::default(), KeyChoice::Primary)

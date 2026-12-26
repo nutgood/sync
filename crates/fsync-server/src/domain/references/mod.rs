@@ -81,7 +81,12 @@ pub(crate) fn keyring_changed(
         }
         None => {
             if lib.source != space {
-                archive::close(tx, id, space)?;
+                archive::close(
+                    tx,
+                    id,
+                    space,
+                    lib.cut.checked_add(1).ok_or(StoreError::TooLarge)?,
+                )?;
             }
             (Change::Closed(space), Change::closed_digest(space))
         }

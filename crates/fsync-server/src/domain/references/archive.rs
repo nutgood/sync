@@ -16,7 +16,11 @@ pub(super) fn close(
     tx: &mut (impl WriteTx + ?Sized),
     id: LibraryId,
     space: SpaceId,
+    event: u64,
 ) -> DbResult<()> {
+    for kind in [BY_AUDIENCE, DIRECT_AUDIENCE] {
+        cleanup::schedule(tx, id, event, key(kind, id).id(&space.0))?;
+    }
     let last: Epoch = cbor(tx, audience_key(id, space))?.ok_or_else(bad)?;
     put_cbor(tx, closed(id, space), &last)
 }
