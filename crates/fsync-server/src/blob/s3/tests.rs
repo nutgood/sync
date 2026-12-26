@@ -340,7 +340,13 @@ async fn live_foundationdb_and_s3() {
         .wait_for_cluster(std::time::Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(cfg.validate().is_err());
+    // A single API can keep blobs on a volume. Multiple APIs must share S3.
+    cfg.validate().unwrap();
+    let mut cluster = cfg.clone();
+    cluster.cluster = true;
+    cluster.foundationdb.live_addr = Some("127.0.0.1:7100".parse().unwrap());
+    let error = cluster.validate().unwrap_err();
+    assert!(error.to_string().contains("requires S3"), "{error}");
     cfg.database.url = Some("host=localhost".into());
     assert!(cfg.validate_metadata().is_err());
     cfg.database = DatabaseConfig::default();
