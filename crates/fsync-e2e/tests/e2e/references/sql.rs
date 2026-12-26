@@ -1716,3 +1716,58 @@ fn deleting_an_album_survives_rekeying_and_a_lost_rename() {
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
     })
 }
+
+#[test]
+fn withdrawing_an_uncertain_add_restores_an_independent_share() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        let pair = format!("{FAMILY} AND {MORNING}");
+        let remove = format!("DELETE FROM album_assets WHERE {pair}");
+        change(&mut db, &remove);
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        let second = env
+            .second_device(
+                &owner,
+                "Other",
+                DeviceOpts::default(),
+                fsync_client::KeyChoice::Primary,
+            )
+            .await;
+        let mut other = second.sync.reference_library(lib.scope()).unwrap();
+        other.refresh().await.unwrap();
+        let mut replica = Binding::replica(blank(), &other, policy, Tables::default()).unwrap();
+        change(
+            &mut db,
+            "INSERT INTO album_assets VALUES(x'01',x'10',2,'Mine')",
+        );
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        change(
+            &mut replica,
+            "INSERT INTO album_assets SELECT albums.id,assets.id,3,'Independent' FROM albums,assets WHERE albums.name='Family' AND assets.title='Morning'",
+        );
+        assert_eq!(replica.flush(&mut other, 1).await.unwrap().accepted, 1);
+        change(&mut db, &remove);
+        let status = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!((status.conflicts, status.pending), (0, 0));
+        consume(&mut view, &reader).await;
+        for b in [&view, &db] {
+            assert_eq!(
+                scalar(b, &format!("SELECT caption FROM album_assets WHERE {pair}")),
+                V::Text("Independent".into())
+            );
+            assert_eq!(scalar(b, ALBUM_ROWS), V::Integer(4));
+        }
+        // The restored row also needs the independent association's
+        // identity and revision for the next local operation.
+        change(&mut db, &remove);
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(3));
+    })
+}

@@ -1184,7 +1184,15 @@ impl Binding {
             return Err(Error::InvalidChange);
         };
         let receipt = lib.withdraw_link(p).await?;
-        let committed = receipt.as_ref().is_some_and(|r| r.existing.is_none());
+        if receipt.is_none() {
+            // A successful withdrawal proves only that this add did not
+            // commit. An independent publisher can still own the pair.
+            // Accepted receipts already refresh the verified journal.
+            lib.refresh().await?;
+        }
+        let live = lib.association(link.key.policy, &link.key.collection, &link.key.object);
+        let committed =
+            receipt.as_ref().is_some_and(|r| r.existing.is_none()) && live == Some(&link.key);
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.check(lib)?;
@@ -1217,7 +1225,43 @@ impl Binding {
             )?;
             self.drafts(d.sequence - 1, 1)?.pop()
         } else {
-            // A matching link that belonged to another publisher is independent.
+            // Never undo another publisher's association. Restore its
+            // signed values unless a later local add or parent deletion
+            // already determines what the user sees.
+            if removal.kind == Operation::Unlink
+                && let Some(key) = live
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __fsync_ref_queue WHERE seq>?3 AND
+                     ((kind=1 AND asset=?2 AND action=3) OR (kind=2 AND album=?1 AND action=3)
+                     OR (kind=3 AND asset=?2 AND album=?1 AND action=1)))",
+                    params![d.album_id()?, d.asset_id()?, removal.sequence],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                let attributes = lib
+                    .link_attributes(key)?
+                    .ok_or(fsync_client::Error::KeyUnavailable)?;
+                let (position, caption) = payload::read_link(&attributes)?;
+                let [_, _, links] = self.tables.names();
+                db.execute("UPDATE __fsync_ref_state SET applying=1", [])?;
+                db.execute(
+                    &format!(
+                        "INSERT INTO main.{links}(album_id,asset_id,position,caption)
+                    VALUES(?1,?2,?3,?4)"
+                    ),
+                    params![d.album_id()?, d.asset_id()?, position, caption],
+                )?;
+                projection::bind_link(
+                    db,
+                    d.album_id()?,
+                    d.asset_id()?,
+                    key.id,
+                    lib.link_revision(key)?,
+                    None,
+                    None,
+                )?;
+                db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
+            }
             db.execute("DELETE FROM __fsync_ref_queue WHERE seq=?1", [d.sequence])?;
             None
         };

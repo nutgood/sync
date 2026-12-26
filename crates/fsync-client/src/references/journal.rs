@@ -389,6 +389,32 @@ impl Graph {
 }
 
 impl Library {
+    /// Find a live association between these exact lifetimes in the
+    /// owner's verified journal. A later add can have a different identity
+    /// even when the object's application keys have not changed.
+    pub fn association(
+        &self,
+        policy: RefId,
+        collection: &Endpoint,
+        object: &Endpoint,
+    ) -> Option<&LinkKey> {
+        self.graph
+            .by_object
+            .get(&object.id)?
+            .iter()
+            .find_map(|&(kind, id)| {
+                if kind != Recipient::Link as u8 {
+                    return None;
+                }
+                let key = &self.graph.links.get(&id)?.1.key;
+                (key.policy == policy
+                    && key.collection == *collection
+                    && key.object == *object
+                    && self.link_revision(key).is_ok())
+                .then_some(key)
+            })
+    }
+
     async fn verify_epoch(&mut self, e: &Epoch, local: bool) -> Result<(), Error> {
         if self.graph.closed.contains(&e.space) {
             return Err(invalid());
