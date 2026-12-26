@@ -27,9 +27,41 @@ pub enum Operation {
     Unlink,
 }
 
+/// Reason a draft could not safely advance. Local values remain in [Draft].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Conflict {
+    /// A different revision, incarnation or association is current.
+    Changed = 1,
+    /// The current collection role does not permit this edit.
+    Permission = 2,
+    /// The affected audience or policy needs attention.
+    Policy = 3,
+    /// The new album has no approved audience. Use [Binding::bind_audience].
+    Audience = 4,
+    /// Another device linked the same pair with different attributes.
+    Duplicate = 5,
+}
+
+impl Conflict {
+    fn server(e: &fsync_client::Error) -> Option<Self> {
+        match e.code() {
+            Some(ErrorCode::PolicyChanged) => Some(Self::Policy),
+            Some(ErrorCode::Gone | ErrorCode::RevisionConflict) => Some(Self::Changed),
+            Some(ErrorCode::NotMember | ErrorCode::NotWriter | ErrorCode::NotAdmin) => {
+                Some(Self::Permission)
+            }
+            _ if matches!(e, fsync_client::Error::NotFound) => Some(Self::Changed),
+            _ => None,
+        }
+    }
+}
+
 /// Unpublished local values. A rejected caption stays recoverable when
 /// its author loses the last path to the source.
+#[derive(Clone, Eq, PartialEq)]
 pub struct Draft {
+    /// Why publication paused for this edit. Unrelated drafts can continue.
+    pub conflict: Option<Conflict>,
     /// Local order, independent of server position.
     pub sequence: u64,
     /// Intended command.
@@ -61,6 +93,8 @@ pub struct Draft {
 pub struct Published {
     /// Local commands accepted, including retries.
     pub accepted: usize,
+    /// Drafts currently awaiting resolution, including earlier passes.
+    pub conflicts: usize,
     /// Accepted edits blocked only on key delivery, including older jobs.
     pub deliveries: usize,
     /// Unpublished drafts remaining.
@@ -68,7 +102,7 @@ pub struct Published {
 }
 
 const SELECT:&str="SELECT seq,kind,action,album,asset,label,revision,position,caption,audience,
-    target,expected,operation,record,sent FROM __fsync_ref_queue WHERE seq>?1 ORDER BY seq LIMIT ?2";
+    target,expected,operation,record,sent,conflict FROM __fsync_ref_queue WHERE seq>?1 ORDER BY seq LIMIT ?2";
 
 fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
     use Operation::*;
@@ -99,6 +133,15 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
         operation: r.get::<_, Option<_>>(12)?.map(RefId),
         record: r.get::<_, Option<_>>(13)?.map(Hash32),
         sent: r.get(14)?,
+        conflict: match r.get::<_, u8>(15)? {
+            0 => None,
+            1 => Some(Conflict::Changed),
+            2 => Some(Conflict::Permission),
+            3 => Some(Conflict::Policy),
+            4 => Some(Conflict::Audience),
+            5 => Some(Conflict::Duplicate),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
     })
 }
 
@@ -143,7 +186,7 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
         };
         // The parent tombstone already invalidates published relationships.
         // Suppress both unsent additions and edits to those relationships.
-        db.prepare_cached(&format!("DELETE FROM __fsync_ref_queue WHERE kind=3 AND {field}=?1 AND seq<?2 AND operation IS NULL"))?
+        db.prepare_cached(&format!("DELETE FROM __fsync_ref_queue WHERE kind=3 AND {field}=?1 AND seq<?2 AND operation IS NULL AND conflict=0"))?
             .execute(params![id,d.sequence])?;
     }
     let Some((seq, action)) = db
@@ -151,7 +194,7 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
             "SELECT seq,action FROM (SELECT * FROM __fsync_ref_queue
           WHERE kind=?1 AND album IS ?2 AND asset IS ?3 AND seq<?4
           ORDER BY seq DESC LIMIT 1)
-          WHERE operation IS NULL AND (action=1 OR (action=2 AND target IS ?5 AND expected IS ?6))",
+          WHERE operation IS NULL AND (conflict=0 OR conflict=4) AND (action=1 OR (action=2 AND target IS ?5 AND expected IS ?6))",
         )?
         .query_row(
             params![
@@ -261,7 +304,7 @@ impl Binding {
                     return Err(Error::Stale);
                 }
                 if d.kind == Edit {
-                    lib.prepare_update(&ep, &data)?
+                    lib.prepare_current_update(&ep, &data).await?
                 } else {
                     lib.prepare_trash(&ep)?
                 }
@@ -515,51 +558,243 @@ impl Binding {
         self.cleanup(lib).await
     }
 
-    /// Publish up to the requested number of pending commands in order.
-    /// Lost replies retry the same signed operation. A conflict preserves
-    /// that draft and all subsequent work for explicit resolution.
+    fn waiting_for_prior(&self, d: &Draft) -> Result<bool> {
+        // A parent depends on earlier changes to its incident links. A link
+        // depends on both parents and on earlier changes to this exact pair.
+        // Separate captions on the same photo remain independent.
+        Ok(self
+            .engine
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM __fsync_ref_queue WHERE seq<?1 AND (
+                (kind=3 AND (?2 IS NULL OR album=?2) AND (?3 IS NULL OR asset=?3))
+                OR (kind=1 AND asset=?3) OR (kind=2 AND album=?2)))",
+            )?
+            .query_row(params![d.sequence, d.album, d.asset], |r| r.get(0))?)
+    }
+
+    // A staged row is replaced only when its precondition was explicitly
+    // rejected. Unknown results and delivery errors never reach this method.
+    fn pause(&self, d: &Draft, id: Option<RefId>, reason: Option<Conflict>) -> Result<()> {
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.live()?;
+        let changed = db.execute(
+            "UPDATE __fsync_ref_queue SET operation=NULL,record=NULL,sent=0,conflict=?1
+                WHERE seq=?2 AND operation IS ?3 AND conflict=0",
+            params![
+                reason.map_or(0, |r| r as u8),
+                d.sequence,
+                id.as_ref().map(|x| x.as_ref())
+            ],
+        )?;
+        if changed != 1 {
+            return Err(Error::Stale);
+        }
+        if let Some(id) = id {
+            db.execute(
+                "INSERT INTO __fsync_ref_committed VALUES(?1)",
+                [id.as_ref()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retry a rejected edit against the same target. A changed target still
+    /// requires explicit reconciliation. This never forces a stale overwrite.
+    pub fn retry(&mut self, draft: &Draft) -> Result<()> {
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.live()?;
+        if draft.operation.is_some()
+            || !matches!(
+                draft.conflict,
+                Some(Conflict::Permission | Conflict::Policy)
+            )
+            || self.drafts(draft.sequence.saturating_sub(1), 1)?.first() != Some(draft)
+        {
+            return Err(Error::Stale);
+        }
+        db.execute(
+            "UPDATE __fsync_ref_queue SET conflict=0 WHERE seq=?1",
+            [draft.sequence],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Explicitly discard the exact unpublished values the caller reviewed.
+    /// Never discard a dispatched operation with an unknown outcome. Readers
+    /// may discard individual drafts. A publisher must include every remaining
+    /// draft, because rebuilding from the verified journal also rolls back
+    /// unsent parent inserts and their dependent joins. This can remove local
+    /// columns attached to a discarded insert. Save private data first.
+    pub async fn discard_drafts(&mut self, lib: &mut Library, observed: &[Draft]) -> Result<()> {
+        self.check(lib)?;
+        if observed.is_empty() {
+            return Ok(());
+        }
+        if self.publisher {
+            lib.refresh().await?;
+        }
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        if self.publisher && self.status()?.pending != observed.len() {
+            return Err(Error::Stale);
+        }
+        let [assets, albums, links] = self.tables.names();
+        for draft in observed {
+            if draft.operation.is_some()
+                || draft.sent
+                || self.drafts(draft.sequence.saturating_sub(1), 1)?.first() != Some(draft)
+            {
+                return Err(Error::Stale);
+            }
+            db.execute(
+                "DELETE FROM __fsync_ref_queue WHERE seq=?1",
+                [draft.sequence],
+            )?;
+        }
+        if self.publisher {
+            db.execute("UPDATE __fsync_ref_state SET applying=1", [])?;
+            for draft in observed {
+                match draft.kind {
+                    Operation::Create => db.execute(
+                        &format!("DELETE FROM main.{assets} WHERE id=?1"),
+                        [draft.asset_id()?],
+                    )?,
+                    Operation::Collect => db.execute(
+                        &format!("DELETE FROM main.{albums} WHERE id=?1"),
+                        [draft.album_id()?],
+                    )?,
+                    Operation::Link => db.execute(
+                        &format!("DELETE FROM main.{links} WHERE album_id=?1 AND asset_id=?2"),
+                        params![draft.album_id()?, draft.asset_id()?],
+                    )?,
+                    _ => 0,
+                };
+            }
+            self.project(lib, lib.rows(self.policy)?)?;
+            tx.execute(
+                "UPDATE __fsync_ref_state SET ready=1,verified=0,position=?1",
+                [lib.position()],
+            )?;
+        } else if let Some(catalog) = self.subscription.as_ref().and_then(Subscription::catalog) {
+            self.project(lib, catalog.rows(self.policy).map(Ok))?;
+        } else {
+            // Without a trusted base, withhold old local values until replay
+            // is replaced by a fresh, complete view.
+            tx.execute(
+                "UPDATE __fsync_ref_state SET ready=0,verified=0,reset=1,ack=1",
+                [],
+            )?;
+            self.subscription = None;
+            self.validated = false;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Publish up to the requested number of independent drafts in order.
+    /// A rejected item remains available through [Self::drafts]. The publisher
+    /// retries a changed policy once only after refreshing and checking the
+    /// original target. Lost replies retry the same signed operation.
     pub async fn flush(&mut self, lib: &mut Library, limit: usize) -> Result<Published> {
         self.cleanup(lib).await?;
         self.retry_deliveries(lib, limit).await?;
         let mut accepted = 0;
-        while accepted < limit {
-            let Some(d) = self.drafts(0, 1)?.pop() else {
+        let mut attempted = 0;
+        let mut cursor = 0;
+        let mut skipped = false;
+        let mut refresh = true;
+        while attempted < limit {
+            let Some(mut d) = self.drafts(cursor, 1)?.pop() else {
                 break;
             };
-            if d.operation.is_none() || !d.sent {
-                if self.publisher {
-                    if accepted == 0 {
-                        lib.refresh().await?;
+            cursor = d.sequence;
+            if d.conflict.is_some() || (skipped && self.waiting_for_prior(&d)?) {
+                skipped = true;
+                continue;
+            }
+            attempted += 1;
+            let mut retried = false;
+            loop {
+                if d.kind == Operation::Collect && d.audience.is_none() && !d.sent {
+                    self.pause(&d, d.operation, Some(Conflict::Audience))?;
+                    skipped = true;
+                    break;
+                }
+                if !d.sent {
+                    if self.publisher {
+                        if refresh {
+                            lib.refresh().await?;
+                            refresh = false;
+                        }
+                    } else if !self.follow(lib, 1_048_576).await?.complete {
+                        return Err(Error::Policy(
+                            "Finish refreshing the shared view before sending an edit",
+                        ));
                     }
-                } else if !self.follow(lib, 1_048_576).await?.complete {
-                    return Err(Error::Policy(
-                        "Finish refreshing the shared view before sending an edit",
-                    ));
                 }
-            }
-            let p = self.staged(lib, &d).await?;
-            self.check(lib)?;
-            let changed = self.engine.conn.execute(
-                "UPDATE __fsync_ref_queue SET sent=1 WHERE seq=?1 AND operation=?2 AND record=?3",
-                params![d.sequence, p.id().as_ref(), p.record().as_ref()],
-            )?;
-            if changed != 1 {
-                return Err(Error::Stale);
-            }
-            match lib.publish_retained(&p).await? {
-                Publication::Rejected(err) => return Err(err.into()),
-                Publication::Committed { receipt, delivery } => {
-                    self.accept(lib, &d, &p, &receipt, delivery.is_ok())?;
-                    delivery_result(delivery)?;
+                let p = match self.staged(lib, &d).await {
+                    Ok(p) => p,
+                    Err(e) if !d.sent => {
+                        let conflict = match &e {
+                            Error::Stale => Some(Conflict::Changed),
+                            Error::Sync(error) => Conflict::server(error),
+                            _ => None,
+                        };
+                        if let Some(reason) = conflict {
+                            self.pause(&d, d.operation, Some(reason))?;
+                            skipped = true;
+                            break;
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.check(lib)?;
+                let changed = self.engine.conn.execute(
+                    "UPDATE __fsync_ref_queue SET sent=1 WHERE seq=?1 AND operation=?2 AND record=?3 AND conflict=0",
+                    params![d.sequence, p.id().as_ref(), p.record().as_ref()],
+                )?;
+                if changed != 1 {
+                    return Err(Error::Stale);
                 }
+                match lib.publish_retained(&p).await? {
+                    Publication::Rejected(e) => {
+                        let Some(reason) = Conflict::server(&e) else {
+                            return Err(e.into());
+                        };
+                        let retry = reason == Conflict::Policy && !retried;
+                        self.pause(&d, Some(p.id()), (!retry).then_some(reason))?;
+                        if retry {
+                            retried = true;
+                            refresh = true;
+                            d.operation = None;
+                            d.record = None;
+                            d.sent = false;
+                            continue;
+                        }
+                        skipped = true;
+                    }
+                    Publication::Committed { receipt, delivery } => {
+                        self.accept(lib, &d, &p, &receipt, delivery.is_ok())?;
+                        delivery_result(delivery)?;
+                        accepted += 1;
+                    }
+                }
+                break;
             }
             self.cleanup(lib).await?;
-            accepted += 1;
         }
         let status = self.status()?;
         Ok(Published {
             accepted,
             deliveries: status.deliveries,
+            conflicts: status.conflicts,
             pending: status.pending,
         })
     }

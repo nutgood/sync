@@ -28,8 +28,9 @@ CREATE TABLE __fsync_ref_queue(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER NOT NULL, action INTEGER NOT NULL,
     album BLOB, asset BLOB, label TEXT, revision BLOB, position INTEGER,
     caption TEXT, audience BLOB, target BLOB, expected BLOB, operation BLOB, record BLOB,
-    sent INTEGER NOT NULL DEFAULT 0
+    sent INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX __fsync_ref_conflicts ON __fsync_ref_queue(conflict,seq) WHERE conflict<>0;
 CREATE INDEX __fsync_ref_pair ON __fsync_ref_queue(kind,album,asset,seq);
 CREATE INDEX __fsync_ref_asset ON __fsync_ref_queue(asset,seq) WHERE kind=3;
 CREATE INDEX __fsync_ref_drafts ON __fsync_ref_queue(target,expected);

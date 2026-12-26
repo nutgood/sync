@@ -49,7 +49,7 @@ mod reader;
 
 pub use plan::{Audiences, Inventory, Plan, SCHEMA, Tables};
 pub use projection::{Preparing, PreparingKind};
-pub use publish::{Draft, Operation, Published};
+pub use publish::{Conflict, Draft, Operation, Published};
 pub use rusqlite::Connection;
 
 use crate::{Error, Query, Result, Transaction, sql::Engine};
@@ -78,6 +78,8 @@ fn checked_id(id: &[u8]) -> Result<()> {
 pub struct Status {
     /// Local commands awaiting a durable receipt. Includes rejected edits.
     pub pending: usize,
+    /// Rejected drafts and rows needing an explicit audience.
+    pub conflicts: usize,
     /// Accepted edits whose key delivery is still outstanding.
     pub deliveries: usize,
     /// Rows withheld while waiting for the publisher to deliver access.
@@ -260,12 +262,12 @@ impl Binding {
     /// How far the projection has advanced and how much work remains.
     pub fn status(&self) -> Result<Status> {
         self.engine.conn.query_row(
-            "SELECT (SELECT count(*) FROM __fsync_ref_queue),position,ready,verified,(SELECT count(*) FROM __fsync_ref_preparing), (SELECT count(*) FROM __fsync_ref_delivery) FROM __fsync_ref_state WHERE session=?1",
+            "SELECT (SELECT count(*) FROM __fsync_ref_queue),position,ready,verified,(SELECT count(*) FROM __fsync_ref_preparing), (SELECT count(*) FROM __fsync_ref_delivery), (SELECT count(*) FROM __fsync_ref_queue WHERE conflict<>0) FROM __fsync_ref_state WHERE session=?1",
             [self.session.as_ref()],|r|{
                 let ready=self.validated && r.get(2)?;
                 let pending=r.get(0)?;
                 let preparing=if ready {r.get(4)?}else{0};
-                Ok(Status{pending,preparing,deliveries:r.get(5)?,cut:r.get(1)?,ready,verified:ready&&pending==0&&preparing==0&&r.get(3)?})
+                Ok(Status{pending,preparing,deliveries:r.get(5)?,conflicts:r.get(6)?,cut:r.get(1)?,ready,verified:ready&&pending==0&&preparing==0&&r.get(3)?})
             }).optional()?.ok_or(Error::Stale)
     }
 
@@ -309,7 +311,7 @@ impl Binding {
         let tx = self.engine.conn.unchecked_transaction()?;
         self.ready()?;
         let n = tx.execute(
-            "UPDATE __fsync_ref_queue SET audience=?1 WHERE kind=2 AND action=1 AND album=?2
+            "UPDATE __fsync_ref_queue SET audience=?1,conflict=0 WHERE kind=2 AND action=1 AND album=?2
             AND operation IS NULL AND audience IS NULL",
             params![space.as_ref(), album],
         )?;

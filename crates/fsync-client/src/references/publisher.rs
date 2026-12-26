@@ -1014,9 +1014,47 @@ impl Library {
         )
     }
 
+    /// Prepare an online edit. A membership change can require fresh
+    /// audience certificates even when the object itself has not changed.
+    /// Never advance the edit's base while obtaining those certificates.
+    pub async fn prepare_current_update(
+        &mut self,
+        object: &Endpoint,
+        metadata: &[u8],
+    ) -> Result<Pending, Error> {
+        let previous = self.revision(object)?;
+        match self.prepare_update(object, metadata) {
+            Err(Error::KeyUnavailable) if !self.readable() => (),
+            result => return result,
+        }
+        let mut required = BTreeMap::new();
+        for (_, e) in self.graph.grants(object)? {
+            if !self
+                .graph
+                .certificates
+                .get(&e.space)
+                .is_some_and(|(_, c)| c.audience == e)
+            {
+                required.insert(e.space, e);
+            }
+        }
+        if required.is_empty() {
+            return Err(Error::KeyUnavailable);
+        }
+        for (space, epoch) in required {
+            if self.certify(space).await? != epoch {
+                return Err(changed());
+            }
+        }
+        if self.revision(object)? != previous {
+            return Err(service(ErrorCode::RevisionConflict));
+        }
+        self.prepare_update(object, metadata)
+    }
+
     /// A metadata-only edit keeps the existing manifest and media key.
     pub async fn update(&mut self, object: &Endpoint, metadata: &[u8]) -> Result<Receipt, Error> {
-        let p = self.prepare_update(object, metadata)?;
+        let p = self.prepare_current_update(object, metadata).await?;
         self.submit(p).await
     }
 

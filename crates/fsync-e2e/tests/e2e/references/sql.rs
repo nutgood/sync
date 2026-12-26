@@ -515,3 +515,117 @@ fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
         assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(3));
     })
 }
+
+#[test]
+fn rejected_draft_is_rechecked_and_an_unrelated_album_can_advance() {
+    use fsync_sqlite::references::Conflict;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Writer; 2]).await;
+        db.transaction(|t| t.execute("UPDATE assets SET title='First edit' WHERE id=x'10'", []))
+            .unwrap();
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        let attempt = db.drafts(0, 1).unwrap().pop().unwrap();
+        let family = owner.sync.space("Family").await.unwrap();
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.refresh().await.unwrap();
+        let base = lib.position();
+        let report = db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!(
+            (report.accepted, report.pending, report.conflicts),
+            (1, 0, 0)
+        );
+        // One replacement certificate and exactly one accepted edit.
+        assert_eq!(lib.position(), base + 2);
+        assert!(
+            lib.staged(attempt.operation.unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        lib.provision(family.id(), 32).await.unwrap();
+        consume(&mut view, &reader).await;
+        let edit = |v: &mut Binding, name: &str, value: &str| {
+            v.transaction(|t|t.execute(
+                "UPDATE album_assets SET caption=?2 WHERE album_id IN (SELECT id FROM albums WHERE name=?1)
+                AND asset_id IN (SELECT id FROM assets WHERE title='First edit')",[name,value])).unwrap();
+        };
+        edit(&mut view, "Family", "Save my work");
+        interrupt_before(&guest, "/v1/references/commit");
+        assert!(view.flush(&mut reader, 1).await.is_err());
+        edit(&mut view, "Vacation", "Vacation draft");
+        family
+            .set_role(guest.account(), Role::Reader)
+            .await
+            .unwrap();
+        owner.flush().await;
+        guest.flush().await;
+        lib.refresh().await.unwrap();
+        lib.provision(family.id(), 32).await.unwrap();
+        let result = view.flush(&mut reader, 5).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.conflicts),
+            (1, 1, 1)
+        );
+        let conflict = view.drafts(0, 1).unwrap().pop().unwrap();
+        assert_eq!(conflict.caption.as_deref(), Some("Save my work"));
+        assert_eq!(conflict.conflict, Some(Conflict::Permission));
+        assert!(conflict.operation.is_none());
+        db.refresh(&mut lib).await.unwrap();
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT count(*) FROM album_assets WHERE caption='Vacation draft'"
+            ),
+            V::Integer(1)
+        );
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT count(*) FROM album_assets WHERE caption='Save my work'"
+            ),
+            V::Integer(0)
+        );
+        family
+            .set_role(guest.account(), Role::Writer)
+            .await
+            .unwrap();
+        owner.flush().await;
+        guest.flush().await;
+        lib.refresh().await.unwrap();
+        lib.provision(family.id(), 32).await.unwrap();
+        consume(&mut view, &reader).await;
+        view.retry(&conflict).unwrap();
+        assert!(view.retry(&conflict).is_err());
+        // Membership rotation has replaced the signed caption. The old
+        // revision cannot overwrite it without inspecting the current value.
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().conflicts, 1);
+        let changed = view.drafts(0, 1).unwrap().pop().unwrap();
+        assert_eq!(changed.conflict, Some(Conflict::Changed));
+        assert!(view.discard_drafts(&mut reader, &[conflict]).await.is_err());
+        view.discard_drafts(&mut reader, &[changed]).await.unwrap();
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT count(*) FROM album_assets WHERE caption='Save my work'"
+            ),
+            V::Integer(0)
+        );
+        edit(&mut view, "Family", "Save my work");
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().pending, 0);
+        db.refresh(&mut lib).await.unwrap();
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT count(*) FROM album_assets WHERE caption='Save my work'"
+            ),
+            V::Integer(1)
+        );
+    })
+}
