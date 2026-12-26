@@ -98,7 +98,7 @@ pub(crate) fn keyring_changed(
     };
     // A user who just lost access will no longer be a current member.
     // Never skip a membership or closure event based on today's membership.
-    feed::control(tx, id, &lib, None)?;
+    feed::control(tx, id, &mut lib, None)?;
     lib.append(tx, id, change, Some(hash))
 }
 
@@ -200,7 +200,7 @@ impl Request<'_> {
             sequence: 0,
             digest: Hash32::default(),
             cut: 0,
-            access_cut: 0,
+            query_floor: 0,
             checkpoint: None,
             published: 0,
         })

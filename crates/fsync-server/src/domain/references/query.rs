@@ -124,18 +124,27 @@ pub fn query(
     {
         return Err(ApiError::not_found());
     }
-    // No access change or edit to the queried relation may intervene.
-    // Independent title edits, checkpoints and other albums' captions do
-    // not change membership, order or predicate results.
-    if q.cut == 0
-        || q.cut > lib.cut
-        || (lib.cut != q.cut
-            && (lib.access_cut == 0
-                || lib.access_cut > q.cut
-                || cbor::<u64>(tx, last_annotation(id, &q.collection, q.policy))?
-                    .is_some_and(|at| at > q.cut)))
-    {
+    // Membership and lifetime changes have a global floor. A link
+    // change in another audience does not affect this selection. A
+    // changed field matters only to a filtered list or count.
+    if q.cut == 0 || q.cut > lib.cut {
         return Err(changed());
+    }
+    if q.cut < lib.cut {
+        if lib.query_floor == 0 || q.cut < lib.query_floor {
+            return Err(changed());
+        }
+        let bounds = [
+            Some(audience_cut(id, album.audience)),
+            q.predicate
+                .as_ref()
+                .map(|_| last_annotation(id, &q.collection, q.policy)),
+        ];
+        for bound in bounds.into_iter().flatten() {
+            if cbor::<u64>(tx, bound)?.is_some_and(|at| at > q.cut) {
+                return Err(changed());
+            }
+        }
     }
     let Action::Declare(policy) = signed(tx, id, rel.event)?.statement.action else {
         return Err(bad().into());
@@ -238,6 +247,7 @@ fn scan_matches(
                 (T, alias(LINK, id, k.id).into_vec()),
             ]
         }))?;
+        let mut live = Vec::with_capacity(wave.len());
         for k in wave {
             let Some(object) = load::<Object>(tx, alias(OBJECT, id, k.object.id))? else {
                 continue;
@@ -249,6 +259,26 @@ fn scan_matches(
             if row.closed || cbor::<RefId>(tx, by_object(id, k))? != Some(k.id) {
                 return Err(bad().into());
             }
+            live.push((k, row));
+        }
+        if q.predicate.is_some() {
+            // Old associations have no field projection. Fetch those
+            // records together, in batches small enough for PostgreSQL
+            // to cache signed records containing 8 KiB attributes.
+            let events = live
+                .iter()
+                .filter(|(_, row)| row.public.is_none())
+                .map(|(_, row)| row.attributes)
+                .collect::<Vec<_>>();
+            for batch in events.chunks(32) {
+                tx.prefetch(
+                    &mut batch
+                        .iter()
+                        .map(|&event| (T, event_key(id, event).into_vec())),
+                )?;
+            }
+        }
+        for (k, row) in live {
             if let Some(filter) = &q.predicate {
                 let values = match row.public {
                     Some(values) => values

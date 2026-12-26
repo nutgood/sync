@@ -290,8 +290,11 @@ impl Request<'_> {
             if row.attribute_hash != a.previous {
                 return Err(conflict());
             }
-            row.public = fields(tx, id, lib, k, &a.attributes)?.1;
-            put_cbor(tx, last_annotation(id, &k.collection, k.policy), &event)?;
+            let public = fields(tx, id, lib, k, &a.attributes)?.1;
+            if row.public != public {
+                row.public = public;
+                put_cbor(tx, last_annotation(id, &k.collection, k.policy), &event)?;
+            }
             row.attributes = event;
             row.attribute_hash = hash;
             put(tx, alias(LINK, id, k.id), &row)?;

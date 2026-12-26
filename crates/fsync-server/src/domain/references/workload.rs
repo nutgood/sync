@@ -47,7 +47,7 @@ fn initial() -> Library {
         sequence: 0,
         digest: Hash32::default(),
         cut: 0,
-        access_cut: 0,
+        query_floor: 0,
         checkpoint: None,
         published: 0,
     }

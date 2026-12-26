@@ -45,6 +45,23 @@ fn between(low: i64, high: i64) -> Predicate {
     }
 }
 
+async fn between_pages<T>(
+    reader: &fsync_e2e::TestDevice,
+    query: impl Future<Output = T>,
+    edit: impl Future<Output = ()>,
+) -> T {
+    let mut first = reader.net.hold(Matcher::any(QUERY));
+    let (out, ()) = futures::join!(query, async {
+        first.arrived().await;
+        let mut second = reader.net.hold(Matcher::any(QUERY));
+        first.release();
+        second.arrived().await;
+        edit.await;
+        second.release();
+    });
+    out
+}
+
 #[test]
 fn queries_require_live_access_and_signed_coverage() {
     run_local(async {
@@ -53,6 +70,7 @@ fn queries_require_live_access_and_signed_coverage() {
         let alice = device(&env, "alice").await;
         env.advance(Duration::from_secs(31 * 86_400));
         let family = space(&owner, "Family", &[&alice]).await;
+        let colleagues = space(&owner, "Colleagues", &[]).await;
         let mut lib = create(&owner).await;
         let policy = lib
             .declare(Sharing::CurrentAndFutureMembers, fields())
@@ -74,6 +92,7 @@ fn queries_require_live_access_and_signed_coverage() {
             .link(policy, &winter, &one, b"Snow", position(-1))
             .await
             .unwrap();
+        let office = lib.collection(colleagues, b"Office").await.unwrap();
         let a = alice.sync.reference_library(lib.scope()).unwrap();
         let mut sub = a.subscribe(None, [family]).await.unwrap();
         follow(&a, &mut sub, 262144).await;
@@ -98,13 +117,23 @@ fn queries_require_live_access_and_signed_coverage() {
         );
         assert!(manual.links_in(&lib, &album, policy).count().await.is_err());
         assert!(manual.acknowledge(&lib).await.is_err());
-        // An unrelated title edit doesn't invalidate the covered selection.
-        lib.update(&one, b"New title").await.unwrap();
-        lib.annotate(&elsewhere, b"New snow", position(8))
-            .await
-            .unwrap();
-        lib.checkpoint().await.unwrap();
-        assert_eq!(sub.links_in(&a, &album, policy).count().await.unwrap(), 2);
+        // A different audience, title, another album's caption and a
+        // checkpoint can all advance between page one and page two.
+        let q = sub.links_in(&a, &album, policy).page_size(1);
+        let count = between_pages(&alice, q.count(), async {
+            let unrelated = lib.create(b"Whiteboard").await.unwrap();
+            lib.link(policy, &office, &unrelated, b"Work", vec![])
+                .await
+                .unwrap();
+            lib.update(&one, b"New title").await.unwrap();
+            lib.annotate(&elsewhere, b"New snow", position(8))
+                .await
+                .unwrap();
+            lib.checkpoint().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
         // Even an identical scope cannot transfer a subscription between devices.
         assert!(sub.links_in(&lib, &album, policy).count().await.is_err());
         let rule = alice.net.on_http(Matcher::any(QUERY), |_, _| {
@@ -130,14 +159,35 @@ fn queries_require_live_access_and_signed_coverage() {
             ));
         }
         alice.net.remove(rule);
-        lib.annotate(&other, b"Sun too", position(0)).await.unwrap();
+        // An encrypted caption alone does not affect a public filter.
+        lib.annotate(&other, b"Storm", vec![]).await.unwrap();
         assert_eq!(
             sub.links_in(&a, &album, policy)
+                .matching(between(-1, 0))
+                .page_size(1)
                 .count()
                 .await
-                .unwrap_err()
-                .code(),
-            Some(&ErrorCode::PolicyChanged)
+                .unwrap(),
+            1
+        );
+        let filtered = sub
+            .links_in(&a, &album, policy)
+            .page_size(1)
+            .matching(between(-1, 0));
+        let err = between_pages(&alice, filtered.count(), async {
+            lib.annotate(&other, b"Sun too", position(0)).await.unwrap();
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Some(&ErrorCode::PolicyChanged));
+        // A new sort position changes a filtered result only.
+        assert_eq!(
+            sub.links_in(&a, &album, policy)
+                .page_size(1)
+                .count()
+                .await
+                .unwrap(),
+            2
         );
         lib.checkpoint().await.unwrap();
         follow(&a, &mut sub, 262144).await;

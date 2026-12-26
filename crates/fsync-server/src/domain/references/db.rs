@@ -23,7 +23,7 @@ pub(super) struct Library {
     // Zero means this library predates query barriers. Require an exact
     // cut until a new control change establishes a safe lower bound.
     #[serde(default)]
-    pub access_cut: u64,
+    pub query_floor: u64,
     pub checkpoint: Option<u64>,
     pub published: u64,
 }
@@ -44,7 +44,6 @@ impl Library {
     ) -> DbResult<()> {
         self.cut = self.cut.checked_add(1).ok_or(StoreError::TooLarge)?;
         if let Some(record) = control {
-            self.access_cut = self.cut;
             let next = self.head().advance(record).ok_or(StoreError::TooLarge)?;
             self.sequence = next.sequence;
             self.digest = next.digest;
@@ -143,8 +142,9 @@ pub(super) const LAST_PUBLICATION: u8 = 31;
 pub(super) const CONTROL_CHANGE: u8 = 32;
 pub(super) const LAST_CONTROL: u8 = 33;
 pub(super) const LAST_ANNOTATION: u8 = 34;
+pub(super) const AUDIENCE_CUT: u8 = 35;
 // Keep the last discriminator in the bounded source purge.
-pub(super) const LAST: u8 = LAST_ANNOTATION;
+pub(super) const LAST: u8 = AUDIENCE_CUT;
 
 pub(super) fn set_deadline(
     tx: &mut (impl WriteTx + ?Sized),
@@ -287,6 +287,9 @@ pub(super) fn by_object(id: LibraryId, k: &LinkKey) -> K {
         .id(&k.policy.0)
         .id(&k.collection.id.0)
         .u64(k.collection.incarnation)
+}
+pub(super) fn audience_cut(id: LibraryId, space: SpaceId) -> K {
+    key(AUDIENCE_CUT, id).id(&space.0)
 }
 pub(super) fn last_annotation(id: LibraryId, c: &Endpoint, policy: RefId) -> K {
     endpoint(LAST_ANNOTATION, id, c).id(&policy.0)

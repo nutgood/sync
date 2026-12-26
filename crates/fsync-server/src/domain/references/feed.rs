@@ -108,9 +108,17 @@ fn touch(
 pub(super) fn control(
     tx: &mut (impl WriteTx + ?Sized),
     id: LibraryId,
-    lib: &Library,
+    lib: &mut Library,
     space: Option<SpaceId>,
 ) -> DbResult<()> {
+    // Queries use journal cuts. The feed's policy sequence below omits
+    // content edits and cannot be compared directly to a journal cut.
+    let cut = lib.cut.checked_add(1).ok_or(StoreError::TooLarge)?;
+    if lib.query_floor == 0 || space.is_none() {
+        lib.query_floor = cut;
+    } else if let Some(audience) = space {
+        put_cbor(tx, audience_cut(id, audience), &cut)?;
+    }
     let space = space.unwrap_or_default();
     let pointer = key(LAST_CONTROL, id).id(&space.0);
     if let Some(old) = cbor::<u64>(tx, pointer.clone())? {
