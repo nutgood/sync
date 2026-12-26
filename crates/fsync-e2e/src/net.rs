@@ -160,8 +160,27 @@ impl HeadBook {
     }
 }
 
+/// Observed HTTP body traffic. Excludes headers, TLS and realtime frames.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Traffic {
+    /// Network calls made, including retries.
+    pub requests: u64,
+    /// Request body bytes.
+    pub sent: u64,
+    /// Response body bytes before a simulated loss.
+    pub received: u64,
+    /// Calls to the shared reference protocol.
+    pub references: u64,
+    /// Signed reference mutation requests.
+    pub commits: u64,
+    /// Envelope publication requests, separate from signed mutations.
+    pub deliveries: u64,
+}
+
 #[derive(Default)]
 struct NetState {
+    traffic: Cell<Traffic>,
+    latency: Cell<std::time::Duration>,
     offline: Cell<bool>,
     offline_gen: Cell<u64>,
     offline_notify: tokio::sync::Notify,
@@ -218,6 +237,17 @@ impl TamperHandle {
     /// Whether the offline switch is on.
     pub fn is_offline(&self) -> bool {
         self.0.offline.get()
+    }
+
+    /// Set the additional simulated round trip on this device's HTTP transport.
+    /// The delay is split between the request and response.
+    pub fn set_round_trip(&self, latency: std::time::Duration) {
+        self.0.latency.set(latency);
+    }
+
+    /// Drain the measured HTTP counters without retaining request bodies.
+    pub fn take_traffic(&self) -> Traffic {
+        self.0.traffic.take()
     }
 
     /// Every call made so far (one of the 40 templates).
@@ -546,7 +576,27 @@ impl Transport for TamperTransport {
             }
         }
         h.log_call(method, &req.url);
+        let latency = h.0.latency.get();
+        let path = calls::url_path(&req.url);
+        let mut sample = h.0.traffic.get();
+        sample.requests += 1;
+        sample.sent += req.body.len() as u64;
+        sample.references += u64::from(path.starts_with("/v1/references/"));
+        sample.commits += u64::from(path == "/v1/references/commit");
+        sample.deliveries += u64::from(path == "/v1/references/deliver");
+        h.0.traffic.set(sample);
+        if !latency.is_zero() {
+            tokio::time::sleep(latency / 2).await;
+        }
         let r = self.inner.http(req.clone_req()).await;
+        if !latency.is_zero() {
+            tokio::time::sleep(latency - latency / 2).await;
+        }
+        if let Ok(response) = &r {
+            let mut sample = h.0.traffic.get();
+            sample.received += response.body.len() as u64;
+            h.0.traffic.set(sample);
+        }
         if trace() {
             let path = calls::url_path(&req.url);
             match &r {

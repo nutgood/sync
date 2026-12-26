@@ -1701,6 +1701,7 @@ fn alternating_handles_resume_local_history_without_forcing_new_generations() {
     });
 }
 
+mod scale;
 mod sql;
 
 #[test]

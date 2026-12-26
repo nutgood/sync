@@ -21,4 +21,4 @@ pub mod net;
 pub use env::{
     DeviceOpts, Person, StoppedDevice, TestClock, TestDevice, TestEnv, eventually, run_local,
 };
-pub use net::{Action, Matcher, Pre, TamperHandle, TamperTransport};
+pub use net::{Action, Matcher, Pre, TamperHandle, TamperTransport, Traffic};
