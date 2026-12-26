@@ -86,6 +86,16 @@ pub struct Progress {
     pub verified: bool,
 }
 
+// Only data-only deltas can update a projection in place. Keep the
+// changed identities across parts (including replay after a restart).
+// Access changes and snapshots always take the replacement path.
+#[derive(Default)]
+pub(super) struct Changes {
+    pub objects: BTreeSet<RefId>,
+    pub collections: BTreeSet<RefId>,
+    pub links: BTreeSet<RefId>,
+}
+
 /// Commit these together with any local projection. Unless `retained` is
 /// present suspend prior results before the last part. Never turn absent
 /// entries in an incomplete result into source tombstones.
@@ -98,6 +108,7 @@ pub struct Applied<'a> {
     pub sequence: u64,
     /// New projection, only on the final page.
     pub catalog: Option<&'a Catalog>,
+    pub(super) changes: Option<&'a Changes>,
     /// An authorized previous cut while a replacement journal is staged.
     /// Keep its pages separately until the final page commits.
     pub retained: Option<Progress>,
@@ -120,6 +131,7 @@ pub struct Subscription {
     suspend: bool,
     cursor: Option<Bytes>,
     catalog: Catalog,
+    changes: Option<Changes>,
     progress: Progress,
     policy: Head,
     published: u64,
@@ -154,6 +166,7 @@ impl Subscription {
             suspend: false,
             cursor: None,
             catalog: Catalog::default(),
+            changes: None,
             progress: Progress::default(),
             policy: Head::ZERO,
             published: 0,
@@ -253,6 +266,7 @@ impl Subscription {
     fn reset(&mut self) {
         self.applying = false;
         self.restart = true;
+        self.changes = None;
         self.retained = None;
         self.catch_up = false;
         self.progress.complete = false;
@@ -273,6 +287,7 @@ impl Subscription {
         if page.part == 0 {
             match page.kind {
                 FeedKind::Snapshot if page.base == 0 => {
+                    self.changes = None;
                     let previous = std::mem::take(&mut self.catalog);
                     self.retained = (self.compact()
                         && !self.restart
@@ -289,6 +304,11 @@ impl Subscription {
                         && (self.policy == page.policy || page.cut > self.progress.cut)
                         && page.base == self.progress.cut =>
                 {
+                    if self.policy != page.policy {
+                        self.changes = None;
+                    } else if self.progress.complete {
+                        self.changes = Some(Changes::default());
+                    }
                     self.previous = self.audience.keys().copied().collect();
                     self.catalog.verified.clear();
                 }
@@ -369,6 +389,9 @@ impl Subscription {
             (FeedKind::Delta, Some(old))
                 if old.endpoint == album.endpoint && old.space == album.space => {}
             _ => return Err(invalid()),
+        }
+        if let Some(changes) = &mut self.changes {
+            changes.collections.insert(album.endpoint.id);
         }
         self.catalog.collections.insert(album.endpoint.id, album);
         Ok(())
@@ -467,6 +490,11 @@ impl Subscription {
                 .get_mut(&id)
                 .filter(|prior| prior.revision == revision && prior.signed == signed)
                 .and_then(|prior| prior.content.take());
+            if content.is_none()
+                && let Some(changes) = &mut self.changes
+            {
+                changes.objects.insert(id);
+            }
             self.catalog.objects.insert(
                 id,
                 SharedItem {
@@ -497,6 +525,9 @@ impl Subscription {
             && let ReadState::Available(item) = content
         {
             shared.content = Some(item);
+            if let Some(changes) = &mut self.changes {
+                changes.objects.insert(id);
+            }
         }
         let approval = evidence.approval.statement.digest();
         match &evidence.approval.statement.action {
@@ -544,6 +575,13 @@ impl Subscription {
                         .is_none_or(|old| old.approval != approval)
                 {
                     return Err(invalid());
+                }
+                if let Some(changes) = &mut self.changes
+                    && self.catalog.links.get(&path.id).is_none_or(|old| {
+                        old.revision != link.revision || old.attributes != link.attributes
+                    })
+                {
+                    changes.links.insert(path.id);
                 }
                 self.catalog.links.insert(path.id, link);
             }
@@ -727,6 +765,7 @@ impl Subscription {
                 replace: received.replace,
                 sequence,
                 catalog: stats.complete.then_some(&self.catalog),
+                changes: self.changes.as_ref(),
                 retained: self.retained(),
                 progress: stats,
             });

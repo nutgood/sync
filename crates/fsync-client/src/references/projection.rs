@@ -39,35 +39,83 @@ pub enum Row<'a> {
     },
 }
 
-impl Catalog {
-    /// One of each accessible object, all albums, then the selected association
-    /// table. The application can materialize this sequence with immediate FKs.
-    pub fn rows(&self, policy: RefId) -> impl Iterator<Item = Row<'_>> {
-        let objects = self.objects.values().map(|v| Row::Object {
+impl<'a> Row<'a> {
+    fn object(v: &'a SharedItem) -> Self {
+        Self::Object {
             object: &v.object,
             revision: v.revision,
             metadata: v
                 .content
                 .as_ref()
                 .map(|c| Cow::Borrowed(c.metadata.as_slice())),
-        });
-        let albums = self.collections.values().map(|a| Row::Collection {
+        }
+    }
+
+    fn collection(a: &'a SharedCollection) -> Self {
+        Self::Collection {
             collection: &a.endpoint,
             audience: a.space,
             revision: a.revision(),
             metadata: a.metadata.as_deref().map(Cow::Borrowed),
-        });
+        }
+    }
+
+    fn link(l: &'a SharedLink) -> Self {
+        Self::Link {
+            key: &l.key,
+            revision: l.revision,
+            attributes: l.attributes.as_deref().map(Cow::Borrowed),
+            public: &l.public,
+        }
+    }
+
+    /// The protected fields are available for this particular revision.
+    pub fn available(&self) -> bool {
+        match self {
+            Self::Object { metadata, .. } | Self::Collection { metadata, .. } => metadata.is_some(),
+            Self::Link { attributes, .. } => attributes.is_some(),
+        }
+    }
+}
+
+impl Catalog {
+    /// One of each accessible object, all albums, then the selected association
+    /// table. The application can materialize this sequence with immediate FKs.
+    pub fn rows(&self, policy: RefId) -> impl Iterator<Item = Row<'_>> {
+        let objects = self.objects.values().map(Row::object);
+        let albums = self.collections.values().map(Row::collection);
         let links = self
             .links
             .values()
             .filter(move |l| l.key.policy == policy)
-            .map(|l| Row::Link {
-                key: &l.key,
-                revision: l.revision,
-                attributes: l.attributes.as_deref().map(Cow::Borrowed),
-                public: &l.public,
-            });
+            .map(Row::link);
         objects.chain(albums).chain(links)
+    }
+}
+
+impl Applied<'_> {
+    /// Changes relative to the previous complete projection, in dependency
+    /// order. Use only when the previous projection is intact. None means
+    /// this page is incomplete or the consumer must replace the entire view.
+    /// If an endpoint is preparing, also withhold its dependent joins.
+    pub fn changed_rows(&self, policy: RefId) -> Option<impl Iterator<Item = Row<'_>> + Clone> {
+        let catalog = self.catalog?;
+        let changes = self.changes?;
+        let objects = changes
+            .objects
+            .iter()
+            .map(|id| Row::object(&catalog.objects[id]));
+        let albums = changes
+            .collections
+            .iter()
+            .map(|id| Row::collection(&catalog.collections[id]));
+        let links = changes
+            .links
+            .iter()
+            .map(|id| &catalog.links[id])
+            .filter(move |l| l.key.policy == policy)
+            .map(Row::link);
+        Some(objects.chain(albums).chain(links))
     }
 }
 

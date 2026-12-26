@@ -137,7 +137,21 @@ impl Binding {
             ],
         )?;
         let ready = if let Some(catalog) = part.catalog {
-            self.project(lib, catalog.rows(self.policy).map(Ok))?
+            // Preparing an endpoint can also hide its dependent joins.
+            // Rebuild dependencies in either direction at that boundary.
+            if let Some(rows) = part.changed_rows(self.policy)
+                && rows.clone().all(|row| row.available())
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __fsync_ref_preparing)
+                     OR EXISTS(SELECT 1 FROM __fsync_ref_private)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                self.apply_rows(lib, rows.map(Ok), true)?
+            } else {
+                self.project(lib, catalog.rows(self.policy).map(Ok))?
+            }
         } else {
             part.retained.is_some()
         };

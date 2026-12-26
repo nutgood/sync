@@ -149,14 +149,27 @@ impl Binding {
         lib: &Library,
         rows: impl Iterator<Item = std::result::Result<Row<'a>, fsync_client::Error>>,
     ) -> Result<bool> {
+        self.apply_rows(lib, rows, false)
+    }
+
+    pub(super) fn apply_rows<'a>(
+        &self,
+        lib: &Library,
+        rows: impl Iterator<Item = std::result::Result<Row<'a>, fsync_client::Error>>,
+        incremental: bool,
+    ) -> Result<bool> {
         let db = &self.engine.conn;
         let [assets, albums, links] = self.tables.names();
-        db.execute_batch(
-            "DELETE FROM __fsync_ref_preparing;
+        if incremental {
+            db.execute("UPDATE __fsync_ref_state SET applying=1", [])?;
+        } else {
+            db.execute_batch(
+                "DELETE FROM __fsync_ref_preparing;
             UPDATE __fsync_ref_state SET applying=1;
             UPDATE __fsync_ref_map SET active=2 WHERE active=1;
             UPDATE __fsync_ref_links SET active=2;",
-        )?;
+            )?;
+        }
         let mut edit_asset = db.prepare_cached(&format!(
             "UPDATE OR ABORT main.{assets} SET title=?2,revision=?3 WHERE id=?1"
         ))?;
@@ -182,7 +195,7 @@ impl Binding {
                     revision,
                     metadata: Some(data),
                 } => {
-                    let id = local_id(db, 1, object, true)?;
+                    let id = local_id(db, 1, object, !incremental)?;
                     let (title, value) = payload::read_asset(&data)?;
                     let args = params![id, title, value];
                     if edit_asset.execute(args)? == 0 {
@@ -196,7 +209,7 @@ impl Binding {
                     audience,
                     metadata: Some(data),
                 } => {
-                    let id = local_id(db, 2, collection, true)?;
+                    let id = local_id(db, 2, collection, !incremental)?;
                     let name = payload::read_album(&data)?;
                     let args = params![id, name];
                     if edit_album.execute(args)? == 0 {
@@ -268,6 +281,11 @@ impl Binding {
                     withheld.insert((2, collection.id));
                 }
             }
+        }
+        if incremental {
+            self.overlay(None)?;
+            db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
+            return Ok(true);
         }
         self.preserve_private_columns()?;
         self.overlay(None)?;

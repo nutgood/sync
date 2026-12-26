@@ -1771,3 +1771,79 @@ fn withdrawing_an_uncertain_add_restores_an_independent_share() {
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(3));
     })
 }
+
+#[test]
+fn a_data_delta_writes_only_changed_rows_across_pages_and_restart() {
+    use std::sync::{Arc, Mutex};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("view.sqlite");
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let open = || {
+            let mut conn = Connection::open(&file).unwrap();
+            let log = writes.clone();
+            conn.update_hook(Some(move |_, _: &str, table: &str, _| {
+                if matches!(table, "assets" | "albums" | "album_assets") {
+                    log.lock().unwrap().push(table.to_owned());
+                }
+            }))
+            .unwrap();
+            conn
+        };
+        let conn = open();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (mut lib, mut db, reader, mut view, _) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let take = || std::mem::take(&mut *writes.lock().unwrap());
+        assert_eq!(take().len(), 8);
+        for (sql, table) in [
+            ("UPDATE assets SET title='Sunrise' WHERE id=x'10'", "assets"),
+            (
+                "UPDATE album_assets SET caption='Red' WHERE album_id=x'01' AND asset_id=x'10'",
+                "album_assets",
+            ),
+            ("UPDATE albums SET name='Summer' WHERE id=x'02'", "albums"),
+        ] {
+            change(&mut db, sql);
+            assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+            consume(&mut view, &reader).await;
+            assert_eq!(take(), [table], "{sql}");
+        }
+        change(&mut db, "UPDATE assets SET revision=zeroblob(16000)");
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+        let prior = view.status().unwrap().cut;
+        assert!(matches!(view.follow(&reader, 1024).await,
+            Err(Error::Sync(error)) if error.code() == Some(&ErrorCode::BatchTooLarge)));
+        assert_eq!(view.status().unwrap().cut, prior);
+        let page = view.follow(&reader, 49152).await.unwrap();
+        assert!(!page.complete);
+        assert!(take().is_empty());
+        drop(view);
+        let mut view = Binding::resume(open(), &reader).unwrap();
+        assert!(!view.replay(&reader).await.unwrap().complete);
+        assert!(view.follow(&reader, 1_048_576).await.unwrap().complete);
+        assert_eq!(take(), ["assets", "assets"]);
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT count(*) FROM assets WHERE length(revision)=16000"
+            ),
+            V::Integer(2)
+        );
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT count(*) FROM album_assets WHERE caption='Red'"
+            ),
+            V::Integer(1)
+        );
+        assert_eq!(
+            scalar(&view, "SELECT count(*) FROM albums WHERE name='Summer'"),
+            V::Integer(1)
+        );
+    })
+}
