@@ -479,6 +479,10 @@ pub struct Limits {
     /// Absence selects the original single-manifest endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_batch: Option<u16>,
+    /// Optional number of independently authorized whole chunks per read.
+    /// Older peers omit this limit and continue to use single-manifest reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_batch: Option<u16>,
     /// Opt-in disclosed graph feature level. Omitted unless indexing is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_refs: Option<u16>,
@@ -1475,6 +1479,30 @@ pub struct EdgesResponse {
 
 /// Most `via` entries in a `ReadRequest` (server.md S-9.4.7).
 pub const MAX_VIA: usize = 64;
+
+/// Maximum number of whole containers in one multi-manifest read.
+pub const READ_BATCH: u16 = 24;
+/// Maximum sum of container lengths in a successful grouped response.
+pub const READ_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// One whole container directly reachable from the supplied manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WholeChunk {
+    /// A manifest referenced by the requested space.
+    pub manifest_id: ManifestId,
+    /// That manifest itself or one of its direct edges.
+    pub chunk_id: ChunkId,
+}
+
+/// `POST …/chunks/read-batch`. The response is an ordered sequence of
+/// `ChunkRead`, including repeats, only after all items pass authorization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadBatch {
+    /// At most [READ_BATCH] entries, in requested output order.
+    pub reads: Vec<WholeChunk>,
+}
 
 /// One chunk of a `ReadRequest`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

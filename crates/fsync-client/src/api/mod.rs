@@ -982,6 +982,23 @@ impl Api {
         .await
     }
 
+    /// The shared request is owned by all live readers. Each waits on its
+    /// own cancellation signal, so no individual caller owns the transport.
+    pub(crate) async fn chunks_read_batch(
+        &self,
+        s: &SpaceId,
+        body: &fsync_proto::api::ReadBatch,
+        base: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
+        let req = Req::new(
+            Method::Post,
+            format!("/v1/spaces/{}/chunks/read-batch", s.to_hex()),
+        )
+        .json(body)?
+        .base(base);
+        Ok(self.send(req).await?.body)
+    }
+
     /// `POST .../chunks/read` → raw CBOR sequence of `ChunkRead`.
     pub(crate) async fn chunks_read(
         &self,

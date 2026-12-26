@@ -264,6 +264,8 @@ pub(crate) struct Inner {
     pub streaming: crate::objects::streaming::Queue,
     /// A short-lived, in-memory bandwidth hint for consecutive reads.
     pub recent_read: crate::objects::read::RecentRead,
+    /// Short, bounded groups of concurrent whole-container reads.
+    pub small_reads: crate::objects::read_batch::Reads,
     /// Current realtime subscriptions and their volatile live data (spec 6.6).
     pub live: crate::live::State,
     /// The share link this client was opened with (C-14.6), if any.
@@ -315,6 +317,7 @@ impl Inner {
             transfers: Default::default(),
             streaming: crate::objects::streaming::Queue::default(),
             recent_read: Default::default(),
+            small_reads: Default::default(),
             live: crate::live::State::default(),
             link: RefCell::new(None),
             ckpt_due: RefCell::new(HashMap::new()),

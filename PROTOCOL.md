@@ -1198,6 +1198,8 @@ interface Limits {
   max_chunk_bytes: Bytes
   max_manifest_bytes: Bytes
   edge_slice: number
+  edge_batch?: number
+  read_batch?: number
   min_pack_bytes: Bytes
 }
 interface MeteringKey { key_id: string; suite: number; public_key: B64 }
@@ -1225,6 +1227,8 @@ interface MeteringKey { key_id: string; suite: number; public_key: B64 }
 | `max_chunk_bytes` | Largest chunk ciphertext accepted on upload: a 4 MiB chunk after framing, padding and segment tags (specification 5.2) | `invalid_request` |
 | `max_manifest_bytes` | Largest manifest; larger objects use a root manifest that lists sub-manifests (specification 5.3) | `invalid_request` |
 | `edge_slice` | Most chunk IDs in one slice of an edge list (Storage page) | `invalid_request` |
+| `edge_batch` | Optional upper bound on complete manifests per grouped registration | `invalid_request` |
+| `read_batch` | Optional upper bound on whole containers per grouped read | `invalid_request` |
 | `min_pack_bytes` | Smallest pack the instance seals; `0` when it stores each chunk as a file. Informative: clients never build packs (specification 10.2) | — |
 
 **Example.**
@@ -2265,6 +2269,57 @@ ChunkRead = [ chunk_id: bstr .size 32, ciphertext: bstr ]
 ```
 
 **Errors:** `not_member`, `key_not_held`, `not_found` (manifest not referenced by this space, or no edge to a chunk).
+
+## Optional small file transfers
+
+These extensions reduce round trips for a selection of files in a single space.
+Discover each independently. If a limit is absent or less than two, use the
+ordinary single-manifest operation. Both modes use the same stored objects,
+commitments and client verification rules. The groups exist only in transit.
+
+### `POST /v1/spaces/{space_id}/manifests/edges`
+
+A writing session can register 1 through `min(edge_batch, 24)` distinct
+manifests together. Each entry supplies the complete ordered list and its
+commitment as for a final slice at offset zero. Each list must fit
+`edge_slice`, and the sum across the request must fit 256 references, counting
+repeats. Use sliced registration for larger lists.
+
+```ts
+interface EdgeBatch {
+  items: { manifest_id: Hex, chunk_ids: Hex[], edges_hash: Hex }[]
+}
+interface EdgeBatchResult {
+  items: { state: "ready", received: number }[]
+}
+```
+
+The server validates and commits the group in one transaction. Each response
+entry acknowledges the corresponding input in order. A missing chunk or
+invalid list rolls back the whole request. The client may register each
+manifest separately to identify missing chunks and stage them again.
+
+### `POST /v1/spaces/{space_id}/chunks/read-batch`
+
+A session or share link can request 1 through `min(read_batch, 24)` whole
+containers. Each manifest must be referenced directly by the space. Its
+`chunk_id` selects the manifest itself or a direct edge. Use the ordinary
+read for segment bounds and indirect manifest paths.
+
+```ts
+interface ReadBatch {
+  reads: { manifest_id: Hex, chunk_id: Hex }[]
+}
+```
+
+The server checks space access and every pair in one metadata snapshot before
+opening any data. A missing reference fails the request with `not_found`.
+The aggregate stored payload must fit 8 MiB, including repeats, or the server
+returns `batch_too_large`. The response is a CBOR sequence with exactly one
+`ChunkRead` per input, in order. Clients check the shape, order and total
+length and verify each container against its own reference before use.
+After `not_found` or `batch_too_large` clients may retry the original reads
+individually. A failed group never grants access to a member of that group.
 
 # Realtime channel
 

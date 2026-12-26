@@ -18,8 +18,8 @@ use axum::routing::{post, put};
 use bytes::Bytes;
 use fsync_crypto::session::BodyHasher;
 use fsync_proto::api::{
-    EdgesRequest, HaveRequest, HaveResponse, MAX_HAVE, ReadRequest, ReservationRequest,
-    UploadFailure, UploadResponse, chunk_read_prefix,
+    EdgesRequest, HaveRequest, HaveResponse, MAX_HAVE, READ_BATCH, READ_BATCH_BYTES, ReadBatch,
+    ReadRequest, ReservationRequest, UploadFailure, UploadResponse, chunk_read_prefix,
 };
 use fsync_proto::ids::ChunkId;
 use fsync_proto::storage::segment_byte_range;
@@ -27,7 +27,9 @@ use futures_util::StreamExt;
 
 use crate::auth::{Authed, PendingSession, Principal, authenticate_session_headers, client_ip};
 use crate::blob::BlobKey;
-use crate::domain::manifests::{ReadTarget, StageCtx, authorize_read, have_tx, register_edges};
+use crate::domain::manifests::{
+    ReadPlan, ReadTarget, StageCtx, authorize_read, authorize_reads, have_tx, register_edges,
+};
 use crate::domain::objects;
 use crate::domain::quota::{finish_upload_reservation, reserve, upload_reservation};
 use crate::domain::state::{Need, authorize_space};
@@ -54,6 +56,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/spaces/{space_id}/manifests/edges", post(edge_batch))
         .route("/v1/spaces/{space_id}/chunks/read", post(read))
+        .route("/v1/spaces/{space_id}/chunks/read-batch", post(read_batch))
 }
 
 /// `POST /v1/spaces/{space_id}/reservations` (S-10.6.1). Session, writer.
@@ -481,20 +484,75 @@ async fn read(
             authorize_read(&st2, tx, &p, space, &target, now)
         }))
         .await?;
-    // Segment ranges (SI-26): only when bounds are given; the whole chunk otherwise.
+    serve_read(&st, plan, Some(&req.chunks))
+}
+
+/// Bounded, direct whole reads within one space. Each pair is authorized
+/// independently. The response uses the normal ordered chunk stream.
+async fn read_batch(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    let p = a.session_or_link()?.clone();
+    let space = parse_hex::<16>(&space, "space_id")?;
+    let batch: ReadBatch = a.json()?;
+    if batch.reads.is_empty() || batch.reads.len() > usize::from(READ_BATCH) {
+        return Err(ApiError::invalid(format!(
+            "reads must list 1..={READ_BATCH} entries"
+        )));
+    }
+    let targets = batch
+        .reads
+        .iter()
+        .map(|item| ReadTarget {
+            manifest: item.manifest_id.0,
+            via: Vec::new(),
+            chunks: vec![item.chunk_id.0],
+        })
+        .collect::<Vec<_>>();
+    let st2 = st.clone();
+    let plan = st
+        .stages
+        .authorize
+        .measure(run_read(st.meta.clone(), move |tx| {
+            authorize_reads(&st2, tx, &p, space, &targets, st2.now_ms())
+        }))
+        .await?;
+    let mut remaining = READ_BATCH_BYTES;
+    for chunk in &plan.chunks {
+        remaining = remaining
+            .checked_sub(chunk.size)
+            .ok_or_else(|| ApiError::new(fsync_proto::ErrorCode::BatchTooLarge))?;
+    }
+    serve_read(&st, plan, None)
+}
+
+fn serve_read(
+    st: &AppState,
+    plan: ReadPlan,
+    chunks: Option<&[fsync_proto::api::ReadChunk]>,
+) -> ApiResult<Response> {
+    // A batch has only whole chunks. A single-manifest read can also
+    // specify segments (SI-26).
+    if chunks.is_some_and(|requests| requests.len() != plan.chunks.len()) {
+        return Err(ApiError::internal("invalid read plan length"));
+    }
     let mut ranges = Vec::with_capacity(plan.chunks.len());
     let mut content_len = 0u64;
-    for (chunk, rc) in plan.chunks.iter().zip(&req.chunks) {
+    for (i, chunk) in plan.chunks.iter().enumerate() {
         let (c, size) = (&chunk.id, &chunk.size);
-        let r = if rc.first_segment.is_none() && rc.last_segment.is_none() {
-            0..*size
-        } else {
+        let r = if let Some(rc) = chunks.map(|requests| &requests[i])
+            && (rc.first_segment.is_some() || rc.last_segment.is_some())
+        {
             segment_byte_range(*size, rc.first_segment, rc.last_segment).ok_or_else(|| {
                 ApiError::invalid(format!(
                     "segment range out of bounds for chunk {}",
                     hex::encode(c)
                 ))
             })?
+        } else {
+            0..*size
         };
         let len = r.end - r.start;
         let header = Bytes::from(chunk_read_prefix(&ChunkId(*c), len));

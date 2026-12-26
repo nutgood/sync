@@ -88,6 +88,18 @@ Server links point to the Rust handlers. The last column names one
 | `POST /v1/spaces/{space_id}/chunks/read` | `chunks_read` | [`storage::read`][storage] | [`put_read_roundtrip`][spaces] |
 | `GET /v1/realtime` | `RtConn::handshake` | [`realtime::upgrade`][rtsrv] | [`realtime_raw_protocol`][realtime] |
 
+## Optional storage extensions
+
+The [small file transfer extensions](../../PROTOCOL.md#optional-small-file-transfers)
+are negotiated separately from the 40 draft calls. The SDK automatically groups
+eligible uploads and overlapping small downloads. A single reader starts
+immediately. Ranges and large file streams keep their own schedule.
+The [storage tests](../../crates/fsync-server/tests/storage_http.rs) check
+authorization and bounds. The [two-device test](../../crates/fsync-e2e/tests/e2e/storage.rs)
+verifies every byte in both confidentiality modes, including an offline reread.
+The [client tests](../../crates/fsync-client/src/objects/read_batch/tests.rs)
+cover cancellation, malformed replies, isolation and fallback.
+
 ## Client API in §13
 
 Start with the [public Rust handles][sdk]. The [Svelte Drive walkthrough][drive]

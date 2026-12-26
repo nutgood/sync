@@ -59,7 +59,39 @@ async fn fetch(
     base: Option<String>,
     manifest: &ManifestId,
     chunks: Vec<ReadChunk>,
+    small: bool,
 ) -> Result<HashMap<ChunkId, Vec<u8>>, Error> {
+    // Start an isolated request immediately. Only overlap with another
+    // small read can open a collection window. Large streams and ranges
+    // keep their original request pacing.
+    let _first = if small
+        && let [chunk] = chunks.as_slice()
+        && chunk.first_segment.is_none()
+        && chunk.last_segment.is_none()
+        && let Some(limit) = inner.api.instance()?.limits.read_batch.filter(|&n| n > 1)
+    {
+        let reads = &inner.small_reads;
+        let first = reads.first.try_lock();
+        if first.is_none()
+            && let Some(bytes) = reads
+                .get(
+                    &inner.api,
+                    *s,
+                    base.clone(),
+                    fsync_proto::api::WholeChunk {
+                        manifest_id: *manifest,
+                        chunk_id: chunk.chunk_id,
+                    },
+                    limit,
+                )
+                .await?
+        {
+            return Ok([(chunk.chunk_id, bytes)].into());
+        }
+        first
+    } else {
+        None
+    };
     let want: Vec<ChunkId> = chunks.iter().map(|c| c.chunk_id).collect();
     let body = inner
         .api
@@ -120,6 +152,7 @@ async fn containers(
                     last_segment: None,
                 })
                 .collect(),
+            ids.len() == 1,
         )
         .await?;
         out.extend(got);
@@ -712,6 +745,7 @@ impl Source {
                 self.base.clone(),
                 &self.opened.manifest_id,
                 req,
+                matches!(self.opened.refs.as_slice(), [one] if one.len <= 256*1024),
             )
             .await
             .inspect_err(|_| inner.recent_read.reset())?;

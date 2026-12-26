@@ -54,6 +54,7 @@ pub fn instance_document(st: &AppState) -> InstanceDocument {
             max_manifest_bytes: MAX_MANIFEST_BYTES,
             edge_slice: EDGE_SLICE,
             edge_batch: Some(fsync_proto::api::EDGE_BATCH),
+            read_batch: Some(fsync_proto::api::READ_BATCH),
             shared_refs: st
                 .cfg
                 .shared_refs

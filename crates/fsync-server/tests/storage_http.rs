@@ -782,3 +782,85 @@ async fn link_reads_spec_10_3() {
     .await
     .expect(401, "unauthorized");
 }
+
+#[tokio::test]
+async fn grouped_reads_authorize_every_pair_before_opening_any_objects() {
+    use fsync_proto::api::READ_BATCH;
+    let h = H::start().await;
+    let (owner, s, space) = owner_setup(&h).await;
+    let (a, ma) = chunk(7, 100);
+    let (b, mb) = chunk(8, 600);
+    let (data, id) = chunk(9, 512 * 1024);
+    upload(&h, &s, &space, &[&a, &b, &data]).await;
+    register(&h, &s, &space, &ma, &[id]).await;
+    register(&h, &s, &space, &mb, &[]).await;
+    make_live(&h, owner.id, space, ma).await;
+    let url = format!("/v1/spaces/{}/chunks/read-batch", sp(&space));
+    let pair =
+        |m: [u8; 32], c: [u8; 32]| json!({"manifest_id":hex::encode(m),"chunk_id":hex::encode(c)});
+    let request = json!({"reads":[pair(ma,id),pair(mb,mb),pair(ma,ma),pair(ma,id)]});
+    let counts = || {
+        h.srv
+            .server()
+            .state()
+            .stages
+            .activity()
+            .map(|s| s.operations)
+    };
+    let initial = counts();
+    h.sjson(&s, Method::POST, &url, &request)
+        .await
+        .expect(404, "not_found");
+    make_live(&h, owner.id, space, mb).await;
+    // The data chunk belongs to ma only. A second readable manifest
+    // cannot borrow authorization from any other item in the request.
+    h.sjson(
+        &s,
+        Method::POST,
+        &url,
+        &json!({"reads":[pair(ma,id),pair(mb,id)]}),
+    )
+    .await
+    .expect(404, "not_found");
+    let unknown = h.create_person("viewer@example.com").await;
+    let viewer = h.session(&unknown).await;
+    h.sjson(&viewer, Method::POST, &url, &request)
+        .await
+        .expect(403, "not_member");
+    for reads in [vec![], vec![pair(ma, ma); usize::from(READ_BATCH) + 1]] {
+        h.sjson(&s, Method::POST, &url, &json!({"reads":reads}))
+            .await
+            .expect(400, "invalid_request");
+    }
+    let mut segment = pair(ma, id);
+    segment["first_segment"] = json!(0);
+    h.sjson(&s, Method::POST, &url, &json!({"reads":[segment]}))
+        .await
+        .expect(400, "invalid_request");
+    // Repeated chunks contribute their full size to the response bound.
+    h.sjson(
+        &s,
+        Method::POST,
+        &url,
+        &json!({"reads":vec![pair(ma,id);17]}),
+    )
+    .await
+    .expect(413, "batch_too_large");
+    let denied = counts();
+    assert_eq!(denied[3], initial[3]);
+    let result = h.sjson(&s, Method::POST, &url, &request).await;
+    assert_eq!(
+        result.header("content-type").as_deref(),
+        Some("application/cbor-seq")
+    );
+    assert_eq!(
+        result.header("content-length"),
+        Some(result.body.len().to_string())
+    );
+    assert_eq!(
+        decode_reads(&result.ok_bytes()),
+        [(id, data.clone()), (mb, b), (ma, a), (id, data)]
+    );
+    assert_eq!(counts()[2], denied[2] + 1);
+    assert_eq!(counts()[3], denied[3] + 4);
+}

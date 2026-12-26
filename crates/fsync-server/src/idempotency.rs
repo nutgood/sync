@@ -2,7 +2,7 @@
 //!
 //! Applies to any `POST` or `DELETE` under `/v1/` that carries the header, except the
 //! calls idempotent by content (`.../log`, `.../chunks`, `.../edges`, `.../chunks/have`,
-//! `.../chunks/read`) and `/v1/sessions*`, where the header is ignored.
+//! `.../chunks/read`, `.../chunks/read-batch`) and `/v1/sessions*`, where the header is ignored.
 //!
 //! The scope is the authenticated principal (`a:<account>`, `i:<issuer>|<subject>`,
 //! `l:<token hash>`, `p:<ip>`). The middleware authenticates the request itself before
@@ -93,7 +93,8 @@ pub fn applies(method: &Method, path: &str) -> bool {
         || path.ends_with("/chunks")
         || path.ends_with("/edges")
         || path.ends_with("/chunks/have")
-        || path.ends_with("/chunks/read"))
+        || path.ends_with("/chunks/read")
+        || path.ends_with("/chunks/read-batch"))
 }
 
 /// 1..=255 visible ASCII characters.
@@ -330,6 +331,7 @@ mod tests {
             "/v1/spaces/00/manifests/11/edges",
             "/v1/spaces/00/chunks/have",
             "/v1/spaces/00/chunks/read",
+            "/v1/spaces/00/chunks/read-batch",
         ] {
             assert!(!applies(&Method::POST, p), "{p}");
         }

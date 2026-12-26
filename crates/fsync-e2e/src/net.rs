@@ -363,6 +363,14 @@ impl TamperHandle {
         // Extension routes are deliberately outside the core conformance
         // suite's fixed call list. Allow fault injection by exact route.
         if method == MethodKey::Post {
+            if let Some(key) = path
+                .strip_prefix("/v1/spaces/")
+                .and_then(|s| s.strip_suffix("/chunks/read-batch"))
+                && !key.is_empty()
+                && !key.contains('/')
+            {
+                return Some("/v1/spaces/{space_id}/chunks/read-batch");
+            }
             for route in [
                 "/v1/references/commit",
                 "/v1/references/commit-batch",

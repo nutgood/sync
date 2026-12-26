@@ -2233,3 +2233,81 @@ fn native_restore_requires_complete_reviews_for_each_space() {
         assert_eq!(a.read_all().await.unwrap(), b"New external revision");
     });
 }
+
+#[test]
+fn grouped_selection_reads_reuse_one_space_and_verify_each_file() {
+    use fsync_e2e::{Matcher, calls};
+    use futures::future::join_all;
+    run_local(async {
+        for mode in [Confidentiality::E2ee, Confidentiality::Plaintext] {
+            let mut opts = TestOptions::default();
+            let policy = &mut opts.config.get_or_insert_with(Config::default).spaces;
+            policy.allow_plaintext = true;
+            policy.home = mode;
+            let env = TestEnv::start(opts).await;
+            let person = env.person("selection@example.org");
+            let writer = env
+                .account(&person, "writer", DeviceOpts::http_only())
+                .await;
+            let peer = env
+                .second_device(
+                    &writer,
+                    "reader",
+                    DeviceOpts::http_only(),
+                    KeyChoice::Primary,
+                )
+                .await;
+            let source = writer.sync.home(HOME, mode).await.unwrap();
+            let names = (0..24)
+                .map(|i| format!("/file-{i}.bin"))
+                .collect::<Vec<_>>();
+            let bytes = |s: &str| data(s, 64_000);
+            source
+                .put_many(
+                    names
+                        .iter()
+                        .map(|s| (s.clone(), PutSource::Bytes(bytes(s)), Default::default()))
+                        .collect(),
+                )
+                .await
+                .unwrap();
+            writer.flush().await;
+            let dest = peer.sync.home(HOME, mode).await.unwrap();
+            eventually(&[&peer], "file selection", || async {
+                dest.node(&names[23]).await.ok()?
+            })
+            .await;
+            let mut files = Vec::new();
+            for path in &names {
+                files.push(dest.node(path).await.unwrap().unwrap());
+            }
+            peer.net.clear_calls();
+            let batches = crate::util::capture(
+                &peer.net,
+                Matcher::any("/v1/spaces/{space_id}/chunks/read-batch"),
+            );
+            let all = join_all(files.iter().map(|node| node.read_all())).await;
+            for (read, name) in all.into_iter().zip(&names) {
+                assert!(read.unwrap() == bytes(name));
+            }
+            let singles = peer.net.count(calls::CHUNKS_READ);
+            let groups = batches.borrow().len();
+            let mut rows = 0;
+            for request in batches.borrow().iter() {
+                let group: fsync_proto::api::ReadBatch =
+                    serde_json::from_slice(&request.body).unwrap();
+                assert!((2..=24).contains(&group.reads.len()));
+                rows += group.reads.len();
+            }
+            eprintln!(
+                "Selection {mode:?}: {singles} individual requests and {groups} groups for {rows} containers"
+            );
+            assert!(groups > 0 && singles + groups < 48);
+            assert_eq!(singles + rows, 48);
+            peer.net.set_offline(true);
+            for (node, name) in files.iter().zip(&names) {
+                assert!(node.read_all().await.unwrap() == bytes(name));
+            }
+        }
+    })
+}

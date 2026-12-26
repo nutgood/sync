@@ -1755,16 +1755,37 @@ pub fn authorize_read(
     target: &ReadTarget,
     now: Ms,
 ) -> Result<ReadPlan, ApiError> {
-    let (manifest, via, chunks) = (&target.manifest, &target.via, &target.chunks);
-    let auth = authorize_space(&state.chains, tx, p, space, Need::Read, now)?;
-    let owner = auth.space.owner;
-    if !readable(tx, &owner, &space, manifest, via)? {
-        return Err(ApiError::with_detail(
-            ErrorCode::NotFound,
-            "the space does not reference this manifest",
-        ));
+    authorize_reads(state, tx, p, space, std::slice::from_ref(target), now)
+}
+
+/// Authorize one space once, and every manifest and edge separately in
+/// that exact snapshot. No blob is opened until this entire plan succeeds.
+pub(crate) fn authorize_reads(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    p: &Principal,
+    space: [u8; 16],
+    targets: &[ReadTarget],
+    now: Ms,
+) -> Result<ReadPlan, ApiError> {
+    let owner = authorize_space(&state.chains, tx, p, space, Need::Read, now)?
+        .space
+        .owner;
+    let mut plan = ReadPlan { chunks: Vec::new() };
+    for target in targets {
+        if !readable(tx, &owner, &space, &target.manifest, &target.via)? {
+            return Err(ApiError::with_detail(
+                ErrorCode::NotFound,
+                "the space does not reference this manifest",
+            ));
+        }
+        let next = plan_chunks(state, tx, owner, &target.manifest, &target.chunks)?;
+        if targets.len() == 1 {
+            return Ok(next);
+        }
+        plan.chunks.extend(next.chunks);
     }
-    plan_chunks(state, tx, owner, manifest, chunks)
+    Ok(plan)
 }
 
 /// Only called once the caller has proved authorization to this exact

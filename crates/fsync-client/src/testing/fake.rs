@@ -69,6 +69,7 @@ pub(crate) fn discovery_doc() -> InstanceDocument {
             max_manifest_bytes: 1 << 20,
             edge_slice: 5000,
             edge_batch: None,
+            read_batch: None,
             shared_refs: None,
             shared_ref_grants: None,
             shared_ref_batch: None,
