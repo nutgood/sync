@@ -2062,7 +2062,7 @@ async fn cancel_replacement<F: std::future::Future>(guest: &TestDevice, expired:
     }
 }
 
-async fn dropped_follow_during_invalidation(expired: bool) {
+async fn dropped_follow_during_invalidation(expired: bool, stale: bool) {
     let env = TestEnv::start(options()).await;
     let owner = device(&env, "owner").await;
     let guest = device(&env, "reader").await;
@@ -2071,12 +2071,24 @@ async fn dropped_follow_during_invalidation(expired: bool) {
     let file = dir.path().join("view.sqlite");
     let conn = Connection::open(&file).unwrap();
     conn.execute_batch(SCHEMA).unwrap();
-    let (lib, _db, reader, mut view, policy) =
+    let (mut lib, mut db, reader, mut view, policy) =
         albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
     let big = 1_048_576;
     let mut sdk = reader.subscribe(None, []).await.unwrap();
     assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
-    let floor = sdk.progress().cut;
+    // Advance the shared journal via a second handle under the same policy.
+    // A replacement seen by the lagging handle must suspend that newer cut.
+    let mut ahead = reader.subscribe(None, []).await.unwrap();
+    if stale {
+        change(
+            &mut db,
+            "UPDATE assets SET title='Earlier' WHERE title='Snow'",
+        );
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        assert!(reader.follow(&mut ahead, big).await.unwrap().complete);
+        assert!(ahead.progress().cut > sdk.progress().cut);
+    }
+    let floor = ahead.progress().cut;
     assert_eq!(sdk.catalog().unwrap().objects.len(), 2);
     assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(2));
 
@@ -2095,7 +2107,7 @@ async fn dropped_follow_during_invalidation(expired: bool) {
     let mut replica = Binding::replica(blank(), &other, policy, Tables::default()).unwrap();
     change(
         &mut replica,
-        "UPDATE assets SET title='After' WHERE title='Snow'",
+        "UPDATE assets SET title='After' WHERE title IN ('Snow','Earlier')",
     );
     change(&mut replica, "DELETE FROM assets WHERE title='Morning'");
     assert_eq!(replica.flush(&mut other, 4).await.unwrap().accepted, 2);
@@ -2105,9 +2117,12 @@ async fn dropped_follow_during_invalidation(expired: bool) {
     cancel_replacement(&guest, expired, reader.follow(&mut sdk, big)).await;
     cancel_replacement(&guest, expired, view.follow(&reader, big)).await;
     assert!(sdk.catalog().is_none());
+    assert!(ahead.catalog().is_none());
     assert!(!view.status().unwrap().ready);
     guest.net.set_offline(true);
     assert!(reader.follow(&mut sdk, big).await.is_err());
+    assert!(reader.follow(&mut ahead, big).await.is_err());
+    assert!(ahead.catalog().is_none());
     assert!(view.follow(&reader, big).await.is_err());
     assert!(sdk.catalog().is_none());
     assert!(!view.status().unwrap().ready);
@@ -2133,12 +2148,12 @@ async fn dropped_follow_during_invalidation(expired: bool) {
 
 #[test]
 fn cancellation_after_expiry_suspends_offline_access_before_refetch() {
-    run_local(dropped_follow_during_invalidation(true))
+    run_local(dropped_follow_during_invalidation(true, false))
 }
 
 #[test]
 fn cancellation_during_replacement_suspends_offline_access_before_verification() {
-    run_local(dropped_follow_during_invalidation(false))
+    run_local(dropped_follow_during_invalidation(false, false))
 }
 
 #[test]
@@ -2350,4 +2365,14 @@ fn contributor_drafts_follow_only_an_adjacent_unchanged_owner_renewal() {
             );
         }
     })
+}
+
+#[test]
+fn stale_handle_suspends_newest_same_policy_cut_during_replacement() {
+    run_local(dropped_follow_during_invalidation(false, true))
+}
+
+#[test]
+fn stale_handle_suspends_newest_same_policy_cut_on_expiry() {
+    run_local(dropped_follow_during_invalidation(true, true))
 }

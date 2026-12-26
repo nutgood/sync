@@ -3,6 +3,35 @@
 //! plaintext is projected. Snapshot/delta rows stay hidden until END.
 use super::*;
 use fsync_proto::references::Scope as Proof;
+use std::sync::{
+    Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// Readers that replay the same SDK journal share its validity. Revocation
+/// must hide every open copy without invalidating unrelated subscriptions.
+/// No handles are kept alive by the registry.
+#[derive(Default)]
+pub(crate) struct FeedHandles(BTreeMap<Vec<u8>, Weak<AtomicBool>>);
+
+impl FeedHandles {
+    fn attach(&mut self, marker: &[u8]) -> Arc<AtomicBool> {
+        if let Some(live) = self.0.get(marker).and_then(Weak::upgrade) {
+            return live;
+        }
+        self.0.retain(|_, view| view.strong_count() != 0);
+        let live = Arc::new(AtomicBool::new(true));
+        self.0.insert(marker.to_vec(), Arc::downgrade(&live));
+        live
+    }
+
+    fn suspend(&mut self, marker: &[u8]) -> Arc<AtomicBool> {
+        if let Some(previous) = self.0.remove(marker).and_then(|w| w.upgrade()) {
+            previous.store(false, Ordering::Release);
+        }
+        self.attach(marker)
+    }
+}
 
 /// One collection the current reader can see.
 #[derive(Clone)]
@@ -136,6 +165,7 @@ pub struct Subscription {
     snapshot_pages: u64,
     retained: Option<(Progress, Catalog)>,
     journal: Option<Journal>,
+    live: Option<Arc<AtomicBool>>,
     applying: bool,
     suspend: bool,
     cursor: Option<Bytes>,
@@ -171,6 +201,7 @@ impl Subscription {
             snapshot_pages: 0,
             retained: None,
             journal: None,
+            live: None,
             applying: false,
             suspend: false,
             cursor: None,
@@ -215,7 +246,13 @@ impl Subscription {
     /// Whether the last page or access check invalidated the continuation.
     /// An interrupted transport or lost acknowledgement alone does not.
     pub fn needs_snapshot(&self) -> bool {
-        self.restart || self.applying
+        self.restart || self.applying || self.superseded()
+    }
+
+    fn superseded(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| !live.load(Ordering::Acquire))
     }
 
     /// If a requested replacement failed before commit, distinguish an
@@ -262,7 +299,12 @@ impl Subscription {
 
     /// Most recent applied position and coverage status.
     pub fn progress(&self) -> Progress {
-        self.progress
+        let mut progress = self.progress;
+        if self.superseded() {
+            progress.complete = false;
+            progress.verified = false;
+        }
+        progress
     }
 
     /// Suspend local results. The next poll requests exactly one replacement
@@ -1070,7 +1112,11 @@ impl Library {
         let mut sub = Subscription::new(self.scope, filter, expected);
         let prefix = self.feed_key(filter, b'f')?;
         let marker = self.feed_key(filter, b'F')?;
-        sub.journal = self.inner.db.get_rec(table::META, &marker).await?;
+        {
+            let mut handles = self.inner.reference_lock.lock().await;
+            sub.journal = self.inner.db.get_rec(table::META, &marker).await?;
+            sub.live = Some(handles.attach(&marker));
+        }
         let j = sub.journal.clone().unwrap_or_default();
         if sub.journal.is_some() && j.end == 0 {
             sub.invalidate();
@@ -1148,7 +1194,7 @@ impl Library {
                 sub.suspend = false;
             }
         }
-        if sub.applying || (sub.restart && !sub.must_suspend()) {
+        if sub.superseded() || sub.applying || (sub.restart && !sub.must_suspend()) {
             *sub = self
                 .subscribe(sub.filter, sub.expected.iter().copied())
                 .await?;
@@ -1208,20 +1254,27 @@ impl Library {
     async fn suspend_journal(&self, sub: &mut Subscription) -> Result<(), Error> {
         let prefix = self.feed_key(sub.filter, b'f')?;
         let marker = self.feed_key(sub.filter, b'F')?;
-        let _guard = self.inner.reference_lock.lock().await;
-        if self
+        let mut handles = self.inner.reference_lock.lock().await;
+        let stored = self
             .inner
             .db
             .get_rec::<Journal>(table::META, &marker)
-            .await?
-            != sub.journal
+            .await?;
+        // A different handle may have advanced the data cut under the
+        // invalidated authority. Keep its newer floor and suspend that cut
+        // too. Only a distinct policy can supersede this invalidation.
+        let invalidated = sub
+            .journal
+            .as_ref()
+            .and_then(|j| j.head.as_ref())
+            .unwrap_or(&sub.policy);
+        if stored != sub.journal
+            && stored.as_ref().and_then(|j| j.head.as_ref()) != Some(invalidated)
         {
             return Err(changed());
         }
-        if sub.journal.as_ref().is_some_and(|j| j.end == 0) {
-            return Ok(());
-        }
-        let mut journal = sub.journal.clone().unwrap_or_else(|| Journal {
+        let suspended = stored.as_ref().is_some_and(|j| j.end == 0);
+        let mut journal = stored.unwrap_or_else(|| Journal {
             cut: sub.progress.cut,
             head: Some(sub.policy.clone()),
             published: sub.published,
@@ -1230,6 +1283,12 @@ impl Library {
         sub.progress.cut = journal.cut;
         sub.policy = journal.head.clone().ok_or_else(invalid)?;
         sub.published = journal.published;
+        if suspended {
+            sub.live = Some(handles.attach(&marker));
+            sub.pages = 0;
+            sub.journal = Some(journal);
+            return Ok(());
+        }
         journal.start = 0;
         journal.base = 0;
         journal.end = 0;
@@ -1240,6 +1299,7 @@ impl Library {
             prefix.clone(),
             store::prefix_end(&prefix).ok_or_else(invalid)?,
         );
+        sub.live = Some(handles.suspend(&marker));
         store::put_rec(&mut batch, table::META, marker, &journal);
         self.inner.db.commit(batch).await?;
         sub.pages = 0;

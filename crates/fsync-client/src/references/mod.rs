@@ -23,6 +23,7 @@ use crate::{
     keyring::keys::Deriver,
     store::{self, table},
 };
+pub(crate) use feed::FeedHandles;
 pub use feed::{
     Applied, Catalog, DirectRead, Progress, SharedCollection, SharedItem, SharedLink, Subscription,
 };
