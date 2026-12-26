@@ -1520,3 +1520,61 @@ fn interrupted_compaction_keeps_offline_views_only_while_authority_is_unchanged(
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(3));
     })
 }
+
+#[test]
+fn lost_replacement_after_cursor_expiry_cannot_expose_the_old_view_on_restart() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("view.sqlite");
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (mut lib, mut db, reader, mut view, _) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let mut sdk = reader.subscribe(None, []).await.unwrap();
+        assert!(reader.follow(&mut sdk, 1_048_576).await.unwrap().complete);
+        let prior = sdk.progress().cut;
+        change(&mut db, "DELETE FROM assets WHERE id=x'10'");
+        db.flush(&mut lib, 1).await.unwrap();
+        env.advance(Duration::from_secs(86_401));
+        let lose_snapshot = || {
+            let mut n = 0;
+            guest
+                .net
+                .on_request(Matcher::any("/v1/references/follow"), move |_| {
+                    n += 1;
+                    (n == 2).then(|| {
+                        fsync_e2e::Pre::Fail(fsync_client::TransportError::Unavailable(
+                            "offline".into(),
+                        ))
+                    })
+                });
+        };
+        lose_snapshot();
+        assert!(reader.follow(&mut sdk, 1_048_576).await.is_err());
+        assert!(sdk.catalog().is_none());
+        lose_snapshot();
+        assert!(view.follow(&reader, 1_048_576).await.is_err());
+        assert!(!view.status().unwrap().ready);
+        drop(sdk);
+        drop(view);
+        guest.net.set_offline(true);
+        let mut sdk = reader.subscribe(None, []).await.unwrap();
+        assert!(sdk.needs_snapshot() && sdk.catalog().is_none());
+        assert_eq!(sdk.progress().cut, prior);
+        let mut view = Binding::resume(Connection::open(file).unwrap(), &reader).unwrap();
+        assert!(!view.replay(&reader).await.unwrap().complete);
+        assert!(!view.status().unwrap().ready);
+        guest.net.set_offline(false);
+        assert!(reader.follow(&mut sdk, 1_048_576).await.unwrap().complete);
+        assert_eq!(sdk.catalog().unwrap().objects.len(), 1);
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(&view, "SELECT title FROM assets"),
+            V::Text("Snow".into())
+        );
+    })
+}

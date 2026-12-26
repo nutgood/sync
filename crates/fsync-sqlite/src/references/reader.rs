@@ -228,6 +228,12 @@ impl Binding {
                 self.invalidate()?;
                 return result;
             }
+            if !committing && sub.needs_snapshot() {
+                // Access was invalidated but even the first page of the
+                // replacement could not be fetched. Block an offline replay.
+                self.invalidate()?;
+                return result;
+            }
             if committing && !committed || sub.needs_snapshot() {
                 // An interrupted application transaction, including SQLITE_BUSY,
                 // leaves its prior page, cursor and acknowledged position intact.

@@ -3,21 +3,20 @@
 use super::*;
 
 pub(super) fn endpoint(db: &Connection, kind: u8, local: &[u8]) -> Result<(Endpoint, Hash32)> {
-    Ok(db.prepare_cached("SELECT alias,incarnation,head FROM __fsync_ref_map WHERE kind=?1 AND local=?2 AND active=1")?
+    db.prepare_cached("SELECT alias,incarnation,head FROM __fsync_ref_map WHERE kind=?1 AND local=?2 AND active=1")?
         .query_row(params![kind,local],|r|Ok((Endpoint{id:RefId(r.get(0)?),incarnation:r.get(1)?},Hash32(r.get(2)?))))
-        .optional()?.ok_or(Error::Stale)?)
+        .optional()?.ok_or(Error::Stale)
 }
 
 pub(super) fn association(db: &Connection, album: &[u8], asset: &[u8]) -> Result<(RefId, Hash32)> {
-    Ok(db
-        .prepare_cached(
-            "SELECT token,head FROM __fsync_ref_links WHERE album=?1 AND asset=?2 AND active=1",
-        )?
-        .query_row(params![album, asset], |r| {
-            Ok((RefId(r.get(0)?), Hash32(r.get(1)?)))
-        })
-        .optional()?
-        .ok_or(Error::Stale)?)
+    db.prepare_cached(
+        "SELECT token,head FROM __fsync_ref_links WHERE album=?1 AND asset=?2 AND active=1",
+    )?
+    .query_row(params![album, asset], |r| {
+        Ok((RefId(r.get(0)?), Hash32(r.get(1)?)))
+    })
+    .optional()?
+    .ok_or(Error::Stale)
 }
 
 fn local_id(db: &Connection, kind: u8, ep: &Endpoint, create: bool) -> Result<Vec<u8>> {

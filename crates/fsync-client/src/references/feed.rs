@@ -848,16 +848,22 @@ impl Subscription {
 // cursor distinguishes two subscribers that raced at the same position.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Journal {
+    cut: u64,
+    head: Option<Head>,
+    published: u64,
     end: u64,
     base: u64,
     start: u64,
     cursor: Bytes,
 }
 store::cbor_record!(Journal {
+    cut: "cut",
     end: "end",
     base: "base",
+    head: "head",
     start: "start",
-    cursor: "cursor"
+    cursor: "cursor",
+    published: "published"
 });
 
 struct Received {
@@ -926,6 +932,13 @@ impl Library {
         let marker = self.feed_key(filter, b'F')?;
         sub.journal = self.inner.db.get_rec(table::META, &marker).await?;
         let j = sub.journal.clone().unwrap_or_default();
+        if sub.journal.is_some() && j.end == 0 {
+            sub.invalidate();
+            sub.progress.cut = j.cut;
+            sub.published = j.published;
+            sub.policy = j.head.ok_or_else(invalid)?;
+            return Ok(sub);
+        }
         if j.start > j.base || j.base > j.end || (j.base == j.end && j.end != 0) {
             return Err(invalid());
         }
@@ -951,6 +964,7 @@ impl Library {
                         return Err(error);
                     }
                     sub.invalidate();
+                    self.suspend_journal(&mut sub).await?;
                     return Ok(sub);
                 }
                 next = next.checked_add(1).ok_or_else(invalid)?;
@@ -959,6 +973,9 @@ impl Library {
         if sub.journal.is_some()
             && (next != j.end
                 || sub.cursor.as_ref() != Some(&j.cursor)
+                || j.cut != sub.progress.cut
+                || j.published != sub.published
+                || j.head.as_ref() != Some(&sub.policy)
                 || (j.start < j.base) != sub.retained.is_some())
         {
             return Err(invalid());
@@ -971,7 +988,13 @@ impl Library {
     pub async fn follow(&self, sub: &mut Subscription, budget: u32) -> Result<Progress, Error> {
         let prefix = self.feed_key(sub.filter, b'f')?;
         let marker = self.feed_key(sub.filter, b'F')?;
-        let received = sub.receive(self, budget).await?;
+        let received = match sub.receive(self, budget).await {
+            Err(e) if sub.needs_snapshot() && sub.scope == self.scope => {
+                self.suspend_journal(sub).await?;
+                return Err(e);
+            }
+            result => result?,
+        };
         if !received.stats.idle {
             sub.applying = true;
             let result = self
@@ -982,9 +1005,57 @@ impl Library {
                 return Err(e);
             }
             sub.applying = false;
-            sub.acknowledge(self).await?;
+            if let Err(e) = sub.acknowledge(self).await {
+                if Subscription::invalidates_view(&e) {
+                    sub.invalidate();
+                    self.suspend_journal(sub).await?;
+                }
+                return Err(e);
+            }
         }
         Ok(received.stats)
+    }
+
+    // A client may go offline between a cursor invalidation and page one
+    // of the replacement. Persist that invalidation too. Retain the signed
+    // floor, never a readable fallback to pages from the former authority.
+    async fn suspend_journal(&self, sub: &mut Subscription) -> Result<(), Error> {
+        let prefix = self.feed_key(sub.filter, b'f')?;
+        let marker = self.feed_key(sub.filter, b'F')?;
+        let _guard = self.inner.reference_lock.lock().await;
+        if self
+            .inner
+            .db
+            .get_rec::<Journal>(table::META, &marker)
+            .await?
+            != sub.journal
+        {
+            return Err(changed());
+        }
+        let mut journal = sub.journal.clone().unwrap_or_else(|| Journal {
+            cut: sub.progress.cut,
+            head: Some(sub.policy.clone()),
+            published: sub.published,
+            ..Default::default()
+        });
+        sub.progress.cut = journal.cut;
+        sub.policy = journal.head.clone().ok_or_else(invalid)?;
+        sub.published = journal.published;
+        journal.start = 0;
+        journal.base = 0;
+        journal.end = 0;
+        journal.cursor = Bytes::default();
+        let mut batch = WriteBatch::default();
+        batch.delete_range(
+            table::META,
+            prefix.clone(),
+            store::prefix_end(&prefix).ok_or_else(invalid)?,
+        );
+        store::put_rec(&mut batch, table::META, marker, &journal);
+        self.inner.db.commit(batch).await?;
+        sub.pages = 0;
+        sub.journal = Some(journal);
+        Ok(())
     }
 
     async fn persist_page(
@@ -1027,6 +1098,9 @@ impl Library {
         }
         batch.put(table::META, key(journal.end), bytes);
         journal.end = journal.end.checked_add(1).ok_or_else(invalid)?;
+        journal.cut = sub.progress.cut;
+        journal.head = Some(sub.policy.clone());
+        journal.published = sub.published;
         journal.cursor = sub.cursor.clone().ok_or_else(invalid)?;
         store::put_rec(&mut batch, table::META, marker, &journal);
         self.inner.db.commit(batch).await?;
