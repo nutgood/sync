@@ -85,10 +85,12 @@ pub trait ManifestFetcher: Send + Sync + 'static {
 }
 
 /// reqwest: https only, no redirects, 10 s timeout, 64 KiB cap.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct HttpsManifestFetcher {
     client: reqwest::Client,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpsManifestFetcher {
     pub fn new() -> Result<Self, FetchError> {
         let client = reqwest::Client::builder()
@@ -102,6 +104,7 @@ impl HttpsManifestFetcher {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ManifestFetcher for HttpsManifestFetcher {
     fn fetch(&self, url: &str) -> BoxFut<'_, Result<Option<Bytes>, FetchError>> {
         let url = url.to_string();

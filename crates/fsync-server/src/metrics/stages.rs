@@ -1,7 +1,7 @@
 //! Fixed-cardinality timing for the work behind a signed read. Keep the
 //! counters separate from HTTP totals since a request can read many objects.
+use crate::runtime::Instant;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
 
 #[derive(Default)]
 pub struct Stages {

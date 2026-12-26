@@ -9,16 +9,20 @@ mod activity;
 mod admission;
 pub use admission::Work;
 pub(crate) use admission::{admit, maintenance};
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // No distributed lock retries.
 mod retry;
 pub use crate::cluster::ClusterStore;
 pub use activity::DatabaseActivity;
 pub(crate) mod deadlines;
 pub mod foundation;
 pub mod keys;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod postgres;
 pub mod sqlite;
 pub mod tables;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod volume;
+#[cfg(not(target_arch = "wasm32"))]
 pub use volume::{check_mount, migrate_postgres, verify_volume};
 
 use std::ops::Bound;
@@ -29,6 +33,7 @@ pub use foundation::FoundationConfig;
 #[cfg(feature = "foundationdb")]
 pub use foundation::FoundationStore;
 pub use keys::{K, KeyReader};
+#[cfg(not(target_arch = "wasm32"))]
 pub use postgres::{DatabaseConfig, PostgresStore};
 pub use retry::WriteRetry;
 pub use sqlite::{SqliteOptions, SqliteStore};
@@ -527,10 +532,16 @@ pub trait MetaStore: Send + Sync + 'static {
     /// Shared deployments must use the same transactional authority for
     /// admission, effects, operator samples and request limits.
     fn cluster_store(&self) -> Option<&dyn ClusterStore> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         self.postgres().map(|db| db as &dyn ClusterStore)
     }
 
     /// PostgreSQL-specific administrative access.
+    #[cfg(not(target_arch = "wasm32"))]
     fn postgres(&self) -> Option<&PostgresStore> {
         None
     }
@@ -644,7 +655,7 @@ where
         if report { Work::Report } else { Work::Read },
     )
     .await?;
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::runtime::blocking(move || {
         let _permit = permit;
         let mut slot_err: Option<E> = None;
         let mut slot_ok: Option<T> = None;
@@ -905,12 +916,12 @@ where
         let st = Arc::clone(&store);
         let turn = retry.enter().await.map_err(E::from)?;
         let permit = admit(st.as_ref(), Work::Write).await?;
-        let res = tokio::task::spawn_blocking(move || {
+        let res = crate::runtime::blocking(move || {
             let _permit = permit;
             #[cfg(not(feature = "foundationdb"))]
             let _turn = turn;
             #[cfg(feature = "foundationdb")]
-            let start = std::time::Instant::now();
+            let start = crate::runtime::Instant::now();
             let mut call = WriteCall {
                 f,
                 ok: None,
@@ -939,7 +950,7 @@ where
                 };
                 f = back;
                 retry = plan;
-                tokio::time::sleep(delay).await;
+                crate::runtime::time::sleep(delay).await;
                 attempt += 1;
             }
             Err(e) => return Err(E::from(join_error(e))),

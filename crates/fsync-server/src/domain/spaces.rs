@@ -48,6 +48,12 @@ fn summary(st: &AppState, tx: &mut dyn crate::ReadTx, a: &SpaceAuth) -> ApiResul
         .as_ref()
         .ok_or_else(|| ApiError::internal("space without head").space_id(a.space_id))?;
     Ok(SpaceSummary {
+        #[cfg(target_arch = "wasm32")]
+        inventory_at: {
+            let _ = (st, tx);
+            None
+        },
+        #[cfg(not(target_arch = "wasm32"))]
         inventory_at: if st.pools.enabled() {
             crate::pools::native::protected::requested(tx, a, h)?
         } else {
@@ -429,9 +435,9 @@ pub async fn log_get(
     if !recs.is_empty() {
         return Ok(encode_records(&recs));
     }
-    let deadline = tokio::time::Instant::now() + q.wait;
+    let deadline = crate::runtime::time::Instant::now() + q.wait;
     loop {
-        match tokio::time::timeout_at(deadline, bus.recv()).await {
+        match crate::runtime::time::timeout_at(deadline, bus.recv()).await {
             Err(_) => break,
             Ok(Ok(ev)) => match &*ev {
                 SpaceEvent::Batches { .. }

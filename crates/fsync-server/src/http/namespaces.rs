@@ -30,7 +30,7 @@ pub async fn namespace_info(st: &AppState, ns: &str) -> ApiResult<Value> {
         return Err(ApiError::invalid("not a valid namespace name"));
     }
     // Refresh if stale: synchronous, 5 s budget, falling back to the cached state.
-    match tokio::time::timeout(
+    match crate::runtime::time::timeout(
         GET_REFRESH_BUDGET,
         nsmanifest::refresh(st, ns, REFRESH_AFTER_MS),
     )

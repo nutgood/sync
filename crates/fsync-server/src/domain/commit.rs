@@ -529,6 +529,7 @@ pub fn commit_batch_tx(
     head_row.seq = seq;
     head_row.head = new_head.0;
     tables::space_head::T.put(tx, &tables::space_head::key(&space), &head_row)?;
+    #[cfg(not(target_arch = "wasm32"))]
     if state.pools.enabled() && crate::pools::native::wake(tx, &space, now)? {
         fx.notifies.push(Effect::Kick(Worker::NativeFiles));
     }

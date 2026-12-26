@@ -230,8 +230,27 @@ impl SqliteStore {
         self.reader_available.notify_one();
     }
 
+    fn read_once(conn: &Connection, f: &mut ReadFn<'_>) -> Result<(), StoreError> {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        conn.execute_batch("BEGIN").map_err(map_err)?;
+        let _guard = TxGuard { conn, open: true };
+        let mut tx = SqlTx::new(conn);
+        let r = f(&mut tx);
+        // Read-only: ending the snapshot by rollback is equivalent to COMMIT and
+        // cannot fail with BUSY. The guard does it, then the lease returns the
+        // connection to the pool.
+        match (r, tx.outcome()) {
+            (_, Some(StoreError::Conflict)) => Err(StoreError::Conflict),
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(e)) => Err(e),
+            (Err(e), _) => Err(e),
+        }
+    }
+
     /// One attempt of a write transaction.
-    fn write_once(&self, conn: &Connection, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
+    fn write_once(conn: &Connection, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
         if !conn.is_autocommit() {
             // Left open by an earlier failure; never build on it.
             let _ = conn.execute_batch("ROLLBACK");
@@ -263,7 +282,7 @@ impl SqliteStore {
     fn write_locked(&self, conn: &Connection, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
         let mut attempt = 0;
         loop {
-            match self.write_once(conn, f) {
+            match Self::write_once(conn, f) {
                 Err(StoreError::Conflict) if attempt < self.opts.write_retries => {
                     attempt += 1;
                     std::thread::sleep(super::write_backoff(attempt));
@@ -335,26 +354,37 @@ impl MetaStore for SqliteStore {
                 "reader lease without connection".into(),
             ));
         };
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        conn.execute_batch("BEGIN").map_err(map_err)?;
-        let _guard = TxGuard { conn, open: true };
-        let mut tx = SqlTx::new(conn);
-        let r = f(&mut tx);
-        // Read-only: ending the snapshot by rollback is equivalent to COMMIT and
-        // cannot fail with BUSY. The guard does it, then the lease returns the
-        // connection to the pool.
-        match (r, tx.outcome()) {
-            (_, Some(StoreError::Conflict)) => Err(StoreError::Conflict),
-            (Ok(()), None) => Ok(()),
-            (Ok(()), Some(e)) => Err(e),
-            (Err(e), _) => Err(e),
-        }
+        Self::read_once(conn, f)
     }
 
     fn write(&self, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
         self.write_locked(&self.lock_writer(), f)
+    }
+}
+
+/// A private SQLite database for an embedded server. In-memory SQLite does
+/// not support WAL. All transactions share one connection and use the same
+/// schema, SQL, rollback guard and conflict rules as the file-backed store.
+pub struct EmbeddedSqlite(Mutex<Connection>);
+
+impl EmbeddedSqlite {
+    pub fn open() -> Result<Self, StoreError> {
+        let db = Connection::open_in_memory().map_err(map_err)?;
+        db.execute_batch("PRAGMA temp_store = MEMORY")
+            .map_err(map_err)?;
+        db.set_prepared_statement_cache_capacity(512);
+        init_schema(&db)?;
+        Ok(Self(Mutex::new(db)))
+    }
+}
+
+impl MetaStore for EmbeddedSqlite {
+    fn read(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError> {
+        SqliteStore::read_once(&self.0.lock().unwrap_or_else(|e| e.into_inner()), f)
+    }
+
+    fn write(&self, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
+        SqliteStore::write_once(&self.0.lock().unwrap_or_else(|e| e.into_inner()), f)
     }
 }
 
@@ -755,6 +785,38 @@ mod tests {
     }
 
     /// server.md S-5.2: pragmas on every connection (writer and readers).
+    #[test]
+    fn embedded_transactions_share_the_schema_and_roll_back_atomically() {
+        let db = EmbeddedSqlite::open().unwrap();
+        let write = |tx: &mut dyn WriteTx| {
+            tx.put(Table::Blob, b"a", b"x")?;
+            tx.add(Table::ChunkRef, b"a", 2)
+        };
+        db.write(&mut |tx| write(tx)).unwrap();
+        assert!(
+            db.write(&mut |tx| {
+                tx.put(Table::Blob, b"a", b"y")?;
+                tx.add(Table::ChunkRef, b"a", -2)?;
+                Err(StoreError::Aborted)
+            })
+            .is_err()
+        );
+        db.read(&mut |tx| {
+            assert_eq!(tx.get(Table::Blob, b"a")?, Some(b"x".to_vec()));
+            assert_eq!(tx.counter(Table::ChunkRef, b"a")?, 2);
+            Ok(())
+        })
+        .unwrap();
+        let other = EmbeddedSqlite::open().unwrap();
+        other
+            .read(&mut |tx| {
+                assert_eq!(tx.get(Table::Blob, b"a")?, None);
+                assert_eq!(tx.counter(Table::ChunkRef, b"a")?, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn pragmas_applied_on_every_connection() {
         let d = tempfile::tempdir().unwrap();

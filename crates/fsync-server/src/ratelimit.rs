@@ -6,11 +6,12 @@
 //! cluster time from the active coordinator. Exceeding a bucket is `rate_limited` with
 //! `retry_after = ceil(seconds until one token)`.
 
+use crate::runtime::Instant;
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fsync_proto::ErrorCode;
 
@@ -408,7 +409,7 @@ async fn shared<T: Send + 'static>(
         let (db, operation) = (store.clone(), f.clone());
         async move {
             let permit = crate::store::admit(db.as_ref(), crate::store::Work::RateLimit).await?;
-            tokio::task::spawn_blocking(move || {
+            crate::runtime::blocking(move || {
                 let _permit = permit;
                 let backend = db
                     .cluster_store()
@@ -437,7 +438,7 @@ where
             // A confirmed conflict has applied no debit. Release both the
             // blocking worker and the rate slot before retrying with jitter.
             Err(StoreError::Conflict) if retry < 32 && start.elapsed() < Duration::from_secs(4) => {
-                tokio::time::sleep(crate::store::write_backoff(retry.min(3))).await;
+                crate::runtime::time::sleep(crate::store::write_backoff(retry.min(3))).await;
                 retry += 1;
             }
             Err(err) => {

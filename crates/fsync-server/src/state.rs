@@ -22,6 +22,7 @@ use crate::idempotency::IdemLocks;
 use crate::mail::{Email, Mailer};
 pub use crate::metrics::{StageActivity, Stages};
 use crate::nsmanifest::{ManifestFetcher, MeteringKeys};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::oidc_dev::DevIssuer;
 use crate::ratelimit::RateLimiter;
 use crate::store::MetaStore;
@@ -42,6 +43,7 @@ pub struct AppInner {
     pub manifests: Arc<dyn ManifestFetcher>,
     pub id_tokens: Arc<dyn IdTokenVerifier>,
     /// The bundled dev issuer (S-13.1), when enabled.
+    #[cfg(not(target_arch = "wasm32"))]
     pub dev_issuer: Option<Arc<DevIssuer>>,
     pub hub: Hub,
     pub(crate) coordination: crate::cluster::Coordination,

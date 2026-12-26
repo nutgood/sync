@@ -12,6 +12,7 @@
 
 pub mod blob;
 pub mod clock;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // No replica supervisor in a worker.
 mod cluster;
 pub mod config;
 pub mod ids;
@@ -26,32 +27,46 @@ pub mod http;
 pub mod hub;
 pub mod idempotency;
 pub mod mail;
+#[cfg_attr(target_arch = "wasm32", path = "metrics/stages.rs")]
 mod metrics;
 pub mod nsmanifest;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod oidc_dev;
 pub mod pools;
 pub mod ratelimit;
+mod runtime;
 pub mod state;
 pub mod workers;
 
 #[cfg(feature = "testing")]
 pub mod testing;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-pub use auth::{IdTokenVerifier, JwksVerifier, Principal, SessionCtx, VerifiedIdentity};
-pub use blob::{BlobError, BlobKey, BlobStore, ChunkLocks, FsBlobStore};
+#[cfg(not(target_arch = "wasm32"))]
+pub use auth::JwksVerifier;
+pub use auth::{IdTokenVerifier, Principal, SessionCtx, VerifiedIdentity};
+#[cfg(not(target_arch = "wasm32"))]
+pub use blob::FsBlobStore;
+pub use blob::{BlobError, BlobKey, BlobStore, ChunkLocks};
 pub use clock::{Clock, DAY, ManualClock, Ms, OffsetClock, SystemClock};
 pub use cluster::{Replica, ReplicaSample};
 pub use config::{Config, ConfigError};
 pub use error::{ApiError, ApiResult};
-pub use mail::{DirMailer, Email, LogMailer, Mailer, MemoryMailer};
-pub use nsmanifest::{HttpsManifestFetcher, ManifestFetcher, StaticManifestFetcher};
+#[cfg(not(target_arch = "wasm32"))]
+pub use mail::DirMailer;
+pub use mail::{Email, LogMailer, Mailer, MemoryMailer};
+#[cfg(not(target_arch = "wasm32"))]
+pub use nsmanifest::HttpsManifestFetcher;
+pub use nsmanifest::{ManifestFetcher, StaticManifestFetcher};
 pub use state::{AppState, Effect};
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::{DatabaseConfig, PostgresStore};
 pub use store::{
-    DatabaseConfig, Dir, KeyRange, MetaStore, PostgresStore, ReadTx, SqliteOptions, SqliteStore,
-    StoreError, Table, TableKind, WriteTx, run_read, run_write,
+    Dir, KeyRange, MetaStore, ReadTx, SqliteOptions, SqliteStore, StoreError, Table, TableKind,
+    WriteTx, run_read, run_write,
 };
 pub use workers::{WorkReport, Worker, Workers};
 
@@ -63,6 +78,7 @@ pub enum StartError {
     #[error(transparent)]
     Storage(#[from] StorageOpenError),
     #[error(transparent)]
+    #[cfg(not(target_arch = "wasm32"))]
     DevIssuer(#[from] oidc_dev::DevIssuerError),
     #[error("ID token verifier: {0}")]
     IdTokens(#[from] auth::IdTokenError),
@@ -81,6 +97,7 @@ pub struct ServerDeps {
 }
 
 /// `fsync@<host of public_url>`.
+#[cfg(not(target_arch = "wasm32"))]
 fn mail_from(cfg: &Config) -> String {
     let rest = cfg
         .public_url
@@ -107,6 +124,7 @@ pub fn dev_issuer_url(cfg: &Config) -> String {
     format!("{}/oidc", cfg.public_url)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ServerDeps {
     /// PostgreSQL or SQLite at `<data_dir>/meta.sqlite3`, files at `<data_dir>/blobs`, `SystemClock`,
     /// the mailer from config, the HTTPS manifest fetcher, and the JWKS verifier (with
@@ -154,6 +172,7 @@ impl Server {
     /// Builds the application state. Loads (or creates) the dev issuer key when enabled.
     pub async fn new(mut cfg: Config, deps: ServerDeps) -> Result<Server, StartError> {
         cfg.validate()?;
+        #[cfg(not(target_arch = "wasm32"))]
         let dev_issuer = if cfg.oidc.dev_issuer {
             if !cfg.public_url_is_loopback() {
                 tracing::warn!(
@@ -204,6 +223,7 @@ impl Server {
             mailer: deps.mailer,
             manifests: deps.manifests,
             id_tokens: deps.id_tokens,
+            #[cfg(not(target_arch = "wasm32"))]
             dev_issuer,
             hub: hub::Hub::new(),
             idem: idempotency::IdemLocks::new(),
@@ -237,6 +257,7 @@ impl Server {
 
     /// Serves on `listener` until `shutdown` resolves (S-1.3). Starts the periodic
     /// workers iff `workers.enabled`. Realtime connections are closed at shutdown.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn serve(
         self,
         listener: tokio::net::TcpListener,
@@ -248,6 +269,7 @@ impl Server {
 
     /// Like [`Self::serve`], for hosts adding their own UI and identity routes to
     /// [`Self::router`]. Keeps worker and connection shutdown under the same lifecycle.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn serve_router(
         self,
         app: axum::Router,
@@ -322,6 +344,7 @@ pub enum StorageOpenError {
 
 /// Open only the transactional database. Operator commands must never
 /// clear temporary files while the server is running.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
     let db = open_database(cfg).await?;
     if let Some(s3) = &cfg.s3 {
@@ -332,6 +355,7 @@ pub async fn open_metadata(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreErro
     Ok(db)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || -> Result<Arc<dyn MetaStore>, StoreError> {
@@ -388,6 +412,7 @@ async fn open_database(cfg: &Config) -> Result<Arc<dyn MetaStore>, StoreError> {
 /// Storage part of startup (server.md S-15.3): creates `data_dir`, empties
 /// `<data_dir>/tmp`, opens PostgreSQL or the default SQLite metadata store
 /// and the file blob store at `<data_dir>/blobs` (emptying its `.tmp`, S-6.2).
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn open_storage(
     cfg: &Config,
 ) -> Result<(Arc<dyn MetaStore>, FsBlobStore), StorageOpenError> {
@@ -406,6 +431,7 @@ pub async fn open_storage(
 
 /// Open the configured metadata and ciphertext backends. A replica's upload
 /// spool is private to that replica, even when its object store is shared.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn open_backends(
     cfg: &Config,
 ) -> Result<(Arc<dyn MetaStore>, Arc<dyn BlobStore>), StorageOpenError> {
@@ -420,6 +446,7 @@ pub async fn open_backends(
     Ok((meta, Arc::new(blobs)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn reset_tmp(cfg: &Config) -> Result<(), StorageOpenError> {
     let tmp = cfg.tmp_dir();
     match tokio::fs::remove_dir_all(&tmp).await {

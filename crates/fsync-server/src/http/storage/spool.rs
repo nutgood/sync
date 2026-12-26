@@ -7,18 +7,20 @@
 //! with a retryable error.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{ErrorKind, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::runtime::time::Instant;
 use axum::body::{Body, BodyDataStream, HttpBody};
 use bytes::Bytes;
 use fsync_proto::ErrorCode;
 use futures_util::StreamExt;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Notify;
-use tokio::time::Instant;
 
 use crate::config::UploadConfig;
 use crate::error::{ApiError, ApiResult};
@@ -315,7 +317,10 @@ impl Uploads {
                 Ok(permit) => return Ok(permit),
                 Err(e) => full = e,
             }
-            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+            if crate::runtime::time::timeout_at(deadline, freed)
+                .await
+                .is_err()
+            {
                 return Err(full.into());
             }
         }
@@ -351,7 +356,7 @@ impl Upload {
 
     pub(crate) async fn next(&mut self) -> ApiResult<Option<Bytes>> {
         let started = Instant::now();
-        let frame = tokio::time::timeout(self.left, self.stream.next())
+        let frame = crate::runtime::time::timeout(self.left, self.stream.next())
             .await
             .map_err(|_| ApiError::unavailable().detail("the upload body stalled"))?;
         self.left = self.left.saturating_sub(started.elapsed());
@@ -369,12 +374,14 @@ impl Upload {
 }
 
 /// The path of a scratch file. Dropped after its last file handle.
+#[cfg(not(target_arch = "wasm32"))]
 struct Scratch {
     path: PathBuf,
     permit: Permit,
     empty: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.path)
@@ -387,10 +394,12 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type SpoolFile = tokio::io::BufWriter<tokio::fs::File>;
 
 /// The request's spool file. Closed and removed when dropped, also when the
 /// client disconnects and the handler future is dropped.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct Spool {
     open: Option<(SpoolFile, Scratch)>,
     position: Option<u64>,
@@ -398,6 +407,7 @@ pub(super) struct Spool {
     left: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn storage(what: &str, e: std::io::Error) -> ApiError {
     match e.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
@@ -408,6 +418,7 @@ fn storage(what: &str, e: std::io::Error) -> ApiError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Spool {
     pub(super) async fn create(dir: PathBuf, permit: Permit) -> ApiResult<Spool> {
         let r = crate::ids::random_bytes::<16>()?;
@@ -415,7 +426,7 @@ impl Spool {
         let left = permit.bytes;
         // If the request is cancelled here, the task still owns the file and
         // its reservation, and drops both once the open completes.
-        let (file, scratch) = tokio::task::spawn_blocking(move || {
+        let (file, scratch) = crate::runtime::blocking(move || {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -486,6 +497,7 @@ impl Spool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Spool {
     fn drop(&mut self) {
         if let Some((file, scratch)) = self.open.take() {
@@ -504,9 +516,10 @@ impl Drop for Spool {
 
 /// A cancelled write keeps running on the blocking pool with its own handle, and
 /// an unlinked file uses space until the last handle closes. Wait for it first.
+#[cfg(not(target_arch = "wasm32"))]
 async fn remove(file: SpoolFile, mut scratch: Scratch) {
     let file = file.into_inner().into_std().await;
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::runtime::blocking(move || {
         // Discard dirty pages instead of flushing them on close, as NFS does.
         scratch.empty = file.set_len(0).is_ok();
         drop(file);
@@ -514,6 +527,12 @@ async fn remove(file: SpoolFile, mut scratch: Scratch) {
     })
     .await;
 }
+
+#[cfg(target_arch = "wasm32")]
+#[path = "memory.rs"]
+mod memory;
+#[cfg(target_arch = "wasm32")]
+pub(super) use memory::Spool;
 
 #[cfg(test)]
 mod tests {

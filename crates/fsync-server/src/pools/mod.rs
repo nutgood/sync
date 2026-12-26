@@ -1,24 +1,34 @@
 //! Placement is operator metadata, separate from the signed confidentiality
 //! profile. Existing spaces never consult defaults. Each object generation and
 //! cleanup intent carries its own immutable destination, even during a move.
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
+#[cfg(not(target_arch = "wasm32"))]
 mod control;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod moves;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod native;
+#[cfg(not(target_arch = "wasm32"))]
 pub use control::{Change, ControlError, OperatorPage, OperatorSpace};
+#[cfg(not(target_arch = "wasm32"))]
 pub use moves::{Progress, Stage};
+#[cfg(not(target_arch = "wasm32"))]
 pub use native::restore::{RestoreReview, verify_native_restore};
 #[cfg(target_os = "linux")]
 mod disk;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::blob::s3::S3BlobStore;
 use crate::store::tables::{decode_row, encode_row};
 use crate::{
-    ApiError, ApiResult, BlobError, BlobStore, Config, Dir, KeyRange, MetaStore, ReadTx,
-    StorageOpenError, StoreError, Table, WriteTx, run_read, run_write,
+    ApiError, ApiResult, BlobError, BlobStore, Config, MetaStore, ReadTx, StorageOpenError,
+    StoreError, Table, WriteTx,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{Dir, KeyRange, run_read, run_write};
 use fsync_proto::{Confidentiality, api::SpacePolicy};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -26,10 +36,12 @@ use std::{collections::BTreeMap, sync::Arc};
 type Space = [u8; 16];
 type Account = [u8; 32];
 type PoolId = [u8; 16];
+#[cfg(not(target_arch = "wasm32"))]
 const REGISTRY: &[u8] = b"storage/pool/1/";
 const BINDING: &[u8] = b"storage/space/1/";
 const USER: &[u8] = b"storage/user/1/";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn invalid(detail: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!("storage pools: {detail}"))
 }
@@ -120,6 +132,7 @@ impl Defaults {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct Record {
     #[serde(with = "serde_bytes")]
     location: [u8; 32],
@@ -131,11 +144,18 @@ struct Record {
 enum Backend {
     #[cfg(target_os = "linux")]
     Disk(disk::Disk),
+    #[cfg(not(target_arch = "wasm32"))]
     S3(S3BlobStore),
 }
 
 impl Backend {
     fn store(&self, space: &Space) -> Arc<dyn BlobStore> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = space;
+            match *self {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         match self {
             #[cfg(target_os = "linux")]
             Self::Disk(disk) => disk.for_space(space),
@@ -156,10 +176,12 @@ pub struct Pools {
     names: BTreeMap<String, PoolInfo>,
     defaults: Defaults,
     configured: BTreeMap<Account, Defaults>,
+    #[cfg(not(target_arch = "wasm32"))]
     imports: BTreeMap<Space, config::Import>,
 }
 
 impl Pools {
+    #[cfg(not(target_arch = "wasm32"))]
     fn validate(&self, policy: SpacePolicy, defaults: &Defaults) -> Result<(), StoreError> {
         if defaults.home.is_some_and(|mode| !policy.allows(mode)) {
             return Err(invalid(
@@ -174,6 +196,7 @@ impl Pools {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn from_settings(cfg: &Config, settings: &config::Settings) -> Result<Self, StoreError> {
         let mut pools = Self {
             defaults: settings.defaults.clone(),
@@ -220,6 +243,13 @@ impl Pools {
         Ok(pools)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn open(_: &Config, _: Arc<dyn MetaStore>) -> Result<Self, StorageOpenError> {
+        // Embedded hosts only use the BlobStore passed to Server::new.
+        Ok(Self::default())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn open(
         cfg: &Config,
         db: Arc<dyn MetaStore>,

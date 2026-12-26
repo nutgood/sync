@@ -20,13 +20,8 @@ name = "fsync-server"
 path = "src/main.rs"
 
 [dependencies]
-foundationdb = { version = "0.12.0", default-features = false, features = ["fdb-7_4", "embedded-fdb-include"], optional = true }
-pollster = { workspace = true, optional = true }
-rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "zeroize"], optional = true }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"], optional = true }
 fsync-proto.workspace = true
 fsync-client.workspace = true
-fsync-client-native.workspace = true
 fsync-crypto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,7 +31,6 @@ base64.workspace = true
 blake3.workspace = true
 lru.workspace = true
 getrandom.workspace = true
-tokio.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint"] }
 ciborium.workspace = true
 serde_bytes.workspace = true
@@ -44,18 +38,38 @@ bytes = { workspace = true, features = ["serde"] }
 toml.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
-axum.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 http-body-util.workspace = true
 futures-util.workspace = true
+sha2.workspace = true
+async-trait = "0.1.92"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The embedded server dispatches HTTP requests directly, without a socket runtime.
+tokio = { version = "1.54.2", features = ["sync", "rt", "macros", "time", "io-util"] }
+axum = { version = "0.8.9", default-features = false, features = ["json", "query", "matched-path", "original-uri", "macros"] }
+rusqlite = { workspace = true, features = ["wasm-bindgen"] }
+web-time = "1.1.0"
+tokio-tungstenite = { version = "0.30.0", default-features = false }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+foundationdb = { version = "0.12.0", default-features = false, features = ["fdb-7_4", "embedded-fdb-include"], optional = true }
+pollster = { workspace = true, optional = true }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "zeroize"], optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"], optional = true }
+fsync-client-native.workspace = true
+tokio.workspace = true
+axum.workspace = true
 hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 tokio-tungstenite.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 jsonwebtoken.workspace = true
 p256.workspace = true
-sha2.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
 tempfile.workspace = true
@@ -64,7 +78,6 @@ tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
 rustls = "0.23.49"
 webpki-roots = "1.0.12"
-async-trait = "0.1.92"
 quick-xml = { version = "0.41.0", features = ["serialize"] }
 # 0.14.3 raised the minimum supported Rust version to 1.95.
 object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }

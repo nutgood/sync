@@ -3,12 +3,12 @@
 //! its pending intent atomically with the verified chunk's metadata.
 use super::manifests::{StageCtx, stage_stored};
 use super::state::{Need, authorize_space};
+use crate::runtime::time::Instant;
 use crate::store::tables::{self, ObjectReapRow, object_reap};
 use crate::{
     ApiError, ApiResult, AppState, BlobKey, DAY, Ms, Principal, StoreError, WriteTx, run_write,
 };
 use std::time::Duration;
-use tokio::time::Instant;
 mod upload;
 pub(crate) use upload::{Upload, authorize_upload, upload};
 
@@ -260,7 +260,7 @@ async fn delete_page(
             .chunks(BULK_REQUEST)
             .map(|part| {
                 let request = bulk.delete_many(part.iter().map(|(_, k)| *k).collect());
-                tokio::time::timeout(timeout, request)
+                crate::runtime::time::timeout(timeout, request)
             })
             .collect::<Vec<_>>();
         for keys in futures_util::future::join_all(requests)
@@ -277,7 +277,7 @@ async fn delete_page(
     }
     stream::iter(batch)
         .map(|(key, object)| async move {
-            let result = tokio::time::timeout(timeout, blobs.delete(object)).await;
+            let result = crate::runtime::time::timeout(timeout, blobs.delete(object)).await;
             (key, matches!(result, Ok(Ok(()))))
         })
         .buffer_unordered(DELETES)
@@ -371,7 +371,7 @@ async fn reap_within(
                     };
                     if place.is_some()
                         && !matches!(
-                            tokio::time::timeout(limits.delete, store.check()).await,
+                            crate::runtime::time::timeout(limits.delete, store.check()).await,
                             Ok(Ok(()))
                         )
                     {

@@ -15,14 +15,19 @@
 //! Streaming uploads use [`authenticate_session_headers`] + [`PendingSession::finish`]
 //! instead (S-10.6.3).
 
+#[cfg_attr(target_arch = "wasm32", path = "identity.rs")]
 pub mod idtoken;
 pub mod request_mac;
 pub mod session;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, FromRequest, Request};
+#[cfg(not(target_arch = "wasm32"))]
+use axum::extract::ConnectInfo;
+use axum::extract::{FromRequest, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, header};
 use bytes::Bytes;
@@ -32,7 +37,9 @@ use fsync_proto::ErrorCode;
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 
-pub use idtoken::{IdTokenError, IdTokenVerifier, JwksVerifier, VerifiedIdentity};
+#[cfg(not(target_arch = "wasm32"))]
+pub use idtoken::JwksVerifier;
+pub use idtoken::{IdTokenError, IdTokenVerifier, VerifiedIdentity};
 
 use crate::clock::Ms;
 use crate::error::{ApiError, ApiResult};
@@ -154,6 +161,12 @@ pub fn client_ip(state: &AppState, headers: &HeaderMap, ext: &axum::http::Extens
     {
         return ip;
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ext;
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     ext.get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))

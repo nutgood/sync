@@ -5,11 +5,15 @@
 //! SMTP is out of scope for milestone 1; `DirMailer` writes an outbox that an operator can
 //! relay.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::blob::BoxFut;
-use crate::clock::{Clock, Ms};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::clock::Clock;
+use crate::clock::Ms;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::ids;
 
 /// One message.
@@ -46,12 +50,14 @@ impl Mailer for LogMailer {
 }
 
 /// Writes `<dir>/<ms>-<random>.eml` (RFC 5322, text/plain UTF-8).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct DirMailer {
     dir: PathBuf,
     from: String,
     clock: std::sync::Arc<dyn Clock>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DirMailer {
     /// `from` is the `From:` address (e.g. `fsync@<host>`).
     pub fn new(dir: PathBuf, from: String, clock: std::sync::Arc<dyn Clock>) -> Self {
@@ -101,6 +107,7 @@ pub fn render_eml(from: &str, m: &Email, now: Ms, message_id: &str) -> Result<St
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Mailer for DirMailer {
     fn send(&self, m: Email) -> BoxFut<'_, Result<(), MailError>> {
         Box::pin(async move {

@@ -5,6 +5,7 @@ mod foundation;
 pub use backend::ClusterStore;
 mod events;
 mod live;
+#[cfg(not(target_arch = "wasm32"))]
 mod postgres;
 mod status;
 pub use status::{Replica, ReplicaSample};
@@ -34,7 +35,7 @@ pub(crate) struct Coordination {
     probe: Arc<tokio::sync::Semaphore>,
     pub(crate) wake: tokio::sync::Notify,
     pub(crate) live_dropped: std::sync::atomic::AtomicU64,
-    started: std::time::Instant,
+    started: crate::runtime::Instant,
     relay_polls: std::sync::atomic::AtomicU64,
     relay_records: std::sync::atomic::AtomicU64,
     relay_gap_ms: std::sync::atomic::AtomicU64,
@@ -53,7 +54,7 @@ impl Coordination {
             probe: Arc::new(tokio::sync::Semaphore::new(1)),
             wake: tokio::sync::Notify::new(),
             live_dropped: std::sync::atomic::AtomicU64::new(0),
-            started: std::time::Instant::now(),
+            started: crate::runtime::Instant::now(),
             relay_polls: Default::default(),
             relay_records: Default::default(),
             relay_gap_ms: Default::default(),

@@ -48,8 +48,12 @@ pub async fn run(state: &AppState, w: Worker) -> Result<u64, ApiError> {
         Worker::StagedChunks => expire_staged_chunks(state).await,
         Worker::Gc => run_gc(state).await,
         Worker::BlobDeletes => run_blob_deletes(state).await,
+        #[cfg(not(target_arch = "wasm32"))]
         Worker::NativeFiles => crate::pools::native::run(state).await,
+        #[cfg(not(target_arch = "wasm32"))]
         Worker::StorageMoves => crate::pools::moves::run(state).await,
+        #[cfg(target_arch = "wasm32")]
+        Worker::StorageMoves | Worker::NativeFiles => Ok(0),
         Worker::Resets
         | Worker::NamespaceRefresh
         | Worker::Housekeeping
@@ -212,6 +216,7 @@ pub async fn run_gc(state: &AppState) -> Result<u64, ApiError> {
 /// that no `blob[C]` row came back (a concurrent upload), delete the file, then the queue
 /// row. Runs until the queue is empty.
 pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
+    #[cfg(not(target_arch = "wasm32"))]
     if state.pools.enabled() && !state.blobs.shared() {
         crate::pools::moves::release_files(state).await?;
     }

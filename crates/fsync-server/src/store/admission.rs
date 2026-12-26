@@ -32,7 +32,7 @@ pub(crate) async fn admit(
     let Some(slots) = store.slots(work) else {
         return Ok(None);
     };
-    let slot = tokio::time::timeout(Duration::from_secs(4), slots.acquire_owned())
+    let slot = crate::runtime::time::timeout(Duration::from_secs(4), slots.acquire_owned())
         .await
         .map_err(|_| StoreError::PoolBusy)?
         .map_err(|_| StoreError::PoolBusy)?;

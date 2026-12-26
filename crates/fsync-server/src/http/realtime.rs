@@ -23,9 +23,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::runtime::JoinHandle;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::Router;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::extract::{Request, State};
+#[cfg(not(target_arch = "wasm32"))]
 use axum::response::{IntoResponse, Response};
+#[cfg(not(target_arch = "wasm32"))]
 use axum::routing::get;
 use bytes::Bytes;
 use fsync_proto::ErrorCode;
@@ -38,10 +43,11 @@ use fsync_proto::realtime::{
     Welcome, batches_body, keyring_body, message_bytes, split_message,
 };
 use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc};
-use tokio::task::JoinHandle;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::auth::PublicIp;
 use crate::auth::session::{SessionLookup, lookup_session};
-use crate::auth::{Principal, PublicIp, SessionCtx};
+use crate::auth::{Principal, SessionCtx};
 use crate::clock::Ms;
 use crate::domain::commit::{self, Caller};
 use crate::domain::keyring::append_keyring;
@@ -95,6 +101,7 @@ pub const OUT_QUEUE: usize = 256;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Suggested wait after an upgrade refused for lack of capacity.
+#[cfg(not(target_arch = "wasm32"))]
 const RETRY_AFTER_SECS: u64 = 10;
 
 /// Close codes (S-11.1, S-11.2).
@@ -106,12 +113,14 @@ pub mod close {
     pub const UNAUTHORIZED: u16 = 4401;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn routes() -> Router<AppState> {
     Router::new().route("/v1/realtime", get(upgrade))
 }
 
 /// `GET /v1/realtime`: requires the `fsync.v1` subprotocol (else 400
 /// `invalid_request`) and a free connection slot (else 503 `unavailable`).
+#[cfg(not(target_arch = "wasm32"))]
 async fn upgrade(State(st): State<AppState>, _ip: PublicIp, request: Request) -> Response {
     let (response, socket) = match socket::upgrade(request) {
         Ok(upgrade) => upgrade,
@@ -123,13 +132,27 @@ async fn upgrade(State(st): State<AppState>, _ip: PublicIp, request: Request) ->
             .retry_after(RETRY_AFTER_SECS)
             .into_response();
     };
-    tokio::spawn(async move {
+    crate::runtime::spawn(async move {
         if let Some(socket) = socket.await {
             let (sink, inbox) = socket::split(socket);
             run(st, share, sink, inbox).await;
         }
     });
     response
+}
+
+/// Connect to the ordinary realtime service over a bounded in-process byte
+/// stream. Only the HTTP upgrade is skipped. Both ends still use WebSocket
+/// frames, HELLO/CHALLENGE/PROVE, the hub and the subscription limits.
+#[cfg(target_arch = "wasm32")]
+pub async fn connect(
+    st: AppState,
+) -> ApiResult<tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>> {
+    let share = st.realtime.admit().ok_or_else(ApiError::unavailable)?;
+    let (client, server) = socket::pair().await;
+    let (sink, inbox) = socket::split(server);
+    wasm_bindgen_futures::spawn_local(run(st, share, sink, inbox));
+    Ok(client)
 }
 
 fn encode(id: u64, frame: Frame) -> Bytes {
@@ -186,7 +209,7 @@ async fn run(st: AppState, share: Arc<Share>, sink: Outgoing, mut inbox: Inbox) 
 /// S-11.2: HELLO → CHALLENGE → PROVE → WELCOME within 10 s; anything else closes 4400,
 /// authentication failures `REJECT unauthorized` and close 4401.
 async fn handshake(st: &AppState, inbox: &mut Inbox, out: &Outbox) -> Option<SessionLookup> {
-    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let deadline = crate::runtime::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let fail = |code: u16, reason: &'static str| {
         let out = out.clone();
         async move { out.close(code, reason).await }
@@ -197,7 +220,10 @@ async fn handshake(st: &AppState, inbox: &mut Inbox, out: &Outbox) -> Option<Ses
         }
     };
     // 1. HELLO
-    let m = match tokio::time::timeout_at(deadline, inbox.next()).await.ok() {
+    let m = match crate::runtime::time::timeout_at(deadline, inbox.next())
+        .await
+        .ok()
+    {
         Some(Incoming::Binary(m)) if m.bytes.len() <= MAX_HANDSHAKE_MESSAGE => {
             fsync_proto::from_slice::<Message>(&m.bytes).ok()
         }
@@ -238,7 +264,10 @@ async fn handshake(st: &AppState, inbox: &mut Inbox, out: &Outbox) -> Option<Ses
     ))
     .await;
     // 3. PROVE
-    let m = match tokio::time::timeout_at(deadline, inbox.next()).await.ok() {
+    let m = match crate::runtime::time::timeout_at(deadline, inbox.next())
+        .await
+        .ok()
+    {
         Some(Incoming::Binary(m)) if m.bytes.len() <= MAX_HANDSHAKE_MESSAGE => {
             fsync_proto::from_slice::<Message>(&m.bytes).ok()
         }
@@ -373,8 +402,8 @@ struct Conn {
     reauth: tokio::sync::watch::Receiver<u64>,
     next_generation: u64,
     pending: Option<Pending>,
-    last_rx: tokio::time::Instant,
-    last_ping: tokio::time::Instant,
+    last_rx: crate::runtime::time::Instant,
+    last_ping: crate::runtime::time::Instant,
     closed: bool,
 }
 
@@ -394,7 +423,7 @@ impl Conn {
         let notes = st.hub.account_bus(lookup.ctx.account_id);
         let reauth = handle.reauth_receiver();
         let (events, ev_rx) = EventQueue::new(share.clone());
-        let now = tokio::time::Instant::now();
+        let now = crate::runtime::time::Instant::now();
         Conn {
             st,
             share,
@@ -529,8 +558,9 @@ impl Conn {
     }
 
     async fn main_loop(&mut self, inbox: &mut Inbox) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick = crate::runtime::time::interval(Duration::from_secs(1));
+        #[cfg(not(target_arch = "wasm32"))]
+        tick.set_missed_tick_behavior(crate::runtime::time::MissedTickBehavior::Delay);
         while !self.closed {
             let flow = tokio::select! {
                 biased;
@@ -543,11 +573,11 @@ impl Conn {
                     Flow::Continue
                 }
                 m = inbox.next() => {
-                    self.last_rx = tokio::time::Instant::now();
+                    self.last_rx = crate::runtime::time::Instant::now();
                     match m {
                         Incoming::Binary(m) => {
                             let flow = self.on_message(m).await;
-                            self.last_rx = tokio::time::Instant::now();
+                            self.last_rx = crate::runtime::time::Instant::now();
                             flow
                         }
                         Incoming::Text => Flow::Close(close::UNSUPPORTED, "text messages are not supported"),
@@ -572,7 +602,7 @@ impl Conn {
                 // Before pushes too: a steady stream of them must not outlive the session.
                 _ = tick.tick() => self.on_tick().await,
                 Some(ev) = self.ev_rx.recv() => {
-                    let start = tokio::time::Instant::now();
+                    let start = crate::runtime::time::Instant::now();
                     self.on_event(ev).await;
                     // Nothing is read meanwhile, which is not the client's silence.
                     self.last_rx += start.elapsed();
@@ -605,7 +635,7 @@ impl Conn {
         if self.st.now_ms() >= self.session.expires_ms {
             return Flow::Close(close::UNAUTHORIZED, "session expired");
         }
-        let now = tokio::time::Instant::now();
+        let now = crate::runtime::time::Instant::now();
         if now.duration_since(self.last_rx) >= IDLE_CLOSE {
             return Flow::Close(close::GOING_AWAY, "idle");
         }

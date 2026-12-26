@@ -26,13 +26,16 @@ pub fn routes() -> Router<AppState> {
 
 /// The instance document of this server.
 pub fn instance_document(st: &AppState) -> InstanceDocument {
-    let mut issuers: Vec<String> = st
+    let issuers: Vec<String> = st
         .cfg
         .oidc
         .issuers
         .iter()
         .map(|i| i.issuer.clone())
         .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut issuers = issuers;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = st.dev_issuer.as_ref().filter(|_| st.cfg.oidc.dev_issuer) {
         issuers.push(d.issuer().to_string());
     }

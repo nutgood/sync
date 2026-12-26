@@ -20,10 +20,12 @@ use crate::state::AppState;
 pub const SPACE_CREATE_MAX: usize = 8_388_608;
 
 pub fn routes() -> Router<AppState> {
-    Router::new()
+    let routes = Router::new()
         .route("/v1/spaces", post(create).get(list))
         .route("/v1/me/homes", post(create_home))
-        .route("/v1/me/homes/{namespace}", get(home).put(adopt))
+        .route("/v1/me/homes/{namespace}", get(home).put(adopt));
+    #[cfg(not(target_arch = "wasm32"))]
+    let routes = routes
         .route(
             "/v1/spaces/{space_id}/storage",
             get(storage).post(prepare).put(activate),
@@ -31,13 +33,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/spaces/{space_id}/storage/import",
             get(review).post(prepare_import),
-        )
-        .route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)))
-        .route(
-            "/v1/spaces/{space_id}/storage/inventory",
-            axum::routing::put(inventory).layer(Extension(BodyLimit::new(96 * 1024))),
-        )
-        .route("/v1/spaces/{space_id}", get(get_one).delete(delete))
+        );
+    let routes = routes.route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)));
+    #[cfg(not(target_arch = "wasm32"))]
+    let routes = routes.route(
+        "/v1/spaces/{space_id}/storage/inventory",
+        axum::routing::put(inventory).layer(Extension(BodyLimit::new(96 * 1024))),
+    );
+    routes.route("/v1/spaces/{space_id}", get(get_one).delete(delete))
 }
 
 /// The caller of a Session call.
@@ -136,6 +139,7 @@ async fn delete(
     Ok(super::empty(StatusCode::ACCEPTED))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn storage(
     State(st): State<AppState>,
     Path(space): Path<String>,
@@ -149,6 +153,7 @@ async fn storage(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn review(
     State(st): State<AppState>,
     Path(space): Path<String>,
@@ -162,6 +167,7 @@ async fn review(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn prepare_import(
     State(st): State<AppState>,
     Path(space): Path<String>,
@@ -175,6 +181,7 @@ async fn prepare_import(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn prepare(
     State(st): State<AppState>,
     Path(space): Path<String>,
@@ -188,6 +195,7 @@ async fn prepare(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn activate(
     State(st): State<AppState>,
     Path(space): Path<String>,
@@ -201,6 +209,7 @@ async fn activate(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn inventory(
     State(st): State<AppState>,
     Path(space): Path<String>,

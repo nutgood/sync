@@ -65,10 +65,12 @@ pub struct Config {
     pub private_paths: Vec<PathBuf>,
     /// Refuse to start on an unmounted local directory in NFS deployments.
     pub require_nfs: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub database: crate::store::DatabaseConfig,
     /// Optional hosted metadata. Cannot be combined with a PostgreSQL URL.
     pub foundationdb: crate::store::FoundationConfig,
     /// Shared immutable objects. None retains the local file store.
+    #[cfg(not(target_arch = "wasm32"))]
     pub s3: Option<crate::blob::S3Config>,
     /// Share login, operator, rate limit and realtime state across API replicas.
     /// Requires shared metadata, immutable shared objects and a configured issuer.
@@ -106,8 +108,10 @@ impl Default for Config {
             storage_file: None,
             private_paths: Vec::new(),
             require_nfs: false,
+            #[cfg(not(target_arch = "wasm32"))]
             database: Default::default(),
             foundationdb: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             s3: None,
             cluster: false,
             replica_name: None,
@@ -756,7 +760,9 @@ impl Config {
             }
             self.data_dir = PathBuf::from(v);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         crate::blob::S3Config::apply_env(&mut self.s3, &env).map_err(|e| invalid(e.to_string()))?;
+        #[cfg(not(target_arch = "wasm32"))]
         self.database
             .apply_env(&env)
             .map_err(|e| invalid(e.to_string()))?;
@@ -785,6 +791,7 @@ impl Config {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn metadata_backend(&self) -> &'static str {
         if self.foundationdb.enabled() {
             "FoundationDB"
@@ -796,6 +803,7 @@ impl Config {
     }
 
     /// Checked again by operator commands that only open storage.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn validate_metadata(&self) -> Result<(), crate::StoreError> {
         use crate::StoreError::Backend;
         self.database.validate()?;
@@ -891,6 +899,7 @@ impl Config {
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         self.validate_space_policy()?;
         self.public_url = normalize_public_url(&self.public_url)?;
+        #[cfg(not(target_arch = "wasm32"))]
         self.validate_metadata()
             .map_err(|e| invalid(e.to_string()))?;
         if let Some(name) = &self.replica_name
@@ -924,6 +933,7 @@ impl Config {
                 ));
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.cluster {
             if self.s3.is_none() {
                 return Err(invalid(
@@ -936,6 +946,13 @@ impl Config {
                 ));
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.cluster || self.require_nfs || self.storage_file.is_some() || self.oidc.dev_issuer {
+            return Err(invalid(
+                "The embedded server requires single-node storage and an injected identity provider",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(s3) = &self.s3 {
             s3.validate().map_err(|e| invalid(e.to_string()))?;
         }

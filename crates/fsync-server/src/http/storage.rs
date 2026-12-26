@@ -283,7 +283,7 @@ async fn upload(
     // 5. Store and stage each verified chunk in order, then
     // release what is left of the reservation. Detached, so that a client disconnect
     // cannot interrupt it between a blob write and its staging transaction.
-    let task = tokio::spawn(store_and_stage(
+    let task = crate::runtime::spawn(store_and_stage(
         st.clone(),
         spool,
         out.verified,
@@ -356,7 +356,8 @@ async fn decline(
         }
         Ok::<_, ApiError>(hash.finalize())
     };
-    let hash = match tokio::time::timeout(std::time::Duration::from_secs(5), discard).await {
+    let hash = match crate::runtime::time::timeout(std::time::Duration::from_secs(5), discard).await
+    {
         Ok(Ok(hash)) => hash,
         Ok(Err(e)) => return e,
         Err(_) => return error,

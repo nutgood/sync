@@ -1,9 +1,6 @@
 use super::StoreError;
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use crate::runtime::Instant;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// If two replicas always start in the same commit window, the faster one

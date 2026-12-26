@@ -1,8 +1,11 @@
 //! The blob store (spec 3.1 "Put, ranged get and delete of immutable objects",
 //! server.md S-6) and the chunk stripe locks (S-2.3).
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod s3;
+#[cfg(not(target_arch = "wasm32"))]
 pub use s3::{S3Auth, S3Config};
 
 use std::future::Future;
@@ -11,6 +14,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use fs::FsBlobStore;
 
 /// A boxed `Send` future (server.md S-6.1).

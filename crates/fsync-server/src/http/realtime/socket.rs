@@ -9,22 +9,31 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, ready};
 
+#[cfg(not(target_arch = "wasm32"))]
 use axum::body::Body;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::extract::Request;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::http::{HeaderValue, header};
+#[cfg(not(target_arch = "wasm32"))]
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, StreamExt};
+#[cfg(not(target_arch = "wasm32"))]
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error, Message as WsMessage};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::SUBPROTOCOL;
 use super::budget::{Charge, Share};
-use super::{MAX_HANDSHAKE_MESSAGE, MAX_INBOUND, SUBPROTOCOL};
+use super::{MAX_HANDSHAKE_MESSAGE, MAX_INBOUND};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::{ApiError, ApiResult};
 
 const READ_BUFFER: usize = 8 << 10;
@@ -32,10 +41,15 @@ const READ_BUFFER: usize = 8 << 10;
 const FREE_INBOUND: usize = 64 << 10;
 const CHARGE_STEP: usize = 256 << 10;
 
-type Socket = WebSocketStream<Metered<TokioIo<hyper::upgrade::Upgraded>>>;
+#[cfg(not(target_arch = "wasm32"))]
+type Stream = TokioIo<hyper::upgrade::Upgraded>;
+#[cfg(target_arch = "wasm32")]
+type Stream = tokio::io::DuplexStream;
+type Socket = WebSocketStream<Metered<Stream>>;
 pub(super) type Outgoing = SplitSink<Socket, WsMessage>;
 
 /// The response to an upgrade request, and its socket once that was sent.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn upgrade(
     mut request: Request,
 ) -> ApiResult<(Response, impl Future<Output = Option<Socket>>)> {
@@ -54,20 +68,31 @@ pub(super) fn upgrade(
         HeaderValue::from_static(SUBPROTOCOL),
     );
     let upgraded = hyper::upgrade::on(&mut request);
-    let socket = async move {
-        let io = Metered {
-            io: TokioIo::new(upgraded.await.ok()?),
-            inflow: Arc::default(),
-        };
-        // Every frame is written at once, so at most one waits in the write buffer.
-        let config = WebSocketConfig::default()
-            .read_buffer_size(READ_BUFFER)
-            .write_buffer_size(0)
-            .max_message_size(Some(MAX_INBOUND))
-            .max_frame_size(Some(MAX_INBOUND));
-        Some(WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await)
-    };
+    let socket = async move { Some(accept(TokioIo::new(upgraded.await.ok()?)).await) };
     Ok((response, socket))
+}
+
+async fn accept(stream: Stream) -> Socket {
+    let io = Metered {
+        io: stream,
+        inflow: Arc::default(),
+    };
+    // Every frame is written at once, so at most one waits in the write buffer.
+    let config = WebSocketConfig::default()
+        .read_buffer_size(READ_BUFFER)
+        .write_buffer_size(0)
+        .max_message_size(Some(MAX_INBOUND))
+        .max_frame_size(Some(MAX_INBOUND));
+    WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn pair() -> (WebSocketStream<Stream>, Socket) {
+    let (a, b) = tokio::io::duplex(128 * 1024);
+    (
+        WebSocketStream::from_raw_socket(a, Role::Client, None).await,
+        accept(b).await,
+    )
 }
 
 /// Bytes received since the last complete message.

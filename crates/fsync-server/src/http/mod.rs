@@ -5,6 +5,13 @@
 //! Each API page has one module exposing `routes() -> Router<AppState>`; [`router`]
 //! merges them all.
 
+#[cfg(target_arch = "wasm32")]
+tokio::task_local! {
+    /// Optional trace correlation supplied by an in-process dispatcher. It
+    /// is never sent over the wire or used for authentication.
+    pub static REQUEST_ID: u32;
+}
+
 pub mod accounts;
 pub mod discovery;
 pub mod enrollments;
@@ -35,6 +42,7 @@ use crate::auth::client_ip;
 use crate::auth::request_mac::{AuthScheme, auth_scheme};
 use crate::clock::Ms;
 use crate::error::{ApiError, ApiResult};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::oidc_dev::DevIssuer;
 use crate::state::AppState;
 
@@ -43,7 +51,7 @@ pub const CBOR_SEQ: &str = "application/cbor-seq";
 
 /// The complete application (S-10.0), including `/oidc` when the dev issuer is enabled.
 pub fn router(state: AppState) -> Router {
-    let mut r = Router::new()
+    let r = Router::new()
         .merge(discovery::routes())
         .merge(sessions::routes())
         .merge(accounts::routes())
@@ -54,12 +62,14 @@ pub fn router(state: AppState) -> Router {
         .merge(log::routes())
         .merge(invites::routes())
         .merge(storage::routes())
-        .merge(references::routes())
-        .merge(realtime::routes());
+        .merge(references::routes());
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut r = r.merge(realtime::routes());
     #[cfg(target_os = "linux")]
     {
         r = r.merge(crate::filesystem::routes(&state));
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if state.cfg.oidc.dev_issuer && state.dev_issuer.is_some() {
         r = r.merge(DevIssuer::routes(state.cfg.oidc.dev_test_endpoints));
     }

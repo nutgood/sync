@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::runtime::JoinHandle;
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -102,7 +102,7 @@ impl Outbox {
             discard: out.discard.clone(),
             stall,
         };
-        (out, Writer(tokio::spawn(task.run(rx))))
+        (out, Writer(crate::runtime::spawn(task.run(rx))))
     }
 
     /// Permits of the connection's own limit to take before shared bytes: all of them, so
@@ -186,7 +186,7 @@ impl Outbox {
     /// Closes the connection after the queued messages.
     pub(super) async fn close(&self, code: u16, reason: &'static str) {
         let close = self.tx.send(Out::Close(code, reason));
-        let _ = tokio::time::timeout(CLOSE_GRACE, close).await;
+        let _ = crate::runtime::time::timeout(CLOSE_GRACE, close).await;
     }
 
     /// Skips the queued messages. The one being written still completes.
@@ -203,7 +203,7 @@ impl Outbox {
 impl Writer {
     /// Waits for the queued messages after every [`Outbox`] was dropped, for a limited time.
     pub(super) async fn finish(mut self) {
-        if tokio::time::timeout(CLOSE_GRACE, &mut self.0)
+        if crate::runtime::time::timeout(CLOSE_GRACE, &mut self.0)
             .await
             .is_err()
         {
@@ -248,7 +248,7 @@ impl<S: Sink<WsMessage> + Unpin> Write<S> {
         self.share.end();
         drop(rx);
         if !failed {
-            let _ = tokio::time::timeout(CLOSE_GRACE, self.sink.close()).await;
+            let _ = crate::runtime::time::timeout(CLOSE_GRACE, self.sink.close()).await;
         }
     }
 
@@ -262,7 +262,7 @@ impl<S: Sink<WsMessage> + Unpin> Write<S> {
             let part = rest.split_to(FRAGMENT.min(rest.len()));
             let last = rest.is_empty();
             let frame = Frame::message(part, OpCode::Data(kind), last);
-            let start = tokio::time::Instant::now();
+            let start = crate::runtime::time::Instant::now();
             self.write(WsMessage::Frame(frame), last).await?;
             prompt &= start.elapsed() < PROMPT;
             kind = Data::Continue;
@@ -282,10 +282,10 @@ impl<S: Sink<WsMessage> + Unpin> Write<S> {
                 sink.feed(frame).await
             }
         });
-        let start = tokio::time::Instant::now();
+        let start = crate::runtime::time::Instant::now();
         loop {
             let step = YIELD_AFTER.min(self.stall);
-            if let Ok(written) = tokio::time::timeout(step, &mut write).await {
+            if let Ok(written) = crate::runtime::time::timeout(step, &mut write).await {
                 return written.map_err(|_| Failed);
             }
             if self.share.must_yield() {

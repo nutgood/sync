@@ -14,10 +14,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::runtime::JoinHandle;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::task::JoinHandle;
 
 use super::budget::{Charge, Share};
 use crate::hub::{SpaceEvent, SpaceReceiver};
@@ -79,7 +79,7 @@ impl EventQueue {
         mut rx: SpaceReceiver,
     ) -> JoinHandle<()> {
         let queue = self.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             let item = |event| Forwarded {
                 space,
                 generation,

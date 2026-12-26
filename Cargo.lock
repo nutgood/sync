@@ -1699,6 +1699,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "js-sys",
  "jsonwebtoken",
  "lru",
  "object_store",
@@ -1728,6 +1729,9 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-time",
  "webpki-roots 1.0.12",
  "zeroize",
 ]

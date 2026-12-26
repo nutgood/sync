@@ -6,8 +6,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::runtime::time::{Instant, sleep};
 use serde::Serialize;
-use tokio::time::{Instant, sleep};
 
 use super::{DAY, IdemRow, MAX_STORED_RESPONSE, Ms, run_write, tables};
 use crate::{ApiError, ApiResult, AppState, StoreError, WriteTx};
@@ -224,7 +224,7 @@ mod tests {
         // A delayed transaction must roll back both the operation and its
         // attempted receipt. Direct write here avoids retrying a stale owner.
         let store = state.meta.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::runtime::blocking(move || {
             store.write(&mut |tx| {
                 tx.add(Table::AcctReserved, b"hold", 4000)?;
                 old.commit(tx, 200, "application/json", b"4000".to_vec())
