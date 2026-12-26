@@ -1,26 +1,28 @@
 //! Bounded scans of one collection and one relation. A cursor can point
 //! past dead rows. Never expose those keys to a newly admitted reader.
 use super::*;
-use crate::store::{K, KeyReader, Table};
+use crate::store::{K, KeyReader};
 use fsync_crypto::{aead, secret::AeadKey};
 use std::ops::Bound;
 use zeroize::Zeroizing;
 
 const TTL: Ms = 300_000;
 const CURSOR_DOMAIN: &[u8] = b"fsync/references/query/1";
+// Discriminator zero is reserved for durable, cluster-wide reference data.
+const CURSOR_KEY: &[u8] = b"\x00query/1";
 
 // All API replicas need the same cursor key, including after a restart.
 // This is independent of the application's content and signing keys.
-// Losing the transient table requires starting new queries.
+// PostgreSQL drops transient state on promotion. Use the replicated
+// reference table so survivors and newly started replicas still agree.
 pub(crate) fn cursor_key(tx: &mut dyn WriteTx) -> DbResult<AeadKey> {
-    if let Some(raw) = tx.get(Table::Transient, CURSOR_DOMAIN)? {
+    if let Some(raw) = tx.get(T, CURSOR_KEY)? {
         let raw = Zeroizing::new(raw);
-        return AeadKey::from_slice(&raw)
-            .map_err(|_| StoreError::corrupt(Table::Transient, "invalid query key"));
+        return AeadKey::from_slice(&raw).map_err(|_| StoreError::corrupt(T, "invalid query key"));
     }
     let key =
         AeadKey::generate().map_err(|_| StoreError::Backend("query key unavailable".into()))?;
-    tx.put(Table::Transient, CURSOR_DOMAIN, key.expose_secret())?;
+    tx.put(T, CURSOR_KEY, key.expose_secret())?;
     Ok(key)
 }
 
@@ -281,4 +283,36 @@ fn scan_matches(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Dir, KeyRange, MetaStore, SqliteStore, Table, run_write};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn active_and_restarted_replicas_share_cursors_after_transient_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.sqlite");
+        let db: Arc<dyn MetaStore> = Arc::new(SqliteStore::open(&file).unwrap());
+        let (a, b) = tokio::join!(
+            run_write(db.clone(), cursor_key),
+            run_write(db.clone(), cursor_key)
+        );
+        let running = a.unwrap();
+        assert!(running.expose_secret() == b.unwrap().expose_secret());
+        // Simulate losing unlogged state. Only the restarted API reloads its key.
+        run_write(db, |tx| -> DbResult<()> {
+            for (k, _) in tx.scan(Table::Transient, KeyRange::all(), 100, Dir::Asc)? {
+                tx.delete(Table::Transient, &k)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let reopened = Arc::new(SqliteStore::open(&file).unwrap());
+        let restarted = run_write(reopened, cursor_key).await.unwrap();
+        assert!(running.expose_secret() == restarted.expose_secret());
+    }
 }
