@@ -20,8 +20,12 @@ pub enum Publication {
     },
 }
 
-enum Decision {
+/// A confirmed authorization outcome, before any release of keys.
+/// Transport or verification failures remain errors with an unknown outcome.
+pub enum Admission {
+    /// This operation was accepted and proved in the owner's journal.
     Accepted(Receipt),
+    /// Its signed precondition or permissions were rejected.
     Rejected(Error),
 }
 
@@ -50,7 +54,8 @@ impl Pending {
     pub fn statement(&self) -> &Statement {
         &self.0.operation.statement
     }
-    fn deliveries(&self) -> bool {
+    /// This operation carries staged keys for a separate delivery step.
+    pub fn deliveries(&self) -> bool {
         self.0.wrap.is_some() || !self.0.openings.is_empty()
     }
 }
@@ -260,13 +265,15 @@ impl Library {
 
     /// Commit the logical change and check its inclusion. Reader wraps stay local.
     pub async fn authorize(&mut self, p: &Pending) -> Result<Receipt, Error> {
-        match self.decide(p).await? {
-            Decision::Accepted(r) => Ok(r),
-            Decision::Rejected(e) => Err(e),
+        match self.admit(p).await? {
+            Admission::Accepted(r) => Ok(r),
+            Admission::Rejected(e) => Err(e),
         }
     }
 
-    async fn decide(&mut self, p: &Pending) -> Result<Decision, Error> {
+    /// Like [Self::authorize], keeping confirmed rejection distinct from
+    /// ambiguous failures. Useful for deferring delivery behind a revocation.
+    pub async fn admit(&mut self, p: &Pending) -> Result<Admission, Error> {
         self.stage(p).await?;
         let r: Receipt = match self.request("commit", &p.0.operation).await {
             Ok(r) => r,
@@ -323,13 +330,13 @@ impl Library {
                             | ErrorCode::NotMember
                     )
                 ) {
-                    return Ok(Decision::Rejected(error));
+                    return Ok(Admission::Rejected(error));
                 }
                 return Err(error);
             }
         };
         self.verify_receipt(p, &r).await?;
-        Ok(Decision::Accepted(r))
+        Ok(Admission::Accepted(r))
     }
 
     /// Undo an uncertain link submission without resending a grant or
@@ -360,11 +367,17 @@ impl Library {
     }
 
     async fn verify_receipt(&mut self, p: &Pending, r: &Receipt) -> Result<(), Error> {
+        if self.inner.ready_identity()?.account_id() == self.scope.owner {
+            self.refresh().await?;
+        }
+        self.verify_record(p, r).await
+    }
+
+    pub(super) async fn verify_record(&self, p: &Pending, r: &Receipt) -> Result<(), Error> {
         if r.record != p.record() || r.operation != p.id() || r.cut == 0 {
             return Err(invalid());
         }
         if self.inner.ready_identity()?.account_id() == self.scope.owner {
-            self.refresh().await?;
             if r.cut > self.graph.cut {
                 return Err(invalid());
             }
@@ -529,9 +542,9 @@ impl Library {
     /// A caller with a durable outbox can advance the application mapping
     /// now and retain just the delivery job until the next successful retry.
     pub async fn publish_retained(&mut self, p: &Pending) -> Result<Publication, Error> {
-        match self.decide(p).await? {
-            Decision::Rejected(error) => Ok(Publication::Rejected(error)),
-            Decision::Accepted(receipt) => {
+        match self.admit(p).await? {
+            Admission::Rejected(error) => Ok(Publication::Rejected(error)),
+            Admission::Accepted(receipt) => {
                 let delivery = self.finish_publication(p, &receipt).await;
                 Ok(Publication::Committed { receipt, delivery })
             }
@@ -627,6 +640,14 @@ impl Library {
         audience: SpaceId,
         name: &[u8],
     ) -> Result<Pending, Error> {
+        self.prepare(self.new_collection(audience, name).await?, None, vec![])
+    }
+
+    pub(super) async fn new_collection(
+        &self,
+        audience: SpaceId,
+        name: &[u8],
+    ) -> Result<Action, Error> {
         let audience = self.publication_epoch(audience).await?;
         let endpoint = Endpoint {
             id: random_id()?,
@@ -641,16 +662,12 @@ impl Library {
                 name,
             )?
         };
-        self.prepare(
-            Action::Collect(Collection {
-                previous: None,
-                endpoint,
-                audience,
-                metadata,
-            }),
-            None,
-            vec![],
-        )
+        Ok(Action::Collect(Collection {
+            previous: None,
+            endpoint,
+            audience,
+            metadata,
+        }))
     }
 
     /// Delete the collection without affecting any source object.
@@ -703,13 +720,14 @@ impl Library {
         ep: &Endpoint,
         path: Path,
         e: Epoch,
+        head: &Head,
     ) -> Result<(Option<Hash32>, Vec<Opening>), Error> {
         if self.readable() {
             return Ok((None, vec![]));
         }
         let s = self.graph.revision(ep)?;
         let key = self.recover(s, false)?;
-        let envelope = self.envelope(ep, path, e, &key, Kind::Current(s.digest()))?;
+        let envelope = self.envelope(ep, path, e, &key, Kind::Current(s.digest()), head)?;
         Ok((
             Some(envelope.digest()),
             vec![Opening {
@@ -767,6 +785,21 @@ impl Library {
         private: &[u8],
         public: Vec<Value>,
     ) -> Result<Pending, Error> {
+        let (action, openings) = self
+            .new_link(policy, collection, object, private, public, None)
+            .await?;
+        self.prepare(action, None, openings)
+    }
+
+    pub(super) async fn new_link(
+        &mut self,
+        policy: RefId,
+        collection: &Endpoint,
+        object: &Endpoint,
+        private: &[u8],
+        public: Vec<Value>,
+        predicted: Option<&Head>,
+    ) -> Result<(Action, Vec<Opening>), Error> {
         let (policy_hash, p) = self.graph.policies.get(&policy).ok_or(Error::NotFound)?;
         let (policy_hash, grants) = (*policy_hash, p.access == Access::ReadCurrent);
         let space = self.graph.audience(collection)?.space;
@@ -798,11 +831,12 @@ impl Library {
                     id: key.id,
                 },
                 audience.clone(),
+                predicted.unwrap_or(&self.graph.policy()),
             )?
         } else {
             (None, vec![])
         };
-        self.prepare(
+        Ok((
             Action::Link(Link {
                 key,
                 policy_hash,
@@ -811,9 +845,8 @@ impl Library {
                 attributes,
                 delivery,
             }),
-            None,
             openings,
-        )
+        ))
     }
 
     /// Add an association. Repeating an existing pair returns its original identity.
@@ -890,7 +923,8 @@ impl Library {
             kind: Recipient::Direct,
             id: random_id()?,
         };
-        let (delivery, openings) = self.current_opening(ep, path.clone(), audience.clone())?;
+        let (delivery, openings) =
+            self.current_opening(ep, path.clone(), audience.clone(), &self.graph.policy())?;
         let revision = self.graph.revision(ep)?.digest();
         let p = self.prepare(
             Action::Grant(Direct {
@@ -940,7 +974,12 @@ impl Library {
             self.certify(e.space).await?
         };
         let revision = self.graph.revision(&object)?.digest();
-        let (digest, openings) = self.current_opening(&object, path.clone(), audience.clone())?;
+        let (digest, openings) = self.current_opening(
+            &object,
+            path.clone(),
+            audience.clone(),
+            &self.graph.policy(),
+        )?;
         let delivery =
             digest.ok_or_else(|| Error::InvalidArgument("readable source needs no keys".into()))?;
         self.prepare(
@@ -1011,6 +1050,7 @@ impl Library {
                                     epoch,
                                     &dk,
                                     Kind::Generation(generation),
+                                    &policy,
                                 )
                             })
                             .collect::<Result<Vec<_>, Error>>()?;

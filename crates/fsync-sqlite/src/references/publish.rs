@@ -1,7 +1,7 @@
 //! Persist a retry ID before dispatch. Advance the public ID map and retire
 //! the draft atomically after a verified receipt. SDK cleanup is idempotent.
 use super::*;
-use fsync_client::references::{Publication, Receipt};
+use fsync_client::references::{Admission, NewRow, Publication, Receipt};
 use fsync_proto::ErrorCode;
 
 /// One logical command. A source deletion includes its implicit link removals.
@@ -327,6 +327,23 @@ impl Binding {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    fn link_endpoints(&self, lib: &Library, d: &Draft) -> Result<(Endpoint, Endpoint)> {
+        let db = &self.engine.conn;
+        let (object, head) = projection::endpoint(db, 1, d.asset_id()?)?;
+        let (collection, _) = projection::endpoint(db, 2, d.album_id()?)?;
+        let space = db
+            .prepare_cached(
+                "SELECT audience FROM __fsync_ref_map
+                    WHERE kind=2 AND local=?1 AND active=1",
+            )?
+            .query_row([d.album_id()?], |r| r.get::<_, [u8; 16]>(0))?;
+        if lib.revision(&object)? != head || lib.collection_audience(&collection)? != SpaceId(space)
+        {
+            return Err(Error::Stale);
+        }
+        Ok((collection, object))
+    }
+
     async fn prepare(&self, lib: &mut Library, d: &Draft) -> Result<Pending> {
         use Operation::*;
         let db = &self.engine.conn;
@@ -384,19 +401,7 @@ impl Binding {
                 }
             }
             Link => {
-                let (object, head) = asset()?;
-                let (collection, _) = album()?;
-                let space = db
-                    .prepare_cached(
-                        "SELECT audience FROM __fsync_ref_map
-                    WHERE kind=2 AND local=?1 AND active=1",
-                    )?
-                    .query_row([d.album_id()?], |r| r.get::<_, [u8; 16]>(0))?;
-                if lib.revision(&object)? != head
-                    || lib.collection_audience(&collection)? != SpaceId(space)
-                {
-                    return Err(Error::Stale);
-                }
+                let (collection, object) = self.link_endpoints(lib, d)?;
                 lib.prepare_link(self.policy, &collection, &object, &data, vec![])
                     .await?
             }
@@ -464,6 +469,20 @@ impl Binding {
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.check(lib)?;
+        let result = self.accept_row(lib, d, p, r, delivered)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn accept_row(
+        &self,
+        lib: &Library,
+        d: &Draft,
+        p: &Pending,
+        r: &Receipt,
+        delivered: bool,
+    ) -> Result<bool> {
+        let db = &self.engine.conn;
         let head = p.record();
         if r.operation != p.id() || r.record != head {
             return Err(Error::InvalidChange);
@@ -596,7 +615,6 @@ impl Binding {
                 params![p.id().as_ref(), head.as_ref()],
             )?;
         }
-        tx.commit()?;
         Ok(duplicate.is_none())
     }
 
@@ -859,8 +877,7 @@ impl Binding {
     pub async fn flush(&mut self, lib: &mut Library, limit: usize) -> Result<Published> {
         self.cleanup(lib).await?;
         let defer_deliveries = self.engine.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM __fsync_ref_queue WHERE action=3)
-                AND EXISTS(SELECT 1 FROM __fsync_ref_delivery)",
+            "SELECT EXISTS(SELECT 1 FROM __fsync_ref_queue WHERE action=3)",
             [],
             |r| r.get::<_, bool>(0),
         )?;
@@ -880,6 +897,42 @@ impl Binding {
             if d.conflict.is_some() || (skipped && self.waiting_for_prior(&d)?) {
                 skipped = true;
                 continue;
+            }
+            if self.publisher
+                && !skipped
+                && !d.sent
+                && d.operation.is_none()
+                && matches!(
+                    d.kind,
+                    Operation::Create | Operation::Collect | Operation::Link
+                )
+                && (limit - attempted).min(lib.import_limit()) >= 2
+            {
+                if refresh {
+                    lib.refresh().await?;
+                    refresh = false;
+                }
+                match self
+                    .import_rows(lib, &d, (limit - attempted).min(lib.import_limit()))
+                    .await?
+                {
+                    Group::Single => {}
+                    Group::RetryIndividually => {
+                        // Re-read the now dispatched drafts and their exact
+                        // operation IDs. Do not consume the caller's row budget.
+                        cursor = d.sequence - 1;
+                        continue;
+                    }
+                    Group::Accepted { count, last } => {
+                        cursor = last;
+                        accepted += count;
+                        attempted += count;
+                        if attempted % 64 < count {
+                            self.cleanup(lib).await?;
+                        }
+                        continue;
+                    }
+                }
             }
             attempted += 1;
             let mut retried = false;
@@ -941,7 +994,27 @@ impl Binding {
                 if changed != 1 {
                     return Err(Error::Stale);
                 }
-                match lib.publish_retained(&p).await? {
+                // Replaying a committed add can repair every missing path
+                // for its object. Hold that repair behind the user's pending
+                // removals, even when the cancelled add belongs to another
+                // album in the same interrupted import.
+                let publication =
+                    if defer_deliveries && p.deliveries() && self.pending_removal(&p)? {
+                        match lib.admit(&p).await? {
+                            Admission::Rejected(e) => Publication::Rejected(e),
+                            Admission::Accepted(receipt) => {
+                                if self.accept(lib, &d, &p, &receipt, receipt.existing.is_some())? {
+                                    accepted += 1;
+                                } else {
+                                    skipped = true;
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        lib.publish_retained(&p).await?
+                    };
+                match publication {
                     Publication::Rejected(e) => {
                         let Some(reason) = Conflict::server(&e) else {
                             return Err(e.into());
@@ -1283,12 +1356,123 @@ impl Binding {
             .prepare_cached(
                 "SELECT EXISTS(
             SELECT 1 FROM __fsync_ref_map m JOIN __fsync_ref_queue q
-              ON q.asset=m.local OR (q.kind=2 AND EXISTS(SELECT 1 FROM __fsync_ref_links l
-                WHERE l.album=q.album AND l.asset=m.local))
+              ON q.asset=m.local OR (q.kind=2 AND (
+                EXISTS(SELECT 1 FROM __fsync_ref_links l WHERE l.album=q.album AND l.asset=m.local)
+                OR EXISTS(SELECT 1 FROM __fsync_ref_queue a WHERE a.kind=3 AND a.action=1 AND a.sent=1
+                  AND a.album=q.album AND a.asset=m.local)))
             WHERE m.kind=1 AND m.alias=?1 AND m.incarnation=?2 AND m.active=1 AND q.action=3)",
             )?
             .query_row(params![object.id.as_ref(), object.incarnation], |r| {
                 r.get(0)
             })?)
+    }
+}
+
+enum Group {
+    Single,
+    RetryIndividually,
+    Accepted { count: usize, last: u64 },
+}
+
+impl Binding {
+    // Only untouched, independent additions participate. Every ambiguous
+    // result goes back through the original, per-operation retry and undo
+    // paths. Never reconstruct the batch from changes made after a crash.
+    async fn import_rows(&self, lib: &mut Library, first: &Draft, limit: usize) -> Result<Group> {
+        let drafts = self.drafts(first.sequence - 1, limit as u32)?;
+        let mut rows = Vec::new();
+        for d in &drafts {
+            if d.kind != first.kind || d.sent || d.operation.is_some() || d.conflict.is_some() {
+                break;
+            }
+            rows.push(match d.kind {
+                Operation::Create => NewRow::Object(d.payload()?),
+                Operation::Collect => {
+                    let Some(space) = d.audience else { break };
+                    NewRow::Collection(space, d.payload()?)
+                }
+                Operation::Link => {
+                    let (collection, object) = match self.link_endpoints(lib, d) {
+                        Ok(pair) => pair,
+                        Err(Error::Stale) => break,
+                        Err(Error::Sync(e)) if Conflict::server(&e).is_some() => break,
+                        Err(e) => return Err(e),
+                    };
+                    NewRow::Link {
+                        policy: self.policy,
+                        collection,
+                        object,
+                        attributes: d.payload()?,
+                        public: vec![],
+                    }
+                }
+                _ => break,
+            });
+        }
+        let group = match lib.prepare_import(&rows).await {
+            Ok(Some(group)) => group,
+            Ok(None) => return Ok(Group::Single),
+            Err(e)
+                if Conflict::server(&e).is_some()
+                    || matches!(e, fsync_client::Error::KeyUnavailable) =>
+            {
+                return Ok(Group::Single);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let pending = group.operations();
+        let db = &self.engine.conn;
+        {
+            let tx = db.unchecked_transaction()?;
+            self.check(lib)?;
+            for (p, d) in pending.iter().zip(&drafts) {
+                if tx
+                    .prepare_cached(
+                        "UPDATE __fsync_ref_queue SET operation=?1,record=?2
+                     WHERE seq=?3 AND operation IS NULL AND sent=0 AND conflict=0",
+                    )?
+                    .execute(params![p.id().as_ref(), p.record().as_ref(), d.sequence])?
+                    != 1
+                {
+                    return Err(Error::Stale);
+                }
+            }
+            tx.commit()?;
+        }
+        lib.stage_import(&group).await?;
+        {
+            let tx = db.unchecked_transaction()?;
+            self.check(lib)?;
+            for (p, d) in pending.iter().zip(&drafts) {
+                if tx
+                    .prepare_cached(
+                        "UPDATE __fsync_ref_queue SET sent=1
+                     WHERE seq=?1 AND operation=?2 AND record=?3 AND sent=0 AND conflict=0",
+                    )?
+                    .execute(params![d.sequence, p.id().as_ref(), p.record().as_ref()])?
+                    != 1
+                {
+                    return Err(Error::Stale);
+                }
+            }
+            tx.commit()?;
+        }
+        let Some(result) = lib.publish_import(&group).await? else {
+            return Ok(Group::RetryIndividually);
+        };
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        for ((p, d), receipt) in pending.iter().zip(&drafts).zip(&result.receipts) {
+            if !self.accept_row(lib, d, p, receipt, result.delivery.is_ok())? {
+                return Err(Error::InvalidChange);
+            }
+        }
+        tx.commit()?;
+        delivery_result(result.delivery)?;
+        let count = pending.len();
+        Ok(Group::Accepted {
+            count,
+            last: drafts[count - 1].sequence,
+        })
     }
 }

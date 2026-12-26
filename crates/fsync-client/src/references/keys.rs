@@ -217,6 +217,7 @@ impl Library {
         audience: Epoch,
         key: &AeadKey,
         kind: Kind,
+        policy: &Head,
     ) -> Result<Envelope, Error> {
         let (digest, c) = self
             .graph
@@ -231,7 +232,7 @@ impl Library {
             certificate: *digest,
             sealed: Bytes::default(),
         };
-        let ad = self.recipient_ad(&e, object, &self.graph.policy(), kind);
+        let ad = self.recipient_ad(&e, object, policy, kind);
         e.sealed = Bytes(kem_wrap(&public, key.expose_secret(), &ad)?);
         Ok(e)
     }

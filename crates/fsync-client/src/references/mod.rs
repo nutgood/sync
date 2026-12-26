@@ -6,6 +6,7 @@
 mod archive;
 mod checkpoint;
 mod feed;
+mod import;
 mod journal;
 mod keys;
 mod media;
@@ -45,10 +46,11 @@ pub use fsync_proto::{
         Access, Comparison, Endpoint, Field, Head, LinkKey, Path, Policy, Receipt, Recipient, Value,
     },
 };
+pub use import::{Import, Imported, NewRow};
 use journal::Graph;
 pub use projection::Row;
 pub use provision::Provisioned;
-pub use publisher::{Pending, Publication};
+pub use publisher::{Admission, Pending, Publication};
 pub use reader::{ReadState, SharedObject};
 use std::{
     collections::{BTreeMap, BTreeSet},

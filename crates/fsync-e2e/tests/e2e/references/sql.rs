@@ -1847,3 +1847,139 @@ fn a_data_delta_writes_only_changed_rows_across_pages_and_restart() {
         );
     })
 }
+
+#[test]
+fn lost_group_reply_defers_repair_until_the_cancelled_share_is_gone() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        change(&mut db, "DELETE FROM album_assets");
+        assert_eq!(db.flush(&mut lib, 4).await.unwrap().pending, 0);
+        consume(&mut view, &reader).await;
+        change(
+            &mut db,
+            "INSERT INTO album_assets SELECT id,x'10',1,'New' FROM albums",
+        );
+        owner.net.take_traffic();
+        let lost = owner
+            .net
+            .on_http(Matcher::any("/v1/references/commit-batch"), |_, _| {
+                Action::Drop
+            });
+        assert!(db.flush(&mut lib, 2).await.is_err());
+        owner.net.remove(lost);
+        let traffic = owner.net.take_traffic();
+        assert_eq!((traffic.commits, traffic.deliveries), (1, 0));
+        assert!(
+            db.drafts(0, 2)
+                .unwrap()
+                .iter()
+                .all(|d| d.operation.is_some())
+        );
+        change(&mut db, "DELETE FROM album_assets WHERE album_id=x'02'");
+        // With only one row of budget the first operation can be
+        // confirmed but must not repair both missing envelopes.
+        let partial = db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!((partial.accepted, partial.deliveries), (1, 1));
+        assert_eq!(owner.net.take_traffic().deliveries, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+        let result = db.flush(&mut lib, 4).await.unwrap();
+        assert_eq!(
+            (result.pending, result.deliveries, result.conflicts),
+            (0, 0, 0)
+        );
+        assert_eq!(owner.net.take_traffic().deliveries, 1);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(1));
+        assert_eq!(
+            scalar(&view, &format!("{ALBUM_ROWS} WHERE {FAMILY}")),
+            V::Integer(1)
+        );
+    })
+}
+
+#[test]
+fn grouped_delivery_must_still_end_at_the_current_policy() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        change(&mut db, "DELETE FROM album_assets");
+        db.flush(&mut lib, 4).await.unwrap();
+        consume(&mut view, &reader).await;
+        change(
+            &mut db,
+            "INSERT INTO album_assets SELECT x'01',id,1,'Group' FROM assets",
+        );
+        let obj = db.object(&[16]).unwrap();
+        let album = db.collection(&[1]).unwrap();
+        let mut other = owner.sync.reference_library(lib.scope()).unwrap();
+        let mut gate = owner.net.hold(Matcher::any("/v1/references/deliver-links"));
+        let (published, ()) = tokio::join!(db.flush(&mut lib, 2), async {
+            gate.arrived().await;
+            other.refresh().await.unwrap();
+            let key = other.association(policy, &album, &obj).unwrap().clone();
+            other.unlink(&key).await.unwrap();
+            gate.release();
+        });
+        let result = published.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.deliveries),
+            (2, 0, 2)
+        );
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+        let result = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!(result.deliveries, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(1));
+        assert_eq!(
+            scalar(&view, "SELECT title FROM assets"),
+            V::Text("Snow".into())
+        );
+    })
+}
+
+#[test]
+fn a_duplicate_in_a_group_rolls_back_the_prefix_before_independent_retries() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        change(&mut db, "DELETE FROM album_assets");
+        db.flush(&mut lib, 4).await.unwrap();
+        let mut replica = Binding::replica(blank(), &lib, policy, Tables::default()).unwrap();
+        change(
+            &mut replica,
+            "INSERT INTO album_assets SELECT albums.id,assets.id,1,'Same' FROM albums,assets WHERE albums.name='Vacation' AND assets.title='Morning'",
+        );
+        replica.flush(&mut lib, 1).await.unwrap();
+        change(
+            &mut db,
+            "INSERT INTO album_assets SELECT id,x'10',1,'Same' FROM albums ORDER BY id",
+        );
+        let before = lib.position();
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(db.flush(&mut lib, 2).await.is_err());
+        lib.refresh().await.unwrap();
+        assert_eq!(lib.position(), before);
+        let result = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.conflicts, result.pending),
+            (2, 0, 0)
+        );
+        assert_eq!(lib.position(), before + 1);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+    })
+}
