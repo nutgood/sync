@@ -111,8 +111,8 @@ impl Binding {
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.check(lib)?;
-        let (pages, cut, mut start, mut base) = db.query_row(
-            "SELECT pages,position,page_start,page_base FROM __fsync_ref_state",
+        let (pages, cut, mut start, mut base, was_verified) = db.query_row(
+            "SELECT pages,position,page_start,page_base,verified FROM __fsync_ref_state",
             [],
             |r| {
                 Ok((
@@ -120,6 +120,7 @@ impl Binding {
                     r.get::<_, u64>(1)?,
                     r.get::<_, u64>(2)?,
                     r.get::<_, u64>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )?;
@@ -165,6 +166,14 @@ impl Binding {
         } else {
             part.retained.is_some()
         };
+        // A local receipt may already have moved the visible caption
+        // ahead of the retained checkpoint. No incomplete page can
+        // certify those SQL rows again.
+        let verified = if part.progress.complete {
+            part.progress.verified
+        } else {
+            was_verified && part.retained.is_some_and(|p| p.verified)
+        };
         db.execute(
             "UPDATE __fsync_ref_state SET pages=?1, position=?2, ready=?3, verified=?4,
             reset=0, ack=0,page_start=?5,page_base=?6,prior_cut=?7",
@@ -172,7 +181,7 @@ impl Binding {
                 part.sequence + 1,
                 part.progress.cut,
                 ready,
-                ready && part.retained.unwrap_or(part.progress).verified,
+                ready && verified,
                 start,
                 base,
                 part.retained.map(|p| p.cut)

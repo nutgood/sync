@@ -2376,3 +2376,40 @@ fn stale_handle_suspends_newest_same_policy_cut_during_replacement() {
 fn stale_handle_suspends_newest_same_policy_cut_on_expiry() {
     run_local(dropped_follow_during_invalidation(true, true))
 }
+
+#[test]
+fn a_partial_feed_cannot_certify_a_caption_ahead_of_its_checkpoint() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "contributor").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Writer; 2]).await;
+        assert!(view.status().unwrap().verified);
+        change(
+            &mut view,
+            &format!("UPDATE album_assets SET caption='New' WHERE {FAMILY} AND {MORNING}"),
+        );
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().accepted, 1);
+        let previous = view.status().unwrap();
+        assert!(previous.ready && !previous.verified);
+        change(&mut db, "UPDATE assets SET revision=zeroblob(16000)");
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+        assert!(!view.follow(&reader, 49152).await.unwrap().complete);
+        let partial = view.status().unwrap();
+        assert!(partial.ready && !partial.verified);
+        assert_eq!(partial.cut, previous.cut);
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT count(*) FROM album_assets WHERE caption='New'"
+            ),
+            V::Integer(1)
+        );
+        assert!(view.follow(&reader, 1_048_576).await.unwrap().complete);
+        lib.checkpoint().await.unwrap();
+        consume(&mut view, &reader).await;
+        assert!(view.status().unwrap().verified);
+    });
+}
