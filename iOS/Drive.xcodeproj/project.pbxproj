@@ -121,7 +121,7 @@
                 ARCHS = arm64;
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 1;
+                CURRENT_PROJECT_VERSION = 2;
                 DEAD_CODE_STRIPPING = YES;
                 DRIVE_RUST_DIR = "$(SRCROOT)/../target/drive-ios";
                 "DRIVE_RUST_TRIPLE[sdk=iphoneos*]" = "aarch64-apple-ios";
@@ -151,7 +151,7 @@
                 ARCHS = arm64;
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 1;
+                CURRENT_PROJECT_VERSION = 2;
                 DEAD_CODE_STRIPPING = YES;
                 DRIVE_RUST_DIR = "$(SRCROOT)/../target/drive-ios";
                 "DRIVE_RUST_TRIPLE[sdk=iphoneos*]" = "aarch64-apple-ios";
