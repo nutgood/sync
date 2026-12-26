@@ -46,6 +46,7 @@ if [[ ${1:-} == --loopback ]]; then
     drive_test_swift
     exit 0
 fi
+bash macOS/scripts/test-signing.sh
 mkdir -p "${CARGO_TARGET_DIR:-target}"
 target_dir=$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)
 export CARGO_TARGET_DIR="$target_dir"

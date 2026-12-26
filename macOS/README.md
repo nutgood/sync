@@ -105,7 +105,7 @@ Install Xcode with the macOS 27 SDK or later, a stable Rust toolchain and Python
 DRIVE_DESKTOP_BIN="$PWD/macOS/build/Drive.app/Contents/Helpers/drive-desktop" ./macOS/test.sh
 ```
 
-The build creates `macOS/build/Drive.app`, a disk image, a ZIP and a SHA-256 file for the current architecture. The script verifies the signature and disk image. Set `DEVELOPER_DIR` for a non-default Xcode location, `JOBS` to limit compilation or `DRIVE_SIGN_IDENTITY` to use a signing identity you control. The build script does not submit software to Apple.
+The build creates `macOS/build/Drive.app`, a disk image, a ZIP and a SHA-256 file for the current architecture. The script verifies the signature and disk image. Set `DEVELOPER_DIR` for a non-default Xcode location or `JOBS` to limit compilation.
 
 The test script can also run alone with a debug helper. It starts a loopback server with temporary accounts and uses a test key in place of the login Keychain. The SwiftUI tests exercise a real folder watcher, a file larger than 32 MiB, a paused restart, selective sync, preview cleanup, version restores, moving the root, Trash and a second client that checks the resulting bytes. Set `DRIVE_SNAPSHOT_DIR` to an existing empty directory to save offscreen test views. [Browser interoperability tests](../drive/tests/desktop.spec.ts) run separately with `./drive.sh test tests/desktop.spec.ts` on Linux or macOS.
 
@@ -114,3 +114,16 @@ Build and test scripts check the actual SDK recorded in the app, helper, File Pr
 The regular tests exercise the extension through a restricted XPC connection and verify edited bytes from a second device. They never register a Finder location. To exercise macOS itself, run `./macOS/test-finder.sh --temporary-domain` after building in a disposable login session. This opt-in check briefly registers a separate test app and location, checks listing and on-demand reads, verifies a Finder write on the server and removes only that test domain. It may require interactive extension approval.
 
 Interactive release checks still include real Keychain prompts, system browser redirects, Quick Look, Finder permissions and login items. The [Mac workflow](../.github/workflows/macos.yml) builds ad hoc artifacts and exercises the bundled helper without release credentials.
+
+## Sign a Mac release
+
+For distribution outside the Mac App Store, install your team's [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) and its private key. Set the ten-character team ID in the release shell.
+
+```sh
+export DRIVE_SIGN_TEAM=YOURTEAMID
+./macOS/build.sh
+```
+
+The build selects a valid Developer ID Application identity for that team and verifies the team on the Finder extension, helper, app and disk image. If several match, choose the full SHA-1 fingerprint from `security find-identity -v -p codesigning` and set `DRIVE_SIGN_IDENTITY` to that value. A missing or ambiguous match stops the build. Without a team, `DRIVE_SIGN_IDENTITY` still allows local signing of the app and its components.
+
+Signing runs locally. The build requests secure timestamps and never submits the software to Apple for [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). Keep signing keys and credentials outside the checkout.

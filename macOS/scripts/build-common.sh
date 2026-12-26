@@ -71,6 +71,43 @@ drive_mac_strip() {
     fi
 }
 
+# Resolve an exact Developer ID fingerprint once, before signing nested code.
+# Never choose the first account from Xcode or fall back to ad hoc signing.
+drive_mac_developer_id() {
+    local team=$1 requested=${2:-} matches
+    if [[ ! $team =~ ^[A-Z0-9]{10}$ ]]; then
+        echo "DRIVE_SIGN_TEAM must be a ten-character Apple team ID." >&2
+        return 1
+    fi
+    if [[ -n $requested && ! $requested =~ ^[0-9a-fA-F]{40}$ ]]; then
+        echo "With DRIVE_SIGN_TEAM, specify a full certificate fingerprint or unset DRIVE_SIGN_IDENTITY." >&2
+        return 1
+    fi
+    matches=$(security find-identity -v -p codesigning | awk -F '"' -v team="$team" -v pick="$requested" '
+        $2 ~ /^Developer ID Application: / && ($2 ~ (" \\(" team "\\)$") || $2 == "Developer ID Application: " team) {
+            split($1, fields, " ")
+            key = toupper(fields[2])
+            if (length(key) == 40 && key !~ /[^0-9A-F]/ && (!length(pick) || key == toupper(pick)) && !seen[key]++)
+                print key
+        }') || return 1
+    if [[ -z $matches ]]; then
+        printf 'No matching Developer ID Application signing identity for team %s. Check the certificate and private key.\n' "$team" >&2
+        return 1
+    fi
+    if [[ $matches == *$'\n'* ]]; then
+        printf 'Multiple Developer ID Application identities for team %s. Set DRIVE_SIGN_IDENTITY to the desired SHA-1 fingerprint.\n' "$team" >&2
+        return 1
+    fi
+    printf '%s\n' "$matches"
+}
+
+drive_mac_verify_team() {
+    local requirement
+    # Developer ID Application leaf extension and the exact Apple team.
+    requirement="=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$DRIVE_SIGN_TEAM\""
+    codesign --verify --strict -R "$requirement" "$1"
+}
+
 drive_mac_sign() {
     local identity
     local -a sign
