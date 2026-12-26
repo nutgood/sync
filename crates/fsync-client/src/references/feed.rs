@@ -122,6 +122,7 @@ pub struct Subscription {
     seen: BTreeSet<(u8, RefId)>,
     last_object: Option<RefId>,
     restart: bool,
+    catch_up: bool,
 }
 
 impl Subscription {
@@ -150,6 +151,7 @@ impl Subscription {
             seen: BTreeSet::new(),
             last_object: None,
             restart: false,
+            catch_up: false,
         }
     }
 
@@ -167,6 +169,7 @@ impl Subscription {
     /// snapshot. Retain the previous cut as a lower bound, including on failure.
     pub fn invalidate(&mut self) {
         self.restart = true;
+        self.catch_up = false;
         self.progress.complete = false;
         self.progress.verified = false;
         self.cursor = None;
@@ -189,7 +192,7 @@ impl Subscription {
                     self.previous.clear();
                 }
                 FeedKind::Delta
-                    if self.catalog().is_some()
+                    if (self.catalog().is_some() || self.catch_up)
                         && self.policy == page.policy
                         && page.base == self.progress.cut =>
                 {
@@ -198,7 +201,13 @@ impl Subscription {
                 }
                 _ => return Err(invalid()),
             }
-            self.audience.clear();
+            if page.kind == FeedKind::Snapshot || page.checkpoint.is_some() {
+                self.audience.clear();
+            } else {
+                for (_, proof) in self.audience.values_mut() {
+                    *proof = None;
+                }
+            }
             self.seen.clear();
             self.last_object = None;
             self.checkpoint = page.checkpoint.clone();
@@ -208,6 +217,7 @@ impl Subscription {
             self.published = page.published;
             self.restart = false;
         } else if self.restart
+            || self.catch_up
             || self.progress.complete
             || self.kind != page.kind
             || page.base != self.base
@@ -244,8 +254,7 @@ impl Subscription {
         let Action::Collect(c) = &signed.statement.action else {
             return Err(invalid());
         };
-        if self.kind != FeedKind::Snapshot
-            || !self.audience.contains_key(&c.audience.space)
+        if !self.audience.contains_key(&c.audience.space)
             || self.filter.is_some_and(|id| id != c.endpoint.id)
         {
             return Err(invalid());
@@ -262,14 +271,13 @@ impl Subscription {
             metadata,
             signed,
         };
-        if self
-            .catalog
-            .collections
-            .insert(album.endpoint.id, album)
-            .is_some()
-        {
-            return Err(invalid());
+        match (self.kind, self.catalog.collections.get(&album.endpoint.id)) {
+            (FeedKind::Snapshot, None) => {}
+            (FeedKind::Delta, Some(old))
+                if old.endpoint == album.endpoint && old.space == album.space => {}
+            _ => return Err(invalid()),
         }
+        self.catalog.collections.insert(album.endpoint.id, album);
         Ok(())
     }
 
@@ -332,7 +340,17 @@ impl Subscription {
             material,
         };
         let id = object.id;
-        let first = self.last_object != Some(id);
+        // A new signed revision may arrive between pages for one object
+        // with many paths. Require the new descriptor exactly once and keep
+        // the projection hidden until a closing delta has rechecked all paths.
+        let new_revision = self.last_object == Some(id)
+            && stats.paths == 0
+            && self
+                .catalog
+                .objects
+                .get(&id)
+                .is_some_and(|s| s.revision != revision);
+        let first = self.last_object != Some(id) || new_revision;
         if self.last_object.is_some_and(|last| last > id) || item.is_some() != first {
             return Err(invalid());
         }
@@ -519,6 +537,7 @@ impl Subscription {
         if self.scope != lib.scope
             || page.library != self.scope.library
             || page.cursor.0.len() != 40
+            || (page.done && page.catch_up)
         {
             return Err(invalid());
         }
@@ -578,6 +597,7 @@ impl Subscription {
             self.coverage(&mut stats)?;
             self.seen.clear();
         }
+        self.catch_up = page.catch_up;
         self.progress = stats;
         self.cursor = Some(page.cursor);
         Ok(stats)

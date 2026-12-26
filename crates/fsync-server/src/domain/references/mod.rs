@@ -295,6 +295,7 @@ pub fn commit(
         check_deadline(tx, &lib, s)?;
     }
     if existing.is_none() {
+        feed::record_change(tx, id, &mut lib, &s.action)?;
         lib.append(
             tx,
             id,

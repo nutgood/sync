@@ -191,8 +191,11 @@ record! {
         checkpoint: Option<Signed>,
         /// Authorized records only.
         frames: Vec<Frame>,
-        /// Last page in this window.
+        /// Last page with no remaining reconciliation. Only this exposes a view.
         done: bool,
+        /// Scan ended after the content moved. Follow the cursor through
+        /// the closing delta before exposing any of these rows.
+        catch_up: bool,
         /// Continuation bound to the session principal and subscription.
         cursor: Bytes,
     }

@@ -130,8 +130,9 @@ const DEADLINE_BY_SPACE: u8 = 27;
 pub(super) const CLOSED: u8 = 28;
 pub(super) const ARCHIVE: u8 = 29;
 pub(super) const GENERATION_DELIVERY: u8 = 30;
+pub(super) const LAST_PUBLICATION: u8 = 31;
 // Keep the last discriminator in the bounded source purge.
-pub(super) const LAST: u8 = GENERATION_DELIVERY;
+pub(super) const LAST: u8 = LAST_PUBLICATION;
 
 pub(super) fn set_deadline(
     tx: &mut (impl WriteTx + ?Sized),

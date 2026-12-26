@@ -1,6 +1,6 @@
-//! One reader cursor per subscription. Long scans are split at a stable
-//! (journal cut, publication counter) pair. A cursor is a continuation, never
-//! an ACL. Logical removals invalidate the previous view before its replacement.
+//! A cursor is a continuation, never an ACL. Authority changes require
+//! replacement. Content changes during a scan are collected into closing
+//! deltas, each at most CHANGE_LIMIT distinct targets.
 use super::*;
 use crate::store::{K, Table};
 use fsync_proto::references::Scope as Proof;
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const CURSOR_PREFIX: &[u8] = b"references/1/";
 const TTL: Ms = 86_400_000;
 const CURSORS: Table = Table::Transient;
-const CHANGE_LIMIT: u64 = 64;
+const CHANGE_LIMIT: usize = 64;
 const SCAN_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 1_048_576;
 const COMPLETE: u8 = 3;
@@ -19,19 +19,84 @@ fn expired() -> ApiError {
     ApiError::new(ErrorCode::CursorExpired)
 }
 
-// A ring bounds catch-up work for wrap-only changes (there is no new signed
-// mutation for a delayed delivery). Older windows fall back to a snapshot.
-fn slot(id: LibraryId, n: u64) -> K {
-    key(PUBLICATION, id).u64(n % CHANGE_LIMIT)
+// Keep one ordered change per target, regardless of how often it was
+// edited. Moving the old entry later cannot lose an update: a continuation
+// always visits later positions before exposing a completed view.
+#[derive(Serialize, Deserialize)]
+struct Target {
+    album: bool,
+    id: RefId,
 }
+
+#[derive(Serialize, Deserialize, Default)]
+struct Delta {
+    albums: Vec<RefId>,
+    objects: Vec<RefId>,
+}
+
+fn slot(id: LibraryId, n: u64) -> K {
+    key(PUBLICATION, id).u64(n)
+}
+
+fn touch(tx: &mut dyn WriteTx, id: LibraryId, lib: &mut Library, target: Target) -> DbResult<()> {
+    let pointer = key(LAST_PUBLICATION, id)
+        .id(&[u8::from(target.album)])
+        .id(&target.id.0);
+    if let Some(n) = cbor::<u64>(tx, pointer.clone())? {
+        tx.delete(T, slot(id, n).as_slice())?;
+    }
+    lib.published = lib.published.checked_add(1).ok_or(StoreError::TooLarge)?;
+    put(tx, slot(id, lib.published), &target)?;
+    put_cbor(tx, pointer, &lib.published)
+}
+
+pub(super) fn record_change(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    lib: &mut Library,
+    action: &Action,
+) -> DbResult<()> {
+    let target = match action {
+        Action::Update(r) => Target {
+            album: false,
+            id: r.object.id,
+        },
+        Action::Annotate(a) => Target {
+            album: false,
+            id: a.key.object.id,
+        },
+        Action::Refresh(r) => Target {
+            album: false,
+            id: r.object.id,
+        },
+        Action::Collect(c) if c.previous.is_some() => Target {
+            album: true,
+            id: c.endpoint.id,
+        },
+        _ => return Ok(()),
+    };
+    touch(tx, id, lib, target)
+}
+
 pub(super) fn publish(
     tx: &mut dyn WriteTx,
     id: LibraryId,
     lib: &mut Library,
     object: Option<RefId>,
 ) -> DbResult<()> {
-    lib.published = lib.published.checked_add(1).ok_or(StoreError::TooLarge)?;
-    put_cbor(tx, slot(id, lib.published), &object)?;
+    if let Some(object) = object {
+        touch(
+            tx,
+            id,
+            lib,
+            Target {
+                album: false,
+                id: object,
+            },
+        )?;
+    } else {
+        lib.published = lib.published.checked_add(1).ok_or(StoreError::TooLarge)?;
+    }
     put(tx, key(LIBRARY, id), lib)
 }
 
@@ -118,11 +183,11 @@ struct Cursor {
     published: u64,
     sequence: u64,
     base: u64,
-    delta: Option<Vec<RefId>>,
+    delta: Option<Delta>,
     stage: u8,
     index: usize,
     last: Vec<u8>,
-    object: Option<RefId>,
+    object: Option<(RefId, Hash32)>,
     part: u32,
     ack: bool,
 }
@@ -180,35 +245,42 @@ impl Cursor {
     }
     fn next_stage(&mut self) {
         self.last.clear();
-        if self.stage == 2 {
+        let Some(d) = &self.delta else {
+            self.stage += 1;
+            return;
+        };
+        if self.stage != 0 {
             self.index += 1;
-            if self
-                .delta
-                .as_ref()
-                .is_some_and(|ids| self.index < ids.len())
-            {
+            let end = if self.stage == 1 {
+                d.albums.len()
+            } else {
+                d.objects.len()
+            };
+            if self.index < end {
                 return;
             }
         }
+        self.index = 0;
         self.stage += 1;
-        if self.delta.is_some() {
-            if self.stage == 1 {
-                self.stage = 2;
-            }
-            if self.delta.as_ref().is_some_and(Vec::is_empty) {
-                self.stage = COMPLETE;
-            }
+        if self.stage == 1 && d.albums.is_empty() {
+            self.stage = 2;
+        }
+        if self.stage == 2 && d.objects.is_empty() {
+            self.stage = COMPLETE;
         }
     }
     fn prefix(&self) -> K {
         match self.stage {
             0 => key(AUDIENCES, self.library),
-            1 => match self.filter {
-                Some(album) => alias(ALBUM, self.library, album),
-                None => key(ALBUM, self.library),
+            1 => match &self.delta {
+                Some(d) => alias(ALBUM, self.library, d.albums[self.index]),
+                None => match self.filter {
+                    Some(album) => alias(ALBUM, self.library, album),
+                    None => key(ALBUM, self.library),
+                },
             },
             _ => match &self.delta {
-                Some(ids) => alias(PATHS, self.library, ids[self.index]),
+                Some(d) => alias(PATHS, self.library, d.objects[self.index]),
                 None => key(PATHS, self.library),
             },
         }
@@ -283,6 +355,7 @@ struct Scan<'a> {
     req: &'a Request<'a>,
     lib: &'a Library,
     epochs: BTreeMap<SpaceId, Option<Epoch>>,
+    head: Option<(RefId, Hash32)>,
     expires: Ms,
 }
 impl Scan<'_> {
@@ -342,7 +415,10 @@ impl Scan<'_> {
             }
             1 => {
                 let album: Album = tables::decode_row(T, v)?;
-                if album.closed {
+                if album.closed
+                    || c.filter
+                        .is_some_and(|filter| k.get(17..) != Some(filter.as_ref()))
+                {
                     return Ok(None);
                 }
                 self.member(tx, album.audience)?;
@@ -369,7 +445,8 @@ impl Scan<'_> {
                     _ => return Err(bad().into()),
                 };
                 let obj = mutate::live_object(tx, id, &object)?;
-                let item = (c.object != Some(object.id))
+                self.head = Some((object.id, obj.revision));
+                let item = (c.object != self.head)
                     .then(|| signed(tx, id, obj.event))
                     .transpose()?;
                 let attributes = (row.attributes != row.event)
@@ -428,7 +505,7 @@ impl Scan<'_> {
                     }
                     bytes += size;
                     if c.stage == 2 {
-                        c.object = Some(k.get(17..33).and_then(RefId::from_bytes).ok_or_else(bad)?);
+                        c.object = self.head;
                     }
                     page.frames.push(frame);
                 }
@@ -442,44 +519,41 @@ impl Scan<'_> {
     }
 }
 
-// No access changes in a delta. The journal identifies the changed objects,
-// the publication ring identifies additional now-readable objects. Fetch
-// their current state through the exact same authority path as a snapshot.
-fn changes(tx: &mut dyn WriteTx, lib: &Library, c: &Cursor) -> DbResult<Option<Vec<RefId>>> {
-    if c.sequence != lib.sequence
-        || lib.cut.saturating_sub(c.cut) > CHANGE_LIMIT
-        || lib.published.saturating_sub(c.published) > CHANGE_LIMIT
-    {
-        return Ok(None);
-    }
-    let mut ids = BTreeSet::new();
-    for n in c.cut + 1..=lib.cut {
-        match signed(tx, c.library, n)?.statement.action {
-            Action::Update(r) => {
-                ids.insert(r.object.id);
-            }
-            Action::Annotate(a) => {
-                ids.insert(a.key.object.id);
-            }
-            Action::Refresh(r) => {
-                ids.insert(r.object.id);
-            }
-            Action::Checkpoint(_) => (),
-            Action::Collect(_) => return Ok(None),
-            _ => return Err(bad()),
+// Bounded current heads, never old ciphertext. A long gap takes several
+// deltas. Policy changes invalidate the cursor independently of this index.
+fn changes(tx: &mut dyn WriteTx, lib: &Library, c: &Cursor) -> DbResult<(Delta, u64)> {
+    let mut end = Vec::new();
+    let prefix = key(PUBLICATION, c.library);
+    let start = slot(c.library, c.published);
+    let range = KeyRange::prefix(prefix.as_slice(), &mut end)
+        .with_start(std::ops::Bound::Excluded(start.as_slice()));
+    let rows = tx.scan(T, range, CHANGE_LIMIT + 1, Dir::Asc)?;
+    let mut objects = BTreeSet::new();
+    let mut albums = BTreeSet::new();
+    let mut through = c.published;
+    let more = rows.len() > CHANGE_LIMIT;
+    for (k, v) in rows.into_iter().take(CHANGE_LIMIT) {
+        let target: Target = tables::decode_row(T, &v)?;
+        let n = u64::from_be_bytes(k.get(17..).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+        if n <= through || n > lib.published {
+            return Err(bad());
+        }
+        through = n;
+        if target.album {
+            albums.insert(target.id);
+        } else {
+            objects.insert(target.id);
         }
     }
-    for n in c.published + 1..=lib.published {
-        if let Some(object) = cbor::<Option<RefId>>(tx, slot(c.library, n))?.ok_or_else(bad)? {
-            ids.insert(object);
-        }
-    }
-    Ok(Some(ids.into_iter().collect()))
+    let delta = Delta {
+        objects: objects.into_iter().collect(),
+        albums: albums.into_iter().collect(),
+    };
+    Ok((delta, if more { through } else { lib.published }))
 }
 
-/// One bounded page. A changed control head forces a new authorized snapshot,
-/// never a list of removed foreign albums. If a cut changes during pagination
-/// the subscriber must restart and suspend the previous projection.
+/// Keep scanning across ordinary edits. Always reauthorize returned rows.
+/// Expose the final view only after all intervening changes are reconciled.
 pub fn follow(
     state: &AppState,
     tx: &mut dyn WriteTx,
@@ -511,6 +585,8 @@ pub fn follow(
         .transpose()?;
     let mut delta = None;
     let mut base = 0;
+    let mut published = lib.published;
+    let mut expires = req.now.saturating_add(TTL);
     if let Some(c) = &prior {
         if c.filter != q.filter || c.cut > lib.cut || c.published > lib.published {
             return Err(expired());
@@ -529,14 +605,18 @@ pub fn follow(
                     checkpoint: None,
                     frames: Vec::new(),
                     done: true,
+                    catch_up: false,
                     cursor: q.cursor.clone().ok_or_else(expired)?,
                 });
             }
-            delta = changes(tx, &lib, c)?;
-            if delta.is_some() {
+            if c.sequence == lib.sequence {
+                let (targets, through) = changes(tx, &lib, c)?;
+                published = through;
+                delta = Some(targets);
                 base = c.cut;
+                expires = c.expires;
             }
-        } else if !same {
+        } else if c.sequence != lib.sequence {
             return Err(expired());
         }
     }
@@ -559,9 +639,9 @@ pub fn follow(
                 .load(tx, &account)?
                 .ok_or_else(ApiError::unauthorized)?
                 .len(),
-            expires: req.now.saturating_add(TTL),
+            expires,
             cut: lib.cut,
-            published: lib.published,
+            published,
             sequence: lib.sequence,
             base,
             delta,
@@ -573,9 +653,17 @@ pub fn follow(
             ack: false,
         },
     };
-    let checkpoint = (c.part == 0 && c.filter.is_none() && lib.checkpoint == Some(lib.cut))
-        .then(|| signed(tx, id, lib.cut))
-        .transpose()?;
+    let checkpoint = (c.part == 0
+        && c.published == lib.published
+        && c.filter.is_none()
+        && lib.checkpoint == Some(lib.cut))
+    .then(|| signed(tx, id, lib.cut))
+    .transpose()?;
+    // Same authority and expiry. Reuse the already verified memberships
+    // unless new scoped proofs need to be delivered.
+    if c.part == 0 && c.delta.is_some() && checkpoint.is_none() {
+        c.next_stage();
+    }
     let mut page = Page {
         library: id,
         kind: if c.delta.is_some() {
@@ -591,6 +679,7 @@ pub fn follow(
         checkpoint,
         frames: Vec::new(),
         done: false,
+        catch_up: false,
         cursor: Bytes(Vec::new()),
     };
     let budget = (q.budget as usize).min(PAGE_LIMIT);
@@ -598,11 +687,14 @@ pub fn follow(
         req: &req,
         lib: &lib,
         epochs: BTreeMap::new(),
+        head: None,
         expires: c.expires,
     };
     scan.fill(tx, &mut c, &mut page, budget)?;
     c.expires = scan.expires;
-    page.done = c.stage == COMPLETE;
+    let caught_up = c.cut == lib.cut && c.published == lib.published;
+    page.done = c.stage == COMPLETE && caught_up;
+    page.catch_up = c.stage == COMPLETE && !caught_up;
     page.cursor = c.issue(tx)?;
     if page.to_cbor().len() > budget {
         return Err(ApiError::new(ErrorCode::BatchTooLarge));

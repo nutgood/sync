@@ -102,7 +102,10 @@ impl Action {
     pub fn controls_access(&self) -> bool {
         !matches!(
             self,
-            Self::Update(_)
+            // New objects always start private. Adding one cannot alter
+            // a path or authorize reuse across a membership change.
+            Self::Create(_)
+                | Self::Update(_)
                 | Self::Annotate(_)
                 | Self::Refresh(_)
                 | Self::Checkpoint(_)

@@ -1364,3 +1364,98 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
         assert_eq!(status.deliveries, 0);
     });
 }
+
+#[test]
+fn snapshot_catches_up_during_continuous_unrelated_edits() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&bob]).await;
+        let mut lib = create(&owner).await;
+        let scope = lib.scope();
+        let b = bob.sync.reference_library(scope).unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"One photo").await.unwrap();
+        let private = lib.create(b"Owner only").await.unwrap();
+        let mut albums = vec![];
+        let mut links = vec![];
+        for i in 0..8 {
+            let f = lib
+                .collection(family, format!("Album {i}").as_bytes())
+                .await
+                .unwrap();
+            links.push(lib.link(policy, &f, &photo, b"old", vec![]).await.unwrap());
+            albums.push(f);
+        }
+        lib.checkpoint().await.unwrap();
+        let mut busy = Subscription::new(scope, None, [family]);
+        let budget = 32768;
+        let mut changed = false;
+        for page in 0..32 {
+            let stats = b.follow(&mut busy, budget).await.unwrap();
+            if stats.complete {
+                break;
+            }
+            assert!(busy.catalog().is_none());
+            lib.update(&private, format!("draft {page}").as_bytes())
+                .await
+                .unwrap();
+            if !changed && stats.paths > 0 {
+                lib.update(&photo, b"Live").await.unwrap();
+                lib.rename_collection(&albums[0], b"Name").await.unwrap();
+                lib.annotate(&links[0], b"new", vec![]).await.unwrap();
+                changed = true;
+            }
+        }
+        assert!(changed && busy.progress().complete);
+        assert!(!busy.progress().verified);
+        let catalog = busy.catalog().unwrap();
+        check(
+            catalog,
+            b"Live",
+            &[
+                b"new", b"old", b"old", b"old", b"old", b"old", b"old", b"old",
+            ],
+        );
+        assert_eq!(
+            catalog.collections[&albums[0].id].metadata.as_deref(),
+            Some(&b"Name"[..])
+        );
+        lib.checkpoint().await.unwrap();
+        follow(&b, &mut busy, budget).await;
+        assert!(busy.progress().verified);
+
+        // More than one batch of distinct changed objects. A publisher moves
+        // one not-yet-replayed record to a later slot during catch-up.
+        for n in 0..66 {
+            let unshared = lib.create(b"private").await.unwrap();
+            lib.update(&unshared, format!("unrelated {n}").as_bytes())
+                .await
+                .unwrap();
+        }
+        lib.update(&photo, b"Latest").await.unwrap();
+        let part = b.follow(&mut busy, budget).await.unwrap();
+        assert!(!part.complete && busy.catalog().is_none() && part.items == 0);
+        lib.update(&photo, b"Moved").await.unwrap();
+        lib.checkpoint().await.unwrap();
+        let (items, paths, _) = follow(&b, &mut busy, budget).await;
+        assert_eq!((items, paths), (1, 8));
+        assert!(busy.progress().verified);
+        assert_eq!(
+            busy.catalog().unwrap().objects[&photo.id]
+                .content
+                .as_ref()
+                .unwrap()
+                .metadata,
+            b"Moved"
+        );
+        let resumed = b.subscribe(None, [family]).await.unwrap();
+        assert!(resumed.progress().verified);
+        assert_eq!(resumed.catalog().unwrap().objects.len(), 1);
+    });
+}
