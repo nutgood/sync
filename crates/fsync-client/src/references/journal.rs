@@ -4,42 +4,47 @@
 use super::*;
 use fsync_proto::keyring::state::KeyringState;
 
-#[derive(Default)]
+use imbl::{OrdMap, OrdSet};
+
+// A refresh can be cancelled at any storage, keyring or transport await.
+// Fork the verified graph in constant time. Only changed tree nodes are
+// copied, and an incomplete page can never replace the last good prefix.
+#[derive(Clone, Default)]
 pub(super) struct Graph {
     pub cut: u64,
     pub initialized: bool,
-    deadlines: BTreeSet<(u64, SpaceId)>,
-    by_deadline: BTreeMap<SpaceId, u64>,
-    object_deadlines: std::cell::RefCell<BTreeMap<RefId, (u64, u64)>>,
-    pub refreshed: BTreeSet<RefId>,
+    deadlines: OrdSet<(u64, SpaceId)>,
+    by_deadline: OrdMap<SpaceId, u64>,
+    object_deadlines: std::cell::RefCell<OrdMap<RefId, (u64, u64)>>,
+    pub refreshed: OrdSet<RefId>,
     // Only complete, acknowledged publications by this handle can reuse a
     // generation. A control record alone cannot prove keys were delivered.
-    pub complete: BTreeSet<RefId>,
-    pub delivered: BTreeMap<(u8, RefId), (Hash32, Epoch)>,
-    pub approved_epochs: BTreeMap<(u8, RefId), Epoch>,
-    pub replacements: BTreeMap<(u8, RefId), (Hash32, Epoch)>,
+    pub complete: OrdSet<RefId>,
+    pub delivered: OrdMap<(u8, RefId), (Hash32, Epoch)>,
+    pub approved_epochs: OrdMap<(u8, RefId), Epoch>,
+    pub replacements: OrdMap<(u8, RefId), (Hash32, Epoch)>,
     pub head: Option<Head>,
     pub enrollment: Option<Enrollment>,
-    pub epochs: BTreeMap<SpaceId, Epoch>,
-    pub closed: BTreeSet<SpaceId>,
-    pub(super) historical: BTreeMap<SpaceId, KeyringState>,
-    pub policies: BTreeMap<RefId, (Hash32, Policy)>,
-    pub albums: BTreeMap<RefId, (Hash32, Collection)>,
-    pub objects: BTreeMap<RefId, Statement>,
-    pub links: BTreeMap<RefId, (Hash32, Link)>,
-    pub attributes: BTreeMap<RefId, Hash32>,
+    pub epochs: OrdMap<SpaceId, Epoch>,
+    pub closed: OrdSet<SpaceId>,
+    pub(super) historical: OrdMap<SpaceId, KeyringState>,
+    pub policies: OrdMap<RefId, (Hash32, Policy)>,
+    pub albums: OrdMap<RefId, (Hash32, Collection)>,
+    pub objects: OrdMap<RefId, Statement>,
+    pub links: OrdMap<RefId, (Hash32, Link)>,
+    pub attributes: OrdMap<RefId, Hash32>,
     // Ordered exactly like Path::order. No scan of unrelated objects when
     // rotating a popular object or checking a replacement distribution.
-    by_object: BTreeMap<RefId, BTreeSet<(u8, RefId)>>,
-    pub direct: BTreeMap<RefId, (Hash32, Direct)>,
-    pub certificates: BTreeMap<SpaceId, (Hash32, Certificate)>,
-    pub trash: BTreeMap<RefId, (Endpoint, Hash32, Statement)>,
-    pub retired: BTreeSet<(u8, RefId)>,
+    by_object: OrdMap<RefId, OrdSet<(u8, RefId)>>,
+    pub direct: OrdMap<RefId, (Hash32, Direct)>,
+    pub certificates: OrdMap<SpaceId, (Hash32, Certificate)>,
+    pub trash: OrdMap<RefId, (Endpoint, Hash32, Statement)>,
+    pub retired: OrdSet<(u8, RefId)>,
 }
 
 impl Graph {
     pub fn deadline(&self) -> u64 {
-        self.deadlines.first().map_or(u64::MAX, |row| row.0)
+        self.deadlines.get_min().map_or(u64::MAX, |row| row.0)
     }
     pub fn object_deadline(&self, object: &Endpoint) -> Result<u64, Error> {
         self.revision(object)?;
@@ -161,7 +166,7 @@ impl Graph {
         Ok(())
     }
     fn fresh(&mut self, kind: u8, id: RefId) -> Result<(), Error> {
-        if !self.retired.insert((kind, id)) {
+        if self.retired.insert((kind, id)).is_some() {
             return Err(invalid());
         }
         Ok(())
@@ -530,7 +535,7 @@ impl Library {
                     .enrollment
                     .as_ref()
                     .is_none_or(|e| e.source.space == space)
-                    || !self.graph.closed.insert(space)
+                    || self.graph.closed.insert(space).is_some()
                 {
                     return Err(invalid());
                 }
@@ -555,6 +560,21 @@ impl Library {
     }
 
     async fn load_journal(&mut self, local: bool) -> Result<(), Error> {
+        // The native test store is synchronous. Exercise the suspension point
+        // a browser can hit when reading the local pin from IndexedDB.
+        #[cfg(feature = "test-hooks")]
+        {
+            let mut ready = false;
+            std::future::poll_fn(move |cx| {
+                if std::mem::replace(&mut ready, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
         let prefix = self.local(b'j')?;
 
         let pin = self
@@ -632,12 +652,8 @@ impl Library {
         self.check_owner()?;
         // A foreground and a background handle can share the local journal.
         // Resume from the verified prefix before downloading any new events.
-        let graph = std::mem::take(&mut self.graph);
-        let mut next = self.scratch(graph);
-        if let Err(error) = next.load_journal(false).await {
-            let _ = self.open_local().await;
-            return Err(error);
-        }
+        let mut next = self.scratch(self.graph.clone());
+        next.load_journal(false).await?;
         self.graph = next.graph;
         loop {
             let q = History {
@@ -657,30 +673,16 @@ impl Library {
                     .then_some(page.policy)
                     .ok_or_else(invalid);
             }
-            // Move, don't clone, the potentially large graph. Cancellation
-            // cannot expose a half-applied page. Only the error path needs
-            // to replay from disk.
-            let graph = std::mem::take(&mut self.graph);
-            let mut next = self.scratch(graph);
+            let mut next = self.scratch(self.graph.clone());
             let target = page.cut;
-            match next.apply_page(page).await {
-                Err(e) => {
-                    let _ = self.open_local().await;
-                    return Err(e);
-                }
-                Ok(false) => {
-                    // Another handle already persisted this exact page, and
-                    // possibly more. Only replay the remainder, preserving the
-                    // acknowledged generation state of unrelated objects.
-                    if let Err(error) = next.load_journal(false).await {
-                        let _ = self.open_local().await;
-                        return Err(error);
-                    }
-                    self.graph = next.graph;
-                    continue;
-                }
-                Ok(true) => self.graph = next.graph,
+            if !next.apply_page(page).await? {
+                // Another handle already persisted this page and possibly
+                // more. Catch up without losing acknowledged generations.
+                next.load_journal(false).await?;
+                self.graph = next.graph;
+                continue;
             }
+            self.graph = next.graph;
             if target == self.graph.cut {
                 return Ok(self.graph.policy());
             }

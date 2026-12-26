@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 similar = { version = "3.2.1", default-features = false, features = ["std"] }
 thiserror = { workspace = true }
 hex = { workspace = true }
+imbl = "7.1.0"
 zeroize = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

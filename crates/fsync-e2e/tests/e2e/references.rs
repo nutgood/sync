@@ -1787,3 +1787,28 @@ fn unrelated_import_does_not_restart_or_expand_a_reader_snapshot() {
         );
     });
 }
+
+#[test]
+fn cancelling_a_journal_read_keeps_the_verified_graph() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let mut lib = create(&owner).await;
+        let relation = lib.declare(Sharing::IndexOnly, vec![]).await.unwrap();
+        let photo = lib.create(b"Before").await.unwrap();
+        let cut = lib.position();
+        let revision = lib.revision(&photo).unwrap();
+        owner.net.set_offline(true);
+        {
+            let mut pending = std::pin::pin!(lib.refresh());
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        assert_eq!(lib.position(), cut);
+        assert!(lib.policy(relation).is_some());
+        assert_eq!(lib.revision(&photo).unwrap(), revision);
+        let edit = lib.prepare_update(&photo, b"After").unwrap();
+        owner.net.set_offline(false);
+        lib.submit(edit).await.unwrap();
+        assert_ne!(lib.revision(&photo).unwrap(), revision);
+    })
+}
