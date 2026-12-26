@@ -643,6 +643,12 @@ async fn read_nested_manifests() {
         decode_reads(&read_raw(&h, &s, &space, &req).await.ok_bytes()),
         vec![(li, leaf.clone())]
     );
+    // Even a one-item group cannot trigger an upward graph search.
+    let group = json!({"reads":[{"manifest_id":hex::encode(pi),"chunk_id":hex::encode(li)}]});
+    let url = format!("/v1/spaces/{}/chunks/read-batch", hex::encode(space));
+    h.sjson(&s, Method::POST, &url, &group)
+        .await
+        .expect(404, "not_found");
     let req = json!({"manifest_id": hex::encode(pi), "via": [hex::encode(ri)],
         "chunks": [{"chunk_id": hex::encode(li)}, {"chunk_id": hex::encode(pi)}]});
     assert_eq!(

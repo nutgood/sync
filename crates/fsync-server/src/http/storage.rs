@@ -502,21 +502,12 @@ async fn read_batch(
             "reads must list 1..={READ_BATCH} entries"
         )));
     }
-    let targets = batch
-        .reads
-        .iter()
-        .map(|item| ReadTarget {
-            manifest: item.manifest_id.0,
-            via: Vec::new(),
-            chunks: vec![item.chunk_id.0],
-        })
-        .collect::<Vec<_>>();
     let st2 = st.clone();
     let plan = st
         .stages
         .authorize
         .measure(run_read(st.meta.clone(), move |tx| {
-            authorize_reads(&st2, tx, &p, space, &targets, st2.now_ms())
+            authorize_reads(&st2, tx, &p, space, &batch.reads, st2.now_ms())
         }))
         .await?;
     let mut remaining = READ_BATCH_BYTES;

@@ -485,7 +485,13 @@ pub fn fetch(
         }
         parent = child.0;
     }
-    let mut plan = plan_chunks(state, tx, lib.owner.0, &parent, &[q.chunk.0]).map_err(conceal)?;
+    let mut plan = plan_chunks(
+        state,
+        tx,
+        lib.owner.0,
+        std::iter::once((&parent, &q.chunk.0)),
+    )
+    .map_err(conceal)?;
     plan.chunks.pop().ok_or_else(ApiError::not_found)
 }
 

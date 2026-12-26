@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{
     EDGE_BATCH, EDGE_BATCH_REFERENCES, EdgeBatch, EdgeBatchResult, EdgesRequest, EdgesResponse,
-    EdgesState,
+    EdgesState, WholeChunk,
 };
 use fsync_proto::ids::ChunkId;
 
@@ -1755,7 +1755,21 @@ pub fn authorize_read(
     target: &ReadTarget,
     now: Ms,
 ) -> Result<ReadPlan, ApiError> {
-    authorize_reads(state, tx, p, space, std::slice::from_ref(target), now)
+    let owner = authorize_space(&state.chains, tx, p, space, Need::Read, now)?
+        .space
+        .owner;
+    if !readable(tx, &owner, &space, &target.manifest, &target.via)? {
+        return Err(ApiError::with_detail(
+            ErrorCode::NotFound,
+            "the space does not reference this manifest",
+        ));
+    }
+    plan_chunks(
+        state,
+        tx,
+        owner,
+        target.chunks.iter().map(|c| (&target.manifest, c)),
+    )
 }
 
 /// Authorize one space once, and every manifest and edge separately in
@@ -1765,40 +1779,48 @@ pub(crate) fn authorize_reads(
     tx: &mut (impl ReadTx + ?Sized),
     p: &Principal,
     space: [u8; 16],
-    targets: &[ReadTarget],
+    targets: &[WholeChunk],
     now: Ms,
 ) -> Result<ReadPlan, ApiError> {
     let owner = authorize_space(&state.chains, tx, p, space, Need::Read, now)?
         .space
         .owner;
-    let mut plan = ReadPlan { chunks: Vec::new() };
+    // A group is limited to direct roots. The ordinary route can follow
+    // an indirect path, but multiplying that search by 24 here would
+    // defeat the transaction bound. Prefetch only authorized stages.
+    tx.prefetch(&mut targets.iter().map(|target| {
+        (
+            Table::SpaceManifest,
+            tables::space_manifest::key(&space, &target.manifest_id.0),
+        )
+    }))?;
     for target in targets {
-        if !readable(tx, &owner, &space, &target.manifest, &target.via)? {
-            return Err(ApiError::with_detail(
-                ErrorCode::NotFound,
-                "the space does not reference this manifest",
-            ));
+        if !space_refs(tx, &space, &target.manifest_id.0)? {
+            return Err(ApiError::not_found());
         }
-        let next = plan_chunks(state, tx, owner, &target.manifest, &target.chunks)?;
-        if targets.len() == 1 {
-            return Ok(next);
-        }
-        plan.chunks.extend(next.chunks);
     }
-    Ok(plan)
+    let pairs = targets.iter().map(|t| (&t.manifest_id.0, &t.chunk_id.0));
+    plan_chunks(state, tx, owner, pairs)
 }
 
-/// Only called once the caller has proved authorization to this exact
-/// manifest, either from a live space or from one current object revision.
-pub(super) fn plan_chunks(
+/// Called after authorization to every manifest, either from a live space
+/// or from one current object revision. Preserve order and duplicates.
+pub(super) fn plan_chunks<'a>(
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
     owner: [u8; 32],
-    manifest: &[u8; 32],
-    chunks: &[[u8; 32]],
+    pairs: impl Iterator<Item = (&'a [u8; 32], &'a [u8; 32])> + Clone,
 ) -> Result<ReadPlan, ApiError> {
-    let mut out = Vec::with_capacity(chunks.len());
-    for c in chunks {
+    let count = pairs.clone().count();
+    if count > 1 {
+        tx.prefetch(
+            &mut pairs
+                .clone()
+                .filter(|(m, c)| m != c)
+                .map(|(m, c)| (Table::MedgeSet, tables::medge_set::key(&owner, m, c))),
+        )?;
+    }
+    for (manifest, c) in pairs.clone() {
         if c != manifest
             && tables::medge_set::T.get(tx, &tables::medge_set::key(&owner, manifest, c))? <= 0
         {
@@ -1807,6 +1829,16 @@ pub(super) fn plan_chunks(
                 format!("the manifest has no edge to chunk {}", hex::encode(c)),
             ));
         }
+    }
+    if count > 1 {
+        tx.prefetch(
+            &mut pairs
+                .clone()
+                .map(|(_, c)| (Table::Blob, tables::blob::key(c))),
+        )?;
+    }
+    let mut out = Vec::with_capacity(count);
+    for (_, c) in pairs {
         let blob = tables::blob::T
             .get(tx, &tables::blob::key(c))?
             .ok_or_else(|| {
