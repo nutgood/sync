@@ -143,6 +143,9 @@ struct FileList: View {
     let area: Area
     let parent: String
     @Environment(DriveStore.self) private var drive
+    @Environment(\.horizontalSizeClass) private var width
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var searching = false
     @State private var importing = false
     @State private var pendingTrash: Item?
     @State private var release: Item?
@@ -211,6 +214,9 @@ struct FileList: View {
 
     var body: some View {
         let items = visible
+        // An always-present drawer collapses the native title and subtitle
+        // when iPad tabs first appear. Keep search one tap away at this size.
+        let searchButton = root && width == .regular && textSize >= .accessibility2
         List {
             if let status = drive.status, let transfer = status.progress, transfer.total > 0 {
                 Button { drive.area = .activity } label: {
@@ -236,11 +242,15 @@ struct FileList: View {
         .navigationSubtitle(subtitle)
         .browserTitle(root: root)
         .searchable(text: Binding(get: { drive.searches[area] ?? "" }, set: { drive.searches[area] = $0 }),
-                    placement: .navigationBarDrawer(displayMode: .always),
+                    isPresented: $searching,
+                    placement: .navigationBarDrawer(displayMode: searchButton ? .automatic : .always),
                     prompt: area == .files ? "Search Drive" : "Search \(area.rawValue)")
         .refreshable { await drive.refresh() }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if searchButton && !searching {
+                    Button("Search", systemImage: "magnifyingglass") { searching = true }
+                }
                 Menu {
                     Picker("Sort by", selection: $order) {
                         ForEach(Sort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }

@@ -3,6 +3,10 @@
 import Foundation
 import Vision
 
+guard CommandLine.arguments.count == 2 else {
+    print("Expected the directory of Drive simulator screenshots")
+    exit(2)
+}
 let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let expected = [
     ("wide-text", "My Drive"), ("larger-text", "My Drive"),
@@ -16,7 +20,18 @@ for (shot, title) in expected {
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["en-US"]
     request.usesLanguageCorrection = false
-    try VNImageRequestHandler(url: input, options: [:]).perform([request])
+    guard FileManager.default.isReadableFile(atPath: input.path) else {
+        print("Missing tablet screenshot \(shot)")
+        failed = true
+        continue
+    }
+    do {
+        try VNImageRequestHandler(url: input, options: [:]).perform([request])
+    } catch {
+        print("Could not check \(shot) (\(error.localizedDescription))")
+        failed = true
+        continue
+    }
     // Ignore the tab labels, status bar and list contents. Vision coordinates
     // use a bottom-left origin. Large root titles sit on the leading edge.
     let lines = (request.results ?? []).compactMap { observation -> String? in
