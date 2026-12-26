@@ -179,6 +179,21 @@ impl Tables {
                 return Err(schema_error());
             }
         }
+        // An unrelated table could prevent revocation (RESTRICT) or lose
+        // private data on a remote delete (CASCADE). Only the two validated
+        // outbound keys on the join table may point at a bound table.
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_list t
+                JOIN pragma_foreign_key_list(t.name,'main') k
+                WHERE t.schema='main' AND t.type='table' AND t.name != ?3 COLLATE NOCASE
+                AND k.\"table\" COLLATE NOCASE IN (?1,?2,?3))",
+            params![self.assets, self.albums, self.links],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Schema(
+                "Keep private tables independent of shared rows that can be withdrawn".into(),
+            ));
+        }
         for (field, parent) in [("album_id", &self.albums), ("asset_id", &self.assets)] {
             if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1,'main') k
                 WHERE lower(k.\"from\")=?2 AND k.\"table\"=?3 COLLATE NOCASE
@@ -461,6 +476,9 @@ mod tests {
             "CREATE TRIGGER change AFTER INSERT ON albums BEGIN UPDATE assets SET title='unsent'; END;",
             "CREATE TEMP TRIGGER side_effect AFTER UPDATE ON main.assets BEGIN DELETE FROM albums; END;",
             "ALTER TABLE albums ADD COLUMN destination BLOB REFERENCES assets(id);",
+            "CREATE TABLE viewed(asset BLOB REFERENCES AsSeTs(id));",
+            "CREATE TABLE notes(album BLOB REFERENCES albums(id) ON DELETE CASCADE);",
+            "CREATE TABLE links(a BLOB, b BLOB, FOREIGN KEY(a,b) REFERENCES album_assets(album_id,asset_id));",
         ] {
             assert!(
                 matches!(checked(&format!("{SCHEMA}{ddl}")), Err(Error::Schema(_))),
