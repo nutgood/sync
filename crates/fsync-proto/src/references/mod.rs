@@ -95,11 +95,13 @@ macro_rules! variants {
 mod coverage;
 mod delivery;
 mod feed;
+mod query;
 mod records;
 mod validation;
 pub use coverage::*;
 pub use delivery::*;
 pub use feed::*;
+pub use query::*;
 pub use records::*;
 pub use validation::audience_deadline;
 

@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/references/inspect", post(inspect))
         .route("/v1/references/attest", post(attest))
         .route("/v1/references/follow", post(follow))
+        .route("/v1/references/query", post(query))
         .route("/v1/references/compact", post(compact))
         .route("/v1/references/acknowledge", post(acknowledge))
         .route("/v1/references/current", post(current))
@@ -172,6 +173,15 @@ async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     })
     .await?;
     Ok(reply(receipt))
+}
+
+async fn query(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: SelectLinks = body(&st, &a)?;
+    let page = run_write(st.meta.clone(), move |tx| {
+        references::query(&st, tx, &a.principal, &q)
+    })
+    .await?;
+    Ok(reply(page))
 }
 
 async fn compact(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {

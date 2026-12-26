@@ -71,6 +71,13 @@ pub struct SharedLink {
     policy: (Hash32, Policy),
 }
 
+impl SharedLink {
+    /// Declaration authenticated by this link's approval.
+    pub fn declaration(&self) -> &Policy {
+        &self.policy.1
+    }
+}
+
 /// Distinct live object. An independent usable path wins over a preparing path.
 #[derive(Clone)]
 pub struct SharedItem {
@@ -103,6 +110,7 @@ pub struct Catalog {
     pub collections: imbl::OrdMap<RefId, SharedCollection>,
     /// Indexed by unique association, not by object.
     pub links: imbl::OrdMap<RefId, SharedLink>,
+    pub(super) index: query::LinkIndex,
     /// Independent grants, indexed by grant ID.
     pub direct: imbl::OrdMap<RefId, DirectRead>,
     /// Current object heads, once each.
@@ -303,6 +311,37 @@ impl Subscription {
         // of deltas. Never abandon an incomplete delivery window.
         self.progress.complete
             && self.pages.saturating_sub(self.snapshot_pages) >= self.snapshot_pages.max(64)
+    }
+
+    pub(super) async fn query_catalog(
+        &self,
+        lib: &Library,
+        c: &Endpoint,
+    ) -> Result<&Catalog, Error> {
+        let marker = lib.feed_key(self.filter, b'F')?;
+        if self.scope != lib.scope
+            || !lib
+                .inner
+                .reference_lock
+                .lock()
+                .await
+                .includes(&marker, self)
+        {
+            return Err(changed());
+        }
+        let catalog = self
+            .catalog()
+            .filter(|_| self.progress().complete)
+            .ok_or_else(changed)?;
+        let album = catalog
+            .collections
+            .get(&c.id)
+            .filter(|a| a.endpoint == *c)
+            .ok_or(Error::NotFound)?;
+        if !self.expected.contains(&album.space) || !catalog.verified.contains(&album.space) {
+            return Err(changed());
+        }
+        Ok(catalog)
     }
 
     /// Most recent applied position and coverage status.
@@ -654,6 +693,7 @@ impl Subscription {
                 {
                     changes.links.insert(path.id);
                 }
+                self.catalog.index.add(&link.key);
                 self.catalog.links.insert(path.id, link);
             }
             Action::Grant(g) => {

@@ -265,7 +265,7 @@ struct Cursor {
     ack: bool,
 }
 
-fn token_key(token: &Bytes) -> K {
+pub(super) fn token_key(token: &Bytes) -> K {
     K::new().id(CURSOR_PREFIX).id(&token.0)
 }
 fn session(p: &Principal) -> ApiResult<([u8; 32], [u8; 16])> {

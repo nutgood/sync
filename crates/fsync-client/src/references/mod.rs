@@ -13,6 +13,7 @@ mod media;
 mod projection;
 mod provision;
 mod publisher;
+mod query;
 mod reader;
 
 use crate::{
@@ -44,7 +45,8 @@ use fsync_proto::{
 pub use fsync_proto::{
     ids::{LibraryId, RefId},
     references::{
-        Access, Comparison, Endpoint, Field, Head, LinkKey, Path, Policy, Receipt, Recipient, Value,
+        Access, Comparison, Endpoint, Field, Head, LinkKey, Path, Policy, Predicate, Receipt,
+        Recipient, Value,
     },
 };
 pub use import::{Import, Imported, NewRow};
@@ -52,6 +54,7 @@ use journal::Graph;
 pub use projection::Row;
 pub use provision::Provisioned;
 pub use publisher::{Admission, Pending, Publication};
+pub use query::LinkQuery;
 pub use reader::{ReadState, SharedObject};
 use std::{
     collections::{BTreeMap, BTreeSet},

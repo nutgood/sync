@@ -32,6 +32,7 @@ pub(super) struct Graph {
     pub albums: OrdMap<RefId, (Hash32, Collection)>,
     pub objects: OrdMap<RefId, Statement>,
     pub links: OrdMap<RefId, (Hash32, Link)>,
+    pub index: query::LinkIndex,
     pub attributes: OrdMap<RefId, Hash32>,
     // Only verified, content-preserving key renewals need this extra
     // predecessor. Ordinary edits and initial imports add no entries.
@@ -293,6 +294,7 @@ impl Graph {
                     .insert((Recipient::Link as u8, l.key.id));
                 self.approved_epochs
                     .insert((Recipient::Link as u8, l.key.id), l.audience.clone());
+                self.index.add(&l.key);
                 self.links.insert(l.key.id, (hash, l.clone()));
                 self.attributes.insert(l.key.id, hash);
             }
@@ -308,6 +310,7 @@ impl Graph {
                 self.approved_epochs.remove(&(Recipient::Link as u8, k.id));
                 self.replacements.remove(&(Recipient::Link as u8, k.id));
                 self.delivered.remove(&(Recipient::Link as u8, k.id));
+                self.index.remove(k);
                 self.attributes.remove(&k.id);
             }
             Action::Annotate(a) => {

@@ -6,6 +6,7 @@ mod db;
 mod delivery;
 mod feed;
 mod mutate;
+mod query;
 #[cfg(test)]
 mod workload;
 pub use archive::archive;
@@ -14,6 +15,7 @@ pub use cleanup::page as cleanup_page;
 pub(crate) use cleanup::{maintain, purge_source};
 pub use delivery::{current, deliver, deliver_batch, deliver_links, fetch, inspect};
 pub use feed::{acknowledge, attest, compact, expire_cursors, follow};
+pub use query::query;
 
 use self::db::*;
 use super::state::{Need, SpaceAuth, authorize_space};

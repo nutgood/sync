@@ -226,6 +226,9 @@ async fn demo() -> Result<()> {
 
     println!("\n4  Remove the photo from Family");
     let album = db.collection(&[1])?;
+    let family_links = library.links_in(&album, policy).list().await?;
+    assert_eq!(family_links.len(), 1);
+    assert_eq!(family_links[0].object, photo);
     let stale = library
         .prepare_link(policy, &album, &photo, b"", vec![])
         .await?;
@@ -234,6 +237,14 @@ async fn demo() -> Result<()> {
     a.check("Alice", "First snow", &["Ski trip"]).await?;
     b.check("Bob", "", &[]).await?;
     assert_eq!(b.db.query("SELECT name FROM albums", [])?.rows.len(), 1);
+    assert_eq!(library.links_in(&album, policy).count().await?, 0);
+    assert_eq!(
+        library
+            .links_in(&db.collection(&[2])?, policy)
+            .count()
+            .await?,
+        1
+    );
 
     println!("\n5  Publish the next revision to the remaining audience");
     db.transaction(|tx| tx.execute("UPDATE assets SET title='Thaw', revision=x'03'", []))?;

@@ -413,7 +413,7 @@ impl Request<'_> {
     }
 }
 
-fn conceal(e: ApiError) -> ApiError {
+pub(super) fn conceal(e: ApiError) -> ApiError {
     match e.code() {
         ErrorCode::NotMember
         | ErrorCode::KeyNotHeld

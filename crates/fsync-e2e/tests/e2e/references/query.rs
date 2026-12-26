@@ -1,0 +1,345 @@
+use super::*;
+use fsync_client::{
+    Error,
+    references::{Comparison, Field, NewRow, Predicate, RefId, Value},
+};
+use fsync_e2e::{Action, Matcher};
+use fsync_proto::{
+    Encode, from_slice,
+    references::{LinkPage, QUERY_ROWS, SelectLinks},
+};
+
+const QUERY: &str = "/v1/references/query";
+const ORDER: RefId = RefId([7; 16]);
+const FLAG: RefId = RefId([8; 16]);
+
+fn fields() -> Vec<Field> {
+    vec![
+        Field {
+            id: ORDER,
+            low: -100,
+            high: 100,
+            comparison: Comparison::Ordered,
+        },
+        Field {
+            id: FLAG,
+            low: 0,
+            high: 1,
+            comparison: Comparison::Equal,
+        },
+    ]
+}
+
+fn position(value: i64) -> Vec<Value> {
+    vec![Value {
+        field: ORDER,
+        value,
+    }]
+}
+
+fn between(low: i64, high: i64) -> Predicate {
+    Predicate {
+        field: ORDER,
+        low,
+        high: Some(high),
+    }
+}
+
+#[test]
+fn queries_require_live_access_and_signed_coverage() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let alice = device(&env, "alice").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&alice]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, fields())
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Summer").await.unwrap();
+        let one = lib.create(b"First").await.unwrap();
+        let two = lib.create(b"Second").await.unwrap();
+        let k = lib
+            .link(policy, &album, &one, b"Sun", position(-1))
+            .await
+            .unwrap();
+        let other = lib
+            .link(policy, &album, &two, b"Rain", vec![])
+            .await
+            .unwrap();
+        let a = alice.sync.reference_library(lib.scope()).unwrap();
+        let mut sub = a.subscribe(None, [family]).await.unwrap();
+        follow(&a, &mut sub, 262144).await;
+        assert!(sub.links_in(&a, &album, policy).count().await.is_err());
+        lib.checkpoint().await.unwrap();
+        follow(&a, &mut sub, 262144).await;
+        let q = sub.links_in(&a, &album, policy);
+        assert_eq!(q.count().await.unwrap(), 2);
+        assert_eq!(q.matching(between(-1, 0)).list().await.unwrap(), [k]);
+        // Even an identical scope cannot transfer a subscription between devices.
+        assert!(sub.links_in(&lib, &album, policy).count().await.is_err());
+        let rule = alice.net.on_http(Matcher::any(QUERY), |_, _| {
+            panic!("unapproved filter transmitted")
+        });
+        for f in [
+            Predicate {
+                field: FLAG,
+                low: 0,
+                high: Some(0),
+            },
+            Predicate {
+                field: RefId([1; 16]),
+                low: 0,
+                high: None,
+            },
+            between(-101, 0),
+            between(3, 1),
+        ] {
+            assert!(matches!(
+                sub.links_in(&a, &album, policy).matching(f).count().await,
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        alice.net.remove(rule);
+        lib.annotate(&other, b"Sun too", position(0)).await.unwrap();
+        assert_eq!(
+            sub.links_in(&a, &album, policy)
+                .count()
+                .await
+                .unwrap_err()
+                .code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        lib.checkpoint().await.unwrap();
+        follow(&a, &mut sub, 262144).await;
+        let f = Predicate {
+            field: ORDER,
+            low: 0,
+            high: None,
+        };
+        assert_eq!(
+            sub.links_in(&a, &album, policy)
+                .matching(f)
+                .list()
+                .await
+                .unwrap(),
+            [other]
+        );
+        // The network cannot invent output, reorder identities or pass off
+        // a truncated match set as a validated response.
+        for n in 0..4 {
+            alice.net.on_http(Matcher::any(QUERY), move |_, resp| {
+                let mut page: LinkPage = from_slice(&resp.body).unwrap();
+                match n {
+                    0 => page.links.reverse(),
+                    1 => {
+                        page.links.pop();
+                        page.matched -= 1;
+                    }
+                    2 => page.cut -= 1,
+                    _ => page.links[1] = page.links[0],
+                }
+                resp.body = page.to_cbor();
+                Action::Done
+            });
+            assert!(matches!(
+                sub.links_in(&a, &album, policy).list().await,
+                Err(Error::Protocol(_))
+            ));
+        }
+        let mut gate = alice.net.hold(Matcher::any(QUERY));
+        let query = sub.links_in(&a, &album, policy);
+        let (reply, _) = futures::join!(query.count(), async {
+            gate.arrived().await;
+            owner
+                .sync
+                .space_by_id(family)
+                .await
+                .unwrap()
+                .remove_member(alice.account())
+                .await
+                .unwrap();
+            owner.flush().await;
+            gate.release();
+        });
+        assert!(reply.is_err());
+        follow(&a, &mut sub, 262144).await;
+        assert!(sub.links_in(&a, &album, policy).list().await.is_err());
+        // Membership changes move the signed head even for the owner.
+        assert_eq!(
+            lib.links_in(&album, policy)
+                .count()
+                .await
+                .unwrap_err()
+                .code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        lib.refresh().await.unwrap();
+        assert_eq!(lib.links_in(&album, policy).count().await.unwrap(), 2);
+        lib.trash(&one).await.unwrap();
+        assert_eq!(lib.links_in(&album, policy).count().await.unwrap(), 1);
+        let fresh = lib.restore(&one).await.unwrap();
+        assert_eq!(lib.links_in(&album, policy).count().await.unwrap(), 1);
+        let new = lib
+            .link(policy, &album, &fresh, b"New", position(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            lib.links_in(&album, policy)
+                .matching(between(1, 9))
+                .list()
+                .await
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&new)
+        );
+        lib.unlink(&new).await.unwrap();
+        assert_eq!(lib.links_in(&album, policy).count().await.unwrap(), 1);
+    });
+}
+
+#[test]
+fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
+    use fsync_proto::references::Action as SignedAction;
+    use std::{cell::RefCell, rc::Rc};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "publisher").await;
+        let family = space(&owner, "Family", &[]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib.declare(Sharing::IndexOnly, fields()).await.unwrap();
+        let album = lib.collection(family, b"Private index").await.unwrap();
+        assert_eq!(lib.links_in(&album, policy).count().await.unwrap(), 0);
+        let n = QUERY_ROWS + 2;
+        let rows: Vec<_> = (0..n).map(|_| NewRow::Object(b"Title".to_vec())).collect();
+        let mut photos = Vec::new();
+        while photos.len() < n {
+            if photos.len() + 1 == n {
+                photos.push(lib.create(b"Title").await.unwrap());
+                break;
+            }
+            let group = lib
+                .prepare_import(&rows[photos.len()..])
+                .await
+                .unwrap()
+                .unwrap();
+            for pending in group.operations() {
+                photos.push(
+                    pending
+                        .statement()
+                        .action
+                        .revision()
+                        .unwrap()
+                        .object
+                        .clone(),
+                );
+            }
+            lib.publish_import(&group)
+                .await
+                .unwrap()
+                .unwrap()
+                .delivery
+                .unwrap();
+        }
+        photos.sort_by_key(|p| p.id);
+        let links: Vec<_> = photos
+            .into_iter()
+            .enumerate()
+            .map(|(i, object)| NewRow::Link {
+                policy,
+                collection: album.clone(),
+                object,
+                attributes: vec![],
+                public: position(i as i64),
+            })
+            .collect();
+        let mut keys = Vec::new();
+        while keys.len() < n {
+            if let [NewRow::Link { object, public, .. }] = &links[keys.len()..] {
+                keys.push(
+                    lib.link(policy, &album, object, b"", public.clone())
+                        .await
+                        .unwrap(),
+                );
+                break;
+            }
+            let group = lib
+                .prepare_import(&links[keys.len()..])
+                .await
+                .unwrap()
+                .unwrap();
+            for pending in group.operations() {
+                let SignedAction::Link(link) = &pending.statement().action else {
+                    panic!("expected link")
+                };
+                keys.push(link.key.clone());
+            }
+            lib.publish_import(&group)
+                .await
+                .unwrap()
+                .unwrap()
+                .delivery
+                .unwrap();
+        }
+        assert_eq!(lib.links_in(&album, policy).list().await.unwrap(), keys);
+        let first = Rc::new(RefCell::new(None));
+        let capture = first.clone();
+        let rule = owner.net.on_http(Matcher::any(QUERY), move |req, resp| {
+            let q: SelectLinks = from_slice(&req.body).unwrap();
+            let page: LinkPage = from_slice(&resp.body).unwrap();
+            assert!(q.count_only && page.links.is_empty());
+            if q.cursor.is_none() {
+                assert_eq!(page.matched, 0);
+                let cursor = page.next.unwrap();
+                assert_eq!(cursor.0.len(), 41);
+                *capture.borrow_mut() = Some(cursor);
+            } else {
+                assert_eq!(q.cursor, *capture.borrow());
+                assert_eq!(page.matched, 2);
+                assert!(page.next.is_none());
+            }
+            Action::Keep
+        });
+        let last = between(QUERY_ROWS as i64, 100);
+        assert_eq!(
+            lib.links_in(&album, policy)
+                .matching(last.clone())
+                .count()
+                .await
+                .unwrap(),
+            2
+        );
+        owner.net.remove(rule);
+        assert_eq!(
+            lib.links_in(&album, policy)
+                .matching(last.clone())
+                .list()
+                .await
+                .unwrap(),
+            keys[QUERY_ROWS..]
+        );
+        let again = first.borrow().clone().unwrap();
+        for i in 0..3 {
+            if i == 2 {
+                env.advance(Duration::from_secs(301));
+            }
+            let token = again.clone();
+            owner.net.on_http(Matcher::any(QUERY), move |_, resp| {
+                let mut page: LinkPage = from_slice(&resp.body).unwrap();
+                assert!(page.next.is_some());
+                page.next = Some(token.clone());
+                resp.body = page.to_cbor();
+                Action::Done
+            });
+            let q = lib.links_in(&album, policy);
+            let err = match i {
+                0 => q.count().await.unwrap_err(),
+                1 => q.matching(last.clone()).list().await.unwrap_err(),
+                _ => q.matching(last.clone()).count().await.unwrap_err(),
+            };
+            assert_eq!(err.code(), Some(&ErrorCode::CursorExpired));
+        }
+    })
+}

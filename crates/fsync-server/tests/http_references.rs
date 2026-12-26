@@ -456,3 +456,58 @@ async fn cleanup_splits_failed_jobs_and_drains_expired_cursors() {
         .unwrap();
     g.h.srv.workers.run(Worker::SharedReferences).await.unwrap();
 }
+
+#[tokio::test]
+async fn index_queries_enforce_declarations_and_both_endpoints() {
+    const QUERY: &str = "/v1/references/query";
+    let mut g = Graph::start(TestOptions::default()).await;
+    let add = g.link(8, 3, 1);
+    let record = g.commit(Action::Link(add.clone())).await;
+    let mut q = SelectLinks {
+        minimum: VERSION,
+        library: ID,
+        policy: REL,
+        collection: collection(3),
+        cut: record.cut,
+        predicate: None,
+        count_only: false,
+        cursor: None,
+    };
+    let listed: LinkPage = result(g.h.scbor(&g.session, QUERY, q.to_cbor()).await);
+    assert_eq!(listed.links, [add.key.id]);
+    assert_eq!(listed.matched, 1);
+    assert!(listed.next.is_none());
+    q.count_only = true;
+    let count: LinkPage = result(g.h.scbor(&g.session, QUERY, q.to_cbor()).await);
+    assert!(count.links.is_empty());
+    assert_eq!(count.matched, 1);
+    // The reader belongs to this album. The index declaration does
+    // not confer permission to learn about the owner's source objects.
+    g.h.scbor(&g.other, QUERY, q.to_cbor())
+        .await
+        .expect(404, "not_found");
+    q.predicate = Some(Predicate {
+        field: RefId([7; 16]),
+        low: 0,
+        high: None,
+    });
+    g.h.scbor(&g.other, QUERY, q.to_cbor())
+        .await
+        .expect(404, "not_found");
+    g.h.scbor(&g.session, QUERY, q.to_cbor())
+        .await
+        .expect(400, "invalid_request");
+    q.predicate = None;
+    q.minimum = VERSION + 1;
+    g.h.scbor(&g.session, QUERY, q.to_cbor())
+        .await
+        .expect(400, "invalid_request");
+    q.minimum = VERSION;
+    let closed = g.commit(Action::Unlink(add.key)).await;
+    g.h.scbor(&g.session, QUERY, q.to_cbor())
+        .await
+        .expect(409, "policy_changed");
+    q.cut = closed.cut;
+    let empty: LinkPage = result(g.h.scbor(&g.session, QUERY, q.to_cbor()).await);
+    assert_eq!(empty.matched, 0);
+}
