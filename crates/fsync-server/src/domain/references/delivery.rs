@@ -100,6 +100,33 @@ pub fn deliver(
     p: &Principal,
     d: &Delivery,
 ) -> ApiResult<Receipt> {
+    deliver_group(state, tx, p, d, &[])
+}
+
+/// Release one bounded group of generation openings. The caller commits
+/// the transaction only after every opening has passed the single-path checks.
+pub fn deliver_batch(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    p: &Principal,
+    batch: &DeliveryBatch,
+) -> ApiResult<Receipt> {
+    if batch.additional.is_empty()
+        || batch.additional.len() >= MAX_DELIVERY_PATHS
+        || batch.first.opening.is_none()
+    {
+        return Err(ApiError::invalid("invalid delivery batch size"));
+    }
+    deliver_group(state, tx, p, &batch.first, &batch.additional)
+}
+
+fn deliver_group(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    p: &Principal,
+    d: &Delivery,
+    additional: &[Opening],
+) -> ApiResult<Receipt> {
     let req = Request {
         state,
         principal: p,
@@ -144,14 +171,30 @@ pub fn deliver(
         }
         posted |= commit_once(tx, wrap_key(id, event), wrap)?;
     }
-    if let Some(opening) = &d.opening {
+    if !additional.is_empty() && !matches!(s.action, Action::Update(_)) {
+        return Err(ApiError::invalid("batch requires a generation update"));
+    }
+    let mut epochs = std::collections::BTreeMap::new();
+    let mut previous = None;
+    for opening in d.opening.iter().chain(additional) {
         let e = &opening.envelope;
+        if previous.is_some_and(|last| last >= e.path.order()) {
+            return Err(ApiError::invalid("unordered delivery batch"));
+        }
+        previous = Some(e.path.order());
         let (_, row, object, space) = active_path(tx, id, &e.path)?;
-        if e.sealed.0.len() != KEM_WRAP_LEN
-            || space != e.audience.space
-            || req.owner_epoch(tx, space)? != e.audience
-            || req.certificate(tx, &e.audience)?.statement.digest() != e.certificate
-        {
+        if e.sealed.0.len() != KEM_WRAP_LEN || space != e.audience.space {
+            return Err(changed());
+        }
+        // A batch shares one transaction snapshot. Check each distinct
+        // audience once, and compare every opening to that exact epoch.
+        if let std::collections::btree_map::Entry::Vacant(slot) = epochs.entry(space) {
+            let epoch = req.owner_epoch(tx, space)?;
+            let certificate = req.certificate(tx, &epoch)?.statement.digest();
+            slot.insert((epoch, certificate));
+        }
+        let (epoch, certificate) = epochs.get(&space).ok_or_else(bad)?;
+        if epoch != &e.audience || *certificate != e.certificate {
             return Err(changed());
         }
         let mut current = live_object(tx, id, &object)?;

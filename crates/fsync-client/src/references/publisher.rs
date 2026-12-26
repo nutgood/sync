@@ -403,17 +403,38 @@ impl Library {
             wrap: p.0.wrap.clone(),
             opening: None,
         };
-        for i in 0..p.0.openings.len().max(1) {
-            if let Some(item) = p.0.openings.get(i) {
+        let mut remaining = p.0.openings.as_slice();
+        loop {
+            let available = remaining.len().min(MAX_DELIVERY_PATHS);
+            let mut end = available;
+            for item in &remaining[..available] {
                 let (object, audience) = self.graph.path(&item.envelope.path)?;
                 if object != ep || *audience != item.envelope.audience {
                     return Err(changed());
                 }
-                d.opening = Some(item.clone());
             }
-            let ok: Receipt = self.request("deliver", &d).await?;
+            d.opening = remaining.first().cloned();
+            // Keep single-path deliveries wire-compatible. Long proofs can
+            // tighten the byte budget before reaching the per-request limit.
+            let ok: Receipt = loop {
+                if end <= 1 {
+                    break self.request("deliver", &d).await?;
+                }
+                let batch = DeliveryBatch {
+                    first: d.clone(),
+                    additional: remaining[1..end].to_vec(),
+                };
+                if batch.to_cbor().len() <= MAX_SIGNED_BYTES {
+                    break self.request("deliver-batch", &batch).await?;
+                }
+                end /= 2;
+            };
             if ok != *receipt {
                 return Err(invalid());
+            }
+            remaining = &remaining[end..];
+            if remaining.is_empty() {
+                break;
             }
             d.wrap = None;
         }

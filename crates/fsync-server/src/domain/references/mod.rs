@@ -10,7 +10,7 @@ pub use archive::archive;
 pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
 pub(crate) use cleanup::{maintain, purge_source};
-pub use delivery::{current, deliver, fetch, inspect};
+pub use delivery::{current, deliver, deliver_batch, fetch, inspect};
 pub use feed::{acknowledge, attest, expire_cursors, follow};
 
 use self::db::*;

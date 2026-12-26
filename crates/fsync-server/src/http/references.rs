@@ -23,6 +23,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/references/history", post(history))
         .route("/v1/references/archive", post(archive))
         .route("/v1/references/deliver", post(deliver))
+        .route("/v1/references/deliver-batch", post(deliver_batch))
         .route("/v1/references/inspect", post(inspect))
         .route("/v1/references/attest", post(attest))
         .route("/v1/references/follow", post(follow))
@@ -100,6 +101,15 @@ async fn deliver(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let d: Delivery = body(&st, &a)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
         references::deliver(&st, tx, &a.principal, &d)
+    })
+    .await?;
+    Ok(reply(receipt))
+}
+
+async fn deliver_batch(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let batch: DeliveryBatch = body(&st, &a)?;
+    let receipt = run_write(st.meta.clone(), move |tx| {
+        references::deliver_batch(&st, tx, &a.principal, &batch)
     })
     .await?;
     Ok(reply(receipt))

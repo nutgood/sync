@@ -367,6 +367,7 @@ impl TamperHandle {
                 "/v1/references/commit",
                 "/v1/references/history",
                 "/v1/references/deliver",
+                "/v1/references/deliver-batch",
                 "/v1/references/follow",
                 "/v1/references/acknowledge",
                 "/v1/references/inspect",
@@ -583,7 +584,10 @@ impl Transport for TamperTransport {
         sample.sent += req.body.len() as u64;
         sample.references += u64::from(path.starts_with("/v1/references/"));
         sample.commits += u64::from(path == "/v1/references/commit");
-        sample.deliveries += u64::from(path == "/v1/references/deliver");
+        sample.deliveries += u64::from(matches!(
+            path,
+            "/v1/references/deliver" | "/v1/references/deliver-batch"
+        ));
         h.0.traffic.set(sample);
         if !latency.is_zero() {
             tokio::time::sleep(latency / 2).await;

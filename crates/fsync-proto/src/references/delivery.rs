@@ -106,6 +106,20 @@ record! {
     }
 }
 
+/// Bound the write transaction as well as the encoded request size.
+pub const MAX_DELIVERY_PATHS: usize = 32;
+
+record! {
+    /// Several independently verified openings for one accepted operation.
+    /// The batch is atomic and idempotent. Only the first item carries a wrap.
+    DeliveryBatch {
+        /// Receipt identity, optional wrap and first path.
+        first:Delivery,
+        /// Further paths under exactly the same signed commitment.
+        additional:Vec<Opening>,
+    }
+}
+
 impl Path {
     /// Deterministic delivery order, with direct and link identifiers disjoint.
     pub fn order(&self) -> (u8, RefId) {

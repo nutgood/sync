@@ -1519,7 +1519,7 @@ fn snapshot_catches_up_during_continuous_unrelated_edits() {
         lib.checkpoint().await.unwrap();
         let (items, paths, _) = follow(&b, &mut busy, budget).await;
         assert_eq!((items, paths), (1, 1));
-        assert_eq!(busy.catalog().unwrap().links.len(),8);
+        assert_eq!(busy.catalog().unwrap().links.len(), 8);
         assert!(busy.progress().verified);
         assert_eq!(
             busy.catalog().unwrap().objects[&photo.id]
@@ -1814,5 +1814,71 @@ fn cancelling_a_journal_read_keeps_the_verified_graph() {
         owner.net.set_offline(false);
         lib.submit(edit).await.unwrap();
         assert_ne!(lib.revision(&photo).unwrap(), revision);
+    })
+}
+
+#[test]
+fn grouped_generation_delivery_is_idempotent_and_captions_are_scoped() {
+    use fsync_e2e::{Action, Matcher};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        let relative = device(&env, "relative").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest, &relative]).await;
+        let trip = space(&owner, "Vacation", &[&guest]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"Start").await.unwrap();
+        let f = lib.collection(family, b"Family").await.unwrap();
+        let v = lib.collection(trip, b"Vacation").await.unwrap();
+        let fa = lib.link(policy, &f, &photo, b"F", vec![]).await.unwrap();
+        let va = lib.link(policy, &v, &photo, b"V", vec![]).await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let other = relative.sync.reference_library(lib.scope()).unwrap();
+        let mut both = reader.subscribe(None, [family, trip]).await.unwrap();
+        let mut single = other.subscribe(None, [family]).await.unwrap();
+        follow(&reader, &mut both, 65536).await;
+        follow(&other, &mut single, 65536).await;
+        let pending = lib.prepare_update(&photo, b"Shared").unwrap();
+        let lost = owner
+            .net
+            .on_http(Matcher::any("/v1/references/deliver-batch"), |_, _| {
+                Action::Drop
+            });
+        let cut = lib.position();
+        let fsync_client::references::Publication::Committed { receipt, delivery } =
+            lib.publish_retained(&pending).await.unwrap()
+        else {
+            panic!()
+        };
+        owner.net.remove(lost);
+        assert!(delivery.is_err());
+        assert_eq!(receipt.cut, cut + 1);
+        assert_eq!(follow(&reader, &mut both, 65536).await, (1, 1, 1));
+        assert_eq!(lib.submit(pending).await.unwrap(), receipt);
+        assert!(reader.follow(&mut both, 65536).await.unwrap().idle);
+        assert_eq!(follow(&other, &mut single, 65536).await, (1, 1, 1));
+        check(both.catalog().unwrap(), b"Shared", &[b"F", b"V"]);
+        lib.annotate(&va, b"V1", vec![]).await.unwrap();
+        lib.annotate(&va, b"V2", vec![]).await.unwrap();
+        assert_eq!(follow(&reader, &mut both, 65536).await, (1, 1, 1));
+        assert_eq!(follow(&other, &mut single, 65536).await, (0, 0, 1));
+        check(single.catalog().unwrap(), b"Shared", &[b"F"]);
+        check(both.catalog().unwrap(), b"Shared", &[b"F", b"V2"]);
+        lib.annotate(&fa, b"Family", vec![]).await.unwrap();
+        lib.annotate(&va, b"Trip", vec![]).await.unwrap();
+        lib.update(&photo, b"Sunset").await.unwrap();
+        lib.checkpoint().await.unwrap();
+        assert_eq!(follow(&reader, &mut both, 65536).await, (1, 2, 1));
+        check(both.catalog().unwrap(), b"Sunset", &[b"Family", b"Trip"]);
+        assert!(both.progress().verified);
+        follow(&other, &mut single, 65536).await;
+        check(single.catalog().unwrap(), b"Sunset", &[b"Family"]);
+        assert!(single.progress().verified);
     })
 }
