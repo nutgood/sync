@@ -202,13 +202,14 @@ order and optionally `--index-from-jsonl` with `index.jsonl`.
 ## Correctness across stores
 
 The [recorded matrix](reference-conformance.csv) ran the reference suite
-through `21bc290` in fresh processes. Each of SQLite, PostgreSQL 19 and
-FoundationDB 7.4.8 passed 63 cases using disk and a repeat of the two
-media cases on RustFS 1.1.0. All 195 runs passed. Those cases include
+through `b38a64e` in fresh processes. Each of SQLite, PostgreSQL 19 and
+FoundationDB 7.4.8 passed 65 cases using disk and a repeat of the two
+media cases on RustFS 1.1.0. All 201 runs passed. Those cases include
 encrypted and server-readable file reads across multiple paths, loss of
 access, interrupted acknowledgements, a reader returning from offline
-use, and an owner rebuilding from a purged audience. Timing here includes
-test setup. It should not be used to rank stores.
+use and an owner rebuilding from a purged audience. The suite also
+checks recovery after a missed receipt and restores a photo while
+cleanup is pending. Timing includes test setup and cannot rank stores.
 
 A separate [PostgreSQL drill](../../../scripts/test-postgres-failover.py)
 used four partitions with three API processes. Four paginated reads resumed
