@@ -1902,49 +1902,71 @@ fn lost_group_reply_defers_repair_until_the_cancelled_share_is_gone() {
     })
 }
 
+async fn grouped_delivery_with_concurrent_unlink(before_refresh: bool) {
+    let env = TestEnv::start(options()).await;
+    let owner = device(&env, "owner").await;
+    let guest = device(&env, "guest").await;
+    env.advance(Duration::from_secs(31 * 86400));
+    let (mut lib, mut db, reader, mut view, policy) =
+        albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+    change(&mut db, "DELETE FROM album_assets");
+    db.flush(&mut lib, 4).await.unwrap();
+    consume(&mut view, &reader).await;
+    change(
+        &mut db,
+        "INSERT INTO album_assets SELECT x'01',id,1,'Group' FROM assets ORDER BY id",
+    );
+    let target = if before_refresh {
+        db.drafts(0, 2).unwrap().pop().unwrap().asset.unwrap()
+    } else {
+        vec![16]
+    };
+    let obj = db.object(&target).unwrap();
+    let album = db.collection(&[1]).unwrap();
+    let mut other = owner.sync.reference_library(lib.scope()).unwrap();
+    let mut gate = owner.net.hold(Matcher::any(if before_refresh {
+        "/v1/references/commit-batch"
+    } else {
+        "/v1/references/deliver-links"
+    }));
+    let (published, ()) = tokio::join!(db.flush(&mut lib, 2), async {
+        gate.arrived().await;
+        if before_refresh {
+            let mut history = owner.net.hold(Matcher::any("/v1/references/history"));
+            gate.release();
+            history.arrived().await;
+            gate = history;
+        }
+        other.refresh().await.unwrap();
+        let key = other.association(policy, &album, &obj).unwrap().clone();
+        other.unlink(&key).await.unwrap();
+        gate.release();
+    });
+    let result = published.unwrap();
+    assert_eq!(
+        (result.accepted, result.pending, result.deliveries),
+        (2, 0, 2)
+    );
+    consume(&mut view, &reader).await;
+    assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+    let result = db.flush(&mut lib, 2).await.unwrap();
+    assert_eq!(result.deliveries, 0);
+    consume(&mut view, &reader).await;
+    assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(1));
+    assert_eq!(
+        scalar(&view, "SELECT title FROM assets"),
+        V::Text((if target == [16] { "Snow" } else { "Morning" }).into())
+    );
+}
+
 #[test]
 fn grouped_delivery_must_still_end_at_the_current_policy() {
-    run_local(async {
-        let env = TestEnv::start(options()).await;
-        let owner = device(&env, "owner").await;
-        let guest = device(&env, "guest").await;
-        env.advance(Duration::from_secs(31 * 86400));
-        let (mut lib, mut db, reader, mut view, policy) =
-            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
-        change(&mut db, "DELETE FROM album_assets");
-        db.flush(&mut lib, 4).await.unwrap();
-        consume(&mut view, &reader).await;
-        change(
-            &mut db,
-            "INSERT INTO album_assets SELECT x'01',id,1,'Group' FROM assets",
-        );
-        let obj = db.object(&[16]).unwrap();
-        let album = db.collection(&[1]).unwrap();
-        let mut other = owner.sync.reference_library(lib.scope()).unwrap();
-        let mut gate = owner.net.hold(Matcher::any("/v1/references/deliver-links"));
-        let (published, ()) = tokio::join!(db.flush(&mut lib, 2), async {
-            gate.arrived().await;
-            other.refresh().await.unwrap();
-            let key = other.association(policy, &album, &obj).unwrap().clone();
-            other.unlink(&key).await.unwrap();
-            gate.release();
-        });
-        let result = published.unwrap();
-        assert_eq!(
-            (result.accepted, result.pending, result.deliveries),
-            (2, 0, 2)
-        );
-        consume(&mut view, &reader).await;
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
-        let result = db.flush(&mut lib, 2).await.unwrap();
-        assert_eq!(result.deliveries, 0);
-        consume(&mut view, &reader).await;
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(1));
-        assert_eq!(
-            scalar(&view, "SELECT title FROM assets"),
-            V::Text("Snow".into())
-        );
-    })
+    run_local(grouped_delivery_with_concurrent_unlink(false))
+}
+
+#[test]
+fn grouped_delivery_reports_admission_if_the_last_link_disappears_before_refresh() {
+    run_local(grouped_delivery_with_concurrent_unlink(true))
 }
 
 #[test]

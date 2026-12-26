@@ -230,10 +230,16 @@ impl Library {
             let [item] = p.0.openings.as_slice() else {
                 return Err(invalid());
             };
-            let (object, audience) = self.graph.path(&item.envelope.path)?;
-            if head != r.policy
-                || p.statement().expires_ms <= self.inner.host.now_ms()
-                || object != &l.key.object
+            if head != r.policy || p.statement().expires_ms <= self.inner.host.now_ms() {
+                return Err(changed());
+            }
+            // The batch is already committed. A concurrent removal is a
+            // policy change for delivery, not a failed import.
+            let (object, audience) = self.graph.path(&item.envelope.path).map_err(|e| match e {
+                Error::NotFound => changed(),
+                other => other,
+            })?;
+            if object != &l.key.object
                 || self.graph.revision(object)?.digest() != l.revision
                 || audience != &item.envelope.audience
             {
