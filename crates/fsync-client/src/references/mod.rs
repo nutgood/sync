@@ -48,7 +48,7 @@ pub use fsync_proto::{
 use journal::Graph;
 pub use projection::Row;
 pub use provision::Provisioned;
-pub use publisher::Pending;
+pub use publisher::{Pending, Publication};
 pub use reader::{ReadState, SharedObject};
 use std::{
     collections::{BTreeMap, BTreeSet},

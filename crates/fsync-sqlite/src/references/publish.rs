@@ -1,7 +1,8 @@
 //! Persist a retry ID before dispatch. Advance the public ID map and retire
 //! the draft atomically after a verified receipt. SDK cleanup is idempotent.
 use super::*;
-use fsync_client::references::Receipt;
+use fsync_client::references::{Publication, Receipt};
+use fsync_proto::ErrorCode;
 
 /// One logical command. A source deletion includes its implicit link removals.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -60,6 +61,8 @@ pub struct Draft {
 pub struct Published {
     /// Local commands accepted, including retries.
     pub accepted: usize,
+    /// Accepted edits blocked only on key delivery, including older jobs.
+    pub deliveries: usize,
     /// Unpublished drafts remaining.
     pub pending: usize,
 }
@@ -339,7 +342,14 @@ impl Binding {
         Ok(p)
     }
 
-    fn accept(&self, lib: &Library, d: &Draft, p: &Pending, r: &Receipt) -> Result<()> {
+    fn accept(
+        &self,
+        lib: &Library,
+        d: &Draft,
+        p: &Pending,
+        r: &Receipt,
+        delivered: bool,
+    ) -> Result<()> {
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.check(lib)?;
@@ -427,10 +437,17 @@ impl Binding {
                 [r.cut],
             )?;
         }
-        db.execute(
-            "INSERT INTO __fsync_ref_committed VALUES(?1)",
-            [p.id().as_ref()],
-        )?;
+        if delivered {
+            db.execute(
+                "INSERT INTO __fsync_ref_committed VALUES(?1)",
+                [p.id().as_ref()],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO __fsync_ref_delivery(operation,record) VALUES(?1,?2)",
+                params![p.id().as_ref(), head.as_ref()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -458,11 +475,52 @@ impl Binding {
         }
     }
 
+    // These jobs have receipts. Never re-prepare or supersede them as
+    // ordinary local edits. Try each at most once per pass, oldest first.
+    async fn retry_deliveries(&self, lib: &mut Library, limit: usize) -> Result<()> {
+        self.check(lib)?;
+        let db = &self.engine.conn;
+        let jobs=db.prepare_cached("SELECT operation,record FROM __fsync_ref_delivery ORDER BY attempts,rowid LIMIT ?1")?
+            .query_map([limit.min(64)],|r|Ok((RefId(r.get(0)?),Hash32(r.get(1)?))))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, record) in jobs {
+            self.check(lib)?;
+            let p = lib.staged(id).await?.ok_or(Error::MissingDependency)?;
+            if p.record() != record {
+                return Err(Error::InvalidChange);
+            }
+            let Publication::Committed { delivery, .. } = lib.publish_retained(&p).await? else {
+                return Err(Error::InvalidChange);
+            };
+            let tx = db.unchecked_transaction()?;
+            self.check(lib)?;
+            if delivery.is_ok() {
+                db.execute(
+                    "DELETE FROM __fsync_ref_delivery WHERE operation=?1",
+                    [id.as_ref()],
+                )?;
+                db.execute(
+                    "INSERT INTO __fsync_ref_committed VALUES(?1)",
+                    [id.as_ref()],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE __fsync_ref_delivery SET attempts=attempts+1 WHERE operation=?1",
+                    [id.as_ref()],
+                )?;
+            }
+            tx.commit()?;
+            delivery_result(delivery)?;
+        }
+        self.cleanup(lib).await
+    }
+
     /// Publish up to the requested number of pending commands in order.
     /// Lost replies retry the same signed operation. A conflict preserves
     /// that draft and all subsequent work for explicit resolution.
     pub async fn flush(&mut self, lib: &mut Library, limit: usize) -> Result<Published> {
         self.cleanup(lib).await?;
+        self.retry_deliveries(lib, limit).await?;
         let mut accepted = 0;
         while accepted < limit {
             let Some(d) = self.drafts(0, 1)?.pop() else {
@@ -488,14 +546,38 @@ impl Binding {
             if changed != 1 {
                 return Err(Error::Stale);
             }
-            let receipt = lib.submit_retained(&p).await?;
-            self.accept(lib, &d, &p, &receipt)?;
+            match lib.publish_retained(&p).await? {
+                Publication::Rejected(err) => return Err(err.into()),
+                Publication::Committed { receipt, delivery } => {
+                    self.accept(lib, &d, &p, &receipt, delivery.is_ok())?;
+                    delivery_result(delivery)?;
+                }
+            }
             self.cleanup(lib).await?;
             accepted += 1;
         }
+        let status = self.status()?;
         Ok(Published {
             accepted,
-            pending: self.status()?.pending,
+            deliveries: status.deliveries,
+            pending: status.pending,
         })
+    }
+}
+
+// A blocked audience cannot hold up unrelated editing. Unexpected errors,
+// including transport failures, are reported after preserving the receipt.
+fn delivery_result(result: std::result::Result<(), fsync_client::Error>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.code(),
+                Some(ErrorCode::PolicyChanged | ErrorCode::Gone | ErrorCode::RevisionConflict)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
 }

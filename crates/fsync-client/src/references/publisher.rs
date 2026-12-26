@@ -4,6 +4,27 @@ use super::*;
 use fsync_crypto::wrap::{KemWrapAd, sym_wrap};
 use keys::Kind;
 
+/// The authorization result is independent of key delivery. An error
+/// returned outside this type leaves the outcome unknown. Retain the same
+/// staged operation until a definitive result can be obtained.
+#[derive(Debug)]
+pub enum Publication {
+    /// The commit endpoint refused the signed precondition or permission.
+    Rejected(Error),
+    /// The operation was accepted. A delivery error never rolls it back.
+    Committed {
+        /// Verified identity and position of this exact request.
+        receipt: Receipt,
+        /// Retry the same staged operation to finish or repair delivery.
+        delivery: Result<(), Error>,
+    },
+}
+
+enum Decision {
+    Accepted(Receipt),
+    Rejected(Error),
+}
+
 /// A durable outbox item. Only the signed statement is sent for authorization.
 pub struct Pending(pub(super) Staged, pub(super) bool);
 const MAINTENANCE: &str = "reference-maintenance";
@@ -217,6 +238,13 @@ impl Library {
 
     /// Commit the logical change and check its inclusion. Reader wraps stay local.
     pub async fn authorize(&mut self, p: &Pending) -> Result<Receipt, Error> {
+        match self.decide(p).await? {
+            Decision::Accepted(r) => Ok(r),
+            Decision::Rejected(e) => Err(e),
+        }
+    }
+
+    async fn decide(&mut self, p: &Pending) -> Result<Decision, Error> {
         self.stage(p).await?;
         let r: Receipt = match self.request("commit", &p.0.operation).await {
             Ok(r) => r,
@@ -259,6 +287,22 @@ impl Library {
                         _ => {}
                     }
                 }
+                // Only errors from this exact commit request qualify.
+                // A subsequent history read or delivery can return the same
+                // policy error after the operation is already durable.
+                if matches!(
+                    error.code(),
+                    Some(
+                        ErrorCode::PolicyChanged
+                            | ErrorCode::RevisionConflict
+                            | ErrorCode::Gone
+                            | ErrorCode::NotWriter
+                            | ErrorCode::NotAdmin
+                            | ErrorCode::NotMember
+                    )
+                ) {
+                    return Ok(Decision::Rejected(error));
+                }
                 return Err(error);
             }
         };
@@ -298,7 +342,7 @@ impl Library {
                 }
             }
         }
-        Ok(r)
+        Ok(Decision::Accepted(r))
     }
 
     // A retry can arrive after an acknowledged duplicate was removed. In
@@ -400,8 +444,27 @@ impl Library {
     /// Commit and deliver while retaining the outbox row. Projection adapters
     /// can commit the receipt in their own store before calling [Self::discard].
     pub async fn submit_retained(&mut self, p: &Pending) -> Result<Receipt, Error> {
-        let receipt = self.authorize(p).await?;
-        if let Err(e) = self.release(p, &receipt).await {
+        match self.publish_retained(p).await? {
+            Publication::Rejected(error) => Err(error),
+            Publication::Committed { receipt, delivery } => delivery.map(|()| receipt),
+        }
+    }
+
+    /// Commit a staged edit without losing a receipt if delivery stalls.
+    /// A caller with a durable outbox can advance the application mapping
+    /// now and retain just the delivery job until the next successful retry.
+    pub async fn publish_retained(&mut self, p: &Pending) -> Result<Publication, Error> {
+        match self.decide(p).await? {
+            Decision::Rejected(error) => Ok(Publication::Rejected(error)),
+            Decision::Accepted(receipt) => {
+                let delivery = self.finish_publication(p, &receipt).await;
+                Ok(Publication::Committed { receipt, delivery })
+            }
+        }
+    }
+
+    async fn finish_publication(&mut self, p: &Pending, receipt: &Receipt) -> Result<(), Error> {
+        if let Err(e) = self.release(p, receipt).await {
             // Only an operation proven committed above can be repaired. Never
             // rebase or silently re-submit a rejected edit. Re-derive current
             // access from signed history, never from the old delivery batch.
@@ -446,7 +509,7 @@ impl Library {
                 }
             }
         }
-        Ok(receipt)
+        Ok(())
     }
 
     /// Declare the exact clear integer fields the owner approves. Unmentioned

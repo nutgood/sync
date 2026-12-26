@@ -486,6 +486,9 @@ fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
         let third = db.object(&[0x30]).unwrap();
         interrupt_before(&owner, "/v1/references/deliver");
         assert!(db.flush(&mut lib, 1).await.is_err());
+        let accepted = db.status().unwrap();
+        assert_eq!((accepted.pending, accepted.deliveries), (0, 1));
+        let cut = lib.position();
         consume(&mut view, &reader).await;
         let status = view.status().unwrap();
         assert!(status.ready && !status.verified);
@@ -500,7 +503,12 @@ fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
         assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(2));
         // Crash-retry releases the same committed approval.
-        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        let finished = db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!(
+            (finished.accepted, finished.pending, finished.deliveries),
+            (0, 0, 0)
+        );
+        assert_eq!(lib.position(), cut);
         consume(&mut view, &reader).await;
         assert_eq!(view.status().unwrap().preparing, 0);
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(5));

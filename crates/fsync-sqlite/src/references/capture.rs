@@ -33,6 +33,10 @@ CREATE TABLE __fsync_ref_queue(
 CREATE INDEX __fsync_ref_pair ON __fsync_ref_queue(kind,album,asset,seq);
 CREATE INDEX __fsync_ref_asset ON __fsync_ref_queue(asset,seq) WHERE kind=3;
 CREATE INDEX __fsync_ref_drafts ON __fsync_ref_queue(target,expected);
+CREATE TABLE __fsync_ref_delivery(
+    operation BLOB PRIMARY KEY, record BLOB NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX __fsync_ref_retries ON __fsync_ref_delivery(attempts);
 CREATE TABLE __fsync_ref_committed(operation BLOB PRIMARY KEY) STRICT;
 CREATE TABLE __fsync_ref_preparing(
     seq INTEGER PRIMARY KEY,kind INTEGER NOT NULL,alias BLOB NOT NULL,revision BLOB NOT NULL,
