@@ -312,3 +312,27 @@ record! {
         openings: Vec<Opening>,
     }
 }
+
+record! {
+    /// Owner-only delivery check for up to 64 paths at one verified cut.
+    Inspection {
+        /// Enrolled library.
+        library: LibraryId,
+        /// Expected journal position.
+        cut: u64,
+        /// Verified audience.
+        audience: Epoch,
+        /// Paths in request order.
+        paths: Vec<Path>,
+    }
+}
+
+record! {
+    /// Advisory delivery state. This conveys no authority or key material.
+    Readiness {
+        /// Journal position observed.
+        cut: u64,
+        /// Whether all material is present for each requested path.
+        ready: Vec<bool>,
+    }
+}

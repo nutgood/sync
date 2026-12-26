@@ -88,7 +88,7 @@ impl Library {
             .approved_epochs
             .iter()
             .filter_map(move |(&(kind, id), previous)| {
-                if previous.space != epoch.space || *previous == *epoch {
+                if previous.space != epoch.space {
                     return None;
                 }
                 let kind = if kind == Recipient::Link as u8 {
@@ -98,9 +98,33 @@ impl Library {
                 };
                 let path = Path { kind, id };
                 let (object, now) = self.graph.path(&path).ok()?;
-                (now == epoch && self.graph.revision(object).is_ok()).then_some(Work::Access(path))
+                let current = self.graph.revision(object).ok()?;
+                let ready = self.graph.complete.contains(&object.id)
+                    && current.policy == self.graph.policy()
+                    || self
+                        .graph
+                        .delivered
+                        .get(&path.order())
+                        .is_some_and(|(d, e)| e == epoch && *d == current.digest());
+                (now == epoch && !ready).then_some(Work::Access(path))
             });
         albums.chain(attrs).chain(keys)
+    }
+
+    // A positive response only avoids redundant repair. It must not count
+    // as authority to reuse a distribution key or grant a new path.
+    pub(super) async fn inspect(&self, epoch: &Epoch, paths: &[Path]) -> Result<Vec<bool>, Error> {
+        let q = Inspection {
+            library: self.scope.library,
+            cut: self.graph.cut,
+            audience: epoch.clone(),
+            paths: paths.to_vec(),
+        };
+        let response: Readiness = self.request("inspect", &q).await?;
+        if response.cut != q.cut || response.ready.len() != paths.len() {
+            return Err(invalid());
+        }
+        Ok(response.ready)
     }
 
     /// Enroll current members without prior history. Use a small budget to
@@ -149,6 +173,27 @@ impl Library {
             .work(&epoch)
             .take(budget - result.deliveries)
             .collect::<Vec<_>>();
+        // Check deliveries even when another owner already signed Refresh.
+        // Limit status reads and actual releases to this pass's work budget.
+        let paths: Vec<_> = todo
+            .iter()
+            .filter_map(|w| match w {
+                Work::Access(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        for batch in paths.chunks(64) {
+            let ready = self.inspect(&epoch, batch).await?;
+            for (path, found) in batch.iter().zip(ready) {
+                if found {
+                    let (obj, _) = self.graph.path(path)?;
+                    let digest = self.graph.revision(obj)?.digest();
+                    self.graph
+                        .delivered
+                        .insert(path.order(), (digest, epoch.clone()));
+                }
+            }
+        }
         for task in todo {
             if self.graph.epochs.get(&space) != Some(&epoch) {
                 return Err(changed());
@@ -180,6 +225,16 @@ impl Library {
                     result.annotations += 1;
                 }
                 Work::Access(path) => {
+                    let (obj, _) = self.graph.path(&path)?;
+                    let digest = self.graph.revision(obj)?.digest();
+                    if self
+                        .graph
+                        .delivered
+                        .get(&path.order())
+                        .is_some_and(|(d, e)| *d == digest && *e == epoch)
+                    {
+                        continue;
+                    }
                     self.refresh_access(&path).await?;
                     result.deliveries += 1;
                 }

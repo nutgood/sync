@@ -306,7 +306,7 @@ impl Library {
         Err(invalid())
     }
 
-    async fn release(&self, p: &Pending, receipt: &Receipt) -> Result<(), Error> {
+    async fn release(&mut self, p: &Pending, receipt: &Receipt) -> Result<(), Error> {
         if receipt.existing.is_some() || !p.deliveries() {
             return Ok(());
         }
@@ -347,6 +347,18 @@ impl Library {
             }
             d.wrap = None;
         }
+        // The last acknowledgement is the publication barrier. Until it
+        // arrives, the next publisher must produce a complete new generation.
+        if matches!(action, Action::Update(_)) {
+            self.graph.complete.insert(ep.id);
+        } else {
+            for opening in &p.0.openings {
+                let e = &opening.envelope;
+                self.graph
+                    .delivered
+                    .insert(e.path.order(), (revision, e.audience.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -379,25 +391,9 @@ impl Library {
                 Action::Update(r) => &r.object,
                 _ => return Err(e),
             };
-            if let Ok(current) = self.graph.revision(object) {
-                let digest = current.digest();
-                let undelivered: BTreeSet<_> = self
-                    .pending()
-                    .await?
-                    .iter()
-                    .filter_map(|p| match &p.statement().action {
-                        Action::Refresh(r) => Some(r.path.order()),
-                        _ => None,
-                    })
-                    .collect();
+            if self.graph.revision(object).is_ok() {
                 for (path, epoch) in self.graph.grants(object)? {
-                    if self
-                        .graph
-                        .replacements
-                        .get(&path.order())
-                        .is_some_and(|(d, e)| *d == digest && *e == epoch)
-                        && !undelivered.contains(&path.order())
-                    {
+                    if self.inspect(&epoch, std::slice::from_ref(&path)).await?[0] {
                         continue;
                     }
                     // A blocked refresh remains a durable operation. Retry only
@@ -791,7 +787,9 @@ impl Library {
                     return Err(service(ErrorCode::RevisionConflict));
                 }
                 let stable = prior.distribution.as_ref().filter(|_| {
-                    old.policy == policy && !self.graph.refreshed.contains(&rev.object.id)
+                    old.policy == policy
+                        && self.graph.complete.contains(&rev.object.id)
+                        && !self.graph.refreshed.contains(&rev.object.id)
                 });
                 // The common case needs no traversal over the object's albums.
                 let distribution = if let Some(d) = stable {

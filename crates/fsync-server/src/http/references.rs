@@ -22,6 +22,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/references/history", post(history))
         .route("/v1/references/archive", post(archive))
         .route("/v1/references/deliver", post(deliver))
+        .route("/v1/references/inspect", post(inspect))
         .route("/v1/references/attest", post(attest))
         .route("/v1/references/follow", post(follow))
         .route("/v1/references/acknowledge", post(acknowledge))
@@ -71,6 +72,15 @@ async fn archive(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let q: Archive = body(&st, &a)?;
     let page = run_read(st.meta.clone(), move |tx| {
         references::archive(&st, tx, &a.principal, &q)
+    })
+    .await?;
+    Ok(reply(page))
+}
+
+async fn inspect(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: Inspection = body(&st, &a)?;
+    let page = run_read(st.meta.clone(), move |tx| {
+        references::inspect(&st, tx, &a.principal, &q)
     })
     .await?;
     Ok(reply(page))

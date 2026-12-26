@@ -11,6 +11,10 @@ pub(super) struct Graph {
     deadlines: BTreeSet<(u64, SpaceId)>,
     by_deadline: BTreeMap<SpaceId, u64>,
     pub refreshed: BTreeSet<RefId>,
+    // Only complete, acknowledged publications by this handle can reuse a
+    // generation. A control record alone cannot prove keys were delivered.
+    pub complete: BTreeSet<RefId>,
+    pub delivered: BTreeMap<(u8, RefId), (Hash32, Epoch)>,
     pub approved_epochs: BTreeMap<(u8, RefId), Epoch>,
     pub replacements: BTreeMap<(u8, RefId), (Hash32, Epoch)>,
     pub head: Option<Head>,
@@ -206,6 +210,7 @@ impl Graph {
                         self.fresh(6, d.generation)?;
                     }
                 }
+                self.complete.remove(&r.object.id);
                 self.refreshed.remove(&r.object.id);
                 self.objects.insert(r.object.id, s.clone());
             }
@@ -215,6 +220,7 @@ impl Graph {
                 }
                 let revision = self.objects.remove(&t.object.id).ok_or_else(invalid)?;
                 self.by_object.remove(&t.object.id);
+                self.complete.remove(&t.object.id);
                 self.refreshed.remove(&t.object.id);
                 self.trash
                     .insert(t.object.id, (t.object.clone(), hash, revision));
@@ -268,6 +274,7 @@ impl Graph {
                     .remove(&(Recipient::Link as u8, k.id));
                 self.approved_epochs.remove(&(Recipient::Link as u8, k.id));
                 self.replacements.remove(&(Recipient::Link as u8, k.id));
+                self.delivered.remove(&(Recipient::Link as u8, k.id));
                 self.attributes.remove(&k.id);
             }
             Action::Annotate(a) => {
@@ -312,6 +319,7 @@ impl Graph {
                 self.approved_epochs
                     .remove(&(Recipient::Direct as u8, r.id));
                 self.replacements.remove(&(Recipient::Direct as u8, r.id));
+                self.delivered.remove(&(Recipient::Direct as u8, r.id));
                 if d.object != r.object {
                     return Err(invalid());
                 }
@@ -331,6 +339,8 @@ impl Graph {
                 }
                 self.approved_epochs
                     .insert(r.path.order(), r.audience.clone());
+                self.delivered.remove(&r.path.order());
+                self.complete.remove(&r.object.id);
                 self.refreshed.insert(r.object.id);
                 self.replacements
                     .insert(r.path.order(), (r.revision, r.audience.clone()));

@@ -1226,3 +1226,121 @@ fn retired_envelopes_do_not_outlive_their_paths_or_generations() {
         assert_eq!(rows(state).await, (0, 0, 0));
     });
 }
+
+#[test]
+fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
+    use fsync_client::KeyChoice;
+    use fsync_e2e::{Action as Network, Matcher};
+    use fsync_proto::references::Action;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let s = owner.sync.space("Family").await.unwrap();
+        put(&s, "/probe", b"Hello").await;
+        owner.flush().await;
+        let space = invite_and_join(&owner, &s, "/", &bob, Role::Reader, "/probe").await;
+        let mut a = create(&owner).await;
+        let rel = a
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let f = a.collection(space, b"Family").await.unwrap();
+        let photo = a.create(b"One").await.unwrap();
+        let reader = bob.sync.reference_library(a.scope()).unwrap();
+        let other = env
+            .second_device(&owner, "Backup", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        let mut b = other.sync.reference_library(a.scope()).unwrap();
+
+        let draft = a
+            .prepare_link(rel, &f, &photo, b"Caption", vec![])
+            .await
+            .unwrap();
+        let Action::Link(link) = &draft.statement().action else {
+            panic!()
+        };
+        let path = Path {
+            kind: Recipient::Link,
+            id: link.key.id,
+        };
+        let first = a.revision(&photo).unwrap();
+        a.authorize(&draft).await.unwrap();
+        assert!(matches!(
+            reader.read(&photo, first, Some(&path)).await.unwrap(),
+            ReadState::Preparing
+        ));
+        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
+        assert_eq!(
+            title(reader.read(&photo, first, Some(&path)).await.unwrap()),
+            b"One"
+        );
+
+        a.refresh().await.unwrap();
+        let edit = a.prepare_update(&photo, b"Two").unwrap();
+        a.authorize(&edit).await.unwrap();
+        b.refresh().await.unwrap();
+        let replacement = b.prepare_update(&photo, b"Three").unwrap();
+        let Action::Update(rev) = &replacement.statement().action else {
+            panic!()
+        };
+        assert!(rev.distribution.as_ref().unwrap().rotate);
+        let third = b.submit(replacement).await.unwrap().record;
+        assert_eq!(
+            title(reader.read(&photo, third, Some(&path)).await.unwrap()),
+            b"Three"
+        );
+        let normal = b.prepare_update(&photo, b"Four").unwrap();
+        let Action::Update(rev) = &normal.statement().action else {
+            panic!()
+        };
+        assert!(!rev.distribution.as_ref().unwrap().rotate);
+        let fourth = b.submit(normal).await.unwrap().record;
+
+        let commit = Matcher::any("/v1/references/commit");
+        a.refresh().await.unwrap();
+        let lost = owner.net.on_http(commit.clone(), |_, _| Network::Drop);
+        assert!(a.refresh_access(&path).await.is_err());
+        owner.net.remove(lost);
+        assert!(matches!(
+            reader.read(&photo, fourth, Some(&path)).await.unwrap(),
+            ReadState::Preparing
+        ));
+        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
+        assert_eq!(
+            title(reader.read(&photo, fourth, Some(&path)).await.unwrap()),
+            b"Four"
+        );
+
+        a.refresh().await.unwrap();
+        let lost = owner.net.on_http(commit, |_, _| Network::Drop);
+        assert!(a.grant(&photo, space).await.is_err());
+        owner.net.remove(lost);
+        let direct = a
+            .pending()
+            .await
+            .unwrap()
+            .iter()
+            .find_map(|p| match &p.statement().action {
+                Action::Grant(g) => Some(Path {
+                    kind: Recipient::Direct,
+                    id: g.id,
+                }),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
+        assert_eq!(
+            title(reader.read(&photo, fourth, Some(&direct)).await.unwrap()),
+            b"Four"
+        );
+        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 0);
+        // A cold handle checks the server once and does not rotate or republish
+        // healthy paths during a second reconciliation.
+        let mut fresh = other.sync.reference_library(a.scope()).unwrap();
+        let status = fresh.provision(space, 8).await.unwrap();
+        assert!(!status.more);
+        assert_eq!(status.deliveries, 0);
+    });
+}

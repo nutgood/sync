@@ -380,3 +380,48 @@ pub fn fetch(
     let mut plan = plan_chunks(state, tx, lib.owner.0, &parent, &[q.chunk.0]).map_err(conceal)?;
     plan.chunks.pop().ok_or_else(ApiError::not_found)
 }
+
+/// Inspect service availability separately from signed approvals. An owner
+/// losing a device between the two phases can repair the missing deliveries.
+pub fn inspect(
+    state: &AppState,
+    tx: &mut dyn ReadTx,
+    principal: &Principal,
+    q: &Inspection,
+) -> ApiResult<Readiness> {
+    if !state.cfg.shared_refs || !state.cfg.shared_ref_grants {
+        return Err(ApiError::not_found());
+    }
+    if q.paths.is_empty() || q.paths.len() > 64 {
+        return Err(ApiError::invalid("invalid number of paths"));
+    }
+    let req = Request {
+        state,
+        principal,
+        id: q.library,
+        now: state.now_ms(),
+    };
+    let lib = req.library(tx)?;
+    req.owner(tx, &lib)?;
+    if lib.cut != q.cut || req.owner_epoch(tx, q.audience.space)? != q.audience {
+        return Err(changed());
+    }
+    let mut ready = Vec::with_capacity(q.paths.len());
+    for path in &q.paths {
+        let (_, row, object, space) = active_path(tx, req.id, path)?;
+        if space != q.audience.space {
+            return Err(changed());
+        }
+        let current = live_object(tx, req.id, &object)?;
+        ready.push(
+            lib.readable
+                || req
+                    .material(tx, &current, &row, path, &q.audience)?
+                    .is_some(),
+        );
+    }
+    Ok(Readiness {
+        cut: lib.cut,
+        ready,
+    })
+}
