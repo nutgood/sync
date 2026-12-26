@@ -33,6 +33,21 @@ on a physical phone. For an unsigned device build install the
 on hardware, use Xcode with your own signing team and provisioning.
 The scripts do not select an Apple account.
 
+To share a Simulator build, run `./iOS/package.sh`. It builds the release
+app, includes dependency notices, unpacks the ZIP and checks the signature
+and contents. In the download directory, check the checksum and install
+the app on your booted simulator.
+
+```sh
+shasum -a 256 -c Drive-iOS-arm64-Simulator.zip.sha256
+ditto -x -k Drive-iOS-arm64-Simulator.zip .
+xcrun simctl install "$UDID" Drive-Simulator/Drive.app
+```
+
+The [iOS workflow](../.github/workflows/ios.yml) builds both targets and
+publishes the Simulator archive and checksum for 14 days on pushes. The
+job summary lists which simulator tests ran and which runtimes were absent.
+
 ## Connect and use Drive
 
 Enter the HTTPS URL you use to open Drive. The app discovers a split

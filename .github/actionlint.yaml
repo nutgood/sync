@@ -1,0 +1,4 @@
+# The Apple builds select the Xcode runner by toolchain.
+self-hosted-runner:
+  labels:
+    - xcode-27
