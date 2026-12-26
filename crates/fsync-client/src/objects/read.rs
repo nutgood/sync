@@ -23,7 +23,7 @@ use crate::error::Error;
 use crate::events::Event;
 use crate::host::{BlobKind, BlobWrite};
 use crate::inner::Inner;
-use crate::objects::Material;
+use crate::objects::{Material, read_batch::Transfer};
 
 /// What a read reads.
 #[derive(Clone, Copy, Debug)]
@@ -74,7 +74,7 @@ async fn fetch(
         if let Some(first) = reads.first.try_lock() {
             Some(first)
         } else {
-            if let Some(bytes) = reads
+            match reads
                 .get(
                     &inner.api,
                     *s,
@@ -87,13 +87,32 @@ async fn fetch(
                 )
                 .await?
             {
-                return Ok([(chunk.chunk_id, bytes)].into());
+                Transfer::Ready(bytes) => return Ok([(chunk.chunk_id, bytes)].into()),
+                Transfer::Direct => None,
+                Transfer::Retry(offline) => {
+                    return reads
+                        .retry(
+                            &inner.api,
+                            offline,
+                            fetch_direct(inner, s, base, manifest, chunks),
+                        )
+                        .await;
+                }
             }
-            Some(reads.single(&inner.api).await?)
         }
     } else {
         None
     };
+    fetch_direct(inner, s, base, manifest, chunks).await
+}
+
+async fn fetch_direct(
+    inner: &Inner,
+    s: &SpaceId,
+    base: Option<String>,
+    manifest: &ManifestId,
+    chunks: Vec<ReadChunk>,
+) -> Result<HashMap<ChunkId, Vec<u8>>, Error> {
     let want: Vec<ChunkId> = chunks.iter().map(|c| c.chunk_id).collect();
     let body = inner
         .api

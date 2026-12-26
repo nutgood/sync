@@ -106,7 +106,14 @@ fn never_combine_different_origins_or_spaces_and_obey_the_server_limit() {
         reads.get(api, id, None, request(7), 2),
         reads.get(api, id, None, request(8), 2),
     ]));
-    let results = result.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    let results = result
+        .into_iter()
+        .map(|r| match r.unwrap() {
+            Transfer::Ready(bytes) => Some(bytes),
+            Transfer::Direct => None,
+            Transfer::Retry(_) => panic!("unexpected retry"),
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         results,
         [
@@ -145,7 +152,7 @@ fn cancellation_while_fetching_releases_only_the_cancelled_caller() {
             first.await,
             Err(Error::Host(HostError::Cancelled))
         ));
-        assert_eq!(second.await.unwrap(), Some(vec![2]));
+        assert!(matches!(second.await.unwrap(), Transfer::Ready(v) if v == [2]));
         assert!(reads.collecting.borrow().upgrade().is_none());
         // Abandon the entire in-flight group. A fresh request must not join it.
         let mut a = Box::pin(get(3));
@@ -154,7 +161,7 @@ fn cancellation_while_fetching_releases_only_the_cancelled_caller() {
         assert!(futures::poll!(&mut b).is_pending());
         drop((a, b));
         assert!(reads.collecting.borrow().upgrade().is_none());
-        assert_eq!(get(5).await.unwrap(), None);
+        assert!(matches!(get(5).await.unwrap(), Transfer::Direct));
         assert_eq!(*groups.borrow(), [vec![1, 2], vec![3, 4]]);
     });
 }
@@ -179,7 +186,7 @@ fn a_transport_or_member_failure_isolated_without_retrying_policy_errors() {
         let groups = record(&server, Some(code.clone()));
         for result in block_on(join_all([get(1), get(2)])) {
             if retry {
-                assert_eq!(result.unwrap(), None);
+                assert!(matches!(result.unwrap(), Transfer::Retry(_)));
             } else {
                 assert_eq!(result.unwrap_err().code(), Some(&code));
             }
@@ -198,7 +205,7 @@ fn a_transport_or_member_failure_isolated_without_retrying_policy_errors() {
             })
     });
     for result in block_on(join_all([get(1), get(2)])) {
-        assert!(result.unwrap().is_none());
+        assert!(matches!(result.unwrap(), Transfer::Retry(_)));
     }
 }
 
@@ -223,4 +230,76 @@ fn fallback_slots_are_shared_bounded_and_cancellable() {
         drop(held.pop());
         let _next = waiting.await.unwrap();
     });
+}
+
+#[test]
+fn staggered_first_attempts_bypass_saturated_retries() {
+    let (server, sync, space) = setup("staggered@example.org");
+    let groups = record(&server, None);
+    let reads = &sync.inner.small_reads;
+    let api = &sync.inner.api;
+    block_on(async {
+        let _first = reads.first.lock().await;
+        let _occupied = join_all(reads.fallback.iter().map(Mutex::lock)).await;
+        for i in 1..=8 {
+            // The test clock yields once per sleep. Finish the collecting
+            // window without completing the real first attempt.
+            let mut get = Box::pin(reads.get(api, space.id(), None, request(i), 24));
+            assert!(futures::poll!(&mut get).is_pending());
+            assert!(matches!(
+                futures::poll!(&mut get),
+                std::task::Poll::Ready(Ok(Transfer::Direct))
+            ));
+        }
+        assert!(groups.borrow().is_empty());
+    });
+}
+
+#[test]
+fn a_stalled_retry_stops_the_rest_of_one_failed_group() {
+    let (server, sync, space) = setup("stalled@example.org");
+    let groups = record(&server, Some(ErrorCode::Unavailable));
+    let reads = &sync.inner.small_reads;
+    let api = &sync.inner.api;
+    block_on(async {
+        let calls = Cell::new(0);
+        let id = space.id();
+        // The fake host advances the collection timer after one yield.
+        // Capture a failed window and drive its full 24-member retry queue.
+        let failed = async |offset| {
+            let (a, b) = futures::join!(
+                reads.get(api, id, None, request(offset), 24),
+                reads.get(api, id, None, request(offset + 1), 24)
+            );
+            let (Ok(Transfer::Retry(a)), Ok(Transfer::Retry(b))) = (a, b) else {
+                panic!("expected failed batch")
+            };
+            assert!(Rc::ptr_eq(&a, &b));
+            a
+        };
+        let retry = async |group| {
+            reads
+                .retry(api, group, async {
+                    calls.set(calls.get() + 1);
+                    api.host.clock.sleep_ms(60_000).await;
+                    Err::<(), _>(Error::Offline)
+                })
+                .await
+        };
+        let first = failed(1).await;
+        let one = reads
+            .retry(api, first.clone(), async { Err::<(), _>(Error::Offline) })
+            .await;
+        assert!(matches!(one, Err(Error::Offline)));
+        assert!(!first.get(), "a quick drop must be isolated to its file");
+        let result = join_all((1..=24).map(|_| retry(first.clone()))).await;
+        assert!(result.iter().all(|r| matches!(r, Err(Error::Offline))));
+        assert_eq!(calls.get(), 4);
+        assert_eq!(groups.borrow().len(), 1);
+        // Other windows must still be able to retry.
+        let other = failed(25).await;
+        let more = join_all((25..=26).map(|_| retry(other.clone()))).await;
+        assert!(more.iter().all(|r| matches!(r, Err(Error::Offline))));
+        assert_eq!(calls.get(), 6);
+    })
 }
