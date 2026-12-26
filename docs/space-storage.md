@@ -497,9 +497,18 @@ home and the encrypted vault.
 
 In a local run the replacement became leader in 1.9 seconds. The external
 write arrived after 124 seconds, including the interrupted publication's
-two-minute lease. The small fixture contained 14 objects. These numbers
+two-minute lease. The small fixture contained 15 objects. These numbers
 measure the test scenario only. Plan a recovery drill with your own data
 volume and service deadlines.
+
+To test sign-in, file access and live updates during an API handoff,
+run the shorter browser drill once per home profile. Each run starts
+a new database, bucket and pair of API instances.
+
+```sh
+python3 scripts/test-space-recovery.py --handoff e2ee
+python3 scripts/test-space-recovery.py --handoff plaintext
+```
 
 ### Desktop and external writer demo
 

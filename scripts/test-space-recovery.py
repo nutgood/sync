@@ -123,6 +123,9 @@ def exercise(tmp, db, client, connection, proc):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/drive")
+    parser.add_argument("--handoff", choices=("e2ee", "plaintext"),
+                        help="Test browser continuity across replicas with this home profile "
+                             "instead of the publication and restore drill")
     args = parser.parse_args()
     web = ROOT / "drive"
     if not (web / "dist/index.html").is_file():
@@ -158,15 +161,24 @@ def main():
         if "DRIVE_BROWSER_PATH" in os.environ:
             env["DRIVE_BROWSER_PATH"] = os.environ["DRIVE_BROWSER_PATH"]
         env.update(
-            fixture, DRIVE_BIN=str(binary), FSYNC_TEST_PROFILE="plaintext",
-            DRIVE_TEST_CLUSTER_DATABASE_FILE=str(uri), DRIVE_TEST_SPACE_RECOVERY=str(tmp),
+            fixture, DRIVE_BIN=str(binary), FSYNC_TEST_PROFILE=args.handoff or "plaintext",
+            DRIVE_TEST_CLUSTER_DATABASE_FILE=str(uri),
         )
+        if args.handoff:
+            spec = "tests/replicas.spec.ts"
+        else:
+            spec = "tests/space-recovery.spec.ts"
+            env["DRIVE_TEST_SPACE_RECOVERY"] = str(tmp)
         proc = subprocess.Popen([
             "node_modules/.bin/playwright", "test", "--workers=1",
-            "--output", tmp / "results", "tests/space-recovery.spec.ts",
+            "--output", tmp / "results", spec,
         ], cwd=web, env=env, start_new_session=True)
         cleanup.callback(stop_group, proc)
-        exercise(tmp, db, client, connection, proc)
+        if args.handoff:
+            if proc.wait(timeout=300):
+                raise RuntimeError("Browser handoff failed")
+        else:
+            exercise(tmp, db, client, connection, proc)
 
 
 if __name__ == "__main__":
