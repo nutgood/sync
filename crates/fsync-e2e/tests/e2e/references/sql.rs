@@ -2509,3 +2509,58 @@ fn a_withheld_link_preserves_the_base_for_contributor_renewal() {
 fn a_rejected_dispatch_uses_the_renewal_only_after_a_definite_answer() {
     run_local(contributor_renewal_with_interruption(true))
 }
+
+#[test]
+fn an_offline_reader_keeps_a_same_policy_replacement_from_a_sibling() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (_, _, reader, _) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        let mut original = reader.subscribe(None, []).await.unwrap();
+        let big = 1_048_576;
+        reader.follow(&mut original, big).await.unwrap();
+        env.advance(Duration::from_secs(86_401));
+        cancel_replacement(&guest, true, reader.follow(&mut original, big)).await;
+        let mut first = reader.subscribe(None, []).await.unwrap();
+        let mut second = reader.subscribe(None, []).await.unwrap();
+        assert!(first.needs_snapshot() && second.needs_snapshot());
+        assert!(reader.follow(&mut first, big).await.unwrap().complete);
+        guest.net.set_offline(true);
+        assert!(reader.follow(&mut second, big).await.is_err());
+        let reopened = reader.subscribe(None, []).await.unwrap();
+        for sibling in [&first, &second, &reopened] {
+            assert!(sibling.progress().complete);
+            assert_eq!(sibling.catalog().unwrap().objects.len(), 2);
+        }
+    });
+}
+
+#[test]
+fn hidden_control_changes_cannot_keep_a_revoked_journal_alive() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, db, reader, _) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        let hidden = owner.sync.space("Private").await.unwrap();
+        owner.flush().await;
+        let big = 1_048_576;
+        let mut first = reader.subscribe(None, []).await.unwrap();
+        reader.follow(&mut first, big).await.unwrap();
+        let mut second = reader.subscribe(None, []).await.unwrap();
+        lib.collection(hidden.id(), b"Private").await.unwrap();
+        let page = reader.follow(&mut second, big).await.unwrap();
+        assert!(page.complete && page.cut > first.progress().cut);
+        assert_eq!(second.catalog().unwrap().collections.len(), 2);
+        assert_eq!(first.catalog().unwrap().objects.len(), 2);
+        lib.trash(&db.object(&[0x10]).unwrap()).await.unwrap();
+        assert!(reader.follow(&mut first, big).await.unwrap().complete);
+        assert!(second.catalog().is_none());
+        guest.net.set_offline(true);
+        let reopened = reader.subscribe(None, []).await.unwrap();
+        assert_eq!(reopened.catalog().unwrap().objects.len(), 1);
+    });
+}

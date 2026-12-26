@@ -25,7 +25,15 @@ impl FeedHandles {
         live
     }
 
-    fn suspend(&mut self, marker: &[u8]) -> Arc<AtomicBool> {
+    fn includes(&self, marker: &[u8], sub: &Subscription) -> bool {
+        self.0
+            .get(marker)
+            .and_then(Weak::upgrade)
+            .zip(sub.live.as_ref())
+            .is_some_and(|(token, live)| Arc::ptr_eq(&token, live))
+    }
+
+    fn rotate(&mut self, marker: &[u8]) -> Arc<AtomicBool> {
         if let Some(previous) = self.0.remove(marker).and_then(|w| w.upgrade()) {
             previous.store(false, Ordering::Release);
         }
@@ -1260,16 +1268,14 @@ impl Library {
             .db
             .get_rec::<Journal>(table::META, &marker)
             .await?;
-        // A different handle may have advanced the data cut under the
-        // invalidated authority. Keep its newer floor and suspend that cut
-        // too. Only a distinct policy can supersede this invalidation.
-        let invalidated = sub
-            .journal
-            .as_ref()
-            .and_then(|j| j.head.as_ref())
-            .unwrap_or(&sub.policy);
+        // Deltas, including control changes in hidden albums, belong
+        // to the same live view. Suspend the latest cut of that view.
+        // A real replacement rotates the handles even if the policy
+        // did not change. Never let a failed retry erase its successor.
         if stored != sub.journal
-            && stored.as_ref().and_then(|j| j.head.as_ref()) != Some(invalidated)
+            && !(sub.journal.as_ref().is_some_and(|j| j.end > 0)
+                && stored.as_ref().is_some_and(|j| j.end > 0)
+                && handles.includes(&marker, sub))
         {
             return Err(changed());
         }
@@ -1299,7 +1305,7 @@ impl Library {
             prefix.clone(),
             store::prefix_end(&prefix).ok_or_else(invalid)?,
         );
-        sub.live = Some(handles.suspend(&marker));
+        sub.live = Some(handles.rotate(&marker));
         store::put_rec(&mut batch, table::META, marker, &journal);
         self.inner.db.commit(batch).await?;
         sub.pages = 0;
@@ -1315,7 +1321,7 @@ impl Library {
         replace: bool,
         bytes: Vec<u8>,
     ) -> Result<(), Error> {
-        let _guard = self.inner.reference_lock.lock().await;
+        let mut handles = self.inner.reference_lock.lock().await;
         if self
             .inner
             .db
@@ -1351,6 +1357,16 @@ impl Library {
         journal.head = Some(sub.policy.clone());
         journal.published = sub.published;
         journal.cursor = sub.cursor.clone().ok_or_else(invalid)?;
+        // Siblings opened while suspended must reload the replacement,
+        // including when its policy matches the expired one. Compaction
+        // keeps the same authority and needs no generation change.
+        sub.live = Some(
+            if replace && sub.journal.as_ref().is_some_and(|j| j.end == 0) {
+                handles.rotate(&marker)
+            } else {
+                handles.attach(&marker)
+            },
+        );
         store::put_rec(&mut batch, table::META, marker, &journal);
         self.inner.db.commit(batch).await?;
         sub.pages = journal.end - journal.base;
