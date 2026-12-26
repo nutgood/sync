@@ -161,6 +161,13 @@ import SwiftUI
             try await shot(label)
         }
         if UIDevice.current.userInterfaceIdiom == .pad {
+            app.simulateSearch = true
+            try await shot("large-search")
+            app.searches[.files] = "Survey"
+            try await shot("large-results")
+            app.simulateSearch = false
+            try await wait("close search") { app.searches[.files] == "" }
+            try await shot("large-returned")
             app.area = .starred
             try await shot("large-starred")
             app.area = .offline

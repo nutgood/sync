@@ -196,16 +196,42 @@ struct FileList: View {
         return "\(status.headline) · \(privacy.shortName)"
     }
 
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort by", selection: $order) {
+                ForEach(Sort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }
+            }
+            Divider()
+            Button("Sync activity", systemImage: "clock.arrow.circlepath") { drive.area = .activity }
+            Button("Refresh", systemImage: "arrow.clockwise") { drive.resume() }
+        } label: {
+            Label("Sort and refresh", systemImage: "arrow.up.arrow.down")
+        }
+    }
+
+    private func closeSearch() {
+        searching = false
+        drive.searches[area] = ""
+    }
+
     @ViewBuilder
-    private func group(_ name: LocalizedStringKey, _ items: [Item]) -> some View {
+    private func group(_ name: LocalizedStringKey, _ items: [Item], sort: Bool) -> some View {
         if !items.isEmpty {
-            Section(name) {
+            Section {
                 ForEach(items) { item in
                     row(item).contextMenu { operations(item) }
                         .swipeActions(edge: .leading) { star(item) }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if item.canOrganize { trash(item) }
                         }
+                }
+            } header: {
+                HStack {
+                    Text(name)
+                    if sort {
+                        Spacer()
+                        sortMenu.labelStyle(.iconOnly).font(.body).tint(.accentColor)
+                    }
                 }
             }
             .headerProminence(.increased)
@@ -217,6 +243,8 @@ struct FileList: View {
         // An always-present drawer collapses the native title and subtitle
         // when iPad tabs first appear. Keep search one tap away at this size.
         let searchButton = root && width == .regular && textSize >= .accessibility2
+        let sortInList = searchButton && canAdd && !items.isEmpty
+        let folders = items.filter(\.folder)
         List {
             if let status = drive.status, let transfer = status.progress, transfer.total > 0 {
                 Button { drive.area = .activity } label: {
@@ -231,13 +259,38 @@ struct FileList: View {
             if items.isEmpty {
                 emptyView.listRowSeparator(.hidden)
             } else {
-                group("Folders", items.filter(\.folder))
-                group("Files", items.filter { !$0.folder })
+                group("Folders", folders, sort: sortInList)
+                group("Files", items.filter { !$0.folder }, sort: sortInList && folders.isEmpty)
             }
         }
         .listStyle(.plain)
         .listSectionSpacing(.compact)
         .contentMargins(.top, 0, for: .scrollContent)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            // While searching, iPadOS can hide both the tabs and toolbar.
+            // Keep a dismissal control available above the scrolling results.
+            if searchButton && searching {
+                HStack {
+                    if !query.isEmpty {
+                        Text(items.count == 1 ? "1 result" : "\(items.count) results")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Done", action: closeSearch)
+                        .keyboardShortcut(.cancelAction)
+                }
+                .font(.headline)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
+        }
+        #if DRIVE_TEST && targetEnvironment(simulator)
+        .onChange(of: drive.simulateSearch) { _, active in
+            guard searchButton, area == drive.area else { return }
+            if active { searching = true } else { closeSearch() }
+        }
+        #endif
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
         .browserTitle(root: root)
@@ -251,16 +304,7 @@ struct FileList: View {
                 if searchButton && !searching {
                     Button("Search", systemImage: "magnifyingglass") { searching = true }
                 }
-                Menu {
-                    Picker("Sort by", selection: $order) {
-                        ForEach(Sort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }
-                    }
-                    Divider()
-                    Button("Sync activity", systemImage: "clock.arrow.circlepath") { drive.area = .activity }
-                    Button("Refresh", systemImage: "arrow.clockwise") { drive.resume() }
-                } label: {
-                    Label("Sort and refresh", systemImage: "arrow.up.arrow.down")
-                }
+                if !sortInList { sortMenu }
                 if canAdd {
                     Menu {
                         Button("Upload files", systemImage: "arrow.up.doc") { importing = true }
@@ -329,7 +373,7 @@ struct FileList: View {
         HStack(spacing: 8) {
             Button {
                 if item.folder {
-                    drive.searches[area] = ""
+                    closeSearch()
                     drive.trails[area, default: []].append(.folder(item.id))
                 } else if item.document && item.canEditText { present(.edit(item)) }
                 else { present(.preview(item)) }

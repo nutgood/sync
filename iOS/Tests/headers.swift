@@ -9,7 +9,8 @@ guard CommandLine.arguments.count == 2 else {
 }
 let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let expected = [
-    ("wide-text", "My Drive"), ("larger-text", "My Drive"),
+    ("wide-text", "My Drive"), ("larger-text", "My Drive"), ("large-returned", "My Drive"),
+    ("large-search", "Done"), ("large-results", "Done"),
     ("large-starred", "Starred"), ("large-offline", "Offline"),
     ("large-activity", "Activity"), ("large-settings", "Settings"),
 ]
@@ -36,14 +37,19 @@ for (shot, title) in expected {
     // use a bottom-left origin. Large root titles sit on the leading edge.
     let lines = (request.results ?? []).compactMap { observation -> String? in
         let bounds = observation.boundingBox
-        guard bounds.midY < 0.925, bounds.midY > 0.68, bounds.minX < 0.15 else { return nil }
+        if title == "Done" {
+            guard bounds.midY > 0.55 else { return nil }
+        } else {
+            guard bounds.midY < 0.925, bounds.midY > 0.68, bounds.minX < 0.15 else { return nil }
+        }
         return observation.topCandidates(1).first?.string
     }
     let statusVisible = title != "My Drive" || lines.contains { $0.localizedCaseInsensitiveContains("Encrypted") }
-    if !lines.contains(title) || !statusVisible {
+    let counted = shot != "large-results" || lines.contains("2 results")
+    if !lines.contains(title) || !statusVisible || !counted {
         print("Missing header in \(shot) for \(title). Read \(lines)")
         failed = true
     }
 }
 if failed { exit(1) }
-print("Verified \(expected.count) iPad navigation headers with large text")
+print("Verified \(expected.count) iPad navigation and search screenshots with large text")
