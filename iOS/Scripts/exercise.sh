@@ -26,8 +26,8 @@ while (( SECONDS < end )); do
             [[ "$name" =~ ^[a-z-]+$ ]] || exit 1
             if [[ "$last" != "$name" ]]; then
                 image="$DRIVE_IOS_SCREENSHOTS/$DRIVE_PHONE-$name.png"
-                if [[ "$DRIVE_PHONE" == duo ]]; then
-                    sim io screenshot --display=1 --type=png "$image"
+                if [[ "$DRIVE_PHONE" == duo || "$DRIVE_PHONE" == duo-inner ]]; then
+                    python3 -B "$(dirname "$0")/duo.py" "$image"
                 else
                     sim io screenshot --type=png "$image"
                 fi

@@ -9,8 +9,8 @@ export DRIVE_IOS_TARGET_DIR="${DRIVE_IOS_TARGET_DIR:-$PWD/target/drive-ios}"
 case "${1:-both}" in
     all) phones=(iphone duo tablet) ;;
     both) phones=(iphone duo) ;;
-    duo|iphone|tablet) phones=("$1") ;;
-    *) echo "Usage: $0 [all|both|iphone|duo|tablet]" >&2; exit 1 ;;
+    duo|duo-inner|iphone|tablet) phones=("$1") ;;
+    *) echo "Usage: $0 [all|both|iphone|duo|duo-inner|tablet]" >&2; exit 1 ;;
 esac
 (
     if [[ -n ${DRIVE_IOS_RUSTUP_HOME:-} ]]; then
@@ -41,10 +41,11 @@ for phone in "${phones[@]}"; do
                 [[ $device =~ ^iPad-mini-[A-Za-z0-9.-]+$ ]] || exit 1
                 runtime=iOS-27-2
                 ;;
-            duo) device=iPhone-Duo; runtime=iOS-27-2-iPhone19-4 ;;
+            duo|duo-inner) device=iPhone-Duo; runtime=iOS-27-2-iPhone19-4 ;;
             iphone) device=iPhone-17-Pro; runtime=iOS-27-2 ;;
         esac
-        udid=$(xcrun simctl create "Drive test $(uuidgen)" \
+        name="Drive test $(uuidgen)"
+        udid=$(xcrun simctl create "$name" \
             "com.apple.CoreSimulator.SimDeviceType.$device" "com.apple.CoreSimulator.SimRuntime.$runtime")
         [[ $udid =~ ^[A-Fa-f0-9-]{36}$ ]] || exit 1
         # shellcheck disable=SC2329 # called by the subshell EXIT trap
@@ -57,6 +58,10 @@ for phone in "${phones[@]}"; do
         xcrun simctl boot "$udid"
         xcrun simctl bootstatus "$udid" -b
         xcrun simctl install "$udid" "$DRIVE_IOS_APP"
+        if [[ $phone == duo-inner ]]; then
+            echo "In Device Hub, select $name and click Open below the bezel." >&2
+            python3 -B iOS/Scripts/duo.py --wait-inner
+        fi
         cargo test "${host[@]}" --lib native_ios_roundtrip -- --ignored --nocapture
     )
     if [[ $phone == tablet ]]; then

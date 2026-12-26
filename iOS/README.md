@@ -97,8 +97,16 @@ Each test creates a temporary simulator and removes it on exit. The test
 uses an isolated local server and a second SDK
 client. It checks sign-in, subfolders, collaborative edits, a move, a copy
 across confidentiality modes, relaunch and offline reading. The test driver
-is compiled only for the test configuration on Simulator. The Duo check
-uses the simulator's initial posture.
+is compiled only for the test configuration on Simulator. The unattended
+Duo run uses the simulator's initial posture and captures the active panel.
+
+For the inner display, run `./iOS/test.sh duo-inner`. Select the newly
+created **Drive test** device named in the terminal, then click **Open**
+below the bezel in [Device Hub](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub).
+The test waits up to two minutes for the inner screen before starting
+the round trip. It verifies the active display before and after capture
+and writes `duo-inner-*.png` separately. The simulator reports which screen
+is active. This test makes no assertion about the exact hinge angle.
 
 For a playback and seek check, generate a silent test clip with FFmpeg
 and libx264. The measurements count bytes passed to the player and exclude
