@@ -2643,8 +2643,83 @@ fn hidden_control_changes_cannot_keep_a_revoked_journal_alive() {
     });
 }
 
+async fn contributor_caption_after_lost_reply(renew: bool) {
+    let env = TestEnv::start(options()).await;
+    let owner = device(&env, "owner").await;
+    let guest = device(&env, "guest").await;
+    let cousin = device(&env, "cousin").await;
+    env.advance(Duration::from_secs(31 * 86400));
+    let (mut lib, mut db, mut reader, mut view) = albums(&owner, &guest, [Role::Writer; 2]).await;
+    change(
+        &mut view,
+        &format!("UPDATE album_assets SET caption='First' WHERE {FAMILY} AND {MORNING}"),
+    );
+    let lost = guest
+        .net
+        .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
+    assert!(view.flush(&mut reader, 1).await.is_err());
+    guest.net.remove(lost);
+    let sent = view.drafts(0, 1).unwrap().pop().unwrap();
+    assert!(sent.operation.is_some());
+    change(
+        &mut view,
+        &format!("UPDATE album_assets SET caption='Second' WHERE {FAMILY} AND {MORNING}"),
+    );
+    db.refresh(&mut lib).await.unwrap();
+    let remote = "SELECT caption FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'";
+    assert_eq!(scalar(&db, remote), V::Text("First".into()));
+    if renew {
+        let family = owner.sync.space("Family").await.unwrap();
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.provision(family.id(), 32).await.unwrap();
+        guest.flush().await;
+    }
+    consume(&mut view, &reader).await;
+    assert!(view.drafts(0, 1).unwrap().first() == Some(&sent));
+    assert_eq!(
+        scalar(
+            &view,
+            &format!("SELECT caption FROM album_assets WHERE {FAMILY} AND {MORNING}")
+        ),
+        V::Text("Second".into())
+    );
+    // A position-only edit captures the visible caption too. Replacing
+    // the pending overlay with the first response would lose "Second".
+    change(
+        &mut view,
+        &format!("UPDATE album_assets SET position=77 WHERE {FAMILY} AND {MORNING}"),
+    );
+    // Adjacent unsent edits with the same base coalesce.
+    let expected = view.status().unwrap().pending;
+    let result = view.flush(&mut reader, 3).await.unwrap();
+    assert_eq!(
+        (result.accepted, result.pending, result.conflicts),
+        (expected, 0, 0)
+    );
+    db.refresh(&mut lib).await.unwrap();
+    assert_eq!(scalar(&db, remote), V::Text("Second".into()));
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT position FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'"
+        ),
+        V::Integer(77)
+    );
+}
+
 #[test]
 fn acknowledged_by_renewal_keeps_the_next_local_caption_edit() {
+    run_local(contributor_caption_after_lost_reply(true));
+}
+
+#[test]
+fn acknowledged_by_follow_keeps_the_next_local_caption_edit() {
+    run_local(contributor_caption_after_lost_reply(false));
+}
+
+#[test]
+fn blocked_captions_share_one_feed_check_per_flush() {
+    use std::{cell::Cell, rc::Rc};
     run_local(async {
         let env = TestEnv::start(options()).await;
         let owner = device(&env, "owner").await;
@@ -2653,44 +2728,69 @@ fn acknowledged_by_renewal_keeps_the_next_local_caption_edit() {
         env.advance(Duration::from_secs(31 * 86400));
         let (mut lib, mut db, mut reader, mut view) =
             albums(&owner, &guest, [Role::Writer; 2]).await;
+        // Give each of the two Family photos a single path so that
+        // both need current keys. Vacation remains independently usable.
+        change(
+            &mut db,
+            "DELETE FROM album_assets WHERE album_id=x'02';
+            INSERT INTO assets VALUES(x'30','Other',x'03');
+            INSERT INTO album_assets VALUES(x'02',x'30',3,'Trip');",
+        );
+        assert_eq!(db.flush(&mut lib, 8).await.unwrap().accepted, 4);
+        consume(&mut view, &reader).await;
         change(
             &mut view,
-            &format!("UPDATE album_assets SET caption='First' WHERE {FAMILY} AND {MORNING}"),
+            &format!("UPDATE album_assets SET caption='Edit' WHERE {FAMILY}"),
         );
-        let lost = guest
-            .net
-            .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
-        assert!(view.flush(&mut reader, 1).await.is_err());
-        guest.net.remove(lost);
-        let sent = view.drafts(0, 1).unwrap().pop().unwrap();
-        assert!(sent.operation.is_some());
         change(
             &mut view,
-            &format!("UPDATE album_assets SET caption='Second' WHERE {FAMILY} AND {MORNING}"),
+            &format!("UPDATE album_assets SET caption='Other' WHERE NOT ({FAMILY})"),
         );
-        db.refresh(&mut lib).await.unwrap();
-        let remote = "SELECT caption FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'";
-        assert_eq!(scalar(&db, remote), V::Text("First".into()));
         let family = owner.sync.space("Family").await.unwrap();
         invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
-        lib.provision(family.id(), 32).await.unwrap();
         guest.flush().await;
         consume(&mut view, &reader).await;
-        assert!(view.drafts(0, 1).unwrap().first() == Some(&sent));
+        assert!(view.status().unwrap().preparing >= 2);
+        let calls = Rc::new(Cell::new(0u32));
+        let count = calls.clone();
+        let rule = guest
+            .net
+            .on_http(Matcher::any("/v1/references/follow"), move |_, _| {
+                count.set(count.get() + 1);
+                Action::Keep
+            });
+        let waiting = view.flush(&mut reader, 1).await.unwrap();
+        assert_eq!(
+            (waiting.accepted, waiting.conflicts, waiting.pending),
+            (1, 0, 2)
+        );
+        assert_eq!(calls.replace(0), 1);
+        let waiting = view.flush(&mut reader, 1).await.unwrap();
+        assert_eq!(
+            (waiting.accepted, waiting.conflicts, waiting.pending),
+            (0, 0, 2)
+        );
+        assert_eq!(calls.get(), 1);
+        guest.net.remove(rule);
+        lib.provision(family.id(), 32).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(view.flush(&mut reader, 1).await.unwrap().accepted, 1);
+        }
+        db.refresh(&mut lib).await.unwrap();
         assert_eq!(
             scalar(
-                &view,
-                &format!("SELECT caption FROM album_assets WHERE {FAMILY} AND {MORNING}")
+                &db,
+                "SELECT count(*) FROM album_assets WHERE caption='Edit'"
             ),
-            V::Text("Second".into())
+            V::Integer(2)
         );
-        let result = view.flush(&mut reader, 2).await.unwrap();
         assert_eq!(
-            (result.accepted, result.pending, result.conflicts),
-            (2, 0, 0)
+            scalar(
+                &db,
+                "SELECT count(*) FROM album_assets WHERE caption='Other'"
+            ),
+            V::Integer(1)
         );
-        db.refresh(&mut lib).await.unwrap();
-        assert_eq!(scalar(&db, remote), V::Text("Second".into()));
     });
 }
 

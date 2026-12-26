@@ -110,6 +110,9 @@ impl Binding {
     // A refresh can run between local edits or while sending several of
     // them. Reapply only drafts for the exact link and base in this view.
     // Never resurrect a removed link or apply a caption to its replacement.
+    // If the current head is our own unacknowledged edit, the feed has
+    // caught up before the receipt. Keep later local edits to that base
+    // visible too. Only the receipt can advance their durable precondition.
     pub(super) fn overlay(&self, token: Option<RefId>) -> Result<()> {
         if self.publisher {
             return Ok(());
@@ -119,7 +122,14 @@ impl Binding {
         let mut query = db.prepare_cached(
             "SELECT m.album,m.asset,q.action,q.position,q.caption
              FROM __fsync_ref_queue q JOIN __fsync_ref_links m
-                ON m.token=q.target AND (q.action=3 OR m.head IN (q.expected,q.renewed)) AND m.active=1
+                ON m.token=q.target AND m.active=1
+                AND (q.action=3 OR m.head IN (q.expected,q.renewed)
+                    OR (q.sent=0 AND EXISTS (
+                        SELECT 1 FROM __fsync_ref_queue prior
+                        WHERE prior.target=q.target AND prior.expected=q.expected
+                            AND prior.seq<q.seq AND prior.sent=1
+                            AND prior.kind=3 AND prior.action=2 AND prior.record=m.head
+                            AND prior.position IS m.position AND prior.caption IS m.caption)))
              WHERE (?1 IS NULL OR m.token=?1) AND q.kind=3 ORDER BY q.seq",
         )?;
         let mut edit=db.prepare_cached(&format!(

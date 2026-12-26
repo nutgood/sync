@@ -1000,11 +1000,17 @@ impl Binding {
                             refresh = false;
                         }
                     } else {
-                        let page = self.follow(lib, 1_048_576).await?;
-                        if !page.complete {
-                            return Err(Error::Policy(
-                                "Finish refreshing the shared view before sending an edit",
-                            ));
+                        // A page describes all waiting links. While skipping
+                        // drafts that need keys, reuse it until a dispatch
+                        // can change the reader's view.
+                        if refresh {
+                            let page = self.follow(lib, 1_048_576).await?;
+                            if !page.complete {
+                                return Err(Error::Policy(
+                                    "Finish refreshing the shared view before sending an edit",
+                                ));
+                            }
+                            refresh = false;
                         }
                         if d.kind == Operation::Annotate {
                             // A preparing link has not yet presented the
@@ -1077,6 +1083,9 @@ impl Binding {
                 )?;
                 if changed != 1 {
                     return Err(Error::Stale);
+                }
+                if !self.publisher {
+                    refresh = true;
                 }
                 // Replaying a committed add can repair every missing path
                 // for its object. Hold that repair behind the user's pending
