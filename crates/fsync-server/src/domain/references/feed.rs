@@ -26,26 +26,78 @@ fn expired() -> ApiError {
 struct Target {
     album: bool,
     id: RefId,
+    #[serde(default)]
+    detail: Option<Detail>,
+}
+
+// Publication positions are monotonic. One target can coalesce several
+// updates, so retain the last content change and the last two *different*
+// caption targets. A lagging reader falls back to all paths when necessary.
+#[derive(Serialize, Deserialize, Default)]
+struct Detail {
+    content: u64,
+    caption: u64,
+    other: u64,
+    link: Option<RefId>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct Delta {
     albums: Vec<RefId>,
     objects: Vec<RefId>,
+    #[serde(default)]
+    first_ready: BTreeSet<RefId>,
+    #[serde(default)]
+    captions: BTreeMap<RefId, RefId>,
 }
 
 fn slot(id: LibraryId, n: u64) -> K {
     key(PUBLICATION, id).u64(n)
 }
 
-fn touch(tx: &mut dyn WriteTx, id: LibraryId, lib: &mut Library, target: Target) -> DbResult<()> {
+fn touch(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    lib: &mut Library,
+    album: bool,
+    alias: RefId,
+    annotation: Option<RefId>,
+) -> DbResult<()> {
     let pointer = key(LAST_PUBLICATION, id)
-        .id(&[u8::from(target.album)])
-        .id(&target.id.0);
+        .id(&[u8::from(album)])
+        .id(&alias.0);
+    let mut details = Detail::default();
     if let Some(n) = cbor::<u64>(tx, pointer.clone())? {
-        tx.delete(T, slot(id, n).as_slice())?;
+        let old = slot(id, n);
+        if !album {
+            let previous: Target = load(tx, old.clone())?.ok_or_else(bad)?;
+            if previous.album || previous.id != alias {
+                return Err(bad());
+            }
+            details = previous.detail.unwrap_or(Detail {
+                content: n,
+                caption: n,
+                other: n,
+                link: None,
+            });
+        }
+        tx.delete(T, old.as_slice())?;
     }
     lib.published = lib.published.checked_add(1).ok_or(StoreError::TooLarge)?;
+    if let Some(link) = annotation {
+        if details.link != Some(link) {
+            details.other = details.caption;
+            details.link = Some(link);
+        }
+        details.caption = lib.published;
+    } else {
+        details.content = lib.published;
+    }
+    let target = Target {
+        album,
+        id: alias,
+        detail: (!album).then_some(details),
+    };
     put(tx, slot(id, lib.published), &target)?;
     put_cbor(tx, pointer, &lib.published)
 }
@@ -94,26 +146,13 @@ pub(super) fn record_change(
         };
         control(tx, id, lib, space)?;
     }
-    let target = match action {
-        Action::Update(r) => Target {
-            album: false,
-            id: r.object.id,
-        },
-        Action::Annotate(a) => Target {
-            album: false,
-            id: a.key.object.id,
-        },
-        Action::Refresh(r) => Target {
-            album: false,
-            id: r.object.id,
-        },
-        Action::Collect(c) if c.previous.is_some() => Target {
-            album: true,
-            id: c.endpoint.id,
-        },
-        _ => return Ok(()),
-    };
-    touch(tx, id, lib, target)
+    match action {
+        Action::Update(r) => touch(tx, id, lib, false, r.object.id, None),
+        Action::Annotate(a) => touch(tx, id, lib, false, a.key.object.id, Some(a.key.id)),
+        Action::Refresh(r) => touch(tx, id, lib, false, r.object.id, None),
+        Action::Collect(c) if c.previous.is_some() => touch(tx, id, lib, true, c.endpoint.id, None),
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn publish(
@@ -123,15 +162,7 @@ pub(super) fn publish(
     object: Option<RefId>,
 ) -> DbResult<()> {
     if let Some(object) = object {
-        touch(
-            tx,
-            id,
-            lib,
-            Target {
-                album: false,
-                id: object,
-            },
-        )?;
+        touch(tx, id, lib, false, object, None)?;
     } else {
         lib.published = lib.published.checked_add(1).ok_or(StoreError::TooLarge)?;
     }
@@ -325,7 +356,13 @@ impl Cursor {
                 },
             },
             _ => match &self.delta {
-                Some(d) => alias(PATHS, self.library, d.objects[self.index]),
+                Some(d) => {
+                    let object = d.objects[self.index];
+                    match d.captions.get(&object) {
+                        Some(&link) => path_key(self.library, object, Recipient::Link, link),
+                        None => alias(PATHS, self.library, object),
+                    }
+                }
                 None => key(PATHS, self.library),
             },
         }
@@ -401,6 +438,7 @@ struct Scan<'a> {
     lib: &'a Library,
     epochs: BTreeMap<SpaceId, Option<Epoch>>,
     head: Option<(RefId, Hash32)>,
+    usable: bool,
     expires: Ms,
 }
 impl Scan<'_> {
@@ -502,6 +540,7 @@ impl Scan<'_> {
                 } else {
                     self.req.material(tx, &obj, &row, &path, &audience)?
                 };
+                self.usable = self.lib.readable || material.is_some();
                 Frame::Path(Bytes(
                     FeedPath {
                         object,
@@ -528,19 +567,29 @@ impl Scan<'_> {
     ) -> ApiResult<()> {
         let mut bytes = page.to_cbor().len() + 50;
         let mut left = tx.maintenance_page(SCAN_LIMIT).clamp(1, SCAN_LIMIT);
-        while c.stage < COMPLETE && left > 0 {
+        'targets: while c.stage < COMPLETE && left > 0 {
+            let first_ready = c.stage == 2
+                && c.delta
+                    .as_ref()
+                    .is_some_and(|d| d.first_ready.contains(&d.objects[c.index]));
             let prefix = c.prefix();
             let mut buf = Vec::new();
             let mut range = KeyRange::prefix(prefix.as_slice(), &mut buf);
             if !c.last.is_empty() {
                 range = range.with_start(std::ops::Bound::Excluded(&c.last));
             }
-            let requested = left;
+            let requested = if first_ready { left.min(8) } else { left };
             let rows = tx.scan(T, range, requested, Dir::Asc)?;
             let ended = rows.len() < requested;
             for (k, v) in rows {
                 left -= 1;
                 if let Some(frame) = self.frame(tx, c, &k, &v).or_else(hidden)? {
+                    if first_ready && !self.usable && c.object == self.head {
+                        // We already signaled this revision is preparing.
+                        // Keep looking for an independent usable path.
+                        c.last = k;
+                        continue;
+                    }
                     let size = frame.to_cbor().len();
                     if bytes + size > budget {
                         if page.frames.is_empty() {
@@ -553,6 +602,10 @@ impl Scan<'_> {
                         c.object = self.head;
                     }
                     page.frames.push(frame);
+                    if first_ready && self.usable {
+                        c.next_stage();
+                        continue 'targets;
+                    }
                 }
                 c.last = k;
             }
@@ -575,6 +628,7 @@ fn changes(tx: &mut dyn WriteTx, lib: &Library, c: &Cursor) -> DbResult<(Delta, 
     let rows = tx.scan(T, range, CHANGE_LIMIT + 1, Dir::Asc)?;
     let mut objects = BTreeSet::new();
     let mut albums = BTreeSet::new();
+    let mut delta = Delta::default();
     let mut through = c.published;
     let more = rows.len() > CHANGE_LIMIT;
     for (k, v) in rows.into_iter().take(CHANGE_LIMIT) {
@@ -588,12 +642,23 @@ fn changes(tx: &mut dyn WriteTx, lib: &Library, c: &Cursor) -> DbResult<(Delta, 
             albums.insert(target.id);
         } else {
             objects.insert(target.id);
+            if let Some(detail) = target.detail {
+                if detail.caption <= c.published {
+                    // A content-only change needs one independently
+                    // reauthorized, usable path, never all album proofs.
+                    delta.first_ready.insert(target.id);
+                } else if detail.content <= c.published
+                    && detail.other <= c.published
+                    && let Some(link) = detail.link
+                {
+                    // A caption alone is visible only through this link.
+                    delta.captions.insert(target.id, link);
+                }
+            }
         }
     }
-    let delta = Delta {
-        objects: objects.into_iter().collect(),
-        albums: albums.into_iter().collect(),
-    };
+    delta.objects = objects.into_iter().collect();
+    delta.albums = albums.into_iter().collect();
     Ok((delta, if more { through } else { lib.published }))
 }
 
@@ -742,6 +807,7 @@ pub fn follow(
         lib: &lib,
         epochs: BTreeMap::new(),
         head: None,
+        usable: false,
         expires: c.expires,
     };
     scan.fill(tx, &mut c, &mut page, budget)?;

@@ -442,7 +442,9 @@ fn one_feed_overlapping_albums_and_distinct_signed_heads() {
         assert!(a.follow(&mut aa, big).await.unwrap().idle);
 
         lib.update(&photo, b"First snow").await.unwrap();
-        assert_eq!(follow(&a, &mut aa, big).await, (1, 2, 1));
+        // One usable approval carries the new revision. Other live paths
+        // and their album-specific attributes survive the delta.
+        assert_eq!(follow(&a, &mut aa, big).await, (1, 1, 1));
         assert!(!aa.progress().verified);
         check(
             aa.catalog().unwrap(),
@@ -1516,7 +1518,8 @@ fn snapshot_catches_up_during_continuous_unrelated_edits() {
         lib.update(&photo, b"Moved").await.unwrap();
         lib.checkpoint().await.unwrap();
         let (items, paths, _) = follow(&b, &mut busy, budget).await;
-        assert_eq!((items, paths), (1, 8));
+        assert_eq!((items, paths), (1, 1));
+        assert_eq!(busy.catalog().unwrap().links.len(),8);
         assert!(busy.progress().verified);
         assert_eq!(
             busy.catalog().unwrap().objects[&photo.id]

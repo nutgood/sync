@@ -414,12 +414,21 @@ impl Subscription {
             {
                 return Err(invalid());
             }
+            // A caption-only delta may arrive through a path whose keys
+            // are still preparing. Keep an independently verified path for
+            // this exact revision. A new revision never inherits old bytes.
+            let content = self
+                .catalog
+                .objects
+                .get_mut(&id)
+                .filter(|prior| prior.revision == revision && prior.signed == signed)
+                .and_then(|prior| prior.content.take());
             self.catalog.objects.insert(
                 id,
                 SharedItem {
                     object: object.clone(),
                     revision,
-                    content: None,
+                    content,
                     signed,
                 },
             );
