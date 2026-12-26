@@ -705,14 +705,36 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
             .link(rel, &album, &unaffected, b"Before", vec![])
             .await
             .unwrap();
+        // One interrupted rotation covers two independent audiences. The
+        // expiring link sorts first, followed by a healthy direct grant.
+        let expired_album = lib.collection(s.id(), b"Expiring").await.unwrap();
+        let partial = lib.create(b"Before interruption").await.unwrap();
+        lib.link(rel, &expired_album, &partial, b"Shared", vec![])
+            .await
+            .unwrap();
+        let surviving = lib.grant(&partial, safe.id()).await.unwrap();
+        let interrupted = lib.prepare_update(&partial, b"After interruption").unwrap();
+        let accepted = lib.authorize(&interrupted).await.unwrap();
         let offline = lib.prepare_update(&unaffected, b"Independent").unwrap();
         assert!(offline.statement().expires_ms > deadline);
         let pending = lib.prepare_update(&photo, b"Two").unwrap();
         assert_eq!(pending.statement().expires_ms, deadline / 1000 * 1000);
         let m = machine.reference_library(lib.scope()).unwrap();
         let mut reader = m.subscribe(None, [s.id()]).await.unwrap();
-        assert_eq!(follow(&m, &mut reader, 65536).await, (1, 1, 1));
+        assert_eq!(follow(&m, &mut reader, 65536).await, (2, 2, 1));
         env.advance(Duration::from_secs(121));
+        assert_eq!(
+            lib.submit(interrupted).await.unwrap_err().code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        assert_eq!(
+            title(
+                lib.read(&partial, accepted.record, Some(&surviving))
+                    .await
+                    .unwrap()
+            ),
+            b"After interruption"
+        );
         assert_eq!(
             lib.submit(pending).await.unwrap_err().code(),
             Some(&ErrorCode::PolicyChanged)
@@ -725,7 +747,7 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
             .unwrap();
         lib.rename_collection(&album, b"New name").await.unwrap();
         assert!(lib.prepare_update(&photo, b"Still expired").is_err());
-        assert_eq!(lib.pending().await.unwrap().len(), 1);
+        assert_eq!(lib.pending().await.unwrap().len(), 2);
         assert_eq!(follow(&m, &mut reader, 65536).await, (0, 0, 1));
         assert!(reader.catalog().unwrap().objects.is_empty());
     });

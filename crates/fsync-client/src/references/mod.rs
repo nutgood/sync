@@ -280,7 +280,7 @@ impl Sync {
         let Some(row) = self.inner.db.secret(&self.enrollment_key(source)?).await? else {
             return Ok(None);
         };
-        let pending = Pending(from_slice(&row.data.0).map_err(|_| invalid())?);
+        let pending = Pending(from_slice(&row.data.0).map_err(|_| invalid())?, false);
         let s = pending.statement();
         let Action::Enroll(e) = &s.action else {
             return Err(invalid());

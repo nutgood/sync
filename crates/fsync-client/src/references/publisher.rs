@@ -5,8 +5,18 @@ use fsync_crypto::wrap::{KemWrapAd, sym_wrap};
 use keys::Kind;
 
 /// A durable outbox item. Only the signed statement is sent for authorization.
-pub struct Pending(pub(super) Staged);
+pub struct Pending(pub(super) Staged, pub(super) bool);
+const MAINTENANCE: &str = "reference-maintenance";
 impl Pending {
+    /// True for reproducible work such as renewing delivery after a join.
+    /// These operations contain no unpublished user edits.
+    pub fn is_maintenance(&self) -> bool {
+        self.1
+    }
+    pub(super) fn maintenance(mut self) -> Self {
+        self.1 = true;
+        self
+    }
     /// The retry identifier.
     pub fn id(&self) -> RefId {
         self.0.operation.statement.operation
@@ -97,11 +107,14 @@ impl Library {
         if operation.to_cbor().len() > MAX_SIGNED_BYTES {
             return Err(Error::TxTooLarge);
         }
-        Ok(Pending(Staged {
-            operation,
-            wrap,
-            openings,
-        }))
+        Ok(Pending(
+            Staged {
+                operation,
+                wrap,
+                openings,
+            },
+            false,
+        ))
     }
 
     pub(super) fn outbox_key(&self, id: RefId) -> Result<Vec<u8>, Error> {
@@ -118,7 +131,10 @@ impl Library {
         rows.into_iter()
             .map(|(key, b)| {
                 let row: store::SecretRecord = from_slice(&b).map_err(|_| invalid())?;
-                let p = Pending(from_slice(&row.data.0).map_err(|_| invalid())?);
+                let p = Pending(
+                    from_slice(&row.data.0).map_err(|_| invalid())?,
+                    row.kind == MAINTENANCE,
+                );
                 if self.outbox_key(p.id())? != key || p.statement().library != self.scope.library {
                     return Err(invalid());
                 }
@@ -132,7 +148,10 @@ impl Library {
         let Some(entry) = self.inner.db.secret(&self.outbox_key(operation)?).await? else {
             return Ok(None);
         };
-        let pending = Pending(from_slice(&entry.data.0).map_err(|_| invalid())?);
+        let pending = Pending(
+            from_slice(&entry.data.0).map_err(|_| invalid())?,
+            entry.kind == MAINTENANCE,
+        );
         if pending.id() != operation
             || pending.statement().library != self.scope.library
             || pending.statement().author.device != self.inner.ready_identity()?.device_id()
@@ -185,7 +204,11 @@ impl Library {
         store::put_secret(
             &mut batch,
             &self.outbox_key(p.id())?,
-            "reference-outbox",
+            if p.is_maintenance() {
+                MAINTENANCE
+            } else {
+                "reference-outbox"
+            },
             p.0.to_cbor(),
         );
         self.inner.db.commit(batch).await?;
@@ -232,6 +255,7 @@ impl Library {
                             }
                         }
                         Action::Certify(_) | Action::Checkpoint(_) => self.discard(p.id()).await?,
+                        _ if p.is_maintenance() => self.discard(p.id()).await?,
                         _ => {}
                     }
                 }
@@ -396,16 +420,29 @@ impl Library {
                 _ => return Err(e),
             };
             if self.graph.revision(object).is_ok() {
+                let mut blocked = false;
                 for (path, epoch) in self.graph.grants(object)? {
                     if self.inspect(&epoch, std::slice::from_ref(&path)).await?[0] {
                         continue;
                     }
                     // A blocked refresh remains a durable operation. Retry only
                     // on the next invocation if policy changes again mid-repair.
-                    let pending = self.prepare_refresh(&path).await?;
+                    let view = self.view(epoch.space)?;
+                    if audience_deadline(&view.state, epoch.length)
+                        .is_some_and(|end| end <= self.inner.host.now_ms())
+                    {
+                        // The previous delivery is committed. A machine expiry
+                        // in one collection must not withhold other approvals.
+                        blocked = true;
+                        continue;
+                    }
+                    let pending = self.prepare_refresh(&path).await?.maintenance();
                     let accepted = self.authorize(&pending).await?;
                     self.release(&pending, &accepted).await?;
                     self.discard(pending.id()).await?;
+                }
+                if blocked {
+                    return Err(changed());
                 }
             }
         }
@@ -501,7 +538,9 @@ impl Library {
                 .get(&space)
                 .is_some_and(|(_, c)| c.audience == audience)
         {
-            let p = self.prepare(Action::Certify(self.issue(audience.clone())?), None, vec![])?;
+            let p = self
+                .prepare(Action::Certify(self.issue(audience.clone())?), None, vec![])?
+                .maintenance();
             self.authorize(&p).await?;
             self.discard(p.id()).await?;
         }
@@ -729,7 +768,7 @@ impl Library {
         self.submit(p).await
     }
 
-    async fn prepare_refresh(&mut self, path: &Path) -> Result<Pending, Error> {
+    pub(super) async fn prepare_refresh(&mut self, path: &Path) -> Result<Pending, Error> {
         let (o, e) = self.graph.path(path)?;
         let object = o.clone();
         let audience = if self

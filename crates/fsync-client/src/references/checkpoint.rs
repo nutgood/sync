@@ -59,7 +59,7 @@ impl Library {
         self.refresh().await?;
         let (checkpoint, proofs) = self.graph.coverage()?;
         let pending = self.prepare(Action::Checkpoint(checkpoint), None, vec![])?;
-        let receipt = self.submit(pending).await?;
+        let receipt = self.submit(pending.maintenance()).await?;
         // 2 paths of at most 32 hashes plus an epoch and CBOR overhead.
         for batch in proofs.chunks(24) {
             let msg = Attest {

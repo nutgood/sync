@@ -208,7 +208,8 @@ impl Library {
                             &album.metadata,
                         )?
                         .ok_or(Error::KeyUnavailable)?;
-                    self.rename_collection(&ep, &name).await?;
+                    let op = self.prepare_collection_label(&ep, &name)?.maintenance();
+                    self.submit(op).await?;
                     result.collections += 1;
                 }
                 Work::Caption(k) => {
@@ -220,8 +221,10 @@ impl Library {
                             &l.attributes.body,
                         )?
                         .ok_or(Error::KeyUnavailable)?;
-                    self.annotate(&k, &body, l.attributes.public.clone())
-                        .await?;
+                    let op = self
+                        .prepare_annotation(&k, &body, l.attributes.public.clone())?
+                        .maintenance();
+                    self.submit(op).await?;
                     result.annotations += 1;
                 }
                 Work::Access(path) => {
@@ -235,7 +238,8 @@ impl Library {
                     {
                         continue;
                     }
-                    self.refresh_access(&path).await?;
+                    let op = self.prepare_refresh(&path).await?.maintenance();
+                    self.submit(op).await?;
                     result.deliveries += 1;
                 }
             }
