@@ -65,7 +65,7 @@ impl Binding {
             },
         )?;
         if !reset {
-            if start > base || (start < base) != prior.is_some() {
+            if start > base || (start < base && prior.is_none()) {
                 self.invalidate()?;
                 return Err(Error::InvalidChange);
             }
@@ -91,7 +91,11 @@ impl Binding {
                     return Err(error.into());
                 }
             }
-            if sub.progress().cut != cut || sub.retained().map(|p| p.cut) != prior {
+            // Earlier journals kept the prefix but hid SQL while staging
+            // ordinary deltas. Leave them hidden until the next commit.
+            if sub.progress().cut != cut
+                || (prior.is_some() && sub.retained().map(|p| p.cut) != prior)
+            {
                 self.invalidate()?;
                 return Err(Error::InvalidChange);
             }
@@ -168,7 +172,7 @@ impl Binding {
                 part.sequence + 1,
                 part.progress.cut,
                 ready,
-                ready && part.progress.verified,
+                ready && part.retained.unwrap_or(part.progress).verified,
                 start,
                 base,
                 part.retained.map(|p| p.cut)

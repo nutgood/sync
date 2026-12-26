@@ -20,14 +20,19 @@ fn blank() -> Connection {
 }
 
 async fn consume(binding: &mut Binding, reader: &Library) -> usize {
+    let prior = binding.status().unwrap();
     for i in 1..=32 {
         let page = binding.follow(reader, 32768).await.unwrap();
         if page.complete {
             assert!(binding.status().unwrap().ready);
             return i;
         }
-        assert!(!binding.status().unwrap().ready);
-        assert!(binding.query("SELECT count(*) FROM assets", []).is_err());
+        if binding.status().unwrap().ready {
+            assert!(prior.ready);
+            assert_eq!(binding.status().unwrap().cut, prior.cut);
+        } else {
+            assert!(binding.query("SELECT count(*) FROM assets", []).is_err());
+        }
     }
     panic!("reader did not catch up")
 }
@@ -1813,6 +1818,19 @@ fn a_data_delta_writes_only_changed_rows_across_pages_and_restart() {
             consume(&mut view, &reader).await;
             assert_eq!(take(), [table], "{sql}");
         }
+        let mut sdk = reader.subscribe(None, []).await.unwrap();
+        assert!(reader.follow(&mut sdk, 1_048_576).await.unwrap().complete);
+        let revisions = |s: &Subscription| {
+            s.catalog()
+                .unwrap()
+                .objects
+                .values()
+                .map(|item| item.revision)
+                .collect::<Vec<_>>()
+        };
+        let old = revisions(&sdk);
+        let updated = "SELECT count(*) FROM assets WHERE length(revision)=16000";
+        assert_eq!(scalar(&view, updated), V::Integer(0));
         change(&mut db, "UPDATE assets SET revision=zeroblob(16000)");
         assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
         let prior = view.status().unwrap().cut;
@@ -1821,10 +1839,28 @@ fn a_data_delta_writes_only_changed_rows_across_pages_and_restart() {
         assert_eq!(view.status().unwrap().cut, prior);
         let page = view.follow(&reader, 49152).await.unwrap();
         assert!(!page.complete);
+        assert!(!reader.follow(&mut sdk, 49152).await.unwrap().complete);
+        assert_eq!(revisions(&sdk), old);
+        assert_eq!(sdk.retained().unwrap().cut, prior);
+        assert_eq!(scalar(&view, updated), V::Integer(0));
+        assert_eq!(view.status().unwrap().cut, prior);
         assert!(take().is_empty());
         drop(view);
+        drop(sdk);
+        guest.net.set_offline(true);
         let mut view = Binding::resume(open(), &reader).unwrap();
         assert!(!view.replay(&reader).await.unwrap().complete);
+        let mut sdk = reader.subscribe(None, []).await.unwrap();
+        assert!(reader.follow(&mut sdk, 49152).await.is_err());
+        assert!(view.follow(&reader, 49152).await.is_err());
+        assert_eq!(revisions(&sdk), old);
+        assert_eq!(sdk.retained().unwrap().cut, prior);
+        assert_eq!(scalar(&view, updated), V::Integer(0));
+        assert_eq!(view.status().unwrap().cut, prior);
+        guest.net.set_offline(false);
+        assert!(reader.follow(&mut sdk, 1_048_576).await.unwrap().complete);
+        assert!(sdk.retained().is_none());
+        assert!(revisions(&sdk).iter().all(|hash| !old.contains(hash)));
         assert!(view.follow(&reader, 1_048_576).await.unwrap().complete);
         assert_eq!(take(), ["assets", "assets"]);
         assert_eq!(

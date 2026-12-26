@@ -344,7 +344,7 @@ async fn follow(lib: &Library, sub: &mut Subscription, budget: u32) -> (usize, u
         if result.complete {
             return (items, paths, page);
         }
-        assert!(sub.catalog().is_none());
+        assert_eq!(sub.catalog().is_some(), sub.retained().is_some());
     }
     panic!("feed didn't finish");
 }
@@ -1547,7 +1547,9 @@ fn snapshot_catches_up_during_continuous_unrelated_edits() {
         }
         lib.update(&photo, b"Latest").await.unwrap();
         let part = b.follow(&mut busy, budget).await.unwrap();
-        assert!(!part.complete && busy.catalog().is_none() && part.items == 0);
+        assert!(!part.complete && part.items == 0);
+        assert!(busy.retained().is_some());
+        assert_eq!(busy.catalog().unwrap().links.len(), 8);
         lib.update(&photo, b"Moved").await.unwrap();
         lib.checkpoint().await.unwrap();
         let (items, paths, _) = follow(&b, &mut busy, budget).await;

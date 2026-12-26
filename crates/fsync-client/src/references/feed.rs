@@ -5,6 +5,7 @@ use super::*;
 use fsync_proto::references::Scope as Proof;
 
 /// One collection the current reader can see.
+#[derive(Clone)]
 pub struct SharedCollection {
     /// Collection incarnation.
     pub endpoint: Endpoint,
@@ -16,6 +17,7 @@ pub struct SharedCollection {
 }
 
 /// An approved association. The caption never becomes part of the object.
+#[derive(Clone)]
 pub struct SharedLink {
     /// Exact link identity, policy and both endpoint incarnations.
     pub key: LinkKey,
@@ -30,17 +32,19 @@ pub struct SharedLink {
 }
 
 /// Distinct live object. An independent usable path wins over a preparing path.
+#[derive(Clone)]
 pub struct SharedItem {
     /// Stable object and lifetime.
     pub object: Endpoint,
     /// Digest of the signed current revision.
     pub revision: Hash32,
     /// Absent until an authorized publisher releases the appropriate wrap.
-    pub content: Option<Box<SharedObject>>,
+    pub content: Option<Arc<SharedObject>>,
     signed: Signed,
 }
 
 /// Independent read grant. No collection or caption is implied.
+#[derive(Clone)]
 pub struct DirectRead {
     /// Canonical object.
     pub object: Endpoint,
@@ -51,16 +55,18 @@ pub struct DirectRead {
 
 /// The last complete projection. Every row is signed. A complete window does
 /// not itself prove that a service returned all the rows for your audiences.
-#[derive(Default)]
+// Copy-on-write maps let an interrupted delta retain its prior complete
+// projection without copying every row in large libraries.
+#[derive(Clone, Default)]
 pub struct Catalog {
     /// Includes empty collections.
-    pub collections: BTreeMap<RefId, SharedCollection>,
+    pub collections: imbl::OrdMap<RefId, SharedCollection>,
     /// Indexed by unique association, not by object.
-    pub links: BTreeMap<RefId, SharedLink>,
+    pub links: imbl::OrdMap<RefId, SharedLink>,
     /// Independent grants, indexed by grant ID.
-    pub direct: BTreeMap<RefId, DirectRead>,
+    pub direct: imbl::OrdMap<RefId, DirectRead>,
     /// Current object heads, once each.
-    pub objects: BTreeMap<RefId, SharedItem>,
+    pub objects: imbl::OrdMap<RefId, SharedItem>,
     /// Precisely the audiences verified at the same signed checkpoint.
     pub verified: BTreeSet<SpaceId>,
 }
@@ -109,15 +115,15 @@ pub struct Applied<'a> {
     /// New projection, only on the final page.
     pub catalog: Option<&'a Catalog>,
     pub(super) changes: Option<&'a Changes>,
-    /// An authorized previous cut while a replacement journal is staged.
-    /// Keep its pages separately until the final page commits.
+    /// An authorized previous cut while a replacement or same-policy
+    /// delta is staged. Keep its pages until the final page commits.
     pub retained: Option<Progress>,
     /// Receipt for this page.
     pub progress: Progress,
 }
 
 /// One local consumer and its immutable subscription filter. Use
-/// [Library::subscribe] for the SDK store or [Self::new] with [Self::poll_with]
+/// [Library::subscribe] for the SDK store or [Self::new] with [Self::poll_guarded]
 /// when application tables and the cursor must commit in the same transaction.
 pub struct Subscription {
     scope: Scope,
@@ -182,8 +188,8 @@ impl Subscription {
         }
     }
 
-    /// During routine compaction the previous complete projection remains
-    /// readable. Access invalidation and incomplete initial views stay hidden.
+    /// Keep the last complete cut during a same-policy delta or compaction.
+    /// Access invalidation and incomplete initial views stay hidden.
     pub fn catalog(&self) -> Option<&Catalog> {
         if self.needs_snapshot() {
             return None;
@@ -195,7 +201,7 @@ impl Subscription {
         }
     }
 
-    /// The previous cut still readable while staging a replacement.
+    /// The previous cut still readable while staging a new one.
     pub fn retained(&self) -> Option<Progress> {
         if self.needs_snapshot() {
             return None;
@@ -306,7 +312,11 @@ impl Subscription {
                 {
                     if self.policy != page.policy {
                         self.changes = None;
+                        self.retained = None;
                     } else if self.progress.complete {
+                        if !page.done {
+                            self.retained = Some((self.progress, self.catalog.clone()));
+                        }
                         self.changes = Some(Changes::default());
                     }
                     self.previous = self.audience.keys().copied().collect();
@@ -525,7 +535,7 @@ impl Subscription {
         if shared.content.is_none()
             && let ReadState::Available(item) = content
         {
-            shared.content = Some(item);
+            shared.content = Some(item.into());
             if let Some(changes) = &mut self.changes {
                 changes.objects.insert(id);
             }
@@ -1096,7 +1106,10 @@ impl Library {
                 || j.cut != sub.progress.cut
                 || j.published != sub.published
                 || j.head.as_ref() != Some(&sub.policy)
-                || (j.start < j.base) != sub.retained.is_some())
+                // Deltas use the same journal prefix. A staged snapshot
+                // alone requires two disjoint page ranges.
+                || (j.start < j.base && sub.retained.is_none())
+                || (j.start == j.base && sub.retained.is_some() && sub.kind != FeedKind::Delta))
         {
             return Err(invalid());
         }
