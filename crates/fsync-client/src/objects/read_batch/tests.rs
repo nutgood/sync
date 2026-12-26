@@ -160,7 +160,7 @@ fn cancellation_while_fetching_releases_only_the_cancelled_caller() {
 }
 
 #[test]
-fn only_individual_rejections_fall_back_to_single_reads() {
+fn a_transport_or_member_failure_isolated_without_retrying_policy_errors() {
     let (server, sync, space) = setup("fallback@example.org");
     let api = &sync.inner.api;
     let get = |i| {
@@ -168,19 +168,59 @@ fn only_individual_rejections_fall_back_to_single_reads() {
             .small_reads
             .get(api, space.id(), None, request(i), 24)
     };
-    for code in [
-        ErrorCode::NotFound,
-        ErrorCode::BatchTooLarge,
-        ErrorCode::InvalidRequest,
+    for (code, retry) in [
+        (ErrorCode::NotFound, true),
+        (ErrorCode::BatchTooLarge, true),
+        (ErrorCode::Unavailable, true),
+        (ErrorCode::Internal, true),
+        (ErrorCode::RateLimited, false),
+        (ErrorCode::InvalidRequest, false),
     ] {
         let groups = record(&server, Some(code.clone()));
         for result in block_on(join_all([get(1), get(2)])) {
-            if code == ErrorCode::InvalidRequest {
-                assert_eq!(result.unwrap_err().code(), Some(&code));
-            } else {
+            if retry {
                 assert_eq!(result.unwrap(), None);
+            } else {
+                assert_eq!(result.unwrap_err().code(), Some(&code));
             }
         }
         assert_eq!(*groups.borrow(), [vec![1, 2]]);
     }
+    // The first member appears complete. No part of a truncated group
+    // should escape the window before the full response has validated.
+    server.set_intercept(|req| {
+        req.url
+            .ends_with("/chunks/read-batch")
+            .then(|| HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: frame(1, 8),
+            })
+    });
+    for result in block_on(join_all([get(1), get(2)])) {
+        assert!(result.unwrap().is_none());
+    }
+}
+
+#[test]
+fn fallback_slots_are_shared_bounded_and_cancellable() {
+    let (_, sync, _) = setup("singles@example.org");
+    let reads = &sync.inner.small_reads;
+    let api = &sync.inner.api;
+    block_on(async {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(reads.single(api).await.unwrap());
+        }
+        let waiting = reads.single(api);
+        futures::pin_mut!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let result = api
+            .host
+            .with_cancellable_reads(std::future::ready(()), reads.single(api))
+            .await;
+        assert!(matches!(result, Err(Error::Host(HostError::Cancelled))));
+        drop(held.pop());
+        let _next = waiting.await.unwrap();
+    });
 }

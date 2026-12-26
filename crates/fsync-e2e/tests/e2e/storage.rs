@@ -2296,3 +2296,124 @@ fn native_restore_requires_complete_reviews_for_each_space() {
         assert_eq!(a.read_all().await.unwrap(), b"New external revision");
     });
 }
+
+#[test]
+fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
+    use fsync_e2e::{Action, Matcher, calls};
+    use fsync_proto::api::{ReadBatch, ReadRequest};
+    use futures::future::join_all;
+    use std::cell::Cell;
+    run_local(async {
+        let env = TestEnv::start(TestOptions::default()).await;
+        let writer = env
+            .account(
+                &env.person("selection@example.org"),
+                "Writer",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let viewer = env
+            .second_device(
+                &writer,
+                "Reader",
+                DeviceOpts::http_only(),
+                KeyChoice::Primary,
+            )
+            .await;
+        let home = writer.sync.space("Photos").await.unwrap();
+        let rows: Vec<_> = (0..14)
+            .map(|i| {
+                let name = format!("/photo-{i}");
+                let size = if i == 3 || i == 4 { 350_000 } else { 64_000 };
+                let bytes = data(&name, size);
+                (name, bytes)
+            })
+            .collect();
+        home.put_many(
+            rows.iter()
+                .map(|(name, bytes)| {
+                    (
+                        name.clone(),
+                        PutSource::Bytes(bytes.clone()),
+                        Default::default(),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+        writer.flush().await;
+        let space = viewer.sync.space("Photos").await.unwrap();
+        assert_eq!(space.id(), home.id());
+        eventually(&[&viewer], "all photos", || async {
+            space.node(&rows[13].0).await.ok()?
+        })
+        .await;
+        let mut files = Vec::new();
+        for (name, _) in &rows {
+            files.push(space.node(name).await.unwrap().unwrap());
+        }
+        let group = Matcher::any("/v1/spaces/{space_id}/chunks/read-batch");
+        let mut first = viewer.net.hold(Matcher::call(calls::CHUNKS_READ));
+        let (first_read, ()) = futures::join!(files[0].read_all(), async {
+            first.arrived().await;
+            // None of these reads, including their root manifests, may
+            // wait behind other selections or enter a collection window.
+            let no_group = viewer
+                .net
+                .on_http(group.clone(), |_, _| panic!("unexpected grouping"));
+            let mut first_preview = files[1].read(None).interactive();
+            let mut next_preview = files[2].read(None).interactive();
+            let mut first_range = files[5].read(Some((20, 2000)));
+            let mut next_range = files[6].read(Some((90, 120)));
+            let (a, b, c, d, e, f) = futures::join!(
+                first_preview.read_to_end(),
+                next_preview.read_to_end(),
+                files[3].read_all(),
+                files[4].read_all(),
+                first_range.read_to_end(),
+                next_range.read_to_end(),
+            );
+            assert!(a.unwrap() == rows[1].1 && b.unwrap() == rows[2].1);
+            assert!(c.unwrap() == rows[3].1 && d.unwrap() == rows[4].1);
+            assert!(e.unwrap() == rows[5].1[20..2000] && f.unwrap() == rows[6].1[90..120]);
+            viewer.net.remove(no_group);
+            // Drop the first grouped response and consistently fail only
+            // its first manifest on the original route.
+            let bad = Rc::new(Cell::new(None));
+            let capture = bad.clone();
+            viewer.net.on_http(group, move |req, _| {
+                if capture.get().is_some() {
+                    return Action::Done;
+                }
+                let batch: ReadBatch = serde_json::from_slice(&req.body).unwrap();
+                capture.set(Some(batch.reads[0].manifest_id));
+                Action::Drop
+            });
+            let missing = bad.clone();
+            viewer
+                .net
+                .on_http(Matcher::call(calls::CHUNKS_READ), move |req, _| {
+                    let read: ReadRequest = serde_json::from_slice(&req.body).unwrap();
+                    if Some(read.manifest_id) == missing.get() {
+                        Action::Drop
+                    } else {
+                        Action::Keep
+                    }
+                });
+            let replies = join_all(files[7..].iter().map(|n| n.read_all())).await;
+            assert!(bad.get().is_some());
+            let mut errors = 0;
+            for (result, (_, expected)) in replies.into_iter().zip(&rows[7..]) {
+                match result {
+                    Ok(data) => assert!(data == *expected),
+                    Err(fsync_client::Error::Offline) => errors += 1,
+                    Err(e) => panic!("unexpected read error: {e}"),
+                }
+            }
+            assert_eq!(errors, 1);
+            first.release();
+        });
+        assert!(first_read.unwrap() == rows[0].1);
+    });
+}

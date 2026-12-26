@@ -11,8 +11,8 @@ use fsync_proto::{
 };
 use futures::{
     FutureExt,
-    future::{Either, LocalBoxFuture, Shared, select},
-    lock::Mutex,
+    future::{Either, LocalBoxFuture, Shared, select, select_all},
+    lock::{Mutex, MutexGuard},
 };
 use std::{
     cell::RefCell,
@@ -22,6 +22,9 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Reads {
     pub(super) first: Mutex<()>,
+    // Bound individual retries across every window in this client. A
+    // storage outage must not multiply one failed read into a burst.
+    fallback: [Mutex<()>; 4],
     // Dropping the last caller also drops the timer or the HTTP request.
     collecting: RefCell<Weak<Window>>,
 }
@@ -76,8 +79,35 @@ impl Reads {
             self.collecting.replace(Rc::downgrade(&w));
             w
         };
-        window.wait(api).await?;
-        Ok(ticket.result.take())
+        match window.wait(api).await {
+            Ok(()) => Ok(ticket.result.take()),
+            // A missing member, a broken body or a failed pool must not
+            // take other files with it. Discard all grouped frames on
+            // framing errors. Each retry gets a fresh authorization check.
+            Err(e)
+                if e.outcome_unknown()
+                    || matches!(e, Error::Protocol(_))
+                    || matches!(
+                        e.code(),
+                        Some(ErrorCode::NotFound | ErrorCode::BatchTooLarge)
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) async fn single(&self, api: &Api) -> Result<MutexGuard<'_, ()>, Error> {
+        let available = select_all(self.fallback.iter().map(Mutex::lock));
+        if let Some(cancel) = api.host.read_cancel() {
+            match select(cancel, available).await {
+                Either::Left(_) => Err(HostError::Cancelled.into()),
+                Either::Right(((permit, _, _), _)) => Ok(permit),
+            }
+        } else {
+            Ok(available.await.0)
+        }
     }
 }
 
@@ -127,20 +157,7 @@ async fn send(
     let batch = ReadBatch {
         reads: tickets.iter().map(|t| t.request).collect(),
     };
-    let body = match api.chunks_read_batch(&space, &batch, base).await {
-        Ok(bytes) => bytes,
-        // A withdrawn version or an oversized aggregate should not
-        // fail its neighbours. Recheck each through its original route.
-        Err(e)
-            if matches!(
-                e.code(),
-                Some(ErrorCode::NotFound | ErrorCode::BatchTooLarge)
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
+    let body = api.chunks_read_batch(&space, &batch, base).await?;
     distribute(&tickets, &body)
 }
 

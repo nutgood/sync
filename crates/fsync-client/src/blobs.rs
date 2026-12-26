@@ -524,7 +524,9 @@ impl Blobs {
         let inner = &self.0.inner;
         let m = r.material(fk);
         let version = m.version_id;
-        let opened = objects::read::open_object(inner, &r.space, cell.base(), &m).await?;
+        let opened =
+            objects::read::open_with(inner, &r.space, cell.base(), &m, None, range.is_some())
+                .await?;
         if opened.manifest.size != r.size || opened.manifest.media_type.as_deref() != Some(&r.media)
         {
             return Err(Error::FaultyWriter(
@@ -550,6 +552,7 @@ impl Blobs {
                 space: r.space,
                 target: Target::Version(ROOT, version),
                 range,
+                interactive: range.is_some(),
                 reader: Some(reader),
                 ready,
                 done,

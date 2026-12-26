@@ -64,16 +64,17 @@ async fn fetch(
     // Start an isolated request immediately. Only overlap with another
     // small read can open a collection window. Large streams and ranges
     // keep their original request pacing.
-    let _first = if small
+    let _slot = if small
         && let [chunk] = chunks.as_slice()
         && chunk.first_segment.is_none()
         && chunk.last_segment.is_none()
         && let Some(limit) = inner.api.instance()?.limits.read_batch.filter(|&n| n > 1)
     {
         let reads = &inner.small_reads;
-        let first = reads.first.try_lock();
-        if first.is_none()
-            && let Some(bytes) = reads
+        if let Some(first) = reads.first.try_lock() {
+            Some(first)
+        } else {
+            if let Some(bytes) = reads
                 .get(
                     &inner.api,
                     *s,
@@ -85,10 +86,11 @@ async fn fetch(
                     limit,
                 )
                 .await?
-        {
-            return Ok([(chunk.chunk_id, bytes)].into());
+            {
+                return Ok([(chunk.chunk_id, bytes)].into());
+            }
+            Some(reads.single(&inner.api).await?)
         }
-        first
     } else {
         None
     };
@@ -127,6 +129,7 @@ async fn containers(
     base: Option<String>,
     manifest: &ManifestId,
     ids: &[ChunkId],
+    batchable: bool,
 ) -> Result<(HashMap<ChunkId, Vec<u8>>, Vec<ChunkId>), Error> {
     let mut out = HashMap::new();
     let mut missing = Vec::new();
@@ -152,7 +155,7 @@ async fn containers(
                     last_segment: None,
                 })
                 .collect(),
-            ids.len() == 1,
+            batchable,
         )
         .await?;
         out.extend(got);
@@ -162,6 +165,7 @@ async fn containers(
 
 /// An opened object: its root manifest and every data chunk ref in order.
 pub(crate) struct Opened {
+    batchable: bool,
     plaintext: Option<Plaintext>,
     segments: SegmentIndex,
     pub manifest_id: ManifestId,
@@ -188,18 +192,30 @@ pub(crate) async fn open_object(
     base: Option<String>,
     m: &Material,
 ) -> Result<Opened, Error> {
-    open_with(inner, s, base, m, None).await
+    open_with(inner, s, base, m, None, false).await
 }
 
-async fn open_with(
+pub(crate) async fn open_with(
     inner: &Inner,
     s: &SpaceId,
     base: Option<String>,
     m: &Material,
     pin: Option<&crate::pins::Sink<'_>>,
+    interactive: bool,
 ) -> Result<Opened, Error> {
     let root_id = ChunkId(m.manifest_id.0);
-    let (mut got, fetched) = containers(inner, s, base.clone(), &m.manifest_id, &[root_id]).await?;
+    // A root is itself a single container even for a very large file.
+    // Decide from the object's signed size and the caller's intent first.
+    let batchable = !interactive && m.size <= SMALL_FILE;
+    let (mut got, fetched) = containers(
+        inner,
+        s,
+        base.clone(),
+        &m.manifest_id,
+        &[root_id],
+        batchable,
+    )
+    .await?;
     let container = got
         .remove(&root_id)
         .ok_or_else(|| Error::Protocol("root manifest missing".into()))?;
@@ -242,7 +258,7 @@ async fn open_with(
             let mut all = Vec::new();
             for (batch, group) in ids.chunks(256).enumerate() {
                 let (got, fetched) =
-                    containers(inner, s, base.clone(), &m.manifest_id, group).await?;
+                    containers(inner, s, base.clone(), &m.manifest_id, group, false).await?;
                 for (id, sr) in group.iter().zip(&srefs[batch * 256..]) {
                     let c = got
                         .get(id)
@@ -286,6 +302,7 @@ async fn open_with(
         inner.edges_checked.borrow_mut().insert(key);
     }
     Ok(Opened {
+        batchable,
         plaintext,
         segments,
         manifest_id: m.manifest_id,
@@ -303,7 +320,7 @@ pub(crate) async fn pin_object(
     material: &Material,
     sink: &crate::pins::Sink<'_>,
 ) -> Result<(), Error> {
-    let opened = open_with(inner, &space, base.clone(), material, Some(sink)).await?;
+    let opened = open_with(inner, &space, base.clone(), material, Some(sink), false).await?;
     let mut reader = Reader::new(space, base, opened, (0, material.size));
     while !reader.done() {
         reader.next_group_with(inner, Some(sink)).await?;
@@ -415,7 +432,23 @@ pub(crate) struct Reader {
     verifier: Option<Rc<dyn crate::ChunkVerifier>>,
 }
 
+const SMALL_FILE: u64 = 256 * 1024;
+
 impl crate::ReadStream {
+    /// Request an interactive read such as a preview. Start each fetch
+    /// independently of bulk downloads. Set this before the first read.
+    /// Byte-range requests already use the interactive path.
+    #[must_use]
+    pub fn interactive(mut self) -> Self {
+        self.state.interactive = true;
+        if let Some(reader) = self.state.reader.as_mut()
+            && let Some(source) = Rc::get_mut(&mut reader.source)
+        {
+            source.opened.batchable = false;
+        }
+        self
+    }
+
     /// Initialize this read with a trusted local verifier. The verifier
     /// receives only full chunks. Keep small cacheable reads local so they
     /// do not need to pay the cost of starting a pool of helpers.
@@ -745,7 +778,8 @@ impl Source {
                 self.base.clone(),
                 &self.opened.manifest_id,
                 req,
-                matches!(self.opened.refs.as_slice(), [one] if one.len <= 256*1024),
+                self.opened.batchable &&
+                    matches!(self.opened.refs.as_slice(), [one] if u64::from(one.len) <= SMALL_FILE),
             )
             .await
             .inspect_err(|_| inner.recent_read.reset())?;
@@ -921,6 +955,7 @@ pub(crate) struct StreamState {
     pub space: SpaceId,
     pub target: Target,
     pub range: Option<(u64, u64)>,
+    pub interactive: bool,
     pub reader: Option<Reader>,
     pub ready: VecDeque<Vec<u8>>,
     pub done: bool,
@@ -966,7 +1001,7 @@ impl StreamState {
         };
         let m = crate::versions::material(inner, &self.space, &prov.state, node, v).await?;
         let size = m.size;
-        let opened = open_object(inner, &self.space, cell.base(), &m).await?;
+        let opened = open_with(inner, &self.space, cell.base(), &m, None, self.interactive).await?;
         let (a, b) = match self.range {
             None => (0, size),
             Some((a, b)) => (a.min(size), b.min(size)),
@@ -1112,6 +1147,7 @@ mod tests {
         }
         let size = (refs.len() as u64) << 20;
         let opened = Opened {
+            batchable: false,
             plaintext: None,
             segments: SegmentIndex::default(),
             manifest_id: ManifestId([1; 32]),

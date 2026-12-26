@@ -2100,6 +2100,7 @@ impl ReadStream {
                 space: space.id,
                 target,
                 range,
+                interactive: range.is_some(),
                 reader: None,
                 ready: Default::default(),
                 done: false,
