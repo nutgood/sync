@@ -219,18 +219,21 @@ pub fn audience_deadline(view: &crate::keyring::state::KeyringState, length: u32
 }
 
 impl Action {
+    /// A single audience affected by the operation. Object updates need a
+    /// union over active grants. Checkpoints attest the entire library.
+    pub fn audience(&self) -> Option<&Epoch> {
+        match self {
+            Self::Collect(c) => Some(&c.audience),
+            Self::Link(l) => Some(&l.audience),
+            Self::Annotate(a) => Some(&a.audience),
+            Self::Grant(g) => Some(&g.audience),
+            Self::Refresh(r) => Some(&r.audience),
+            Self::Certify(c) => Some(&c.audience),
+            _ => None,
+        }
+    }
     /// Expiration must not block an owner from withdrawing access or cleaning up.
     pub fn releases_content(&self) -> bool {
-        matches!(
-            self,
-            Self::Collect(_)
-                | Self::Link(_)
-                | Self::Refresh(_)
-                | Self::Annotate(_)
-                | Self::Update(_)
-                | Self::Grant(_)
-                | Self::Certify(_)
-                | Self::Checkpoint(_)
-        )
+        self.audience().is_some() || matches!(self, Self::Update(_) | Self::Checkpoint(_))
     }
 }

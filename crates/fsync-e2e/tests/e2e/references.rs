@@ -694,6 +694,19 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
         let mut lib = create(&owner).await;
         let photo = lib.create(b"One").await.unwrap();
         lib.grant(&photo, s.id()).await.unwrap();
+        let safe = owner.sync.space("Another audience").await.unwrap();
+        let rel = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(safe.id(), b"Family").await.unwrap();
+        let unaffected = lib.create(b"Elsewhere").await.unwrap();
+        let key = lib
+            .link(rel, &album, &unaffected, b"Before", vec![])
+            .await
+            .unwrap();
+        let offline = lib.prepare_update(&unaffected, b"Independent").unwrap();
+        assert!(offline.statement().expires_ms > deadline);
         let pending = lib.prepare_update(&photo, b"Two").unwrap();
         assert_eq!(pending.statement().expires_ms, deadline / 1000 * 1000);
         let m = machine.reference_library(lib.scope()).unwrap();
@@ -705,6 +718,13 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
             Some(&ErrorCode::PolicyChanged)
         );
         assert!(lib.prepare_update(&photo, b"Too late").is_err());
+        lib.submit(offline).await.unwrap();
+        lib.update(&unaffected, b"Still available").await.unwrap();
+        lib.annotate(&key, b"Updated caption", vec![])
+            .await
+            .unwrap();
+        lib.rename_collection(&album, b"New name").await.unwrap();
+        assert!(lib.prepare_update(&photo, b"Still expired").is_err());
         assert_eq!(lib.pending().await.unwrap().len(), 1);
         assert_eq!(follow(&m, &mut reader, 65536).await, (0, 0, 1));
         assert!(reader.catalog().unwrap().objects.is_empty());

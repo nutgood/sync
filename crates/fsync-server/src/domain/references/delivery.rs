@@ -102,7 +102,6 @@ pub fn deliver(
     let id = d.library;
     let mut lib = req.library(tx)?;
     req.owner(tx, &lib)?;
-    check_deadline(tx, id, req.now)?;
     if lib.readable {
         return Err(ApiError::invalid("no envelopes for a readable source"));
     }
@@ -113,6 +112,11 @@ pub fn deliver(
     }
     let event = receipt.cut;
     let s = signed(tx, id, event)?.statement;
+    // The signed expiry was bounded to the affected audiences at commit.
+    // A later membership change invalidates the receipt's policy above.
+    if s.expires_ms <= req.now.max(0) as u64 {
+        return Err(changed());
+    }
     if s.digest() != d.record || s.operation != d.operation {
         return Err(conflict());
     }

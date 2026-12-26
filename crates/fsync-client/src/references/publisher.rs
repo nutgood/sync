@@ -58,17 +58,13 @@ impl Library {
         };
         let mut expires_ms = self.inner.host.now_ms().saturating_add(7 * 86_400_000);
         if action.releases_content() {
-            expires_ms = expires_ms.min(self.graph.deadline());
-            let audience = match &action {
-                Action::Collect(c) => Some(&c.audience),
-                Action::Link(l) => Some(&l.audience),
-                Action::Annotate(a) => Some(&a.audience),
-                Action::Grant(g) => Some(&g.audience),
-                Action::Refresh(r) => Some(&r.audience),
-                Action::Certify(c) => Some(&c.audience),
-                _ => None,
-            };
-            if let Some(e) = audience {
+            if let Action::Update(r) = &action {
+                if self.graph.deadline() < expires_ms {
+                    expires_ms = expires_ms.min(self.graph.object_deadline(&r.object)?);
+                }
+            } else if matches!(action, Action::Checkpoint(_)) {
+                expires_ms = expires_ms.min(self.graph.deadline());
+            } else if let Some(e) = action.audience() {
                 let view = self.view(e.space)?;
                 expires_ms =
                     expires_ms.min(audience_deadline(&view.state, e.length).unwrap_or(u64::MAX));
@@ -311,7 +307,7 @@ impl Library {
             return Ok(());
         }
         if self.graph.policy() != receipt.policy
-            || self.graph.deadline() <= self.inner.host.now_ms()
+            || p.statement().expires_ms <= self.inner.host.now_ms()
         {
             return Err(changed());
         }

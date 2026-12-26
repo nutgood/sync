@@ -10,6 +10,7 @@ pub(super) struct Graph {
     pub initialized: bool,
     deadlines: BTreeSet<(u64, SpaceId)>,
     by_deadline: BTreeMap<SpaceId, u64>,
+    object_deadlines: std::cell::RefCell<BTreeMap<RefId, (u64, u64)>>,
     pub refreshed: BTreeSet<RefId>,
     // Only complete, acknowledged publications by this handle can reuse a
     // generation. A control record alone cannot prove keys were delivered.
@@ -39,6 +40,25 @@ pub(super) struct Graph {
 impl Graph {
     pub fn deadline(&self) -> u64 {
         self.deadlines.first().map_or(u64::MAX, |row| row.0)
+    }
+    pub fn object_deadline(&self, object: &Endpoint) -> Result<u64, Error> {
+        self.revision(object)?;
+        let seq = self.policy().sequence;
+        if let Some((at, bound)) = self.object_deadlines.borrow().get(&object.id)
+            && *at == seq
+        {
+            return Ok(*bound);
+        }
+        let earliest = self
+            .grants(object)?
+            .iter()
+            .filter_map(|(_, e)| self.by_deadline.get(&e.space).copied())
+            .min()
+            .unwrap_or(u64::MAX);
+        self.object_deadlines
+            .borrow_mut()
+            .insert(object.id, (seq, earliest));
+        Ok(earliest)
     }
     fn set_deadline(&mut self, space: SpaceId, deadline: Option<u64>) {
         if let Some(old) = self.by_deadline.remove(&space) {
@@ -220,6 +240,7 @@ impl Graph {
                 }
                 let revision = self.objects.remove(&t.object.id).ok_or_else(invalid)?;
                 self.by_object.remove(&t.object.id);
+                self.object_deadlines.get_mut().remove(&t.object.id);
                 self.complete.remove(&t.object.id);
                 self.refreshed.remove(&t.object.id);
                 self.trash

@@ -133,6 +133,7 @@ impl Request<'_> {
             distributed_by: 0,
             generation_root: None,
             individual: false,
+            deadline: prior.and_then(|o| o.deadline),
         };
         if let Some(d) = &rev.distribution {
             if !self.state.cfg.shared_ref_grants {

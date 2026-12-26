@@ -292,7 +292,7 @@ pub fn commit(
     }
     let existing = req.apply(tx, &mut lib, &s.action, record)?;
     if s.action.releases_content() {
-        check_deadline(tx, id, req.now)?;
+        check_deadline(tx, &lib, s)?;
     }
     if existing.is_none() {
         lib.append(

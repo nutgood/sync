@@ -63,6 +63,8 @@ pub(super) struct Object {
     pub generation_root: Option<Hash32>,
     #[serde(default)]
     pub individual: bool,
+    #[serde(default)]
+    pub deadline: Option<(u64, u64)>,
 }
 
 impl Object {
@@ -155,19 +157,89 @@ pub(super) fn set_deadline(
     Ok(())
 }
 
-pub(super) fn check_deadline(tx: &mut dyn WriteTx, id: LibraryId, now: Ms) -> ApiResult<()> {
-    let mut end = Vec::new();
-    let prefix = key(DEADLINE, id);
-    if let Some((_, v)) = tx
-        .scan(
+fn expires(tx: &mut dyn WriteTx, id: LibraryId, space: SpaceId) -> DbResult<u64> {
+    Ok(cbor::<u64>(tx, key(DEADLINE_BY_SPACE, id).id(&space.0))?.unwrap_or(u64::MAX))
+}
+
+fn object_deadline(tx: &mut dyn WriteTx, id: LibraryId, object: &Endpoint) -> ApiResult<u64> {
+    use std::ops::Bound;
+    let mut until = u64::MAX;
+    let prefix = alias(PATHS, id, object.id);
+    let mut buf = Vec::new();
+    let range = KeyRange::prefix(prefix.as_slice(), &mut buf);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = tx.scan(
             T,
-            KeyRange::prefix(prefix.as_slice(), &mut end),
-            1,
+            after
+                .as_ref()
+                .map_or(range, |k| range.with_start(Bound::Excluded(k))),
+            128,
             Dir::Asc,
-        )?
-        .pop()
-        && decode::<u64>(&v)? <= now.max(0) as u64
-    {
+        )?;
+        let end = page.len() < 128;
+        for (k, v) in page {
+            let path = decode::<Path>(&v)?;
+            match mutate::active_path(tx, id, &path) {
+                Ok((_, _, ep, space)) if ep == *object => {
+                    until = until.min(expires(tx, id, space)?)
+                }
+                Ok(_) => {}
+                // Old rows may still await physical cleanup after a signed
+                // tombstone. Only active, current-incarnation grants count.
+                Err(e) if matches!(e.code(), ErrorCode::Gone | ErrorCode::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            after = Some(k);
+        }
+        if end {
+            return Ok(until);
+        }
+    }
+}
+
+// Require the signed expiry to cover the entire second phase, including
+// delayed delivery. Stable edits reuse the verified bound for this control
+// head. Any path, membership or lifetime change advances lib.sequence.
+pub(super) fn check_deadline(tx: &mut dyn WriteTx, lib: &Library, s: &Statement) -> ApiResult<()> {
+    let id = s.library;
+    let deadline = if let Some(audience) = s.action.audience() {
+        expires(tx, id, audience.space)?
+    } else {
+        let mut end = Vec::new();
+        let prefix = key(DEADLINE, id);
+        let Some((_, v)) = tx
+            .scan(
+                T,
+                KeyRange::prefix(prefix.as_slice(), &mut end),
+                1,
+                Dir::Asc,
+            )?
+            .pop()
+        else {
+            return Ok(());
+        };
+        let first = decode::<u64>(&v)?;
+        if first >= s.expires_ms {
+            return Ok(());
+        }
+        if let Action::Update(r) = &s.action {
+            let mut obj = mutate::live_object(tx, id, &r.object)?;
+            if let Some((seq, bound)) = obj.deadline
+                && seq == lib.sequence
+            {
+                bound
+            } else {
+                let bound = object_deadline(tx, id, &r.object)?;
+                obj.deadline = Some((lib.sequence, bound));
+                put(tx, alias(OBJECT, id, r.object.id), &obj)?;
+                bound
+            }
+        } else {
+            first
+        }
+    };
+    if s.expires_ms > deadline {
         return Err(changed());
     }
     Ok(())
