@@ -1983,3 +1983,102 @@ fn a_duplicate_in_a_group_rolls_back_the_prefix_before_independent_retries() {
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
     })
 }
+
+async fn cancel_replacement<F: std::future::Future>(guest: &TestDevice, expired: bool, follow: F) {
+    let request = Matcher::any("/v1/references/follow");
+    let first = expired.then(|| guest.net.hold(request.clone()));
+    let mut gate = guest.net.hold(if expired {
+        request
+    } else {
+        Matcher::any("/v1/accounts/{account_id}/chain")
+    });
+    tokio::select! {
+        _ = follow => panic!("replacement completed before cancellation"),
+        () = async {
+            if let Some(mut first) = first {
+                first.arrived().await;
+                first.release();
+            }
+            gate.arrived().await;
+        } => {}
+    }
+}
+
+async fn dropped_follow_during_invalidation(expired: bool) {
+    let env = TestEnv::start(options()).await;
+    let owner = device(&env, "owner").await;
+    let guest = device(&env, "reader").await;
+    env.advance(Duration::from_secs(31 * 86400));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("view.sqlite");
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    let (lib, _db, reader, mut view, policy) =
+        albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+    let big = 1_048_576;
+    let mut sdk = reader.subscribe(None, []).await.unwrap();
+    assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
+    let floor = sdk.progress().cut;
+    assert_eq!(sdk.catalog().unwrap().objects.len(), 2);
+    assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(2));
+
+    // A newly enrolled device signs a deletion and updates the surviving
+    // photo, forcing a chain fetch while verifying the replacement page.
+    let second = env
+        .second_device(
+            &owner,
+            "Other",
+            DeviceOpts::default(),
+            fsync_client::KeyChoice::Primary,
+        )
+        .await;
+    let mut other = second.sync.reference_library(lib.scope()).unwrap();
+    other.refresh().await.unwrap();
+    let mut replica = Binding::replica(blank(), &other, policy, Tables::default()).unwrap();
+    change(
+        &mut replica,
+        "UPDATE assets SET title='After' WHERE title='Snow'",
+    );
+    change(&mut replica, "DELETE FROM assets WHERE title='Morning'");
+    assert_eq!(replica.flush(&mut other, 4).await.unwrap().accepted, 2);
+    if expired {
+        env.advance(Duration::from_secs(86_401));
+    }
+    cancel_replacement(&guest, expired, reader.follow(&mut sdk, big)).await;
+    cancel_replacement(&guest, expired, view.follow(&reader, big)).await;
+    assert!(sdk.catalog().is_none());
+    assert!(!view.status().unwrap().ready);
+    guest.net.set_offline(true);
+    assert!(reader.follow(&mut sdk, big).await.is_err());
+    assert!(view.follow(&reader, big).await.is_err());
+    assert!(sdk.catalog().is_none());
+    assert!(!view.status().unwrap().ready);
+    assert!(view.query("SELECT * FROM assets", []).is_err());
+    drop(sdk);
+    drop(view);
+    let mut sdk = reader.subscribe(None, []).await.unwrap();
+    let mut view = Binding::resume(Connection::open(file).unwrap(), &reader).unwrap();
+    assert!(sdk.needs_snapshot() && sdk.catalog().is_none());
+    assert_eq!(sdk.progress().cut, floor);
+    assert!(!view.replay(&reader).await.unwrap().complete);
+    assert!(!view.status().unwrap().ready);
+    assert!(view.query("SELECT * FROM assets", []).is_err());
+    guest.net.set_offline(false);
+    assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
+    assert_eq!(sdk.catalog().unwrap().objects.len(), 1);
+    consume(&mut view, &reader).await;
+    assert_eq!(
+        scalar(&view, "SELECT title FROM assets"),
+        V::Text("After".into())
+    );
+}
+
+#[test]
+fn cancellation_after_expiry_suspends_offline_access_before_refetch() {
+    run_local(dropped_follow_during_invalidation(true))
+}
+
+#[test]
+fn cancellation_during_replacement_suspends_offline_access_before_verification() {
+    run_local(dropped_follow_during_invalidation(false))
+}

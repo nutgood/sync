@@ -758,13 +758,29 @@ impl Subscription {
     /// Persist the next verified page with its projection, then acknowledge it.
     /// The callback is synchronous so it cannot suspend an open SQL transaction.
     /// If it fails reload the subscription from the last committed rows.
+    /// Applications with a durable offline view must use [Self::poll_guarded]
+    /// to persist invalidation even when page verification is cancelled.
     pub async fn poll_with<E: From<Error>>(
         &mut self,
         lib: &Library,
         budget: u32,
         commit: impl FnOnce(Applied<'_>) -> Result<(), E>,
     ) -> Result<Progress, E> {
-        let received = self.receive(lib, budget).await?;
+        self.poll_guarded(lib, budget, || Ok(()), commit).await
+    }
+
+    /// Like [Self::poll_with], but call `suspend` as soon as the old view
+    /// loses authority, before requesting or verifying its replacement.
+    /// Record this independently of the page transaction. On cancellation
+    /// or failure, keep the offline view hidden until a new snapshot commits.
+    pub async fn poll_guarded<E: From<Error>>(
+        &mut self,
+        lib: &Library,
+        budget: u32,
+        mut suspend: impl FnMut() -> Result<(), E>,
+        commit: impl FnOnce(Applied<'_>) -> Result<(), E>,
+    ) -> Result<Progress, E> {
+        let received = self.receive(lib, budget, async |_| suspend()).await?;
         let stats = received.stats;
         if !stats.idle {
             let sequence = if received.replace { 0 } else { self.pages };
@@ -834,9 +850,14 @@ impl Subscription {
         Ok(stats)
     }
 
-    async fn receive(&mut self, lib: &Library, budget: u32) -> Result<Received, Error> {
+    async fn receive<E: From<Error>>(
+        &mut self,
+        lib: &Library,
+        budget: u32,
+        mut suspend: impl AsyncFnMut(&mut Self) -> Result<(), E>,
+    ) -> Result<Received, E> {
         if lib.scope != self.scope {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         lib.supported(true)?;
         if self.applying {
@@ -875,6 +896,7 @@ impl Subscription {
                         continue;
                     }
                     self.invalidate();
+                    suspend(self).await?;
                     q.cursor = None;
                 }
                 result => break result,
@@ -891,15 +913,16 @@ impl Subscription {
             || (!reuse && page.frames.iter().any(|f| matches!(f, Frame::Repeated(_))))
         {
             self.invalidate();
-            return Err(invalid());
+            return Err(invalid().into());
         }
         let replace = page.kind == FeedKind::Snapshot && page.part == 0;
         if compact && (!replace || page.policy != self.policy) {
             self.invalidate();
-            return Err(invalid());
+            return Err(invalid().into());
         }
         if replace && !compact && self.cursor.is_some() {
-            self.suspend = true;
+            self.invalidate();
+            suspend(self).await?;
         }
         // Cancellation during verification must not expose partial data
         // through catalog() or reuse an uncommitted cursor.
@@ -1088,6 +1111,20 @@ impl Library {
         }
         // The previous future may have been cancelled after the store
         // committed but before the in-memory journal marker advanced.
+        if sub.needs_snapshot()
+            && sub.must_suspend()
+            && sub.journal.as_ref().is_none_or(|j| j.end != 0)
+        {
+            // Cancellation may also interrupt the store write itself.
+            // Invalidate the same marker, never a concurrent replacement.
+            sub.invalidate();
+            if let Err(error) = self.suspend_journal(sub).await {
+                if error.code() != Some(&ErrorCode::PolicyChanged) {
+                    return Err(error);
+                }
+                sub.suspend = false;
+            }
+        }
         if sub.applying || (sub.restart && !sub.must_suspend()) {
             *sub = self
                 .subscribe(sub.filter, sub.expected.iter().copied())
@@ -1095,7 +1132,10 @@ impl Library {
         }
         let prefix = self.feed_key(sub.filter, b'f')?;
         let marker = self.feed_key(sub.filter, b'F')?;
-        let received = match sub.receive(self, budget).await {
+        let received = match sub
+            .receive(self, budget, async |s| self.suspend_journal(s).await)
+            .await
+        {
             Err(e) if sub.needs_snapshot() => {
                 if sub.must_suspend() {
                     self.suspend_journal(sub).await?;
@@ -1154,6 +1194,9 @@ impl Library {
             != sub.journal
         {
             return Err(changed());
+        }
+        if sub.journal.as_ref().is_some_and(|j| j.end == 0) {
+            return Ok(());
         }
         let mut journal = sub.journal.clone().unwrap_or_else(|| Journal {
             cut: sub.progress.cut,

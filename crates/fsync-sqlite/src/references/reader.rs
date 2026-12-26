@@ -27,6 +27,12 @@ impl Binding {
         }
         self.validated = false;
         self.subscription = None;
+        self.suspend_store()
+    }
+
+    // Both callbacks passed to poll_guarded use this connection. No SQL
+    // transaction remains open across a network or verification await.
+    fn suspend_store(&self) -> Result<()> {
         let count = self.engine.conn.execute(
             "UPDATE __fsync_ref_state SET ready=0,verified=0,reset=1,ack=1 WHERE session=?1",
             [self.session.as_ref()],
@@ -219,12 +225,17 @@ impl Binding {
         let mut committing = false;
         let mut committed = false;
         let result = sub
-            .poll_with(lib, budget, |page| {
-                committing = true;
-                self.commit_page(lib, page)?;
-                committed = true;
-                Ok::<_, Error>(())
-            })
+            .poll_guarded(
+                lib,
+                budget,
+                || self.suspend_store(),
+                |page| {
+                    committing = true;
+                    self.commit_page(lib, page)?;
+                    committed = true;
+                    Ok::<_, Error>(())
+                },
+            )
             .await;
         if result.is_ok() {
             let n = self.engine.conn.execute(
