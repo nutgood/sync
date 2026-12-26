@@ -96,7 +96,7 @@ struct ActivityView: View {
             }
         }
         .navigationTitle("Activity")
-        .toolbarTitleDisplayMode(.inlineLarge)
+        .browserTitle()
         .refreshable { await drive.refresh() }
         .task { await drive.run("activity") }
         .toolbar {

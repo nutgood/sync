@@ -1,3 +1,6 @@
+#if DRIVE_TEST && targetEnvironment(simulator)
+import SwiftUI
+#endif
 import Foundation
 import Observation
 import UIKit
@@ -43,8 +46,7 @@ final class DriveStore {
     var trails: [Area: [BrowserRoute]] = [:]
     #if DRIVE_TEST && targetEnvironment(simulator)
     var simulateCompact = false
-    var simulateLargeText = false
-    var simulateExtraLargeText = false
+    var simulatedTextSize: DynamicTypeSize?
     #endif
     var searches: [Area: String] = [:]
     var error: String?

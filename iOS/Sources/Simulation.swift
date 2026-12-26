@@ -2,6 +2,7 @@
 import AVFoundation
 import Foundation
 import UIKit
+import SwiftUI
 
 /// Built only by the simulator test configuration. The harness writes one
 /// disposable fixture to this app's sandbox. No credentials in launch args.
@@ -153,12 +154,20 @@ import UIKit
             (try? item("Studio/Survey.txt").parent) == studio && app.status?.state == "synced"
         }
         try await shot("files")
-        app.simulateLargeText = true
-        try await shot("large-text")
-        app.simulateLargeText = false
-        app.simulateExtraLargeText = true
-        try await shot("larger-text")
-        app.simulateExtraLargeText = false
+        for (size, label) in [(DynamicTypeSize.accessibility1, "large-text"),
+                              (.accessibility2, "wide-text"),
+                              (.accessibility3, "larger-text")] {
+            app.simulatedTextSize = size
+            try await shot(label)
+        }
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            app.area = .settings
+            try await shot("large-settings")
+            app.area = .activity
+            try await shot("large-activity")
+            app.area = .files
+        }
+        app.simulatedTextSize = nil
         app.trails[.files] = [.folder(studio)]
         try await shot("readable")
         try await show(.preview(try item("Studio/Survey.txt")), in: studio, app: app, named: "preview")

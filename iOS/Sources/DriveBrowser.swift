@@ -1,6 +1,25 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct BrowserTitle: ViewModifier {
+    @Environment(\.horizontalSizeClass) private var width
+    @Environment(\.dynamicTypeSize) private var size
+    let root: Bool
+
+    func body(content: Content) -> some View {
+        // iPad tabs occupy the inline-large title slot. Use the separate
+        // navigation row below them so status and confidentiality stay visible.
+        let tabRow = width == .regular && size >= .accessibility2
+        content.toolbarTitleDisplayMode(root && !tabRow ? .inlineLarge : .inline)
+    }
+}
+
+extension View {
+    func browserTitle(root: Bool = true) -> some View {
+        modifier(BrowserTitle(root: root))
+    }
+}
+
 struct DriveBrowser: View {
     @Environment(DriveStore.self) private var drive
     @Environment(\.horizontalSizeClass) private var width
@@ -8,8 +27,7 @@ struct DriveBrowser: View {
 
     private var currentTextSize: DynamicTypeSize {
         #if DRIVE_TEST && targetEnvironment(simulator)
-        if drive.simulateExtraLargeText { return .accessibility3 }
-        if drive.simulateLargeText { return .accessibility1 }
+        if let size = drive.simulatedTextSize { return size }
         #endif
         return textSize
     }
@@ -216,7 +234,7 @@ struct FileList: View {
         .contentMargins(.top, 0, for: .scrollContent)
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
-        .toolbarTitleDisplayMode(root ? .inlineLarge : .inline)
+        .browserTitle(root: root)
         .searchable(text: Binding(get: { drive.searches[area] ?? "" }, set: { drive.searches[area] = $0 }),
                     placement: .navigationBarDrawer(displayMode: .always),
                     prompt: area == .files ? "Search Drive" : "Search \(area.rawValue)")
