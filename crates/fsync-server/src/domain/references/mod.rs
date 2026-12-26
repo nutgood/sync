@@ -9,7 +9,7 @@ mod mutate;
 pub use archive::archive;
 pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
-pub(crate) use cleanup::purge_source;
+pub(crate) use cleanup::{maintain, purge_source};
 pub use delivery::{current, deliver, fetch};
 pub use feed::{acknowledge, attest, expire_cursors, follow};
 

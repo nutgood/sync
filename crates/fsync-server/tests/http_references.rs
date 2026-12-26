@@ -380,3 +380,79 @@ async fn concurrent_delete_and_link_serialize() {
     }
     g.reject(Action::Link(g.link(9, 3, 1)), "gone").await;
 }
+
+#[tokio::test]
+async fn cleanup_splits_failed_jobs_and_drains_expired_cursors() {
+    use fsync_server::{
+        StoreError, run_read,
+        store::{Dir, KeyRange, Table},
+        workers::Worker,
+    };
+    let g = Graph::start(TestOptions::default()).await;
+    let db = g.h.srv.server().state().meta.clone();
+    let now = g.h.now_ms();
+    let cursor = |when: i64, n: u64| {
+        [
+            b"references/1/".as_slice(),
+            &when.to_be_bytes(),
+            &n.to_be_bytes(),
+        ]
+        .concat()
+    };
+    let job = |id: u8| [&[14][..], &[id; 16], &1u64.to_be_bytes(), &[30]].concat();
+    run_write(db.clone(), move |tx| {
+        for i in 0..1000 {
+            tx.put(Table::Transient, &cursor(now - 1, i), b"expired")?;
+        }
+        tx.put(Table::Transient, &cursor(now + 100_000, 0), b"future")?;
+        tx.put(Table::Reference, &job(2), b"malformed")?;
+        for id in [3, 4] {
+            let prefix = [&[30][..], &[id; 16], &1u64.to_be_bytes()].concat();
+            tx.put(Table::Reference, &job(id), &prefix)?;
+            for i in 0..300u64 {
+                tx.put(
+                    Table::Reference,
+                    &[&prefix[..], &i.to_be_bytes()].concat(),
+                    b"old delivery",
+                )?;
+            }
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+    assert!(g.h.srv.workers.run(Worker::SharedReferences).await.is_err());
+    run_read(db.clone(), move |tx| {
+        let mut end = Vec::new();
+        let cursors = tx.scan(
+            Table::Transient,
+            KeyRange::prefix(b"references/1/", &mut end),
+            1024,
+            Dir::Asc,
+        )?;
+        assert_eq!(
+            cursors,
+            vec![(cursor(now + 100_000, 0), b"future".to_vec())]
+        );
+        assert!(tx.get(Table::Reference, &job(2))?.is_some());
+        for id in [3, 4] {
+            assert!(tx.get(Table::Reference, &job(id))?.is_none());
+        }
+        assert!(
+            tx.scan(
+                Table::Reference,
+                KeyRange::prefix(&[30], &mut end),
+                1,
+                Dir::Asc
+            )?
+            .is_empty()
+        );
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+    run_write(db, move |tx| tx.delete(Table::Reference, &job(2)))
+        .await
+        .unwrap();
+    g.h.srv.workers.run(Worker::SharedReferences).await.unwrap();
+}

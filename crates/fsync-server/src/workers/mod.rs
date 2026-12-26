@@ -37,12 +37,13 @@ pub enum Worker {
     BlobDeletes,
     StorageMoves,
     NativeFiles,
+    SharedReferences,
     NamespaceRefresh,
     Housekeeping,
 }
 
 impl Worker {
-    pub const ALL: [Worker; 14] = [
+    pub const ALL: [Worker; 15] = [
         Worker::Reservations,
         Worker::Resets,
         Worker::Purge,
@@ -55,6 +56,7 @@ impl Worker {
         Worker::BlobDeletes,
         Worker::StorageMoves,
         Worker::NativeFiles,
+        Worker::SharedReferences,
         Worker::NamespaceRefresh,
         Worker::Housekeeping,
     ];
@@ -69,7 +71,7 @@ impl Worker {
             Worker::Reservations | Worker::Resets => Duration::from_secs(60),
             Worker::ManifestDrops => Duration::from_secs(10),
             Worker::BlobDeletes => Duration::from_secs(60),
-            Worker::NativeFiles => Duration::from_secs(5),
+            Worker::NativeFiles | Worker::SharedReferences => Duration::from_secs(5),
             Worker::StorageMoves => Duration::from_secs(15),
             Worker::Housekeeping => Duration::from_secs(300),
             _ => Duration::from_secs(3600),
@@ -90,6 +92,7 @@ impl Worker {
             Worker::BlobDeletes => "blob_deletes",
             Worker::StorageMoves => "storage_moves",
             Worker::NativeFiles => "native_files",
+            Worker::SharedReferences => "shared_references",
             Worker::NamespaceRefresh => "namespace_refresh",
             Worker::Housekeeping => "housekeeping",
         }
@@ -169,6 +172,7 @@ impl Workers {
             Worker::Resets => crate::domain::accounts::run_resets(&self.state).await?,
             Worker::NamespaceRefresh => crate::nsmanifest::run_refresh_worker(&self.state).await?,
             Worker::Housekeeping => housekeeping(&self.state).await?,
+            Worker::SharedReferences => crate::domain::references::maintain(&self.state).await?,
             other => storage::run(&self.state, other).await?,
         };
         Ok(WorkReport { done: vec![(w, n)] })
@@ -219,16 +223,6 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
             failure.get_or_insert(e);
         }
     };
-    if state.cfg.shared_refs {
-        record(
-            crate::store::run_write(db.clone(), move |tx| {
-                let removed = crate::domain::references::cleanup_page(tx, now, 128)?;
-                let expired = crate::domain::references::expire_cursors(tx, now, 128)?;
-                Ok((removed + expired) as u64)
-            })
-            .await,
-        );
-    }
     record(
         expire(db, tables::session::T, now, |tx, k, s| {
             let th = tables::session::decode_key(k)?.token_hash;

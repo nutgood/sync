@@ -80,7 +80,6 @@ pub(super) fn revoke(
 
 /// Drain at most one page. No network or file I/O takes place in the transaction.
 pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> {
-    let limit = tx.maintenance_page(requested.clamp(1, 128)).max(1);
     let mut buf = Vec::new();
     let Some((job, prefix)) = tx
         .scan(T, KeyRange::prefix(&[CLEANUP], &mut buf), 1, Dir::Asc)?
@@ -88,15 +87,37 @@ pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> 
     else {
         return Ok(0);
     };
+    drain(tx, &job, &prefix, now, requested)
+}
+
+fn drain(
+    tx: &mut dyn WriteTx,
+    job: &[u8],
+    prefix: &[u8],
+    now: Ms,
+    requested: usize,
+) -> DbResult<usize> {
+    let limit = tx.maintenance_page(requested.clamp(1, 128)).clamp(1, 128);
+    let mut buf = Vec::new();
     let kind = *prefix.first().ok_or_else(bad)?;
     let id = prefix
         .get(1..17)
         .and_then(LibraryId::from_bytes)
         .ok_or_else(bad)?;
-    if job.get(1..17) != Some(id.as_ref()) || job.get(25) != Some(&kind) {
+    let length = match kind {
+        BY_ALBUM | BY_OBJECT | DIRECT_OBJECT => 41,
+        BY_POLICY | MEDIA => 33,
+        DELIVERY | GENERATION_DELIVERY => 25,
+        _ => return Err(bad()),
+    };
+    if prefix.len() != length
+        || job.len() != 26
+        || job.get(1..17) != Some(id.as_ref())
+        || job.get(25) != Some(&kind)
+    {
         return Err(bad());
     }
-    let rows = tx.scan(T, KeyRange::prefix(&prefix, &mut buf), limit, Dir::Asc)?;
+    let rows = tx.scan(T, KeyRange::prefix(prefix, &mut buf), limit, Dir::Asc)?;
     for (k, value) in &rows {
         match kind {
             BY_ALBUM | BY_OBJECT | BY_POLICY => {
@@ -128,9 +149,6 @@ pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> 
                 revoke(tx, id, &g, row)?;
             }
             DELIVERY | GENERATION_DELIVERY => {
-                if prefix.len() != 25 {
-                    return Err(bad());
-                }
                 tx.delete(T, k)?;
             }
             MEDIA => {
@@ -146,7 +164,7 @@ pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> 
         }
     }
     if rows.len() < limit {
-        tx.delete(T, &job)?;
+        tx.delete(T, job)?;
     }
     Ok(rows.len())
 }
@@ -216,4 +234,101 @@ pub(crate) fn purge_source(
     tx.delete(T, origin(space).as_slice())?;
     tx.delete(T, key(LIBRARY, id).as_slice())?;
     Ok((2, None))
+}
+
+// Commit the scheduling position separately. A malformed job must roll back
+// all its writes without forcing the next transaction back to the same key.
+fn choose(
+    tx: &mut dyn WriteTx,
+    failed: &std::collections::BTreeSet<Vec<u8>>,
+) -> DbResult<Option<Vec<u8>>> {
+    use crate::store::{Table, prefix_successor};
+    use std::ops::Bound;
+    const TURN: &[u8] = b"shared-references/cleanup-turn";
+    let previous = tx.get(Table::Transient, TURN)?;
+    let mut resume = Vec::new();
+    if let Some(last) = &previous {
+        prefix_successor(last, &mut resume);
+    }
+    let mut upper = Vec::new();
+    let range = KeyRange::prefix(&[CLEANUP], &mut upper);
+    for part in 0..2 {
+        if part == 0 && resume.is_empty() {
+            continue;
+        }
+        let range = if part == 0 {
+            range.with_start(Bound::Included(resume.as_slice()))
+        } else {
+            range
+        };
+        let jobs = tx.scan(T, range, failed.len() + 1, Dir::Asc)?;
+        if let Some((job, _)) = jobs.into_iter().find(|(k, _)| !failed.contains(k)) {
+            // Start after this whole library next time, even when its first
+            // cascade has millions of rows. Wrap when no later work exists.
+            tx.put(Table::Transient, TURN, &job[..job.len().min(17)])?;
+            return Ok(Some(job));
+        }
+    }
+    if previous.is_some() {
+        tx.delete(Table::Transient, TURN)?;
+    }
+    Ok(None)
+}
+
+/// Give the cursor backlog and cascade queue independent wall-clock budgets.
+/// Each page commits separately. A failed job stays queued for the next pass.
+pub(crate) async fn maintain(state: &AppState) -> ApiResult<u64> {
+    use crate::store::run_write;
+    use std::time::{Duration, Instant};
+    if !state.cfg.shared_refs {
+        return Ok(0);
+    }
+    let now = state.now_ms();
+    let mut total = 0;
+    let mut error = None;
+    let cursor_start = Instant::now();
+    for _ in 0..256 {
+        let result = run_write(state.meta.clone(), move |tx| expire_cursors(tx, now, 256)).await;
+        match result {
+            Ok(0) => break,
+            Ok(n) => total += n as u64,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+        if cursor_start.elapsed() >= Duration::from_secs(1) {
+            break;
+        }
+    }
+    let cleanup_start = Instant::now();
+    let mut failed = std::collections::BTreeSet::new();
+    for _ in 0..512 {
+        let skip = failed.clone();
+        let Some(job) = run_write(state.meta.clone(), move |tx| choose(tx, &skip)).await? else {
+            break;
+        };
+        let k = job.clone();
+        let result = run_write(state.meta.clone(), move |tx| {
+            let Some(prefix) = tx.get(T, &k)? else {
+                return Ok(0);
+            };
+            drain(tx, &k, &prefix, now, 128)
+        })
+        .await;
+        match result {
+            Ok(n) => total += n as u64,
+            Err(e) => {
+                error.get_or_insert(e);
+                failed.insert(job);
+                if failed.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        if cleanup_start.elapsed() >= Duration::from_secs(1) {
+            break;
+        }
+    }
+    error.map_or(Ok(total), |e| Err(e.into()))
 }
