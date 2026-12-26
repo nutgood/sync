@@ -26,6 +26,56 @@ and open `dist/sync-spaces.html` at the repository root. Switch between
 time and throughput to see medians and the full range. The CSV includes
 the measurements used to calculate each bar.
 
+## What changed in paired runs
+
+Two comparisons each ran six pairs per case with the earlier build first in
+odd trials and second in even trials. The charts pair rows by network,
+layout, confidentiality, payload and trial. Times are medians across runs.
+Each percentage is the median of `(later / earlier − 1) × 100` over the
+matched pairs. The ratio of two medians can differ. These small samples
+show variation on one host under load. They do not establish a guaranteed
+throughput or a statistically significant difference.
+
+### Local pairs
+
+Compare [before](space-paired-before.csv) at `e711eea` with
+[after](space-paired.csv) at `37e7088`. This study includes grouped uploads
+and concurrent native publication. Of 24 pairs uploading a 24-file
+selection, 23 reached the other device sooner. The median change was
+−16.3%. For the 1 GB file it was +0.4%, within the observed variation.
+
+For native plaintext storage, the median time to a complete local directory
+fell from 3.73 s to 1.33 s for 24 files and from 15.79 s to 12.48 s for
+1 GB. All six pairs improved for each. The native encrypted results varied
+more, with four improvements in each case.
+
+Saving the 24-file ZIP took 4.8% to 9.0% longer across the four modes in
+this comparison. That led to the separate grouped download experiment.
+
+### ZIP saves
+
+Compare [individual reads](space-zip-before.csv) at `37e7088` with
+[grouped reads](space-zip.csv) at `057cbe9`. Both builds ran the same
+test harness. `singleReads` and `groupedReads` count HTTP requests from
+the worker during the timed save, including manifest fetches. One
+grouped request can fetch several containers. The earlier build issued
+48 reads per selection. The later build issued a median of four over
+120 selections. Every saved member was checked against the input bytes.
+
+| Link | Earlier median | Later median | Time change | Faster pairs | Later reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local | 433.5 ms | 425 ms | −1.4% | 15 of 24 | 8 |
+| Fiber | 540 ms | 317.5 ms | −42.0% | 24 of 24 | 4 |
+| Home | 905.5 ms | 495.5 ms | −45.8% | 24 of 24 | 4 |
+| Remote | 2,804.5 ms | 968 ms | −65.7% | 24 of 24 | 4 |
+| Mobile | 1,837.5 ms | 965 ms | −47.8% | 24 of 24 | 4 |
+
+The largest benefit was on the 150 ms round trip. On the unshaped link,
+local scheduling and ZIP assembly account for more of the time.
+Host load differed between experiments. Compare the two builds within
+each experiment. Later changes to tab transfers, interactive reads and
+retry handling are outside these recorded samples.
+
 ## Reproduce the browser runs
 
 Use Linux and a local filesystem. Build the [browser worker](../../../crates/fsync-web/build.sh)
@@ -56,6 +106,13 @@ goes first in odd trials and second in even trials. The runner validates
 both series before writing `before.csv` and `transfers.csv`. Compare the
 same trial, network, layout, confidentiality and byte count in both files.
 Use `--full` in place of `--all-sizes` to include the shaped links.
+For the ZIP study use the current harness with both archived releases,
+pointing `--compare` to the earlier release for that experiment.
+
+```sh
+python3 scripts/benchmark-space-storage.py /tmp/drive-zip --full --selection-only \
+  --trials 6 --compare /tmp/individual-reads
+```
 
 After an interruption, repeat the command with `--resume`, the same builds,
 link profiles and trial count. The runner checks each saved measurement and

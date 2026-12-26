@@ -25,6 +25,35 @@ def fixture(layout="native", mode="plaintext"):
 
 
 class StorageMeasurements(unittest.TestCase):
+    def test_published_trials_round_trip_through_exporter(self):
+        root = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks"
+        all_sizes = (1_536_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000)
+        for name, trials in [
+            ("transfers", 3), ("baseline", 1), ("paired", 6), ("paired-before", 6),
+            ("zip", 6), ("zip-before", 6),
+        ]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                original = root / f"space-{name}.csv"
+                data = Path(tmp) / "measured.jsonl"
+                report = Path(tmp) / "report.csv"
+                selection = name.startswith("zip")
+                with original.open() as f, data.open("x") as out:
+                    for row in csv.DictReader(f):
+                        record = {k: v if k in ("layout", "confidentiality", "network") else int(v)
+                                  for k, v in row.items() if v and k not in ("peerMBps", "saveMBps", "storageRatio")}
+                        record.update(backend="sqlite-files", deployment="split", profile="disk")
+                        size = record.pop("bytes")
+                        if record["count"] == 1:
+                            record.pop("count")
+                            record["mb"] = size // 1_000_000
+                        else:
+                            record["size"] = size // record["count"]
+                        print(json.dumps(record), file=out)
+                links = ("local",) if name.startswith("paired") else bench["LINKS"]
+                sizes = all_sizes[:1] if selection else all_sizes
+                bench["export"]([data], report, links, sizes, trials, selection)
+                self.assertEqual(report.read_bytes(), original.read_bytes())
+
     def test_use_decimal_units_and_include_both_copies(self):
         r = bench["sample"](fixture())
         self.assertEqual((r["bytes"], r["count"]), (10_000_000, 1))
