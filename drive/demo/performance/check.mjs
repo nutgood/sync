@@ -55,7 +55,7 @@ try {
   // Each edition starts on its own tab and includes all other views and data.
   const landing = await page.locator("html").getAttribute("data-report");
   if (landing !== "drive") {
-    const title = { clients: "Sync clients", hosting: "Native library transfers" }[landing];
+    const title = { spaces: "Space transfers", clients: "Sync clients", hosting: "Native library transfers" }[landing];
     assert.ok(title);
     await page.getByRole("heading", { name: title }).waitFor();
     await enter("drive");
@@ -178,6 +178,35 @@ try {
   await click("Release upgrade");
   assert.equal(await network.inputValue(), "remote");
   assert.equal(await page.locator(".rate").count(), 8);
+  await enter("spaces");
+  const spaceTrials = rawRuns(await samples("space-transfers"));
+  await samples("space-baseline", 'a[download="sync-space-baseline.csv"]');
+  for (const link of ["local", "fiber", "home", "remote", "mobile"]) {
+    await page.getByLabel("Space network").selectOption(link);
+    for (const name of [...sizes, "24 files"]) {
+      await click(name);
+      const group = spaceTrials.filter(r => r.network === link && (name === "24 files" ?
+        +r.count === 24 : +r.count === 1 && +r.bytes === (name === "1 GB" ? 1000 : parseInt(name)) * 1e6));
+      const sets = ["managed", "native"].flatMap(layout => ["e2ee", "plaintext"].map(
+        privacy => group.filter(r => r.layout === layout && r.confidentiality === privacy)));
+      for (const rate of [false, true]) {
+        await click(rate ? "Throughput" : "Time");
+        const expected = ["uploadMs", "downloadMs"].flatMap(key => sets.map(rows => {
+          if (!rate) return format(median(rows, key));
+          const value = median(rows.map(row => ({ speed: +row.bytes / (+row[key] * 1000) })), "speed");
+          return value.toLocaleString("en-US", {maximumSignificantDigits: 3}) + " MB/s";
+        }));
+        assert.deepEqual(await page.locator(".result strong").allInnerTexts(), expected);
+      }
+      const cells = sets.flatMap(rows => [
+        name === "24 files" ? "—" : format(median(rows, "feedbackMs")),
+        format(median(rows, "localMs")),
+        rows[0].layout === "native" ? format(median(rows, "publishedMs")) : "—",
+      ]);
+      assert.deepEqual(await page.locator(".details-panel dl > div:nth-child(-n+3) dd").allInnerTexts(), cells);
+    }
+  }
+
   await enter("clients");
   const clients = rawRuns(await samples("clients"));
   const links = {
@@ -545,7 +574,7 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "earlier", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
+    for (const tab of ["drive", "earlier", "spaces", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
       const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", reconnects: "Reconnects", recovery: "Recovery" }[tab];
       await enter(tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
       if (hosting) await click(hosting);
@@ -580,7 +609,7 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     engine.name(),
-    "verified SDK, Drive, link, storage, API, hosting and capacity charts, CSV data and widths",
+    "verified SDK, Drive, space, link, storage, API, hosting and capacity charts, CSV data and widths",
   );
 } finally {
   await browser.close();

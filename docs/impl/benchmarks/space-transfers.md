@@ -1,5 +1,33 @@
 # Space transfers
 
+## Recorded browser results
+
+The [three-trial run](space-transfers.csv) contains 300 verified saves with
+the release build at `37e7088`. The [earlier run](space-baseline.csv) contains
+one sample per case at `e711eea`. Measurements from separate runs can vary
+with host load. Treat their differences as leads to investigate. The
+alternating comparison below controls for run order.
+
+A 1 GB managed E2EE file reached a second local browser in a median of
+10.71 s and saved in 3.16 s. The sender listed it in 10.36 s. The median
+first indication of progress was 5 ms across 240 single-file transfers.
+On the 50 Mbps home uplink, all four combinations took between 164.9 and
+166.6 s to reach the peer.
+
+| Local 1 GB median | To peer | Cold save | Native publication | Stored / input |
+| --- | ---: | ---: | ---: | ---: |
+| Managed E2EE | 93.4 MB/s | 317 MB/s | — | 1.013× |
+| Managed plaintext | 95.5 MB/s | 390 MB/s | — | 1.013× |
+| Native E2EE | 93.1 MB/s | 302 MB/s | 12.07 s | 2.026× |
+| Native plaintext | 94.8 MB/s | 336 MB/s | 11.86 s | 2.014× |
+
+To see each profile, run `npm run report:spaces` in the Drive directory
+and open `dist/sync-spaces.html` at the repository root. Switch between
+time and throughput to see medians and the full range. The CSV includes
+the measurements used to calculate each bar.
+
+## Reproduce the browser runs
+
 Use Linux and a local filesystem. Build the [browser worker](../../../crates/fsync-web/build.sh)
 with its matching wasm-bindgen CLI and the wasm32-unknown-unknown target.
 Install Chromium through Playwright or set `DRIVE_BROWSER_PATH`. Keep the

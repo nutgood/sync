@@ -63,7 +63,7 @@ svg, img { display: block; flex: none }
 .top { justify-content: space-between; min-height: 66px; gap: 20px }
 .brand { gap: 9px; font-size: 20px; letter-spacing: -.75px; font-weight: 700 }
 .brand span { font-size: 14px; color: var(--dim); font-weight: 500; letter-spacing: -.22px; margin-left: 4px }
-nav { align-items: stretch; align-self: stretch; column-gap: clamp(12px, 1.38vw, 18px) }
+nav { align-items: stretch; align-self: stretch; column-gap: 13px }
 nav a { gap: 7px; position: relative; color: var(--dim); font-weight: 540; font-size: 13px }
 nav a:hover, .export:hover, .theme:hover { color: var(--link) }
 nav a[aria-current] { color: var(--link); font-weight: 650 }
@@ -221,6 +221,12 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   nav { column-gap: 15px }
   .top { gap: 12px }
 }
+@media screen and (min-width: 1025px) and (max-width: 1229px) {
+  .brand span { display:none }
+  nav a { gap:5px }
+  .top { gap:12px }
+  nav { column-gap:11px }
+}
 @media screen and (max-width: 1024px) {
   .link-setting { display: none }
   .top { flex-wrap: wrap; gap: 0 }
@@ -309,9 +315,13 @@ footer { margin-top: 26px; padding-top: 15px; border-top: 1px solid var(--line);
   .bar-row { gap: 7px }
   .peaks th, .peaks td, .comparison th, .comparison td { padding-inline: 2px }
 }
-@media screen and (max-width: 620px) {
-  nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 3px }
-  nav a { flex-direction: row; min-height: 44px; padding-bottom: 0; font-size: 12px }
+@media screen and (max-width: 864px) {
+  nav a svg { display:none }
+  nav a { justify-content:center }
+}
+@media screen and (max-width: 650px) {
+  nav { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:0 }
+  nav a { flex-direction: row; min-height: 44px; padding-bottom: 0; font-size: clamp(10px, 3.1vw, 12px) }
   nav a svg { display: none }
 }
 @media (pointer: coarse) {

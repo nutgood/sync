@@ -4,7 +4,7 @@ See [Space transfers](space-transfers.md) for the managed and native
 storage comparison, raw folder timings and reproduction steps.
 
 The [offline report](../../../drive/demo/performance/Performance.svelte)
-reads 23 CSV files in this directory. It works directly from disk, with
+reads the recorded CSV files in this directory. It works directly from disk, with
 no Sync account or network connection. From the project root, run these
 commands with Node 24 and npm.
 
@@ -31,8 +31,10 @@ Install Chromium with `./node_modules/.bin/playwright install chromium`
 or set `DRIVE_BROWSER_PATH` to an existing Chromium executable. From
 `drive`, run `npm run report:check` to exercise the offline report and
 compare the exported CSV data with the sources. Run `npm run report:pdf`
-for the 91-page report at `dist/sync-performance.pdf`. For just the 11
+for the complete report at `dist/sync-performance.pdf`. For just the 11
 Drive pages, pass `--drive` to the exporter after building the HTML.
+For the 25 space transfer combinations, use `npm run report:spaces` and
+`node demo/performance/export.mjs ../dist/sync-spaces.html --spaces`.
 
 ```sh
 node demo/performance/export.mjs ../dist/sync-performance.html --drive
@@ -69,6 +71,8 @@ its own scale. Small differences can reflect variation between runs.
 | [Release upgrade selections](split-selections.csv) | 30 | The same setup with one selection of 24 files per trial. Each file contains 64,000 bytes. |
 | [Drive transfers](streaming.csv) | 168 | Four sizes on five combined-host links and two links with separate Drive and Sync origins. Compare `3a3f641` and `9f555ee` with the same API within a given deployment. See [timing and reproduction](../drive-transfers.md). |
 | [Drive selections](selections.csv) | 42 | The same clients and links with 24 files of 64 kB each. Upload ends when the peer lists all names. Download ends when it saves the ZIP. |
+| [Space transfers](space-transfers.csv) | 300 | Four layout and privacy combinations, five network profiles, five workloads and three trials per case. See [space transfers](space-transfers.md). |
+| [Earlier space transfers](space-baseline.csv) | 100 | Single run per case on the earlier build. |
 | [Sync clients](clients.csv) | 1,654 | Two standalone browser deployments compared with Drive, native transfers, SQLite attachments and two intermediate optimization studies. See [methods](#sync-clients). |
 | [Browser save destinations](destinations.csv) | 96 | Private file handles and IndexedDB blocks in Firefox and Chromium. See [the save study](#browser-save-destinations). |
 | [Browser exports](exports.csv) | 288 | Paired user-facing file and ZIP downloads in Chromium, Firefox and WebKit. See [the export study](#browser-exports). |

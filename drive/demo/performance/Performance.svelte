@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     ArrowLeftRight,
+    Layers,
     Braces,
     HardDrive,
     Server,
@@ -17,6 +18,7 @@
   import { suites } from "./clients";
   import Choice from "./Choice.svelte";
   import Transfers from "./Transfers.svelte";
+  import Spaces from "./Spaces.svelte";
   import Clients from "./Clients.svelte";
   import Destinations from "./Destinations.svelte";
   import Documents from "./Documents.svelte";
@@ -31,6 +33,7 @@
 
   const tabs = [
     { name: "Drive", icon: ArrowLeftRight, key: "drive" },
+    { name: "Spaces", icon: Layers, key: "spaces" },
     { name: "SDK", icon: Braces, key: "clients" },
     { name: "Storage", icon: HardDrive, key: "transfers" },
     { name: "Office", icon: FileText, key: "office" },
@@ -84,6 +87,8 @@
   let throughput = $state(false);
   let file: Source = $derived.by(() => {
     switch (selection) {
+      case "spaces":
+        return "space-transfers";
       case "clients":
         return study === "destinations" || study === "exports" || study === "servers" ? study : "clients";
       case "drive":
@@ -152,6 +157,8 @@
         bind:upgrade={() => upgrade, value => chooseStudy(value ? "upgrade" : "earlier")}
         bind:mb={selectionSize}
       />
+    {:else if selection === "spaces"}
+      <Spaces />
     {:else if selection === "clients"}
       <header class="intro">
         <div>

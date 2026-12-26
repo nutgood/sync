@@ -26,7 +26,12 @@ import destinations from "../../../docs/impl/benchmarks/destinations.csv?raw";
 import exportsTable from "../../../docs/impl/benchmarks/exports.csv?raw";
 import servers from "../../../docs/impl/benchmarks/servers.csv?raw";
 
+import spaceTransfers from "../../../docs/impl/benchmarks/space-transfers.csv?raw";
+import spaceBaseline from "../../../docs/impl/benchmarks/space-baseline.csv?raw";
+
 export const sources = {
+  "space-transfers": spaceTransfers,
+  "space-baseline": spaceBaseline,
   clients,
   destinations,
   exports: exportsTable,
@@ -56,7 +61,7 @@ export type Source = keyof typeof sources;
 type Row = Record<string, string>;
 
 // These recorded numeric tables have no escaped delimiters or line breaks.
-function rows(name: Source, count: number): Row[] {
+export function rows(name: Source, count: number): Row[] {
   const raw = sources[name].trim();
   const [header, ...lines] = raw.split(/\r?\n/);
   const keys = header.split(",");

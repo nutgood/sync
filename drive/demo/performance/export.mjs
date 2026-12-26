@@ -8,8 +8,8 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 const args = process.argv.slice(2);
 const sections = args.filter((arg) => arg.startsWith("--"));
-if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting"].includes(arg)))
-  throw new Error("Choose one of --drive, --sdk or --hosting, or omit for all sections");
+if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting", "--spaces"].includes(arg)))
+  throw new Error("Choose one of --drive, --sdk, --spaces or --hosting, or omit for all sections");
 const show = (section) => !sections.length || sections.includes("--" + section);
 const input = resolve(
   args.find((arg) => !arg.startsWith("--")) ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
@@ -111,6 +111,16 @@ try {
       await click(name);
       await page.getByLabel("Network profile").selectOption(profile);
       await capture("Drive · " + name);
+    }
+  }
+  if (show("spaces")) {
+    await go("spaces");
+    for (const link of ["local", "fiber", "remote", "home", "mobile"]) {
+      await page.getByLabel("Space network").selectOption(link);
+      for (const size of ["1 MB", "10 MB", "100 MB", "1 GB", "24 files"]) {
+        await click(size);
+        await capture("Spaces · " + size + " · " + link);
+      }
     }
   }
   if (show("sdk")) {
