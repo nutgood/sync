@@ -365,10 +365,12 @@ impl TamperHandle {
         if method == MethodKey::Post {
             for route in [
                 "/v1/references/commit",
+                "/v1/references/commit-batch",
                 "/v1/references/withdraw-link",
                 "/v1/references/history",
                 "/v1/references/deliver",
                 "/v1/references/deliver-batch",
+                "/v1/references/deliver-links",
                 "/v1/references/follow",
                 "/v1/references/compact",
                 "/v1/references/acknowledge",
@@ -585,10 +587,15 @@ impl Transport for TamperTransport {
         sample.requests += 1;
         sample.sent += req.body.len() as u64;
         sample.references += u64::from(path.starts_with("/v1/references/"));
-        sample.commits += u64::from(path == "/v1/references/commit");
+        sample.commits += u64::from(matches!(
+            path,
+            "/v1/references/commit" | "/v1/references/commit-batch"
+        ));
         sample.deliveries += u64::from(matches!(
             path,
-            "/v1/references/deliver" | "/v1/references/deliver-batch"
+            "/v1/references/deliver"
+                | "/v1/references/deliver-batch"
+                | "/v1/references/deliver-links"
         ));
         h.0.traffic.set(sample);
         if !latency.is_zero() {

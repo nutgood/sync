@@ -17,6 +17,9 @@ use fsync_crypto::{
 pub const VERSION: u16 = 1;
 /// Largest canonical operation. Keep a single durable record below backend value limits.
 pub const MAX_SIGNED_BYTES: usize = 64 * 1024;
+/// An import is an array of new rows, still subject to [MAX_SIGNED_BYTES]
+/// for the entire request. Each signed row has its own durable retry ID.
+pub const MAX_IMPORT_ROWS: u16 = 32;
 /// Maximum number of public fields per policy.
 pub const MAX_FIELDS: usize = 16;
 /// Maximum sealed or explicitly plaintext attribute body.

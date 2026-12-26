@@ -485,6 +485,9 @@ pub struct Limits {
     /// Whether the same version also permits current-read grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_ref_grants: Option<u16>,
+    /// Maximum number of independently signed new rows per import request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_ref_batch: Option<u16>,
     /// Smallest pack (informative).
     pub min_pack_bytes: u64,
 }

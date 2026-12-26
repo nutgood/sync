@@ -12,7 +12,7 @@ pub use archive::archive;
 pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
 pub(crate) use cleanup::{maintain, purge_source};
-pub use delivery::{current, deliver, deliver_batch, fetch, inspect};
+pub use delivery::{current, deliver, deliver_batch, deliver_links, fetch, inspect};
 pub use feed::{acknowledge, attest, compact, expire_cursors, follow};
 
 use self::db::*;
@@ -299,6 +299,49 @@ pub fn withdraw_link(
         },
     )?;
     Ok(Withdrawal { accepted: None })
+}
+
+/// Admit a bounded run of new objects, collections or associations in
+/// order. A failed precondition aborts the whole transaction. Each member
+/// also remains independently replayable through the original endpoint.
+pub fn commit_batch(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    principal: &Principal,
+    ops: &[Signed],
+) -> ApiResult<Vec<Receipt>> {
+    if !(2..=usize::from(MAX_IMPORT_ROWS)).contains(&ops.len()) {
+        return Err(ApiError::invalid("invalid import size"));
+    }
+    let first = &ops[0].statement;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut saved = Vec::with_capacity(ops.len());
+    for op in ops {
+        let s = &op.statement;
+        if s.library != first.library
+            || s.author != first.author
+            || std::mem::discriminant(&s.action) != std::mem::discriminant(&first.action)
+            || !matches!(
+                s.action,
+                Action::Create(_)
+                    | Action::Collect(Collection { previous: None, .. })
+                    | Action::Link(_)
+            )
+            || !ids.insert(s.operation)
+        {
+            return Err(ApiError::invalid(
+                "expected independent rows of the same kind",
+            ));
+        }
+        let r = commit(state, tx, principal, op)?;
+        if r.existing.is_some() {
+            // A duplicate has no event, so later predicted control heads
+            // cannot be valid. Resolve duplicates one at a time.
+            return Err(conflict());
+        }
+        saved.push(r);
+    }
+    Ok(saved)
 }
 
 /// Replays return only the original receipt, never cached payload or keys.

@@ -19,12 +19,14 @@ use fsync_proto::{Decode, Encode, references::*};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/references/commit", post(commit))
+        .route("/v1/references/commit-batch", post(commit_batch))
         .route("/v1/references/withdraw-link", post(withdraw_link))
         .route("/v1/references/locate", post(locate))
         .route("/v1/references/history", post(history))
         .route("/v1/references/archive", post(archive))
         .route("/v1/references/deliver", post(deliver))
         .route("/v1/references/deliver-batch", post(deliver_batch))
+        .route("/v1/references/deliver-links", post(deliver_links))
         .route("/v1/references/inspect", post(inspect))
         .route("/v1/references/attest", post(attest))
         .route("/v1/references/follow", post(follow))
@@ -52,6 +54,15 @@ fn reply(value: impl Encode) -> Response {
         value.to_cbor(),
     )
         .into_response()
+}
+
+async fn commit_batch(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let ops: Vec<Signed> = body(&st, &a)?;
+    let result = run_write(st.meta.clone(), move |tx| {
+        references::commit_batch(&st, tx, &a.principal, &ops)
+    })
+    .await?;
+    Ok(reply(result))
 }
 
 async fn commit(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
@@ -115,6 +126,15 @@ async fn deliver(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     })
     .await?;
     Ok(reply(receipt))
+}
+
+async fn deliver_links(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let ops: Vec<Delivery> = body(&st, &a)?;
+    let result = run_write(st.meta.clone(), move |tx| {
+        references::deliver_links(&st, tx, &a.principal, &ops)
+    })
+    .await?;
+    Ok(reply(result))
 }
 
 async fn deliver_batch(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {

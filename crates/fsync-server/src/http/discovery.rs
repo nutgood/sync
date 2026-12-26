@@ -62,6 +62,10 @@ pub fn instance_document(st: &AppState) -> InstanceDocument {
                 .cfg
                 .shared_ref_grants
                 .then_some(fsync_proto::references::VERSION),
+            shared_ref_batch: st
+                .cfg
+                .shared_refs
+                .then_some(fsync_proto::references::MAX_IMPORT_ROWS),
             min_pack_bytes: 0,
         },
         metering_keys: st.metering.public_keys(),

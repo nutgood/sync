@@ -100,7 +100,7 @@ pub fn deliver(
     p: &Principal,
     d: &Delivery,
 ) -> ApiResult<Receipt> {
-    deliver_group(state, tx, p, d, &[])
+    deliver_group(state, tx, p, d, &[], None)
 }
 
 /// Release one bounded group of generation openings. The caller commits
@@ -117,7 +117,45 @@ pub fn deliver_batch(
     {
         return Err(ApiError::invalid("invalid delivery batch size"));
     }
-    deliver_group(state, tx, p, &batch.first, &batch.additional)
+    deliver_group(state, tx, p, &batch.first, &batch.additional, None)
+}
+
+/// Release the encrypted openings of a run of link additions. Verify the
+/// authority chain backwards from the current head. Every step must be a
+/// live link whose exact signed predecessor is the next required head.
+/// A gap, revocation or membership change aborts all writes.
+pub fn deliver_links(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    p: &Principal,
+    links: &[Delivery],
+) -> ApiResult<Vec<Receipt>> {
+    if !state.cfg.shared_ref_grants {
+        return Err(ApiError::not_found());
+    }
+    if !(2..=usize::from(MAX_IMPORT_ROWS)).contains(&links.len()) {
+        return Err(ApiError::invalid("invalid association delivery size"));
+    }
+    let id = links[0].library;
+    let mut required = Request {
+        state,
+        principal: p,
+        id,
+        now: state.now_ms(),
+    }
+    .library(tx)?
+    .head();
+    let mut saved = Vec::with_capacity(links.len());
+    for d in links.iter().rev() {
+        if d.library != id || d.opening.is_none() || d.wrap.is_some() {
+            return Err(ApiError::invalid(
+                "expected association openings for one library",
+            ));
+        }
+        saved.push(deliver_group(state, tx, p, d, &[], Some(&mut required))?);
+    }
+    saved.reverse();
+    Ok(saved)
 }
 
 fn deliver_group(
@@ -126,6 +164,7 @@ fn deliver_group(
     p: &Principal,
     d: &Delivery,
     additional: &[Opening],
+    suffix: Option<&mut Head>,
 ) -> ApiResult<Receipt> {
     let req = Request {
         state,
@@ -147,7 +186,7 @@ fn deliver_group(
     if receipt.cut == 0
         || receipt.existing.is_some()
         || d.record != receipt.record
-        || receipt.policy != lib.head()
+        || receipt.policy != suffix.as_deref().cloned().unwrap_or_else(|| lib.head())
     {
         return Err(changed());
     }
@@ -160,6 +199,14 @@ fn deliver_group(
     }
     if s.digest() != d.record || s.operation != d.operation {
         return Err(conflict());
+    }
+    if let Some(previous) = suffix {
+        if !matches!(s.action, Action::Link(_))
+            || s.policy.advance(d.record).as_ref() != Some(&receipt.policy)
+        {
+            return Err(changed());
+        }
+        *previous = s.policy.clone();
     }
     let mut posted = false;
     if let Some(wrap) = &d.wrap {
