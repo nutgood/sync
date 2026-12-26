@@ -11,7 +11,7 @@ export type Download = {
   verifiers?: Verifiers;
   remaining?: number;
   progress?: (n: number) => void;
-  chunks: BlobPart[];
+  chunks: Bytes[];
   writer?: Pick<WritableStreamDefaultWriter<Bytes>, "write">;
   signal?: AbortSignal;
 };

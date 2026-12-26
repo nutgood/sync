@@ -383,7 +383,17 @@ async function handle(client:Client, { id, request, blob, stream }: Packet, sign
         await command({op:"read",space,node},sink,cancelled);
         signal?.throwIfAborted();
         if (sink.remaining!==0) throw new Error("File changed while preparing ZIP. Refresh and try again.");
-        return new Blob(sink.chunks);
+        // The WASM sink hands us fresh bytes. Transfer the common one-chunk
+        // file as-is. Never hand a tab a wider buffer than the verified view.
+        const [first]=sink.chunks;
+        if (sink.chunks.length===1 && first.byteLength===first.buffer.byteLength) return first.buffer;
+        const bytes=new Uint8Array(size);
+        let offset=0;
+        for (const part of sink.chunks) {
+          bytes.set(part,offset);
+          offset+=part.byteLength;
+        }
+        return bytes.buffer;
       }));
       return results.map(result=>{
         if (result.status==="rejected") throw result.reason;
@@ -560,7 +570,7 @@ connections.listen(ready,(client,data) => {
         active = {phase:value,display,provider,emailUnverified};
       }
       if (changes.has(op)) connections.notify({event:{type:"changed"}},client);
-      client.send({id:data.id,value});
+      client.send({id:data.id,value},op==="readZip" ? value : []);
     }
     catch (err) {
       const message = err instanceof Error ? err.message : String(err);

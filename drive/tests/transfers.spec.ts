@@ -276,6 +276,55 @@ test("small siblings share a pending upload with separate exports, and naming er
   }
 });
 
+for (const support of ["enabled","legacy","withdrawn"]) {
+  test("ZIP download with grouped reads "+support,async({page,browser,browserName,drive})=>{
+    test.skip(browserName!=="chromium","This test intercepts the dedicated worker’s HTTP requests.");
+    await register(page,drive.setup,"grove");
+    const peer=await browser.newPage();
+    const files=Array.from({length:24},(_,i)=>({
+      name:"photo-"+String(i).padStart(2,"0")+".bin",
+      mimeType:"application/octet-stream",buffer:randomBytes(64_000),
+    }));
+    try {
+      await inspectWorker(peer);
+      if (support==="legacy") {
+        await peer.context().route("**/.well-known/fsync.json",async route=>{
+          const response=await route.fetch();
+          const json=await response.json();
+          delete json.limits.read_batch;
+          await route.fulfill({response,json});
+        });
+      }
+      await pair(page,peer,drive.origin,"grove");
+      await field(page,"Select files to upload").setInputFiles(files);
+      await expect(open(peer,files.at(-1)!.name)).toBeVisible();
+      await peer.keyboard.press("Control+a");
+      let singles=0, grouped=0, members=0;
+      await peer.context().route("**/chunks/read",async route=>{
+        // Keep the first request open while its neighbours finish local probes.
+        if (++singles===1) await new Promise(resolve=>setTimeout(resolve,50));
+        await route.continue();
+      });
+      await peer.context().route("**/chunks/read-batch",async route=>{
+        grouped++;
+        members+=route.request().postDataJSON().reads.length;
+        if (support==="withdrawn") await route.fulfill({status:404});
+        else await route.continue();
+      });
+      const result=await bytes(peer,()=>button(peer,"Download selected").click());
+      const archive=unzipSync(result.data);
+      expect(Object.keys(archive)).toEqual(files.map(file=>file.name));
+      for (const file of files) expect(file.buffer.equals(archive[file.name])).toBe(true);
+      if (support==="legacy") expect(grouped).toBe(0);
+      else expect(grouped).toBeGreaterThan(0);
+      if (support==="enabled") {
+        expect(singles+members).toBe(files.length*2);
+        expect(singles+grouped).toBeLessThan(files.length*2);
+      } else expect(singles).toBe(files.length*2);
+    } finally { await peer.close(); }
+  });
+}
+
 test("a failed ZIP member leaves no partial archive and the next download succeeds in order",async({page,browser,drive})=>{
   await register(page,drive.setup,"porch");
   const peer=await browser.newPage();

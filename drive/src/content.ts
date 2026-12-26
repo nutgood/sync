@@ -77,19 +77,19 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
   });
   const queued: {path:string;space:string;node:string;size:number}[]=[];
   let count=0;
-  const append = async (path:string,data:Blob) => {
-    total+=data.size;
+  const append = (path:string,data:ArrayBuffer) => {
+    total+=data.byteLength;
     if (total>max) throw new Error("The selection is too large for a browser ZIP.");
     const part = new ZipPassThrough(path);
     zip.add(part);
-    part.push(new Uint8Array(await data.arrayBuffer()), true);
+    part.push(new Uint8Array(data), true);
     progress?.(++count,total);
   };
   const flush = async () => {
     if (!queued.length) return;
     const items=queued.map(({space,node,size})=>({space,node,size}));
-    const blobs=await bridge.call("readZip",{items});
-    for (const [i,entry] of queued.entries()) await append(entry.path,blobs[i]);
+    const buffers=await bridge.call("readZip",{items});
+    for (const [i,entry] of queued.entries()) append(entry.path,buffers[i]);
     queued.length=0;
   };
   const visit = async (file: Item, base: string, stack: Set<string>) => {
@@ -123,7 +123,8 @@ export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<str
         await flush();
         const data = file.kind === "document" ? documentBlob(await bridge.call("document", {space,node})) :
           await bridge.call("read", { space, node });
-        await append(path,data);
+        if (total+data.size>max) throw new Error("The selection is too large for a browser ZIP.");
+        append(path,await data.arrayBuffer());
       }
     } else {
       throw new Error("This folder includes an item that is unavailable in this view.");
