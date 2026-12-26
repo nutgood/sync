@@ -30,6 +30,29 @@ pub enum ReadState {
     Available(Box<SharedObject>),
 }
 
+// Repeated approval paths on one page often refer to precisely the
+// same signed revision, policy and audience certificate. Reuse only
+// successful checks for identical records (including signature bytes).
+// The page owns these slots. No state crosses a page or request boundary.
+#[derive(Default)]
+pub(super) struct PageChecks {
+    revision: Option<Box<Signed>>,
+    policy: Option<Box<Signed>>,
+    certificate: Option<(Box<Signed>, KemKeyPair)>,
+}
+
+async fn verify_once(
+    lib: &Library,
+    slot: &mut Option<Box<Signed>>,
+    op: &Signed,
+) -> Result<(), Error> {
+    if slot.as_deref() != Some(op) {
+        lib.verify(op, true).await?;
+        *slot = Some(Box::new(op.clone()));
+    }
+    Ok(())
+}
+
 impl Library {
     pub(super) fn owner_object(&self, s: &Statement) -> Result<SharedObject, Error> {
         let key = if self.readable() {
@@ -102,19 +125,21 @@ impl Library {
         {
             return Err(changed());
         }
-        self.open_current(&q, result).await
+        self.open_current(&q, result, &mut PageChecks::default())
+            .await
     }
 
-    pub(super) async fn verify_approval(
+    async fn verify_approval(
         &self,
         path: &Path,
         object: &Endpoint,
         e: &Evidence,
+        checks: &mut PageChecks,
     ) -> Result<(), Error> {
         self.verify(&e.approval, true).await?;
         match (&e.approval.statement.action, &e.policy, &e.collection) {
             (Action::Link(l), Some(policy), Some(collection)) if path.kind == Recipient::Link => {
-                self.verify(policy, true).await?;
+                verify_once(self, &mut checks.policy, policy).await?;
                 self.verify(collection, true).await?;
                 let Action::Declare(p) = &policy.statement.action else {
                     return Err(invalid());
@@ -153,9 +178,10 @@ impl Library {
         &self,
         q: &ReadCurrent,
         result: Current,
+        checks: &mut PageChecks,
     ) -> Result<ReadState, Error> {
         let s = &result.revision.statement;
-        self.verify(&result.revision, true).await?;
+        verify_once(self, &mut checks.revision, &result.revision).await?;
         let rev = s.action.revision().ok_or_else(invalid)?;
         if s.digest() != q.revision || rev.object != q.object || q.library != self.scope.library {
             return Err(invalid());
@@ -169,7 +195,7 @@ impl Library {
             return self.owner_object(s).map(Box::new).map(ReadState::Available);
         };
         let e = result.path.as_ref().ok_or_else(invalid)?;
-        self.verify_approval(path, &q.object, e).await?;
+        self.verify_approval(path, &q.object, e, checks).await?;
         if self.epoch(e.audience.space, false).await? != e.audience {
             return Err(changed());
         }
@@ -182,7 +208,7 @@ impl Library {
             let Some(m) = &e.material else {
                 return Ok(ReadState::Preparing);
             };
-            Some(self.open_material(q, s, path, e, m).await?)
+            Some(self.open_material(q, s, path, e, m, checks).await?)
         };
         self.decode_object(s, key, Some(path.clone()))
             .map(Box::new)
@@ -196,8 +222,8 @@ impl Library {
         path: &Path,
         e: &Evidence,
         m: &Material,
+        checks: &mut PageChecks,
     ) -> Result<AeadKey, Error> {
-        self.verify(&m.certificate, true).await?;
         let Action::Certify(c) = &m.certificate.statement.action else {
             return Err(invalid());
         };
@@ -209,7 +235,16 @@ impl Library {
         {
             return Err(invalid());
         }
-        let audience = self.certified_key(c)?;
+        // Current membership is checked for every path, including a hit.
+        if checks
+            .certificate
+            .as_ref()
+            .is_none_or(|(signed, _)| **signed != m.certificate)
+        {
+            self.verify(&m.certificate, true).await?;
+            checks.certificate = Some((Box::new(m.certificate.clone()), self.certified_key(c)?));
+        }
+        let (_, audience) = checks.certificate.as_ref().ok_or_else(invalid)?;
         if let Some(wrap) = &m.wrap {
             let r = s.action.revision().ok_or_else(invalid)?;
             let d = r.distribution.as_ref().ok_or_else(invalid)?;
@@ -225,7 +260,7 @@ impl Library {
                 &s.policy,
                 Kind::Generation(d.generation),
             );
-            let key = kem_unwrap(&audience, &envelope.sealed.0, &ad)?;
+            let key = kem_unwrap(audience, &envelope.sealed.0, &ad)?;
             let secret = sym_unwrap(
                 &AeadKey::from_bytes(*key),
                 &wrap.0,
@@ -276,7 +311,7 @@ impl Library {
                 Kind::Current(q.revision),
             );
             Ok(AeadKey::from_bytes(*kem_unwrap(
-                &audience,
+                audience,
                 &envelope.sealed.0,
                 &ad,
             )?))

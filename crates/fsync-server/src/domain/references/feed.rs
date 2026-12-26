@@ -741,6 +741,12 @@ fn follow_inner(
         if c.filter != q.filter || c.cut > lib.cut || c.published > lib.published {
             return Err(expired());
         }
+        if reuse && !c.ack {
+            // The next request acknowledges the last durable page. Do not
+            // count an uncommitted response or discard the retry cursor.
+            c.ack = true;
+            c.save(tx, q.cursor.as_ref().ok_or_else(expired)?)?;
+        }
         let unchanged = c.check_access(tx, &req, &lib)?;
         if unchanged && c.checked != lib.sequence {
             return c.check_page(tx);

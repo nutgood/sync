@@ -402,6 +402,7 @@ impl Subscription {
         lib: &Library,
         row: FeedPath,
         stats: &mut Progress,
+        checks: &mut reader::PageChecks,
     ) -> Result<(), Error> {
         let FeedPath {
             object,
@@ -520,7 +521,7 @@ impl Subscription {
             revision: shared.signed.clone(),
             path: Some(evidence.clone()),
         };
-        let content = lib.open_current(&q, current).await?;
+        let content = lib.open_current(&q, current, checks).await?;
         if shared.content.is_none()
             && let ReadState::Available(item) = content
         {
@@ -724,6 +725,7 @@ impl Subscription {
             ..Default::default()
         };
         let mut records = PageRecords::default();
+        let mut checks = reader::PageChecks::default();
         for frame in page.frames {
             match frame {
                 Frame::Audience(m) => self.membership(lib, m).await?,
@@ -736,6 +738,7 @@ impl Subscription {
                         lib,
                         records.decode_path(&frame).ok_or_else(invalid)?,
                         &mut stats,
+                        &mut checks,
                     )
                     .await?
                 }
@@ -780,7 +783,9 @@ impl Subscription {
             }
             self.pages = sequence + 1;
             self.suspend = false;
-            self.acknowledge(lib).await?;
+            if received.ack_now {
+                self.acknowledge(lib).await?;
+            }
         }
         Ok(stats)
     }
@@ -906,6 +911,10 @@ impl Subscription {
             self.reset();
         })?;
         Ok(Received {
+            // Confirm the initial durable checkpoint and every complete
+            // window immediately. In a negotiated stream the next follow
+            // also acknowledges the preceding committed continuation.
+            ack_now: !reuse || stats.complete || stats.part == 0,
             stats,
             bytes,
             replace,
@@ -954,6 +963,7 @@ store::cbor_record!(Journal {
 });
 
 struct Received {
+    ack_now: bool,
     stats: Progress,
     bytes: Vec<u8>,
     replace: bool,
@@ -1116,7 +1126,9 @@ impl Library {
             }
             sub.applying = false;
             sub.suspend = false;
-            if let Err(e) = sub.acknowledge(self).await {
+            if received.ack_now
+                && let Err(e) = sub.acknowledge(self).await
+            {
                 if Subscription::invalidates_view(&e) {
                     sub.invalidate();
                     self.suspend_journal(sub).await?;

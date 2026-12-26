@@ -9,7 +9,8 @@ record! {
     FollowWithReferences {
         /// Negotiated via shared_ref_pages in discovery.
         version: u16,
-        /// The ordinary cursor and byte budget.
+        /// The ordinary byte budget and last durably committed cursor.
+        /// Supplying a continuation also acknowledges its previous page.
         request: Follow,
     }
 }
@@ -49,10 +50,14 @@ pub struct PageRecords {
 impl PageRecords {
     fn remember(&mut self, row: &FeedPath) {
         if let Some(p) = &row.policy {
-            self.policies.entry(p.statement.digest()).or_insert_with(|| p.clone());
+            self.policies
+                .entry(p.statement.digest())
+                .or_insert_with(|| p.clone());
         }
         if let Some(m) = &row.material {
-            self.certificates.entry(m.certificate.statement.digest()).or_insert_with(|| m.certificate.clone());
+            self.certificates
+                .entry(m.certificate.statement.digest())
+                .or_insert_with(|| m.certificate.clone());
         }
     }
 
@@ -61,15 +66,24 @@ impl PageRecords {
     pub fn encode_path(&mut self, mut path: FeedPath) -> Frame {
         let policy = matches!((&path.approval.statement.action,&path.policy),
             (Action::Link(l),Some(p)) if self.policies.get(&l.policy_hash)==Some(p));
-        let certificate = path.material.as_ref().is_some_and(|m|
-            self.certificates.get(&m.opening.envelope.certificate)==Some(&m.certificate));
-        if policy {path.policy=None;}
-        let prior=if certificate {
-            path.material.take().map(|m|PriorCertificate{opening:m.opening, replacement:m.replacement, wrap:m.wrap})
-        } else {None};
+        let certificate = path.material.as_ref().is_some_and(|m| {
+            self.certificates.get(&m.opening.envelope.certificate) == Some(&m.certificate)
+        });
+        if policy {
+            path.policy = None;
+        }
+        let prior = if certificate {
+            path.material.take().map(|m| PriorCertificate {
+                opening: m.opening,
+                replacement: m.replacement,
+                wrap: m.wrap,
+            })
+        } else {
+            None
+        };
         self.remember(&path);
         if policy || certificate {
-            Frame::Repeated(Bytes(RepeatedPath{path,prior}.to_cbor()))
+            Frame::Repeated(Bytes(RepeatedPath { path, prior }.to_cbor()))
         } else {
             Frame::Path(Bytes(path.to_cbor()))
         }
@@ -77,26 +91,40 @@ impl PageRecords {
 
     /// Expand a path, rejecting incomplete or conflicting references. The
     /// output still requires the full set of normal path checks.
-    pub fn decode_path(&mut self, frame: &Frame)->Option<FeedPath> {
-        let row=match frame {
-            Frame::Path(raw)=>crate::from_slice(&raw.0).ok()?,
-            Frame::Repeated(raw)=>{
-                let RepeatedPath{mut path, prior}=crate::from_slice(&raw.0).ok()?;
-                let mut reused=false;
-                if let Action::Link(l)=&path.approval.statement.action && path.policy.is_none(){
-                    path.policy=Some(self.policies.get(&l.policy_hash)?.clone());
-                    reused=true;
+    pub fn decode_path(&mut self, frame: &Frame) -> Option<FeedPath> {
+        let row = match frame {
+            Frame::Path(raw) => crate::from_slice(&raw.0).ok()?,
+            Frame::Repeated(raw) => {
+                let RepeatedPath { mut path, prior } = crate::from_slice(&raw.0).ok()?;
+                let mut reused = false;
+                if let Action::Link(l) = &path.approval.statement.action
+                    && path.policy.is_none()
+                {
+                    path.policy = Some(self.policies.get(&l.policy_hash)?.clone());
+                    reused = true;
                 }
-                if let Some(p)=prior {
-                    if path.material.is_some(){return None;}
-                    let certificate=self.certificates.get(&p.opening.envelope.certificate)?.clone();
-                    path.material=Some(Material{certificate,replacement:p.replacement,opening:p.opening,wrap:p.wrap});
-                    reused=true;
+                if let Some(p) = prior {
+                    if path.material.is_some() {
+                        return None;
+                    }
+                    let certificate = self
+                        .certificates
+                        .get(&p.opening.envelope.certificate)?
+                        .clone();
+                    path.material = Some(Material {
+                        certificate,
+                        replacement: p.replacement,
+                        opening: p.opening,
+                        wrap: p.wrap,
+                    });
+                    reused = true;
                 }
-                if !reused {return None;}
+                if !reused {
+                    return None;
+                }
                 path
             }
-            _=>return None,
+            _ => return None,
         };
         self.remember(&row);
         Some(row)
