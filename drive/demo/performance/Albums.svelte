@@ -1,39 +1,42 @@
 <script lang="ts">
   import { ChevronDown, Download } from "@lucide/svelte";
+  import AlbumSharing from "./AlbumSharing.svelte";
   import Choice from "./Choice.svelte";
   import { sources } from "./data";
-  import { comparison, index, measures, phases, studies, time } from "./albums";
-  import { fmt, size } from "./format";
+  import { comparison, index, phases, studies, time } from "./albums";
+  import { difference, fmt, size } from "./format";
 
   let { study, select }: { study: string; select: (key: string) => void } = $props();
   let measure = $state("time");
   let focus = $state(1000);
-  let reader = $state("editRead");
-  let publisher = $state("import");
-  const writing = $derived(study === "publisher");
-  const choices = $derived(writing ? phases.publisher : phases.reader);
-  const phase = $derived(writing ? publisher : reader);
+  const operations = $state({ reader: "editRead", publisher: "import", sqlite: "editRead" });
+  const group = $derived(study === "publisher" || study === "sqlite" ? study : "reader");
+  const choices = $derived(phases[group]);
+  const phase = $derived(operations[group]);
   const title = $derived(choices.find(p => p.key === phase)!.label);
-  const chart = $derived(comparison(phase, measure, focus));
+  const chart = $derived(comparison(study, phase, measure, focus));
   const pick = $derived(chart.selected);
   const current = $derived(pick.current);
-  const labels = $derived([
-    { name: "Elapsed", old: time(pick.baseline.time), now: time(current.time) },
-    { name: "Requests", old: fmt(pick.baseline.requests), now: fmt(current.requests) },
-    { name: "Body bytes", old: size(pick.baseline.bytes), now: size(current.bytes) },
-  ]);
-  const before = "data:text/csv;charset=utf-8," + encodeURIComponent(sources["reference-baseline"]);
+  const baseline = $derived(study === "sqlite" ? "reference-reader-before" : "reference-baseline");
+  const csv = (name: keyof typeof sources) => "data:text/csv;charset=utf-8," + encodeURIComponent(sources[name]);
   const albums = (n: number) => fmt(n) + (n === 1 ? " album" : " albums");
 </script>
 
 <header class="intro">
   <div>
-    <h1>One photo, many albums</h1>
-    <p>Each album points to the same original. Follow a change from the owner to a reader.</p>
+    {#if study === "sqlite"}
+      <h1>Fewer SQLite writes</h1>
+      <p>Readers save each page once. The server groups small cleanup jobs into one transaction.</p>
+    {:else}
+      <h1>One photo, many albums</h1>
+      <p>Each album points to the same original. Follow a change from the owner to a reader.</p>
+    {/if}
   </div>
   <Choice label="Album study" options={studies} value={study} {select} />
 </header>
-{#if study === "index"}
+{#if study === "sharing"}
+  <AlbumSharing />
+{:else if study === "index"}
   <div class="two">
     <section class="panel">
       <h2>Building the index</h2>
@@ -78,22 +81,22 @@
   <div class="controls">
     <div class="select">
       <select value={phase} aria-label="Album operation"
-        onchange={e => writing ? publisher = e.currentTarget.value : reader = e.currentTarget.value}>
+        onchange={e => operations[group] = e.currentTarget.value}>
         {#each choices as choice}<option value={choice.key}>{choice.label}</option>{/each}
       </select>
       <ChevronDown size={16} />
     </div>
-    <Choice label="Album measure" options={measures} value={measure} select={key => (measure = key)} />
+    <Choice label="Album measure" options={chart.measures} value={chart.metric} select={key => (measure = key)} />
   </div>
   <div class="two">
     <section class="panel">
       <div class="pair"><h2>Albums per photo</h2>
-        <div class="legend"><span>Earlier</span><span>Current</span></div>
+        <div class="legend"><span>Before</span><span>After</span></div>
       </div>
       <div class="rows">
         {#each chart.points as point}
           <button type="button" class="row" aria-pressed={focus === point.n} onclick={() => (focus = point.n)}
-            aria-label={albums(point.n) + ", earlier " + point.a + ", current " + point.b}>
+            aria-label={albums(point.n) + ", before " + point.a + ", after " + point.b}>
             <strong>{fmt(point.n)}</strong>
             <div class="stripes">
               <div><i style:width={point.then / chart.maximum * 100 + "%"}></i></div>
@@ -109,23 +112,29 @@
       <h2>{title}</h2>
       <div class="number">{pick.b} <span>at {albums(focus)}</span></div>
       <table class="summary-values">
-        <thead><tr><th>Measure</th><th>Earlier</th><th>Current</th></tr></thead>
+        <thead><tr><th>Measure</th><th>Before</th><th>After</th></tr></thead>
         <tbody>
-          {#each labels as cell}
-            <tr><td>{cell.name}</td><td>{cell.old}</td><td>{cell.now}</td></tr>
+          {#each chart.measures as m}
+            <tr>
+              <td>{m.label}</td>
+              <td>{m.format(pick.baseline[m.key])}</td>
+              <td>{m.format(current[m.key])}</td>
+            </tr>
           {/each}
         </tbody>
       </table>
-      <p class="note interval">The later build took less time in {pick.faster} of {current.times.length} pairs.
-        Its range was {time(current.min)} to {time(current.max)}.</p>
+      <p class="note interval">
+        Median change in time <strong>{difference(pick.change)}</strong> across pairs.
+        The new build was quicker in {pick.faster} of {current.times.length}. Its times ranged from {time(current.min)} to {time(current.max)}.
+      </p>
       <p class="context">
         {#if phase === "reconnect"}
           After a lost acknowledgement, the reader reopened SQLite and saved {fmt(current.resumed)} more {current.resumed === 1 ? "page" : "pages"}.
         {:else if phase === "cleanup"}
-          {fmt(current.completed)} records processed in {fmt(current.pages)} pages. No background work remained.
+          Each transaction covers up to 128 records. No cleanup jobs remained.
         {:else if phase === "trash"}
           A single deletion left {fmt(current.backlog)} {current.backlog === 1 ? "link" : "links"} for cleanup.
-        {:else if writing}
+        {:else if study === "publisher"}
           {fmt(current.commits)} commit {current.commits === 1 ? "request" : "requests"} · {fmt(current.deliveries)} delivery {current.deliveries === 1 ? "request" : "requests"}{phase === "import" ? " · " + fmt(current.signed) + " signed rows" : ""}
         {:else if phase === "trashRead"}
           The reader applied the new access policy across {fmt(current.pages)} {current.pages === 1 ? "page" : "pages"}.
@@ -135,8 +144,40 @@
       </p>
     </section>
   </div>
-  <p class="caption">Bars show medians of eight paired runs per build on the same host. All bars start at zero. Smaller is better.</p>
-  {#if chart.control.length}
+  <p class="caption">
+    {#if study === "sqlite"}
+      {#if phase === "cleanup"}
+        The server processes up to eight jobs from one library together. The row limit stays at 128.
+      {:else}
+        Both builds batch updates. The second saves one SQLite commit per ordinary page.
+      {/if}
+    {:else}
+      This study covers batching and incremental updates. See SQLite for later changes.
+    {/if}
+    Bars start at zero and show medians of eight paired runs per build.
+    {#if chart.metric === "completed"}Both builds process the same records.{:else}Lower is better.{/if}
+  </p>
+  {#if chart.small.length}
+    <section class="panel table-panel small-study">
+      <h2>Small libraries · {title}</h2>
+      <p class="note">Twelve new pairs per size compare the original build, before batching, with the latest one.</p>
+      <table>
+        <thead><tr><th>Albums</th><th>Original</th><th>Latest</th><th>Change</th><th>Faster</th></tr></thead>
+        <tbody>
+          {#each chart.small as sample}
+            <tr>
+              <td>{sample.n}</td><td>{time(sample.baseline.time)}</td>
+              <td>{time(sample.current.time)}</td><td>{difference(sample.change)}</td>
+              <td>{sample.faster}/{sample.current.times.length}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      <p class="note">Change is the median percentage across pairs. Faster counts pairs where the latest build took less time.</p>
+      <a class="secondary" download="sync-reference-small-before.csv" href={csv("reference-small-before")}><Download size={14} /> Original CSV</a>
+      <a class="secondary" download="sync-reference-small.csv" href={csv("reference-small")}><Download size={14} /> Latest CSV</a>
+    </section>
+  {:else if chart.control.length}
     <section class="panel table-panel">
       <h2>Publishing choices · {albums(focus)}</h2>
       <table>
@@ -152,9 +193,15 @@
   {/if}
   <details>
     <summary>What these times include</summary>
-    <p>One publisher and one reader with access through every album. Each experiment starts with one metadata record and a fresh SQLite database. The clocks include the SDK, server and database. Requests and bytes cover HTTP bodies in both directions, excluding headers and background notifications.</p>
-    <p>Remote operations add 150 ms per round trip. Resume loses the first acknowledgement, reopens the saved view and finishes from that cursor. Each pair used the same album order. The starting build alternated between trials.</p>
-    <a class="secondary" download="sync-reference-baseline.csv" href={before}><Download size={14} /> Earlier measurements</a>
+    <p>One publisher and one reader share a photo through every album. Each run includes the SDK, server and a fresh SQLite database on one host. Bytes count HTTP bodies in both directions.</p>
+    <p>Remote tests add 150 ms per round trip. The builds alternate going first and use the same album order. Median changes within pairs can differ from the change between bars.</p>
+    {#if study === "sqlite" && phase !== "cleanup"}
+      <p>Both readers save each page and cursor before sending a receipt. The earlier build writes again to record success. The later build can retry on the next request. Compaction and older peers keep explicit retries.</p>
+    {/if}
+    {#if phase === "cleanup"}
+      <p>Cleanup starts after access ends and the reader applies the deletion. Transactions count server write batches. Records count entries processed, including old deliveries.</p>
+    {/if}
+    <a class="secondary" download={"sync-" + baseline + ".csv"} href={csv(baseline)}><Download size={14} /> Earlier measurements</a>
   </details>
 {/if}
 
@@ -179,6 +226,7 @@
   .values { gap: 1px; font-size: 13px; color: var(--dim); text-align: right }
   .values b, td:last-child { color: var(--link); font-weight: 620 }
   .interval { margin-top: 14px }
+  .interval strong { color: var(--ink); font-weight: 640 }
   .context { margin-top: 12px; color: var(--secondary); font-size: 14px; padding: 12px 14px; border-radius: 9px; background: var(--bg) }
   table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 14px; text-align: right }
   .table-panel { margin-top: 18px }
@@ -211,9 +259,14 @@
     .interactive { display: none }
     .row { padding: 6px 9px }
     .rows { gap: 0; margin-bottom: 0 }
-    .number { font-size: 30px }
-    .context { font-size: 13px; padding: 8px 10px }
+    .number { font-size: 30px; margin-top: 6px }
+    .context { font-size: 13px; padding: 8px 10px; margin-top: 8px }
     td, th { padding-block: 6px }
-    .table-panel { margin-top: 12px }
+    .panel { padding: 12px 16px }
+    .note, .caption, .table-panel, details { margin-top: 8px }
+    .small-study table { margin-top: 6px; font-size: 13px }
+    .small-study th, .small-study td { padding-block: 4px }
+    .small-study p { margin-top: 5px }
+    details { line-height: 1.35 }
   }
 </style>

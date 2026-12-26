@@ -97,6 +97,8 @@
   let file: Source = $derived.by(() => {
     switch (selection) {
       case "albums":
+        if (albumStudy === "sharing") return "reference-example";
+        if (albumStudy === "sqlite") return "reference-reader";
         return albumStudy === "index" ? "reference-index" : "references";
       case "spaces":
         return spaceStudy === "matrix" ? "space-transfers" : spaceStudy === "zip" ? "space-zip" : "space-paired";

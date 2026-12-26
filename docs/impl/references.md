@@ -20,6 +20,24 @@ It uses short records so you can follow the revisions. The
 [file tests](../../crates/fsync-e2e/tests/e2e/references.rs) also exercise
 byte ranges and changes of access during a read.
 
+### Replay the reader views
+
+Build the [offline report](benchmarks/README.md) and select **Albums →
+Sharing**. Step through all eight changes. **Empty album** means the
+reader can still see the collection after the photo is gone. **No access**
+in an album column means that collection is absent from the reader’s
+current view. A reader can keep a photo through a different collection.
+
+To regenerate the [24 observations](benchmarks/reference-example.csv),
+choose an unused path for the export. These rows come from queries on
+each reader’s local database after synchronization. The test compares
+them with the checked-in CSV, including the removal after reconnect.
+
+```sh
+cargo run --locked -p fsync-e2e --example albums -- --csv views.csv
+cargo test --locked -p fsync-e2e --example albums
+```
+
 ## Decide what to disclose
 
 Use ordinary [SQLite replication](sqlite.md) for private tables or when all

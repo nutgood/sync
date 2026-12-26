@@ -115,7 +115,7 @@ try {
   }
   if (show("albums")) {
     await go("albums");
-    for (const study of ["Reader", "Publisher"]) {
+    for (const study of ["Reader", "Publisher", "SQLite"]) {
       await click(study);
       const operation = page.getByLabel("Album operation");
       for (const value of await operation.locator("option").evaluateAll(options => options.map(o => o.value))) {
@@ -123,6 +123,8 @@ try {
         await capture("Albums · " + study);
       }
     }
+    await click("Sharing");
+    await capture("Albums · Sharing");
     await click("Large index");
     await capture("Albums · Large index");
   }

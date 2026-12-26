@@ -2,6 +2,8 @@
 
 See [Space transfers](space-transfers.md) for the managed and native
 storage comparison, raw folder timings and reproduction steps.
+[Shared albums](references.md) covers an interrupted reconnect, the
+cost of overlapping access and a 2.1 million link index.
 
 The [offline report](../../../drive/demo/performance/Performance.svelte)
 reads the recorded CSV files in this directory. It works directly from disk, with
@@ -41,6 +43,18 @@ node demo/performance/export.mjs ../dist/sync-performance.html --drive
 ```
 
 Both exports use the same output path.
+
+For the album report, run the following commands from `drive`.
+
+```sh
+npm run report:albums
+node demo/performance/export.mjs ../dist/sync-albums.html --albums
+```
+
+Open `dist/sync-albums.html` and choose **Sharing** for a replay of
+[one photo in two albums](../references.md). Follow the reader and
+publisher timings, then choose **SQLite** for the later receipt and
+cleanup changes. **Large index** opens the separate storage experiment.
 
 For an edition that opens on the standalone SDK, run the following
 commands from `drive`. The PDF contains the fourteen SDK pages.

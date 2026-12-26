@@ -33,12 +33,22 @@ import spaceZipBefore from "../../../docs/impl/benchmarks/space-zip-before.csv?r
 import spaceTransfers from "../../../docs/impl/benchmarks/space-transfers.csv?raw";
 import references from "../../../docs/impl/benchmarks/references.csv?raw";
 import referenceBaseline from "../../../docs/impl/benchmarks/reference-baseline.csv?raw";
+import readerViews from "../../../docs/impl/benchmarks/reference-example.csv?raw";
+import readerBefore from "../../../docs/impl/benchmarks/reference-reader-before.csv?raw";
+import readerAfter from "../../../docs/impl/benchmarks/reference-reader.csv?raw";
+import smallBefore from "../../../docs/impl/benchmarks/reference-small-before.csv?raw";
+import smallAfter from "../../../docs/impl/benchmarks/reference-small.csv?raw";
 import referenceIndex from "../../../docs/impl/benchmarks/reference-index.csv?raw";
 import spaceBaseline from "../../../docs/impl/benchmarks/space-baseline.csv?raw";
 
 export const sources = {
   references,
   "reference-baseline": referenceBaseline,
+  "reference-example": readerViews,
+  "reference-reader-before": readerBefore,
+  "reference-reader": readerAfter,
+  "reference-small-before": smallBefore,
+  "reference-small": smallAfter,
   "reference-index": referenceIndex,
   "space-paired": spacePaired,
   "space-paired-before": spacePairedBefore,
@@ -74,7 +84,7 @@ export const sources = {
 export type Source = keyof typeof sources;
 type Row = Record<string, string>;
 
-// These recorded numeric tables have no escaped delimiters or line breaks.
+// These recorded tables have no escaped delimiters or line breaks.
 export function rows(name: Source, count: number): Row[] {
   const raw = sources[name].trim();
   const [header, ...lines] = raw.split(/\r?\n/);

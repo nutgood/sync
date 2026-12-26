@@ -68,6 +68,8 @@ try {
     const mid = Math.floor(sorted.length / 2);
     return (sorted[mid] + sorted[sorted.length - 1 - mid]) / 2;
   };
+  const signedPercent = n => Math.abs(n) < 0.05 ? "0%" : (n < 0 ? "−" : "+") +
+    Math.abs(n).toLocaleString("en-US", {maximumFractionDigits: 1}) + "%";
   const format = (ms) => {
     if (ms < 1000) return (ms / 1000 * 1000).toLocaleString("en-US", {maximumFractionDigits: 0}) + " ms";
     if (ms < 60_000) return (ms / 1000).toLocaleString("en-US", {maximumFractionDigits: 2}) + " s";
@@ -179,8 +181,6 @@ try {
   assert.equal(await network.inputValue(), "remote");
   assert.equal(await page.locator(".rate").count(), 8);
   await enter("albums");
-  const albumTrials = rawRuns(await samples("references"));
-  const earlierAlbums = rawRuns(await samples("reference-baseline", 'a[download="sync-reference-baseline.csv"]'));
   const albumAction = page.getByLabel("Album operation");
   const requests = n => n.toLocaleString("en-US");
   const msLabel = ms => ms < 1 ? requests(Math.round(ms * 1000)) + " µs"
@@ -190,15 +190,39 @@ try {
     const unit = n >= 1e6 ? 1e6 : 1e3;
     return (n / unit).toLocaleString("en-US", { maximumSignificantDigits: 3 }) + (unit === 1e6 ? " MB" : " kB");
   };
-  for (const [group, count] of [["Reader", 6], ["Publisher", 7]]) {
+  for (const [group, count] of [["Reader", 6], ["Publisher", 7], ["SQLite", 7]]) {
     await click(group);
+    const sqlite = group === "SQLite";
+    const baseline = sqlite ? "reference-reader-before" : "reference-baseline";
+    const albumTrials = rawRuns(await samples(sqlite ? "reference-reader" : "references"));
+    const earlierAlbums = rawRuns(await samples(baseline, 'a[download="sync-' + baseline + '.csv"]'));
+    const original = sqlite && rawRuns(await samples("reference-small-before", 'a[download="sync-reference-small-before.csv"]'));
+    const latest = sqlite && rawRuns(await samples("reference-small", 'a[download="sync-reference-small.csv"]'));
     const phases = await albumAction.locator("option").evaluateAll(options => options.map(o => o.value));
     assert.equal(phases.length, count);
     for (const phase of phases) {
       await albumAction.selectOption(phase);
-      for (const [button, field, formatValue] of [
-        ["Time", "elapsedMs", msLabel], ["Requests", "requests", requests], ["Body bytes", "total", bytesLabel]
-      ]) {
+      if (sqlite) {
+        const rows = await page.locator(".small-study tbody tr").evaluateAll(lines =>
+          lines.map(line => [...line.cells].map(td => td.textContent.trim())));
+        assert.deepEqual(rows, [1, 10, 100].map(n => {
+          const match = r => +r.albums === n && r.phase === phase && r.mode === "shared";
+          const before = original.filter(match);
+          const after = latest.filter(match);
+          assert.equal(before.length, 12);
+          assert.equal(after.length, 12);
+          const paired = after.map(r => {
+            const elapsed = before.find(b => b.trial === r.trial).elapsedMs;
+            return {pct: 100 * (+r.elapsedMs / +elapsed - 1)};
+          });
+          return [String(n), msLabel(median(before, "elapsedMs")), msLabel(median(after, "elapsedMs")),
+            signedPercent(median(paired, "pct")), paired.filter(r => r.pct < 0).length + "/12"];
+        }), phase);
+      }
+      const metrics = phase === "cleanup"
+        ? [["Transactions", "pages", requests], ["Records", "processed", requests]]
+        : [["Requests", "requests", requests], ["Body bytes", "total", bytesLabel]];
+      for (const [button, field, formatValue] of [["Time", "elapsedMs", msLabel], ...metrics]) {
         await click(button);
         const pick = (source, n) => source.filter(r =>
           r.phase === phase && +r.albums === n && r.mode === "shared"
@@ -209,13 +233,40 @@ try {
         assert.deepEqual(actual.map(s => s.replaceAll(" ", "")), expected.map(s => s.replaceAll(" ", "")), phase + " " + field);
         const small = phase === "import" || phase === "edit";
         await page.locator(".rows .row").nth(small ? 0 : 3).click();
-        const value = formatValue(median(pick(albumTrials, small ? 1 : 1000), field));
+        const latest = pick(albumTrials, small ? 1 : 1000);
+        const byTrial = new Map(pick(earlierAlbums, small ? 1 : 1000).map(r => [r.trial, +r.elapsedMs]));
+        const changes = latest.map(r => ({ pct: 100 * (+r.elapsedMs / byTrial.get(r.trial) - 1) }));
+        assert.equal(await page.locator(".interval strong").innerText(), signedPercent(median(changes, "pct")));
+        const value = formatValue(median(latest, field));
         assert.ok((await page.locator(".number").innerText()).startsWith(value + " "));
       }
-      assert.equal(await page.locator(".table-panel tbody tr").count(),
+      assert.equal(await page.locator(".table-panel:not(.small-study) tbody tr").count(),
         ["import", "edit", "trash"].includes(phase) ? 3 : 0);
     }
   }
+  await click("Sharing");
+  const views = rawRuns(await samples("reference-example"));
+  assert.equal(views.length, 24);
+  const steps = page.locator(".step-list button");
+  assert.equal(await steps.count(), 8);
+  for (let i = 0; i < 8; i++) {
+    const visible = views.filter(r => +r.step === i + 1);
+    const actual = await page.locator(".views tbody tr").evaluateAll(lines =>
+      lines.map(line => [...line.cells].map(td => td.textContent.trim())));
+    assert.deepEqual(visible.map(r => r.reader), ["Alice", "Bob", "Charlie"]);
+    assert.deepEqual(actual, visible.map(r => [
+      r.reader, r.title || "No access",
+      ...["family", "vacation"].map(a => +r[a] ? r[a + "Caption"] || "Empty album" : "No access"),
+    ]));
+    assert.equal(await steps.nth(i).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".views .total").innerText(),
+      visible.filter(r => r.title).length + " of 3 readers can open the photo");
+    await click(i === 7 ? "Replay" : "Next change");
+  }
+  assert.ok(await page.getByRole("button", {name:"Previous change"}).isDisabled());
+  await steps.nth(4).click();
+  await click("Previous change");
+  assert.equal(await steps.nth(3).getAttribute("aria-pressed"), "true");
   await click("Large index");
   const large = rawRuns(await samples("reference-index"));
   assert.equal(await page.locator(".rates div").count(), large.filter(r => r.phase === "progress" && r.table === "links").length);
@@ -281,8 +332,7 @@ try {
           const values = matches.map(r => ({ old: read(old.get(key(r))), next: read(r) }));
           const gains = values.map(r => ({ percent: 100 * (r.next / r.old - 1) }));
           const n = median(gains, "percent");
-          const pct = Math.abs(n) < 0.05 ? "0%" : (n < 0 ? "−" : "+") +
-            Math.abs(n).toLocaleString("en-US", {maximumFractionDigits: 1}) + "%";
+          const pct = signedPercent(n);
           const wins = values.filter(r => r.next < r.old).length;
           return [label(median(values, "old")), label(median(values, "next")), pct, wins + " / " + values.length];
         });
@@ -637,7 +687,7 @@ try {
   await page.waitForURL(/#hosting\/reconnects$/);
   for (const [path, csv] of [
     ["drive/earlier", "streaming"], ["drive/upgrade", "split-transfers"],
-    ["albums/reader", "references"], ["albums/index", "reference-index"],
+    ["albums/sharing", "reference-example"], ["albums/reader", "references"], ["albums/sqlite", "reference-reader"], ["albums/index", "reference-index"],
     ["clients/exports", "exports"], ["hosting/reconnects", "reconnects"],
   ]) {
     await page.goto(pathToFileURL(input).href + "#" + path);
@@ -661,15 +711,15 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "earlier", "spaces", "paired", "zip", "albums", "publisher", "index", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
+    for (const tab of ["drive", "earlier", "spaces", "paired", "zip", "albums", "publisher", "sqlite", "sharing", "index", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
       const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", reconnects: "Reconnects", recovery: "Recovery" }[tab];
       const space = { spaces: "Overview", paired: "Local pairs", zip: "ZIP saves" }[tab];
-      const album = { albums: "Reader", publisher: "Publisher", index: "Large index" }[tab];
+      const album = { albums: "Reader", publisher: "Publisher", sqlite: "SQLite", sharing: "Sharing", index: "Large index" }[tab];
       await enter(space ? "spaces" : album ? "albums" : tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
       if (space) await click(space);
       if (album) await click(album);
       if (tab === "publisher") await albumAction.selectOption("import");
-      if (tab === "albums") await albumAction.selectOption("reconnect");
+      if (tab === "albums" || tab === "sqlite") await albumAction.selectOption("reconnect");
       if (hosting) await click(hosting);
       if (tab === "drive") await click("Release upgrade");
       if (tab === "earlier") await click("Earlier clients");

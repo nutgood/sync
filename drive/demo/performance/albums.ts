@@ -2,24 +2,24 @@ import { rows } from "./data";
 import { clock, fmt, median, size } from "./format";
 
 export const studies = [
+  { key: "sharing", label: "Sharing" },
   { key: "reader", label: "Reader" },
   { key: "publisher", label: "Publisher" },
+  { key: "sqlite", label: "SQLite" },
   { key: "index", label: "Large index" },
 ];
-export const measures = [
-  { key: "time", label: "Time" },
-  { key: "requests", label: "Requests" },
-  { key: "bytes", label: "Body bytes" },
+const cleanup = { key: "cleanup", label: "Reclaim index entries" };
+const readOperations = [
+  { key: "editRead", label: "Read a title change" },
+  { key: "editRemoteRead", label: "Read an edit · 150 ms" },
+  { key: "snapshot", label: "Open all albums" },
+  { key: "reconnect", label: "Resume after a lost reply · 150 ms" },
+  { key: "rotateRead", label: "Read the first edit after linking" },
+  { key: "trashRead", label: "Apply a deletion" },
 ];
 export const phases = {
-  reader: [
-    { key: "editRead", label: "Read a title change" },
-    { key: "editRemoteRead", label: "Read an edit · 150 ms" },
-    { key: "snapshot", label: "Open all albums" },
-    { key: "reconnect", label: "Resume after a lost reply · 150 ms" },
-    { key: "rotateRead", label: "Read the first edit after linking" },
-    { key: "trashRead", label: "Apply a deletion" },
-  ],
+  reader: readOperations,
+  sqlite: [...readOperations, cleanup],
   publisher: [
     { key: "import", label: "Import albums and links" },
     { key: "checkpoint", label: "Sign a checkpoint" },
@@ -27,18 +27,29 @@ export const phases = {
     { key: "edit", label: "Edit a title" },
     { key: "editRemote", label: "Edit a title · 150 ms" },
     { key: "trash", label: "Delete the photo" },
-    { key: "cleanup", label: "Reclaim index entries" },
+    cleanup,
   ],
 };
 const trials = 8;
-const before = rows("reference-baseline", trials * 80);
-const after = rows("references", trials * 80);
+const batches = {
+  before: rows("reference-baseline", trials * 80),
+  after: rows("references", trials * 80),
+};
+const sqlite = {
+  before: rows("reference-reader-before", trials * 80),
+  after: rows("reference-reader", trials * 80),
+};
+const smallTrials = 12;
+const small = {
+  before: rows("reference-small-before", smallTrials * 60),
+  after: rows("reference-small", smallTrials * 60),
+};
 type Sample = Record<string, string>;
 const numbers = [1, 10, 100, 1000];
-const stats = (source: Sample[], n: number, phase: string, mode = "shared") => {
+const stats = (source: Sample[], n: number, phase: string, mode = "shared", expected = trials) => {
   const runs = source.filter(r => r.phase === phase && +r.albums === n && r.mode === mode);
   runs.sort((a, b) => +a.trial - +b.trial);
-  if (runs.length !== trials || runs.some((r, i) => +r.trial !== i + 1))
+  if (runs.length !== expected || runs.some((r, i) => +r.trial !== i + 1))
     throw new Error("Missing or duplicate album measurement");
   const values = (key: string) => runs.map(r => +r[key]);
   const middle = (key: string) => median(values(key));
@@ -62,15 +73,34 @@ const stats = (source: Sample[], n: number, phase: string, mode = "shared") => {
 };
 export type Stats = ReturnType<typeof stats>;
 export const time = (ms: number) => ms < 1 ? fmt(ms * 1000, 0) + " µs" : ms < 100 ? fmt(ms) + " ms" : clock(ms / 1000);
-export function comparison(phase: string, measure: string, focus: number) {
-  const metric = measure === "bytes" ? "bytes" : measure === "requests" ? "requests" : "time";
-  const display = (x: number) => metric === "bytes" ? size(x) : metric === "requests" ? fmt(x) : time(x);
+const elapsed = { key: "time", label: "Time", format: time } as const;
+const network = [
+  elapsed,
+  { key: "requests", label: "Requests", format: fmt },
+  { key: "bytes", label: "Body bytes", format: size },
+] as const;
+const reclaim = [
+  elapsed,
+  { key: "pages", label: "Transactions", format: fmt },
+  { key: "completed", label: "Records", format: fmt },
+] as const;
+
+function paired(before: Sample[], after: Sample[], n: number, phase: string, count: number) {
+  const baseline = stats(before, n, phase, "shared", count);
+  const current = stats(after, n, phase, "shared", count);
+  const changes = current.times.map((t, i) => 100 * (t / baseline.times[i] - 1));
+  return { n, current, baseline, faster: changes.filter(c => c < 0).length, change: median(changes) };
+}
+
+export function comparison(study: string, phase: string, measure: string, focus: number) {
+  const { before, after } = study === "sqlite" ? sqlite : batches;
+  const measures = phase === "cleanup" ? reclaim : network;
+  const { key: metric, format: display } = measures.find(m => m.key === measure) ?? elapsed;
   const points = numbers.map(n => {
-    const current = stats(after, n, phase);
-    const baseline = stats(before, n, phase);
-    const faster = current.times.filter((t, i) => t < baseline.times[i]).length;
+    const pair = paired(before, after, n, phase, trials);
+    const { current, baseline } = pair;
     return {
-      n, current, baseline, faster, now: current[metric], then: baseline[metric],
+      ...pair, now: current[metric], then: baseline[metric],
       a: display(baseline[metric]), b: display(current[metric]),
     };
   });
@@ -82,7 +112,10 @@ export function comparison(phase: string, measure: string, focus: number) {
       ]
     : [];
   return {
-    points, control,
+    points, control, measures, metric,
+    small: study === "sqlite"
+      ? [1, 10, 100].map(n => paired(small.before, small.after, n, phase, smallTrials))
+      : [],
     maximum: Math.max(1, ...points.flatMap(p => [p.now, p.then])),
     selected: points.find(p => p.n === focus)!,
   };
