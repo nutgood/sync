@@ -28,6 +28,9 @@ pub struct SharedLink {
     /// Digest for compare-and-set updates of these attributes.
     pub revision: Hash32,
     approval: Hash32,
+    // The reader only gets the latest annotation. It can prove one
+    // adjacent owner update, never continuity across a missing revision.
+    pub(super) previous: Option<Box<Hash32>>,
     policy: (Hash32, Policy),
 }
 
@@ -548,6 +551,7 @@ impl Subscription {
                     return Err(invalid());
                 };
                 let mut version = approval;
+                let mut previous = None;
                 let mut attrs = &l.attributes;
                 let mut epoch = &l.audience;
                 if let Some(signed) = attributes.as_ref() {
@@ -563,6 +567,11 @@ impl Subscription {
                     }
                     lib.verify_annotation(signed, &a.audience).await?;
                     version = signed.statement.digest();
+                    if signed.statement.author.account == self.scope.owner
+                        && a.audience != l.audience
+                    {
+                        previous = Some(Box::new(a.previous));
+                    }
                     attrs = &a.attributes;
                     epoch = &a.audience;
                 }
@@ -575,6 +584,7 @@ impl Subscription {
                     attributes: data,
                     public: attrs.public.clone(),
                     revision: version,
+                    previous,
                     approval,
                     policy: (l.policy_hash, p.clone()),
                 };

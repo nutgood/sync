@@ -984,10 +984,25 @@ impl Binding {
                             lib.refresh().await?;
                             refresh = false;
                         }
-                    } else if !self.follow(lib, 1_048_576).await?.complete {
-                        return Err(Error::Policy(
-                            "Finish refreshing the shared view before sending an edit",
-                        ));
+                    } else {
+                        let page = self.follow(lib, 1_048_576).await?;
+                        if !page.complete {
+                            return Err(Error::Policy(
+                                "Finish refreshing the shared view before sending an edit",
+                            ));
+                        }
+                        if !page.idle && d.kind == Operation::Annotate {
+                            // A verified renewal may have advanced this
+                            // draft's base in the feed transaction.
+                            let current = self
+                                .drafts(d.sequence.saturating_sub(1), 1)?
+                                .pop()
+                                .ok_or(Error::Stale)?;
+                            d.expected = current.expected;
+                            if d != current {
+                                return Err(Error::Stale);
+                            }
+                        }
                     }
                     if self.already_removed(lib, &d)? {
                         accepted += 1;

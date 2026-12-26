@@ -2298,3 +2298,56 @@ fn only_verified_reencryption_preserves_owner_caption_and_label_drafts() {
         );
     })
 }
+
+#[test]
+fn contributor_drafts_follow_only_an_adjacent_unchanged_owner_renewal() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "contributor").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Writer; 2]).await;
+        guest.net.set_offline(true);
+        change(
+            &mut view,
+            &format!("UPDATE album_assets SET caption='Offline' WHERE {FAMILY}"),
+        );
+        assert_eq!(view.status().unwrap().pending, 2);
+        // A genuine intervening edit to just one of the two records.
+        change(
+            &mut db,
+            "UPDATE album_assets SET caption='Remote' WHERE album_id=x'01' AND asset_id=x'20'",
+        );
+        db.flush(&mut lib, 1).await.unwrap();
+        let family = owner.sync.space("Family").await.unwrap();
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.provision(family.id(), 32).await.unwrap();
+        guest.net.set_offline(false);
+        guest.flush().await;
+        let result = view.flush(&mut reader, 4).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.conflicts, result.pending),
+            (1, 1, 1)
+        );
+        let draft = view.drafts(0, 1).unwrap().pop().unwrap();
+        assert_eq!(
+            draft.conflict,
+            Some(fsync_sqlite::references::Conflict::Changed)
+        );
+        assert_eq!(draft.caption.as_deref(), Some("Offline"));
+        db.refresh(&mut lib).await.unwrap();
+        for (id, name) in [(16, "Offline"), (32, "Remote")] {
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!(
+                        "SELECT caption FROM album_assets WHERE album_id=x'01' AND asset_id=x'{id:02x}'"
+                    )
+                ),
+                V::Text(name.into())
+            );
+        }
+    })
+}

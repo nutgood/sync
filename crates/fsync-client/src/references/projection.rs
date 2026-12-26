@@ -32,6 +32,10 @@ pub enum Row<'a> {
         key: &'a LinkKey,
         /// Signed attribute head.
         revision: Hash32,
+        /// For a reader, the signed predecessor of an owner annotation
+        /// under a later audience. Check old and new attributes for exact
+        /// equality before carrying a pending edit forward.
+        previous: Option<Hash32>,
         /// Protected local fields.
         attributes: Option<Cow<'a, [u8]>>,
         /// Only fields the policy discloses.
@@ -64,6 +68,7 @@ impl<'a> Row<'a> {
         Self::Link {
             key: &l.key,
             revision: l.revision,
+            previous: l.previous.as_deref().copied(),
             attributes: l.attributes.as_deref().map(Cow::Borrowed),
             public: &l.public,
         }
@@ -266,6 +271,7 @@ impl Library {
                 Ok(Row::Link {
                     key: &l.key,
                     revision,
+                    previous: None,
                     attributes: data.map(Cow::Owned),
                     public: &l.attributes.public,
                 })

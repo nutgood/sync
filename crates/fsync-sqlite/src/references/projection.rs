@@ -220,6 +220,7 @@ impl Binding {
                 Row::Link {
                     key,
                     revision,
+                    previous,
                     attributes,
                     public,
                 } => {
@@ -236,6 +237,29 @@ impl Binding {
                     let album = local_id(db, 2, &key.collection, false)?;
                     let asset = local_id(db, 1, &key.object, false)?;
                     let (position, caption) = payload::read_link(&data)?;
+                    if !self.publisher
+                        && let Some(prior) = previous
+                    {
+                        // Compare with the committed image, not the user's
+                        // tentative values. Never jump over an intermediate
+                        // revision, replace an ambiguous dispatch or move
+                        // an edit onto a newly approved link.
+                        db.prepare_cached(
+                            "UPDATE __fsync_ref_queue SET expected=?1
+                             WHERE target=?2 AND expected=?3 AND kind=3 AND action=2
+                             AND conflict=0 AND sent=0 AND operation IS NULL
+                             AND EXISTS (SELECT 1 FROM __fsync_ref_links
+                                WHERE token=?2 AND head=?3 AND active<>0
+                                AND position IS ?4 AND caption IS ?5)",
+                        )?
+                        .execute(params![
+                            revision.as_ref(),
+                            key.id.as_ref(),
+                            prior.as_ref(),
+                            position,
+                            caption
+                        ])?;
+                    }
                     // A new association between the same two endpoints is
                     // a new lifetime, including its device-only columns.
                     db.prepare_cached(&format!("DELETE FROM main.{links}
