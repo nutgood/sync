@@ -883,3 +883,75 @@ fn committed_update_repairs_only_the_surviving_direct_grant() {
         assert!(a.read(&photo, after.record, Some(&direct)).await.is_err());
     });
 }
+
+#[test]
+fn enrollment_and_duplicate_survive_lost_replies() {
+    use fsync_e2e::{Action, Matcher};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let source = owner.sync.space("Photos").await.unwrap();
+        let id = source.id();
+        let approval = Approval {
+            migration: Hash32([42; 32]),
+            confidentiality: source.confidentiality().unwrap(),
+            retention_ms: 86_400_000,
+        };
+        let commit = Matcher::any("/v1/references/commit");
+        let lost = owner.net.on_http(commit.clone(), |_, _| Action::Drop);
+        assert!(
+            owner
+                .sync
+                .create_reference_library(&source, approval)
+                .await
+                .is_err()
+        );
+        owner.net.remove(lost);
+        drop(source);
+        let owner = owner.restart(&env).await;
+        let source = owner.sync.space_by_id(id).await.unwrap();
+        let (original, pending) = owner.sync.reference_enrollment(id).await.unwrap().unwrap();
+        assert_eq!(original.pending().await.unwrap()[0].id(), pending.id());
+        let mismatch = Approval {
+            migration: Hash32([43; 32]),
+            ..approval
+        };
+        assert!(
+            owner
+                .sync
+                .create_reference_library(&source, mismatch)
+                .await
+                .is_err()
+        );
+        let mut lib = owner
+            .sync
+            .create_reference_library(&source, approval)
+            .await
+            .unwrap();
+        assert_eq!(lib.scope(), original.scope());
+        assert!(lib.pending().await.unwrap().is_empty());
+        let again = owner
+            .sync
+            .create_reference_library(&source, approval)
+            .await
+            .unwrap();
+        assert_eq!(lib.scope(), again.scope());
+
+        let rel = lib.declare(Sharing::IndexOnly, vec![]).await.unwrap();
+        let photo = lib.create(b"First snow").await.unwrap();
+        let album = lib.collection(id, b"Family").await.unwrap();
+        let key = lib.link(rel, &album, &photo, b"", vec![]).await.unwrap();
+        let duplicate = lib
+            .prepare_link(rel, &album, &photo, b"", vec![])
+            .await
+            .unwrap();
+        let lost = owner.net.on_http(commit, |_, _| Action::Drop);
+        assert!(lib.submit(duplicate).await.is_err());
+        owner.net.remove(lost);
+        lib.unlink(&key).await.unwrap();
+        let retry = lib.pending().await.unwrap().pop().unwrap();
+        assert_eq!(lib.submit(retry).await.unwrap().existing, Some(key.id));
+        assert!(lib.link_revision(&key).is_err());
+        assert!(lib.pending().await.unwrap().is_empty());
+    });
+}

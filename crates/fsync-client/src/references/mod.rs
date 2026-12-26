@@ -119,12 +119,74 @@ pub struct Library {
 }
 
 impl Sync {
-    /// Start a new disclosed graph without inspecting or uploading existing application rows.
+    /// Enroll without uploading existing application rows. Retrying on this
+    /// device with the same approval returns the original library, even if
+    /// the response was lost after the server committed the enrollment.
     pub async fn create_reference_library(
         &self,
         source: &Space,
         approval: Approval,
     ) -> Result<Library, Error> {
+        let (mut lib, pending) = self.prepare_reference_library(source, approval).await?;
+        lib.submit(pending).await?;
+        Ok(lib)
+    }
+
+    fn enrollment_key(&self, source: SpaceId) -> Result<Vec<u8>, Error> {
+        let id = self.inner.ready_identity()?;
+        Ok([
+            b"reference/1/enrollment/".as_slice(),
+            &id.account_id().0,
+            &id.device_id().0,
+            &source.0,
+        ]
+        .concat())
+    }
+
+    /// Recover a device's original signed enrollment by source. This is a
+    /// local lookup and cannot grant access to new spaces or policies.
+    pub async fn reference_enrollment(
+        &self,
+        source: SpaceId,
+    ) -> Result<Option<(Library, Pending)>, Error> {
+        let Some(row) = self.inner.db.secret(&self.enrollment_key(source)?).await? else {
+            return Ok(None);
+        };
+        let pending = Pending(from_slice(&row.data.0).map_err(|_| invalid())?);
+        let s = pending.statement();
+        let Action::Enroll(e) = &s.action else {
+            return Err(invalid());
+        };
+        let id = self.inner.ready_identity()?;
+        if s.author.account != id.account_id()
+            || s.author.device != id.device_id()
+            || e.source.space != source
+            || e.namespace != self.inner.config.namespace
+            || e.instance != self.inner.api.api_base()?
+        {
+            return Err(invalid());
+        }
+        let lib = self.reference_library(Scope {
+            owner: s.author.account,
+            library: s.library,
+            enrollment: pending.record(),
+            confidentiality: if e.readable {
+                Confidentiality::Plaintext
+            } else {
+                Confidentiality::E2ee
+            },
+        })?;
+        Ok(Some((lib, pending)))
+    }
+
+    /// Build an enrollment without disclosing it. Save the returned scope
+    /// alongside the approval, then call [`Library::submit`]. No application
+    /// row is inspected. An interrupted enrollment keeps its operation ID.
+    pub async fn prepare_reference_library(
+        &self,
+        source: &Space,
+        approval: Approval,
+    ) -> Result<(Library, Pending), Error> {
         if !Rc::ptr_eq(&self.inner, &source.inner)
             || source.confidentiality()? != approval.confidentiality
             || approval.migration.is_zero()
@@ -132,6 +194,18 @@ impl Sync {
             return Err(Error::InvalidArgument(
                 "verify the migration and source profile first".into(),
             ));
+        }
+        if let Some((lib, pending)) = self.reference_enrollment(source.id()).await? {
+            let Action::Enroll(e) = &pending.statement().action else {
+                return Err(invalid());
+            };
+            if e.retention_ms != approval.retention_ms
+                || e.migration != approval.migration
+                || lib.scope.confidentiality != approval.confidentiality
+            {
+                return Err(changed());
+            }
+            return Ok((lib, pending));
         }
         let owner = self.inner.ready_identity()?.account_id();
         let mut lib = self.reference_library(Scope {
@@ -151,8 +225,7 @@ impl Sync {
         };
         let pending = lib.prepare(Action::Enroll(enrollment), None, vec![])?;
         lib.scope.enrollment = pending.record();
-        lib.submit(pending).await?;
-        Ok(lib)
+        Ok((lib, pending))
     }
 
     /// Open a trusted scope. This operation never enrolls a space or discloses a row.

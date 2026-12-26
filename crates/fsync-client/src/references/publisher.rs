@@ -157,6 +157,29 @@ impl Library {
             return Err(invalid());
         }
         let mut batch = WriteBatch::default();
+        // A device can enroll a source only once. Serialize the local
+        // comparison and write, but never hold the lock over the network.
+        let mut _guard = None;
+        if let Action::Enroll(plan) = &p.statement().action {
+            let sync = Sync {
+                inner: self.inner.clone(),
+            };
+            _guard = Some(self.inner.create_lock.lock().await);
+            if self.scope.enrollment != p.record()
+                || sync
+                    .reference_enrollment(plan.source.space)
+                    .await?
+                    .is_some_and(|(_, saved)| saved.record() != p.record())
+            {
+                return Err(changed());
+            }
+            store::put_secret(
+                &mut batch,
+                &sync.enrollment_key(plan.source.space)?,
+                "reference-enrollment",
+                p.0.to_cbor(),
+            );
+        }
         store::put_secret(
             &mut batch,
             &self.outbox_key(p.id())?,
@@ -170,7 +193,49 @@ impl Library {
     /// Commit the logical change and check its inclusion. Reader wraps stay local.
     pub async fn authorize(&mut self, p: &Pending) -> Result<Receipt, Error> {
         self.stage(p).await?;
-        let r: Receipt = self.request("commit", &p.0.operation).await?;
+        let r: Receipt = match self.request("commit", &p.0.operation).await {
+            Ok(r) => r,
+            Err(error) => {
+                // Only discard a definitive precondition rejection of an
+                // internally reproducible record. Timeouts, lost replies and
+                // errors verifying a success must keep the signed request.
+                if matches!(
+                    error.code(),
+                    Some(ErrorCode::PolicyChanged | ErrorCode::RevisionConflict | ErrorCode::Gone)
+                ) {
+                    match &p.statement().action {
+                        Action::Enroll(plan) => {
+                            let sync = Sync {
+                                inner: self.inner.clone(),
+                            };
+                            let _guard = self.inner.create_lock.lock().await;
+                            if sync
+                                .reference_enrollment(plan.source.space)
+                                .await?
+                                .is_some_and(|(_, saved)| saved.record() == p.record())
+                                && self
+                                    .inner
+                                    .db
+                                    .get_rec::<Receipt>(table::META, &self.local(b'p')?)
+                                    .await?
+                                    .is_none()
+                            {
+                                let mut batch = WriteBatch::default();
+                                batch.delete(
+                                    table::SECRETS,
+                                    sync.enrollment_key(plan.source.space)?,
+                                );
+                                batch.delete(table::SECRETS, self.outbox_key(p.id())?);
+                                self.inner.db.commit(batch).await?;
+                            }
+                        }
+                        Action::Certify(_) | Action::Checkpoint(_) => self.discard(p.id()).await?,
+                        _ => {}
+                    }
+                }
+                return Err(error);
+            }
+        };
         if r.record != p.record() || r.operation != p.id() || r.cut == 0 {
             return Err(invalid());
         }
@@ -183,13 +248,10 @@ impl Library {
                 let Action::Link(l) = &p.statement().action else {
                     return Err(invalid());
                 };
-                let (_, existing) = self.graph.links.get(&id).ok_or_else(invalid)?;
-                if existing.key.collection != l.key.collection
-                    || existing.key.policy != l.key.policy
-                    || existing.key.object != l.key.object
-                {
+                if r.policy != p.statement().policy {
                     return Err(invalid());
                 }
+                self.verify_duplicate(id, &l.key, r.cut).await?;
             } else {
                 let key = [self.local(b'j')?.as_slice(), &r.cut.to_be_bytes()].concat();
                 let expected = Change::Operation(Bytes(p.0.operation.to_cbor()));
@@ -211,6 +273,37 @@ impl Library {
             }
         }
         Ok(r)
+    }
+
+    // A retry can arrive after an acknowledged duplicate was removed. In
+    // that case check its lifetime at the receipt cut in the verified journal.
+    async fn verify_duplicate(&self, id: RefId, expected: &LinkKey, cut: u64) -> Result<(), Error> {
+        let mut key = expected.clone();
+        key.id = id;
+        if let Some((_, link)) = self.graph.links.get(&id) {
+            return (link.key == key).then_some(()).ok_or_else(invalid);
+        }
+        let prefix = self.local(b'j')?;
+        for i in (1..=cut).rev() {
+            let k = [prefix.as_slice(), &i.to_be_bytes()].concat();
+            let change = self
+                .inner
+                .db
+                .get_rec::<Change>(table::META, &k)
+                .await?
+                .ok_or_else(invalid)?;
+            if let Change::Operation(bytes) = change {
+                let op: Signed = from_slice(&bytes.0).map_err(|_| invalid())?;
+                match op.statement.action {
+                    Action::Unlink(k) if k.id == id => return Err(invalid()),
+                    Action::Link(l) if l.key.id == id => {
+                        return (l.key == key).then_some(()).ok_or_else(invalid);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(invalid())
     }
 
     async fn release(&self, p: &Pending, receipt: &Receipt) -> Result<(), Error> {

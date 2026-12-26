@@ -329,7 +329,22 @@ impl TamperHandle {
     }
 
     fn template(method: MethodKey, url: &str) -> Option<&'static str> {
-        calls::template_of(method, calls::url_path(url))
+        let path = calls::url_path(url);
+        // Extension routes are deliberately outside the core conformance
+        // suite's fixed call list. Allow fault injection by exact route.
+        if method == MethodKey::Post {
+            for route in [
+                "/v1/references/commit",
+                "/v1/references/history",
+                "/v1/references/deliver",
+                "/v1/references/follow",
+            ] {
+                if path == route {
+                    return Some(route);
+                }
+            }
+        }
+        calls::template_of(method, path)
     }
 
     fn log_call(&self, method: MethodKey, url: &str) {
