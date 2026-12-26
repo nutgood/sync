@@ -80,6 +80,7 @@ impl Library {
         // At most a one-byte tag plus a u16 count per array.
         let (mut signed, mut delivery) = (3, 3);
         let mut start = None;
+        let mut audiences = BTreeMap::new();
         let mut head = self.graph.policy();
         let first = &rows[0];
         for row in &rows[..limit] {
@@ -89,7 +90,13 @@ impl Library {
             let p = match row {
                 NewRow::Object(data) => self.prepare_create(data)?,
                 NewRow::Collection(space, name) => {
-                    let action = self.new_collection(*space, name).await?;
+                    let epoch = match audiences.entry(*space) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(self.publication_epoch(*space).await?)
+                        }
+                        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                    };
+                    let action = self.new_collection(epoch.clone(), name)?;
                     self.prepare_at(head.clone(), action, None, vec![])?
                 }
                 NewRow::Link {
@@ -132,7 +139,7 @@ impl Library {
                 || delivery > MAX_SIGNED_BYTES
                 || entries
                     .first()
-                    .is_some_and(|first: &Pending| first.0.openings.is_empty() == needs_delivery)
+                    .is_some_and(|first: &Pending| first.deliveries() != needs_delivery)
             {
                 break;
             }
@@ -150,8 +157,18 @@ impl Library {
         if self.inner.ready_identity()?.account_id() != self.scope.owner {
             return Err(Error::KeyUnavailable);
         }
+        let signer = self.inner.ready_identity()?.device_id();
+        let mut dirty = false;
+        let mut batch = WriteBatch::default();
         for p in &group.0 {
-            self.stage(p).await?;
+            if p.statement().library != self.scope.library || p.statement().author.device != signer
+            {
+                return Err(invalid());
+            }
+            dirty |= self.queue_outbox(&mut batch, p).await?;
+        }
+        if dirty {
+            self.inner.db.commit(batch).await?;
         }
         Ok(())
     }

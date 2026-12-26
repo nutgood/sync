@@ -242,6 +242,17 @@ impl Library {
                 p.0.to_cbor(),
             );
         }
+        if self.queue_outbox(&mut batch, p).await? {
+            self.inner.db.commit(batch).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn queue_outbox(
+        &self,
+        batch: &mut WriteBatch,
+        p: &Pending,
+    ) -> Result<bool, Error> {
         let key = self.outbox_key(p.id())?;
         let kind = if p.is_maintenance() {
             MAINTENANCE
@@ -253,14 +264,13 @@ impl Library {
             && let Some(saved) = self.inner.db.secret(&key).await?
         {
             return if saved.kind == kind && saved.data.0 == bytes {
-                Ok(())
+                Ok(false)
             } else {
                 Err(invalid())
             };
         }
-        store::put_secret(&mut batch, &key, kind, bytes);
-        self.inner.db.commit(batch).await?;
-        Ok(())
+        store::put_secret(batch, &key, kind, bytes);
+        Ok(true)
     }
 
     /// Commit the logical change and check its inclusion. Reader wraps stay local.
@@ -640,15 +650,11 @@ impl Library {
         audience: SpaceId,
         name: &[u8],
     ) -> Result<Pending, Error> {
-        self.prepare(self.new_collection(audience, name).await?, None, vec![])
+        let audience = self.publication_epoch(audience).await?;
+        self.prepare(self.new_collection(audience, name)?, None, vec![])
     }
 
-    pub(super) async fn new_collection(
-        &self,
-        audience: SpaceId,
-        name: &[u8],
-    ) -> Result<Action, Error> {
-        let audience = self.publication_epoch(audience).await?;
+    pub(super) fn new_collection(&self, audience: Epoch, name: &[u8]) -> Result<Action, Error> {
         let endpoint = Endpoint {
             id: random_id()?,
             incarnation: 1,
@@ -685,7 +691,7 @@ impl Library {
     // The control head commits to every enrolled membership change. Reuse
     // an already verified epoch only when it matches both local authorities.
     // The server checks this head and the keyring again in the commit.
-    async fn publication_epoch(&self, space: SpaceId) -> Result<Epoch, Error> {
+    pub(super) async fn publication_epoch(&self, space: SpaceId) -> Result<Epoch, Error> {
         if let Some(current) = self.graph.epochs.get(&space)
             && self.view(space).is_ok()
             && self.epoch(space, false).await? == *current
