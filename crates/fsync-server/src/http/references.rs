@@ -155,19 +155,29 @@ async fn attest(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     Ok(reply(receipt))
 }
 
+fn feed_request(st: &AppState, a: &Authed) -> ApiResult<(Follow, bool)> {
+    if let Ok(request) = body::<FollowWithReferences>(st, a) {
+        if request.version != VERSION {
+            return Err(ApiError::invalid("unsupported reference page format"));
+        }
+        return Ok((request.request, true));
+    }
+    Ok((body::<Follow>(st, a)?, false))
+}
+
 async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
-    let d: Follow = body(&st, &a)?;
+    let (d, reuse) = feed_request(&st, &a)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
-        references::follow(&st, tx, &a.principal, &d)
+        references::follow(&st, tx, &a.principal, &d, reuse)
     })
     .await?;
     Ok(reply(receipt))
 }
 
 async fn compact(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
-    let d: Follow = body(&st, &a)?;
+    let (d, reuse) = feed_request(&st, &a)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
-        references::compact(&st, tx, &a.principal, &d)
+        references::compact(&st, tx, &a.principal, &d, reuse)
     })
     .await?;
     Ok(reply(receipt))

@@ -72,6 +72,7 @@ pub(crate) fn discovery_doc() -> InstanceDocument {
             shared_refs: None,
             shared_ref_grants: None,
             shared_ref_batch: None,
+            shared_ref_pages: None,
             min_pack_bytes: 0,
         },
         metering_keys: Vec::new(),

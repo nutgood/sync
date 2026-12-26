@@ -439,6 +439,7 @@ struct Scan<'a> {
     epochs: BTreeMap<SpaceId, Option<Epoch>>,
     head: Option<(RefId, Hash32)>,
     usable: bool,
+    records: Option<PageRecords>,
     expires: Ms,
 }
 impl Scan<'_> {
@@ -474,6 +475,7 @@ impl Scan<'_> {
         c: &Cursor,
         k: &[u8],
         v: &[u8],
+        first_ready: bool,
     ) -> ApiResult<Option<Frame>> {
         let id = c.library;
         Ok(Some(match c.stage {
@@ -541,19 +543,25 @@ impl Scan<'_> {
                     self.req.material(tx, &obj, &row, &path, &audience)?
                 };
                 self.usable = self.lib.readable || material.is_some();
-                Frame::Path(Bytes(
-                    FeedPath {
-                        object,
-                        revision: obj.revision,
-                        item,
-                        approval,
-                        policy,
-                        attributes,
-                        audience,
-                        material,
-                    }
-                    .to_cbor(),
-                ))
+                if first_ready && !self.usable && c.object == self.head {
+                    // We signaled this revision is preparing. Omitted paths
+                    // must never seed the page's reference table.
+                    return Ok(None);
+                }
+                let evidence = FeedPath {
+                    object,
+                    revision: obj.revision,
+                    item,
+                    approval,
+                    policy,
+                    attributes,
+                    audience,
+                    material,
+                };
+                match &mut self.records {
+                    Some(records) => records.encode_path(evidence),
+                    None => Frame::Path(Bytes(evidence.to_cbor())),
+                }
             }
         }))
     }
@@ -583,13 +591,7 @@ impl Scan<'_> {
             let ended = rows.len() < requested;
             for (k, v) in rows {
                 left -= 1;
-                if let Some(frame) = self.frame(tx, c, &k, &v).or_else(hidden)? {
-                    if first_ready && !self.usable && c.object == self.head {
-                        // We already signaled this revision is preparing.
-                        // Keep looking for an independent usable path.
-                        c.last = k;
-                        continue;
-                    }
+                if let Some(frame) = self.frame(tx, c, &k, &v, first_ready).or_else(hidden)? {
                     let size = frame.to_cbor().len();
                     if bytes + size > budget {
                         if page.frames.is_empty() {
@@ -669,8 +671,9 @@ pub fn follow(
     tx: &mut dyn WriteTx,
     p: &Principal,
     q: &Follow,
+    reuse: bool,
 ) -> ApiResult<Page> {
-    follow_inner(state, tx, p, q, false)
+    follow_inner(state, tx, p, q, false, reuse)
 }
 
 /// Rebuild a complete subscriber's local journal under unchanged authority.
@@ -681,8 +684,9 @@ pub fn compact(
     tx: &mut dyn WriteTx,
     p: &Principal,
     q: &Follow,
+    reuse: bool,
 ) -> ApiResult<Page> {
-    follow_inner(state, tx, p, q, true)
+    follow_inner(state, tx, p, q, true, reuse)
 }
 
 fn follow_inner(
@@ -691,6 +695,7 @@ fn follow_inner(
     p: &Principal,
     q: &Follow,
     compact: bool,
+    reuse: bool,
 ) -> ApiResult<Page> {
     if !state.cfg.shared_ref_grants {
         return Err(ApiError::not_found());
@@ -843,6 +848,7 @@ fn follow_inner(
         epochs: BTreeMap::new(),
         head: None,
         usable: false,
+        records: reuse.then(PageRecords::default),
         expires: c.expires,
     };
     scan.fill(tx, &mut c, &mut page, budget)?;

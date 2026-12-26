@@ -598,6 +598,37 @@ fn interrupted_feed_requires_all_pages_and_rechecks_scopes() {
         assert!(sub.progress().verified);
         assert_eq!(items, 1);
         assert_eq!(sub.catalog().unwrap().links.len(), 8);
+        // The first path in each page is self-contained, even on page N.
+        // Reconstruct a legacy-format journal and replay it offline through
+        // exactly the same authorization and checkpoint checks.
+        let mut expanded = Subscription::new(scope, None, [family]);
+        let mut substitutions = 0;
+        for (n, raw) in stored.iter().enumerate() {
+            let mut page: Page = from_slice(raw).unwrap();
+            let mut records = fsync_proto::references::PageRecords::default();
+            for frame in &mut page.frames {
+                if matches!(frame, Frame::Path(_) | Frame::Repeated(_)) {
+                    if matches!(frame, Frame::Repeated(_)) {
+                        assert!(
+                            fsync_proto::references::PageRecords::default()
+                                .decode_path(frame)
+                                .is_none()
+                        );
+                        substitutions += 1;
+                    }
+                    let path = records.decode_path(frame).unwrap();
+                    assert!(path.policy.is_some() && path.material.is_some());
+                    *frame = Frame::Path(fsync_proto::Bytes(path.to_cbor()));
+                }
+            }
+            expanded
+                .replay(&b, n as u64, &page.to_cbor())
+                .await
+                .unwrap();
+        }
+        assert!(substitutions > 0);
+        assert!(expanded.progress().verified);
+        assert_eq!(expanded.catalog().unwrap().links.len(), 8);
         // Missing transport page, missing association, incorrect or missing proof.
         let mut gap = Subscription::new(scope, None, [family]);
         gap.replay(&b, 0, &stored[0]).await.unwrap();

@@ -723,6 +723,7 @@ impl Subscription {
             bytes: size,
             ..Default::default()
         };
+        let mut records = PageRecords::default();
         for frame in page.frames {
             match frame {
                 Frame::Audience(m) => self.membership(lib, m).await?,
@@ -730,9 +731,13 @@ impl Subscription {
                     self.collection(lib, from_slice(&b.0).map_err(|_| invalid())?)
                         .await?
                 }
-                Frame::Path(b) => {
-                    self.path(lib, from_slice(&b.0).map_err(|_| invalid())?, &mut stats)
-                        .await?
+                Frame::Path(_) | Frame::Repeated(_) => {
+                    self.path(
+                        lib,
+                        records.decode_path(&frame).ok_or_else(invalid)?,
+                        &mut stats,
+                    )
+                    .await?
                 }
             }
         }
@@ -840,9 +845,22 @@ impl Subscription {
             budget,
         };
         let mut compact = self.compact();
+        let reuse = lib.inner.api.instance()?.limits.shared_ref_pages == Some(VERSION);
         let result = loop {
             let method = if compact { "compact" } else { "follow" };
-            match lib.request::<_, Page>(method, &q).await {
+            let response = if reuse {
+                lib.request::<_, Page>(
+                    method,
+                    &FollowWithReferences {
+                        version: VERSION,
+                        request: q.clone(),
+                    },
+                )
+                .await
+            } else {
+                lib.request::<_, Page>(method, &q).await
+            };
+            match response {
                 Err(e) if e.code() == Some(&ErrorCode::CursorExpired) && q.cursor.is_some() => {
                     // Compaction requires a matching global control head.
                     // The ordinary feed can still advance past changes
@@ -863,7 +881,10 @@ impl Subscription {
             }
         })?;
         let bytes = page.to_cbor();
-        if bytes.len() > budget as usize || bytes.len() > 1_048_576 {
+        if bytes.len() > budget as usize
+            || bytes.len() > 1_048_576
+            || (!reuse && page.frames.iter().any(|f| matches!(f, Frame::Repeated(_))))
+        {
             self.invalidate();
             return Err(invalid());
         }

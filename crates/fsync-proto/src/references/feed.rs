@@ -177,6 +177,8 @@ variants! {
         2 => Collection(Bytes),
         /// Encoded FeedPath.
         3 => Path(Bytes),
+        /// Encoded [RepeatedPath]. Requires an explicit [FollowWithReferences] request.
+        4 => Repeated(Bytes),
     }
 }
 
