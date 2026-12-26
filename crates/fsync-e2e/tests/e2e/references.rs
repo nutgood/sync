@@ -10,14 +10,16 @@ use fsync_server::{Config, testing::TestOptions};
 use std::time::Duration;
 
 fn options() -> TestOptions {
-    TestOptions {
-        config: Some(Config {
-            shared_refs: true,
-            shared_ref_grants: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+    let mut opts = if std::env::var("FSYNC_TEST_REFERENCES_EXTERNAL").as_deref() == Ok("disposable")
+    {
+        crate::storage::external_options()
+    } else {
+        TestOptions::default()
+    };
+    let config = opts.config.get_or_insert_with(Config::default);
+    config.shared_refs = true;
+    config.shared_ref_grants = true;
+    opts
 }
 
 async fn device(env: &TestEnv, name: &str) -> TestDevice {

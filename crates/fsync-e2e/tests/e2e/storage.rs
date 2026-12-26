@@ -546,7 +546,7 @@ fn managed_disk_pool_plaintext() {
     ));
 }
 
-fn external_options() -> TestOptions {
+pub(crate) fn external_options() -> TestOptions {
     let mut s3 = None;
     S3Config::apply_env(&mut s3, |key| {
         let suffix = key.strip_prefix("FSYNC_S3_")?;

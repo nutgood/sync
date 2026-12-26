@@ -11,6 +11,23 @@ OBJECTS = "rustfs/rustfs:1.1.0"
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def e2e_binary(foundationdb):
+    built = subprocess.check_output(
+        [
+            "cargo", "test", "--locked", "-p", "fsync-e2e", "--test", "e2e",
+            "--no-run", "--message-format=json-render-diagnostics",
+            *(["--features", "fsync-server/foundationdb"] if foundationdb else []),
+        ],
+        cwd=ROOT,
+        text=True,
+    )
+    return next(
+        x["executable"]
+        for x in map(json.loads, built.splitlines())
+        if x.get("executable") and x["target"]["name"] == "e2e"
+    )
+
+
 def docker(*args, check=True, quiet=False):
     return subprocess.run(
         ["docker", *map(str, args)],

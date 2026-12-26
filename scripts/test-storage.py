@@ -5,31 +5,13 @@ import argparse
 import contextlib
 import csv
 import itertools
-import json
 import os
 import secrets
 import subprocess
 import tempfile
 from pathlib import Path
 
-from drill_support import ROOT, containers, docker, provision_s3, wait_for
-
-
-def binary(foundationdb):
-    built = subprocess.check_output(
-        [
-            "cargo", "test", "--locked", "-p", "fsync-e2e", "--test", "e2e",
-            "--no-run", "--message-format=json-render-diagnostics",
-            *(["--features", "fsync-server/foundationdb"] if foundationdb else []),
-        ],
-        cwd=ROOT,
-        text=True,
-    )
-    return next(
-        x["executable"]
-        for x in map(json.loads, built.splitlines())
-        if x.get("executable") and x["target"]["name"] == "e2e"
-    )
+from drill_support import containers, docker, e2e_binary, provision_s3, wait_for
 
 
 def check(executable, env, metadata, medium, layout, mode, assignment):
@@ -65,7 +47,7 @@ def run():
     for mount in mounts.values():
         if mount is not None and not mount.is_dir():
             parser.error(f"test mount does not exist: {mount}")
-    executable = binary(args.foundationdb)
+    executable = e2e_binary(args.foundationdb)
     clean = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("FSYNC_", "DRIVE_", "AWS_"))
