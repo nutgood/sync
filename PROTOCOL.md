@@ -2612,10 +2612,14 @@ interface Problem {
 | `stale_keyring` | 409 | Batch signed against an older keyring | Re-read the keyring, re-sign |
 | `bad_device_seq` | 409 | `device_seq` does not continue the device’s sequence | Re-read the log, re-sign |
 | `head_conflict` | 409 | A conditional commit found the log head had moved | Re-read and retry, or take a lease |
+| `policy_changed` | 409 | A shared reference operation used an outdated access policy | Refresh membership and recheck access before retrying |
+| `revision_conflict` | 409 | A reference update targeted an earlier revision | Reconcile the current revision with the local edit |
 | `chain_conflict` | 409 | Account chain entry does not extend the current head | Re-read the chain, re-sign |
 | `lease_held` | 409 | Another device holds a write lease | Retry after `retry_after` |
 | `invite_used` | 409 | The invitation was already accepted or cancelled | Stop |
 | `invite_expired` | 410 | The invitation has expired | Ask for a new one |
+| `gone` | 410 | A referenced incarnation has retired | Stop using that incarnation, including after a restore |
+| `cursor_expired` | 410 | A reference cursor can no longer resume the requested view | Restart the query, or suspend an expired feed and fetch a new authorized snapshot |
 | `seq_truncated` | 410 | Requested position precedes the oldest retained batch | Load the newest checkpoint |
 | `batch_too_large` | 413 | Batch over `max_batch_bytes` | Split it |
 | `reservation_exceeded` | 413 | Upload larger than its reservation | Reserve more |

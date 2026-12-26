@@ -32,15 +32,26 @@ async fn discovery_document() {
     assert_eq!(
         v["limits"],
         json!({"max_batch_bytes": 1048576, "max_chunk_bytes": 4326434,
-               "max_manifest_bytes": 4194304, "edge_slice": 5000, "min_pack_bytes": 0})
+               "max_manifest_bytes": 4194304, "edge_slice": 5000, "edge_batch": 24,
+               "read_batch": 24, "min_pack_bytes": 0})
     );
     assert_eq!(v["metering_keys"][0]["key_id"], "fsync-test");
     assert_eq!(v["metering_keys"][0]["suite"], 1);
     // SI-2 alias.
     let b = h.get("/.well-known/fsync").await;
     assert_eq!(b.body, a.body);
-    // Typed parse by the shared API type.
-    let _: fsync_proto::api::InstanceDocument = serde_json::from_slice(&a.body).unwrap();
+    // A new reader must still accept discovery from a peer that only
+    // supports one manifest or container per request.
+    let doc: fsync_proto::api::InstanceDocument = serde_json::from_slice(&a.body).unwrap();
+    assert_eq!(doc.limits.edge_batch, Some(24));
+    assert_eq!(doc.limits.read_batch, Some(24));
+    let mut legacy = v;
+    let limits = legacy["limits"].as_object_mut().unwrap();
+    limits.remove("edge_batch");
+    limits.remove("read_batch");
+    let doc: fsync_proto::api::InstanceDocument = serde_json::from_value(legacy).unwrap();
+    assert_eq!(doc.limits.edge_batch, None);
+    assert_eq!(doc.limits.read_batch, None);
 }
 
 /// server.md S-7.9: unknown routes and wrong methods are `not_found` problems.

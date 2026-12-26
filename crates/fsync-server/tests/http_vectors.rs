@@ -100,7 +100,21 @@ fn server_http_vectors() {
         got["problems"][0]["type"],
         "urn:fsync:error:invalid_request"
     );
-    assert_eq!(got["problems"][26]["status"], 503);
+    for (code, status) in [
+        ("policy_changed", 409),
+        ("revision_conflict", 409),
+        ("gone", 410),
+        ("cursor_expired", 410),
+        ("unavailable", 503),
+    ] {
+        let problem = got["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["code"] == code)
+            .unwrap();
+        assert_eq!(problem["status"], status, "{code}");
+    }
     assert_eq!(
         got["imf_fixdate"][1]["date"],
         "Sun, 06 Nov 1994 08:49:37 GMT"

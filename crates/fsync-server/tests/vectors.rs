@@ -215,4 +215,8 @@ fn server_store_vectors() {
     );
     assert_eq!(got["tables"][64]["name"], "log_head");
     assert_eq!(got["tables"][64]["id"], 65);
+    assert_eq!(
+        got["tables"][71],
+        json!({"id": 72, "kind": "map", "name": "reference"})
+    );
 }

@@ -154,6 +154,30 @@
       "type": "urn:fsync:error:head_conflict"
     },
     {
+      "code": "policy_changed",
+      "status": 409,
+      "title": "Access policy changed",
+      "type": "urn:fsync:error:policy_changed"
+    },
+    {
+      "code": "revision_conflict",
+      "status": 409,
+      "title": "Revision changed",
+      "type": "urn:fsync:error:revision_conflict"
+    },
+    {
+      "code": "gone",
+      "status": 410,
+      "title": "Incarnation retired",
+      "type": "urn:fsync:error:gone"
+    },
+    {
+      "code": "cursor_expired",
+      "status": 410,
+      "title": "A replacement snapshot is required",
+      "type": "urn:fsync:error:cursor_expired"
+    },
+    {
       "code": "chain_conflict",
       "status": 409,
       "title": "Account chain has advanced",

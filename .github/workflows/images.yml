@@ -40,6 +40,7 @@ jobs:
           cargo test --locked -p fsync-client -p fsync-sqlite --lib
           cargo test --locked -p fsync-e2e --test e2e references:: -- --test-threads=4
           cargo test --locked -p fsync-server --lib --test store_sqlite --test http_filesystem \
+            --test http_core --test http_vectors --test vectors \
             --test http_references --test storage_http --test storage_hardening --test garbage_collection \
             --test storage_workers --test storage_e2e --test storage_shared
       - name: Verify file recovery with PostgreSQL 19
