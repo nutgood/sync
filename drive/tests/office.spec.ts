@@ -982,3 +982,89 @@ test("switching from New document to Office keeps the chosen name and folder",as
   await expect(open(page,"Wildlife survey.odt")).toBeVisible();
   await expect(open(page,"Wildlife survey")).toHaveCount(0);
 });
+
+test("Writer recovers a lost open reply from cache before allowing input",async({page,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror||browserName!=="chromium","Requires the verified Office package and worker WebGL");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  await host.start();
+  try {
+    const requests:string[]=[];
+    page.on("request",r=>{
+      const path=new URL(r.url()).pathname;
+      if(path.startsWith("/office/v1/assets/")) requests.push(path);
+    });
+    await register(page,host.setup);
+    await upload(page,"odt");
+    await open(page,"Fieldwork.odt").click();
+    await expect(page.locator("dialog[open] canvas")).toBeVisible({timeout:60_000});
+    const downloads=[...requests];
+    expect(downloads.length).toBeGreaterThan(0);
+    const state=await page.evaluateHandle(()=>{
+      const probe={opens:0,activations:0,dropped:false};
+      const send=MessagePort.prototype.postMessage;
+      MessagePort.prototype.postMessage=new Proxy(send,{
+        apply(target,port,args){
+          const {op,id}=args[0]??{};
+          if(op==="activate") probe.activations++;
+          if(op==="open" && ++probe.opens===1){
+            const receive=port.onmessage;
+            port.onmessage=(event:MessageEvent)=>{
+              if(event.data?.id!==id) return receive.call(port,event);
+              probe.dropped=true;
+              port.onmessage=receive;
+            };
+          }
+          return Reflect.apply(target,port,args);
+        },
+      });
+      return probe;
+    });
+    await button(page,"Edit").click();
+    const canvas=page.frameLocator('iframe[title="Office editor"]').locator("canvas");
+    await expect.poll(()=>state.evaluate(s=>s.dropped)).toBe(true);
+    await expect(canvas).toHaveJSProperty("inert",true);
+    await expect(button(page,"Save")).toBeEnabled({timeout:40_000});
+    await expect(canvas).toBeFocused();
+    expect(await state.jsonValue()).toEqual({opens:2,activations:1,dropped:true});
+    expect(requests).toEqual(downloads);
+    await page.keyboard.type("After recovery ");
+    await waitForWriterSave(page);
+    const saved=await downloadParts(page,"Fieldwork.odt");
+    expect(saved["content.xml"]).toContain("After recovery ");
+  } finally {await host.cleanup();}
+});
+
+test("late download progress cannot hide Retry Office or interrupt Quick edit",async({drive,page,browserName})=>{
+  test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  await page.route("**/office/v1/mode",route=>route.fulfill({body:"local"}));
+  await register(page,drive.setup);
+  // The mirror serves assets in parallel. A sibling stream can have a
+  // decoded chunk queued when the first request fails and aborts the rest.
+  const flush=await page.evaluateHandle(()=>{
+    const original=window.fetch.bind(window);
+    let deliver:()=>void;
+    window.fetch=async(input,init)=>{
+      const url=new URL(input instanceof Request?input.url:input,location.href);
+      if(!url.pathname.startsWith("/office/v1/assets/")) return original(input,init);
+      if(url.pathname.endsWith("soffice.data")){
+        return new Response(new ReadableStream({start(controller){
+          deliver=()=>{
+            if(!init?.signal?.aborted) throw Error("Expected a canceled download");
+            controller.enqueue(new Uint8Array(1024*1024));
+            controller.close();
+          };
+        }}));
+      }
+      return new Response(null,{status:503});
+    };
+    return ()=>{window.fetch=original;deliver();};
+  });
+  await create(page,"Document","Late progress");
+  await expect(button(page,"Retry Office")).toBeVisible();
+  await flush.evaluate(deliver=>deliver());
+  await field(page,"Paragraph 1").fill("Still editing");
+  await expect(button(page,"Retry Office")).toBeVisible();
+  await expect(page.getByRole("progressbar",{name:"Office download"})).toHaveCount(0);
+  await expect(field(page,"Paragraph 1")).toHaveValue("Still editing");
+});

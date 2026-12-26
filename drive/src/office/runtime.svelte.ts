@@ -8,6 +8,8 @@ const failed="The Office engine stopped. Your most recent saved copy is still in
 const unsupported="The full editor needs WebGL in a worker and support for shared memory. Use the lightweight editor on this browser.";
 const canceled=()=>new DOMException("Cancelled","AbortError");
 const timeout=60_000;
+const retryAfter=8_000;
+class StalledLoad extends Error {}
 const preference="drive-office-manual";
 function manual(){
   try {return localStorage.getItem(preference)==="1";}
@@ -111,9 +113,12 @@ export class Runtime {
     else expected.done(data);
   };
 
-  private receive(id:number,start:()=>void){
+  private receive(id:number,start:()=>void,retryable=false){
     return new Promise<Reply>((resolve,reject)=>{
-      const timer=setTimeout(()=>this.dispose(Error("Office didn’t respond. Close the editor and try again.")),timeout);
+      const timer=setTimeout(()=>{
+        if(retryable) this.pending?.fail(new StalledLoad());
+        else this.dispose(Error("Office didn’t respond. Close the editor and try again."));
+      },retryable?retryAfter:timeout);
       const finish=()=>{clearTimeout(timer); this.pending=undefined;};
       this.pending={
         id,done:v=>{finish();resolve(v);},fail:e=>{finish();reject(e);},
@@ -206,14 +211,56 @@ export class Runtime {
     }
   }
 
+  private detachFrame(){
+    const {iframe,port}=this;
+    if(iframe){
+      iframe.onload=iframe.onerror=null;
+      iframe.remove();
+    }
+    if(port){
+      port.onmessage=port.onmessageerror=null;
+      port.close();
+    }
+    this.iframe=undefined;
+    this.port=undefined;
+    this.probe=undefined;
+    this.boot=undefined;
+    this.ready=false;
+  }
+
   private run(op:Command, blob?:Blob, ext?:string, page=1){
     const job=this.queue.then(async()=>{
       this.life.signal.throwIfAborted();
       if(!this.ready || !this.port) throw Error(failed);
-      if(this.busy===(op==="open"||op==="render"||op==="convert")) throw Error("Close the other Office document first.");
-      const id=++this.sequence;
-      const msg=await this.receive(id,()=>this.port!.postMessage({op,id,blob,ext,page}));
-      if(op==="open") this.busy=true;
+      const loading=op==="open" || op==="render" || op==="convert";
+      if(this.busy===loading) throw Error("Close the other Office document first.");
+      // A stalled document load can leave the UNO thread unresponsive.
+      // Only replay a small immutable input before an editor is active.
+      // Keep the queue locked until the replacement frame has replied.
+      const send=(retryable:boolean)=>{
+        // Focus the frame before Writer loads its window. Moving focus
+        // afterwards can redirect the first keystrokes to the frame body.
+        if(op==="open") this.iframe?.focus();
+        const id=++this.sequence;
+        return this.receive(id,()=>this.port!.postMessage({op,id,blob,ext,page}),retryable);
+      };
+      let msg:Reply;
+      try {
+        msg=await send(loading && this.cached && !!blob && blob.size<=1024*1024 && navigator.onLine);
+      } catch(err){
+        if(!(err instanceof StalledLoad) || this.disposed) throw err;
+        this.detachFrame();
+        await this.prepare("cache");
+        this.life.signal.throwIfAborted();
+        msg=await send(false);
+      }
+      if(op==="open"){
+        // Activation is separate from loading. A frame whose reply was
+        // lost cannot accept an edit, and we never replay activation.
+        const id=this.sequence;
+        await this.receive(id,()=>this.port!.postMessage({op:"activate",id}));
+        this.busy=true;
+      }
       if(op==="close") this.busy=false;
       if((op==="save"||op==="render"||op==="pdf"||op==="convert") && (!(msg.blob instanceof Blob) || !msg.blob.size || msg.blob.size>64*1024*1024)) {
         throw Error("Office didn’t return a usable file.");
@@ -226,9 +273,6 @@ export class Runtime {
 
   async open(blob:Blob, ext:Extension, page=1){
     await this.prepare();
-    // Focus the frame before its canvas. Focusing it afterwards can
-    // redirect the first keystrokes to the frame's document body.
-    this.iframe?.focus();
     await this.run("open",blob,ext,page);
   }
 
@@ -253,10 +297,8 @@ export class Runtime {
     this.updates?.close();
     this.updates=undefined;
     this.pending?.fail(error??canceled());
-    this.iframe?.remove();
-    this.port?.close();
+    this.detachFrame();
     this.available=false;
-    this.ready=false;
     if(error && this.busy) this.onNotice?.("closed");
     this.busy=false;
     this.onNotice=undefined;

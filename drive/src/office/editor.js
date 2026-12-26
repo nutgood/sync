@@ -6,7 +6,7 @@ Module.uno_main.then(port=>{
   // Calc applies cursor keys asynchronously. A formula typed immediately
   // after one can otherwise start in the previous cell. Let Calc handle the
   // navigation and release the next keystrokes on its selection change.
-  let active, path="", pending, timer;
+  let active, path="", pending, timer, awaitingActivation;
   const keys=[];
   function moved(discard=false){
     if(!pending) return;
@@ -45,6 +45,7 @@ Module.uno_main.then(port=>{
   const clean=()=>{
     moved(true);
     canvas.inert=true;
+    awaitingActivation=undefined;
     erase(path);
     erase("/tmp/preview.pdf");
     for(const ext of ["odt","ods","odp"]) erase("/tmp/import."+ext);
@@ -53,6 +54,15 @@ Module.uno_main.then(port=>{
   const fail=id=>drive.postMessage({id,failed:true});
   drive.onmessage=async({data})=>{
     if(active) {fail(data.id);return;}
+    if(data.op==="activate"){
+      if(!awaitingActivation || data.id!==awaitingActivation){fail(data.id);return;}
+      awaitingActivation=undefined;
+      window.dispatchEvent(new Event("resize"));
+      canvas.inert=false;
+      canvas.focus();
+      drive.postMessage({id:data.id});
+      return;
+    }
     active=data;
     try {
       if(keys.length) await pending.ready;
@@ -82,11 +92,9 @@ Module.uno_main.then(port=>{
     active=null;
     try {
       if(data.failed || data.id!==id) throw Error();
-      if(op==="open") {
-        window.dispatchEvent(new Event("resize"));
-        canvas.inert=false;
-        canvas.focus();
-      }
+      // Leave the canvas inert until the host has accepted this exact
+      // load. A timed-out frame may finish while it is being replaced.
+      if(op==="open") awaitingActivation=id;
       if(op==="convert" && !["odt","ods","odp"].includes(data.out)) throw Error();
       const file=op==="save" ? path : op==="convert" ? "/tmp/import."+data.out
         : op==="pdf" || op==="render" ? "/tmp/preview.pdf" : null;

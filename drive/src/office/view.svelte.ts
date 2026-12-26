@@ -38,7 +38,7 @@ export class View {
   private rendered?:Promise<void>;
   private signal:AbortSignal;
   private life=new AbortController();
-  private changed=false;
+  private publishOnClose=false;
   private handler;
   private ready?:Promise<void>;
   private generation=0;
@@ -78,12 +78,12 @@ export class View {
     }).catch(err=>{this.sourceView=undefined;throw err;});
   }
 
-  start(){
-    this.ready??=this.load().catch(err=>{if(!this.signal.aborted) this.failure=message(err);})
+  start(openEditor=false){
+    this.ready??=this.load(openEditor).catch(err=>{if(!this.signal.aborted) this.failure=message(err);})
       .finally(()=>this.reading=false);
     return this.ready;
   }
-  private async load(){
+  private async load(openEditor:boolean){
     const {bridge,viewer}=this.session;
     const file=this.file;
     if(this.original){
@@ -107,6 +107,15 @@ export class View {
     }
     if(this.handler===pdf){
       await this.showPdf(undefined,false);
+      return;
+    }
+    if(openEditor && !viewer && this.options.edit){
+      // A new file or imported copy goes straight into editing. Opening
+      // the same document invisibly for PDF export first can stall Writer
+      // as the frame becomes interactive. Publish its preview on close.
+      this.publishOnClose=true;
+      void this.runtime.preload();
+      await this.parse();
       return;
     }
     if(!viewer)void this.warm();
@@ -281,7 +290,7 @@ export class View {
       if(this.signal.aborted){await api.close();return;}
       const editor=new Editing(this.session,this.file,api,release,{
         version:(file,blob)=>{
-          this.changed=true;
+          this.publishOnClose=true;
           this.source=Promise.resolve(blob);
           this.file=file;
           this.options.change();
@@ -381,7 +390,7 @@ export class View {
       return true;
     } finally {this.working="";}
   }
-  needsPreview(){return !this.server && this.changed;}
+  needsPreview(){return !this.server && this.publishOnClose;}
   dispose(){
     this.life.abort();
     this.editor?.dispose();

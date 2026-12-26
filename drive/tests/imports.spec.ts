@@ -109,8 +109,29 @@ test("the local suite converts imports into editable copies and preserves the up
       if(["rtf","doc","xls","ppt","fods"].includes(ext)){
         if(ext==="doc") await screenshot(page,"word-import");
         await button(page,"Edit a copy").click();
+        // The first copy must go straight to the editor. A hidden render
+        // of that same file can block the next interactive open. Record
+        // command names only, without inspecting the document bytes.
+        const commands=ext===inputs[0] ? await page.evaluateHandle(()=>{
+          const seen:string[]=[];
+          const send=MessagePort.prototype.postMessage;
+          MessagePort.prototype.postMessage=new Proxy(send,{
+            apply(target,port,args){
+              const op=args[0]?.op;
+              if(op==="render" || op==="open" || op==="activate") seen.push(op);
+              return Reflect.apply(target,port,args);
+            },
+          });
+          return ()=>{MessagePort.prototype.postMessage=send;return seen;};
+        }) : undefined;
         await button(page,"Create and edit").click();
         await expect(button(page,"Save")).toBeEnabled({timeout:30000});
+        if(commands){
+          const issued=await commands.evaluate(finish=>finish());
+          expect(issued).not.toContain("render");
+          expect([["open","activate"],["open","open","activate"]]).toContainEqual(issued);
+          await commands.dispose();
+        }
         const frame=page.frames().find(f=>f.url().endsWith("/office/v1/editor"))!;
         await expect(frame.locator("canvas")).toBeFocused({timeout:30000});
         if(ext==="doc") await screenshot(page,"writer-copy");

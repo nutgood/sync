@@ -502,7 +502,7 @@ async function createNativeOffice(page:Page,kind:string,name:string){
   await choose(page,"New Office file");
   await page.getByRole("button",{name:new RegExp("^"+kind)}).click();
   await field(page,"Name").fill(name);
-  await expect(dialog(page).getByText(/regular OpenDocument/)).toBeVisible();
+  await expect(dialog(page).getByText(/Anyone with access to the server storage can read this new OpenDocument file/)).toBeVisible();
   await button(page,"Create and edit").click();
 }
 function nativeXml(data:Buffer){

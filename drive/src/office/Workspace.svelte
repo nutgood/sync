@@ -96,7 +96,7 @@
     const v=view=new View(session,file,engine(),{server,edit:server?server.writable:canEdit(file),
       change:server?.changed??change,copied});
     desk.showModal();
-    void v.start().then(async()=>{
+    void v.start(edit).then(async()=>{
       if(edit && view===v && !v.failure) await v.editPreferred();
     });
   }

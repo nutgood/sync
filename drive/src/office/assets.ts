@@ -150,6 +150,9 @@ async function fetchMissing(mode:Exclude<Source,"off">,missing:Component[],signa
   let total=packageSize-missing.reduce((sum,item)=>sum+item.size,0);
   progress(total);
   const received:Received=(item,n)=>{
+    // Other streams may still drain a queued chunk after one asset fails.
+    // Do not restart the stall timer or overwrite the retry prompt.
+    if(attempt.signal.aborted) return;
     const last=parts.get(item.name)??0;
     if(n-last<512*1024 && n!==item.size) return;
     parts.set(item.name,n);
