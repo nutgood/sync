@@ -93,7 +93,7 @@ impl Graph {
         let album = self
             .albums
             .get(&collection.id)
-            .filter(|(_, a)| a.endpoint == *collection)
+            .filter(|(_, a)| a.endpoint == *collection && !self.closed.contains(&a.audience.space))
             .ok_or_else(|| service(ErrorCode::Gone))?;
         self.epochs.get(&album.1.audience.space).ok_or_else(changed)
     }

@@ -951,3 +951,66 @@ fn offline_contributor_replay_and_busy_application_commit_keep_the_cursor() {
         );
     })
 }
+
+#[test]
+fn deleted_audience_rejects_a_lost_caption_without_blocking_other_albums() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Writer; 2]).await;
+        let edit = |b: &mut Binding, album: &str, asset: &str| {
+            b.transaction(|t| {
+                t.execute(
+                    &format!("UPDATE album_assets SET caption='Draft' WHERE {album} AND {asset}"),
+                    [],
+                )
+            })
+            .unwrap();
+        };
+        edit(&mut view, FAMILY, MORNING);
+        edit(&mut db, FAMILY, &format!("NOT ({MORNING})"));
+        interrupt_before(&guest, "/v1/references/commit");
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(view.flush(&mut reader, 1).await.is_err());
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        edit(&mut view, &format!("NOT ({FAMILY})"), MORNING);
+        edit(
+            &mut db,
+            &format!("NOT ({FAMILY})"),
+            &format!("NOT ({MORNING})"),
+        );
+        owner
+            .sync
+            .space("Family")
+            .await
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        for (v, library) in [(&mut view, &mut reader), (&mut db, &mut lib)] {
+            let result = v.flush(library, 4).await.unwrap();
+            assert_eq!(
+                (result.accepted, result.pending, result.conflicts),
+                (1, 1, 1)
+            );
+            let draft = v.drafts(0, 1).unwrap().pop().unwrap();
+            assert!(draft.operation.is_none());
+            assert_eq!(
+                draft.conflict,
+                Some(fsync_sqlite::references::Conflict::Changed)
+            );
+            v.discard_drafts(library, &[draft]).await.unwrap();
+        }
+        consume(&mut view, &reader).await;
+        for v in [&view, &db] {
+            assert_eq!(scalar(v, ALBUM_ROWS), V::Integer(2));
+            assert_eq!(
+                scalar(v, "SELECT count(*) FROM album_assets WHERE caption='Draft'"),
+                V::Integer(2)
+            );
+        }
+    })
+}

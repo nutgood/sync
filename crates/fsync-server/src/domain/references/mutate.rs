@@ -94,7 +94,20 @@ impl Request<'_> {
             _ => return Err(ApiError::unauthorized()),
         };
         let album = live_album(tx, self.id, &k.collection)?;
-        let auth = self.auth(tx, album.audience, need)?;
+        let auth = match self.auth(tx, album.audience, need) {
+            // After a deleted audience's terminal record, an exact replay has
+            // already had its receipt checked. Tell a writer the operation
+            // was rejected even if physical cleanup has not reached this album.
+            Err(e)
+                if e.code() == &ErrorCode::NotFound
+                    && tx
+                        .get(T, key(CLOSED, self.id).id(&album.audience.0).as_slice())?
+                        .is_some() =>
+            {
+                return Err(gone());
+            }
+            outcome => outcome?,
+        };
         if let Action::Annotate(a) = action {
             if self.space_epoch(tx, &auth)? != a.audience {
                 return Err(changed());
