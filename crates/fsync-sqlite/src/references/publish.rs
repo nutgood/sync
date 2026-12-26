@@ -120,19 +120,95 @@ impl Draft {
     }
 }
 
-pub(super) fn validate(db: &Connection, start: u64) -> Result<()> {
-    let mut q = db.prepare_cached(SELECT)?;
+// Normalize edits before any bytes leave this device. In particular, undoing
+// an accidental grant must never send both a grant and its removal. A staged
+// operation has an independent durable identity and is never folded away.
+fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
+    use Operation::*;
+    let kind = match d.kind {
+        Create | Collect | Link => return Ok(()),
+        Edit | Trash => 1,
+        Rename | DeleteCollection => 2,
+        Annotate | Unlink => 3,
+    };
+    let removing = matches!(d.kind, Trash | DeleteCollection | Unlink);
+    if removing && kind != 3 {
+        let (field, id) = if kind == 1 {
+            ("asset", d.asset_id()?)
+        } else {
+            ("album", d.album_id()?)
+        };
+        // The parent tombstone already invalidates published relationships.
+        // Suppress both unsent additions and edits to those relationships.
+        db.prepare_cached(&format!("DELETE FROM __fsync_ref_queue WHERE kind=3 AND {field}=?1 AND seq<?2 AND operation IS NULL"))?
+            .execute(params![id,d.sequence])?;
+    }
+    let Some((seq, action)) = db
+        .prepare_cached(
+            "SELECT seq,action FROM (SELECT * FROM __fsync_ref_queue
+          WHERE kind=?1 AND album IS ?2 AND asset IS ?3 AND seq<?4
+          ORDER BY seq DESC LIMIT 1)
+          WHERE operation IS NULL AND (action=1 OR (action=2 AND target IS ?5 AND expected IS ?6))",
+        )?
+        .query_row(
+            params![
+                kind,
+                d.album,
+                d.asset,
+                d.sequence,
+                d.target.as_ref().map(|x| x.as_ref()),
+                d.expected.as_ref().map(|x| x.as_ref())
+            ],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u8>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if action == 2 || removing {
+        // Keep the last edit in order. Moving a later edit before a queued
+        // removal in another album would publish it to the former audience.
+        db.prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1")?
+            .execute([seq])?;
+    } else {
+        // Creation must still precede its dependent links. Keep its identity
+        // and audience assignment, replacing just the local values.
+        db.prepare_cached(
+            "UPDATE __fsync_ref_queue SET label=?2,revision=?3,position=?4,caption=?5 WHERE seq=?1",
+        )?
+        .execute(params![seq, d.label, d.revision, d.position, d.caption])?;
+    }
+    if action == 1 {
+        db.prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1")?
+            .execute([d.sequence])?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate(db: &Connection, mut start: u64) -> Result<()> {
     let mut changed = false;
-    for row in q.query_map(params![start, -1], read)? {
-        let row = row?;
-        if let Some(id) = &row.asset {
-            checked_id(id)?;
+    loop {
+        // Materialize a bounded batch before mutating the queue it visits.
+        let rows = db
+            .prepare_cached(SELECT)?
+            .query_map(params![start, 128], read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() == 128;
+        for row in rows {
+            if let Some(id) = &row.asset {
+                checked_id(id)?;
+            }
+            if let Some(id) = &row.album {
+                checked_id(id)?;
+            }
+            row.payload()?;
+            coalesce(db, &row)?;
+            start = row.sequence;
+            changed = true;
         }
-        if let Some(id) = &row.album {
-            checked_id(id)?;
+        if !more {
+            break;
         }
-        row.payload()?;
-        changed = true;
     }
     if changed {
         db.execute("UPDATE __fsync_ref_state SET verified=0", [])?;

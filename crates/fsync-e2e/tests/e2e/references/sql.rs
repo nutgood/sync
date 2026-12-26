@@ -374,3 +374,84 @@ fn local_captions_survive_projection_and_admin_removals_stay_removed() {
         }
     })
 }
+
+#[test]
+fn undoing_an_offline_share_sends_no_grant_or_content() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let conn = blank();
+        conn.execute_batch(
+            "INSERT INTO albums VALUES(x'01','Family');
+            INSERT INTO assets VALUES(x'02','Private',x'01');",
+        )
+        .unwrap();
+        let plan = Plan::inspect(
+            &conn,
+            Tables::default(),
+            Access::ReadCurrent,
+            [(vec![1], family)].into(),
+        )
+        .unwrap();
+        let (mut lib, policy) = approve(&owner, &plan).await;
+        let mut db = Binding::publisher(conn, &lib, policy, plan).unwrap();
+        db.flush(&mut lib, 8).await.unwrap();
+        let cut = lib.position();
+        owner.net.set_offline(true);
+        db.transaction(|t| {
+            t.batch(
+                "
+            INSERT INTO album_assets VALUES(x'01',x'02',1,'Wrong album');
+            UPDATE album_assets SET caption='Still private';
+            INSERT INTO assets VALUES(x'03','Never upload',x'02');
+            INSERT INTO album_assets VALUES(x'01',x'03',2,'Private too');
+            INSERT INTO albums VALUES(x'04','No audience');
+            INSERT INTO album_assets VALUES(x'04',x'02',3,'Private too');
+        ",
+            )
+        })
+        .unwrap();
+        db.transaction(|t| {
+            t.batch(
+                "
+            DELETE FROM albums WHERE id=x'04';
+            DELETE FROM assets WHERE id=x'03';
+            DELETE FROM album_assets;
+        ",
+            )
+        })
+        .unwrap();
+        assert_eq!(db.status().unwrap().pending, 0);
+        owner.net.take_traffic();
+        assert_eq!(db.flush(&mut lib, 8).await.unwrap().accepted, 0);
+        assert_eq!(owner.net.take_traffic().requests, 0);
+        assert_eq!(lib.position(), cut);
+        db.transaction(|t| {
+            t.batch(
+                "
+            INSERT OR REPLACE INTO albums VALUES(x'04','First name');
+            INSERT OR REPLACE INTO albums VALUES(x'04','Second name');
+            UPDATE albums SET name='Final name' WHERE id=x'04';
+        ",
+            )
+        })
+        .unwrap();
+        assert_eq!(db.status().unwrap().pending, 1);
+        db.bind_audience(&[4], family).unwrap();
+        owner.net.set_offline(false);
+        assert_eq!(db.flush(&mut lib, 8).await.unwrap().accepted, 1);
+        lib.checkpoint().await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view =
+            Binding::reader(blank(), &reader, policy, Tables::default(), &[family]).unwrap();
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(0));
+        assert_eq!(
+            scalar(&view, "SELECT count(*) FROM albums WHERE name='Final name'"),
+            V::Integer(1)
+        );
+    })
+}
