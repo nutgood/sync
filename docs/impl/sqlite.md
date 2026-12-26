@@ -27,6 +27,11 @@ A second writable copy of the old database will diverge.
 [Migrate](#7-migrate-to-a-new-schema-version) ·
 [Check limits](#8-budget-for-the-device)
 
+If one object must appear in collections with different memberships, see
+[One photo in two albums](references.md). The optional shared reference
+adapter gives the owner explicit control over what the server can index.
+Keep it in a separate database from ordinary space-wide replication.
+
 ## Try it before changing your app
 
 From the workspace root, run the

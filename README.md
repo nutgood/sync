@@ -118,6 +118,7 @@ Each example starts a temporary loopback server with its own test accounts and c
 
 ```sh
 cargo run --locked --release -p fsync-e2e --example sqlite
+cargo run --locked --release -p fsync-e2e --example albums
 cargo run --locked --release -p fsync-e2e --example application
 cargo run --locked --release -p fsync-e2e --example documents
 cargo run --locked --release -p fsync-e2e --example protocol -- --routes
@@ -127,6 +128,7 @@ cargo run --locked --release -p fsync-e2e --example sqlite_bench
 | Example | What to look for |
 | --- | --- |
 | [SQLite music library](docs/impl/sqlite-example.md) | Disconnect two clients, restart one, reconcile a song and load the result on a new tablet after pruning the log. |
+| [One photo in two albums](docs/impl/references.md) | Follow three readers through an offline title edit, an album-specific caption, membership changes, deletion and owner-only restore. |
 | [Application](crates/fsync-e2e/examples/application.rs) | Define [typed metadata](docs/impl/typed-metadata.md), subscribe to an index, register a reducer, read by cursor and retrieve a blob. |
 | [Documents](crates/fsync-e2e/examples/documents.rs) | Edit a document, tag a version and restore it with a new change. |
 | [Protocol](docs/impl/api-coverage.md) | Count successful responses for all 39 HTTP routes and a WebSocket welcome. The guide maps every route and the separate section 13 client API to source and tests. |

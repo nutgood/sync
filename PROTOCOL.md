@@ -2318,8 +2318,165 @@ The aggregate stored payload must fit 8 MiB, including repeats, or the server
 returns `batch_too_large`. The response is a CBOR sequence with exactly one
 `ChunkRead` per input, in order. Clients check the shape, order and total
 length and verify each container against its own reference before use.
-After `not_found` or `batch_too_large` clients may retry the original reads
-individually. A failed group never grants access to a member of that group.
+Discard an incomplete or malformed response. Clients may fall back to
+individually authorized reads after `not_found`, `batch_too_large`, a
+transport or server failure, or a malformed group. Bound concurrent
+retries and honor cancellation. A failed group never grants access to a
+member of that group.
+
+## Optional shared object references
+
+The `shared-refs/1` extension lets one canonical object have independent
+collection links. The [application guide](docs/impl/references.md) includes a
+runnable example. This extension has separate discovery limits and routes
+from the draft calls. Omitting it retains ordinary private replication.
+
+### Negotiation and consent
+
+A server advertises `limits.shared_refs = 1` for indexed relationships.
+`shared_ref_grants = 1` additionally allows read grants. `shared_ref_batch`
+is the maximum number of import rows, at most 32. `shared_ref_pages = 1`
+permits repeated records within a feed page. `shared_ref_query = 1` enables
+comparisons. A missing option confers no support. Reject unsupported versions,
+unknown command tags and undeclared clear fields. Require a separate explicit
+owner decision before disclosing a graph or expanding a declaration.
+
+A library has one origin, owner, namespace, source space, confidentiality
+mode and signed enrollment digest. That enrollment commits to the migration
+and retention interval. Pin these facts independently of the server's search
+results. All audience spaces must have that owner, namespace and mode.
+Membership in one album never confers membership in another.
+
+An endpoint is a random library-local 16-byte alias and a lifetime starting
+at one. A link binds its own random alias, the declaration, both endpoint
+lifetimes, the audience, the approved revision and attributes. At most one
+live link may connect that pair of lifetimes under a declaration. The service
+can correlate the graph, activity, key distribution and memberships even
+when payloads are encrypted.
+
+A declaration can expose at most 16 named integer fields. Field IDs are
+opaque. Each signed field specifies its bounds and either equality or
+ordered comparison. Values are optional, sorted by ID and unique. Reject
+unknown fields and out-of-range operands. Search on protected attributes
+runs locally. Withdrawing a declaration invalidates its links. Previous
+disclosure cannot be reversed.
+
+### Operations and access
+
+Use canonical FS-CBOR fixed-length arrays in the field order of the
+[record definitions](crates/fsync-proto/src/references/mod.rs). The request
+limit is 65,536 bytes including framing. Descriptor and attribute bodies
+are limited to 32,768 and 8,192 bytes respectively. Store file data through
+the source space's object pipeline.
+
+```text
+Signed    = [Statement, signature]
+Statement = [minimum, library, author, operation, policy, expires_ms, action]
+action    = [tag, body]
+Receipt   = [operation, record, policy, cut, existing]
+```
+
+The device signs the complete statement in the reference-operation domain.
+The author, deadline, relation authority, policy head and any previous
+revision must be valid at acceptance. A commit records the event, receipt,
+access changes and index updates atomically. The per-library event position
+is `cut`. Access changes also advance the policy head. Replaying an accepted
+operation in its original scope is idempotent. Changing its body under the
+same ID fails. A stale head requires rechecking rights. A stale revision
+requires an application conflict decision. A dead lifetime cannot receive
+edits.
+
+An index link confers no read access. An authorized source owner, an
+independent current grant or a current-read link through an authorized
+audience permits a current object read. Readers need a live source and
+object, and the specific grant or association and its authority must still
+be live. Check each path independently. Removing the last path denies the
+read even before asynchronous cleanup. Removing one path invalidates its
+album-specific attributes even if a different path still allows the object.
+Neither path implies canonical edit authority.
+
+A source tombstone ends the object lifetime at commit. Cleanup can prune
+both indexes in bounded transactions. A restore within retention must start
+a fresh, private lifetime. A stale link, page or retry cannot revive a
+retired grant.
+
+### Endpoints
+
+All calls below use authenticated session `POST /v1/references/{operation}`.
+A cursor, link ID, object pointer or membership archive is never a bearer
+credential. Successful responses use `Cache-Control: private, no-store`.
+Requests and replies are FS-CBOR except for the byte response from `fetch`.
+See the [delivery](crates/fsync-proto/src/references/delivery.rs),
+[feed](crates/fsync-proto/src/references/feed.rs) and
+[query](crates/fsync-proto/src/references/query.rs) records for exact arrays.
+
+| Operation | Request → response | Purpose |
+| --- | --- | --- |
+| `commit` | `Signed → Receipt` | Apply a single signed command. |
+| `commit-batch` | `[Signed…] → [Receipt…]` | Admit a bounded import with one operation ID per row. |
+| `withdraw-link` | `WithdrawLink → Withdrawal` | Reconcile a cancelled link whose original acknowledgement was lost. |
+| `locate` | `Locate → Signed?` | Recover the source owner's signed enrollment. |
+| `history` | `History → Journal` | Resume the publisher's ordered history. |
+| `archive` | `Archive → EvidencePage` | Recover signed keyring evidence for a closed audience. |
+| `inspect` | `Inspection → Readiness` | Check whether publication material is present. |
+| `deliver` | `Delivery → Receipt` | Supply committed key material after admission. |
+| `deliver-batch` | `DeliveryBatch → Receipt` | Supply up to 32 openings for one publication. |
+| `deliver-links` | `[Delivery…] → [Receipt…]` | Supply openings for distinct admitted links. |
+| `attest` | `Attest → Receipt` | Publish audience proofs for a signed checkpoint. |
+| `follow` | `Follow → Page` | Resume a snapshot or delta over the authorized collections. |
+| `compact` | `Follow → Page` | Start a replacement using a still-valid completed subscription. |
+| `acknowledge` | `Acknowledge → Acknowledged` | Acknowledge a persisted page. Repetition is safe. |
+| `query` | `SelectLinks → LinkPage` | List or count visible links for one relation and collection lifetime. |
+| `current` | `ReadCurrent → Current` | Resolve an exact current revision and its delivery state. |
+| `fetch` | `Fetch → bytes` | Authorize and read a manifest or container range. |
+
+### Delivery and coverage
+
+Publish committed openings only after verifying the signed history at
+admission. The publisher checks authority again before releasing staged
+material. If access changed, update distribution for the current audience
+before retrying. A still-authorized reader can be waiting for keys. A
+current-read grant covers future members of its audience, without granting
+historical revisions. The service rechecks authority before returning file
+bytes. Revocation cannot erase past observations or previously saved copies.
+
+A feed page is bound to the library, filter, principal and device. The
+minimum requested page budget is 1,024 bytes. The server caps the budget at
+1 MiB. Request a larger budget if the next indivisible record cannot fit.
+Only clients that negotiated page references may send `FollowWithReferences`
+to `follow` or `compact`. Expand its aliases within that same page.
+
+Verify signatures and consecutive parts. Persist the page with its cursor
+before acknowledgement. A `catch_up` page requires the closing delta.
+Expose a replacement only at `done`. After an access invalidation suspend
+the affected projection. A missing row is never an instruction to delete a
+source object. Checkpoint verification requires an expected audience set,
+the signed commitment and evidence for the projected records at that cut.
+An otherwise valid partial projection is provisional. Even complete
+coverage at one cut cannot prove that an isolated reader has the newest
+head.
+
+A query specifies a single cut, collection lifetime and declaration.
+A predicate compares one disclosed value for equality or an inclusive
+ordered range. Missing values do not match. V1 restricts index-only queries
+to the owner. Other authenticated readers require a live current-read
+relation and current access to the named audience. Choose a fixed `limit`
+of 1 through 2,048 candidates per page. Scan in object ID and incarnation
+order, omitting dead lifetimes. Count mode omits all link IDs. Continue
+until the cursor is absent even if a page has no matches. Each opaque
+continuation binds the exact selection, limit, account and device. It
+expires five minutes after issuance. A successful page with more candidates
+issues a fresh continuation.
+
+Each page rechecks access. Reject a future cut, an intervening global
+policy or object lifetime change, or an access change in the selected
+audience. Filtered queries also restart on a change to the disclosed fields
+of this relation in the selected collection. A title edit, a private caption
+edit, a link in a different audience or a checkpoint can leave the selection
+at the requested cut valid. Never join pages across cuts or return an
+unchecked partial count. After a policy or cursor error, refresh the
+authorized view and restart. Compare results against the owner's verified
+history or a fully covered reader view.
 
 # Realtime channel
 

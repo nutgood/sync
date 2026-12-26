@@ -93,12 +93,24 @@ Server links point to the Rust handlers. The last column names one
 The [small file transfer extensions](../../PROTOCOL.md#optional-small-file-transfers)
 are negotiated separately from the 40 draft calls. The SDK automatically groups
 eligible uploads and overlapping small downloads. A single reader starts
-immediately. Ranges and large file streams keep their own schedule.
+immediately. Ranges, interactive previews and large file streams keep
+their own schedule. If a group fails in transit, the SDK retries eligible
+reads individually with fresh authorization and at most four in flight.
 The [storage tests](../../crates/fsync-server/tests/storage_http.rs) check
 authorization and bounds. The [two-device test](../../crates/fsync-e2e/tests/e2e/storage.rs)
 verifies every byte in both confidentiality modes, including an offline reread.
 The [client tests](../../crates/fsync-client/src/objects/read_batch/tests.rs)
 cover cancellation, malformed replies, isolation and fallback.
+
+## Shared objects across audiences
+
+[Shared references](../../PROTOCOL.md#optional-shared-object-references)
+add 17 session endpoints behind operator flags. Enrollment, relationship
+indexes, current read grants, per-audience proofs and partial media reads
+are separate from the 40 draft calls. The
+[application guide](references.md) covers disclosure and local recovery.
+Run the [HTTP cases](../../crates/fsync-server/tests/http_references.rs)
+and [cross-database cases](../../scripts/test-references.py) independently.
 
 ## Client API in §13
 
