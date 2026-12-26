@@ -86,8 +86,13 @@ and compact tabs while a nested folder is open. All three runs navigate
 to Activity, Devices, Trash and Storage, then return to the same folder.
 The harness captures the native My Drive navigation bar and list headers
 at the default text size and at the first three accessibility sizes.
-The iPad run also uses Vision locally to check that the screenshots show
-the titles under the top tab bar and the My Drive encryption subtitle.
+The iPad run checks the actual pixels for the titles below the tab bar,
+the My Drive encryption subtitle, the Done button and the search count.
+It uses Vision on a local Mac. Hosted runners use Tesseract with the same
+position and text checks because Vision can fail on headless Macs. To
+repeat the hosted check with Tesseract and its English data installed,
+run `DRIVE_IOS_TESSERACT="$(command -v tesseract)" ./iOS/test.sh tablet`.
+
 Each test creates a temporary simulator and removes it on exit. The test
 uses an isolated local server and a second SDK
 client. It checks sign-in, subfolders, collaborative edits, a move, a copy

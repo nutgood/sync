@@ -20,7 +20,11 @@ esac
     DRIVE_IOS_TEST=1 ./iOS/build.sh simulator
 )
 export DRIVE_IOS_APP="$PWD/iOS/build/Build/Products/Debug-iphonesimulator/Drive.app"
-cargo build --locked -j "$JOBS" -p drive
+# Select both packages for both commands. Building them separately compiles
+# the same dependencies twice with different features. Build the fixture
+# before booting the Simulator so it doesn't sit idle during compilation.
+host=(--locked -j "$JOBS" -p drive -p drive-desktop)
+cargo build "${host[@]}" --bin drive --tests
 export DRIVE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/drive"
 export DRIVE_IOS_SCREENSHOTS="${DRIVE_IOS_SCREENSHOTS:-$PWD/iOS/build/screenshots}"
 mkdir -p "$DRIVE_IOS_SCREENSHOTS"
@@ -53,7 +57,7 @@ for phone in "${phones[@]}"; do
         xcrun simctl boot "$udid"
         xcrun simctl bootstatus "$udid" -b
         xcrun simctl install "$udid" "$DRIVE_IOS_APP"
-        cargo test --locked -j "$JOBS" -p drive-desktop --lib native_ios_roundtrip -- --ignored --nocapture
+        cargo test "${host[@]}" --lib native_ios_roundtrip -- --ignored --nocapture
     )
     if [[ $phone == tablet ]]; then
         xcrun --sdk macosx swift iOS/Tests/headers.swift "$DRIVE_IOS_SCREENSHOTS"

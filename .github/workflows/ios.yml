@@ -48,12 +48,24 @@ jobs:
         run: ./iOS/package.sh
       - name: Exercise disposable devices with installed runtimes
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          OMP_THREAD_LIMIT: "1"
         run: |
           available() {
             jq -e --arg id "com.apple.CoreSimulator.SimRuntime.$1" \
               'any(.runtimes[]; .identifier == $id and .isAvailable)' \
               "$RUNNER_TEMP/runtimes.json" > /dev/null
           }
+          # Vision cannot reliably perform OCR on the hosted VM. Read the
+          # same nine iPad captures on the CPU, with the same geometry checks.
+          if available iOS-27-2; then
+            command -v tesseract >/dev/null || brew install tesseract
+            DRIVE_IOS_TESSERACT=$(command -v tesseract)
+            export DRIVE_IOS_TESSERACT
+            "$DRIVE_IOS_TESSERACT" --list-langs | grep -x eng
+          fi
           for model in iphone tablet duo; do
             runtime=iOS-27-2
             if [[ "$model" == duo ]]; then runtime=iOS-27-2-iPhone19-4; fi
