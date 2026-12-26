@@ -2436,8 +2436,11 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
     conn.execute_batch(SCHEMA).unwrap();
     let (mut lib, mut db, mut reader, mut view, _) =
         albums_with_db(&owner, &guest, [Role::Writer; 2], conn).await;
-    change(&mut db, "DELETE FROM album_assets WHERE album_id=x'02'");
-    assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+    change(
+        &mut db,
+        "DELETE FROM album_assets WHERE album_id=x'02' AND asset_id=x'10'",
+    );
+    assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 1);
     consume(&mut view, &reader).await;
     change(
         &mut view,
@@ -2464,22 +2467,42 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
     if !uncertain_dispatch {
         consume(&mut view, &reader).await;
         assert!(view.status().unwrap().preparing > 0);
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
-        let waiting = view.flush(&mut reader, 2).await.unwrap();
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+        assert_eq!(
+            scalar(&view, &format!("{ALBUM_ROWS} WHERE {MORNING}")),
+            V::Integer(0)
+        );
+        change(
+            &mut view,
+            "UPDATE album_assets SET caption='Unrelated' WHERE album_id IN (SELECT id FROM albums WHERE name='Vacation')",
+        );
+        let waiting = view.flush(&mut reader, 1).await.unwrap();
         assert_eq!(
             (waiting.accepted, waiting.conflicts, waiting.pending),
-            (0, 0, 1)
+            (1, 0, 1)
         );
         assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
         drop(view);
         view = Binding::resume(Connection::open(&file).unwrap(), &reader).unwrap();
         view.replay(&reader).await.unwrap();
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+        assert_eq!(
+            scalar(&view, &format!("{ALBUM_ROWS} WHERE {MORNING}")),
+            V::Integer(0)
+        );
     }
     lib.provision(family.id(), 32).await.unwrap();
     consume(&mut view, &reader).await;
     if uncertain_dispatch {
-        // A lost response is not proof of rejection.
+        // A lost response is not proof of rejection. Editing the position
+        // must carry the tentative caption forward to the next draft.
+        let title = format!("SELECT caption FROM album_assets WHERE {FAMILY} AND {MORNING}");
+        assert_eq!(scalar(&view, &title), V::Text("Keep this".into()));
+        change(
+            &mut view,
+            &format!("UPDATE album_assets SET position=9 WHERE {FAMILY} AND {MORNING}"),
+        );
+        assert_eq!(view.status().unwrap().pending, 2);
         assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
     }
     drop(view);
@@ -2488,9 +2511,23 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
     let status = view.flush(&mut reader, 2).await.unwrap();
     assert_eq!(
         (status.accepted, status.conflicts, status.pending),
-        (1, 0, 0)
+        (if uncertain_dispatch { 2 } else { 1 }, 0, 0)
     );
     db.refresh(&mut lib).await.unwrap();
+    if uncertain_dispatch {
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT position FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'"
+            ),
+            V::Integer(9)
+        );
+    } else {
+        assert_eq!(
+            scalar(&db, "SELECT caption FROM album_assets WHERE album_id=x'02'"),
+            V::Text("Unrelated".into())
+        );
+    }
     assert_eq!(
         scalar(
             &db,

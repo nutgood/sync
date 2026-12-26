@@ -1014,6 +1014,10 @@ impl Binding {
                                 && self.engine.conn.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM __fsync_ref_preparing WHERE kind=3 AND alias=?1)",
                                 [id.as_ref()], |r|r.get::<_,bool>(0))? {
+                                // No dispatch was attempted. A caller
+                                // with a budget of one can still send an
+                                // unrelated edit while this key is missing.
+                                attempted -= 1;
                                 skipped = true;
                                 break;
                             }
