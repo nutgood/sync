@@ -170,7 +170,7 @@ impl Binding {
         let mut edit_link=db.prepare_cached(&format!("UPDATE OR ABORT main.{links} SET position=?3,caption=?4 WHERE album_id=?1 AND asset_id=?2"))?;
         let mut add_link=db.prepare_cached(&format!("INSERT OR ABORT INTO main.{links}(album_id,asset_id,position,caption) VALUES(?1,?2,?3,?4)"))?;
         let mut waiting = db.prepare_cached(
-            "INSERT INTO __fsync_ref_preparing(kind,alias,revision) VALUES(?1,?2,?3)",
+            "INSERT INTO __fsync_ref_preparing(kind,alias,revision,incarnation) VALUES(?1,?2,?3,?4)",
         )?;
         let mut withheld = std::collections::BTreeSet::new();
         for entry in rows {
@@ -215,12 +215,18 @@ impl Binding {
                         !withheld.contains(&(1, key.object.id))
                             && !withheld.contains(&(2, key.collection.id))
                     }) else {
-                        waiting.execute(params![3, key.id.as_ref(), revision.as_ref()])?;
+                        waiting.execute(params![3, key.id.as_ref(), revision.as_ref(), 0])?;
                         continue;
                     };
                     let album = local_id(db, 2, &key.collection, false)?;
                     let asset = local_id(db, 1, &key.object, false)?;
                     let (position, caption) = payload::read_link(&data)?;
+                    // A new association between the same two endpoints is
+                    // a new lifetime, including its device-only columns.
+                    db.prepare_cached(&format!("DELETE FROM main.{links}
+                        WHERE album_id=?1 AND asset_id=?2 AND EXISTS
+                        (SELECT 1 FROM __fsync_ref_links WHERE album=?1 AND asset=?2 AND token!=?3)"))?
+                        .execute(params![album,asset,key.id.as_ref()])?;
                     let args = params![album, asset, position, caption];
                     if edit_link.execute(args)? == 0 {
                         add_link.execute(args)?;
@@ -232,7 +238,12 @@ impl Binding {
                     revision,
                     metadata: None,
                 } => {
-                    waiting.execute(params![1, object.id.as_ref(), revision.as_ref()])?;
+                    waiting.execute(params![
+                        1,
+                        object.id.as_ref(),
+                        revision.as_ref(),
+                        object.incarnation
+                    ])?;
                     withheld.insert((1, object.id));
                 }
                 Row::Collection {
@@ -241,11 +252,17 @@ impl Binding {
                     metadata: None,
                     ..
                 } => {
-                    waiting.execute(params![2, collection.id.as_ref(), revision.as_ref()])?;
+                    waiting.execute(params![
+                        2,
+                        collection.id.as_ref(),
+                        revision.as_ref(),
+                        collection.incarnation
+                    ])?;
                     withheld.insert((2, collection.id));
                 }
             }
         }
+        self.preserve_private_columns()?;
         self.overlay(None)?;
         // Losing access only withdraws a row from the local view. Capture is
         // disabled and the permanent identity map survives later re-admission.
@@ -283,5 +300,87 @@ impl Binding {
         )?;
         tx.commit()?;
         self.status()
+    }
+}
+
+// Withhold stale shared values while keys are being prepared. Save only
+// application-defined columns, preserving SQLite storage classes (including
+// NULL) and restoring only to the exact same lifetime. Permanent withdrawals
+// remove saved values along with the rest of the projection.
+impl Binding {
+    fn preserve_private_columns(&self) -> Result<()> {
+        use crate::schema::ident;
+        let db = &self.engine.conn;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __fsync_ref_preparing)
+            OR EXISTS(SELECT 1 FROM __fsync_ref_private)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let mut fields = db.prepare_cached("SELECT name FROM pragma_table_xinfo(?1,'main')")?;
+        let specs: [(&str, &[&str]); 3] = [
+            (&self.tables.assets, &["id", "title", "revision"]),
+            (&self.tables.albums, &["id", "name"]),
+            (
+                &self.tables.links,
+                &["asset_id", "album_id", "position", "caption"],
+            ),
+        ];
+        for (i, (name, shared)) in specs.into_iter().enumerate() {
+            let kind = i + 1;
+            let table = ident(name);
+            let (mapping, match_local, alias, lifetime) = if kind == 3 {
+                (
+                    "__fsync_ref_links m",
+                    "r.asset_id=m.asset AND r.album_id=m.album",
+                    "m.token",
+                    "0",
+                )
+            } else {
+                (
+                    "__fsync_ref_map m",
+                    "r.id=m.local AND m.kind=?1",
+                    "m.alias",
+                    "m.incarnation",
+                )
+            };
+            let mut columns = fields.query([name])?;
+            while let Some(row) = columns.next()? {
+                let field: String = row.get(0)?;
+                if shared.iter().any(|key| field.eq_ignore_ascii_case(key)) {
+                    continue;
+                }
+                let col = ident(&field);
+                let args = params![kind, field];
+                db.execute(
+                    &format!(
+                        "INSERT INTO __fsync_ref_private
+                    SELECT ?1,{alias},{lifetime},?2,r.{col}
+                    FROM main.{table} r JOIN {mapping} ON {match_local}
+                    JOIN __fsync_ref_preparing w ON w.kind=?1 AND w.alias={alias}
+                        AND w.incarnation={lifetime} WHERE m.active=2"
+                    ),
+                    args,
+                )?;
+                db.execute(
+                    &format!(
+                        "UPDATE OR ABORT main.{table} AS r SET {col}=saved.cell
+                    FROM {mapping} JOIN __fsync_ref_private saved ON saved.kind=?1
+                        AND saved.alias={alias} AND saved.incarnation={lifetime} AND saved.field=?2
+                    WHERE m.active=1 AND {match_local}"
+                    ),
+                    args,
+                )?;
+            }
+        }
+        db.execute(
+            "DELETE FROM __fsync_ref_private AS saved WHERE NOT EXISTS
+            (SELECT 1 FROM __fsync_ref_preparing w WHERE w.kind=saved.kind
+                AND w.alias=saved.alias AND w.incarnation=saved.incarnation)",
+            [],
+        )?;
+        Ok(())
     }
 }

@@ -284,6 +284,16 @@ async fn albums(
     reader: &TestDevice,
     roles: [Role; 2],
 ) -> (Library, Binding, Library, Binding) {
+    let (lib, db, guest, view, _) = albums_with_db(owner, reader, roles, blank()).await;
+    (lib, db, guest, view)
+}
+
+async fn albums_with_db(
+    owner: &TestDevice,
+    reader: &TestDevice,
+    roles: [Role; 2],
+    connection: Connection,
+) -> (Library, Binding, Library, Binding, RefId) {
     let mut spaces = vec![];
     for (name, role) in ["Family", "Vacation"].into_iter().zip(roles) {
         let s = owner.sync.space(name).await.unwrap();
@@ -313,7 +323,7 @@ async fn albums(
     lib.checkpoint().await.unwrap();
     let guest = reader.sync.reference_library(lib.scope()).unwrap();
     let mut view = Binding::reader(
-        blank(),
+        connection,
         &guest,
         lib.policy(policy).unwrap(),
         Tables::default(),
@@ -321,7 +331,7 @@ async fn albums(
     )
     .unwrap();
     consume(&mut view, &guest).await;
-    (lib, db, guest, view)
+    (lib, db, guest, view, policy)
 }
 
 const FAMILY: &str = "album_id IN (SELECT id FROM albums WHERE name='Family')";
@@ -1012,5 +1022,90 @@ fn deleted_audience_rejects_a_lost_caption_without_blocking_other_albums() {
                 V::Integer(2)
             );
         }
+    })
+}
+
+#[test]
+fn preparing_a_revision_keeps_private_columns_but_hides_stale_values() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let conn = blank();
+        conn.execute_batch(
+            "ALTER TABLE assets ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE album_assets ADD COLUMN local_tag BLOB;
+            ALTER TABLE albums ADD COLUMN my_sort TEXT DEFAULT 'Old';",
+        )
+        .unwrap();
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let blocked = blank();
+        blocked
+            .execute_batch("CREATE TABLE viewed (asset BLOB REFERENCES assets(id));")
+            .unwrap();
+        assert!(matches!(
+            Binding::reader(
+                blocked,
+                &reader,
+                lib.policy(policy).unwrap(),
+                Tables::default(),
+                &[]
+            ),
+            Err(Error::Schema(_))
+        ));
+        view.transaction(|t| t.batch("UPDATE assets SET starred=1 WHERE title='Morning';
+            UPDATE album_assets SET local_tag=x'000aff' WHERE asset_id IN (SELECT id FROM assets WHERE starred=1);
+            UPDATE albums SET my_sort=NULL;")).unwrap();
+        assert_eq!(view.status().unwrap().pending, 0);
+        db.transaction(|t| t.execute("UPDATE assets SET title='Noon' WHERE title='Morning'", []))
+            .unwrap();
+        interrupt_before(&owner, "/v1/references/deliver-batch");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        assert_eq!(db.status().unwrap().deliveries, 1);
+        // Several polls during an outage must not overwrite private values.
+        for _ in 0..2 {
+            consume(&mut view, &reader).await;
+            assert_eq!(
+                scalar(&view, "SELECT count(*) FROM assets WHERE title!='Snow'"),
+                V::Integer(0)
+            );
+            assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+            assert!(view.query("SELECT * FROM __fsync_ref_private", []).is_err());
+        }
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().deliveries, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(&view, "SELECT starred FROM assets WHERE title='Noon'"),
+            V::Integer(1)
+        );
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT count(*) FROM album_assets WHERE local_tag=x'000aff'"
+            ),
+            V::Integer(2)
+        );
+        assert_eq!(
+            scalar(&view, "SELECT count(*) FROM albums WHERE my_sort IS NULL"),
+            V::Integer(2)
+        );
+        db.transaction(|t| {
+            t.batch(
+                "DELETE FROM album_assets WHERE asset_id=x'10';
+            INSERT INTO album_assets VALUES(x'01',x'10',2,'Different');",
+            )
+        })
+        .unwrap();
+        assert_eq!(db.flush(&mut lib, 3).await.unwrap().pending, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT local_tag FROM album_assets WHERE caption='Different'"
+            ),
+            V::Null
+        );
     })
 }

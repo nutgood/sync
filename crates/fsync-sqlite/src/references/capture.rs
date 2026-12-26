@@ -41,8 +41,14 @@ CREATE INDEX __fsync_ref_retries ON __fsync_ref_delivery(attempts);
 CREATE TABLE __fsync_ref_committed(operation BLOB PRIMARY KEY) STRICT;
 CREATE TABLE __fsync_ref_preparing(
     seq INTEGER PRIMARY KEY,kind INTEGER NOT NULL,alias BLOB NOT NULL,revision BLOB NOT NULL,
+    incarnation INTEGER NOT NULL,
     UNIQUE(kind,alias)
 ) STRICT;
+CREATE TABLE __fsync_ref_private(
+    kind INTEGER NOT NULL, alias BLOB NOT NULL, incarnation INTEGER NOT NULL,
+    field TEXT NOT NULL, cell ANY,
+    PRIMARY KEY(kind,alias,incarnation,field)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE __fsync_ref_pages(seq INTEGER PRIMARY KEY, page BLOB NOT NULL) STRICT;
 ";
 
