@@ -794,17 +794,22 @@ impl Binding {
         Ok(())
     }
 
-    /// Retry a rejected edit against the same target. A changed target still
-    /// requires explicit reconciliation. This never forces a stale overwrite.
+    /// Retry a rejected edit against the same target. For owner metadata
+    /// the signed history may now prove an unchanged key renewal. The
+    /// original base is still required, including after a retry.
     pub fn retry(&mut self, draft: &Draft) -> Result<()> {
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.live()?;
+        let retryable = match draft.conflict {
+            Some(Conflict::Permission | Conflict::Policy | Conflict::Duplicate) => true,
+            Some(Conflict::Changed) => {
+                self.publisher && matches!(draft.kind, Operation::Rename | Operation::Annotate)
+            }
+            _ => false,
+        };
         if draft.operation.is_some()
-            || !matches!(
-                draft.conflict,
-                Some(Conflict::Permission | Conflict::Policy | Conflict::Duplicate)
-            )
+            || !retryable
             || self.drafts(draft.sequence.saturating_sub(1), 1)?.first() != Some(draft)
         {
             return Err(Error::Stale);

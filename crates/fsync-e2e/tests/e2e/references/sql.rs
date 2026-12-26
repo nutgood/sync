@@ -2311,6 +2311,16 @@ fn only_verified_reencryption_preserves_owner_caption_and_label_drafts() {
                 .iter()
                 .all(|d| d.conflict == Some(fsync_sqlite::references::Conflict::Changed))
         );
+        // The same retry used after a second racing renewal cannot
+        // authorize a genuine edit, including a change followed by undo.
+        for pending in db.drafts(0, 2).unwrap() {
+            db.retry(&pending).unwrap();
+        }
+        let blocked = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!(
+            (blocked.pending, blocked.conflicts, blocked.accepted),
+            (2, 2, 0)
+        );
     })
 }
 
