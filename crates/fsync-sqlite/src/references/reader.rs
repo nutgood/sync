@@ -44,19 +44,26 @@ impl Binding {
         let mut sub = self.consumer(lib)?;
         self.validated = false;
         self.subscription = None;
-        let (pages, cut, reset) = self.engine.conn.query_row(
-            "SELECT pages,position,reset FROM __fsync_ref_state",
+        let (pages, cut, reset, start, base, prior) = self.engine.conn.query_row(
+            "SELECT pages,position,reset,page_start,page_base,prior_cut FROM __fsync_ref_state",
             [],
             |r| {
                 Ok((
                     r.get::<_, u64>(0)?,
                     r.get::<_, u64>(1)?,
                     r.get::<_, bool>(2)?,
+                    r.get::<_, u64>(3)?,
+                    r.get::<_, u64>(4)?,
+                    r.get::<_, Option<u64>>(5)?,
                 ))
             },
         )?;
         if !reset {
-            for seq in 0..pages {
+            if start > base || (start < base) != prior.is_some() {
+                self.invalidate()?;
+                return Err(Error::InvalidChange);
+            }
+            for seq in start..base.checked_add(pages).ok_or(Error::InvalidChange)? {
                 let raw = self
                     .engine
                     .conn
@@ -70,14 +77,15 @@ impl Binding {
                     self.invalidate()?;
                     return Err(Error::MissingDependency);
                 };
-                if let Err(error) = sub.replay(lib, seq, &raw).await {
+                let part = seq - if seq < base { start } else { base };
+                if let Err(error) = sub.replay(lib, part, &raw).await {
                     if Subscription::invalidates_view(&error) {
                         self.invalidate()?;
                     }
                     return Err(error.into());
                 }
             }
-            if sub.progress().cut != cut {
+            if sub.progress().cut != cut || sub.retained().map(|p| p.cut) != prior {
                 self.invalidate()?;
                 return Err(Error::InvalidChange);
             }
@@ -93,27 +101,59 @@ impl Binding {
         let db = &self.engine.conn;
         let tx = db.unchecked_transaction()?;
         self.check(lib)?;
-        let (pages, cut) =
-            db.query_row("SELECT pages,position FROM __fsync_ref_state", [], |r| {
-                Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))
-            })?;
+        let (pages, cut, mut start, mut base) = db.query_row(
+            "SELECT pages,position,page_start,page_base FROM __fsync_ref_state",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, u64>(3)?,
+                ))
+            },
+        )?;
         if part.progress.cut < cut || part.sequence != if part.replace { 0 } else { pages } {
             return Err(Error::Stale);
         }
-        if part.replace {
+        // During routine compaction the previous generation is immutable
+        // and readable. Discard it only alongside the complete replacement.
+        if part.replace && part.retained.is_some() {
+            base = base.checked_add(pages).ok_or(Error::InvalidChange)?;
+        } else if part.replace {
             db.execute("DELETE FROM __fsync_ref_pages", [])?;
+            start = 0;
+            base = 0;
+        } else if part.retained.is_none() && start < base {
+            db.execute("DELETE FROM __fsync_ref_pages WHERE seq<?1", [base])?;
+            start = base;
         }
         db.execute(
             "INSERT INTO __fsync_ref_pages VALUES(?1,?2)",
-            params![part.sequence, part.page],
+            params![
+                base.checked_add(part.sequence)
+                    .ok_or(Error::InvalidChange)?,
+                part.page
+            ],
         )?;
         let ready = if let Some(catalog) = part.catalog {
             self.project(lib, catalog.rows(self.policy).map(Ok))?
         } else {
-            false
+            part.retained.is_some()
         };
-        db.execute("UPDATE __fsync_ref_state SET pages=?1, position=?2, ready=?3, verified=?4, reset=0, ack=0",
-            params![part.sequence+1,part.progress.cut,ready,ready&&part.progress.verified])?;
+        db.execute(
+            "UPDATE __fsync_ref_state SET pages=?1, position=?2, ready=?3, verified=?4,
+            reset=0, ack=0,page_start=?5,page_base=?6,prior_cut=?7",
+            params![
+                part.sequence + 1,
+                part.progress.cut,
+                ready,
+                ready && part.progress.verified,
+                start,
+                base,
+                part.retained.map(|p| p.cut)
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }

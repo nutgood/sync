@@ -11,7 +11,7 @@ pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
 pub(crate) use cleanup::{maintain, purge_source};
 pub use delivery::{current, deliver, deliver_batch, fetch, inspect};
-pub use feed::{acknowledge, attest, expire_cursors, follow};
+pub use feed::{acknowledge, attest, compact, expire_cursors, follow};
 
 use self::db::*;
 use super::state::{Need, SpaceAuth, authorize_space};

@@ -670,6 +670,28 @@ pub fn follow(
     p: &Principal,
     q: &Follow,
 ) -> ApiResult<Page> {
+    follow_inner(state, tx, p, q, false)
+}
+
+/// Rebuild a complete subscriber's local journal under unchanged authority.
+/// Validate the previous cursor and carry its expiry through the first
+/// snapshot page so a genuine access change cannot look like housekeeping.
+pub fn compact(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    p: &Principal,
+    q: &Follow,
+) -> ApiResult<Page> {
+    follow_inner(state, tx, p, q, true)
+}
+
+fn follow_inner(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    p: &Principal,
+    q: &Follow,
+    compact: bool,
+) -> ApiResult<Page> {
     if !state.cfg.shared_ref_grants {
         return Err(ApiError::not_found());
     }
@@ -697,6 +719,19 @@ pub fn follow(
     let mut base = 0;
     let mut published = lib.published;
     let mut expires = req.now.saturating_add(TTL);
+    if compact {
+        let old = prior.take().ok_or_else(expired)?;
+        if old.filter != q.filter
+            || old.stage != COMPLETE
+            || old.cut > lib.cut
+            || old.published > lib.published
+            || old.sequence != lib.sequence
+            || old.digest != lib.digest
+        {
+            return Err(expired());
+        }
+        expires = old.expires;
+    }
     if let Some(c) = &mut prior {
         if c.filter != q.filter || c.cut > lib.cut || c.published > lib.published {
             return Err(expired());

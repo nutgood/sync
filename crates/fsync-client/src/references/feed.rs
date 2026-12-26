@@ -86,8 +86,9 @@ pub struct Progress {
     pub verified: bool,
 }
 
-/// Commit these together with any local projection. Before the last part,
-/// suspend prior results. Do not treat hidden records as source tombstones.
+/// Commit these together with any local projection. Unless `retained` is
+/// present suspend prior results before the last part. Never turn absent
+/// entries in an incomplete result into source tombstones.
 pub struct Applied<'a> {
     /// Deterministic signed feed records, including the next cursor.
     pub page: &'a [u8],
@@ -97,6 +98,9 @@ pub struct Applied<'a> {
     pub sequence: u64,
     /// New projection, only on the final page.
     pub catalog: Option<&'a Catalog>,
+    /// An authorized previous cut while a replacement journal is staged.
+    /// Keep its pages separately until the final page commits.
+    pub retained: Option<Progress>,
     /// Receipt for this page.
     pub progress: Progress,
 }
@@ -110,6 +114,8 @@ pub struct Subscription {
     expected: BTreeSet<SpaceId>,
     pages: u64,
     snapshot_pages: u64,
+    retained: Option<(Progress, Catalog)>,
+    journal: Option<Journal>,
     applying: bool,
     cursor: Option<Bytes>,
     catalog: Catalog,
@@ -141,6 +147,8 @@ impl Subscription {
             expected: expected.into_iter().collect(),
             pages: 0,
             snapshot_pages: 0,
+            retained: None,
+            journal: None,
             applying: false,
             cursor: None,
             catalog: Catalog::default(),
@@ -159,9 +167,25 @@ impl Subscription {
         }
     }
 
-    /// Never return the previous projection during an invalidation or a partial window.
+    /// During routine compaction the previous complete projection remains
+    /// readable. Access invalidation and incomplete initial views stay hidden.
     pub fn catalog(&self) -> Option<&Catalog> {
-        (self.progress.complete && !self.needs_snapshot()).then_some(&self.catalog)
+        if self.needs_snapshot() {
+            return None;
+        }
+        if self.progress.complete {
+            Some(&self.catalog)
+        } else {
+            self.retained.as_ref().map(|(_, catalog)| catalog)
+        }
+    }
+
+    /// The previous cut still readable while staging a replacement.
+    pub fn retained(&self) -> Option<Progress> {
+        if self.needs_snapshot() {
+            return None;
+        }
+        self.retained.as_ref().map(|(p, _)| *p)
     }
 
     /// Whether the last page or access check invalidated the continuation.
@@ -215,6 +239,7 @@ impl Subscription {
     pub fn invalidate(&mut self) {
         self.applying = false;
         self.restart = true;
+        self.retained = None;
         self.catch_up = false;
         self.progress.complete = false;
         self.progress.verified = false;
@@ -234,7 +259,12 @@ impl Subscription {
         if page.part == 0 {
             match page.kind {
                 FeedKind::Snapshot if page.base == 0 => {
-                    self.catalog = Catalog::default();
+                    let previous = std::mem::take(&mut self.catalog);
+                    self.retained = (self.compact()
+                        && !self.restart
+                        && self.policy == page.policy
+                        && !page.done)
+                        .then_some((self.progress, previous));
                     self.previous.clear();
                 }
                 FeedKind::Delta
@@ -655,6 +685,7 @@ impl Subscription {
             }
         }
         if page.done {
+            self.retained = None;
             self.coverage(&mut stats)?;
             self.seen.clear();
         }
@@ -681,7 +712,8 @@ impl Subscription {
                 page: &received.bytes,
                 replace: received.replace,
                 sequence,
-                catalog: self.catalog(),
+                catalog: stats.complete.then_some(&self.catalog),
+                retained: self.retained(),
                 progress: stats,
             });
             if let Err(err) = result {
@@ -702,7 +734,8 @@ impl Subscription {
         sequence: u64,
         bytes: &[u8],
     ) -> Result<Progress, Error> {
-        if self.applying || self.pages != sequence {
+        let staging = sequence == 0 && self.pages != 0 && self.compact();
+        if self.applying || (self.pages != sequence && !staging) {
             self.invalidate();
             return Err(invalid());
         }
@@ -710,6 +743,15 @@ impl Subscription {
             self.invalidate();
             invalid()
         })?;
+        if staging
+            && (page.kind != FeedKind::Snapshot
+                || page.part != 0
+                || page.policy != self.policy
+                || page.done)
+        {
+            self.invalidate();
+            return Err(invalid());
+        }
         self.applying = true;
         let result = self.apply(lib, page, bytes.len()).await;
         self.applying = false;
@@ -724,7 +766,7 @@ impl Subscription {
                 return Err(e);
             }
         };
-        self.pages += 1;
+        self.pages = sequence.checked_add(1).ok_or_else(invalid)?;
         Ok(stats)
     }
 
@@ -740,17 +782,16 @@ impl Subscription {
             library: self.scope.library,
             minimum: VERSION,
             filter: self.filter,
-            cursor: if self.compact() {
-                None
-            } else {
-                self.cursor.clone()
-            },
+            cursor: self.cursor.clone(),
             budget,
         };
+        let mut compact = self.compact();
         let result = loop {
-            match lib.request::<_, Page>("follow", &q).await {
+            let method = if compact { "compact" } else { "follow" };
+            match lib.request::<_, Page>(method, &q).await {
                 Err(e) if e.code() == Some(&ErrorCode::CursorExpired) && q.cursor.is_some() => {
                     self.invalidate();
+                    compact = false;
                     q.cursor = None;
                 }
                 result => break result,
@@ -767,6 +808,10 @@ impl Subscription {
             return Err(invalid());
         }
         let replace = page.kind == FeedKind::Snapshot && page.part == 0;
+        if compact && (!replace || page.policy != self.policy) {
+            self.invalidate();
+            return Err(invalid());
+        }
         // Cancellation during verification must not expose partial data
         // through catalog() or reuse an uncommitted cursor.
         self.applying = true;
@@ -797,6 +842,23 @@ impl Subscription {
         Ok(())
     }
 }
+
+// Ordered SDK pages occupy [start,end). A compaction appends at base,
+// leaving [start,base) readable until a single commit swaps the view. The
+// cursor distinguishes two subscribers that raced at the same position.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Journal {
+    end: u64,
+    base: u64,
+    start: u64,
+    cursor: Bytes,
+}
+store::cbor_record!(Journal {
+    end: "end",
+    base: "base",
+    start: "start",
+    cursor: "cursor"
+});
 
 struct Received {
     stats: Progress,
@@ -841,9 +903,9 @@ impl Library {
         Ok(())
     }
 
-    fn feed_key(&self, filter: Option<RefId>) -> Result<Vec<u8>, Error> {
+    fn feed_key(&self, filter: Option<RefId>, kind: u8) -> Result<Vec<u8>, Error> {
         Ok([
-            self.local(b'f')?,
+            self.local(kind)?,
             self.scope.enrollment.as_ref().to_vec(),
             filter.to_cbor(),
         ]
@@ -860,10 +922,17 @@ impl Library {
     ) -> Result<Subscription, Error> {
         self.supported(true)?;
         let mut sub = Subscription::new(self.scope, filter, expected);
-        let prefix = self.feed_key(filter)?;
+        let prefix = self.feed_key(filter, b'f')?;
+        let marker = self.feed_key(filter, b'F')?;
+        sub.journal = self.inner.db.get_rec(table::META, &marker).await?;
+        let j = sub.journal.clone().unwrap_or_default();
+        if j.start > j.base || j.base > j.end || (j.base == j.end && j.end != 0) {
+            return Err(invalid());
+        }
         let end = store::prefix_end(&prefix);
+        let mut next = j.start;
         loop {
-            let start = [prefix.as_slice(), &sub.pages.to_be_bytes()].concat();
+            let start = [prefix.as_slice(), &next.to_be_bytes()].concat();
             let rows = self
                 .inner
                 .db
@@ -873,17 +942,26 @@ impl Library {
                 break;
             }
             for (key, page) in rows {
-                if key != [prefix.as_slice(), &sub.pages.to_be_bytes()].concat() {
+                if key != [prefix.as_slice(), &next.to_be_bytes()].concat() {
                     return Err(invalid());
                 }
-                if let Err(error) = sub.replay(self, sub.pages, &page).await {
+                let seq = next - if next < j.base { j.start } else { j.base };
+                if let Err(error) = sub.replay(self, seq, &page).await {
                     if !Subscription::invalidates_view(&error) {
                         return Err(error);
                     }
                     sub.invalidate();
                     return Ok(sub);
                 }
+                next = next.checked_add(1).ok_or_else(invalid)?;
             }
+        }
+        if sub.journal.is_some()
+            && (next != j.end
+                || sub.cursor.as_ref() != Some(&j.cursor)
+                || (j.start < j.base) != sub.retained.is_some())
+        {
+            return Err(invalid());
         }
         Ok(sub)
     }
@@ -891,30 +969,70 @@ impl Library {
     /// Follow a single page, persisting verified records and its cursor together
     /// in the SDK database. Repeat until [Progress::complete] is set.
     pub async fn follow(&self, sub: &mut Subscription, budget: u32) -> Result<Progress, Error> {
-        let prefix = self.feed_key(sub.filter)?;
+        let prefix = self.feed_key(sub.filter, b'f')?;
+        let marker = self.feed_key(sub.filter, b'F')?;
         let received = sub.receive(self, budget).await?;
         if !received.stats.idle {
-            let mut batch = WriteBatch::default();
-            if received.replace {
-                batch.delete_range(
-                    table::META,
-                    prefix.clone(),
-                    store::prefix_end(&prefix).ok_or_else(invalid)?,
-                );
-                sub.pages = 0;
-            }
-            let k = [prefix.as_slice(), &sub.pages.to_be_bytes()].concat();
-            batch.put(table::META, k, received.bytes);
             sub.applying = true;
-            if let Err(e) = self.inner.db.commit(batch).await {
+            let result = self
+                .persist_page(sub, &prefix, marker, received.replace, received.bytes)
+                .await;
+            if let Err(e) = result {
                 sub.invalidate();
-                return Err(e.into());
+                return Err(e);
             }
             sub.applying = false;
-            sub.pages += 1;
             sub.acknowledge(self).await?;
         }
         Ok(received.stats)
+    }
+
+    async fn persist_page(
+        &self,
+        sub: &mut Subscription,
+        prefix: &[u8],
+        marker: Vec<u8>,
+        replace: bool,
+        bytes: Vec<u8>,
+    ) -> Result<(), Error> {
+        let _guard = self.inner.reference_lock.lock().await;
+        if self
+            .inner
+            .db
+            .get_rec::<Journal>(table::META, &marker)
+            .await?
+            != sub.journal
+        {
+            return Err(changed());
+        }
+        let key = |seq: u64| [prefix, &seq.to_be_bytes()].concat();
+        let mut batch = WriteBatch::default();
+        // Pre-marker SDK journals used sequential keys starting at zero.
+        let mut journal = sub.journal.clone().unwrap_or_else(|| Journal {
+            end: sub.pages,
+            ..Default::default()
+        });
+        if replace && sub.retained.is_some() {
+            journal.base = journal.end;
+        } else if replace {
+            batch.delete_range(
+                table::META,
+                prefix.to_vec(),
+                store::prefix_end(prefix).ok_or_else(invalid)?,
+            );
+            journal = Journal::default();
+        } else if sub.retained.is_none() && journal.start < journal.base {
+            batch.delete_range(table::META, key(journal.start), key(journal.base));
+            journal.start = journal.base;
+        }
+        batch.put(table::META, key(journal.end), bytes);
+        journal.end = journal.end.checked_add(1).ok_or_else(invalid)?;
+        journal.cursor = sub.cursor.clone().ok_or_else(invalid)?;
+        store::put_rec(&mut batch, table::META, marker, &journal);
+        self.inner.db.commit(batch).await?;
+        sub.pages = journal.end - journal.base;
+        sub.journal = Some(journal);
+        Ok(())
     }
 }
 
@@ -927,6 +1045,9 @@ impl Subscription {
     ) -> Result<(&'a SharedLink, &'a Epoch), Error> {
         if lib.scope != self.scope {
             return Err(invalid());
+        }
+        if !self.progress.complete {
+            return Err(changed());
         }
         let catalog = self.catalog().ok_or_else(changed)?;
         let link = catalog.links.get(&id).ok_or(Error::NotFound)?;

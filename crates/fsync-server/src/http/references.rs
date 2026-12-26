@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/references/inspect", post(inspect))
         .route("/v1/references/attest", post(attest))
         .route("/v1/references/follow", post(follow))
+        .route("/v1/references/compact", post(compact))
         .route("/v1/references/acknowledge", post(acknowledge))
         .route("/v1/references/current", post(current))
         .route("/v1/references/fetch", post(fetch))
@@ -138,6 +139,15 @@ async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let d: Follow = body(&st, &a)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
         references::follow(&st, tx, &a.principal, &d)
+    })
+    .await?;
+    Ok(reply(receipt))
+}
+
+async fn compact(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let d: Follow = body(&st, &a)?;
+    let receipt = run_write(st.meta.clone(), move |tx| {
+        references::compact(&st, tx, &a.principal, &d)
     })
     .await?;
     Ok(reply(receipt))

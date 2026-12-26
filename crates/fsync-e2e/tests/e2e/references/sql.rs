@@ -1420,3 +1420,103 @@ fn discarding_a_reader_draft_offline_preserves_recent_acceptances() {
         }
     })
 }
+
+#[test]
+fn interrupted_compaction_keeps_offline_views_only_while_authority_is_unchanged() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("albums.sqlite");
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (mut lib, mut db, reader, mut view, _) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let expected = [
+            owner.sync.space("Family").await.unwrap().id(),
+            owner.sync.space("Vacation").await.unwrap().id(),
+        ];
+        let mut sdk = reader.subscribe(None, expected).await.unwrap();
+        let big = 1_048_576;
+        let small = 32_768;
+        assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
+        let value = |v: &Binding| scalar(v, "SELECT max(position) FROM album_assets");
+        for n in 0..64 {
+            change(
+                &mut db,
+                &format!(
+                    "UPDATE album_assets SET position={n}+2 WHERE album_id=x'02' AND asset_id=x'10'"
+                ),
+            );
+            assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+            assert!(view.follow(&reader, big).await.unwrap().complete);
+            assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
+        }
+        let prior = view.status().unwrap().cut;
+        assert_eq!(value(&view), V::Integer(65));
+        change(
+            &mut db,
+            "UPDATE album_assets SET position=70 WHERE album_id=x'02' AND asset_id=x'10'",
+        );
+        db.flush(&mut lib, 1).await.unwrap();
+        let part = view.follow(&reader, small).await.unwrap();
+        assert!(!part.complete && part.cut > prior);
+        assert!(!reader.follow(&mut sdk, small).await.unwrap().complete);
+        assert_eq!(sdk.retained().unwrap().cut, prior);
+        assert_eq!(sdk.catalog().unwrap().links.len(), 4);
+        assert_eq!(value(&view), V::Integer(65));
+        assert_eq!(view.status().unwrap().cut, prior);
+        guest.net.set_offline(true);
+        drop(view);
+        drop(sdk);
+        let mut view = Binding::resume(Connection::open(&file).unwrap(), &reader).unwrap();
+        let mut sdk = reader.subscribe(None, expected).await.unwrap();
+        assert!(!view.replay(&reader).await.unwrap().complete);
+        assert_eq!(sdk.retained().unwrap().cut, prior);
+        assert_eq!(view.status().unwrap().cut, prior);
+        assert_eq!(value(&view), V::Integer(65));
+        assert!(view.follow(&reader, small).await.is_err());
+        assert_eq!(value(&view), V::Integer(65));
+        guest.net.set_offline(false);
+        for _ in 0..12 {
+            if view.follow(&reader, small).await.unwrap().complete {
+                break;
+            }
+        }
+        assert_eq!(value(&view), V::Integer(70));
+        assert_eq!(view.status().unwrap().cut, part.cut);
+        let probe = Connection::open(&file).unwrap();
+        assert!(
+            probe
+                .query_row("SELECT count(*) FROM __fsync_ref_pages", [], |r| r
+                    .get::<_, usize>(0))
+                .unwrap()
+                < 12
+        );
+        // The independent SDK journal is still compacting. A control change
+        // must drop its prior generation immediately, even on page one.
+        change(
+            &mut db,
+            "DELETE FROM album_assets WHERE album_id=x'02' AND asset_id=x'10'",
+        );
+        db.flush(&mut lib, 1).await.unwrap();
+        for _ in 0..12 {
+            let next = reader.follow(&mut sdk, small).await.unwrap();
+            assert!(sdk.retained().is_none());
+            if next.complete {
+                break;
+            }
+            assert!(sdk.catalog().is_none());
+        }
+        assert_eq!(sdk.catalog().unwrap().links.len(), 3);
+        let reopened = reader.subscribe(None, expected).await.unwrap();
+        assert_eq!(reopened.catalog().unwrap().links.len(), 3);
+        let part = view.follow(&reader, small).await.unwrap();
+        assert!(!part.complete);
+        assert!(!view.status().unwrap().ready);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(3));
+    })
+}

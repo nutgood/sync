@@ -310,7 +310,7 @@ impl Binding {
     /// How far the projection has advanced and how much work remains.
     pub fn status(&self) -> Result<Status> {
         self.engine.conn.query_row(
-            "SELECT (SELECT count(*) FROM __fsync_ref_queue),position,ready,verified,(SELECT count(*) FROM __fsync_ref_preparing), (SELECT count(*) FROM __fsync_ref_delivery), (SELECT count(*) FROM __fsync_ref_queue WHERE conflict<>0) FROM __fsync_ref_state WHERE session=?1",
+            "SELECT (SELECT count(*) FROM __fsync_ref_queue),coalesce(prior_cut,position),ready,verified,(SELECT count(*) FROM __fsync_ref_preparing), (SELECT count(*) FROM __fsync_ref_delivery), (SELECT count(*) FROM __fsync_ref_queue WHERE conflict<>0) FROM __fsync_ref_state WHERE session=?1",
             [self.session.as_ref()],|r|{
                 let ready=self.validated && r.get(2)?;
                 let pending=r.get(0)?;

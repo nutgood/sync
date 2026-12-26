@@ -370,6 +370,7 @@ impl TamperHandle {
                 "/v1/references/deliver",
                 "/v1/references/deliver-batch",
                 "/v1/references/follow",
+                "/v1/references/compact",
                 "/v1/references/acknowledge",
                 "/v1/references/inspect",
                 "/v1/references/archive",
