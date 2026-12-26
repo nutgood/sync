@@ -1633,3 +1633,48 @@ fn another_owner_device_recovers_enrollment_and_only_unsent_approvals_can_be_aba
         assert!(retry.pending().await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn alternating_handles_resume_local_history_without_forcing_new_generations() {
+    use fsync_e2e::{Action as Network, Matcher};
+    use fsync_proto::references::{Action, History};
+    use std::{cell::RefCell, rc::Rc};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let family = owner.sync.space("Family").await.unwrap();
+        let mut a = create(&owner).await;
+        let rel = a
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let f = a.collection(family.id(), b"Album").await.unwrap();
+        let photo = a.create(b"One").await.unwrap();
+        a.link(rel, &f, &photo, b"caption", vec![]).await.unwrap();
+        a.update(&photo, b"Two").await.unwrap();
+        let mut b = owner.sync.reference_library(a.scope()).unwrap();
+        b.open_local().await.unwrap();
+        let requests = Rc::new(RefCell::new(vec![]));
+        let received = requests.clone();
+        let capture = owner
+            .net
+            .on_http(Matcher::any("/v1/references/history"), move |req, _| {
+                let history: History = fsync_proto::from_slice(&req.body).unwrap();
+                received.borrow_mut().push(history.after);
+                Network::Keep
+            });
+        for n in 0..4 {
+            b.create(b"Private").await.unwrap();
+            requests.borrow_mut().clear();
+            a.refresh().await.unwrap();
+            assert_eq!(requests.borrow().as_slice(), &[b.position()]);
+            let next = a.prepare_update(&photo, &[n]).unwrap();
+            let Action::Update(rev) = &next.statement().action else {
+                panic!()
+            };
+            assert!(!rev.distribution.as_ref().unwrap().rotate);
+            a.submit(next).await.unwrap();
+        }
+        owner.net.remove(capture);
+    });
+}

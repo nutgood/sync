@@ -563,6 +563,9 @@ impl Library {
             .get_rec::<Receipt>(table::META, &self.local(b'p')?)
             .await?;
         let target = pin.as_ref().map_or(0, |p| p.cut);
+        if target < self.graph.cut {
+            return Err(invalid());
+        }
         let end = store::prefix_end(&[&prefix[..], &target.to_be_bytes()].concat());
         while self.graph.cut < target {
             let start = [&prefix[..], &(self.graph.cut + 1).to_be_bytes()].concat();
@@ -627,11 +630,15 @@ impl Library {
     /// A failed history request leaves the last verified view available.
     pub async fn refresh(&mut self) -> Result<Head, Error> {
         self.check_owner()?;
-        if !self.graph.initialized {
-            let mut next = self.scratch(Graph::default());
-            next.load_journal(false).await?;
-            self.graph = next.graph;
+        // A foreground and a background handle can share the local journal.
+        // Resume from the verified prefix before downloading any new events.
+        let graph = std::mem::take(&mut self.graph);
+        let mut next = self.scratch(graph);
+        if let Err(error) = next.load_journal(false).await {
+            let _ = self.open_local().await;
+            return Err(error);
         }
+        self.graph = next.graph;
         loop {
             let q = History {
                 library: self.scope.library,
@@ -662,7 +669,14 @@ impl Library {
                     return Err(e);
                 }
                 Ok(false) => {
-                    self.open_local().await?;
+                    // Another handle already persisted this exact page, and
+                    // possibly more. Only replay the remainder, preserving the
+                    // acknowledged generation state of unrelated objects.
+                    if let Err(error) = next.load_journal(false).await {
+                        let _ = self.open_local().await;
+                        return Err(error);
+                    }
+                    self.graph = next.graph;
                     continue;
                 }
                 Ok(true) => self.graph = next.graph,
@@ -706,8 +720,20 @@ impl Library {
             return Err(invalid());
         }
         if previous > start {
-            // Another handle advanced while this page was in flight.
-            return Ok(false);
+            // Compare only the overlap before accepting a concurrently
+            // installed prefix. Never overwrite a conflicting local journal.
+            let overlap = previous.min(pin.cut) - start;
+            for op in batch.ops.iter().take(overlap as usize) {
+                let crate::host::WriteOp::Put { key, value, .. } = op else {
+                    return Err(invalid());
+                };
+                if self.inner.db.get(table::META, key).await?.as_ref() != Some(value) {
+                    return Err(invalid());
+                }
+            }
+            if previous >= pin.cut {
+                return Ok(false);
+            }
         }
         store::put_rec(&mut batch, table::META, key, &pin);
         self.inner.db.commit(batch).await?;
