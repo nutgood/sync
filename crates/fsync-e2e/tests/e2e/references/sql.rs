@@ -2423,3 +2423,89 @@ fn a_partial_feed_cannot_certify_a_caption_ahead_of_its_checkpoint() {
         assert!(view.status().unwrap().verified);
     });
 }
+
+async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
+    let env = TestEnv::start(options()).await;
+    let owner = device(&env, "owner").await;
+    let guest = device(&env, "contributor").await;
+    let cousin = device(&env, "cousin").await;
+    env.advance(Duration::from_secs(31 * 86400));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("draft.sqlite");
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    let (mut lib, mut db, mut reader, mut view, _) =
+        albums_with_db(&owner, &guest, [Role::Writer; 2], conn).await;
+    change(&mut db, "DELETE FROM album_assets WHERE album_id=x'02'");
+    assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+    consume(&mut view, &reader).await;
+    change(
+        &mut view,
+        &format!("UPDATE album_assets SET caption='Keep this' WHERE {FAMILY} AND {MORNING}"),
+    );
+    if uncertain_dispatch {
+        interrupt_before(&guest, "/v1/references/commit");
+        assert!(view.flush(&mut reader, 1).await.is_err());
+    }
+    let pending = view.drafts(0, 1).unwrap().pop().unwrap();
+    assert_eq!(pending.operation.is_some(), uncertain_dispatch);
+    // Upgrade a version-one projection with an unsent draft or an
+    // unconfirmed operation. Neither the base nor its dispatch may change.
+    drop(view);
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch("ALTER TABLE __fsync_ref_queue DROP COLUMN renewed")
+        .unwrap();
+    view = Binding::resume(conn, &reader).unwrap();
+    view.replay(&reader).await.unwrap();
+    assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
+    let family = owner.sync.space("Family").await.unwrap();
+    invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+    guest.flush().await;
+    if !uncertain_dispatch {
+        consume(&mut view, &reader).await;
+        assert!(view.status().unwrap().preparing > 0);
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+        let waiting = view.flush(&mut reader, 2).await.unwrap();
+        assert_eq!(
+            (waiting.accepted, waiting.conflicts, waiting.pending),
+            (0, 0, 1)
+        );
+        assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
+        drop(view);
+        view = Binding::resume(Connection::open(&file).unwrap(), &reader).unwrap();
+        view.replay(&reader).await.unwrap();
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+    }
+    lib.provision(family.id(), 32).await.unwrap();
+    consume(&mut view, &reader).await;
+    if uncertain_dispatch {
+        // A lost response is not proof of rejection.
+        assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
+    }
+    drop(view);
+    let mut view = Binding::resume(Connection::open(file).unwrap(), &reader).unwrap();
+    view.replay(&reader).await.unwrap();
+    let status = view.flush(&mut reader, 2).await.unwrap();
+    assert_eq!(
+        (status.accepted, status.conflicts, status.pending),
+        (1, 0, 0)
+    );
+    db.refresh(&mut lib).await.unwrap();
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT caption FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'"
+        ),
+        V::Text("Keep this".into())
+    );
+}
+
+#[test]
+fn a_withheld_link_preserves_the_base_for_contributor_renewal() {
+    run_local(contributor_renewal_with_interruption(false))
+}
+
+#[test]
+fn a_rejected_dispatch_uses_the_renewal_only_after_a_definite_answer() {
+    run_local(contributor_renewal_with_interruption(true))
+}

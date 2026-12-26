@@ -31,7 +31,7 @@ CREATE TABLE __fsync_ref_queue(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER NOT NULL, action INTEGER NOT NULL,
     album BLOB, asset BLOB, label TEXT, revision BLOB, position INTEGER,
     caption TEXT, audience BLOB, target BLOB, expected BLOB, operation BLOB, record BLOB,
-    sent INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0
+    sent INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, renewed BLOB
 ) STRICT;
 CREATE INDEX __fsync_ref_conflicts ON __fsync_ref_queue(conflict,seq) WHERE conflict<>0;
 CREATE INDEX __fsync_ref_pair ON __fsync_ref_queue(kind,album,asset,seq);
@@ -83,6 +83,14 @@ const LOCAL: &str = "(SELECT applying=0 FROM __fsync_ref_state)";
 const OWNER: &str = "(SELECT publisher FROM __fsync_ref_state)";
 
 pub fn install(db: &Connection, tables: &Tables) -> Result<()> {
+    // Additive upgrade for a version-one binding with existing drafts.
+    // A missing proof is never interpreted as permission to rebase.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__fsync_ref_queue','main') WHERE name='renewed')",
+        [],|r|r.get::<_,bool>(0),
+    )? {
+        db.execute("ALTER TABLE main.__fsync_ref_queue ADD COLUMN renewed BLOB", [])?;
+    }
     let [assets, albums, links] = tables.names();
     for (table, kind, label, revision, key) in [
         (&assets, 1, "NEW.title", "NEW.revision", "asset"),

@@ -773,7 +773,8 @@ impl Binding {
         let tx = db.unchecked_transaction()?;
         self.live()?;
         let changed = db.execute(
-            "UPDATE __fsync_ref_queue SET operation=NULL,record=NULL,sent=0,conflict=?1
+            "UPDATE __fsync_ref_queue SET operation=NULL,record=NULL,sent=0,conflict=?1,
+                expected=coalesce(renewed,expected),renewed=NULL
                 WHERE seq=?2 AND operation IS ?3 AND conflict=0",
             params![
                 reason.map_or(0, |r| r as u8),
@@ -854,6 +855,15 @@ impl Binding {
                 "DELETE FROM __fsync_ref_queue WHERE seq=?1",
                 [draft.sequence],
             )?;
+            if !self.publisher
+                && let Some(id) = draft.target
+            {
+                db.execute(
+                    "DELETE FROM __fsync_ref_links WHERE token=?1 AND active=0
+                    AND NOT EXISTS (SELECT 1 FROM __fsync_ref_queue WHERE target=?1 AND action=2)",
+                    [id.as_ref()],
+                )?;
+            }
         }
         if self.publisher {
             db.execute("UPDATE __fsync_ref_state SET applying=1", [])?;
@@ -996,13 +1006,27 @@ impl Binding {
                                 "Finish refreshing the shared view before sending an edit",
                             ));
                         }
-                        if !page.idle && d.kind == Operation::Annotate {
-                            // A verified renewal may have advanced this
-                            // draft's base in the feed transaction.
+                        if d.kind == Operation::Annotate {
+                            // A preparing link has not yet presented the
+                            // new caption. Keep the draft pending instead
+                            // of treating a temporary absence as a change.
+                            if let Some(id) = d.target
+                                && self.engine.conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM __fsync_ref_preparing WHERE kind=3 AND alias=?1)",
+                                [id.as_ref()], |r|r.get::<_,bool>(0))? {
+                                skipped = true;
+                                break;
+                            }
+                            // A verified renewal can take effect on a
+                            // rejected dispatch, even with an idle feed.
                             let current = self
                                 .drafts(d.sequence.saturating_sub(1), 1)?
                                 .pop()
                                 .ok_or(Error::Stale)?;
+                            if d.expected != current.expected && current.operation.is_none() {
+                                d.operation = None;
+                                d.record = None;
+                            }
                             d.expected = current.expected;
                             if d != current {
                                 return Err(Error::Stale);
@@ -1097,8 +1121,7 @@ impl Binding {
                         }
                         let retry = !retried
                             && (reason == Conflict::Policy
-                                || (self.publisher
-                                    && e.code() == Some(&ErrorCode::RevisionConflict)
+                                || (e.code() == Some(&ErrorCode::RevisionConflict)
                                     && matches!(d.kind, Operation::Rename | Operation::Annotate))
                                 || (e.code() == Some(&ErrorCode::Gone)
                                     && matches!(

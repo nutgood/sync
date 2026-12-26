@@ -188,6 +188,7 @@ impl Binding {
             "INSERT INTO __fsync_ref_preparing(kind,alias,revision,incarnation) VALUES(?1,?2,?3,?4)",
         )?;
         let mut withheld = std::collections::BTreeSet::new();
+        let mut renewed = 0;
         for entry in rows {
             match entry? {
                 Row::Object {
@@ -244,12 +245,12 @@ impl Binding {
                         // tentative values. Never jump over an intermediate
                         // revision, replace an ambiguous dispatch or move
                         // an edit onto a newly approved link.
-                        db.prepare_cached(
-                            "UPDATE __fsync_ref_queue SET expected=?1
-                             WHERE target=?2 AND expected=?3 AND kind=3 AND action=2
-                             AND conflict=0 AND sent=0 AND operation IS NULL
+                        renewed += db.prepare_cached(
+                            "UPDATE __fsync_ref_queue SET renewed=?1
+                             WHERE target=?2 AND coalesce(renewed,expected)=?3 AND kind=3 AND action=2
+                             AND conflict IN (0,3)
                              AND EXISTS (SELECT 1 FROM __fsync_ref_links
-                                WHERE token=?2 AND head=?3 AND active<>0
+                                WHERE token=?2 AND head=?3
                                 AND position IS ?4 AND caption IS ?5)",
                         )?
                         .execute(params![
@@ -306,6 +307,17 @@ impl Binding {
                 }
             }
         }
+        if renewed != 0 {
+            // Only unsent operations can be retired here. A dispatched
+            // operation must be replayed with its original bytes until the
+            // server definitely accepts or rejects it.
+            db.execute_batch("
+                INSERT OR IGNORE INTO __fsync_ref_committed
+                    SELECT operation FROM __fsync_ref_queue
+                    WHERE renewed IS NOT NULL AND sent=0 AND operation IS NOT NULL;
+                UPDATE __fsync_ref_queue SET expected=renewed,renewed=NULL,operation=NULL,record=NULL
+                    WHERE renewed IS NOT NULL AND sent=0;")?;
+        }
         if incremental {
             self.overlay(None)?;
             db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
@@ -318,6 +330,13 @@ impl Binding {
         db.execute_batch(&format!("
             DELETE FROM main.{links} WHERE (album_id,asset_id) IN
                 (SELECT album,asset FROM __fsync_ref_links WHERE active=2);
+            -- An authorized but still preparing link can be absent from
+            -- the app tables across a restart. Retain only the committed
+            -- image needed to compare drafts when the new key arrives.
+            UPDATE __fsync_ref_links SET active=0 WHERE active=2
+                AND EXISTS (SELECT 1 FROM __fsync_ref_preparing WHERE kind=3 AND alias=token)
+                AND EXISTS (SELECT 1 FROM __fsync_ref_queue WHERE kind=3 AND action=2
+                    AND conflict IN (0,3) AND target=token AND coalesce(renewed,expected)=head);
             DELETE FROM __fsync_ref_links WHERE active=2;
             DELETE FROM main.{assets} WHERE id IN (SELECT local FROM __fsync_ref_map WHERE kind=1 AND active=2);
             DELETE FROM main.{albums} WHERE id IN (SELECT local FROM __fsync_ref_map WHERE kind=2 AND active=2);
