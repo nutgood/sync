@@ -518,3 +518,92 @@ async fn index_queries_enforce_declarations_and_both_endpoints() {
     let empty: LinkPage = result(g.h.scbor(&g.session, QUERY, q.to_cbor()).await);
     assert_eq!(empty.matched, 0);
 }
+
+/// Exercise the same API and session on each side of an actual standby
+/// promotion, including a replica which only joined after promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "use scripts/test-postgres-failover.py --references with disposable storage"]
+async fn promotion_preserves_album_cursors() {
+    use std::{env, fs, path::PathBuf, time::Duration};
+    use tokio::time::{sleep, timeout};
+    const QUERY: &str = "/v1/references/query";
+
+    async fn ready(h: &H) {
+        timeout(Duration::from_secs(40), async {
+            while !h.srv.server().state().serving() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("waiting for API readmission");
+    }
+
+    let root = PathBuf::from(
+        env::var_os("FSYNC_TEST_FAILOVER_DIR").expect("use the promotion test script"),
+    );
+    let promoted = root.join("promoted");
+    assert!(!root.join("writing").exists() && !promoted.exists());
+    let mut opts = H::cluster_options();
+    let cfg = opts.config.as_mut().unwrap();
+    cfg.shared_refs = true;
+    cfg.database.partitions = Some(
+        env::var("FSYNC_TEST_DATABASE_PARTITIONS")
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let mut g = Graph::start(opts.clone()).await;
+    let peer = H::start_with(opts.clone()).await;
+    ready(&peer).await;
+    let mut receipt = g.commit(Action::Link(g.link(11, 3, 1))).await;
+    for n in [8, 9] {
+        let mut revision = rev(1);
+        revision.object.id = RefId([n; 16]);
+        let mut link = g.link(n + 4, 3, 1);
+        link.key.object = revision.object.clone();
+        link.revision = g.commit(Action::Create(revision)).await.record;
+        receipt = g.commit(Action::Link(link)).await;
+    }
+    let mut q = SelectLinks {
+        minimum: VERSION,
+        library: ID,
+        policy: REL,
+        collection: collection(3),
+        cut: receipt.cut,
+        predicate: None,
+        count_only: false,
+        limit: 1,
+        cursor: None,
+    };
+    let first: LinkPage = result(g.h.scbor(&g.session, QUERY, q.to_cbor()).await);
+    assert_eq!(first.links, [RefId([11; 16])]);
+    q.cursor = Some(first.next.unwrap());
+    fs::write(root.join("writing"), b"ready").unwrap();
+    timeout(Duration::from_secs(60), async {
+        while !promoted.exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("waiting for standby promotion");
+    let new = H::start_with(opts).await;
+    for h in [&new, &peer, &g.h] {
+        ready(h).await;
+    }
+
+    // Resume the same pre-failover position on both API generations, and
+    // then exchange their next tokens in opposite directions.
+    for (second, third) in [(&new, &peer), (&g.h, &new)] {
+        let middle: LinkPage = result(second.scbor(&g.session, QUERY, q.to_cbor()).await);
+        assert_eq!(middle.links, [RefId([12; 16])]);
+        let last = SelectLinks {
+            cursor: Some(middle.next.unwrap()),
+            ..q.clone()
+        };
+        let page: LinkPage = result(third.scbor(&g.session, QUERY, last.to_cbor()).await);
+        assert_eq!(page.links, [RefId([13; 16])]);
+        assert!(page.next.is_none());
+    }
+    let stats = serde_json::json!({"acknowledged": 3, "verified":3, "cross_replica_resumes":4, "api_replicas":3});
+    fs::write(root.join("result.json"), stats.to_string()).unwrap();
+}

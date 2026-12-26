@@ -47,7 +47,7 @@ def wait_for(label, check, seconds=60):
     raise TimeoutError(label)
 
 
-def test_binary(*features):
+def test_binary(*features, target="failover"):
     built = subprocess.check_output(
         [
             "cargo",
@@ -58,7 +58,7 @@ def test_binary(*features):
             "fsync-server",
             *features,
             "--test",
-            "failover",
+            target,
             "--no-run",
             "--message-format=json-render-diagnostics",
         ],
@@ -68,7 +68,7 @@ def test_binary(*features):
     return next(
         obj["executable"]
         for obj in map(json.loads, built.splitlines())
-        if obj.get("executable") and obj["target"]["name"] == "failover"
+        if obj.get("executable") and obj["target"]["name"] == target
     )
 
 

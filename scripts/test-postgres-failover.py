@@ -302,7 +302,8 @@ def stalled_standby(tmp, primary, standby, clients, streaming):
 
 
 def run(args):
-    binary = args.test_bin or test_binary()
+    target = "http_references" if args.references else "failover"
+    binary = args.test_bin or test_binary(target=target)
     with (
         tempfile.TemporaryDirectory(prefix="sync-drill-") as directory,
         contextlib.ExitStack() as cleanup,
@@ -312,7 +313,9 @@ def run(args):
         primary, standby, new, proxy, env, streaming, container = provision(
             tmp, cleanup, args.partitions, files
         )
-        if args.files_restart:
+        if args.references:
+            case = "promotion_preserves_album_cursors"
+        elif args.files_restart:
             case = "files::restart_before_promotion_keeps_file"
         elif args.files_switch:
             case = "files::old_checkout_cannot_rejoin_after_switch"
@@ -372,6 +375,11 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--references",
+        action="store_true",
+        help="page an album across promotion and a new API replica",
+    )
     mode.add_argument(
         "--files",
         action="store_true",

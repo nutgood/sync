@@ -82,9 +82,23 @@ A dedicated coordination connection holds a fresh exclusive advisory lock for ea
 
 PostgreSQL [unlogged tables](https://www.postgresql.org/docs/19/sql-createtable.html) hold disposable relay data, transient challenges and tickets, short traffic budgets, guard rows and telemetry. These can clear during a database crash or standby promotion. The API rebuilds guards and reconnects. Replicated protocol state comes from durable tables. A highly available database must enforce the durability and recovery point required by the installation.
 
+The optional [shared reference index](impl/references.md) keeps its album
+query cursor key in the durable reference table. API replicas load that
+cluster-wide key at startup. Every continuation still requires a valid
+session and current access. The short-lived feed delivery state is
+disposable. Clients can recover it from their verified checkpoint.
+
 ## Rehearse recovery
 
 Use the [FoundationDB failover and paired restore drill](foundationdb.md#back-up-and-recover) for that profile. For PostgreSQL start with the [isolated promotion drill](scale.md#test-a-primary-failure-under-load) to check signed writes across a primary crash, including a proxy with silent sockets. Then rehearse the full deployment.
+
+For installations serving album queries, run
+`python3 scripts/test-postgres-failover.py --references --partitions 4`
+with Docker and boto3. This drill starts a disposable synchronous pair,
+an object store and two API replicas. It reads one page, stops the primary,
+promotes the standby and starts a third API. The three replicas exchange
+continuations from before and after promotion. The test checks the exact
+link sequence and end of the last page.
 
 1. Use an isolated database and disposable bucket. Start two APIs and two private browser profiles. Register and pair a device. Route the second profile to the other instance and verify an upload by downloading and comparing the complete file.
 2. Start sign-in on one backend and finish through another. Change access across servers. Stop the current worker leader, check the other becomes leader and verify client reconnection. Restart the first and check there is still one leader. Test ordinary and operator sign-out across both.
