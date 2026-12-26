@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 fsync-client.workspace = true
+fsync-proto.workspace = true
 fsync-crypto.workspace = true
 fsync-document.workspace = true
 rusqlite = { workspace = true, features = ["hooks", "limits", "extra_check", "serialize", "functions"] }

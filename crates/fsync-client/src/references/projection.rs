@@ -85,6 +85,22 @@ impl Library {
         )))
     }
 
+    /// Number of accepted events in the publisher's verified journal.
+    pub fn position(&self) -> u64 {
+        self.graph.cut
+    }
+
+    /// The local account's role in a verified audience. Use for local edit
+    /// affordances. Sending still requires the current epoch and a fresh
+    /// authorization check on the server.
+    pub fn audience_role(&self, space: SpaceId) -> Result<crate::Role, Error> {
+        let view = self.view(space)?;
+        let member = MemberId::from(self.inner.ready_identity()?.account_id());
+        view.state
+            .role_at(view.state.len(), &member)
+            .ok_or(Error::KeyUnavailable)
+    }
+
     /// Verified enrollment, including the owner's signed migration digest.
     pub fn enrollment(&self) -> Option<&Enrollment> {
         self.graph.enrollment.as_ref()

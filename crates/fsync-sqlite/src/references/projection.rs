@@ -1,0 +1,186 @@
+//! Local IDs are stable across loss and recovery of access. A restored
+//! incarnation is a new lifetime. Neither a label nor the local PK is an alias.
+use super::*;
+
+pub(super) fn endpoint(db: &Connection, kind: u8, local: &[u8]) -> Result<(Endpoint, Hash32)> {
+    Ok(db.prepare_cached("SELECT alias,incarnation,head FROM __fsync_ref_map WHERE kind=?1 AND local=?2 AND active=1")?
+        .query_row(params![kind,local],|r|Ok((Endpoint{id:RefId(r.get(0)?),incarnation:r.get(1)?},Hash32(r.get(2)?))))
+        .optional()?.ok_or(Error::Stale)?)
+}
+
+pub(super) fn association(db: &Connection, album: &[u8], asset: &[u8]) -> Result<(RefId, Hash32)> {
+    Ok(db
+        .prepare_cached(
+            "SELECT token,head FROM __fsync_ref_links WHERE album=?1 AND asset=?2 AND active=1",
+        )?
+        .query_row(params![album, asset], |r| {
+            Ok((RefId(r.get(0)?), Hash32(r.get(1)?)))
+        })
+        .optional()?
+        .ok_or(Error::Stale)?)
+}
+
+fn local_id(db: &Connection, kind: u8, ep: &Endpoint, create: bool) -> Result<Vec<u8>> {
+    let row=db.prepare_cached("SELECT local FROM __fsync_ref_map WHERE kind=?1 AND alias=?2 AND incarnation=?3 AND (active=1 OR ?4)")?
+        .query_row(params![kind,ep.id.as_ref(),ep.incarnation,create],|r|r.get::<_,Vec<u8>>(0)).optional()?;
+    match row {
+        Some(id) => Ok(id),
+        None if create => Ok(random_id()?.as_ref().to_vec()),
+        None => Err(Error::InvalidChange),
+    }
+}
+
+pub(super) fn bind(
+    db: &Connection,
+    lib: &Library,
+    local: &[u8],
+    ep: &Endpoint,
+    head: Hash32,
+    audience: Option<SpaceId>,
+) -> Result<()> {
+    let kind = if audience.is_some() { 2 } else { 1 };
+    let role = audience.map(|space| lib.audience_role(space)).transpose()?;
+    db.prepare_cached("INSERT INTO __fsync_ref_map(kind,local,alias,incarnation,head,audience,active,editable,removable)
+        VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8)
+        ON CONFLICT(kind,local) DO UPDATE SET alias=excluded.alias,incarnation=excluded.incarnation,
+        head=excluded.head,audience=excluded.audience,active=1,editable=excluded.editable,removable=excluded.removable")?
+        .execute(params![kind,local,ep.id.as_ref(),ep.incarnation,head.as_ref(),audience.as_ref().map(|id|id.as_ref()),role.is_some_and(|r|r.can_write()),role.is_some_and(|r|r.is_admin())])?;
+    Ok(())
+}
+
+pub(super) fn bind_link(
+    db: &Connection,
+    album: &[u8],
+    asset: &[u8],
+    token: RefId,
+    head: Hash32,
+) -> Result<()> {
+    db.prepare_cached("INSERT INTO __fsync_ref_links(album,asset,token,head,active)
+         VALUES(?1,?2,?3,?4,1) ON CONFLICT(album,asset) DO UPDATE SET token=excluded.token,head=excluded.head,active=1")?
+        .execute(params![album,asset,token.as_ref(),head.as_ref()])?;
+    Ok(())
+}
+
+impl Binding {
+    // Apply only a completely validated replacement or a complete publisher
+    // journal. Roll back the projection alone if an envelope is still pending.
+    // The enclosing transaction can still durably advance the transport cursor.
+    pub(super) fn project<'a>(
+        &self,
+        lib: &Library,
+        rows: impl Iterator<Item = std::result::Result<Row<'a>, fsync_client::Error>>,
+    ) -> Result<bool> {
+        let db = &self.engine.conn;
+        let [assets, albums, links] = self.tables.names();
+        db.execute_batch(
+            "SAVEPOINT stage_rows;
+            UPDATE __fsync_ref_state SET applying=1;
+            UPDATE __fsync_ref_map SET active=2 WHERE active=1;
+            UPDATE __fsync_ref_links SET active=2;",
+        )?;
+        let mut edit_asset = db.prepare_cached(&format!(
+            "UPDATE OR ABORT main.{assets} SET title=?2,revision=?3 WHERE id=?1"
+        ))?;
+        let mut add_asset = db.prepare_cached(&format!(
+            "INSERT OR ABORT INTO main.{assets}(id,title,revision) VALUES(?1,?2,?3)"
+        ))?;
+        let mut edit_album = db.prepare_cached(&format!(
+            "UPDATE OR ABORT main.{albums} SET name=?2 WHERE id=?1"
+        ))?;
+        let mut add_album = db.prepare_cached(&format!(
+            "INSERT OR ABORT INTO main.{albums}(id,name) VALUES(?1,?2)"
+        ))?;
+        let mut edit_link=db.prepare_cached(&format!("UPDATE OR ABORT main.{links} SET position=?3,caption=?4 WHERE album_id=?1 AND asset_id=?2"))?;
+        let mut add_link=db.prepare_cached(&format!("INSERT OR ABORT INTO main.{links}(album_id,asset_id,position,caption) VALUES(?1,?2,?3,?4)"))?;
+        for entry in rows {
+            match entry? {
+                Row::Object {
+                    object,
+                    revision,
+                    metadata: Some(data),
+                } => {
+                    let id = local_id(db, 1, object, true)?;
+                    let (title, value) = payload::read_asset(&data)?;
+                    let args = params![id, title, value];
+                    if edit_asset.execute(args)? == 0 {
+                        add_asset.execute(args)?;
+                    }
+                    bind(db, lib, &id, object, revision, None)?;
+                }
+                Row::Collection {
+                    collection,
+                    revision,
+                    audience,
+                    metadata: Some(data),
+                } => {
+                    let id = local_id(db, 2, collection, true)?;
+                    let name = payload::read_album(&data)?;
+                    let args = params![id, name];
+                    if edit_album.execute(args)? == 0 {
+                        add_album.execute(args)?;
+                    }
+                    bind(db, lib, &id, collection, revision, Some(audience))?;
+                }
+                Row::Link {
+                    key,
+                    revision,
+                    attributes: Some(data),
+                    public,
+                } => {
+                    if !public.is_empty() || key.policy != self.policy {
+                        return Err(Error::InvalidChange);
+                    }
+                    let album = local_id(db, 2, &key.collection, false)?;
+                    let asset = local_id(db, 1, &key.object, false)?;
+                    let (position, caption) = payload::read_link(&data)?;
+                    let args = params![album, asset, position, caption];
+                    if edit_link.execute(args)? == 0 {
+                        add_link.execute(args)?;
+                    }
+                    bind_link(db, &album, &asset, key.id, revision)?;
+                }
+                _ => {
+                    db.execute_batch("ROLLBACK TO stage_rows; RELEASE stage_rows")?;
+                    return Ok(false);
+                }
+            }
+        }
+        // Losing access only withdraws a row from the local view. Capture is
+        // disabled and the permanent identity map survives later re-admission.
+        db.execute_batch(&format!("
+            DELETE FROM main.{links} WHERE (album_id,asset_id) IN
+                (SELECT album,asset FROM __fsync_ref_links WHERE active=2);
+            DELETE FROM __fsync_ref_links WHERE active=2;
+            DELETE FROM main.{assets} WHERE id IN (SELECT local FROM __fsync_ref_map WHERE kind=1 AND active=2);
+            DELETE FROM main.{albums} WHERE id IN (SELECT local FROM __fsync_ref_map WHERE kind=2 AND active=2);
+            UPDATE __fsync_ref_map SET active=0,editable=0,removable=0 WHERE active=2;
+            UPDATE __fsync_ref_state SET applying=0;
+            RELEASE stage_rows;"))?;
+        Ok(true)
+    }
+
+    /// Reconcile owner changes from other publishers. Local unpublished rows
+    /// have priority and must be sent or explicitly resolved first.
+    pub async fn refresh(&mut self, lib: &mut Library) -> Result<Status> {
+        self.check(lib)?;
+        if !self.publisher {
+            return Err(OWNER_ONLY);
+        }
+        if self.status()?.pending != 0 {
+            return Err(Error::Policy(
+                "Publish or resolve the pending drafts before replacing the local view",
+            ));
+        }
+        lib.refresh().await?;
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        let ready = self.project(lib, lib.rows(self.policy)?)?;
+        tx.execute(
+            "UPDATE __fsync_ref_state SET ready=?1,verified=0,position=?2",
+            params![ready, lib.position()],
+        )?;
+        tx.commit()?;
+        self.status()
+    }
+}

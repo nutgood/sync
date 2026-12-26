@@ -8,6 +8,7 @@ impl Schema {
     /// column policies before you open the destination.
     pub fn from_sqlite(bytes: &[u8]) -> Result<Self> {
         let source = Engine::image(bytes)?;
+        crate::references::unbound(&source.conn)?;
         let mut stmt=source.conn.prepare(
             "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
              ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'view' THEN 3 ELSE 4 END, rowid"
@@ -31,6 +32,7 @@ impl Schema {
 
 fn read_source(layout: &Layout, bytes: &[u8]) -> Result<(Rows, crate::sequence::Sequences)> {
     let source = Engine::image(bytes)?;
+    crate::references::unbound(&source.conn)?;
     // Schema names were chosen locally. Require an actual base table and
     // fail if a file substitutes a view, virtual table, or shadow table.
     for table in &layout.tables {

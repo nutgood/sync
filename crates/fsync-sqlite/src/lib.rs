@@ -43,6 +43,7 @@ mod model;
 mod projection;
 mod receipts;
 mod recovery;
+pub mod references;
 mod replacement;
 mod schema;
 mod sequence;

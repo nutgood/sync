@@ -1740,6 +1740,7 @@ dependencies = [
  "fsync-client",
  "fsync-crypto",
  "fsync-document",
+ "fsync-proto",
  "hex",
  "rusqlite",
  "serde",

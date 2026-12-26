@@ -160,6 +160,12 @@ impl Subscription {
         (self.progress.complete && !self.restart).then_some(&self.catalog)
     }
 
+    /// Whether the last page or access check invalidated the continuation.
+    /// An interrupted transport or lost acknowledgement alone does not.
+    pub fn needs_snapshot(&self) -> bool {
+        self.restart
+    }
+
     /// Most recent applied position and coverage status.
     pub fn progress(&self) -> Progress {
         self.progress

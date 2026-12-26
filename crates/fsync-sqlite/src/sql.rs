@@ -124,7 +124,14 @@ impl Drop for Reset<'_> {
 
 impl Engine {
     pub fn new(ddl: &str) -> Result<Self> {
-        let mut conn = Connection::open_in_memory()?;
+        Self::configured(Connection::open_in_memory()?, ddl, false)
+    }
+
+    pub(crate) fn references(conn: Connection) -> Result<Self> {
+        Self::configured(conn, "", true)
+    }
+
+    fn configured(mut conn: Connection, ddl: &str, references: bool) -> Result<Self> {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
@@ -132,7 +139,12 @@ impl Engine {
         conn.execute_batch(
             "PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF;",
         )?;
-        conn.pragma_update_and_check(None, "max_page_count", 32768, |r| r.get::<_, i64>(0))?;
+        if references {
+            // Local bindings also capture the implicit DELETE performed by REPLACE.
+            conn.execute_batch("PRAGMA recursive_triggers=ON;")?;
+        } else {
+            conn.pragma_update_and_check(None, "max_page_count", 32768, |r| r.get::<_, i64>(0))?;
+        }
         for (limit, value) in [
             (Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024),
             (Limit::SQLITE_LIMIT_SQL_LENGTH, 512 * 1024),
@@ -151,7 +163,14 @@ impl Engine {
         let steps = Arc::new(AtomicUsize::new(0));
         let gate = mode.clone();
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            authorize(gate.load(Relaxed), ctx)
+            let mode = gate.load(Relaxed);
+            if references
+                && mode != INTERNAL
+                && let Some(action) = crate::references::authorize(&ctx)
+            {
+                return action;
+            }
+            authorize(mode, ctx)
         }))?;
         let op_count = steps.clone();
         let gate = mode.clone();

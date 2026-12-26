@@ -1,0 +1,167 @@
+//! Persist the verified page, next cursor and application rows as one unit.
+//! Losing access suspends the projection without discarding rejected drafts.
+use super::*;
+use fsync_client::references::Applied;
+use fsync_proto::ErrorCode;
+
+impl Binding {
+    fn consumer(&self, lib: &Library) -> Result<Subscription> {
+        self.check(lib)?;
+        if self.publisher {
+            return Err(Error::Policy("Use publisher refresh for an owner binding"));
+        }
+        let expected = self
+            .engine
+            .conn
+            .prepare("SELECT space FROM __fsync_ref_expected")?
+            .query_map([], |r| Ok(SpaceId(r.get(0)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Subscription::new(lib.scope(), None, expected))
+    }
+
+    /// Suspend results immediately on local access invalidation. The next
+    /// follow requests a replacement snapshot and keeps the old cut as a floor.
+    pub fn invalidate(&mut self) -> Result<()> {
+        if self.publisher {
+            return Err(Error::Policy("Only a reader follows a filtered view"));
+        }
+        self.validated = false;
+        self.subscription = None;
+        let count = self.engine.conn.execute(
+            "UPDATE __fsync_ref_state SET ready=0,verified=0,reset=1,ack=1 WHERE session=?1",
+            [self.session.as_ref()],
+        )?;
+        if count != 1 {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Recover the SDK's verified state from pages committed with the SQL view.
+    /// Uses cached memberships and signer chains when available. A changed
+    /// membership requires a fresh snapshot before the view can be queried.
+    pub async fn replay(&mut self, lib: &Library) -> Result<Progress> {
+        let mut sub = self.consumer(lib)?;
+        self.validated = false;
+        self.subscription = None;
+        let (pages, cut, reset) = self.engine.conn.query_row(
+            "SELECT pages,position,reset FROM __fsync_ref_state",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )?;
+        if !reset {
+            for seq in 0..pages {
+                let raw = self
+                    .engine
+                    .conn
+                    .query_row(
+                        "SELECT page FROM __fsync_ref_pages WHERE seq=?1",
+                        [seq],
+                        |r| r.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                let Some(raw) = raw else {
+                    self.invalidate()?;
+                    return Err(Error::MissingDependency);
+                };
+                if let Err(error) = sub.replay(lib, seq, &raw).await {
+                    self.invalidate()?;
+                    return Err(error.into());
+                }
+            }
+            if sub.progress().cut != cut {
+                self.invalidate()?;
+                return Err(Error::InvalidChange);
+            }
+        }
+        self.check(lib)?;
+        let progress = sub.progress();
+        self.validated = !reset;
+        self.subscription = Some(sub);
+        Ok(progress)
+    }
+
+    fn commit_page(&self, lib: &Library, part: Applied<'_>) -> Result<()> {
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        let (pages, cut) =
+            db.query_row("SELECT pages,position FROM __fsync_ref_state", [], |r| {
+                Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))
+            })?;
+        if part.progress.cut < cut || part.sequence != if part.replace { 0 } else { pages } {
+            return Err(Error::Stale);
+        }
+        if part.replace {
+            db.execute("DELETE FROM __fsync_ref_pages", [])?;
+        }
+        db.execute(
+            "INSERT INTO __fsync_ref_pages VALUES(?1,?2)",
+            params![part.sequence, part.page],
+        )?;
+        let ready = if let Some(catalog) = part.catalog {
+            self.project(lib, catalog.rows(self.policy).map(Ok))?
+        } else {
+            false
+        };
+        db.execute("UPDATE __fsync_ref_state SET pages=?1, position=?2, ready=?3, verified=?4, reset=0, ack=0",
+            params![part.sequence+1,part.progress.cut,ready,ready&&part.progress.verified])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Consume one network page. Repeat until complete. Check [Self::status]
+    /// for SQL visibility, since a complete feed can still await access keys.
+    pub async fn follow(&mut self, lib: &Library, budget: u32) -> Result<Progress> {
+        self.check(lib)?;
+        if self.subscription.is_none() {
+            match self.replay(lib).await {
+                Ok(_) => (),
+                Err(Error::Sync(_) | Error::MissingDependency | Error::InvalidChange) => {
+                    self.subscription = Some(self.consumer(lib)?);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut sub = self.subscription.take().ok_or(Error::InvalidChange)?;
+        if !self
+            .engine
+            .conn
+            .query_row("SELECT ack FROM __fsync_ref_state", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            match sub.acknowledge(lib).await {
+                Ok(()) => (),
+                Err(e) if e.code() == Some(&ErrorCode::CursorExpired) => {
+                    self.invalidate()?;
+                    sub.invalidate();
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let result = sub
+            .poll_with(lib, budget, |page| self.commit_page(lib, page))
+            .await;
+        if result.is_ok() {
+            let n = self.engine.conn.execute(
+                "UPDATE __fsync_ref_state SET ack=1 WHERE session=?1 AND ack=0",
+                [self.session.as_ref()],
+            )?;
+            if n == 0 {
+                self.live()?;
+            }
+            self.validated = true;
+        } else if sub.needs_snapshot() {
+            self.invalidate()?;
+        }
+        self.subscription = Some(sub);
+        result
+    }
+}

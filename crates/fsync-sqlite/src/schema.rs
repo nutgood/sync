@@ -241,6 +241,12 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
     }
     let mut tables = Vec::new();
     for name in names {
+        if crate::references::reserved(&name) {
+            return Err(Error::Schema(
+                "A shared reference projection cannot also be replicated as a space-wide database"
+                    .into(),
+            ));
+        }
         let mut info = conn.prepare(
             "SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo(?) ORDER BY cid",
         )?;

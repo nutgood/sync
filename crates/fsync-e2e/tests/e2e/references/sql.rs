@@ -1,0 +1,260 @@
+use super::*;
+use fsync_client::references::{Access, RefId};
+use fsync_e2e::{Action, Matcher};
+use fsync_sqlite::{
+    Error, Schema, Value as V,
+    references::{Binding, Connection, Operation, Plan, SCHEMA, Tables},
+};
+
+fn scalar(binding: &Binding, sql: &str) -> V {
+    let mut result = binding.query(sql, []).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0].len(), 1);
+    result.rows.pop().unwrap().pop().unwrap()
+}
+
+fn blank() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    conn
+}
+
+async fn consume(binding: &mut Binding, reader: &Library) -> usize {
+    for i in 1..=32 {
+        let page = binding.follow(reader, 32768).await.unwrap();
+        if page.complete {
+            assert!(binding.status().unwrap().ready);
+            return i;
+        }
+        assert!(!binding.status().unwrap().ready);
+        assert!(binding.query("SELECT count(*) FROM assets", []).is_err());
+    }
+    panic!("reader did not catch up")
+}
+
+async fn approve(owner: &TestDevice, plan: &Plan) -> (Library, RefId) {
+    let source = owner.sync.space("Private library").await.unwrap();
+    let mut lib = owner
+        .sync
+        .create_reference_library(
+            &source,
+            Approval {
+                migration: plan.digest(),
+                confidentiality: source.confidentiality().unwrap(),
+                retention_ms: 86_400_000,
+            },
+        )
+        .await
+        .unwrap();
+    let sharing = match plan.access() {
+        Access::Index => Sharing::IndexOnly,
+        Access::ReadCurrent => Sharing::CurrentAndFutureMembers,
+    };
+    let policy = lib.declare(sharing, vec![]).await.unwrap();
+    (lib, policy)
+}
+
+#[test]
+fn one_photo_two_albums_durable_drafts_and_implicit_cascades() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let alice = device(&env, "alice").await;
+        let bob = device(&env, "bob").await;
+        let charlie = device(&env, "charlie").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&alice, &bob]).await;
+        let vacation = space(&owner, "Vacation", &[&alice, &charlie]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite");
+        let local = dir.path().join("alice.sqlite");
+        let conn = Connection::open(&source).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "
+          ALTER TABLE assets ADD COLUMN note TEXT;
+          INSERT INTO assets VALUES(x'00ff','Morning',x'0001','Owner only');
+          INSERT INTO albums VALUES(x'01','Family'),(x'02','Vacation');
+          INSERT INTO album_assets VALUES(x'01',x'00ff',2,'Home'),(x'02',x'00ff',NULL,'Beach');
+        ",
+        )
+        .unwrap();
+        let plan = Plan::inspect(
+            &conn,
+            Tables::default(),
+            Access::ReadCurrent,
+            [(vec![1], family), (vec![2], vacation)].into(),
+        )
+        .unwrap();
+        assert_eq!(plan.counts().assets, 1);
+        assert_eq!(plan.counts().albums, 2);
+        assert_eq!(plan.counts().links, 2);
+        let (mut lib, policy) = approve(&owner, &plan).await;
+        let mut db = Binding::publisher(conn, &lib, policy, plan).unwrap();
+        assert_eq!(db.status().unwrap().pending, 5);
+        assert!(db.query("SELECT * FROM __fsync_ref_queue", []).is_err());
+        assert!(
+            db.transaction(|t| t.execute("UPDATE __fsync_ref_state SET applying=1", []))
+                .is_err()
+        );
+        assert!(
+            db.transaction(|t| t.execute("UPDATE assets SET id=x'ff'", []))
+                .is_err()
+        );
+        assert!(
+            db.transaction(|t| t.execute("UPDATE assets SET title=printf('%040000d',1)", []))
+                .is_err()
+        );
+        db.transaction(|t| t.execute("UPDATE assets SET note='Still private'", []))
+            .unwrap();
+        assert_eq!(db.status().unwrap().pending, 5);
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().pending, 3);
+        // Commit the remaining rows, interrupt the last link response.
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().pending, 1);
+        lib.certify(vacation).await.unwrap();
+        let lost = owner
+            .net
+            .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        owner.net.remove(lost);
+        assert!(db.drafts(0, 1).unwrap()[0].operation.is_some());
+        drop(db);
+        assert!(matches!(
+            Schema::from_sqlite(&std::fs::read(&source).unwrap()),
+            Err(Error::Schema(_))
+        ));
+        let mut db = Binding::resume(Connection::open(&source).unwrap(), &lib).unwrap();
+        assert_eq!(db.flush(&mut lib, 10).await.unwrap().pending, 0);
+        assert!(lib.pending().await.unwrap().is_empty());
+        let photo = db.object(&[0, 255]).unwrap();
+        let scope = lib.scope();
+        let a = alice.sync.reference_library(scope).unwrap();
+        let b = bob.sync.reference_library(scope).unwrap();
+        let c = charlie.sync.reference_library(scope).unwrap();
+        assert!(Binding::resume(Connection::open(&source).unwrap(), &b).is_err());
+        let file = Connection::open(&local).unwrap();
+        file.execute_batch(SCHEMA).unwrap();
+        let mut aa =
+            Binding::reader(file, &a, policy, Tables::default(), &[family, vacation]).unwrap();
+        let mut bb = Binding::reader(blank(), &b, policy, Tables::default(), &[family]).unwrap();
+        let mut cc = Binding::reader(blank(), &c, policy, Tables::default(), &[vacation]).unwrap();
+        lib.checkpoint().await.unwrap();
+        let lost = alice
+            .net
+            .on_http(Matcher::any("/v1/references/acknowledge"), |_, _| {
+                Action::Drop
+            });
+        assert!(aa.follow(&a, 16384).await.is_err());
+        alice.net.remove(lost);
+        drop(aa);
+        let mut aa = Binding::resume(Connection::open(&local).unwrap(), &a).unwrap();
+        assert!(aa.query("SELECT * FROM assets", []).is_err());
+        consume(&mut aa, &a).await;
+        consume(&mut bb, &b).await;
+        consume(&mut cc, &c).await;
+        assert!(aa.status().unwrap().verified);
+        assert_eq!(scalar(&aa, "SELECT count(*) FROM assets"), V::Integer(1));
+        assert_eq!(
+            scalar(&aa, "SELECT count(*) FROM album_assets"),
+            V::Integer(2)
+        );
+        assert_eq!(
+            scalar(&bb, "SELECT caption FROM album_assets"),
+            V::Text("Home".into())
+        );
+        assert_eq!(
+            scalar(&cc, "SELECT caption FROM album_assets"),
+            V::Text("Beach".into())
+        );
+        let V::Blob(key) = scalar(&aa, "SELECT id FROM assets") else {
+            panic!()
+        };
+        assert_eq!(key.len(), 16);
+        assert_eq!(aa.object(&key).unwrap(), photo);
+        assert_ne!(key, photo.id.as_ref());
+        assert!(aa.query("SELECT note FROM assets", []).is_err());
+        for sql in [
+            "DELETE FROM assets",
+            "DELETE FROM album_assets",
+            "UPDATE album_assets SET caption='Other'",
+            "UPDATE assets SET title='Forbidden'",
+        ] {
+            assert!(aa.transaction(|t| t.execute(sql, [])).is_err());
+        }
+        assert_eq!(aa.status().unwrap().pending, 0);
+        db.transaction(|t| t.execute("UPDATE assets SET title='First snow', revision=x'0002'", []))
+            .unwrap();
+        assert_eq!(db.flush(&mut lib, 10).await.unwrap().accepted, 1);
+        for (view, reader) in [(&mut aa, &a), (&mut bb, &b), (&mut cc, &c)] {
+            consume(view, reader).await;
+            assert_eq!(
+                scalar(view, "SELECT title FROM assets"),
+                V::Text("First snow".into())
+            );
+            assert_eq!(
+                scalar(view, "SELECT revision FROM assets"),
+                V::Blob(vec![0, 2])
+            );
+            assert_eq!(view.status().unwrap().pending, 0);
+        }
+        assert_eq!(scalar(&aa, "SELECT id FROM assets"), V::Blob(key));
+        db.transaction(|t| {
+            t.execute(
+                "UPDATE album_assets SET caption='Winter' WHERE album_id=x'01'",
+                [],
+            )
+        })
+        .unwrap();
+        assert_eq!(db.flush(&mut lib, 10).await.unwrap().accepted, 1);
+        consume(&mut bb, &b).await;
+        consume(&mut cc, &c).await;
+        assert_eq!(
+            scalar(&bb, "SELECT caption FROM album_assets"),
+            V::Text("Winter".into())
+        );
+        assert_eq!(
+            scalar(&cc, "SELECT caption FROM album_assets"),
+            V::Text("Beach".into())
+        );
+        db.transaction(|t| t.execute("DELETE FROM album_assets WHERE album_id=x'01'", []))
+            .unwrap();
+        assert_eq!(db.flush(&mut lib, 10).await.unwrap().accepted, 1);
+        consume(&mut aa, &a).await;
+        consume(&mut bb, &b).await;
+        assert_eq!(scalar(&bb, "SELECT count(*) FROM assets"), V::Integer(0));
+        assert_eq!(scalar(&bb, "SELECT count(*) FROM albums"), V::Integer(1));
+        assert_eq!(bb.status().unwrap().pending, 0);
+        assert_eq!(scalar(&aa, "SELECT count(*) FROM assets"), V::Integer(1));
+        assert_eq!(
+            scalar(&aa, "SELECT count(*) FROM album_assets"),
+            V::Integer(1)
+        );
+        db.refresh(&mut lib).await.unwrap();
+        assert_eq!(
+            scalar(&db, "SELECT note FROM assets"),
+            V::Text("Still private".into())
+        );
+        db.transaction(|tx| {
+            tx.batch("INSERT INTO album_assets VALUES(x'01',x'00ff',0,'Welcome back');")
+        })
+        .unwrap();
+        db.flush(&mut lib, 10).await.unwrap();
+        db.transaction(|tx| tx.execute("DELETE FROM assets", []))
+            .unwrap();
+        let pending = db.drafts(0, 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, Operation::Trash);
+        let cut = lib.position();
+        assert_eq!(db.flush(&mut lib, 10).await.unwrap().accepted, 1);
+        assert_eq!(lib.position(), cut + 1);
+        for (view, reader) in [(&mut aa, &a), (&mut bb, &b), (&mut cc, &c)] {
+            consume(view, reader).await;
+            assert_eq!(scalar(view, "SELECT count(*) FROM assets"), V::Integer(0));
+            assert_eq!(
+                scalar(view, "SELECT count(*) FROM album_assets"),
+                V::Integer(0)
+            );
+            assert_eq!(view.status().unwrap().pending, 0);
+        }
+    });
+}
