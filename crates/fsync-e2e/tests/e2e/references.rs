@@ -1245,14 +1245,17 @@ fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
             .await
             .unwrap();
         assert!(purge_space(state, source.0).await.unwrap() > 0);
-        let remaining = fsync_server::run_read(state.meta.clone(), |tx| {
+        // The cluster-wide query key predates every library and must survive
+        // deletion. Read two rows to catch any leftover evidence after it.
+        let only_cursor_key = fsync_server::run_read(state.meta.clone(), |tx| {
             use fsync_server::store::{Dir, KeyRange, Table};
-            tx.scan(Table::Reference, KeyRange::all(), 1, Dir::Asc)
+            tx.scan(Table::Reference, KeyRange::all(), 2, Dir::Asc)
+                .map(|rows| rows.len() == 1 && rows[0].0.as_slice() == b"\x00query/1")
         })
         .await
         .unwrap();
         assert!(
-            remaining.is_empty(),
+            only_cursor_key,
             "library and retained audience evidence must be gone"
         );
         // The independent audience survives and may start another library.
