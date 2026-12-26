@@ -1231,7 +1231,9 @@ fn retired_envelopes_do_not_outlive_their_paths_or_generations() {
         };
         lib.refresh_access(&path).await.unwrap();
         lib.refresh_access(&path).await.unwrap();
-        assert_eq!(rows(state).await, (1, 1, 0));
+        // One current replacement and one generation opening. The next
+        // rotation collects both superseded entries.
+        assert_eq!(rows(state).await, (1, 1, 1));
         lib.update(&photo, b"Fourth").await.unwrap();
         assert_eq!(rows(state).await, (0, 1, 1));
         lib.unlink(&k).await.unwrap();
@@ -1316,21 +1318,35 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
             panic!()
         };
         assert!(!rev.distribution.as_ref().unwrap().rotate);
+        // A signed offline edit can race a refresh by the other publisher.
+        a.refresh().await.unwrap();
+        a.refresh_access(&path).await.unwrap();
         let fourth = b.submit(normal).await.unwrap().record;
+        assert_eq!(
+            title(reader.read(&photo, fourth, Some(&path)).await.unwrap()),
+            b"Four"
+        );
+        let next = b.prepare_update(&photo, b"After repair").unwrap();
+        let Action::Update(rev) = &next.statement().action else {
+            panic!()
+        };
+        assert!(rev.distribution.as_ref().unwrap().rotate);
+        let fifth = b.submit(next).await.unwrap().record;
+        assert_eq!(
+            title(reader.read(&photo, fifth, Some(&path)).await.unwrap()),
+            b"After repair"
+        );
 
         let commit = Matcher::any("/v1/references/commit");
         a.refresh().await.unwrap();
         let lost = owner.net.on_http(commit.clone(), |_, _| Network::Drop);
         assert!(a.refresh_access(&path).await.is_err());
         owner.net.remove(lost);
-        assert!(matches!(
-            reader.read(&photo, fourth, Some(&path)).await.unwrap(),
-            ReadState::Preparing
-        ));
-        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
+        // A lost refresh reply does not hide a healthy generation.
+        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 0);
         assert_eq!(
-            title(reader.read(&photo, fourth, Some(&path)).await.unwrap()),
-            b"Four"
+            title(reader.read(&photo, fifth, Some(&path)).await.unwrap()),
+            b"After repair"
         );
 
         a.refresh().await.unwrap();
@@ -1352,8 +1368,8 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
             .unwrap();
         assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
         assert_eq!(
-            title(reader.read(&photo, fourth, Some(&direct)).await.unwrap()),
-            b"Four"
+            title(reader.read(&photo, fifth, Some(&direct)).await.unwrap()),
+            b"After repair"
         );
         assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 0);
         // A cold handle checks the server once and does not rotate or republish

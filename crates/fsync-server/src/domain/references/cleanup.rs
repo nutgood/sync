@@ -32,6 +32,7 @@ pub(super) fn unlink(
             id: k.id,
         },
         &row,
+        delivery::PathChange::Remove,
     )?;
     tx.delete(
         T,
@@ -59,6 +60,7 @@ pub(super) fn revoke(
             id: g.id,
         },
         &row,
+        delivery::PathChange::Remove,
     )?;
     tx.delete(
         T,

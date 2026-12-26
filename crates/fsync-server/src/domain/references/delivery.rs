@@ -46,24 +46,34 @@ pub(super) fn retire(
     Ok(())
 }
 
+pub(super) enum PathChange {
+    Refresh,
+    Remove,
+}
+
 pub(super) fn retire_path(
     tx: &mut dyn WriteTx,
     id: LibraryId,
     ep: &Endpoint,
     path: Path,
     row: &Association,
+    change: PathChange,
 ) -> DbResult<()> {
     let Some(obj) = load::<Object>(tx, alias(OBJECT, id, ep.id))?.filter(|o| o.live(ep)) else {
         // The lifetime ended. Its entire prefix was already queued.
         return Ok(());
     };
-    for event in [
-        Some(row.event),
-        row.refresh,
-        obj.distribution.map(|_| obj.distributed_by),
-    ]
-    .into_iter()
-    .flatten()
+    // Refresh only supersedes single-revision openings. A concurrent
+    // publisher may already have prepared an edit for this generation.
+    // Material is still restricted to the current membership epoch, and
+    // a rotation or a revoked path retires its generation opening too.
+    let generation = match change {
+        PathChange::Remove => obj.distribution.map(|_| obj.distributed_by),
+        PathChange::Refresh => None,
+    };
+    for event in [Some(row.event), row.refresh, generation]
+        .into_iter()
+        .flatten()
     {
         tx.delete(T, opening_key(id, &obj, event, &path).as_slice())?;
     }

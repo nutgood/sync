@@ -497,7 +497,14 @@ impl Request<'_> {
                 if ep != r.object || space != r.audience.space {
                     return Err(gone());
                 }
-                delivery::retire_path(tx, id, &ep, r.path.clone(), &row)?;
+                delivery::retire_path(
+                    tx,
+                    id,
+                    &ep,
+                    r.path.clone(),
+                    &row,
+                    delivery::PathChange::Refresh,
+                )?;
                 row.refresh = Some(event);
                 put(tx, alias(kind, id, r.path.id), &row)?;
             }

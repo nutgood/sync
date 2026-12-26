@@ -231,7 +231,11 @@ impl Graph {
                     }
                 }
                 self.complete.remove(&r.object.id);
-                self.refreshed.remove(&r.object.id);
+                // A non-rotating edit can race a repair from a different
+                // publisher. Never treat that edit as a full replacement.
+                if r.distribution.as_ref().is_none_or(|d| d.rotate) {
+                    self.refreshed.remove(&r.object.id);
+                }
                 self.objects.insert(r.object.id, s.clone());
             }
             Action::Trash(t) => {

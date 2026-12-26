@@ -352,7 +352,9 @@ impl Library {
         // The last acknowledgement is the publication barrier. Until it
         // arrives, the next publisher must produce a complete new generation.
         if matches!(action, Action::Update(_)) {
-            self.graph.complete.insert(ep.id);
+            if !self.graph.refreshed.contains(&ep.id) {
+                self.graph.complete.insert(ep.id);
+            }
         } else {
             for opening in &p.0.openings {
                 let e = &opening.envelope;
