@@ -19,6 +19,7 @@ use fsync_proto::{Decode, Encode, references::*};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/references/commit", post(commit))
+        .route("/v1/references/withdraw-link", post(withdraw_link))
         .route("/v1/references/locate", post(locate))
         .route("/v1/references/history", post(history))
         .route("/v1/references/archive", post(archive))
@@ -59,6 +60,15 @@ async fn commit(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     })
     .await?;
     Ok(reply(receipt))
+}
+
+async fn withdraw_link(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: WithdrawLink = body(&st, &a)?;
+    let result = run_write(st.meta.clone(), move |tx| {
+        references::withdraw_link(&st, tx, &a.principal, &q)
+    })
+    .await?;
+    Ok(reply(result))
 }
 
 async fn locate(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {

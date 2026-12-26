@@ -365,6 +365,7 @@ impl TamperHandle {
         if method == MethodKey::Post {
             for route in [
                 "/v1/references/commit",
+                "/v1/references/withdraw-link",
                 "/v1/references/history",
                 "/v1/references/deliver",
                 "/v1/references/deliver-batch",

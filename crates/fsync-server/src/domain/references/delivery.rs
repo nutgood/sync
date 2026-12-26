@@ -144,7 +144,11 @@ fn deliver_group(
     }
     let receipt = cbor::<Receipt>(tx, key(RECEIPT, id).id(&lib.owner.0).id(&d.operation.0))?
         .ok_or_else(ApiError::not_found)?;
-    if receipt.existing.is_some() || d.record != receipt.record || receipt.policy != lib.head() {
+    if receipt.cut == 0
+        || receipt.existing.is_some()
+        || d.record != receipt.record
+        || receipt.policy != lib.head()
+    {
         return Err(changed());
     }
     let event = receipt.cut;

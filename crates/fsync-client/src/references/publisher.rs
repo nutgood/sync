@@ -328,6 +328,38 @@ impl Library {
                 return Err(error);
             }
         };
+        self.verify_receipt(p, &r).await?;
+        Ok(Decision::Accepted(r))
+    }
+
+    /// Undo an uncertain link submission without resending a grant or
+    /// delivering any keys. None means a concurrent or delayed admission
+    /// can no longer succeed. Some means it committed before withdrawal:
+    /// retire the exact link by a signed unlink unless the receipt merely
+    /// matched an independent existing association. Keep the outbox item
+    /// until the application has durably recorded the result.
+    pub async fn withdraw_link(&mut self, p: &Pending) -> Result<Option<Receipt>, Error> {
+        let author = self.inner.ready_identity()?;
+        if !matches!(p.statement().action, Action::Link(_))
+            || p.statement().library != self.scope.library
+            || p.statement().author.device != author.device_id()
+            || self.scope.owner != author.account_id()
+        {
+            return Err(invalid());
+        }
+        let q = WithdrawLink {
+            library: self.scope.library,
+            operation: p.id(),
+            record: p.record(),
+        };
+        let result: Withdrawal = self.request("withdraw-link", &q).await?;
+        if let Some(r) = &result.accepted {
+            self.verify_receipt(p, r).await?;
+        }
+        Ok(result.accepted)
+    }
+
+    async fn verify_receipt(&mut self, p: &Pending, r: &Receipt) -> Result<(), Error> {
         if r.record != p.record() || r.operation != p.id() || r.cut == 0 {
             return Err(invalid());
         }
@@ -364,7 +396,7 @@ impl Library {
                 }
             }
         }
-        Ok(Decision::Accepted(r))
+        Ok(())
     }
 
     // A retry can arrive after an acknowledged duplicate was removed. In

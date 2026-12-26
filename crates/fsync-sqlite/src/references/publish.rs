@@ -636,8 +636,32 @@ impl Binding {
             if p.record() != record {
                 return Err(Error::InvalidChange);
             }
-            let Publication::Committed { delivery, .. } = lib.publish_retained(&p).await? else {
-                return Err(Error::InvalidChange);
+            if self.pending_removal(&p)? {
+                db.execute(
+                    "UPDATE __fsync_ref_delivery SET attempts=attempts+1 WHERE operation=?1",
+                    [id.as_ref()],
+                )?;
+                continue;
+            }
+            // The same SQL transaction that applied the removal retired
+            // this exact path. A lost key delivery is no longer necessary.
+            let withdrawn = if let Action::Link(link) = &p.statement().action {
+                !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __fsync_ref_links WHERE token=?1)",
+                    [link.key.id.as_ref()],
+                    |r| r.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            let delivery = if withdrawn {
+                Ok(())
+            } else {
+                let Publication::Committed { delivery, .. } = lib.publish_retained(&p).await?
+                else {
+                    return Err(Error::InvalidChange);
+                };
+                delivery
             };
             let tx = db.unchecked_transaction()?;
             self.check(lib)?;
@@ -818,7 +842,15 @@ impl Binding {
     /// original target. Lost replies retry the same signed operation.
     pub async fn flush(&mut self, lib: &mut Library, limit: usize) -> Result<Published> {
         self.cleanup(lib).await?;
-        self.retry_deliveries(lib, limit).await?;
+        let defer_deliveries = self.engine.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __fsync_ref_queue WHERE action=3)
+                AND EXISTS(SELECT 1 FROM __fsync_ref_delivery)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !defer_deliveries {
+            self.retry_deliveries(lib, limit).await?;
+        }
         let mut accepted = 0;
         let mut attempted = 0;
         let mut cursor = 0;
@@ -875,6 +907,17 @@ impl Binding {
                     Err(e) => return Err(e),
                 };
                 self.check(lib)?;
+                if d.sent
+                    && d.kind == Operation::Link
+                    && let Some(removal) = self.superseding_removal(&d)?
+                {
+                    if let Some(unlink) = self.undo_link(lib, &d, &p, &removal).await? {
+                        d = unlink;
+                        refresh = false;
+                        continue;
+                    }
+                    break;
+                }
                 let changed = self.engine.conn.execute(
                     "UPDATE __fsync_ref_queue SET sent=1 WHERE seq=?1 AND operation=?2 AND record=?3 AND conflict=0",
                     params![d.sequence, p.id().as_ref(), p.record().as_ref()],
@@ -887,6 +930,25 @@ impl Binding {
                         let Some(reason) = Conflict::server(&e) else {
                             return Err(e.into());
                         };
+                        if d.kind == Operation::Annotate && self.superseding_removal(&d)?.is_some()
+                        {
+                            let db = &self.engine.conn;
+                            let tx = db.unchecked_transaction()?;
+                            self.check(lib)?;
+                            if db.execute(
+                                "DELETE FROM __fsync_ref_queue WHERE seq=?1 AND operation=?2",
+                                params![d.sequence, p.id().as_ref()],
+                            )? != 1
+                            {
+                                return Err(Error::Stale);
+                            }
+                            db.execute(
+                                "INSERT INTO __fsync_ref_committed VALUES(?1)",
+                                [p.id().as_ref()],
+                            )?;
+                            tx.commit()?;
+                            break;
+                        }
                         let retry = !retried
                             && (reason == Conflict::Policy
                                 || (e.code() == Some(&ErrorCode::Gone)
@@ -925,6 +987,9 @@ impl Binding {
             }
         }
         self.cleanup(lib).await?;
+        if defer_deliveries {
+            self.retry_deliveries(lib, limit).await?;
+        }
         let status = self.status()?;
         Ok(Published {
             accepted,
@@ -1063,4 +1128,98 @@ fn finish_removal(db: &Connection, d: &Draft) -> Result<()> {
         params![kind, id],
     )?;
     Ok(())
+}
+
+impl Binding {
+    fn superseding_removal(&self, d: &Draft) -> Result<Option<Draft>> {
+        let seq = self
+            .engine
+            .conn
+            .prepare_cached(
+                "SELECT min(seq) FROM __fsync_ref_queue WHERE
+            action=3 AND seq>?1 AND ((kind=1 AND asset=?2) OR (kind=2 AND album=?3)
+            OR (kind=3 AND album=?3 AND asset=?2))",
+            )?
+            .query_row(params![d.sequence, d.asset, d.album], |r| {
+                r.get::<_, Option<u64>>(0)
+            })?;
+        let Some(seq) = seq else { return Ok(None) };
+        let found = self
+            .drafts(seq - 1, 1)?
+            .pop()
+            .filter(|r| r.sequence == seq)
+            .ok_or(Error::Stale)?;
+        Ok(Some(found))
+    }
+
+    // The user removed an association while an earlier grant's result
+    // was unknown. Resolve the outstanding RPC without replaying the add.
+    // If admission won, replace its queue slot with the exact unlink so a
+    // later parent conflict can never hold the revocation back.
+    async fn undo_link(
+        &self,
+        lib: &mut Library,
+        d: &Draft,
+        p: &Pending,
+        removal: &Draft,
+    ) -> Result<Option<Draft>> {
+        let Action::Link(link) = &p.statement().action else {
+            return Err(Error::InvalidChange);
+        };
+        let receipt = lib.withdraw_link(p).await?;
+        let committed = receipt.as_ref().is_some_and(|r| r.existing.is_none());
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        if self.drafts(d.sequence - 1, 1)?.first() != Some(d)
+            || self.superseding_removal(d)?.as_ref() != Some(removal)
+        {
+            return Err(Error::Stale);
+        }
+        if removal.kind == Operation::Unlink {
+            retire(db, removal.sequence)?;
+        }
+        db.execute(
+            "INSERT INTO __fsync_ref_committed VALUES(?1)",
+            [p.id().as_ref()],
+        )?;
+        let next = if committed {
+            projection::bind_link(db, d.album_id()?, d.asset_id()?, link.key.id, p.record())?;
+            db.execute(
+                "UPDATE __fsync_ref_queue SET action=3, operation=NULL, record=NULL,
+                sent=0, target=?2, expected=?3, position=NULL, caption=NULL WHERE seq=?1",
+                params![d.sequence, link.key.id.as_ref(), p.record().as_ref()],
+            )?;
+            self.drafts(d.sequence - 1, 1)?.pop()
+        } else {
+            // A matching link that belonged to another publisher is independent.
+            db.execute("DELETE FROM __fsync_ref_queue WHERE seq=?1", [d.sequence])?;
+            None
+        };
+        tx.commit()?;
+        Ok(next)
+    }
+
+    // A prior interrupted delivery must not race ahead of a new revocation.
+    // Drain it only after resolving the object's affected paths.
+    fn pending_removal(&self, p: &Pending) -> Result<bool> {
+        let object = match &p.statement().action {
+            Action::Link(l) => &l.key.object,
+            Action::Update(r) => &r.object,
+            _ => return Ok(false),
+        };
+        Ok(self
+            .engine
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+            SELECT 1 FROM __fsync_ref_map m JOIN __fsync_ref_queue q
+              ON q.asset=m.local OR (q.kind=2 AND EXISTS(SELECT 1 FROM __fsync_ref_links l
+                WHERE l.album=q.album AND l.asset=m.local))
+            WHERE m.kind=1 AND m.alias=?1 AND m.incarnation=?2 AND m.active=1 AND q.action=3)",
+            )?
+            .query_row(params![object.id.as_ref(), object.incarnation], |r| {
+                r.get(0)
+            })?)
+    }
 }

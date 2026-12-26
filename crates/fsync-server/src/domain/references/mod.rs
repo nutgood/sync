@@ -253,6 +253,52 @@ impl Request<'_> {
     }
 }
 
+/// Serialize an undo with admission of the uncertain request. A zero cut
+/// reserves a previously unused deduplication slot. It is never a receipt
+/// on the wire, a history event, or evidence authorizing key delivery.
+pub fn withdraw_link(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    principal: &Principal,
+    q: &WithdrawLink,
+) -> ApiResult<Withdrawal> {
+    if !state.cfg.shared_refs {
+        return Err(ApiError::not_found());
+    }
+    let req = Request {
+        state,
+        principal,
+        id: q.library,
+        now: state.now_ms(),
+    };
+    let lib = req.library(tx)?;
+    req.owner(tx, &lib)?;
+    if q.operation.is_zero() || q.record.is_zero() {
+        return Err(ApiError::invalid("invalid withdrawal"));
+    }
+    let at = key(RECEIPT, q.library).id(&lib.owner.0).id(&q.operation.0);
+    if let Some(r) = cbor::<Receipt>(tx, at.clone())? {
+        if r.record != q.record {
+            return Err(conflict());
+        }
+        return Ok(Withdrawal {
+            accepted: (r.cut != 0).then_some(r),
+        });
+    }
+    put_cbor(
+        tx,
+        at,
+        &Receipt {
+            operation: q.operation,
+            record: q.record,
+            policy: Head::ZERO,
+            cut: 0,
+            existing: None,
+        },
+    )?;
+    Ok(Withdrawal { accepted: None })
+}
+
 /// Replays return only the original receipt, never cached payload or keys.
 pub fn commit(
     state: &AppState,
@@ -275,7 +321,9 @@ pub fn commit(
     let dedup = key(RECEIPT, id).id(&s.author.account.0).id(&s.operation.0);
     let record = s.digest();
     if let Some(saved) = cbor::<Receipt>(tx, dedup.clone())? {
-        return if record == saved.record {
+        return if saved.cut == 0 {
+            Err(gone())
+        } else if record == saved.record {
             Ok(saved)
         } else {
             Err(conflict())

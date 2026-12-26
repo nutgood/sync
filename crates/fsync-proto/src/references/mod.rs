@@ -467,6 +467,28 @@ record! {
     }
 }
 
+record! {
+    /// Resolve an uncertain grant before resending any approval or key.
+    /// This carries only an owner-scoped idempotency key and its digest.
+    WithdrawLink {
+        /// Owner's library.
+        library: LibraryId,
+        /// Uncertain link operation on this device.
+        operation: RefId,
+        /// Digest of the exact statement that must no longer be admitted.
+        record: Hash32,
+    }
+}
+
+record! {
+    /// Idempotent resolution of an interrupted link request.
+    Withdrawal {
+        /// If it already committed, the original receipt. The owner still
+        /// needs a signed unlink for that association.
+        accepted: Option<Receipt>,
+    }
+}
+
 impl Head {
     /// The empty control log.
     pub const ZERO: Self = Self {

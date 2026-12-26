@@ -1252,3 +1252,104 @@ fn rekeyed_add_duplicate_then_remove_and_independent_unlink_before_trash() {
         );
     })
 }
+
+#[test]
+fn undo_a_grant_before_admission_after_a_lost_receipt_and_before_key_delivery() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        change(&mut db, "DELETE FROM album_assets WHERE asset_id=x'10'");
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().pending, 0);
+        for scenario in 0..4 {
+            let before = lib.position();
+            change(
+                &mut db,
+                "INSERT INTO album_assets VALUES(x'01',x'10',1,'Oops')",
+            );
+            let lost = match scenario {
+                0 => {
+                    interrupt_before(&owner, "/v1/references/commit");
+                    None
+                }
+                1 | 3 => Some(
+                    owner
+                        .net
+                        .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop),
+                ),
+                _ => {
+                    interrupt_before(&owner, "/v1/references/deliver");
+                    None
+                }
+            };
+            assert!(db.flush(&mut lib, 1).await.is_err());
+            if let Some(rule) = lost {
+                owner.net.remove(rule);
+            }
+            let op = if let Some(draft) = db.drafts(0, 1).unwrap().first() {
+                lib.staged(draft.operation.unwrap()).await.unwrap()
+            } else {
+                None
+            };
+            if scenario == 3 {
+                change(&mut db, "DELETE FROM assets WHERE id=x'10'");
+            } else {
+                change(&mut db, "DELETE FROM album_assets WHERE asset_id=x'10'");
+            }
+            owner.net.take_traffic();
+            if scenario == 0 || scenario == 1 {
+                // Lose the cancellation result too. Both outcomes are durable.
+                let drop = owner
+                    .net
+                    .on_http(Matcher::any("/v1/references/withdraw-link"), |_, _| {
+                        Action::Drop
+                    });
+                assert!(db.flush(&mut lib, 4).await.is_err());
+                owner.net.remove(drop);
+            }
+            let result = db.flush(&mut lib, 4).await.unwrap();
+            assert_eq!(
+                (result.pending, result.deliveries, result.conflicts),
+                (0, 0, 0)
+            );
+            let traffic = owner.net.take_traffic();
+            assert_eq!(traffic.deliveries, 0, "scenario {scenario}");
+            assert_eq!(
+                traffic.commits,
+                match scenario {
+                    0 => 0,
+                    3 => 2,
+                    _ => 1,
+                },
+                "unexpected submission for scenario {scenario}"
+            );
+            lib.refresh().await.unwrap();
+            assert_eq!(
+                lib.position(),
+                before
+                    + match scenario {
+                        0 => 0,
+                        3 => 3,
+                        _ => 2,
+                    }
+            );
+            if let Some(pending) = op {
+                assert!(lib.staged(pending.id()).await.unwrap().is_none());
+                if scenario == 0 {
+                    assert_eq!(
+                        lib.authorize(&pending).await.unwrap_err().code(),
+                        Some(&ErrorCode::Gone)
+                    );
+                    lib.discard(pending.id()).await.unwrap();
+                }
+            }
+            consume(&mut view, &reader).await;
+            assert_eq!(
+                scalar(&view, "SELECT count(*) FROM assets WHERE title='Morning'"),
+                V::Integer(0)
+            );
+        }
+    })
+}
