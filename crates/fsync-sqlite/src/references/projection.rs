@@ -62,6 +62,40 @@ pub(super) fn bind_link(
 }
 
 impl Binding {
+    // A refresh can run between local edits or while sending several of
+    // them. Reapply only drafts for the exact link and base in this view.
+    // Never resurrect a removed link or apply a caption to its replacement.
+    pub(super) fn overlay(&self, token: Option<RefId>) -> Result<()> {
+        if self.publisher {
+            return Ok(());
+        }
+        let db = &self.engine.conn;
+        let [_, _, links] = self.tables.names();
+        let mut query = db.prepare_cached(
+            "SELECT m.album,m.asset,q.action,q.position,q.caption
+             FROM __fsync_ref_queue q JOIN __fsync_ref_links m
+                ON m.token=q.target AND m.head=q.expected AND m.active=1
+             WHERE (?1 IS NULL OR m.token=?1) AND q.kind=3 ORDER BY q.seq",
+        )?;
+        let mut edit=db.prepare_cached(&format!(
+            "UPDATE OR ABORT main.{links} SET position=?3,caption=?4 WHERE album_id=?1 AND asset_id=?2"
+        ))?;
+        let mut remove = db.prepare_cached(&format!(
+            "DELETE FROM main.{links} WHERE album_id=?1 AND asset_id=?2"
+        ))?;
+        let mut rows = query.query([token.as_ref().map(|x| x.as_ref())])?;
+        while let Some(row) = rows.next()? {
+            let album = row.get_ref(0)?;
+            let asset = row.get_ref(1)?;
+            match row.get::<_, u8>(2)? {
+                2 => edit.execute(params![album, asset, row.get_ref(3)?, row.get_ref(4)?])?,
+                3 => remove.execute(params![album, asset])?,
+                _ => return Err(Error::InvalidChange),
+            };
+        }
+        Ok(())
+    }
+
     // Apply only a completely validated replacement or a complete publisher
     // journal. Roll back the projection alone if an envelope is still pending.
     // The enclosing transaction can still durably advance the transport cursor.
@@ -145,6 +179,7 @@ impl Binding {
                 }
             }
         }
+        self.overlay(None)?;
         // Losing access only withdraws a row from the local view. Capture is
         // disabled and the permanent identity map survives later re-admission.
         db.execute_batch(&format!("

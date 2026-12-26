@@ -258,3 +258,119 @@ fn one_photo_two_albums_durable_drafts_and_implicit_cascades() {
         }
     });
 }
+
+async fn albums(
+    owner: &TestDevice,
+    reader: &TestDevice,
+    roles: [Role; 2],
+) -> (Library, Binding, Library, Binding) {
+    let mut spaces = vec![];
+    for (name, role) in ["Family", "Vacation"].into_iter().zip(roles) {
+        let s = owner.sync.space(name).await.unwrap();
+        put(&s, "/probe", name.as_bytes()).await;
+        owner.flush().await;
+        spaces.push(invite_and_join(owner, &s, "/", reader, role, "/probe").await);
+    }
+    let conn = blank();
+    conn.execute_batch(
+        "
+        INSERT INTO assets VALUES(x'10','Morning',x'01'),(x'20','Snow',x'01');
+        INSERT INTO albums VALUES(x'01','Family'),(x'02','Vacation');
+        INSERT INTO album_assets SELECT albums.id,assets.id,1,'Original' FROM albums,assets;
+    ",
+    )
+    .unwrap();
+    let plan = Plan::inspect(
+        &conn,
+        Tables::default(),
+        Access::ReadCurrent,
+        [(vec![1], spaces[0]), (vec![2], spaces[1])].into(),
+    )
+    .unwrap();
+    let (mut lib, policy) = approve(owner, &plan).await;
+    let mut db = Binding::publisher(conn, &lib, policy, plan).unwrap();
+    assert_eq!(db.flush(&mut lib, 8).await.unwrap().accepted, 8);
+    lib.checkpoint().await.unwrap();
+    let guest = reader.sync.reference_library(lib.scope()).unwrap();
+    let mut view = Binding::reader(blank(), &guest, policy, Tables::default(), &spaces).unwrap();
+    consume(&mut view, &guest).await;
+    (lib, db, guest, view)
+}
+
+const FAMILY: &str = "album_id IN (SELECT id FROM albums WHERE name='Family')";
+const MORNING: &str = "asset_id IN (SELECT id FROM assets WHERE title='Morning')";
+const ALBUM_ROWS: &str = "SELECT count(*) FROM album_assets";
+
+#[test]
+fn local_captions_survive_projection_and_admin_removals_stay_removed() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Admin, Role::Writer]).await;
+        let this = format!("{FAMILY} AND {MORNING}");
+        let change = |view: &mut Binding, fields: &str| {
+            view.transaction(|t| {
+                t.execute(
+                    &format!("UPDATE album_assets SET {fields} WHERE {this}"),
+                    [],
+                )
+            })
+            .unwrap();
+        };
+        let caption = |view: &Binding| {
+            scalar(
+                view,
+                &format!("SELECT caption FROM album_assets WHERE {this}"),
+            )
+        };
+        let position = |view: &Binding| {
+            scalar(
+                view,
+                &format!("SELECT position FROM album_assets WHERE {this}"),
+            )
+        };
+        guest.net.set_offline(true);
+        change(&mut view, "caption='Offline'");
+        db.transaction(|t| t.execute("UPDATE assets SET title='Dusk' WHERE id=x'20'", []))
+            .unwrap();
+        db.flush(&mut lib, 1).await.unwrap();
+        guest.net.set_offline(false);
+        consume(&mut view, &reader).await;
+        assert_eq!(caption(&view), V::Text("Offline".into()));
+        assert!(!view.status().unwrap().verified);
+        change(&mut view, "position=42");
+        assert_eq!(view.flush(&mut reader, 3).await.unwrap().pending, 0);
+        assert_eq!(caption(&view), V::Text("Offline".into()));
+        assert_eq!(position(&view), V::Integer(42));
+        change(&mut view, "caption='Second'");
+        db.transaction(|t| t.execute("UPDATE assets SET title='Rose' WHERE id=x'20'", []))
+            .unwrap();
+        db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!(view.flush(&mut reader, 1).await.unwrap().pending, 0);
+        change(&mut view, "position=99");
+        view.flush(&mut reader, 1).await.unwrap();
+        consume(&mut view, &reader).await;
+        db.refresh(&mut lib).await.unwrap();
+        for v in [&view, &db] {
+            assert_eq!(caption(v), V::Text("Second".into()));
+            assert_eq!(position(v), V::Integer(99));
+        }
+        view.transaction(|t| t.execute(&format!("DELETE FROM album_assets WHERE {FAMILY}"), []))
+            .unwrap();
+        assert_eq!(view.status().unwrap().pending, 2);
+        assert_eq!(view.flush(&mut reader, 2).await.unwrap().pending, 0);
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+        consume(&mut view, &reader).await;
+        db.refresh(&mut lib).await.unwrap();
+        for v in [&view, &db] {
+            assert_eq!(scalar(v, ALBUM_ROWS), V::Integer(2));
+            assert_eq!(
+                scalar(v, &format!("{ALBUM_ROWS} WHERE {FAMILY}")),
+                V::Integer(0)
+            );
+        }
+    })
+}

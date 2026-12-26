@@ -271,6 +271,13 @@ impl Binding {
         if r.operation != p.id() || r.record != head {
             return Err(Error::InvalidChange);
         }
+        if !self.publisher {
+            // The last feed may still precede this receipt. Keep the accepted
+            // value and any later edits visible until it catches up.
+            db.execute("UPDATE __fsync_ref_state SET applying=1, verified=0", [])?;
+            self.overlay(Some(d.target.ok_or(Error::InvalidChange)?))?;
+            db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
+        }
         match &p.statement().action {
             Action::Create(a) | Action::Update(a) => {
                 projection::bind(db, lib, d.asset_id()?, &a.object, head, None)?

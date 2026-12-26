@@ -258,7 +258,8 @@ impl Binding {
             "SELECT (SELECT count(*) FROM __fsync_ref_queue),position,ready,verified FROM __fsync_ref_state WHERE session=?1",
             [self.session.as_ref()],|r|{
                 let ready=self.validated && r.get(2)?;
-                Ok(Status{pending:r.get(0)?,cut:r.get(1)?,ready,verified:ready&&r.get(3)?})
+                let pending=r.get(0)?;
+                Ok(Status{pending,cut:r.get(1)?,ready,verified:ready&&pending==0&&r.get(3)?})
             }).optional()?.ok_or(Error::Stale)
     }
 
