@@ -70,6 +70,19 @@ pub struct Plan {
     counts: Inventory,
 }
 
+// Private recovery material for an approval made before SQLite installation.
+// The server sees the salted digest, never these local identifiers.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedPlan {
+    version: u8,
+    tables: Tables,
+    current_access: bool,
+    audiences: Vec<(Vec<u8>, [u8; 16])>,
+    salt: [u8; 16],
+    digest: [u8; 32],
+}
+
 fn schema_error() -> Error {
     Error::Schema("Expected ordinary reference tables with stable BLOB primary keys and cascading album and asset foreign keys".into())
 }
@@ -114,8 +127,27 @@ impl Tables {
             {
                 return Err(schema_error());
             }
+            // Projection writes rows from independent replicas. Additional
+            // uniqueness rules, checks, foreign keys or side effects could
+            // make a valid remote row impossible to apply here.
+            if db.query_row("SELECT
+                EXISTS(SELECT 1 FROM pragma_index_list(?1,'main') WHERE \"unique\" AND origin!='pk')
+                OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE)
+                OR EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE)
+                OR (SELECT count(*) FROM pragma_foreign_key_list(?1,'main'))!=?2",
+                params![name,if name==&self.links {2}else{0}],|r|r.get::<_,bool>(0))? {
+                return Err(schema_error());
+            }
+            let ddl = db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+                [name],
+                |r| r.get::<_, String>(0),
+            )?;
+            if has_check(&ddl) {
+                return Err(schema_error());
+            }
             let mut q = db.prepare(
-                "SELECT lower(name), upper(type), pk, \"notnull\", hidden
+                "SELECT lower(name), upper(type), pk, \"notnull\", hidden, dflt_value
                 FROM pragma_table_xinfo(?1,'main')",
             )?;
             let mut rows = q.query([name])?;
@@ -126,13 +158,20 @@ impl Tables {
                 if let Some(&(_, ty, position, required)) = spec.iter().find(|s| s.0 == key) {
                     if row.get::<_, String>(1)? != ty
                         || position != pk
-                        || (required && !row.get::<_, bool>(3)?)
+                        || required != row.get::<_, bool>(3)?
                         || row.get::<_, i64>(4)? != 0
                     {
                         return Err(schema_error());
                     }
                     count += 1;
-                } else if pk != 0 {
+                } else if pk != 0
+                    || row.get::<_, i64>(4)? != 0
+                    || (row.get::<_, bool>(3)?
+                        && row
+                            .get::<_, Option<String>>(5)?
+                            .as_deref()
+                            .is_none_or(|d| !non_null_default(d)))
+                {
                     return Err(schema_error());
                 }
             }
@@ -192,6 +231,62 @@ impl Plan {
         };
         let tx = db.unchecked_transaction()?;
         (plan.digest, plan.counts) = plan.scan(&tx)?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// Save this approval before enrollment. Store these private bytes on the
+    /// approving device until installation succeeds. Only the digest is public.
+    pub fn save(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(&SavedPlan {
+            version: 1,
+            tables: self.tables.clone(),
+            current_access: self.access == Access::ReadCurrent,
+            audiences: self
+                .audiences
+                .iter()
+                .map(|(key, space)| (key.clone(), space.0))
+                .collect(),
+            salt: self.salt.0,
+            digest: self.digest.0,
+        })
+        .map_err(|_| Error::InvalidChange)
+    }
+
+    /// Restore an interrupted migration. Recompute the approved selection and
+    /// reject changes to its tables, access, audience assignments or values.
+    /// [Binding::publisher] also compares the owner's signed enrollment.
+    pub fn restore(db: &Connection, bytes: &[u8]) -> Result<Self> {
+        let saved: SavedPlan = serde_json::from_slice(bytes).map_err(|_| Error::InvalidChange)?;
+        if saved.version != 1 || saved.salt == [0; 16] {
+            return Err(Error::InvalidChange);
+        }
+        let count = saved.audiences.len();
+        let mut plan = Self {
+            tables: saved.tables,
+            access: if saved.current_access {
+                Access::ReadCurrent
+            } else {
+                Access::Index
+            },
+            audiences: saved
+                .audiences
+                .into_iter()
+                .map(|(key, id)| (key, SpaceId(id)))
+                .collect(),
+            salt: RefId(saved.salt),
+            digest: Hash32(saved.digest),
+            counts: Inventory::default(),
+        };
+        if plan.audiences.len() != count {
+            return Err(Error::InvalidChange);
+        }
+        let tx = db.unchecked_transaction()?;
+        let (actual, counts) = plan.scan(&tx)?;
+        if plan.digest != actual {
+            return Err(Error::Stale);
+        }
+        plan.counts = counts;
         tx.commit()?;
         Ok(plan)
     }
@@ -282,5 +377,146 @@ impl Plan {
             counts.links += 1;
         }
         Ok((Hash32(*digest.finalize().as_bytes()), counts))
+    }
+}
+
+// SQLite does not expose CHECK clauses through a schema pragma. Ignore
+// quoted names, literals and comments when looking for the keyword.
+fn has_check(ddl: &str) -> bool {
+    let mut b = ddl.as_bytes();
+    while let Some((&first, rest)) = b.split_first() {
+        b = rest;
+        match first {
+            b'-' if b.starts_with(b"-") => {
+                b = &b[b.iter().position(|c| *c == b'\n').unwrap_or(b.len())..]
+            }
+            b'/' if b.starts_with(b"*") => {
+                b = &b[b
+                    .windows(2)
+                    .position(|p| p == b"*/")
+                    .map_or(b.len(), |p| p + 2)..]
+            }
+            b'\'' | b'"' | b'[' | b'\x60' => {
+                let end = if first == b'[' { b']' } else { first };
+                // Escaped quotes are paired and start the next skipped span.
+                b = &b[b.iter().position(|&c| c == end).map_or(b.len(), |p| p + 1)..];
+            }
+            c if ident_byte(c) => {
+                let n = b.iter().take_while(|&&c| ident_byte(c)).count();
+                if c.eq_ignore_ascii_case(&b'c') && b[..n].eq_ignore_ascii_case(b"heck") {
+                    return true;
+                }
+                b = &b[n..];
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+fn ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | 128..=255)
+}
+
+fn non_null_default(value: &str) -> bool {
+    let v = value.trim();
+    (v.len() >= 2
+        && v.starts_with('\'')
+        && v.ends_with('\'')
+        && !v[1..v.len() - 1].replace("''", "").contains('\''))
+        || v.parse::<f64>().is_ok_and(f64::is_finite)
+        || [
+            "TRUE",
+            "FALSE",
+            "CURRENT_TIMESTAMP",
+            "CURRENT_TIME",
+            "CURRENT_DATE",
+        ]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(v))
+        || (v.len() >= 3
+            && v.as_bytes()[..2].eq_ignore_ascii_case(b"x'")
+            && v.ends_with('\'')
+            && v.as_bytes()[2..v.len() - 1]
+                .iter()
+                .all(u8::is_ascii_hexdigit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checked(schema: &str) -> Result<Plan> {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(schema).unwrap();
+        Plan::inspect(&db, Tables::default(), Access::Index, Audiences::new())
+    }
+
+    #[test]
+    fn cannot_install_tables_that_reject_valid_remote_values() {
+        for ddl in [
+            "ALTER TABLE assets ADD COLUMN hidden TEXT NOT NULL;",
+            "ALTER TABLE albums ADD COLUMN note TEXT NOT NULL DEFAULT NULL;",
+            "CREATE UNIQUE INDEX unique_position ON album_assets(position);",
+            "CREATE TRIGGER change AFTER INSERT ON albums BEGIN UPDATE assets SET title='unsent'; END;",
+            "CREATE TEMP TRIGGER side_effect AFTER UPDATE ON main.assets BEGIN DELETE FROM albums; END;",
+            "ALTER TABLE albums ADD COLUMN destination BLOB REFERENCES assets(id);",
+        ] {
+            assert!(
+                matches!(checked(&format!("{SCHEMA}{ddl}")), Err(Error::Schema(_))),
+                "{ddl}"
+            );
+        }
+        for col in [
+            "title TEXT NOT NULL",
+            "title TEXT CHECK/* only */(title IS NOT NULL)",
+            "title TEXT UNIQUE",
+        ] {
+            assert!(
+                matches!(
+                    checked(&SCHEMA.replace("title TEXT", col)),
+                    Err(Error::Schema(_))
+                ),
+                "{col}"
+            );
+        }
+        checked(&format!(
+            "{SCHEMA}ALTER TABLE assets ADD COLUMN private TEXT NOT NULL DEFAULT 'check';"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn recover_approval_without_changing_scope_or_claiming_local_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "ALTER TABLE albums ADD COLUMN note TEXT;
+            INSERT INTO albums VALUES(x'01','Vacation','Local');",
+        )
+        .unwrap();
+        let plan = Plan::inspect(
+            &db,
+            Tables::default(),
+            Access::ReadCurrent,
+            [(vec![1], SpaceId([9; 16]))].into(),
+        )
+        .unwrap();
+        let digest = plan.digest();
+        let saved = plan.save().unwrap();
+        drop(plan);
+        let raw = std::str::from_utf8(&saved).unwrap();
+        assert!(!raw.contains("Local") && !raw.contains("Vacation"));
+        db.execute("UPDATE albums SET note='Other'", []).unwrap();
+        let restored = Plan::restore(&db, &saved).unwrap();
+        assert_eq!(restored.digest(), digest);
+        assert_eq!(restored.counts().albums, 1);
+        assert_eq!(restored.access(), Access::ReadCurrent);
+        assert!(matches!(
+            Plan::restore(&db, raw.replace("true", "false").as_bytes()),
+            Err(Error::Stale)
+        ));
+        db.execute("UPDATE albums SET name='Family'", []).unwrap();
+        assert!(matches!(Plan::restore(&db, &saved), Err(Error::Stale)));
     }
 }

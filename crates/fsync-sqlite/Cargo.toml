@@ -15,7 +15,7 @@ fsync-client.workspace = true
 fsync-proto.workspace = true
 fsync-crypto.workspace = true
 fsync-document.workspace = true
-rusqlite = { workspace = true, features = ["hooks", "limits", "extra_check", "serialize", "functions"] }
+rusqlite = { workspace = true, features = ["hooks", "limits", "extra_check", "serialize", "functions", "fallible_uint"] }
 ciborium.workspace = true
 blake3.workspace = true
 serde_bytes.workspace = true
