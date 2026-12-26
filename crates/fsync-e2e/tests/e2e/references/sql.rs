@@ -1666,3 +1666,53 @@ fn failed_chain_fetch_preserves_the_verified_cut_and_stale_handles_recover() {
         );
     })
 }
+
+#[test]
+fn deleting_an_album_survives_rekeying_and_a_lost_rename() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        let family = owner.sync.space("Family").await.unwrap();
+        change(&mut db, "DELETE FROM albums WHERE name='Family'");
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.refresh().await.unwrap();
+        lib.provision(family.id(), 32).await.unwrap();
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+        let other_reader = cousin.sync.reference_library(lib.scope()).unwrap();
+        let mut feed = other_reader.subscribe(None, [family.id()]).await.unwrap();
+        assert!(
+            other_reader
+                .follow(&mut feed, 1_048_576)
+                .await
+                .unwrap()
+                .complete
+        );
+        assert!(feed.catalog().unwrap().links.is_empty());
+
+        let mut replica = Binding::replica(blank(), &lib, policy, Tables::default()).unwrap();
+        change(
+            &mut db,
+            "UPDATE albums SET name='Mine' WHERE name='Vacation'",
+        );
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        change(&mut db, "DELETE FROM albums WHERE name='Mine'");
+        change(
+            &mut replica,
+            "UPDATE albums SET name='Theirs' WHERE name='Vacation'",
+        );
+        assert_eq!(replica.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        let result = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!((result.pending, result.conflicts), (0, 0));
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, "SELECT count(*) FROM albums"), V::Integer(0));
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+    })
+}

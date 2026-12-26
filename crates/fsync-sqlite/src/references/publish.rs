@@ -372,7 +372,9 @@ impl Binding {
             }
             Rename | DeleteCollection => {
                 let (ep, head) = album()?;
-                if lib.collection_revision(&ep)? != head {
+                // Delete targets a specific incarnation regardless of label
+                // revisions, including those produced by key rotation.
+                if d.kind == Rename && lib.collection_revision(&ep)? != head {
                     return Err(Error::Stale);
                 }
                 if d.kind == Rename {
@@ -944,7 +946,8 @@ impl Binding {
                         let Some(reason) = Conflict::server(&e) else {
                             return Err(e.into());
                         };
-                        if d.kind == Operation::Annotate && self.superseding_removal(&d)?.is_some()
+                        if matches!(d.kind, Operation::Rename | Operation::Annotate)
+                            && self.superseding_removal(&d)?.is_some()
                         {
                             let db = &self.engine.conn;
                             let tx = db.unchecked_transaction()?;
