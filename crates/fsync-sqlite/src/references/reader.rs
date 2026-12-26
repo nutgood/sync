@@ -71,7 +71,9 @@ impl Binding {
                     return Err(Error::MissingDependency);
                 };
                 if let Err(error) = sub.replay(lib, seq, &raw).await {
-                    self.invalidate()?;
+                    if Subscription::invalidates_view(&error) {
+                        self.invalidate()?;
+                    }
                     return Err(error.into());
                 }
             }
@@ -123,13 +125,19 @@ impl Binding {
         if self.subscription.is_none() {
             match self.replay(lib).await {
                 Ok(_) => (),
-                Err(Error::Sync(_) | Error::MissingDependency | Error::InvalidChange) => {
+                Err(Error::Sync(e)) if Subscription::invalidates_view(&e) => {
+                    self.subscription = Some(self.consumer(lib)?);
+                }
+                Err(Error::MissingDependency | Error::InvalidChange) => {
                     self.subscription = Some(self.consumer(lib)?);
                 }
                 Err(err) => return Err(err),
             }
         }
         let mut sub = self.subscription.take().ok_or(Error::InvalidChange)?;
+        // If this future is dropped in the middle of a page, force a
+        // revalidation of the last committed view before any further reads.
+        let was_validated = std::mem::take(&mut self.validated);
         if !self
             .engine
             .conn
@@ -143,11 +151,26 @@ impl Binding {
                     self.invalidate()?;
                     sub.invalidate();
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if Subscription::invalidates_view(&e) {
+                        self.invalidate()?;
+                    } else {
+                        self.validated = was_validated;
+                        self.subscription = Some(sub);
+                    }
+                    return Err(e.into());
+                }
             }
         }
+        let mut committing = false;
+        let mut committed = false;
         let result = sub
-            .poll_with(lib, budget, |page| self.commit_page(lib, page))
+            .poll_with(lib, budget, |page| {
+                committing = true;
+                self.commit_page(lib, page)?;
+                committed = true;
+                Ok::<_, Error>(())
+            })
             .await;
         if result.is_ok() {
             let n = self.engine.conn.execute(
@@ -158,8 +181,20 @@ impl Binding {
                 self.live()?;
             }
             self.validated = true;
-        } else if sub.needs_snapshot() {
-            self.invalidate()?;
+        } else if let Err(error) = &result {
+            if matches!(error,Error::Sync(e) if Subscription::invalidates_view(e))
+                || matches!(error, Error::MissingDependency | Error::InvalidChange)
+            {
+                self.invalidate()?;
+                return result;
+            }
+            if committing && !committed || sub.needs_snapshot() {
+                // An interrupted application transaction, including SQLITE_BUSY,
+                // leaves its prior page, cursor and acknowledged position intact.
+                // Rebuild the in-memory consumer from that durable prefix.
+                return result;
+            }
+            self.validated = committed || was_validated;
         }
         self.subscription = Some(sub);
         result

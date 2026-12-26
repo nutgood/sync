@@ -797,3 +797,157 @@ fn two_owner_devices_reconcile_duplicate_links_and_a_lost_receipt() {
         assert_eq!(scalar(&copy, "SELECT count(*) FROM assets"), V::Integer(1));
     })
 }
+
+#[test]
+fn offline_contributor_replay_and_busy_application_commit_keep_the_cursor() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let writer = device(&env, "writer").await;
+        let reader = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let s = owner.sync.space("Family").await.unwrap();
+        put(&s, "/probe", b"member").await;
+        owner.flush().await;
+        let family = invite_and_join(&owner, &s, "/", &writer, Role::Writer, "/probe").await;
+        invite_and_join(&owner, &s, "/", &reader, Role::Reader, "/probe").await;
+        let conn = blank();
+        conn.execute_batch(
+            "INSERT INTO albums VALUES(x'01','Family');
+            INSERT INTO assets VALUES(x'02','Snow',x'01');
+            INSERT INTO album_assets VALUES(x'01',x'02',7,'First');",
+        )
+        .unwrap();
+        let plan = Plan::inspect(
+            &conn,
+            Tables::default(),
+            Access::ReadCurrent,
+            [(vec![1], family)].into(),
+        )
+        .unwrap();
+        let (mut lib, policy) = approve(&owner, &plan).await;
+        let mut db = Binding::publisher(conn, &lib, policy, plan).unwrap();
+        db.flush(&mut lib, 4).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        let mut author = writer.sync.reference_library(lib.scope()).unwrap();
+        let mut drafts = Binding::reader(
+            blank(),
+            &author,
+            lib.policy(policy).unwrap(),
+            Tables::default(),
+            &[family],
+        )
+        .unwrap();
+        consume(&mut drafts, &author).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("read.sqlite");
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let guest = reader.sync.reference_library(lib.scope()).unwrap();
+        let mut sub = Binding::reader(
+            conn,
+            &guest,
+            lib.policy(policy).unwrap(),
+            Tables::default(),
+            &[family],
+        )
+        .unwrap();
+        consume(&mut sub, &guest).await;
+        let probe = Connection::open(&file).unwrap();
+        let pages = || {
+            probe
+                .query_row("SELECT pages FROM __fsync_ref_state", [], |r| {
+                    r.get::<_, u64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(pages(), 1);
+        drafts
+            .transaction(|t| t.execute("UPDATE album_assets SET caption='Contributor'", []))
+            .unwrap();
+        drafts.flush(&mut author, 1).await.unwrap();
+        // Another application transaction owns the only SQLite write slot.
+        probe.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(
+            sub.follow(&guest, 32768).await,
+            Err(Error::Sql(_))
+        ));
+        probe.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(pages(), 1);
+        assert!(sub.replay(&guest).await.unwrap().verified);
+        assert_eq!(
+            scalar(&sub, "SELECT caption FROM album_assets"),
+            V::Text("First".into())
+        );
+        consume(&mut sub, &guest).await;
+        assert_eq!(pages(), 2);
+        assert_eq!(
+            scalar(&sub, "SELECT caption FROM album_assets"),
+            V::Text("Contributor".into())
+        );
+        drop(sub);
+        drop(guest);
+        reader.net.set_offline(true);
+        let reader = reader
+            .stop()
+            .await
+            .start_with(
+                &env,
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let guest = reader.sync.reference_library(lib.scope()).unwrap();
+        let mut sub = Binding::resume(Connection::open(&file).unwrap(), &guest).unwrap();
+        reader.net.take_traffic();
+        assert!(sub.replay(&guest).await.unwrap().complete);
+        assert_eq!(reader.net.take_traffic().requests, 0);
+        assert_eq!(
+            scalar(&sub, "SELECT caption FROM album_assets"),
+            V::Text("Contributor".into())
+        );
+        assert!(sub.follow(&guest, 32768).await.is_err());
+        assert_eq!(pages(), 2);
+        assert!(sub.status().unwrap().ready);
+        // Cancelling a follow may leave an in-memory page half-applied. All
+        // reads stay fenced until the durable prefix is validated again.
+        reader.net.set_offline(false);
+        reader.net.set_round_trip(Duration::from_millis(40));
+        {
+            let mut running = std::pin::pin!(sub.follow(&guest, 32768));
+            assert!(futures::poll!(&mut running).is_pending());
+        }
+        reader.net.set_round_trip(Duration::ZERO);
+        assert!(sub.query("SELECT title FROM assets", []).is_err());
+        sub.replay(&guest).await.unwrap();
+        assert!(sub.status().unwrap().ready);
+        let edits = std::env::var("FSYNC_REF_CAPTIONS")
+            .ok()
+            .map(|v| v.parse().unwrap())
+            .unwrap_or(65u64);
+        for i in 1..=edits {
+            drafts
+                .transaction(|t| t.execute("UPDATE album_assets SET position=?1", [100 + i]))
+                .unwrap();
+            assert_eq!(drafts.flush(&mut author, 1).await.unwrap().accepted, 1);
+            consume(&mut sub, &guest).await;
+            assert!(pages() <= 65);
+        }
+        let before = std::time::Instant::now();
+        let mut restored = Binding::resume(Connection::open(&file).unwrap(), &guest).unwrap();
+        reader.net.set_offline(true);
+        restored.replay(&guest).await.unwrap();
+        assert_eq!(
+            scalar(&restored, "SELECT position FROM album_assets"),
+            V::Integer(100 + edits as i64)
+        );
+        println!(
+            "REPLAY edits={edits} retained_pages={} elapsed_ms={}",
+            pages(),
+            before.elapsed().as_millis()
+        );
+    })
+}

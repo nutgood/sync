@@ -109,6 +109,8 @@ pub struct Subscription {
     filter: Option<RefId>,
     expected: BTreeSet<SpaceId>,
     pages: u64,
+    snapshot_pages: u64,
+    applying: bool,
     cursor: Option<Bytes>,
     catalog: Catalog,
     progress: Progress,
@@ -138,6 +140,8 @@ impl Subscription {
             filter,
             expected: expected.into_iter().collect(),
             pages: 0,
+            snapshot_pages: 0,
+            applying: false,
             cursor: None,
             catalog: Catalog::default(),
             progress: Progress::default(),
@@ -157,13 +161,48 @@ impl Subscription {
 
     /// Never return the previous projection during an invalidation or a partial window.
     pub fn catalog(&self) -> Option<&Catalog> {
-        (self.progress.complete && !self.restart).then_some(&self.catalog)
+        (self.progress.complete && !self.needs_snapshot()).then_some(&self.catalog)
     }
 
     /// Whether the last page or access check invalidated the continuation.
     /// An interrupted transport or lost acknowledgement alone does not.
     pub fn needs_snapshot(&self) -> bool {
-        self.restart
+        self.restart || self.applying
+    }
+
+    /// An access decision or invalid evidence requires a replacement view.
+    /// A temporary storage or transport failure preserves the durable cursor.
+    pub fn invalidates_view(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::NotFound
+                | Error::KeyUnavailable
+                | Error::Protocol(_)
+                | Error::Tamper(_)
+                | Error::SpaceFaulted(_)
+        ) || matches!(
+            error.code(),
+            Some(
+                ErrorCode::NotMember
+                    | ErrorCode::KeyNotHeld
+                    | ErrorCode::Gone
+                    | ErrorCode::NotFound
+                    | ErrorCode::CursorExpired
+                    | ErrorCode::PolicyChanged
+            )
+        )
+    }
+
+    /// Immutable pages required to reopen the current local projection.
+    pub fn stored_pages(&self) -> u64 {
+        self.pages
+    }
+
+    fn compact(&self) -> bool {
+        // Amortize replacement snapshots over at least one snapshot's worth
+        // of deltas. Never abandon an incomplete delivery window.
+        self.progress.complete
+            && self.pages.saturating_sub(self.snapshot_pages) >= self.snapshot_pages.max(64)
     }
 
     /// Most recent applied position and coverage status.
@@ -174,6 +213,7 @@ impl Subscription {
     /// Suspend local results. The next poll requests exactly one replacement
     /// snapshot. Retain the previous cut as a lower bound, including on failure.
     pub fn invalidate(&mut self) {
+        self.applying = false;
         self.restart = true;
         self.catch_up = false;
         self.progress.complete = false;
@@ -198,7 +238,7 @@ impl Subscription {
                     self.previous.clear();
                 }
                 FeedKind::Delta
-                    if (self.catalog().is_some() || self.catch_up)
+                    if ((self.progress.complete && !self.restart) || self.catch_up)
                         // A control change confined to other audiences may
                         // advance the policy. It never carries completeness
                         // forward. A fresh signed proof is still required.
@@ -573,6 +613,9 @@ impl Subscription {
             });
         }
         self.begin(&page)?;
+        if page.kind == FeedKind::Snapshot {
+            self.snapshot_pages = u64::from(page.part) + 1;
+        }
         if let Some(signed) = &page.checkpoint {
             lib.verify(signed, true).await?;
             if signed.statement.policy != page.policy
@@ -650,16 +693,26 @@ impl Subscription {
         sequence: u64,
         bytes: &[u8],
     ) -> Result<Progress, Error> {
-        if self.pages != sequence {
+        if self.applying || self.pages != sequence {
             self.invalidate();
             return Err(invalid());
         }
-        let page: Page = from_slice(bytes).map_err(|_| invalid())?;
-        let stats = match self.apply(lib, page, bytes.len()).await {
+        let page: Page = from_slice(bytes).map_err(|_| {
+            self.invalidate();
+            invalid()
+        })?;
+        self.applying = true;
+        let result = self.apply(lib, page, bytes.len()).await;
+        self.applying = false;
+        let stats = match result {
             Ok(s) if !s.idle => s,
-            _ => {
+            Ok(_) => {
                 self.invalidate();
                 return Err(invalid());
+            }
+            Err(e) => {
+                self.invalidate();
+                return Err(e);
             }
         };
         self.pages += 1;
@@ -671,11 +724,18 @@ impl Subscription {
             return Err(invalid());
         }
         lib.supported(true)?;
+        if self.applying {
+            self.invalidate();
+        }
         let mut q = Follow {
             library: self.scope.library,
             minimum: VERSION,
             filter: self.filter,
-            cursor: self.cursor.clone(),
+            cursor: if self.compact() {
+                None
+            } else {
+                self.cursor.clone()
+            },
             budget,
         };
         let result = loop {
@@ -688,20 +748,7 @@ impl Subscription {
             }
         };
         let page = result.inspect_err(|e| {
-            if matches!(
-                e,
-                Error::NotFound | Error::KeyUnavailable | Error::Protocol(_)
-            ) || matches!(
-                e.code(),
-                Some(
-                    ErrorCode::NotMember
-                        | ErrorCode::KeyNotHeld
-                        | ErrorCode::Gone
-                        | ErrorCode::NotFound
-                        | ErrorCode::CursorExpired
-                        | ErrorCode::PolicyChanged
-                )
-            ) {
+            if Self::invalidates_view(e) {
                 self.invalidate();
             }
         })?;
@@ -711,10 +758,12 @@ impl Subscription {
             return Err(invalid());
         }
         let replace = page.kind == FeedKind::Snapshot && page.part == 0;
-        let stats = self
-            .apply(lib, page, bytes.len())
-            .await
-            .inspect_err(|_| self.invalidate())?;
+        // Cancellation during verification must not expose partial data
+        // through catalog() or reuse an uncommitted cursor.
+        self.applying = true;
+        let result = self.apply(lib, page, bytes.len()).await;
+        self.applying = false;
+        let stats = result.inspect_err(|_| self.invalidate())?;
         Ok(Received {
             stats,
             bytes,
@@ -818,7 +867,10 @@ impl Library {
                 if key != [prefix.as_slice(), &sub.pages.to_be_bytes()].concat() {
                     return Err(invalid());
                 }
-                if sub.replay(self, sub.pages, &page).await.is_err() {
+                if let Err(error) = sub.replay(self, sub.pages, &page).await {
+                    if !Subscription::invalidates_view(&error) {
+                        return Err(error);
+                    }
                     sub.invalidate();
                     return Ok(sub);
                 }
@@ -844,10 +896,12 @@ impl Library {
             }
             let k = [prefix.as_slice(), &sub.pages.to_be_bytes()].concat();
             batch.put(table::META, k, received.bytes);
+            sub.applying = true;
             if let Err(e) = self.inner.db.commit(batch).await {
                 sub.invalidate();
                 return Err(e.into());
             }
+            sub.applying = false;
             sub.pages += 1;
             sub.acknowledge(self).await?;
         }

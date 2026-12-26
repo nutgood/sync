@@ -464,7 +464,10 @@ impl Library {
     }
 
     async fn chain(&self, a: AccountId, min: u32) -> Result<Arc<AccountState>, Error> {
-        if let Some(c) = self.inner.chain(&a).filter(|c| c.len() >= min) {
+        if let Some(c) = crate::account::chain::load_chain(&self.inner, &a)
+            .await?
+            .filter(|c| c.len() >= min)
+        {
             return Ok(c);
         }
         crate::account::chain::fetch_chain(&self.inner, &a, Auth::Session).await
