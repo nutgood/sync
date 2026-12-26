@@ -9,6 +9,8 @@ and catching up after deletion still cost more as the number of paths grows.
 Run `npm run report:albums` in [drive](../../../drive) to explore the
 [earlier](reference-baseline.csv) and [optimized](references.csv) measurements
 by reader, writer, album count, elapsed time, request count and body bytes.
+Choose **Sharing** to replay the [three readers’ views](../references.md#replay-the-reader-views).
+**SQLite** compares [the later cursor and cleanup changes](#reusing-a-durable-cursor-and-grouping-cleanup-jobs).
 The [large index](reference-index.csv) is a separate storage experiment.
 
 ## Paired measurements
@@ -108,6 +110,74 @@ At 100 albums the worker cleanup median also rose from 38 to 71 ms.
 Compare distributions before budgeting for small libraries. The timings
 are sensitive to host load, local persistence and scheduling.
 
+## Reusing a durable cursor and grouping cleanup jobs
+
+A follow-up compared [the previous build](reference-reader-before.csv)
+(`2b750b8`) with [the two changes](reference-reader.csv) in `b38a64e`.
+In the first study above, both library size and network delay affected
+how much a reader gained from batching. Here both builds already batch.
+
+- The reader saves the new rows and the cursor in one SQLite transaction.
+  The server can use the next request to acknowledge that cursor. The
+  reader still sends receipts, but no longer needs a second disk commit
+  for each ordinary page. Recovering from a lost receipt took one fewer
+  request in all 32 pairs, with the same number of pages after restart.
+  An older server or a compaction still uses explicit retries.
+- Once a signed deletion has taken effect, the server can process up to
+  eight cleanup jobs for one library in a transaction. The cap stays at
+  128 records. This test includes stale deliveries alongside the links.
+  Cleanup measures physical work after access ends.
+
+| Operation | Albums | Earlier | Later | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Resume, 150 ms | 1 | 710.1 ms | 538.9 ms | −23.9% | 8/8 |
+| Resume, 150 ms | 10 | 763.3 ms | 574.2 ms | −24.1% | 8/8 |
+| Resume, 150 ms | 100 | 1.18 s | 987.4 ms | −15.4% | 8/8 |
+| Resume, 150 ms | 1,000 | 5.79 s | 5.22 s | −9.7% | 8/8 |
+| Apply deletion | 1 | 96.5 ms | 66.7 ms | −34.6% | 8/8 |
+| Apply deletion | 10 | 105.7 ms | 73.8 ms | −29.7% | 8/8 |
+| Apply deletion | 100 | 223.9 ms | 167.6 ms | −25.1% | 8/8 |
+| Apply deletion | 1,000 | 1.49 s | 1.06 s | −31.7% | 8/8 |
+| Cleanup | 1 | 25.0 ms | 6.8 ms | −74.4% | 8/8 |
+| Cleanup | 10 | 27.2 ms | 7.2 ms | −72.1% | 8/8 |
+| Cleanup | 100 | 31.1 ms | 34.5 ms | +10.8% | 3/8 |
+| Cleanup | 1,000 | 216.4 ms | 187.2 ms | −12.5% | 7/8 |
+
+Across the six reader operations the later build took less time in 189
+of 192 pairs. With 1,000 albums, reading a title change on the same host
+went from 69.2 to 45.0 ms. With a simulated 150 ms round trip it went
+from 374.4 to 349.9 ms. Both reads took two HTTP requests.
+
+Cleanup used fewer transactions for all four sizes. For one and ten
+albums it used one instead of four. At 100 albums it used three instead
+of four but took longer in five of eight pairs. The timings overlap.
+At 1,000 albums, removing 3,000 records took 24 transactions, down
+from 25. These timings include checking for work between transactions.
+
+### Small libraries against the original reader
+
+To check the earlier small-library regression directly, we repeated
+the test with the [original implementation](reference-small-before.csv)
+(`6be4edf`) and [the later implementation](reference-small.csv)
+(`b38a64e`). These are twelve new pairs per size. This comparison
+includes intervening correctness changes, batching and receipt recovery.
+
+| Operation | Albums | Earlier | Later | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apply deletion | 1 | 69.6 ms | 70.8 ms | +0.3% | 6/12 |
+| Apply deletion | 10 | 77.7 ms | 74.3 ms | −6.1% | 9/12 |
+| Apply deletion | 100 | 188.9 ms | 172.8 ms | −11.4% | 8/12 |
+| Cleanup | 1 | 29.5 ms | 7.0 ms | −78.9% | 12/12 |
+| Cleanup | 10 | 33.9 ms | 6.9 ms | −79.5% | 12/12 |
+| Cleanup | 100 | 29.3 ms | 26.7 ms | −9.1% | 7/12 |
+
+Deletion at one album was effectively unchanged, with six faster pairs
+and six slower ones. The median paired time at ten and 100 albums was
+lower than in the original build. At 100 albums, cleanup changed by
+−9.1% in this comparison and +10.8% against the more recent baseline.
+The transaction reduction is reproducible. The time savings at this size
+are too variable to promise.
+
 ## Two directions through 2.1 million links
 
 The [server workload](../../../crates/fsync-server/src/domain/references/workload.rs)
@@ -151,14 +221,20 @@ or a storage guarantee at petabyte scale.
 
 ## Reproduce
 
-The paired runs used Linux on a Ryzen 9 9950X, Rust 1.100.1, release
+The first study used Linux on a Ryzen 9 9950X, Rust 1.100.1, release
 builds of `6be4edf` and `bf92164` and the same test source in both. Both
 processes were restricted to the same eight logical CPUs. The host also
 ran other work. The order of builds alternated and both builds used the
 same rotating order of album counts, giving every count the first position
 twice per build. Results include all 1,280 samples across the two builds.
 The later large-index test used Cargo's test profile with the changes
-through `2c6b0f3`. Later changes are outside the paired measurements.
+through `2c6b0f3`.
+
+The cursor comparison uses the same test source, host and CPU set as
+the first study and twelve additional pairs for the independent small
+library check. Each comparison alternates which build goes first and
+rotates the order of sizes within the pair. Compare builds within each
+study. CPU and disk load may differ between studies.
 
 For a smoke run from the repository root, use a fresh output directory.
 
@@ -173,7 +249,7 @@ least 20 GB for the index alone, in addition to build artifacts.
 ```sh
 set -eu
 work=$(mktemp -d)
-for rev in 6be4edf bf92164
+for rev in 6be4edf bf92164 2b750b8 b38a64e
 do
   mkdir "$work/$rev"
   git archive "$rev" | tar -x -C "$work/$rev"
@@ -189,6 +265,10 @@ do
 done
 python3 scripts/benchmark-references.py "$work/measurements" --trials 8 \
   --baseline-binary "$work/6be4edf-test" --binary "$work/bf92164-test" --index
+python3 scripts/benchmark-references.py "$work/reader" --trials 8 \
+  --baseline-binary "$work/2b750b8-test" --binary "$work/b38a64e-test"
+python3 scripts/benchmark-references.py "$work/small" --albums 1 10 100 --trials 12 \
+  --baseline-binary "$work/6be4edf-test" --binary "$work/b38a64e-test"
 python3 scripts/test-reference-results.py
 ```
 

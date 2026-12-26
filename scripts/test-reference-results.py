@@ -23,6 +23,29 @@ def sample(mode, phase):
 
 
 class ReferenceResults(unittest.TestCase):
+    def test_recorded_stores(self):
+        # Every database ran the same disk suite and both media cases on S3.
+        # A repeated case must not count as a successful additional test.
+        data = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks"
+        with (data / "reference-conformance.csv").open() as source:
+            cases = list(csv.DictReader(source))
+        observed = set()
+        for r in cases:
+            key = r["metadata"], r["medium"], r["case"]
+            self.assertNotIn(key, observed)
+            self.assertEqual(r["passed"], "1", key)
+            self.assertGreater(float(r["seconds"]), 0, key)
+            observed.add(key)
+        disk = {name for store, medium, name in observed if medium == "disk"}
+        media = {"references::encrypted_file_across_paths", "references::readable_file_across_paths"}
+        self.assertTrue(media <= disk)
+        self.assertEqual(len(disk), 65)
+        expected = {(db, medium, name)
+                    for db in ("sqlite", "postgres", "foundationdb")
+                    for medium, suite in (("disk", disk), ("s3", media))
+                    for name in suite}
+        self.assertEqual(observed, expected)
+
     def test_counts_and_workload(self):
         row = sample("shared", "import")
         row["detail"] = dict(signedRows=21, localMs=2.0)
@@ -113,11 +136,38 @@ class ReferenceResults(unittest.TestCase):
                     bench["export_index"](source, export)
                 self.assertFalse(export.exists())
 
+    def test_receipt_recovery_and_cleanup_work(self):
+        data = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks"
+
+        def shared(name):
+            with (data / name).open() as source:
+                return {(r["trial"], r["albums"], r["phase"]): r
+                        for r in csv.DictReader(source) if r["mode"] == "shared"}
+
+        before = shared("reference-reader-before.csv")
+        after = shared("reference-reader.csv")
+        self.assertEqual(before.keys(), after.keys())
+        for key, first in before.items():
+            second = after[key]
+            phase = key[2]
+            if phase == "reconnect":
+                self.assertEqual(first["pagesAfterRestart"], second["pagesAfterRestart"], key)
+                self.assertEqual(int(first["requests"]), int(second["requests"]) + 1, key)
+            if phase == "cleanup":
+                for field in ("before", "processed", "after"):
+                    self.assertEqual(first[field], second[field], key)
+                self.assertLess(int(second["pages"]), int(first["pages"]), key)
+                self.assertLessEqual(int(second["processed"]), 128 * int(second["pages"]), key)
+
     def test_recorded_data(self):
         # Also check that the report can be regenerated from the public
         # numeric rows without any additional, unpublished measurements.
         data = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks"
-        for filename, trials in (("reference-baseline", 8), ("references", 8)):
+        for filename in ("reference-baseline", "references", "reference-reader-before",
+                         "reference-reader", "reference-small-before", "reference-small"):
+            small = filename.startswith("reference-small")
+            trials = 12 if small else 8
+            albums = [1, 10, 100] if small else [1, 10, 100, 1000]
             with (data / (filename + ".csv")).open() as source:
                 series = [[] for _ in range(trials)]
                 for row in csv.DictReader(source):
@@ -134,7 +184,7 @@ class ReferenceResults(unittest.TestCase):
                     path.write_text("\n".join(lines))
                     paths.append(path)
                 export = Path(tmp) / "export.csv"
-                bench["export"](paths, export, [1, 10, 100, 1000], 150)
+                bench["export"](paths, export, albums, 150)
                 self.assertEqual(export.read_bytes(), (data / (filename + ".csv")).read_bytes())
 
 
