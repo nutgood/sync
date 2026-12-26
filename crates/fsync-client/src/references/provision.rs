@@ -30,7 +30,12 @@ impl Library {
         self.submit(action).await
     }
 
-    fn prepare_collection_label(&self, endpoint: &Endpoint, name: &[u8]) -> Result<Pending, Error> {
+    /// Protect an updated label without changing the album identity.
+    pub fn prepare_collection_label(
+        &self,
+        endpoint: &Endpoint,
+        name: &[u8],
+    ) -> Result<Pending, Error> {
         let audience = self.graph.audience(endpoint)?.clone();
         let previous = self
             .graph

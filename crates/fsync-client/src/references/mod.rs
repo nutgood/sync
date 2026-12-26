@@ -8,6 +8,7 @@ mod feed;
 mod journal;
 mod keys;
 mod media;
+mod projection;
 mod provision;
 mod publisher;
 mod reader;
@@ -44,6 +45,7 @@ pub use fsync_proto::{
     },
 };
 use journal::Graph;
+pub use projection::Row;
 pub use provision::Provisioned;
 pub use publisher::Pending;
 pub use reader::{ReadState, SharedObject};

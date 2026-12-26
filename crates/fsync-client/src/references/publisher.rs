@@ -125,6 +125,21 @@ impl Library {
             .collect()
     }
 
+    /// Recover one journaled command by ID without scanning other drafts.
+    pub async fn staged(&self, operation: RefId) -> Result<Option<Pending>, Error> {
+        let Some(entry) = self.inner.db.secret(&self.outbox_key(operation)?).await? else {
+            return Ok(None);
+        };
+        let pending = Pending(from_slice(&entry.data.0).map_err(|_| invalid())?);
+        if pending.id() != operation
+            || pending.statement().library != self.scope.library
+            || pending.statement().author.device != self.inner.ready_identity()?.device_id()
+        {
+            return Err(invalid());
+        }
+        Ok(Some(pending))
+    }
+
     /// Discard only this local draft after the user has resolved a conflict.
     pub async fn discard(&self, id: RefId) -> Result<(), Error> {
         let mut batch = WriteBatch::default();
@@ -244,8 +259,16 @@ impl Library {
 
     /// Submit or resume a staged mutation. An obsolete delivery is never retried.
     pub async fn submit(&mut self, p: Pending) -> Result<Receipt, Error> {
-        let receipt = self.authorize(&p).await?;
-        if let Err(e) = self.release(&p, &receipt).await {
+        let receipt = self.submit_retained(&p).await?;
+        self.discard(p.id()).await?;
+        Ok(receipt)
+    }
+
+    /// Commit and deliver while retaining the outbox row. Projection adapters
+    /// can commit the receipt in their own store before calling [Self::discard].
+    pub async fn submit_retained(&mut self, p: &Pending) -> Result<Receipt, Error> {
+        let receipt = self.authorize(p).await?;
+        if let Err(e) = self.release(p, &receipt).await {
             // Only an operation proven committed above can be repaired. Never
             // rebase or silently re-submit a rejected edit. Re-derive current
             // access from signed history, never from the old delivery batch.
@@ -293,7 +316,6 @@ impl Library {
                 }
             }
         }
-        self.discard(p.id()).await?;
         Ok(receipt)
     }
 
@@ -322,6 +344,21 @@ impl Library {
 
     /// Create a collection under an existing space's independently managed audience.
     pub async fn collection(&mut self, audience: SpaceId, name: &[u8]) -> Result<Endpoint, Error> {
+        let p = self.prepare_collection(audience, name).await?;
+        let Action::Collect(c) = &p.statement().action else {
+            return Err(invalid());
+        };
+        let endpoint = c.endpoint.clone();
+        self.submit(p).await?;
+        Ok(endpoint)
+    }
+
+    /// Prepare registration without sending the label or approving access.
+    pub async fn prepare_collection(
+        &self,
+        audience: SpaceId,
+        name: &[u8],
+    ) -> Result<Pending, Error> {
         let audience = self.epoch(audience, true).await?;
         let endpoint = Endpoint {
             id: random_id()?,
@@ -336,19 +373,28 @@ impl Library {
                 name,
             )?
         };
-        self.action(Action::Collect(Collection {
-            previous: None,
-            endpoint: endpoint.clone(),
-            audience,
-            metadata,
-        }))
-        .await?;
-        Ok(endpoint)
+        self.prepare(
+            Action::Collect(Collection {
+                previous: None,
+                endpoint,
+                audience,
+                metadata,
+            }),
+            None,
+            vec![],
+        )
     }
 
     /// Delete the collection without affecting any source object.
     pub async fn delete_collection(&mut self, c: &Endpoint) -> Result<Receipt, Error> {
-        self.action(Action::DeleteCollection(c.clone())).await
+        let p = self.prepare_delete_collection(c)?;
+        self.submit(p).await
+    }
+
+    /// Prepare a collection tombstone without cascading to source objects.
+    pub fn prepare_delete_collection(&self, c: &Endpoint) -> Result<Pending, Error> {
+        self.graph.audience(c)?;
+        self.prepare(Action::DeleteCollection(c.clone()), None, vec![])
     }
 
     /// Issue the current certificate for one authorized audience. This call
@@ -509,21 +555,41 @@ impl Library {
         private: &[u8],
         public: Vec<Value>,
     ) -> Result<Receipt, Error> {
+        let p = self.prepare_annotation(k, private, public)?;
+        self.submit(p).await
+    }
+
+    /// Prepare an owner-authored annotation against the latest verified value.
+    pub fn prepare_annotation(
+        &self,
+        k: &LinkKey,
+        private: &[u8],
+        public: Vec<Value>,
+    ) -> Result<Pending, Error> {
         let audience = self.graph.audience(&k.collection)?.clone();
         let attributes = self.attrs(k, &audience, private, public)?;
         let previous = *self.graph.attributes.get(&k.id).ok_or(Error::NotFound)?;
-        self.action(Action::Annotate(ChangeAttributes {
-            key: k.clone(),
-            audience,
-            previous,
-            attributes,
-        }))
-        .await
+        self.prepare(
+            Action::Annotate(ChangeAttributes {
+                key: k.clone(),
+                audience,
+                previous,
+                attributes,
+            }),
+            None,
+            vec![],
+        )
     }
 
     /// End precisely this association, preserving all independent paths.
     pub async fn unlink(&mut self, k: &LinkKey) -> Result<Receipt, Error> {
-        self.action(Action::Unlink(k.clone())).await
+        let p = self.prepare_unlink(k)?;
+        self.submit(p).await
+    }
+
+    /// Prepare an exact-incarnation unlink.
+    pub fn prepare_unlink(&self, k: &LinkKey) -> Result<Pending, Error> {
+        self.prepare(Action::Unlink(k.clone()), None, vec![])
     }
 
     /// Add an independent read path to all present and future members of this
@@ -706,13 +772,29 @@ impl Library {
     /// Create an application object with no file. Fields outside this descriptor
     /// stay in the application's private tables.
     pub async fn create(&mut self, metadata: &[u8]) -> Result<Endpoint, Error> {
-        let object = Endpoint {
-            id: random_id()?,
-            incarnation: 1,
-        };
-        let p = self.edition(blank(object.clone()), metadata, None, None)?;
+        let p = self.prepare_create(metadata)?;
+        let object = p
+            .statement()
+            .action
+            .revision()
+            .ok_or_else(invalid)?
+            .object
+            .clone();
         self.submit(p).await?;
         Ok(object)
+    }
+
+    /// Assign a random alias and prepare a private canonical record.
+    pub fn prepare_create(&self, metadata: &[u8]) -> Result<Pending, Error> {
+        self.edition(
+            blank(Endpoint {
+                id: random_id()?,
+                incarnation: 1,
+            }),
+            metadata,
+            None,
+            None,
+        )
     }
 
     /// Make an offline edit against the last verified current revision.
@@ -743,12 +825,21 @@ impl Library {
 
     /// End the whole lifetime with one signed operation, regardless of album count.
     pub async fn trash(&mut self, object: &Endpoint) -> Result<Receipt, Error> {
+        let p = self.prepare_trash(object)?;
+        self.submit(p).await
+    }
+
+    /// Prepare one tombstone for the current object and all its incident links.
+    pub fn prepare_trash(&self, object: &Endpoint) -> Result<Pending, Error> {
         let revision = self.graph.revision(object)?.digest();
-        self.action(Action::Trash(Lifecycle {
-            object: object.clone(),
-            revision,
-        }))
-        .await
+        self.prepare(
+            Action::Trash(Lifecycle {
+                object: object.clone(),
+                revision,
+            }),
+            None,
+            vec![],
+        )
     }
 }
 

@@ -894,3 +894,10 @@ impl Subscription {
         )
     }
 }
+
+impl SharedCollection {
+    /// Signed metadata head for local compare-and-set.
+    pub fn revision(&self) -> Hash32 {
+        self.signed.statement.digest()
+    }
+}

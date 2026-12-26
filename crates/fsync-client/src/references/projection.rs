@@ -1,0 +1,187 @@
+//! Typed local projection for application databases. Only one relation is bound
+//! to each join table. Other paths still count for the effective read decision.
+use super::*;
+use std::borrow::Cow;
+
+/// One projected row. Inputs remain opaque bytes until decoded by the local
+/// adapter. A missing value means access is preparing, never a deletion.
+pub enum Row<'a> {
+    /// One independently owned asset, possibly also carrying a file.
+    Object {
+        /// Endpoint and incarnation.
+        object: &'a Endpoint,
+        /// Signed canonical revision.
+        revision: Hash32,
+        /// Shared payload only.
+        metadata: Option<Cow<'a, [u8]>>,
+    },
+    /// Album, even if empty.
+    Collection {
+        /// Public alias and lifetime.
+        collection: &'a Endpoint,
+        /// Membership space.
+        audience: SpaceId,
+        /// Signed metadata head.
+        revision: Hash32,
+        /// Protected label.
+        metadata: Option<Cow<'a, [u8]>>,
+    },
+    /// Link under the bound declaration.
+    Link {
+        /// Both endpoints, policy and fresh link identity.
+        key: &'a LinkKey,
+        /// Signed attribute head.
+        revision: Hash32,
+        /// Protected local fields.
+        attributes: Option<Cow<'a, [u8]>>,
+        /// Only fields the policy discloses.
+        public: &'a [Value],
+    },
+}
+
+impl Catalog {
+    /// One of each accessible object, all albums, then the selected association
+    /// table. The application can materialize this sequence with immediate FKs.
+    pub fn rows(&self, policy: RefId) -> impl Iterator<Item = Row<'_>> {
+        let objects = self.objects.values().map(|v| Row::Object {
+            object: &v.object,
+            revision: v.revision,
+            metadata: v
+                .content
+                .as_ref()
+                .map(|c| Cow::Borrowed(c.metadata.as_slice())),
+        });
+        let albums = self.collections.values().map(|a| Row::Collection {
+            collection: &a.endpoint,
+            audience: a.space,
+            revision: a.revision(),
+            metadata: a.metadata.as_deref().map(Cow::Borrowed),
+        });
+        let links = self
+            .links
+            .values()
+            .filter(move |l| l.key.policy == policy)
+            .map(|l| Row::Link {
+                key: &l.key,
+                revision: l.revision,
+                attributes: l.attributes.as_deref().map(Cow::Borrowed),
+                public: &l.public,
+            });
+        objects.chain(albums).chain(links)
+    }
+}
+
+impl Library {
+    /// Local key prefix scoped to this account, device, library and enrollment.
+    /// Projection stores must not reuse a reader's rows under a different user.
+    pub fn projection_id(&self) -> Result<Hash32, Error> {
+        Ok(Hash32(hash::hash(
+            ctx::REF_RECORD,
+            &[
+                b"projection",
+                &self.local(b's')?,
+                self.scope.enrollment.as_ref(),
+            ],
+        )))
+    }
+
+    /// Verified enrollment, including the owner's signed migration digest.
+    pub fn enrollment(&self) -> Option<&Enrollment> {
+        self.graph.enrollment.as_ref()
+    }
+
+    /// Look up an active declaration after [Self::refresh].
+    pub fn policy(&self, id: RefId) -> Option<&Policy> {
+        self.graph.policies.get(&id).map(|(_, p)| p)
+    }
+
+    /// Latest signed label. Required for rebasing an offline application edit.
+    pub fn collection_revision(&self, c: &Endpoint) -> Result<Hash32, Error> {
+        self.graph.audience(c)?;
+        Ok(self.graph.albums.get(&c.id).ok_or(Error::NotFound)?.0)
+    }
+
+    /// Latest live association, including any current caption update.
+    pub fn link_revision(&self, key: &LinkKey) -> Result<Hash32, Error> {
+        self.graph.audience(&key.collection)?;
+        self.graph.revision(&key.object)?;
+        if self.policy(key.policy).is_none()
+            || self
+                .graph
+                .links
+                .get(&key.id)
+                .is_none_or(|(_, l)| l.key != *key)
+        {
+            return Err(Error::NotFound);
+        }
+        self.graph
+            .attributes
+            .get(&key.id)
+            .copied()
+            .ok_or(Error::NotFound)
+    }
+
+    /// Project the publisher's verified journal, including private objects,
+    /// without reading the reader feed or issuing per-album requests.
+    pub fn rows(
+        &self,
+        policy: RefId,
+    ) -> Result<impl Iterator<Item = Result<Row<'_>, Error>>, Error> {
+        if !self.graph.initialized
+            || self.policy(policy).is_none()
+            || self.inner.ready_identity()?.account_id() != self.scope.owner
+        {
+            return Err(Error::NotFound);
+        }
+        let objects = self.graph.objects.values().map(|s| {
+            let r = s.action.revision().ok_or_else(invalid)?;
+            Ok(Row::Object {
+                object: &r.object,
+                revision: s.digest(),
+                metadata: Some(Cow::Owned(self.owner_object(s)?.metadata)),
+            })
+        });
+        let albums = self.graph.albums.values().map(|(revision, a)| {
+            let data = self.project(
+                &a.audience,
+                &self.album_ad(&a.endpoint, &a.audience),
+                &a.metadata,
+            )?;
+            Ok(Row::Collection {
+                collection: &a.endpoint,
+                audience: a.audience.space,
+                revision: *revision,
+                metadata: data.map(Cow::Owned),
+            })
+        });
+        let links = self
+            .graph
+            .links
+            .values()
+            .filter(move |(_, l)| {
+                l.key.policy == policy
+                    && self.graph.audience(&l.key.collection).is_ok()
+                    && self.graph.revision(&l.key.object).is_ok()
+            })
+            .map(|(_, l)| {
+                let revision = self
+                    .graph
+                    .attributes
+                    .get(&l.key.id)
+                    .copied()
+                    .ok_or_else(invalid)?;
+                let data = self.project(
+                    &l.audience,
+                    &self.attribute_ad(&l.key, &l.audience),
+                    &l.attributes.body,
+                )?;
+                Ok(Row::Link {
+                    key: &l.key,
+                    revision,
+                    attributes: data.map(Cow::Owned),
+                    public: &l.attributes.public,
+                })
+            });
+        Ok(objects.chain(albums).chain(links))
+    }
+}
