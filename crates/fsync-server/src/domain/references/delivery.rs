@@ -7,14 +7,67 @@ use crate::domain::manifests::{ReadChunk, plan_chunks};
 use crate::store::K;
 use fsync_crypto::wrap::{KEM_WRAP_LEN, SYM_WRAP_LEN};
 
-fn opening_key(id: LibraryId, event: u64, path: &Path) -> K {
-    key(DELIVERY, id)
-        .u64(event)
-        .id(&[path.kind as u8])
-        .id(&path.id.0)
+// A generation opening outlives its first descriptor. Single-revision
+// openings expire together on the next edit. Prefixes include the unique
+// journal position so delayed cleanup cannot touch a later incarnation.
+fn opening_key(id: LibraryId, obj: &Object, event: u64, path: &Path) -> K {
+    let prefix = if obj.distributed_by == event {
+        key(GENERATION_DELIVERY, id).u64(event)
+    } else {
+        key(DELIVERY, id).u64(obj.event).u64(event)
+    };
+    prefix.id(&[path.kind as u8]).id(&path.id.0)
 }
 fn wrap_key(id: LibraryId, event: u64) -> K {
     key(WRAP, id).u64(event)
+}
+
+pub(super) fn retire(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    event: u64,
+    old: &Object,
+    keep: u64,
+) -> DbResult<()> {
+    if old.distribution.is_some() {
+        tx.delete(T, wrap_key(id, old.event).as_slice())?;
+        if old.distributed_by != keep {
+            cleanup::schedule(
+                tx,
+                id,
+                event,
+                key(GENERATION_DELIVERY, id).u64(old.distributed_by),
+            )?;
+        }
+    }
+    if old.individual {
+        cleanup::schedule(tx, id, event, key(DELIVERY, id).u64(old.event))?;
+    }
+    Ok(())
+}
+
+pub(super) fn retire_path(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    ep: &Endpoint,
+    path: Path,
+    row: &Association,
+) -> DbResult<()> {
+    let Some(obj) = load::<Object>(tx, alias(OBJECT, id, ep.id))?.filter(|o| o.live(ep)) else {
+        // The lifetime ended. Its entire prefix was already queued.
+        return Ok(());
+    };
+    for event in [
+        Some(row.event),
+        row.refresh,
+        obj.distribution.map(|_| obj.distributed_by),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        tx.delete(T, opening_key(id, &obj, event, &path).as_slice())?;
+    }
+    Ok(())
 }
 
 fn commit_once<V: Encode>(tx: &mut dyn WriteTx, k: K, v: &V) -> ApiResult<bool> {
@@ -87,7 +140,10 @@ pub fn deliver(
         {
             return Err(changed());
         }
-        let current = live_object(tx, id, &object)?;
+        let mut current = live_object(tx, id, &object)?;
+        if row.refresh.is_some_and(|later| later > event) {
+            return Err(changed());
+        }
         let expected = match &s.action {
             Action::Link(l) if row.event == event && l.revision == current.revision => l.delivery,
             Action::Grant(g) if row.event == event && g.revision == current.revision => g.delivery,
@@ -103,7 +159,11 @@ pub fn deliver(
         if !opening.branch.verifies(e.digest(), expected) {
             return Err(conflict());
         }
-        posted |= commit_once(tx, opening_key(id, event, &e.path), opening)?;
+        posted |= commit_once(tx, opening_key(id, &current, event, &e.path), opening)?;
+        if current.distributed_by != event && !current.individual {
+            current.individual = true;
+            put(tx, alias(OBJECT, id, object.id), &current)?;
+        }
     }
     if posted {
         let object = match &s.action {
@@ -139,7 +199,7 @@ impl Request<'_> {
             candidates.push(obj.distributed_by);
         }
         for event in candidates {
-            let Some(opening) = cbor::<Opening>(tx, opening_key(id, event, path))? else {
+            let Some(opening) = cbor::<Opening>(tx, opening_key(id, obj, event, path))? else {
                 continue;
             };
             if opening.envelope.audience != *audience {

@@ -1159,3 +1159,70 @@ fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
             .unwrap();
     });
 }
+
+#[test]
+fn retired_envelopes_do_not_outlive_their_paths_or_generations() {
+    use fsync_server::{
+        AppState,
+        domain::references::cleanup_page,
+        run_read, run_write,
+        store::{Dir, KeyRange, Table},
+    };
+    async fn rows(state: &AppState) -> (usize, usize, usize) {
+        // Drain in tiny batches. Some jobs are empty after a foreground unlink.
+        for _ in 0..16 {
+            let now = state.now_ms();
+            run_write(state.meta.clone(), move |tx| cleanup_page(tx, now, 1))
+                .await
+                .unwrap();
+        }
+        let all = run_read(state.meta.clone(), |tx| {
+            tx.scan(Table::Reference, KeyRange::all(), 1000, Dir::Asc)
+        })
+        .await
+        .unwrap();
+        let count = |tag| all.iter().filter(|(key, _)| key[0] == tag).count();
+        assert_eq!(count(14), 0);
+        (count(20), count(21), count(30))
+    }
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let state = env.server.server().state();
+        let space = owner.sync.space("Family").await.unwrap();
+        let mut lib = create(&owner).await;
+        let rel = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(space.id(), b"Family").await.unwrap();
+        let photo = lib.create(b"First").await.unwrap();
+        let k = lib
+            .link(rel, &album, &photo, b"Portrait", vec![])
+            .await
+            .unwrap();
+        assert_eq!(rows(state).await, (1, 0, 0));
+        lib.update(&photo, b"Second").await.unwrap();
+        lib.update(&photo, b"Third").await.unwrap();
+        assert_eq!(rows(state).await, (0, 1, 1));
+        let path = Path {
+            kind: Recipient::Link,
+            id: k.id,
+        };
+        lib.refresh_access(&path).await.unwrap();
+        lib.refresh_access(&path).await.unwrap();
+        assert_eq!(rows(state).await, (1, 1, 0));
+        lib.update(&photo, b"Fourth").await.unwrap();
+        assert_eq!(rows(state).await, (0, 1, 1));
+        lib.unlink(&k).await.unwrap();
+        assert_eq!(rows(state).await, (0, 1, 0));
+        lib.link(rel, &album, &photo, b"Portrait", vec![])
+            .await
+            .unwrap();
+        lib.update(&photo, b"Fifth").await.unwrap();
+        lib.trash(&photo).await.unwrap();
+        env.advance(Duration::from_secs(86401));
+        lib.purge(&photo).await.unwrap();
+        assert_eq!(rows(state).await, (0, 0, 0));
+    });
+}

@@ -132,6 +132,7 @@ impl Request<'_> {
             distributed_at: 0,
             distributed_by: 0,
             generation_root: None,
+            individual: false,
         };
         if let Some(d) = &rev.distribution {
             if !self.state.cfg.shared_ref_grants {
@@ -175,6 +176,9 @@ impl Request<'_> {
                 ref_manifest(tx, owner, source, manifest)?;
                 put_cbor(tx, k, &m.manifest)?;
             }
+        }
+        if let Some(old) = prior {
+            delivery::retire(tx, self.id, event, old, next.distributed_by)?;
         }
         put(tx, alias(OBJECT, self.id, rev.object.id), &next)?;
         Ok(())
@@ -386,6 +390,7 @@ impl Request<'_> {
             Action::Trash(t) => {
                 let mut obj = live_object(tx, id, &t.object)?;
                 check_version(&obj, t.revision)?;
+                delivery::retire(tx, id, event, &obj, 0)?;
                 obj.trashed = Some((self.now, hash));
                 put(tx, alias(OBJECT, id, t.object.id), &obj)?;
                 cleanup::schedule(tx, id, event, endpoint(BY_OBJECT, id, &t.object))?;
@@ -491,6 +496,7 @@ impl Request<'_> {
                 if ep != r.object || space != r.audience.space {
                     return Err(gone());
                 }
+                delivery::retire_path(tx, id, &ep, r.path.clone(), &row)?;
                 row.refresh = Some(event);
                 put(tx, alias(kind, id, r.path.id), &row)?;
             }

@@ -61,6 +61,8 @@ pub(super) struct Object {
     pub distributed_at: u64,
     pub distributed_by: u64,
     pub generation_root: Option<Hash32>,
+    #[serde(default)]
+    pub individual: bool,
 }
 
 impl Object {
@@ -125,8 +127,9 @@ const DEADLINE: u8 = 26;
 const DEADLINE_BY_SPACE: u8 = 27;
 pub(super) const CLOSED: u8 = 28;
 pub(super) const ARCHIVE: u8 = 29;
+pub(super) const GENERATION_DELIVERY: u8 = 30;
 // Keep the last discriminator in the bounded source purge.
-pub(super) const LAST: u8 = ARCHIVE;
+pub(super) const LAST: u8 = GENERATION_DELIVERY;
 
 pub(super) fn set_deadline(
     tx: &mut (impl WriteTx + ?Sized),

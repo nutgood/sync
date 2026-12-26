@@ -23,6 +23,16 @@ pub(super) fn unlink(
     k: &LinkKey,
     mut row: Association,
 ) -> DbResult<()> {
+    delivery::retire_path(
+        tx,
+        id,
+        &k.object,
+        Path {
+            kind: Recipient::Link,
+            id: k.id,
+        },
+        &row,
+    )?;
     tx.delete(
         T,
         path_key(id, k.object.id, Recipient::Link, k.id).as_slice(),
@@ -40,6 +50,16 @@ pub(super) fn revoke(
     g: &Direct,
     mut row: Association,
 ) -> DbResult<()> {
+    delivery::retire_path(
+        tx,
+        id,
+        &g.object,
+        Path {
+            kind: Recipient::Direct,
+            id: g.id,
+        },
+        &row,
+    )?;
     tx.delete(
         T,
         path_key(id, g.object.id, Recipient::Direct, g.id).as_slice(),
@@ -106,6 +126,12 @@ pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> 
                     return Err(bad());
                 }
                 revoke(tx, id, &g, row)?;
+            }
+            DELIVERY | GENERATION_DELIVERY => {
+                if prefix.len() != 25 {
+                    return Err(bad());
+                }
+                tx.delete(T, k)?;
             }
             MEDIA => {
                 let lib: Library = load(tx, key(LIBRARY, id))?.ok_or_else(bad)?;
