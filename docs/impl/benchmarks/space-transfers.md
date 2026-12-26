@@ -13,6 +13,22 @@ python3 scripts/benchmark-space-storage.py /tmp/drive-smoke
 python3 scripts/benchmark-space-storage.py /tmp/drive-full --full --trials 3
 ```
 
+For an alternating comparison, place the baseline release binaries
+`drive` and `drive-web` and their matching `dist-drive/` assets in a separate
+directory. Run both versions on the same machine under the same load.
+
+```sh
+python3 scripts/benchmark-space-storage.py /tmp/drive-paired --all-sizes \
+  --trials 6 --compare /tmp/baseline
+```
+
+This measures every file size and the batch on the uncapped link. Each
+layout and privacy setting uses both builds back to back. The baseline
+goes first in odd trials and second in even trials. The runner validates
+both series before writing `before.csv` and `transfers.csv`. Compare the
+same trial, network, layout, confidentiality and byte count in both files.
+Use `--full` in place of `--all-sizes` to include the shaped links.
+
 After an interruption, repeat the command with `--resume`, the same builds,
 link profiles and trial count. The runner checks each saved measurement and
 runs only the missing combinations. It rejects incomplete lines, duplicate

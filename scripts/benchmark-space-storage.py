@@ -4,9 +4,12 @@
 Requires Linux, the release drive and drive-web binaries, built web assets,
 and Playwright Chromium. Uses fresh profiles, loopback servers and temporary
 SQLite databases. Defaults to 1 MB plus 24 small files on the local link.
---full adds 10, 100 and 1,000 MB and four shaped links.
+--full adds 10, 100 and 1,000 MB and four shaped links. --all-sizes uses
+the same workloads on loopback. --compare alternates two builds per case
+on identical inputs. Use an even number of trials to balance run order.
 """
 import argparse
+from copy import copy
 import csv
 from collections import defaultdict
 from itertools import product
@@ -122,7 +125,7 @@ def pending(path, mode, layout, trial, links, sizes):
 
 
 def run(args, tmp, mode, layout, trial, links, sizes):
-    path = args.out / f"{mode}-{layout}-{trial}.jsonl"
+    path = args.out / f"{args.prefix}{mode}-{layout}-{trial}.jsonl"
     for workloads, networks in pending(path, mode, layout, trial, links, sizes).items():
         measure(args, tmp, mode, layout, trial, networks, workloads, path)
     return path
@@ -150,10 +153,19 @@ def measure(args, tmp, mode, layout, trial, links, workloads, path):
     )
 
 
+def order(trial, builds):
+    """Keep builds adjacent within each case. Reverse order on even trials."""
+    cases = list(product(LAYOUTS, MODES, builds))
+    return cases if trial % 2 else reversed(cases)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path, help="New directory to create for JSONL and CSV measurements")
     p.add_argument("--full", action="store_true")
+    p.add_argument("--all-sizes", action="store_true")
+    p.add_argument("--compare", type=Path,
+                   help="Baseline build directory containing drive, drive-web and dist-drive/")
     p.add_argument("--resume", action="store_true",
                    help="Continue an interrupted run using the same builds, profiles and --trials")
     p.add_argument("--trials", type=int, default=1)
@@ -165,32 +177,45 @@ def main():
     args.out = args.out.resolve()
     args.web = args.web.resolve(strict=True)
     args.bin_dir = args.bin_dir.resolve(strict=True)
-    for path in (args.bin_dir / "drive", args.bin_dir / "drive-web", args.web / "index.html",
-                 DRIVE / "dist-admin/index.html", DRIVE / "node_modules/.bin/playwright"):
-        if not path.is_file():
-            p.error(f"Build or install {path} first")
+    args.prefix = ""
+    builds = {"transfers": args}
+    if args.compare:
+        baseline = copy(args)
+        baseline.bin_dir = args.compare.resolve(strict=True)
+        baseline.web = baseline.bin_dir / "dist-drive"
+        baseline.prefix = "before-"
+        builds = {"before": baseline, **builds}
+    for build in builds.values():
+        for path in (build.bin_dir / "drive", build.bin_dir / "drive-web", build.web / "index.html",
+                     DRIVE / "dist-admin/index.html", DRIVE / "node_modules/.bin/playwright"):
+            if not path.is_file():
+                p.error(f"Build or install {path} first")
     links = list(LINKS) if args.full else ["local"]
-    sizes = [1, 10, 100, 1000] if args.full else [1]
+    sizes = [1, 10, 100, 1000] if args.full or args.all_sizes else [1]
     if args.resume:
         if not args.out.is_dir() or (args.out / "transfers.csv").exists():
             p.error("Resume requires an unfinished report directory")
-        names = {f"{mode}-{layout}-{trial}.jsonl"
+        names = {f"{build.prefix}{mode}-{layout}-{trial}.jsonl" for build in builds.values()
                  for mode, layout, trial in product(MODES, LAYOUTS, range(1, args.trials + 1))}
         if any(path.name not in names for path in args.out.iterdir()):
             p.error("Unexpected entries in the report directory")
     else:
         args.out.mkdir(parents=True)
-    paths = []
+    paths = defaultdict(list)
     for trial in range(1, args.trials + 1):
-        pairs = list(product(LAYOUTS, MODES))
-        if trial % 2 == 0:
-            pairs.reverse()
         with tempfile.TemporaryDirectory(prefix="drive-measure-") as tmp:
-            for layout, mode in pairs:
-                paths.append(run(args, Path(tmp), mode, layout, trial, links, sizes))
+            for layout, mode, name in order(trial, builds):
+                print(f"Trial {trial}  {layout}  {mode}  {name}", flush=True)
+                paths[name].append(run(builds[name], Path(tmp), mode, layout, trial, links, sizes))
     workloads = [24 * 64_000] + [n * 1_000_000 for n in sizes]
-    export(paths, args.out / "transfers.csv", links, workloads, args.trials)
-    print(args.out / "transfers.csv")
+    # Validate every series before publishing either CSV.
+    with tempfile.TemporaryDirectory(dir=args.out) as results:
+        for name in builds:
+            export(paths[name], Path(results) / f"{name}.csv", links, workloads, args.trials)
+        for name in builds:
+            output = args.out / f"{name}.csv"
+            os.link(Path(results) / output.name, output)
+            print(output)
 
 
 if __name__ == "__main__":

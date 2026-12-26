@@ -42,6 +42,16 @@ class StorageMeasurements(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench["sample"](dict(group, count=23, size=64_000))
 
+    def test_comparison_pairs_and_balances_build_order(self):
+        def order(t):
+            return list(bench["order"](t, ("before", "after")))
+
+        self.assertEqual(len(order(1)), 8)
+        self.assertEqual(order(1), order(2)[::-1])
+        for a, b in zip(order(1)[::2], order(1)[1::2]):
+            self.assertEqual(a[:2], b[:2])
+            self.assertEqual((a[2], b[2]), ("before", "after"))
+
     def test_resume_only_requests_missing_cells(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "rows"
