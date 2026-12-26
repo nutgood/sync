@@ -1,4 +1,5 @@
 //! Run with cargo run --locked -p fsync-e2e --example albums
+//! Append -- --csv views.csv to save the verified projections to a new file.
 //! The server, four accounts, independent local databases and mailbox are disposable.
 
 use fsync_client::{
@@ -11,14 +12,27 @@ use fsync_sqlite::{
     Value,
     references::{Binding, Connection, Operation, Plan, SCHEMA, Tables},
 };
-use std::time::Duration;
+use std::{fs::File, io::Write, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> Result<()> {
-    let mut outcome = Ok(());
-    run_local(async { outcome = demo().await });
-    outcome
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => run().map(drop),
+        [flag, path] if flag == "--csv" => {
+            let csv = run()?;
+            File::create_new(path)?.write_all(csv.as_bytes())?;
+            Ok(())
+        }
+        _ => Err("Usage: albums [--csv <new-file>]".into()),
+    }
+}
+
+fn run() -> Result<String> {
+    let mut outcome = None;
+    run_local(async { outcome = Some(demo().await) });
+    outcome.expect("demo completed")
 }
 
 async fn account(env: &TestEnv, name: &str) -> TestDevice {
@@ -53,6 +67,7 @@ async fn audience(owner: &TestDevice, name: &str, readers: &[&TestDevice]) -> Re
 struct Reader {
     library: Library,
     db: Binding,
+    views: Vec<String>,
 }
 
 impl Reader {
@@ -66,7 +81,11 @@ impl Reader {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         let db = Binding::reader(conn, &library, policy, Tables::default(), albums)?;
-        Ok(Self { library, db })
+        Ok(Self {
+            library,
+            db,
+            views: Vec::new(),
+        })
     }
 
     async fn check(&mut self, name: &str, title: &str, captions: &[&str]) -> Result<()> {
@@ -80,6 +99,9 @@ impl Reader {
                     "a local removal must never be sent to the owner"
                 );
                 let rows = self.db.query("SELECT title FROM assets", [])?.rows;
+                // The private column stays outside every reader's schema,
+                // including after a checkpoint and replacement of the view.
+                assert!(self.db.query("SELECT note FROM assets", []).is_err());
                 let labels = self
                     .db
                     .query("SELECT caption FROM album_assets ORDER BY caption", [])?
@@ -96,11 +118,40 @@ impl Reader {
                     assert_eq!(labels, expected);
                     println!("  {name:<7} {title:<15} {}", captions.join("  /  "));
                 }
+                self.views.push(visible_row(&self.db, name)?);
                 return Ok(());
             }
         }
         Err("The album view did not converge".into())
     }
+}
+
+// Capture the actual projection. A reader can still see an album after
+// the owner removes its last photo. These fixture strings have no CSV
+// delimiters. Reject any unexpected value before writing the report.
+fn visible_row(db: &Binding, reader: &str) -> Result<String> {
+    let result = db.query(
+        "SELECT (SELECT title FROM assets),
+                EXISTS(SELECT 1 FROM albums WHERE name='Family'),
+                (SELECT caption FROM albums a JOIN album_assets l
+                   ON a.id=l.album_id WHERE name='Family'),
+                EXISTS(SELECT 1 FROM albums WHERE name='Vacation'),
+                (SELECT caption FROM albums a JOIN album_assets l
+                   ON a.id=l.album_id WHERE name='Vacation')",
+        [],
+    )?;
+    let mut row = reader.to_owned();
+    for field in &result.rows[0] {
+        row.push(',');
+        match field {
+            Value::Text(s) if !s.contains([',', '"', '\r', '\n']) => row.push_str(s),
+            Value::Integer(0) => row.push('0'),
+            Value::Integer(1) => row.push('1'),
+            Value::Null => (),
+            _ => return Err("Unexpected value in the album fixture".into()),
+        }
+    }
+    Ok(row)
 }
 
 async fn publish(db: &mut Binding, library: &mut Library, operations: usize) -> Result<()> {
@@ -122,7 +173,7 @@ async fn owner_copy(library: &Library, object: &Endpoint) -> Result<Vec<u8>> {
     }
 }
 
-async fn demo() -> Result<()> {
+async fn demo() -> Result<String> {
     let env = TestEnv::start(TestOptions {
         config: Some(Config {
             shared_refs: true,
@@ -196,7 +247,6 @@ async fn demo() -> Result<()> {
     a.check("Alice", "Snow", &["At home", "Ski trip"]).await?;
     b.check("Bob", "Snow", &["At home"]).await?;
     c.check("Charlie", "Snow", &["Ski trip"]).await?;
-    assert!(a.db.query("SELECT note FROM assets", []).is_err());
 
     println!("\n2  A single offline edit survives a database restart");
     owner.net.set_offline(true);
@@ -236,6 +286,7 @@ async fn demo() -> Result<()> {
     publish(&mut db, &mut library, 1).await?;
     a.check("Alice", "First snow", &["Ski trip"]).await?;
     b.check("Bob", "", &[]).await?;
+    c.check("Charlie", "First snow", &["Ski trip"]).await?;
     assert_eq!(b.db.query("SELECT name FROM albums", [])?.rows.len(), 1);
     assert_eq!(db.links_in(&library, &[1])?.count().await?, 0);
     assert_eq!(db.links_in(&library, &[2])?.count().await?, 1);
@@ -256,6 +307,7 @@ async fn demo() -> Result<()> {
         .await?;
     owner.flush().await;
     a.check("Alice", "", &[]).await?;
+    b.check("Bob", "", &[]).await?;
     while library.provision(vacation, 32).await?.more {}
     library.checkpoint().await?;
     c.check("Charlie", "Thaw", &["Ski trip"]).await?;
@@ -273,6 +325,8 @@ async fn demo() -> Result<()> {
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0].kind, Operation::Trash);
     publish(&mut db, &mut library, 1).await?;
+    a.check("Alice", "", &[]).await?;
+    b.check("Bob", "", &[]).await?;
     charlie.net.set_offline(false);
     c.check("Charlie", "", &[]).await?;
 
@@ -299,10 +353,22 @@ async fn demo() -> Result<()> {
     b.check("Bob", "", &[]).await?;
     c.check("Charlie", "", &[]).await?;
     println!("  The earlier grant was rejected. No old links returned.");
-    Ok(())
+    let mut csv = String::from("step,reader,title,family,familyCaption,vacation,vacationCaption\n");
+    assert_eq!([a.views.len(), b.views.len(), c.views.len()], [8; 3]);
+    for step in 0..8 {
+        for reader in [&a, &b, &c] {
+            csv.push_str(&format!("{},{}\n", step + 1, reader.views[step]));
+        }
+    }
+    Ok(csv)
 }
 
 #[test]
 fn two_albums_three_readers() {
-    main().unwrap();
+    let saved = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/impl/benchmarks/reference-example.csv"
+    ))
+    .unwrap();
+    assert_eq!(run().unwrap(), saved.replace("\r\n", "\n"));
 }

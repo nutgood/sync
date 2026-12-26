@@ -1,0 +1,25 @@
+step,reader,title,family,familyCaption,vacation,vacationCaption
+1,Alice,Snow,1,At home,1,Ski trip
+1,Bob,Snow,1,At home,0,
+1,Charlie,Snow,0,,1,Ski trip
+2,Alice,First snow,1,At home,1,Ski trip
+2,Bob,First snow,1,At home,0,
+2,Charlie,First snow,0,,1,Ski trip
+3,Alice,First snow,1,Family dinner,1,Ski trip
+3,Bob,First snow,1,Family dinner,0,
+3,Charlie,First snow,0,,1,Ski trip
+4,Alice,First snow,1,,1,Ski trip
+4,Bob,,1,,0,
+4,Charlie,First snow,0,,1,Ski trip
+5,Alice,Thaw,1,,1,Ski trip
+5,Bob,,1,,0,
+5,Charlie,Thaw,0,,1,Ski trip
+6,Alice,,1,,0,
+6,Bob,,1,,0,
+6,Charlie,Thaw,0,,1,Ski trip
+7,Alice,,1,,0,
+7,Bob,,1,,0,
+7,Charlie,,0,,1,
+8,Alice,,1,,0,
+8,Bob,,1,,0,
+8,Charlie,,0,,1,
