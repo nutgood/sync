@@ -159,6 +159,7 @@ async fn build_indexes(db: &std::sync::Arc<dyn crate::MetaStore>) -> Result<(), 
 /// A restart repeats the empty prefix scans and resumes from remaining rows.
 #[derive(Clone, Copy)]
 enum Phase {
+    References(u8),
     Manifests,
     Versions,
     History,
@@ -189,6 +190,10 @@ fn purge_step(
     // token, account, invitation and chunk has a different prefix.
     const GROUP: usize = 24;
     let (n, limit, next) = match phase {
+        Phase::References(stage) => {
+            let (n, more) = crate::domain::references::purge_source(tx, *s, stage)?;
+            return Ok((n, Some(more.map_or(Phase::Manifests, Phase::References))));
+        }
         Phase::Manifests => {
             let rows = scan_counter_prefix(tx, Table::SpaceManifest, &p, BATCH)?;
             let manifests = rows
@@ -416,7 +421,7 @@ pub async fn purge_space(state: &AppState, s: [u8; 16]) -> Result<u64, ApiError>
 
 async fn purge_matching(state: &AppState, s: [u8; 16], due: Option<Ms>) -> Result<u64, ApiError> {
     let mut total = 0u64;
-    let mut phase = Phase::Manifests;
+    let mut phase = Phase::References(0);
     loop {
         let now = state.now_ms();
         let (n, next) = run_write(state.meta.clone(), move |tx| {
@@ -525,7 +530,7 @@ mod tests {
         .unwrap();
         build_indexes(&store).await.unwrap();
         build_indexes(&store).await.unwrap();
-        let mut phase = Phase::Manifests;
+        let mut phase = Phase::References(0);
         let mut restarted = false;
         let mut steps = 0;
         loop {
@@ -540,7 +545,7 @@ mod tests {
             };
             if !restarted && matches!(phase, Phase::Reservations) {
                 restarted = true;
-                phase = Phase::Manifests;
+                phase = Phase::References(0);
             } else {
                 phase = next;
             }

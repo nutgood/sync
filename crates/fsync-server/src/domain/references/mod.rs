@@ -9,6 +9,7 @@ mod mutate;
 pub use archive::archive;
 pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
+pub(crate) use cleanup::purge_source;
 pub use delivery::{current, deliver, fetch};
 pub use feed::{acknowledge, attest, expire_cursors, follow};
 
@@ -49,6 +50,15 @@ pub(crate) fn keyring_changed(
         return Ok(());
     };
     let mut lib: Library = load(tx, key(LIBRARY, id))?.ok_or_else(bad)?;
+    // Active audience spaces can outlive a deleted source. Never append
+    // keyring history into a library being reclaimed by the purge worker.
+    if lib.source != space
+        && !tables::space::T
+            .get(tx, &tables::space::key(&lib.source.0))?
+            .is_some_and(|s| s.status == "active")
+    {
+        return Ok(());
+    }
     set_deadline(
         tx,
         id,

@@ -124,3 +124,70 @@ pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> 
     }
     Ok(rows.len())
 }
+
+/// Advance the reference portion of a source space purge. The enclosing
+/// worker releases every manifest in the source, including those retained
+/// for trash recovery. Never unref the same manifest a second time here.
+pub(crate) fn purge_source(
+    tx: &mut (impl WriteTx + ?Sized),
+    space: [u8; 16],
+    mut stage: u8,
+) -> DbResult<(u64, Option<u8>)> {
+    let space = SpaceId(space);
+    let Some(id) = cbor::<LibraryId>(tx, origin(space))? else {
+        return Ok((0, None));
+    };
+    let lib = load::<Library>(tx, key(LIBRARY, id))?.ok_or_else(bad)?;
+    if lib.source != space {
+        return Ok((0, None));
+    }
+    // Drain outstanding jobs first so the regular worker never sees a
+    // partially removed library. A restart repeats the empty prefix scans.
+    let limit = tx.maintenance_page(128).clamp(1, 128);
+    while stage <= LAST {
+        let kind = match stage {
+            0 => CLEANUP,
+            LIBRARY | ORIGIN | CLEANUP => {
+                stage += 1;
+                continue;
+            }
+            n => n,
+        };
+        let prefix = key(kind, id);
+        let mut buf = Vec::new();
+        let page = tx.scan_capped(
+            T,
+            KeyRange::prefix(prefix.as_slice(), &mut buf),
+            limit,
+            Dir::Asc,
+            2 << 20,
+        )?;
+        if page.is_empty() {
+            stage += 1;
+            continue;
+        }
+        let mut charged = 0;
+        let n = page.len() as u64;
+        for (k, v) in page {
+            if kind == AUDIENCES {
+                let audience = decode::<Epoch>(&v)?.space;
+                if audience != space && cbor::<LibraryId>(tx, origin(audience))? == Some(id) {
+                    tx.delete(T, origin(audience).as_slice())?;
+                }
+            } else if kind == ARCHIVE {
+                charged += v.len() as u64;
+            }
+            tx.delete(T, &k)?;
+        }
+        crate::domain::manifests::sub_clamped(
+            tx,
+            tables::ns_used::T,
+            &tables::ns_used::key(&lib.owner.0, &lib.namespace),
+            charged,
+        )?;
+        return Ok((n, Some(stage)));
+    }
+    tx.delete(T, origin(space).as_slice())?;
+    tx.delete(T, key(LIBRARY, id).as_slice())?;
+    Ok((2, None))
+}

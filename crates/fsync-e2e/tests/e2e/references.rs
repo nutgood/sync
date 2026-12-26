@@ -1124,5 +1124,38 @@ fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
         replay.checkpoint().await.unwrap();
         follow(&reader, &mut remaining, 65536).await;
         assert!(remaining.catalog().unwrap().objects.is_empty());
+        let source = lib.enrollment().unwrap().source.space;
+        owner
+            .sync
+            .space_by_id(source)
+            .await
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        assert!(purge_space(state, source.0).await.unwrap() > 0);
+        let remaining = fsync_server::run_read(state.meta.clone(), |tx| {
+            use fsync_server::store::{Dir, KeyRange, Table};
+            tx.scan(Table::Reference, KeyRange::all(), 1, Dir::Asc)
+        })
+        .await
+        .unwrap();
+        assert!(
+            remaining.is_empty(),
+            "library and retained audience evidence must be gone"
+        );
+        // The independent audience survives and may start another library.
+        owner
+            .sync
+            .create_reference_library(
+                &b,
+                Approval {
+                    migration: Hash32([33; 32]),
+                    confidentiality: b.confidentiality().unwrap(),
+                    retention_ms: 86_400_000,
+                },
+            )
+            .await
+            .unwrap();
     });
 }
