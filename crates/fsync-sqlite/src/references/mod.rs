@@ -56,7 +56,8 @@ use crate::{Error, Query, Result, Transaction, sql::Engine};
 use fsync_client::{
     SpaceId,
     references::{
-        Access, Endpoint, Library, LinkKey, Pending, Progress, RefId, Row, Subscription, random_id,
+        Access, Endpoint, Library, LinkKey, LinkQuery, Pending, Progress, RefId, Row, Subscription,
+        random_id,
     },
 };
 use fsync_proto::{ids::Hash32, references::Action};
@@ -376,6 +377,23 @@ impl Binding {
     pub fn object(&self, asset: &[u8]) -> Result<Endpoint> {
         self.ready()?;
         Ok(projection::endpoint(&self.engine.conn, 1, asset)?.0)
+    }
+
+    /// Select committed links for a local album ID and the bound declaration.
+    /// Readers need a complete, verified view. This checks the server index
+    /// against the library journal or reader checkpoint. For pending drafts
+    /// and immediate offline results, use local SQL instead.
+    pub fn links_in<'a>(&'a self, lib: &'a Library, album: &[u8]) -> Result<LinkQuery<'a>> {
+        self.check(lib)?;
+        let collection = self.collection(album)?;
+        Ok(if self.publisher {
+            lib.links_in(&collection, self.policy)
+        } else {
+            self.subscription
+                .as_ref()
+                .ok_or(Error::Stale)?
+                .links_in(lib, &collection, self.policy)
+        })
     }
 
     /// Resolve an authorized collection's alias and incarnation.

@@ -178,6 +178,17 @@ fn one_photo_two_albums_durable_drafts_and_implicit_cascades() {
         consume(&mut bb, &b).await;
         consume(&mut cc, &c).await;
         assert!(aa.status().unwrap().verified);
+        let V::Blob(album) = scalar(&aa, "SELECT id FROM albums WHERE name='Family'") else {
+            panic!("missing projected album")
+        };
+        assert_ne!(album, vec![1]);
+        assert!(aa.links_in(&b, &album).is_err());
+        let remote = aa.links_in(&a, &album).unwrap();
+        assert_eq!(remote.count().await.unwrap(), 1);
+        assert_eq!(
+            remote.list().await.unwrap(),
+            db.links_in(&lib, &[1]).unwrap().list().await.unwrap()
+        );
         assert_eq!(scalar(&aa, "SELECT count(*) FROM assets"), V::Integer(1));
         assert_eq!(
             scalar(&aa, "SELECT count(*) FROM album_assets"),
