@@ -189,6 +189,14 @@ docker compose -f compose.yaml -f deploy/compose/split.yaml \
 and [back up all storage together](../../docs/space-storage.md#backing-up-and-restoring-named-pools).
 The single-volume backup helper refuses these extra stores.
 
+### Offer shared object references
+
+Both switches default to false. Set `FSYNC_SHARED_REFS=true` on the API for
+owner-approved indexing. To also support current-revision read grants,
+set `FSYNC_SHARED_REF_GRANTS=true` alongside it. Restart all API replicas
+with matching settings. Existing spaces keep their current behavior.
+See [what the operator can learn and how to enroll a library](../../docs/impl/references.md).
+
 ### Attach an existing directory
 
 To let other applications read and write ordinary files on the same server, [configure a filesystem library](../../docs/filesystem.md#docker-compose) and add `-f deploy/compose/filesystem.yaml` to the existing Compose command. The API needs one writer, a dedicated directory for the export and its private sibling, and persistent local storage for the index. These files and retained versions are unencrypted. Include all three directories in the backup.

@@ -28,6 +28,14 @@
 {{- end -}}
 
 {{- define "sync.spacesEnv" -}}
+{{- if has .sharedReferences (list "index" "grants") }}
+- name: FSYNC_SHARED_REFS
+  value: "true"
+{{- if eq .sharedReferences "grants" }}
+- name: FSYNC_SHARED_REF_GRANTS
+  value: "true"
+{{- end }}
+{{- end }}
 {{- if .allowPlaintext }}
 - name: FSYNC_ALLOW_E2EE
   value: {{ .allowE2ee | quote }}

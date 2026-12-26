@@ -210,6 +210,12 @@ enabled, `spaces.plaintextLogin` lets a new device access a readable home
 without access to encrypted spaces. Review the [disclosure and enrollment
 rules](../../docs/space-storage.md#operator-defaults) before changing these values.
 
+Set `spaces.sharedReferences` to `index` to offer owner-approved relation
+indexing or `grants` to also offer current-revision read access. The default
+is `disabled`. This is independent of space confidentiality. Review the
+[disclosure and rollout guide](../../docs/impl/references.md) before enrolling
+a library. Use the same setting on every API replica.
+
 Use the [pool example](../../deploy/helm/spaces.yaml) as an additional values
 file. Create a dedicated Secret in the release namespace with `pools.toml`
 and **only** the credential files that it references. The API mounts these

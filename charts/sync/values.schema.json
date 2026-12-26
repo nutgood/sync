@@ -342,6 +342,7 @@
         "allowPlaintext": { "type": "boolean" },
         "home": { "type": "string", "enum": ["e2ee", "plaintext"] },
         "plaintextLogin": { "type": "boolean" },
+        "sharedReferences": { "type": "string", "enum": ["disabled", "index", "grants"] },
         "existingSecret": { "$ref": "#/definitions/name" },
         "credentialKeys": {
           "type": "array", "uniqueItems": true, "maxItems": 256,

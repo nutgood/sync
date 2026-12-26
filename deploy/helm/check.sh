@@ -189,7 +189,17 @@ invalid -f "$libraries" --set filesystem.indexClaim=team-sync-data
 invalid -f "$libraries" --set filesystem.existingSecret=
 invalid -f "$libraries" -f deploy/helm/cluster.yaml
 spaces=deploy/helm/spaces.yaml
-render -f "$spaces" --set web.enabled=true --set image.repository=sync-api
+render
+reject 'name: FSYNC_SHARED_REFS'
+reject 'name: FSYNC_SHARED_REF_GRANTS'
+render --set spaces.sharedReferences=index
+accept 'name: FSYNC_SHARED_REFS'
+reject 'name: FSYNC_SHARED_REF_GRANTS'
+reject 'name: FSYNC_ALLOW_PLAINTEXT'
+invalid --set spaces.sharedReferences=unknown
+render -f "$spaces" --set web.enabled=true --set image.repository=sync-api --set spaces.sharedReferences=grants
+accept 'name: FSYNC_SHARED_REFS'
+accept 'name: FSYNC_SHARED_REF_GRANTS'
 accept 'sync-named-pools: "true"'
 accept 'name: FSYNC_ALLOW_PLAINTEXT'
 accept 'name: FSYNC_ALLOW_E2EE'
@@ -202,7 +212,7 @@ accept 'key: "pool-key-secret"'
 accept 'claimName: "sync-archive"'
 accept 'mountPath: /pools/archive'
 if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" |
-    grep -Eq 'FSYNC_(STORAGE|ALLOW|HOME_CONFIDENTIALITY|PLAINTEXT_LOGIN)|pool-settings|pool-data|pools.toml'; then
+    grep -Eq 'FSYNC_(STORAGE|ALLOW|HOME_CONFIDENTIALITY|PLAINTEXT_LOGIN|SHARED_REF)|pool-settings|pool-data|pools.toml'; then
     echo "Unexpected access to pools from the web application" >&2
     exit 1
 fi

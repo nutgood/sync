@@ -195,6 +195,10 @@ spaces:
   allowPlaintext: false
   home: e2ee
   plaintextLogin: false
+  # Optional shared-refs/1 extension. "index" permits an explicitly
+  # disclosed graph. "grants" also permits current-revision read grants.
+  # Owners must still approve each library. See docs/impl/references.md.
+  sharedReferences: disabled
   # Optional, dedicated Secret with pools.toml and the keys listed below.
   existingSecret: ""
   credentialKeys: []

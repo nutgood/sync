@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Ignore the checkout's .env and any existing project or origin settings.
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_URL \
+    FSYNC_SHARED_REFS FSYNC_SHARED_REF_GRANTS \
     FSYNC_ALLOW_E2EE FSYNC_ALLOW_PLAINTEXT FSYNC_HOME_CONFIDENTIALITY FSYNC_PLAINTEXT_LOGIN \
     SYNC_POOL_CONFIG_DIR SYNC_POOL_ROOT FSYNC_FDB_PREFIX SYNC_LIBRARY_CONFIG SYNC_LIBRARY_INDEX SYNC_LIBRARY_ROOT \
     SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
@@ -54,13 +55,23 @@ check '.drive.environment.FSYNC_REQUIRE_NFS == "true" and
     any(.drive.volumes[]; .source == "objects" and .volume.nocopy) and
     (.["drive-web"].volumes | not)'
 check '(.drive.environment.FSYNC_FILESYSTEM_SPACES_FILE | not)'
+check '.drive.environment.FSYNC_SHARED_REFS == "false" and
+    .drive.environment.FSYNC_SHARED_REF_GRANTS == "false"'
 check '.drive.environment.FSYNC_ALLOW_E2EE == "true" and
     .drive.environment.FSYNC_ALLOW_PLAINTEXT == "false" and
     .drive.environment.FSYNC_HOME_CONFIDENTIALITY == "e2ee" and
     .drive.environment.FSYNC_PLAINTEXT_LOGIN == "false" and
     (.drive.environment.FSYNC_STORAGE_FILE | not)'
-FSYNC_ALLOW_PLAINTEXT=true FSYNC_HOME_CONFIDENTIALITY=plaintext FSYNC_PLAINTEXT_LOGIN=true \
+FSYNC_SHARED_REFS=true render -f deploy/compose/split.yaml
+check '.drive.environment.FSYNC_SHARED_REFS == "true" and
+    .drive.environment.FSYNC_SHARED_REF_GRANTS == "false"'
+FSYNC_SHARED_REFS=true FSYNC_SHARED_REF_GRANTS=true \
+    FSYNC_ALLOW_PLAINTEXT=true FSYNC_HOME_CONFIDENTIALITY=plaintext FSYNC_PLAINTEXT_LOGIN=true \
     render -f deploy/compose/split.yaml -f deploy/compose/pools.yaml -f deploy/compose/pool-files.yaml
+check '.drive.environment.FSYNC_SHARED_REFS == "true" and
+    .drive.environment.FSYNC_SHARED_REF_GRANTS == "true" and
+    (.["drive-web"].environment.FSYNC_SHARED_REFS | not) and
+    (.["drive-web"].environment.FSYNC_SHARED_REF_GRANTS | not)'
 check '.drive.environment.FSYNC_STORAGE_FILE == "/run/credentials/pools/pools.toml" and
     .drive.labels["org.nutgood.sync.named-pools"] == "true" and
     .drive.environment.FSYNC_ALLOW_PLAINTEXT == "true" and
