@@ -241,25 +241,33 @@ impl Binding {
                     if !self.publisher
                         && let Some(prior) = previous
                     {
-                        // Compare with the committed image, not the user's
-                        // tentative values. Never jump over an intermediate
-                        // revision, replace an ambiguous dispatch or move
-                        // an edit onto a newly approved link.
-                        renewed += db.prepare_cached(
-                            "UPDATE __fsync_ref_queue SET renewed=?1
-                             WHERE target=?2 AND coalesce(renewed,expected)=?3 AND kind=3 AND action=2
-                             AND conflict IN (0,3)
-                             AND EXISTS (SELECT 1 FROM __fsync_ref_links
-                                WHERE token=?2 AND head=?3
-                                AND position IS ?4 AND caption IS ?5)",
-                        )?
-                        .execute(params![
-                            revision.as_ref(),
-                            key.id.as_ref(),
-                            prior.as_ref(),
-                            position,
-                            caption
-                        ])?;
+                        // Match an adjacent renewal against the committed
+                        // image or the exact signed predecessor sent by us.
+                        // In the latter case only *later unsent* edits can
+                        // move. The dispatch itself still needs a receipt.
+                        // A different association never inherits this proof.
+                        renewed += db
+                            .prepare_cached(
+                                "UPDATE __fsync_ref_queue AS draft SET renewed=?1
+                             WHERE target=?2 AND kind=3 AND action=2 AND conflict IN (0,3)
+                             AND ((coalesce(renewed,expected)=?3 AND EXISTS
+                                 (SELECT 1 FROM __fsync_ref_links WHERE token=?2 AND head=?3
+                                  AND position IS ?4 AND caption IS ?5))
+                                OR (sent=0 AND EXISTS
+                                 (SELECT 1 FROM __fsync_ref_queue sent_draft
+                                  WHERE sent_draft.target=?2 AND sent_draft.sent=1
+                                    AND sent_draft.kind=3 AND sent_draft.action=2
+                                    AND sent_draft.record=?3 AND sent_draft.seq<draft.seq
+                                    AND sent_draft.expected=draft.expected
+                                    AND sent_draft.position IS ?4 AND sent_draft.caption IS ?5)))",
+                            )?
+                            .execute(params![
+                                revision.as_ref(),
+                                key.id.as_ref(),
+                                prior.as_ref(),
+                                position,
+                                caption
+                            ])?;
                     }
                     // A new association between the same two endpoints is
                     // a new lifetime, including its device-only columns.

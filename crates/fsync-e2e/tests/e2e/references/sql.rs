@@ -2424,7 +2424,7 @@ fn a_partial_feed_cannot_certify_a_caption_ahead_of_its_checkpoint() {
     });
 }
 
-async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
+async fn contributor_renewal_with_interruption(uncertain_dispatch: bool, concurrent_edit: bool) {
     let env = TestEnv::start(options()).await;
     let owner = device(&env, "owner").await;
     let guest = device(&env, "contributor").await;
@@ -2461,6 +2461,15 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
     view = Binding::resume(conn, &reader).unwrap();
     view.replay(&reader).await.unwrap();
     assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
+    if concurrent_edit {
+        // The owner edits the same caption before the audience changes.
+        // The contributor has only seen the much earlier base.
+        change(
+            &mut db,
+            "UPDATE album_assets SET caption='From owner' WHERE album_id=x'01' AND asset_id=x'10'",
+        );
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+    }
     let family = owner.sync.space("Family").await.unwrap();
     invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
     guest.flush().await;
@@ -2493,6 +2502,28 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
     }
     lib.provision(family.id(), 32).await.unwrap();
     consume(&mut view, &reader).await;
+    if concurrent_edit {
+        let status = view.flush(&mut reader, 2).await.unwrap();
+        assert_eq!(
+            (status.accepted, status.pending, status.conflicts),
+            (0, 1, 1)
+        );
+        let held = view.drafts(0, 1).unwrap().pop().unwrap();
+        assert_eq!(
+            held.conflict,
+            Some(fsync_sqlite::references::Conflict::Changed)
+        );
+        assert_eq!(held.caption.as_deref(), Some("Keep this"));
+        db.refresh(&mut lib).await.unwrap();
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT caption FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'"
+            ),
+            V::Text("From owner".into())
+        );
+        return;
+    }
     if uncertain_dispatch {
         // A lost response is not proof of rejection. Editing the position
         // must carry the tentative caption forward to the next draft.
@@ -2539,12 +2570,22 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool) {
 
 #[test]
 fn a_withheld_link_preserves_the_base_for_contributor_renewal() {
-    run_local(contributor_renewal_with_interruption(false))
+    run_local(contributor_renewal_with_interruption(false, false))
+}
+
+#[test]
+fn a_withheld_link_still_conflicts_on_a_genuine_edit() {
+    run_local(contributor_renewal_with_interruption(false, true))
+}
+
+#[test]
+fn a_dispatched_caption_still_conflicts_on_a_genuine_edit() {
+    run_local(contributor_renewal_with_interruption(true, true))
 }
 
 #[test]
 fn a_rejected_dispatch_uses_the_renewal_only_after_a_definite_answer() {
-    run_local(contributor_renewal_with_interruption(true))
+    run_local(contributor_renewal_with_interruption(true, false))
 }
 
 #[test]
@@ -2599,5 +2640,116 @@ fn hidden_control_changes_cannot_keep_a_revoked_journal_alive() {
         guest.net.set_offline(true);
         let reopened = reader.subscribe(None, []).await.unwrap();
         assert_eq!(reopened.catalog().unwrap().objects.len(), 1);
+    });
+}
+
+#[test]
+fn acknowledged_by_renewal_keeps_the_next_local_caption_edit() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Writer; 2]).await;
+        change(
+            &mut view,
+            &format!("UPDATE album_assets SET caption='First' WHERE {FAMILY} AND {MORNING}"),
+        );
+        let lost = guest
+            .net
+            .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
+        assert!(view.flush(&mut reader, 1).await.is_err());
+        guest.net.remove(lost);
+        let sent = view.drafts(0, 1).unwrap().pop().unwrap();
+        assert!(sent.operation.is_some());
+        change(
+            &mut view,
+            &format!("UPDATE album_assets SET caption='Second' WHERE {FAMILY} AND {MORNING}"),
+        );
+        db.refresh(&mut lib).await.unwrap();
+        let remote = "SELECT caption FROM album_assets WHERE album_id=x'01' AND asset_id=x'10'";
+        assert_eq!(scalar(&db, remote), V::Text("First".into()));
+        let family = owner.sync.space("Family").await.unwrap();
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        lib.provision(family.id(), 32).await.unwrap();
+        guest.flush().await;
+        consume(&mut view, &reader).await;
+        assert!(view.drafts(0, 1).unwrap().first() == Some(&sent));
+        assert_eq!(
+            scalar(
+                &view,
+                &format!("SELECT caption FROM album_assets WHERE {FAMILY} AND {MORNING}")
+            ),
+            V::Text("Second".into())
+        );
+        let result = view.flush(&mut reader, 2).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.conflicts),
+            (2, 0, 0)
+        );
+        db.refresh(&mut lib).await.unwrap();
+        assert_eq!(scalar(&db, remote), V::Text("Second".into()));
+    });
+}
+
+#[test]
+fn an_explicit_owner_retry_recovers_after_two_racing_key_renewals() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        let cousin = device(&env, "cousin").await;
+        let sibling = device(&env, "sibling").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        let family = owner.sync.space("Family").await.unwrap();
+        let mut other = owner.sync.reference_library(lib.scope()).unwrap();
+        change(
+            &mut db,
+            "UPDATE album_assets SET caption='Saved after retry' WHERE album_id=x'01' AND asset_id=x'10'",
+        );
+        let route = Matcher::any("/v1/references/commit");
+        let mut gate = owner.net.hold(route.clone());
+        let (attempt, ()) = tokio::join!(db.flush(&mut lib, 1), async {
+            for (i, member) in [&cousin, &sibling].into_iter().enumerate() {
+                gate.arrived().await;
+                invite_and_join(&owner, &family, "/", member, Role::Reader, "/probe").await;
+                other.refresh().await.unwrap();
+                other.provision(family.id(), 32).await.unwrap();
+                if i == 0 {
+                    let next = owner.net.hold(route.clone());
+                    gate.release();
+                    gate = next;
+                } else {
+                    gate.release();
+                }
+            }
+        });
+        let failed = attempt.unwrap();
+        assert_eq!(
+            (failed.accepted, failed.pending, failed.conflicts),
+            (0, 1, 1)
+        );
+        let blocked = db.drafts(0, 1).unwrap().pop().unwrap();
+        assert!(matches!(
+            blocked.conflict,
+            Some(
+                fsync_sqlite::references::Conflict::Policy
+                    | fsync_sqlite::references::Conflict::Changed
+            )
+        ));
+        db.retry(&blocked).unwrap();
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        guest.flush().await;
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(
+                &view,
+                &format!("SELECT caption FROM album_assets WHERE {FAMILY} AND {MORNING}")
+            ),
+            V::Text("Saved after retry".into())
+        );
     });
 }
