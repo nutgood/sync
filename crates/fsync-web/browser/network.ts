@@ -1,4 +1,4 @@
-import { transferTime, type TransferMeter } from "./meter";
+import { isChunkRead, transferTime, type TransferMeter } from "./meter";
 import { apiOrigin, requestOptions } from "./origin";
 
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -72,7 +72,7 @@ export function network(configured: string, meter: TransferMeter,
         method, headers, body: body.length ? payload : undefined,
         ...directRequest, signal: controller.signal, cache: "no-store",
       });
-      const reading = method === "POST" && target.pathname.endsWith("/chunks/read");
+      const reading = isChunkRead(target, method);
       for (let attempt = 0; ; attempt++) {
         let res: Response | undefined;
         try {

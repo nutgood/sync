@@ -276,7 +276,7 @@ test("small siblings share a pending upload with separate exports, and naming er
   }
 });
 
-for (const support of ["enabled","legacy","withdrawn"]) {
+for (const support of ["enabled","legacy","withdrawn","interrupted"]) {
   test("ZIP download with grouped reads "+support,async({page,browser,browserName,drive})=>{
     test.skip(browserName!=="chromium","This test intercepts the dedicated worker’s HTTP requests.");
     await register(page,drive.setup,"grove");
@@ -299,6 +299,29 @@ for (const support of ["enabled","legacy","withdrawn"]) {
       await field(page,"Select files to upload").setInputFiles(files);
       await expect(open(peer,files.at(-1)!.name)).toBeVisible();
       await peer.keyboard.press("Control+a");
+      const interruption = support==="interrupted" ? await peer.workers()[0].evaluateHandle(()=>{
+        const fetch=globalThis.fetch.bind(globalThis);
+        const probe={cut:false, retried:0};
+        let broken:BodyInit|null|undefined;
+        globalThis.fetch=async(input,init)=>{
+          if (!String(input).endsWith("/chunks/read-batch")) return fetch(input,init);
+          if (broken) {
+            if (init?.body===broken) probe.retried++;
+            return fetch(input,init);
+          }
+          broken=init?.body;
+          const response=await fetch(input,init);
+          const first=new Uint8Array(await response.arrayBuffer()).slice(0,64);
+          return new Response(new ReadableStream({
+            start(controller){controller.enqueue(first);},
+            pull(controller){
+              probe.cut=true;
+              controller.error(new TypeError("Grouped response interrupted"));
+            },
+          }),{status:response.status,headers:response.headers});
+        };
+        return probe;
+      }) : undefined;
       let singles=0, grouped=0, members=0;
       await peer.context().route("**/chunks/read",async route=>{
         // Keep the first request open while its neighbours finish local probes.
@@ -317,7 +340,10 @@ for (const support of ["enabled","legacy","withdrawn"]) {
       for (const file of files) expect(file.buffer.equals(archive[file.name])).toBe(true);
       if (support==="legacy") expect(grouped).toBe(0);
       else expect(grouped).toBeGreaterThan(0);
-      if (support==="enabled") {
+      if (interruption) {
+        expect(await interruption.jsonValue()).toEqual({cut:true,retried:1});
+        expect(singles).toBeLessThan(files.length*2);
+      } else if (support==="enabled") {
         expect(singles+members).toBe(files.length*2);
         expect(singles+grouped).toBeLessThan(files.length*2);
       } else expect(singles).toBe(files.length*2);

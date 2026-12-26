@@ -2,6 +2,11 @@
 // timeline, including when the operating system adjusts the wall clock.
 export const transferTime = () => performance.timeOrigin + performance.now();
 
+// Grouping changes the wire format only. Both routes are replayable
+// reads and contribute bytes to the same download meter.
+export const isChunkRead = (url: URL, method: string) => method === "POST" &&
+  (url.pathname.endsWith("/chunks/read") || url.pathname.endsWith("/chunks/read-batch"));
+
 // Only aggregate counters cross the worker boundary. Keep neither request
 // paths nor response contents, and never persist activity between sessions.
 export function emptyTransfers() {
@@ -109,7 +114,7 @@ export class TransferMeter {
 
   request(url: URL, method: string, bytes: number) {
     const lane: Lane | null = method === "PUT" && url.pathname.endsWith("/chunks") ? "uploading" :
-      method === "POST" && url.pathname.endsWith("/chunks/read") ? "downloading" :
+      isChunkRead(url, method) ? "downloading" :
       method === "POST" && url.pathname.endsWith("/log") ? "publishing" : null;
     if (!lane) return;
     this.data[lane]++;

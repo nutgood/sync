@@ -233,7 +233,7 @@ async function stage(request: object, source: Blob | File[]) {
   return prepareFiles(source, () => command(request, source));
 }
 
-async function handle(client:Client, { id, request, blob, stream }: Packet, signal?: AbortSignal) {
+async function handle(client:Client, { id, request, blob, stream, preview }: Packet, signal?: AbortSignal) {
   if (!await ready) throw new Error("Drive could not start.");
   signal?.throwIfAborted();
   if (removed && !["pending","exportPending","drafts","latestDraft","forgetRemoved","signOut"].includes(request.op)) {
@@ -440,7 +440,8 @@ async function handle(client:Client, { id, request, blob, stream }: Packet, sign
         // The save dialog's estimate belongs to the UI. Pass only the
         // authenticated read target to the strict Rust command decoder.
         const target = request.op === "read" ?
-          { op:"read", space:request.space, node:request.node, version:request.version, range:request.range } : request;
+          { op:"read", space:request.space, node:request.node, version:request.version, range:request.range,
+            interactive:preview==="previews" } : request;
         const result = await command(target, download, cancelled);
         signal?.throwIfAborted();
         if (request.op==="filesystemRead" && (download.remaining!==0 || result!==request.read.length))

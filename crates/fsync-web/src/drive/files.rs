@@ -148,6 +148,7 @@ impl Drive {
         node: NodeId,
         version: Option<VersionId>,
         range: Option<(u64, u64)>,
+        interactive: bool,
         sink: &wasm_bindgen::JsValue,
     ) -> Result<(), Error> {
         if let Some((start, end)) = range {
@@ -180,6 +181,11 @@ impl Drive {
                     None => n.read(None),
                 }
             }
+        };
+        let stream = if interactive {
+            stream.interactive()
+        } else {
+            stream
         };
         crate::host::read_to(stream, sink).await?;
         Ok(())

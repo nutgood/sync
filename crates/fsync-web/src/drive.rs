@@ -539,6 +539,8 @@ enum Command {
         node: NodeId,
         version: Option<VersionId>,
         range: Option<(u64, u64)>,
+        #[serde(default)]
+        interactive: bool,
     },
     CopyEntry {
         space: SpaceId,
@@ -1146,8 +1148,9 @@ impl Drive {
                 node,
                 version,
                 range,
+                interactive,
             } => {
-                self.download(space, node, version, range, &transfer)
+                self.download(space, node, version, range, interactive, &transfer)
                     .await?
             }
             CopyEntry {
