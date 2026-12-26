@@ -248,6 +248,7 @@ impl Binding {
         let identity = lib.projection_id()?;
         let session = random_id()?;
         let tx = engine.conn.unchecked_transaction()?;
+        capture::verify_format(&tx)?;
         let (policy,config,publisher,access)=tx.query_row(
             "SELECT policy,tables,publisher,access FROM __fsync_ref_state WHERE singleton=1 AND applying=0 AND device=?1",
             [identity.as_ref()],|r|Ok((RefId(r.get(0)?),r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,u8>(3)?))

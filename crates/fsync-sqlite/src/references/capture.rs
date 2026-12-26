@@ -11,7 +11,7 @@ CREATE TABLE __fsync_ref_state(
     position INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0,
     reset INTEGER NOT NULL DEFAULT 0, ack INTEGER NOT NULL DEFAULT 1,
     page_start INTEGER NOT NULL DEFAULT 0, page_base INTEGER NOT NULL DEFAULT 0,
-    prior_cut INTEGER
+    prior_cut INTEGER, format INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE TABLE __fsync_ref_expected(space BLOB PRIMARY KEY) STRICT;
 CREATE TABLE __fsync_ref_map(
@@ -60,6 +60,21 @@ pub fn clean(db: &Connection) -> Result<()> {
         EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE lower(name) GLOB '__fsync_ref_*') OR
         EXISTS(SELECT 1 FROM sqlite_schema WHERE type IN ('view','trigger') AND lower(name) GLOB '__fsync_ref_*')",[],|r|r.get::<_,bool>(0))? {
         return Err(Error::Schema("Use a dedicated connection with no attached databases or reserved views and triggers".into()));
+    }
+    Ok(())
+}
+
+// The pilot schema before version 1 did not track the retained cut,
+// withdrawal state or private columns. Never open it as a fresh journal.
+pub fn verify_format(db: &Connection) -> Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__fsync_ref_state','main') WHERE name='format')",
+        [],|r|r.get::<_,bool>(0),
+    )? || !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.__fsync_ref_state WHERE singleton=1 AND format=1)",
+        [],|r|r.get::<_,bool>(0),
+    )? {
+        return Err(Error::Schema("Unsupported shared reference projection format. Keep this database and its drafts for migration.".into()));
     }
     Ok(())
 }
@@ -164,4 +179,33 @@ pub fn seed(db: &Connection, plan: &Plan) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_projection_versions_leave_the_outbox_untouched() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(INSTALL).unwrap();
+    db.execute_batch(
+        "
+        INSERT INTO __fsync_ref_state(singleton,device,policy,tables,publisher,access,session,ready)
+        VALUES(1,x'01',x'02','{}',1,1,x'03',1);
+        INSERT INTO __fsync_ref_queue(kind,action,label) VALUES(1,1,'Draft');
+    ",
+    )
+    .unwrap();
+    verify_format(&db).unwrap();
+    for ddl in [
+        "UPDATE __fsync_ref_state SET format=2",
+        "ALTER TABLE __fsync_ref_state DROP COLUMN format",
+    ] {
+        db.execute_batch(ddl).unwrap();
+        assert!(
+            matches!(verify_format(&db), Err(Error::Schema(message)) if message.contains("format"))
+        );
+        let row: String = db
+            .query_row("SELECT label FROM __fsync_ref_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row, "Draft");
+    }
 }
