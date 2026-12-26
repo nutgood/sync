@@ -505,7 +505,7 @@ impl Binding {
                         } else {
                             head
                         };
-                        projection::bind_link(db, album, asset, key.id, revision)?;
+                        projection::bind_link(db, album, asset, key.id, revision, None, None)?;
                         // Edits to an insert captured before its alias was
                         // assigned now have an exact signed base. Stop at
                         // the next lifetime of this local pair.
@@ -540,8 +540,9 @@ impl Binding {
                 // A reader can lose access after sending a caption. Only
                 // advance the original mapping, never recreate a deleted path.
                 db.execute(
-                    "UPDATE __fsync_ref_links SET head=?1 WHERE token=?2 AND head=?3",
-                    params![head.as_ref(), a.key.id.as_ref(), a.previous.as_ref()],
+                    "UPDATE __fsync_ref_links SET head=?1,position=?4,caption=?5 WHERE token=?2 AND head=?3",
+                    params![head.as_ref(), a.key.id.as_ref(), a.previous.as_ref(),
+                        d.position.filter(|_|!self.publisher),d.caption.as_deref().filter(|_|!self.publisher)],
                 )?;
                 db.execute("UPDATE __fsync_ref_queue SET expected=?1 WHERE target=?2 AND expected=?3 AND seq>?4",
                     params![head.as_ref(),a.key.id.as_ref(),a.previous.as_ref(),d.sequence])?;
@@ -820,8 +821,21 @@ impl Binding {
                 "UPDATE __fsync_ref_state SET ready=1,verified=0,position=?1",
                 [lib.position()],
             )?;
-        } else if let Some(catalog) = self.subscription.as_ref().and_then(Subscription::catalog) {
-            self.project(lib, catalog.rows(self.policy).map(Ok))?;
+        } else if self.validated && self.live()? {
+            // A receipt can be newer than the latest feed. Restore only
+            // the requested targets from their exact accepted local base,
+            // then apply any remaining edits to those same associations.
+            db.execute("UPDATE __fsync_ref_state SET applying=1,verified=0", [])?;
+            for draft in observed {
+                let token = draft.target.ok_or(Error::InvalidChange)?;
+                db.prepare_cached(&format!("INSERT OR ABORT INTO main.{links}
+                    (album_id,asset_id,position,caption)
+                    SELECT album,asset,position,caption FROM __fsync_ref_links WHERE token=?1 AND active=1
+                    ON CONFLICT(album_id,asset_id) DO UPDATE SET
+                      position=excluded.position,caption=excluded.caption"))?.execute([token.as_ref()])?;
+                self.overlay(Some(token))?;
+            }
+            db.execute("UPDATE __fsync_ref_state SET applying=0", [])?;
         } else {
             // Without a trusted base, withhold old local values until replay
             // is replaced by a fresh, complete view.
@@ -1184,7 +1198,15 @@ impl Binding {
             [p.id().as_ref()],
         )?;
         let next = if committed {
-            projection::bind_link(db, d.album_id()?, d.asset_id()?, link.key.id, p.record())?;
+            projection::bind_link(
+                db,
+                d.album_id()?,
+                d.asset_id()?,
+                link.key.id,
+                p.record(),
+                None,
+                None,
+            )?;
             db.execute(
                 "UPDATE __fsync_ref_queue SET action=3, operation=NULL, record=NULL,
                 sent=0, target=?2, expected=?3, position=NULL, caption=NULL WHERE seq=?1",

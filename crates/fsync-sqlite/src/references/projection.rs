@@ -54,10 +54,13 @@ pub(super) fn bind_link(
     asset: &[u8],
     token: RefId,
     head: Hash32,
+    position: Option<i64>,
+    caption: Option<&str>,
 ) -> Result<()> {
-    db.prepare_cached("INSERT INTO __fsync_ref_links(album,asset,token,head,active)
-         VALUES(?1,?2,?3,?4,1) ON CONFLICT(album,asset) DO UPDATE SET token=excluded.token,head=excluded.head,active=1")?
-        .execute(params![album,asset,token.as_ref(),head.as_ref()])?;
+    db.prepare_cached("INSERT INTO __fsync_ref_links(album,asset,token,head,active,position,caption)
+         VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(album,asset) DO UPDATE SET
+            token=excluded.token,head=excluded.head,active=1,position=excluded.position,caption=excluded.caption")?
+        .execute(params![album,asset,token.as_ref(),head.as_ref(),position,caption])?;
     Ok(())
 }
 
@@ -231,7 +234,12 @@ impl Binding {
                     if edit_link.execute(args)? == 0 {
                         add_link.execute(args)?;
                     }
-                    bind_link(db, &album, &asset, key.id, revision)?;
+                    let base = if self.publisher {
+                        (None, None)
+                    } else {
+                        (position, caption.as_deref())
+                    };
+                    bind_link(db, &album, &asset, key.id, revision, base.0, base.1)?;
                 }
                 Row::Object {
                     object,

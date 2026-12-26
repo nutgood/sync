@@ -1353,3 +1353,70 @@ fn undo_a_grant_before_admission_after_a_lost_receipt_and_before_key_delivery() 
         }
     })
 }
+
+#[test]
+fn discarding_a_reader_draft_offline_preserves_recent_acceptances() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "admin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view) =
+            albums(&owner, &guest, [Role::Admin; 2]).await;
+        for unlink in [false, true] {
+            let first = format!("NOT ({FAMILY}) AND {MORNING}");
+            let second = format!("{FAMILY} AND {MORNING}");
+            let value = if unlink { "Again" } else { "Current" };
+            change(
+                &mut view,
+                &format!("UPDATE album_assets SET caption='Private draft' WHERE {first}"),
+            );
+            change(
+                &mut db,
+                &format!("UPDATE album_assets SET caption='{value}' WHERE {first}"),
+            );
+            db.flush(&mut lib, 1).await.unwrap();
+            if unlink {
+                change(
+                    &mut view,
+                    &format!("DELETE FROM album_assets WHERE {second}"),
+                );
+            } else {
+                change(
+                    &mut view,
+                    &format!("UPDATE album_assets SET caption='Accepted' WHERE {second}"),
+                );
+            }
+            let result = view.flush(&mut reader, 2).await.unwrap();
+            assert_eq!((result.conflicts, result.accepted), (1, 1));
+            guest.net.set_offline(true);
+            let rejected = view.drafts(0, 1).unwrap();
+            view.discard_drafts(&mut reader, &rejected).await.unwrap();
+            assert_eq!(
+                scalar(
+                    &view,
+                    &format!("SELECT caption FROM album_assets WHERE {first}")
+                ),
+                V::Text(value.into())
+            );
+            assert_eq!(
+                scalar(&view, &format!("{ALBUM_ROWS} WHERE {second}")),
+                V::Integer(i64::from(!unlink))
+            );
+            if !unlink {
+                let caption = || format!("SELECT caption FROM album_assets WHERE {second}");
+                assert_eq!(scalar(&view, &caption()), V::Text("Accepted".into()));
+                change(
+                    &mut view,
+                    &format!("UPDATE album_assets SET caption='Later' WHERE {second}"),
+                );
+                let later = view.drafts(0, 1).unwrap();
+                view.discard_drafts(&mut reader, &later).await.unwrap();
+                assert_eq!(scalar(&view, &caption()), V::Text("Accepted".into()));
+            }
+            guest.net.set_offline(false);
+            consume(&mut view, &reader).await;
+            db.refresh(&mut lib).await.unwrap();
+        }
+    })
+}

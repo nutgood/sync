@@ -21,6 +21,7 @@ CREATE TABLE __fsync_ref_map(
 CREATE TABLE __fsync_ref_links(
     album BLOB NOT NULL, asset BLOB NOT NULL,
     token BLOB NOT NULL UNIQUE, head BLOB NOT NULL, active INTEGER NOT NULL,
+    position INTEGER, caption TEXT,
     PRIMARY KEY(album,asset)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX __fsync_ref_reverse ON __fsync_ref_links(asset,album);
