@@ -241,8 +241,19 @@ results. Even a count verifies the answer against the local catalog.
   commit, even if the background worker has yet to prune the indexes. An
   owner restore during retention creates a new incarnation with no inherited
   links. Each new share requires approval.
+- The SQLite binding commits the verified page, application rows and cursor
+  together before sending a receipt. With page references enabled, the next
+  regular poll can confirm that cursor after an interruption. Custom stores
+  using `poll_guarded` can check `acknowledges_on_follow` after replay.
+  Retry a pending receipt explicitly before compaction or on older servers.
 
 ### Operational limits
+
+The background worker alternates between libraries. Each transaction
+drains up to eight queued jobs from one library, with a combined limit of
+128 records. A failure rolls back the whole page. For the rest of that
+pass the worker handles jobs individually so it can skip a failed job
+without blocking other work. The failed job remains queued for retry.
 
 The protocol authenticates history and detects contradictions with locally
 pinned state. A disconnected client cannot learn about a newer head that

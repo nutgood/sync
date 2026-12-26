@@ -85,16 +85,45 @@ pub(super) fn revoke(
     put(tx, alias(DIRECT, id, g.id), &row)
 }
 
-/// Drain at most one page. No network or file I/O takes place in the transaction.
+// Each job may be empty. Limit both the job scans and the actual work.
+const JOBS_PER_PAGE: usize = 8;
+
+/// Drain at most one page from a single library. Several short cleanup
+/// jobs can share the transaction and its row budget.
 pub fn page(tx: &mut dyn WriteTx, now: Ms, requested: usize) -> DbResult<usize> {
+    drain_page(tx, None, now, requested, JOBS_PER_PAGE)
+}
+
+fn drain_page(
+    tx: &mut dyn WriteTx,
+    selected: Option<&[u8]>,
+    now: Ms,
+    requested: usize,
+    jobs: usize,
+) -> DbResult<usize> {
+    let limit = tx.maintenance_page(requested.clamp(1, 128)).clamp(1, 128);
     let mut buf = Vec::new();
-    let Some((job, prefix)) = tx
-        .scan(T, KeyRange::prefix(&[CLEANUP], &mut buf), 1, Dir::Asc)?
-        .pop()
-    else {
+    let library = selected.and_then(|key| key.get(..17)).unwrap_or(&[CLEANUP]);
+    let mut range = KeyRange::prefix(library, &mut buf);
+    if let Some(key) = selected {
+        range = range.with_start(std::ops::Bound::Included(key));
+    }
+    let page = tx.scan(T, range, jobs.min(limit), Dir::Asc)?;
+    let Some((first, _)) = page.first() else {
         return Ok(0);
     };
-    drain(tx, &job, &prefix, now, requested)
+    if selected.is_some_and(|key| key != first) {
+        // Another worker finished this turn between selection and execution.
+        return Ok(0);
+    }
+    let mut drained = 0;
+    for (job, prefix) in &page {
+        if drained == limit || job.get(..17) != first.get(..17) {
+            break;
+        }
+        drained += drain(tx, job, prefix, now, limit - drained)?;
+    }
+    Ok(drained)
 }
 
 fn drain(
@@ -102,9 +131,8 @@ fn drain(
     job: &[u8],
     prefix: &[u8],
     now: Ms,
-    requested: usize,
+    limit: usize,
 ) -> DbResult<usize> {
-    let limit = tx.maintenance_page(requested.clamp(1, 128)).clamp(1, 128);
     let mut buf = Vec::new();
     let kind = *prefix.first().ok_or_else(bad)?;
     let id = prefix
@@ -324,6 +352,7 @@ pub(crate) async fn maintain(state: &AppState) -> ApiResult<u64> {
     }
     let cleanup_start = Instant::now();
     let mut failed = std::collections::BTreeSet::new();
+    let mut jobs = JOBS_PER_PAGE;
     for _ in 0..512 {
         let skip = failed.clone();
         let Some(job) = run_write(state.meta.clone(), move |tx| choose(tx, &skip)).await? else {
@@ -331,19 +360,22 @@ pub(crate) async fn maintain(state: &AppState) -> ApiResult<u64> {
         };
         let k = job.clone();
         let result = run_write(state.meta.clone(), move |tx| {
-            let Some(prefix) = tx.get(T, &k)? else {
-                return Ok(0);
-            };
-            drain(tx, &k, &prefix, now, 128)
+            drain_page(tx, Some(&k), now, 128, jobs)
         })
         .await;
         match result {
             Ok(n) => total += n as u64,
             Err(e) => {
                 error.get_or_insert(e);
-                failed.insert(job);
-                if failed.len() >= 64 {
-                    break;
+                // A later job may have failed. Retry the rolled-back
+                // work one job at a time before skipping any key.
+                if jobs > 1 {
+                    jobs = 1;
+                } else {
+                    failed.insert(job);
+                    if failed.len() >= 64 {
+                        break;
+                    }
                 }
             }
         }

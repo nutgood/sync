@@ -1275,6 +1275,66 @@ fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
 }
 
 #[test]
+fn a_single_cleanup_page_preserves_a_restored_photo_and_its_new_link() {
+    use fsync_server::{
+        domain::references::cleanup_page,
+        run_read, run_write,
+        store::{Dir, KeyRange, Table},
+    };
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Family").await.unwrap();
+        let first = lib.create(b"First").await.unwrap();
+        lib.link(policy, &album, &first, b"Original", vec![])
+            .await
+            .unwrap();
+        lib.update(&first, b"Second").await.unwrap();
+        lib.update(&first, b"Third").await.unwrap();
+        lib.trash(&first).await.unwrap();
+        let restored = lib.restore(&first).await.unwrap();
+        lib.link(policy, &album, &restored, b"Restored", vec![])
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+
+        // Multiple retired prefixes belong to the old incarnation. All
+        // their rows fit in one page, including any already-empty jobs.
+        let state = env.server.server().state();
+        let queued = || {
+            run_read(state.meta.clone(), |tx| {
+                tx.scan(
+                    Table::Reference,
+                    KeyRange::prefix(&[14], &mut Vec::new()),
+                    9,
+                    Dir::Asc,
+                )
+            })
+        };
+        assert!(queued().await.unwrap().len() > 1);
+        let now = state.now_ms();
+        let n = run_write(state.meta.clone(), move |tx| cleanup_page(tx, now, 128))
+            .await
+            .unwrap();
+        assert!(n > 0);
+        assert!(queued().await.unwrap().is_empty());
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = reader.subscribe(None, [family]).await.unwrap();
+        follow(&reader, &mut view, 1_048_576).await;
+        assert!(view.progress().verified);
+        check(view.catalog().unwrap(), b"Third", &[b"Restored"]);
+    });
+}
+
+#[test]
 fn retired_envelopes_do_not_outlive_their_paths_or_generations() {
     use fsync_server::{
         AppState,
