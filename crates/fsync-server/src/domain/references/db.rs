@@ -123,6 +123,8 @@ pub(super) const PROOF: u8 = 24;
 pub(super) const PUBLICATION: u8 = 25;
 const DEADLINE: u8 = 26;
 const DEADLINE_BY_SPACE: u8 = 27;
+pub(super) const CLOSED: u8 = 28;
+pub(super) const ARCHIVE: u8 = 29;
 
 pub(super) fn set_deadline(
     tx: &mut (impl WriteTx + ?Sized),

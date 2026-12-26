@@ -3,6 +3,7 @@
 //! An owner approves the migration, relation aliases, clear fields and whether a
 //! new link can include future members. Readers must obtain the library identity
 //! from a trusted invitation, not from search results or an untrusted data row.
+mod archive;
 mod checkpoint;
 mod feed;
 mod journal;

@@ -11,6 +11,9 @@ impl Graph {
             .map(|(id, e)| (*id, (e.clone(), Coverage::default())))
             .collect();
         for (id, (digest, album)) in &self.albums {
+            if self.closed.contains(&album.audience.space) {
+                continue;
+            }
             if !scopes
                 .get_mut(&album.audience.space)
                 .ok_or_else(invalid)?

@@ -141,19 +141,24 @@ impl Library {
                 metadata: Some(Cow::Owned(self.owner_object(s)?.metadata)),
             })
         });
-        let albums = self.graph.albums.values().map(|(revision, a)| {
-            let data = self.project(
-                &a.audience,
-                &self.album_ad(&a.endpoint, &a.audience),
-                &a.metadata,
-            )?;
-            Ok(Row::Collection {
-                collection: &a.endpoint,
-                audience: a.audience.space,
-                revision: *revision,
-                metadata: data.map(Cow::Owned),
-            })
-        });
+        let albums = self
+            .graph
+            .albums
+            .values()
+            .filter(|(_, a)| !self.graph.closed.contains(&a.audience.space))
+            .map(|(revision, a)| {
+                let data = self.project(
+                    &a.audience,
+                    &self.album_ad(&a.endpoint, &a.audience),
+                    &a.metadata,
+                )?;
+                Ok(Row::Collection {
+                    collection: &a.endpoint,
+                    audience: a.audience.space,
+                    revision: *revision,
+                    metadata: data.map(Cow::Owned),
+                })
+            });
         let links = self
             .graph
             .links

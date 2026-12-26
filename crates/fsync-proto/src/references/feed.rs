@@ -207,3 +207,25 @@ record! {
         part: u32,
     }
 }
+
+record! {
+    /// Recover the membership evidence of a closed audience, as the library owner.
+    Archive {
+        /// Source library.
+        library: LibraryId,
+        /// Closed audience, never the source.
+        space: SpaceId,
+        /// Next entry index.
+        start: u32,
+    }
+}
+
+record! {
+    /// Historical signed keyring entries. These cannot authorize a read.
+    EvidencePage {
+        /// Last active access head.
+        last: Epoch,
+        /// Contiguous prefix starting at the requested index.
+        entries: Vec<Bytes>,
+    }
+}

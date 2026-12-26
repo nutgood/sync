@@ -1048,3 +1048,81 @@ fn offline_owner_can_prepare_edits_after_failure_or_restart() {
         );
     });
 }
+
+#[test]
+fn deleting_an_audience_preserves_other_paths_and_cold_owner_replay() {
+    use fsync_client::KeyChoice;
+    use fsync_server::workers::storage::purge_space;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let a = owner.sync.space("Family").await.unwrap();
+        let b = owner.sync.space("Vacation").await.unwrap();
+        put(&a, "/member", b"Family").await;
+        put(&b, "/member", b"Vacation").await;
+        owner.flush().await;
+        let family = invite_and_join(&owner, &a, "/", &bob, Role::Writer, "/member").await;
+        let vacation = invite_and_join(&owner, &b, "/", &bob, Role::Reader, "/member").await;
+        let mut lib = create(&owner).await;
+        let scope = lib.scope();
+        let rel = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let photo = lib.create(b"One").await.unwrap();
+        let f = lib.collection(family, b"Family").await.unwrap();
+        let v = lib.collection(vacation, b"Vacation").await.unwrap();
+        let k = lib.link(rel, &f, &photo, b"Family", vec![]).await.unwrap();
+        lib.link(rel, &v, &photo, b"Vacation", vec![])
+            .await
+            .unwrap();
+        let mut reader = bob.sync.reference_library(scope).unwrap();
+        let mut sub = reader.subscribe(None, [family, vacation]).await.unwrap();
+        follow(&reader, &mut sub, 65536).await;
+        let change = sub
+            .prepare_annotation(&reader, k.id, b"Writer", vec![])
+            .unwrap();
+        reader.submit(change).await.unwrap();
+        lib.refresh().await.unwrap();
+        let old = lib.prepare_update(&photo, b"Stale").unwrap();
+        a.delete().await.unwrap();
+        lib.refresh().await.unwrap();
+        assert_eq!(
+            lib.submit(old).await.unwrap_err().code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        assert!(lib.prepare_collection_label(&f, b"Closed").is_err());
+        assert!(lib.provision(family, 1).await.is_err());
+        lib.update(&photo, b"Two").await.unwrap();
+        lib.checkpoint().await.unwrap();
+        let mut remaining = reader.subscribe(None, [vacation]).await.unwrap();
+        follow(&reader, &mut remaining, 65536).await;
+        check(remaining.catalog().unwrap(), b"Two", &[b"Vacation"]);
+        assert!(remaining.progress().verified);
+        let state = env.server.server().state();
+        assert!(purge_space(state, family.0).await.unwrap() > 0);
+        let cold = env
+            .second_device(&owner, "Cold", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        let mut replay = cold.sync.reference_library(scope).unwrap();
+        replay.refresh().await.unwrap();
+        replay.update(&photo, b"Three").await.unwrap();
+        replay.checkpoint().await.unwrap();
+        follow(&reader, &mut remaining, 65536).await;
+        check(remaining.catalog().unwrap(), b"Three", &[b"Vacation"]);
+        assert!(remaining.progress().verified);
+        drop(replay);
+        let cold = cold.restart(&env).await;
+        cold.net.set_offline(true);
+        let mut replay = cold.sync.reference_library(scope).unwrap();
+        replay.open_local().await.unwrap();
+        let tombstone = replay.prepare_trash(&photo).unwrap();
+        cold.net.set_offline(false);
+        replay.submit(tombstone).await.unwrap();
+        replay.checkpoint().await.unwrap();
+        follow(&reader, &mut remaining, 65536).await;
+        assert!(remaining.catalog().unwrap().objects.is_empty());
+    });
+}

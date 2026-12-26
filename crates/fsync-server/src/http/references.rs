@@ -20,6 +20,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/references/commit", post(commit))
         .route("/v1/references/history", post(history))
+        .route("/v1/references/archive", post(archive))
         .route("/v1/references/deliver", post(deliver))
         .route("/v1/references/attest", post(attest))
         .route("/v1/references/follow", post(follow))
@@ -61,6 +62,15 @@ async fn history(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let q: History = body(&st, &a)?;
     let page = run_read(st.meta.clone(), move |tx| {
         references::history(&st, tx, &a.principal, &q)
+    })
+    .await?;
+    Ok(reply(page))
+}
+
+async fn archive(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
+    let q: Archive = body(&st, &a)?;
+    let page = run_read(st.meta.clone(), move |tx| {
+        references::archive(&st, tx, &a.principal, &q)
     })
     .await?;
     Ok(reply(page))

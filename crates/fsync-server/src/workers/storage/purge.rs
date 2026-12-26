@@ -257,7 +257,14 @@ fn purge_step(
                 )?;
                 n += keys.len();
                 for (k, row) in keys {
-                    bytes = bytes.saturating_add(row.entry.len() as u64);
+                    if !crate::domain::references::retain_entry(
+                        tx,
+                        s,
+                        tables::keyring::decode_key(&k)?.n,
+                        &row.entry,
+                    )? {
+                        bytes = bytes.saturating_add(row.entry.len() as u64);
+                    }
                     tx.delete(Table::Keyring, &k)?;
                 }
             }

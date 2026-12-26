@@ -2,6 +2,7 @@
 //! Apply signed mutations in order and compare keyring changes with independently
 //! verified Sync state. Commit events and the local pin as one durable batch.
 use super::*;
+use fsync_proto::keyring::state::KeyringState;
 
 #[derive(Default)]
 pub(super) struct Graph {
@@ -15,6 +16,8 @@ pub(super) struct Graph {
     pub head: Option<Head>,
     pub enrollment: Option<Enrollment>,
     pub epochs: BTreeMap<SpaceId, Epoch>,
+    pub closed: BTreeSet<SpaceId>,
+    historical: BTreeMap<SpaceId, KeyringState>,
     pub policies: BTreeMap<RefId, (Hash32, Policy)>,
     pub albums: BTreeMap<RefId, (Hash32, Collection)>,
     pub objects: BTreeMap<RefId, Statement>,
@@ -89,7 +92,8 @@ impl Graph {
         for &(kind, id) in self.by_object.get(&object.id).into_iter().flatten() {
             let path = if kind == Recipient::Link as u8 {
                 let l = &self.links.get(&id).ok_or_else(invalid)?.1;
-                if l.key.object != *object
+                if self.closed.contains(&l.audience.space)
+                    || l.key.object != *object
                     || !self.albums.contains_key(&l.key.collection.id)
                     || !self
                         .policies
@@ -103,6 +107,10 @@ impl Graph {
                     id,
                 }
             } else {
+                let direct = self.direct.get(&id).ok_or_else(invalid)?;
+                if self.closed.contains(&direct.1.audience.space) {
+                    continue;
+                }
                 Path {
                     kind: Recipient::Direct,
                     id,
@@ -116,6 +124,9 @@ impl Graph {
         Ok(paths)
     }
     fn bind(&mut self, e: &Epoch) -> Result<(), Error> {
+        if self.closed.contains(&e.space) {
+            return Err(invalid());
+        }
         if self
             .epochs
             .insert(e.space, e.clone())
@@ -339,22 +350,50 @@ impl Graph {
 
 impl Library {
     async fn verify_epoch(&mut self, e: &Epoch, local: bool) -> Result<(), Error> {
-        if self
-            .inner
-            .space_cell(&e.space)
-            .and_then(|c| c.view())
-            .is_none_or(|v| v.state.len() < e.length)
-        {
-            if local {
-                return Err(Error::KeyUnavailable);
-            }
-            self.epoch(e.space, true).await?;
+        if self.graph.closed.contains(&e.space) {
+            return Err(invalid());
         }
-        self.check_epoch(e)?;
-        if self.graph.epochs.get(&e.space) != Some(e) {
-            let view = self.view(e.space)?;
-            self.graph
-                .set_deadline(e.space, audience_deadline(&view.state, e.length));
+        if !self.graph.historical.contains_key(&e.space)
+            && self
+                .inner
+                .space_cell(&e.space)
+                .and_then(|c| c.view())
+                .is_none_or(|v| v.state.len() < e.length)
+        {
+            let fetched = if local {
+                Err(Error::KeyUnavailable)
+            } else {
+                self.epoch(e.space, true).await
+            };
+            if let Err(err) = fetched {
+                if self
+                    .graph
+                    .enrollment
+                    .as_ref()
+                    .is_none_or(|p| p.source.space == e.space)
+                    || !(matches!(err, Error::NotFound | Error::KeyUnavailable)
+                        || matches!(
+                            err.code(),
+                            Some(ErrorCode::Gone | ErrorCode::NotFound | ErrorCode::NotMember)
+                        ))
+                {
+                    return Err(err);
+                }
+                let v = self.archived_membership(e.space, local).await?;
+                self.graph.historical.insert(e.space, v);
+            }
+        }
+        if let Some(view) = self.graph.historical.get(&e.space) {
+            if Epoch::at(view, e.length).as_ref() != Some(e) {
+                return Err(invalid());
+            }
+        } else {
+            self.check_epoch(e)?;
+            if self.graph.epochs.get(&e.space) != Some(e) {
+                let view = self.view(e.space)?;
+                self.graph
+                    .set_deadline(e.space, audience_deadline(&view.state, e.length));
+            }
         }
         Ok(())
     }
@@ -410,9 +449,14 @@ impl Library {
                         _ => return Err(invalid()),
                     };
                     let e = self.graph.audience(collection)?;
-                    let v = self.view(e.space)?;
-                    let m = v
-                        .state
+                    let live;
+                    let state = if let Some(view) = self.graph.historical.get(&e.space) {
+                        view
+                    } else {
+                        live = self.view(e.space)?;
+                        &live.state
+                    };
+                    let m = state
                         .member_at(e.length, &MemberId::from(s.author.account))
                         .ok_or_else(invalid)?;
                     if (admin && !m.role.is_admin())
@@ -443,10 +487,32 @@ impl Library {
                 self.graph.certificates.remove(&e.space);
                 self.graph.epochs.insert(e.space, e);
             }
-            Change::Closed(_) => {
-                // Never accept an operator hint alone as authenticated deletion.
-                // Keep the last verified pin and the author's local draft.
-                return Err(Error::KeyUnavailable);
+            Change::Closed(space) => {
+                // A closure can only narrow eligibility. Preserve the signed
+                // history and original objects. Never infer a source tombstone.
+                if self
+                    .graph
+                    .enrollment
+                    .as_ref()
+                    .is_none_or(|e| e.source.space == space)
+                    || !self.graph.closed.insert(space)
+                {
+                    return Err(invalid());
+                }
+                let last = self.graph.epochs.remove(&space).ok_or_else(invalid)?;
+                if let Some(view) = self.graph.historical.remove(&space)
+                    && Epoch::at(&view, view.len()) != Some(last)
+                {
+                    return Err(invalid());
+                }
+                self.graph.set_deadline(space, None);
+                self.graph.certificates.remove(&space);
+                self.graph.head = Some(
+                    self.graph
+                        .policy()
+                        .advance(Change::closed_digest(space))
+                        .ok_or_else(invalid)?,
+                );
             }
         }
         self.graph.cut = self.graph.cut.checked_add(1).ok_or_else(invalid)?;
@@ -499,7 +565,7 @@ impl Library {
         self.check_owner()?;
         let mut next = self.scratch(Graph::default());
         next.load_journal(true).await?;
-        if next.graph.enrollment.is_none() {
+        if next.graph.enrollment.is_none() || !next.graph.historical.is_empty() {
             return Err(Error::KeyUnavailable);
         }
         self.graph = next.graph;
@@ -545,7 +611,7 @@ impl Library {
                 return Err(invalid());
             }
             if page.changes.is_empty() {
-                return (page.policy == self.graph.policy())
+                return (self.graph.historical.is_empty() && page.policy == self.graph.policy())
                     .then_some(page.policy)
                     .ok_or_else(invalid);
             }
@@ -585,7 +651,9 @@ impl Library {
                 bytes,
             );
         }
-        if page.cut == self.graph.cut && page.policy != self.graph.policy() {
+        if page.cut == self.graph.cut
+            && (page.policy != self.graph.policy() || !self.graph.historical.is_empty())
+        {
             return Err(invalid());
         }
         let pin = Receipt {

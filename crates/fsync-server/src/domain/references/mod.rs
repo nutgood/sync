@@ -1,10 +1,13 @@
 //! Opt-in, server-visible relationships. The index is a projection of signed
 //! commands. An obsolete index entry is never an authorization decision.
+mod archive;
 mod cleanup;
 mod db;
 mod delivery;
 mod feed;
 mod mutate;
+pub use archive::archive;
+pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
 pub use delivery::{current, deliver, fetch};
 pub use feed::{acknowledge, attest, expire_cursors, follow};
@@ -66,7 +69,12 @@ pub(crate) fn keyring_changed(
             let digest = epoch.digest();
             (Change::Keyring(epoch), digest)
         }
-        None => (Change::Closed(space), Change::closed_digest(space)),
+        None => {
+            if lib.source != space {
+                archive::close(tx, id, space)?;
+            }
+            (Change::Closed(space), Change::closed_digest(space))
+        }
     };
     lib.append(tx, id, change, Some(hash))
 }
