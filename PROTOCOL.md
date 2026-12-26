@@ -2447,7 +2447,12 @@ Only clients that negotiated page references may send `FollowWithReferences`
 to `follow` or `compact`. Expand its aliases within that same page.
 
 Verify signatures and consecutive parts. Persist the page with its cursor
-before acknowledgement. A `catch_up` page requires the closing delta.
+before acknowledgement. With `shared_ref_pages = 1`, a successful
+`FollowWithReferences` on `follow` also acknowledges the supplied cursor,
+including on an idle response. This lets a reader resume after a lost
+receipt. Use explicit acknowledgements for older peers and before
+`compact`, which starts a new window. Repeated acknowledgements are safe.
+A `catch_up` page requires the closing delta.
 Expose a replacement only at `done`. After an access invalidation suspend
 the affected projection. A missing row is never an instruction to delete a
 source object. Checkpoint verification requires an expected audience set,

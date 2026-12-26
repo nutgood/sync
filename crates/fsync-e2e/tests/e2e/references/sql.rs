@@ -1469,6 +1469,7 @@ fn interrupted_compaction_keeps_offline_views_only_while_authority_is_unchanged(
             assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
             assert!(view.follow(&reader, big).await.unwrap().complete);
             assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
+            assert_eq!(sdk.acknowledges_on_follow(&reader).unwrap(), n < 63);
         }
         // A private audience changed the library control head, but the
         // reader's audiences are intact. The ordinary feed advances first.
@@ -1786,6 +1787,96 @@ fn withdrawing_an_uncertain_add_restores_an_independent_share() {
         consume(&mut view, &reader).await;
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(3));
     })
+}
+
+#[test]
+fn a_durable_reader_commits_once_and_recovers_an_unsent_receipt_on_follow() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("view.sqlite");
+        let commits = Arc::new(AtomicUsize::new(0));
+        let open = || {
+            let mut conn = Connection::open(&file).unwrap();
+            let count = commits.clone();
+            conn.commit_hook(Some(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                false
+            }))
+            .unwrap();
+            conn
+        };
+        let conn = open();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (mut lib, mut db, reader, mut view, _) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let big = 1_048_576;
+        change(&mut db, "UPDATE assets SET title='Sunrise' WHERE id=x'10'");
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        commits.store(0, Ordering::Relaxed);
+        assert!(view.follow(&reader, big).await.unwrap().complete);
+        assert_eq!(commits.swap(0, Ordering::Relaxed), 1);
+        assert!(view.follow(&reader, big).await.unwrap().idle);
+        assert_eq!(commits.load(Ordering::Relaxed), 0);
+
+        // A crash between the durable page and the ACK should need only
+        // the ordinary FOLLOW after a restart.
+        change(&mut db, "UPDATE assets SET title='Sunset' WHERE id=x'10'");
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        interrupt_before(&guest, "/v1/references/acknowledge");
+        assert!(view.follow(&reader, big).await.is_err());
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        drop(view);
+        let mut view = Binding::resume(open(), &reader).unwrap();
+        commits.store(0, Ordering::Relaxed);
+        guest.net.clear_calls();
+        assert!(view.follow(&reader, big).await.unwrap().idle);
+        assert_eq!(commits.load(Ordering::Relaxed), 0);
+        let receipts = |guest: &TestDevice| {
+            guest
+                .calls()
+                .iter()
+                .filter(|(_, route)| *route == "/v1/references/acknowledge")
+                .count()
+        };
+        assert_eq!(receipts(&guest), 0);
+        assert_eq!(
+            scalar(&view, "SELECT count(*) FROM assets WHERE title='Sunset'"),
+            V::Integer(1)
+        );
+
+        // Reopen that same database after discovery has stopped advertising
+        // inline acknowledgements. Retry the durable receipt exactly once.
+        drop(view);
+        drop(reader);
+        guest
+            .net
+            .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
+                let mut doc: fsync_proto::api::InstanceDocument =
+                    serde_json::from_slice(&resp.body).unwrap();
+                assert!(doc.limits.shared_ref_pages.take().is_some());
+                resp.body = serde_json::to_vec(&doc).unwrap();
+                Action::Done
+            });
+        let guest = guest.restart(&env).await;
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = Binding::resume(open(), &reader).unwrap();
+        for _ in 0..2 {
+            assert!(view.follow(&reader, big).await.unwrap().idle);
+            assert_eq!(receipts(&guest), 1);
+        }
+        change(&mut db, "UPDATE assets SET title='Evening' WHERE id=x'10'");
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        assert!(view.follow(&reader, big).await.unwrap().complete);
+        assert_eq!(receipts(&guest), 2);
+    });
 }
 
 #[test]

@@ -996,7 +996,7 @@ impl Subscription {
             budget,
         };
         let mut compact = self.compact();
-        let reuse = lib.inner.api.instance()?.limits.shared_ref_pages == Some(VERSION);
+        let reuse = lib.page_references()?;
         let result = loop {
             let method = if compact { "compact" } else { "follow" };
             let response = if reuse {
@@ -1069,6 +1069,15 @@ impl Subscription {
         })
     }
 
+    /// Whether the next poll will acknowledge the current durable cursor.
+    /// Call after committing or replaying a page to decide whether a lost
+    /// acknowledgement needs a separate retry. Compaction starts a new
+    /// window and older servers require an explicit receipt.
+    pub fn acknowledges_on_follow(&self, lib: &Library) -> Result<bool, Error> {
+        self.check_device(lib)?;
+        Ok(!self.applying && self.cursor.is_some() && !self.compact() && lib.page_references()?)
+    }
+
     /// Re-send an acknowledgement after a lost response. No operation is
     /// applied twice if the ACK itself is interrupted.
     pub async fn acknowledge(&self, lib: &Library) -> Result<(), Error> {
@@ -1116,6 +1125,10 @@ struct Received {
 }
 
 impl Library {
+    fn page_references(&self) -> Result<bool, Error> {
+        Ok(self.inner.api.instance()?.limits.shared_ref_pages == Some(VERSION))
+    }
+
     pub(super) fn project(
         &self,
         e: &Epoch,

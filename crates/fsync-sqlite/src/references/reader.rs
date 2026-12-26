@@ -211,12 +211,16 @@ impl Binding {
         // If this future is dropped in the middle of a page, force a
         // revalidation of the last committed view before any further reads.
         let was_validated = std::mem::take(&mut self.validated);
-        if !self
-            .engine
-            .conn
-            .query_row("SELECT ack FROM __fsync_ref_state", [], |r| {
-                r.get::<_, bool>(0)
-            })?
+        // ack=0 means the receipt might need repeating. A negotiated
+        // FOLLOW carries the persisted cursor even on the first poll
+        // after a crash, so it also covers an interrupted ACK.
+        if !sub.acknowledges_on_follow(lib)?
+            && !self
+                .engine
+                .conn
+                .query_row("SELECT ack FROM __fsync_ref_state", [], |r| {
+                    r.get::<_, bool>(0)
+                })?
         {
             match sub.acknowledge(lib).await {
                 Ok(()) => (),
@@ -251,13 +255,15 @@ impl Binding {
             )
             .await;
         if result.is_ok() {
-            let n = self.engine.conn.execute(
-                "UPDATE __fsync_ref_state SET ack=1 WHERE session=?1 AND ack=0",
-                [self.session.as_ref()],
-            )?;
-            if n == 0 {
-                self.live()?;
+            // Avoid a second disk commit just to remember a successful
+            // receipt. Still reject a binding replaced during the await.
+            if !sub.acknowledges_on_follow(lib)? {
+                self.engine.conn.execute(
+                    "UPDATE __fsync_ref_state SET ack=1 WHERE session=?1 AND ack=0",
+                    [self.session.as_ref()],
+                )?;
             }
+            self.live()?;
             self.validated = true;
         } else if let Err(error) = &result {
             if matches!(error,Error::Sync(e) if Subscription::invalidates_view(e))
