@@ -10,6 +10,13 @@ app keeps its SQL queries, tables, indexes, views and supported triggers.
 It routes writes through a `Database` handle and decides how concurrent
 changes to each column should merge.
 
+This guide assumes the default encrypted space. A
+[server-readable space](../space-storage.md#application-api) uses the
+same merge rules, but the operator can read the application records.
+To share one row through several collections with different readers,
+see [shared object references](references.md#bind-an-existing-sqlite-app).
+That extension requires explicit approval to disclose relationships.
+
 **Import once, then use the handle as the source of truth.** Each device
 runs SQLite in memory. The durable record is a sequence of encrypted
 logical transactions in a Sync space. The adapter does not watch an existing

@@ -1,6 +1,11 @@
 # PostgreSQL and NFS
 
-Use this profile for an installation with an existing file server and a dedicated PostgreSQL database. Keep the PostgreSQL data directory on the database service's normal storage. Mount an export for Sync's data directory, including the encrypted objects, temporary files, instance marker and process lock. The static Drive service never mounts it.
+Use this profile for an installation with an existing file server and a dedicated PostgreSQL database. Keep the PostgreSQL data directory on the database service's normal storage. Mount an export for Sync's data directory, including stored objects, temporary files, instance marker and process lock. The static Drive service never mounts it.
+
+This export holds private service data. For files that other applications
+can open by name, use a separate directory in a
+[native, server-readable space](space-storage.md#attach-an-existing-directory-or-s3-prefix).
+Only share the published tree with those applications.
 
 ## Provision the export
 

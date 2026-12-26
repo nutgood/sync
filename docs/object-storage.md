@@ -4,6 +4,12 @@ Use this profile when the file store should outlive the API machine. Choose a me
 
 For a small host, use [SQLite or PostgreSQL with files](postgresql.md). A shared file server has its own [NFS profile](nfs.md). To run multiple APIs, set up [cluster mode](replicas.md) with PostgreSQL or FoundationDB and this object store.
 
+This guide sets the primary object store. To choose storage per space,
+configure [named pools](space-storage.md#named-storage-pools). For
+ordinary keys readable by other applications, use a separate
+[native plaintext prefix](space-storage.md#server-readable-spaces).
+Keep the internal object store private in every mode.
+
 ## Start a new installation
 
 Provision a fresh database and a dedicated empty prefix in a bucket with strong read-after-write consistency, byte ranges and [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) support. The server checks the prefix on first attachment. Give it permission to list that prefix and read, write and delete objects under it. It does not need to create buckets, set public ACLs or administer the account. Block public bucket access. Serve user downloads through Sync.

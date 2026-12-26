@@ -6,6 +6,13 @@ three. Drive uses the [portable Sync core](architecture.md) in the
 `org.fsync.drive` namespace on one server. Try the steps below with sample
 data. Use a host you trust to serve the code that handles your keys.
 
+The examples below use the default encrypted profile. For a
+[server-readable home](../space-storage.md#operator-defaults) or a native
+NAS directory, the same browser and sync engine handle uploads, offline
+work and conflicts. The server can read names, contents, application
+records and history in a server-readable space. Check the destination
+before copying from an encrypted vault.
+
 ## Upgrading an encrypted space
 
 Update every Sync replica before serving the new Drive build. Update SDK
@@ -139,7 +146,7 @@ only exports the files and documents in the tree.
 
 1. [Svelte components](../../drive/src/Files.svelte) capture a folder and node ID when an action starts. The [worker bridge](../../drive/src/bridge.ts) passes a file as a Blob. No base64 copy of the file goes through the command JSON.
 2. The [worker](../../drive/src/worker.ts) hosts [Rust via wasm-bindgen](../../crates/fsync-web/src/drive.rs). Rust reads slices, chunks and encrypts the file, builds its manifest and stages a local write. Drive shows the filename immediately. The file becomes available to open after the local write commits. On an idle connection the client can send encrypted chunks of a new file while it prepares the rest. An interrupted source never publishes a partial file.
-3. The [Sync client](../../crates/fsync-client/src/) verifies the session and log, uploads encrypted objects and commits the write. The [Drive executable](../../crates/drive/src/main.rs) serves the app, the local identity service and the Sync HTTP and WebSocket endpoints on one origin. The [server](../../crates/fsync-server/) stores metadata in SQLite or [PostgreSQL](../postgresql.md) and encrypted objects in local files.
+3. The [Sync client](../../crates/fsync-client/src/) verifies the session and log, uploads encrypted objects and commits the write. The [Drive executable](../../crates/drive/src/main.rs) serves the app, the local identity service and the Sync HTTP and WebSocket endpoints on one origin. The [server](../../crates/fsync-server/) stores metadata in SQLite, [PostgreSQL](../postgresql.md) or [FoundationDB](../foundationdb.md). A default installation stores objects in local files. Operators can also assign [storage pools](../space-storage.md#named-storage-pools) per space.
 4. Other enrolled devices receive updates and catch up to a verified log position. Each device verifies and opens the requested data locally. Directory traversal uses IDs, so same-name siblings and concurrent edits can be handled independently. A stale text edit can be saved as a copy.
 
 Drive groups up to 24 consecutive files in the same folder when each is at most 256 KiB and the group totals at most 1,792 KiB. They share one signed change and can be exported individually while pending. A conflicting name triggers individual retries so the rest can still upload. A ZIP download can read up to six members in parallel while writing them in order.
@@ -208,9 +215,9 @@ A new browser still needs device approval or the account recovery key after pass
 ## Sharing and deletion
 
 The first share moves a file, collaborative document or folder into its
-own encrypted space. Its parent gets a reference to that space called a
-mount. The shared item starts with its current contents and a new visible
-version history. The original name, position and star on the selected item
+own space with the same confidentiality as its parent. The parent
+gets a reference to that space called a mount. The shared item starts
+with its current contents and a new visible version history. The original name, position and star on the selected item
 belong to the parent mount. Metadata on descendants follows those files.
 Treat metadata inside a shared space as visible to members. A folder that
 already contains a mount cannot be promoted. Share the outer folder first

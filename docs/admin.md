@@ -70,13 +70,27 @@ Open **Users**, search for a name, email or account ID, then select the account.
 
 To reproduce this view, [pair a native app with Drive](oidc.md#pair-a-rust-client-with-drive) and write at least one file in the app. A client ID identifies a sign-in client. A namespace groups spaces. Several devices can use the same namespace.
 
-### Inspect access to ordinary files
+### Check a space or change where it lives
 
-An account with access to [filesystem libraries](filesystem.md) also has a **Filesystem libraries** table. It shows each library and its role. The operator sets grants in the server's mapping file and restarts the API. These libraries store plaintext on the host and have their own usage and retention controls. Their files are outside the encrypted namespace totals.
+Under **Users**, open the owner and go to **Space storage**. The
+namespace groups spaces by application. Select a space by its ID to
+check its confidentiality, pool and layout. **Measure usage** inventories
+stored objects. **Review move** estimates the transfer before you start it.
+Follow the [move procedure](space-storage.md#moving-a-space), including
+the external writer checks for a native space.
+
+When [named pools](space-storage.md#named-storage-pools) are configured,
+**Storage defaults** chooses settings for future spaces. Selecting a
+server-readable home lets the operator read data in a new home. An
+existing encrypted home keeps its original protection.
+
+### Inspect access to older filesystem libraries
+
+An account with access to [filesystem libraries](filesystem.md) also has a **Filesystem libraries** table. It shows each library and its role. The operator sets grants in the server's mapping file and restarts the API. These libraries store plaintext on the host and have their own usage and retention controls. Their files are outside the space storage totals.
 
 ### Check database and disk capacity
 
-**Instance** samples the running database and the filesystem containing encrypted files. **Refresh data** takes a new sample. The sample time comes from the server and displays in the browser’s time zone.
+**Instance** samples the running database and the primary file volume. Check named pools separately. **Refresh data** takes a new sample. The sample time comes from the server and displays in the browser’s time zone.
 
 ![Sync admin connected to a writable PostgreSQL 19 primary using TLS](impl/drive/admin-instance.png)
 
@@ -109,6 +123,9 @@ The same-origin JSON endpoints are under `/admin/api`. Send the administrator ke
 | `GET /users` | Filter by `q`, `kind` (person or machine), `namespace` or `status`. Page with `offset` and `limit` (maximum 100). |
 | `GET /users/{id}` | Inspect one account by full hexadecimal ID. |
 | `PATCH /users/{id}` | Send a JSON object with `action`. Supported actions are `quota` with `bytes` (null restores the plan), `plan` with `name`, `suspend`, `restore`, `endSessions`, `endSession` with `session`, and `blockDevice` or `allowDevice` with `device`. |
+| `GET /users/{id}/storage` | List the owner’s spaces, policy, pool choices and move status. Pass `next` back as `after` for the next page. |
+| `PATCH /users/{id}/storage` | Send `previous` and `next` defaults. Reload and review on a conflict. |
+| `POST /users/{id}/storage/{space}` | Send the last observed operation `revision` (null for a new operation) and a `change`. A review with a null destination measures usage. See the [request handler](../crates/drive/src/admin/placement.rs). |
 | `GET /invitations` | List usable registration links without disclosing the secret codes. |
 | `POST /invitations` | Provide `label` and an integer `hours` from 1 through 168. The response contains the registration URL once. |
 | `DELETE /invitations/{id}` | Withdraw an unused invitation by digest. |

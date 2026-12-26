@@ -1,4 +1,10 @@
-# Use an existing directory in Drive
+# Filesystem libraries in Drive
+
+This guide covers the original `/v1/filesystem` interface. For a new
+setup, use a [native space](space-storage.md#attach-an-existing-directory-or-s3-prefix)
+to sync ordinary files or S3 keys with offline devices, version history
+and sharing. If migrating an existing library, complete the
+[migration checks](#check-a-library-before-migration) before attaching the source to a space.
 
 A **filesystem library** is a directory that Sync serves as ordinary files. Point Drive, an SMB share and a photo indexer at the same directory. A photo written by a camera importer appears in Drive after a scan. An edit saved from Drive appears on disk under its usual filename.
 
@@ -10,7 +16,8 @@ Choose the boundary per space.
 | --- | --- |
 | Keep the operator out of the contents | Ordinary encrypted Sync spaces, the default |
 | Give a specific application access to encrypted data | Grant a [service account](impl/machines.md) access and run an authorized client |
-| Use the same ordinary files from several applications | Configure a filesystem library below |
+| Sync an existing folder with other applications and offline devices | [Review a native plaintext import](space-storage.md#attach-an-existing-directory-or-s3-prefix) |
+| Keep serving an online-only filesystem library | Keep its mapping as described below |
 
 Attaching a library leaves encrypted spaces alone. Clients explicitly choose a library to upload to. Libraries are online, use revision checks and have independent history. They have no encrypted replica, public links, per-folder grants or offline CRDT merge. An external writer can disregard a conflict, so give write access only to trusted applications.
 
