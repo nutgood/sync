@@ -117,6 +117,7 @@ pub struct Subscription {
     retained: Option<(Progress, Catalog)>,
     journal: Option<Journal>,
     applying: bool,
+    suspend: bool,
     cursor: Option<Bytes>,
     catalog: Catalog,
     progress: Progress,
@@ -150,6 +151,7 @@ impl Subscription {
             retained: None,
             journal: None,
             applying: false,
+            suspend: false,
             cursor: None,
             catalog: Catalog::default(),
             progress: Progress::default(),
@@ -192,6 +194,13 @@ impl Subscription {
     /// An interrupted transport or lost acknowledgement alone does not.
     pub fn needs_snapshot(&self) -> bool {
         self.restart || self.applying
+    }
+
+    /// If a requested replacement failed before commit, distinguish an
+    /// actual loss of authority from a transient verification failure. In
+    /// the latter case reload the previous durable journal.
+    pub fn must_suspend(&self) -> bool {
+        self.suspend
     }
 
     /// An access decision or invalid evidence requires a replacement view.
@@ -237,6 +246,11 @@ impl Subscription {
     /// Suspend local results. The next poll requests exactly one replacement
     /// snapshot. Retain the previous cut as a lower bound, including on failure.
     pub fn invalidate(&mut self) {
+        self.suspend = true;
+        self.reset();
+    }
+
+    fn reset(&mut self) {
         self.applying = false;
         self.restart = true;
         self.retained = None;
@@ -721,6 +735,7 @@ impl Subscription {
                 return Err(err);
             }
             self.pages = sequence + 1;
+            self.suspend = false;
             self.acknowledge(lib).await?;
         }
         Ok(stats)
@@ -790,8 +805,14 @@ impl Subscription {
             let method = if compact { "compact" } else { "follow" };
             match lib.request::<_, Page>(method, &q).await {
                 Err(e) if e.code() == Some(&ErrorCode::CursorExpired) && q.cursor.is_some() => {
+                    // Compaction requires a matching global control head.
+                    // The ordinary feed can still advance past changes
+                    // affecting only unrelated audiences.
+                    if compact {
+                        compact = false;
+                        continue;
+                    }
                     self.invalidate();
-                    compact = false;
                     q.cursor = None;
                 }
                 result => break result,
@@ -812,12 +833,18 @@ impl Subscription {
             self.invalidate();
             return Err(invalid());
         }
+        if replace && !compact && self.cursor.is_some() {
+            self.suspend = true;
+        }
         // Cancellation during verification must not expose partial data
         // through catalog() or reuse an uncommitted cursor.
         self.applying = true;
         let result = self.apply(lib, page, bytes.len()).await;
         self.applying = false;
-        let stats = result.inspect_err(|_| self.invalidate())?;
+        let stats = result.inspect_err(|e| {
+            self.suspend |= Self::invalidates_view(e);
+            self.reset();
+        })?;
         Ok(Received {
             stats,
             bytes,
@@ -986,11 +1013,27 @@ impl Library {
     /// Follow a single page, persisting verified records and its cursor together
     /// in the SDK database. Repeat until [Progress::complete] is set.
     pub async fn follow(&self, sub: &mut Subscription, budget: u32) -> Result<Progress, Error> {
+        if sub.scope != self.scope {
+            return Err(invalid());
+        }
+        // The previous future may have been cancelled after the store
+        // committed but before the in-memory journal marker advanced.
+        if sub.applying || (sub.restart && !sub.must_suspend()) {
+            *sub = self
+                .subscribe(sub.filter, sub.expected.iter().copied())
+                .await?;
+        }
         let prefix = self.feed_key(sub.filter, b'f')?;
         let marker = self.feed_key(sub.filter, b'F')?;
         let received = match sub.receive(self, budget).await {
-            Err(e) if sub.needs_snapshot() && sub.scope == self.scope => {
-                self.suspend_journal(sub).await?;
+            Err(e) if sub.needs_snapshot() => {
+                if sub.must_suspend() {
+                    self.suspend_journal(sub).await?;
+                } else {
+                    *sub = self
+                        .subscribe(sub.filter, sub.expected.iter().copied())
+                        .await?;
+                }
                 return Err(e);
             }
             result => result?,
@@ -1001,10 +1044,18 @@ impl Library {
                 .persist_page(sub, &prefix, marker, received.replace, received.bytes)
                 .await;
             if let Err(e) = result {
-                sub.invalidate();
+                sub.reset();
+                if e.code() == Some(&ErrorCode::PolicyChanged) {
+                    // A different handle advanced the same store while
+                    // this page was in flight. Always reload its marker.
+                    sub.suspend = false;
+                } else if sub.must_suspend() {
+                    self.suspend_journal(sub).await?;
+                }
                 return Err(e);
             }
             sub.applying = false;
+            sub.suspend = false;
             if let Err(e) = sub.acknowledge(self).await {
                 if Subscription::invalidates_view(&e) {
                     sub.invalidate();

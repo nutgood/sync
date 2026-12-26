@@ -228,10 +228,17 @@ impl Binding {
                 self.invalidate()?;
                 return result;
             }
-            if !committing && sub.needs_snapshot() {
+            if !committing && sub.must_suspend() {
                 // Access was invalidated but even the first page of the
                 // replacement could not be fetched. Block an offline replay.
                 self.invalidate()?;
+                return result;
+            }
+            if !committing && sub.needs_snapshot() {
+                // A chain fetch during verification failed without any
+                // access invalidation. Keep the complete local cut and
+                // reconstruct the consumer from it on the next attempt.
+                self.validated = was_validated;
                 return result;
             }
             if committing && !committed || sub.needs_snapshot() {

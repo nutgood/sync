@@ -1432,7 +1432,7 @@ fn interrupted_compaction_keeps_offline_views_only_while_authority_is_unchanged(
         let file = dir.path().join("albums.sqlite");
         let conn = Connection::open(&file).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        let (mut lib, mut db, reader, mut view, _) =
+        let (mut lib, mut db, reader, mut view, policy) =
             albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
         let expected = [
             owner.sync.space("Family").await.unwrap().id(),
@@ -1454,6 +1454,18 @@ fn interrupted_compaction_keeps_offline_views_only_while_authority_is_unchanged(
             assert!(view.follow(&reader, big).await.unwrap().complete);
             assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
         }
+        // A private audience changed the library control head, but the
+        // reader's audiences are intact. The ordinary feed advances first.
+        let private = space(&owner, "Private", &[]).await;
+        let hidden = lib.collection(private, b"Not shared").await.unwrap();
+        let photo = lib.create(b"Private photo").await.unwrap();
+        lib.link(policy, &hidden, &photo, b"Private", vec![])
+            .await
+            .unwrap();
+        assert!(view.follow(&reader, small).await.unwrap().complete);
+        assert!(reader.follow(&mut sdk, small).await.unwrap().complete);
+        assert_eq!(sdk.catalog().unwrap().links.len(), 4);
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
         let prior = view.status().unwrap().cut;
         assert_eq!(value(&view), V::Integer(65));
         change(
@@ -1575,6 +1587,82 @@ fn lost_replacement_after_cursor_expiry_cannot_expose_the_old_view_on_restart() 
         assert_eq!(
             scalar(&view, "SELECT title FROM assets"),
             V::Text("Snow".into())
+        );
+    })
+}
+
+#[test]
+fn failed_chain_fetch_preserves_the_verified_cut_and_stale_handles_recover() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("view.sqlite");
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (lib, _db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let big = 1_048_576;
+        let mut sdk = reader.subscribe(None, []).await.unwrap();
+        assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
+        let prior = sdk.progress().cut;
+
+        // An update signed by a newly enrolled second device requires
+        // fetching the new chain during verification of the delta.
+        let second = env
+            .second_device(
+                &owner,
+                "Other",
+                DeviceOpts::default(),
+                fsync_client::KeyChoice::Primary,
+            )
+            .await;
+        let mut other = second.sync.reference_library(lib.scope()).unwrap();
+        other.refresh().await.unwrap();
+        let mut replica = Binding::replica(blank(), &other, policy, Tables::default()).unwrap();
+        change(
+            &mut replica,
+            "UPDATE assets SET title='After' WHERE title='Morning'",
+        );
+        assert_eq!(replica.flush(&mut other, 1).await.unwrap().accepted, 1);
+
+        let chain = "/v1/accounts/{account_id}/chain";
+        let visible = "SELECT count(*) FROM assets WHERE title='Morning'";
+        interrupt_before(&guest, chain);
+        assert!(view.follow(&reader, big).await.is_err());
+        assert_eq!(scalar(&view, visible), V::Integer(1));
+        interrupt_before(&guest, chain);
+        assert!(reader.follow(&mut sdk, big).await.is_err());
+        assert_eq!(sdk.catalog().unwrap().objects.len(), 2);
+        drop(view);
+        drop(sdk);
+        guest.net.set_offline(true);
+        let mut sdk = reader.subscribe(None, []).await.unwrap();
+        let mut stale = reader.subscribe(None, []).await.unwrap();
+        assert_eq!(sdk.progress().cut, prior);
+        assert_eq!(sdk.catalog().unwrap().objects.len(), 2);
+        let mut view = Binding::resume(Connection::open(file).unwrap(), &reader).unwrap();
+        assert!(view.replay(&reader).await.unwrap().complete);
+        assert_eq!(view.status().unwrap().cut, prior);
+        assert_eq!(scalar(&view, visible), V::Integer(1));
+
+        guest.net.set_offline(false);
+        let next = reader.follow(&mut sdk, big).await.unwrap();
+        assert!(next.complete && next.cut > prior);
+        // Simulate losing the in-memory update after committing to disk.
+        assert_eq!(
+            reader.follow(&mut stale, big).await.unwrap_err().code(),
+            Some(&ErrorCode::PolicyChanged)
+        );
+        assert_eq!(reader.follow(&mut stale, big).await.unwrap().cut, next.cut);
+        assert_eq!(stale.catalog().unwrap().objects.len(), 2);
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, visible), V::Integer(0));
+        assert_eq!(
+            scalar(&view, "SELECT count(*) FROM assets WHERE title='After'"),
+            V::Integer(1)
         );
     })
 }
