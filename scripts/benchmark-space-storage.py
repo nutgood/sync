@@ -7,6 +7,8 @@ SQLite databases. Defaults to 1 MB plus 24 small files on the local link.
 --full adds 10, 100 and 1,000 MB and four shaped links. --all-sizes uses
 the same workloads on loopback. --compare alternates two builds per case
 on identical inputs. Use an even number of trials to balance run order.
+--selection-only measures the ZIP workflow and records HTTP reads.
+--networks chooses specific links, e.g. --networks local remote mobile.
 """
 import argparse
 from copy import copy
@@ -81,11 +83,18 @@ def sample(r):
             "storageRatio": round((r["objectBytes"] + r["publicBytes"]) / total, 6)}
 
 
-def export(paths, output, links, workloads, trials):
+def export(paths, output, links, workloads, trials, selection_only=False):
     rows = {}
+    counts = ("singleReads", "groupedReads") if selection_only else ()
     for path in paths:
         for line in path.read_text().splitlines():
-            r = sample(json.loads(line))
+            raw = json.loads(line)
+            r = sample(raw)
+            if counts:
+                if (r["count"] != 24 or any(type(raw.get(k)) is not int or raw[k] < 0 for k in counts)
+                        or not sum(raw[k] for k in counts)):
+                    raise ValueError("Missing or invalid selection read counts")
+                r.update((k, raw[k]) for k in counts)
             key = (r["network"], r["layout"], r["confidentiality"], r["trial"], r["bytes"])
             if key in rows:
                 raise ValueError(f"Duplicate sample {key}")
@@ -94,7 +103,7 @@ def export(paths, output, links, workloads, trials):
     if set(keys) != set(rows):
         raise ValueError(f"Missing or unexpected samples: {set(keys) ^ set(rows)}")
     with output.open("x", newline="") as f:
-        writer = csv.DictWriter(f, FIELDS, lineterminator="\n")
+        writer = csv.DictWriter(f, (*FIELDS, *counts), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows[key] for key in keys)
 
@@ -164,6 +173,10 @@ def main():
     p.add_argument("out", type=Path, help="New directory to create for JSONL and CSV measurements")
     p.add_argument("--full", action="store_true")
     p.add_argument("--all-sizes", action="store_true")
+    p.add_argument("--selection-only", action="store_true",
+                   help="Only measure the selection of 24 small files, including request counts")
+    p.add_argument("--networks", choices=LINKS, nargs="+",
+                   help="Override the default network list for this run")
     p.add_argument("--compare", type=Path,
                    help="Baseline build directory containing drive, drive-web and dist-drive/")
     p.add_argument("--resume", action="store_true",
@@ -190,8 +203,10 @@ def main():
                      DRIVE / "dist-admin/index.html", DRIVE / "node_modules/.bin/playwright"):
             if not path.is_file():
                 p.error(f"Build or install {path} first")
-    links = list(LINKS) if args.full else ["local"]
-    sizes = [1, 10, 100, 1000] if args.full or args.all_sizes else [1]
+    links = args.networks or (list(LINKS) if args.full else ["local"])
+    if len(set(links)) != len(links):
+        p.error("Each network may only be selected once")
+    sizes = [] if args.selection_only else [1, 10, 100, 1000] if args.full or args.all_sizes else [1]
     if args.resume:
         if not args.out.is_dir() or (args.out / "transfers.csv").exists():
             p.error("Resume requires an unfinished report directory")
@@ -211,7 +226,8 @@ def main():
     # Validate every series before publishing either CSV.
     with tempfile.TemporaryDirectory(dir=args.out) as results:
         for name in builds:
-            export(paths[name], Path(results) / f"{name}.csv", links, workloads, args.trials)
+            export(paths[name], Path(results) / f"{name}.csv", links, workloads, args.trials,
+                   args.selection_only)
         for name in builds:
             output = args.out / f"{name}.csv"
             os.link(Path(results) / output.name, output)

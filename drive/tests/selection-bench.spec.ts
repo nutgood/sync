@@ -61,18 +61,21 @@ for (const network of enabled ? networks : []) {
       const sent=link.up.bytes-up;
       await peer.keyboard.press("Control+a");
       await expect(button(peer,"Download selected")).toBeVisible();
+      const reads=link.countReads();
       const down=link.down.bytes;
       const save=performance.now();
       const download=await benchmarkSave(peer,()=>button(peer,"Download selected").click(),timeout);
       const path=await download.path();
       const downloadMs=Math.round(performance.now()-save);
       const received=link.down.bytes-down;
+      const {singleReads,groupedReads}=reads;
+      expect(singleReads+groupedReads).toBeGreaterThan(0);
       await verifyArchive(path, paths, size);
       await download.delete();
       expect(sent).toBeGreaterThanOrEqual(size*count);
       expect(received).toBeGreaterThanOrEqual(size*count);
       const output = env.DRIVE_BENCH_OUTPUT === "download" ? "download" : undefined;
-      const result=JSON.stringify({...await storage?.sample(paths,size),backend,deployment,profile,network,...profiles[network],output,trial,count,size,localMs,uploadMs,downloadMs,sent,received});
+      const result=JSON.stringify({...await storage?.sample(paths,size),backend,deployment,profile,network,...profiles[network],output,trial,count,size,localMs,uploadMs,downloadMs,sent,received,singleReads,groupedReads});
       console.log("SELECTION",result);
       if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
     } finally {

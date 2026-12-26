@@ -52,6 +52,31 @@ class StorageMeasurements(unittest.TestCase):
             self.assertEqual(a[:2], b[:2])
             self.assertEqual((a[2], b[2]), ("before", "after"))
 
+    def test_selection_only_requires_http_observations_for_every_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.jsonl"
+            output = Path(tmp) / "selection.csv"
+            rows = [fixture(layout, mode) for layout in bench["LAYOUTS"] for mode in bench["MODES"]]
+            for row in rows:
+                del row["mb"], row["feedbackMs"]
+                row.update(count=24, size=64_000, singleReads=2, groupedReads=4)
+                if row["layout"] == "native" and row["confidentiality"] == "plaintext":
+                    row["publicBytes"] = 1_536_000
+
+            def export(counts):
+                path.write_text("\n".join(json.dumps(row | counts) for row in rows))
+                bench["export"]([path], output, ["home"], [1_536_000], 1, selection_only=True)
+
+            for bad in [dict(singleReads=-1), dict(groupedReads=None), dict(groupedReads=True),
+                        dict(singleReads=0, groupedReads=0)]:
+                with self.assertRaises(ValueError):
+                    export(bad)
+                self.assertFalse(output.exists())
+            export(dict(singleReads=48, groupedReads=0))
+            with output.open() as stream:
+                observed = [(r["singleReads"], r["groupedReads"]) for r in csv.DictReader(stream)]
+            self.assertEqual(observed, [("48", "0")] * 4)
+
     def test_resume_only_requests_missing_cells(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "rows"

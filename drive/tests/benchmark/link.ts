@@ -89,6 +89,7 @@ export async function relay() {
   const port = Number(backend);
   const sockets = new Set<Socket>();
   const up = new Lane(), down = new Lane();
+  let reads: {singleReads:number;groupedReads:number}|undefined;
   let connected = true;
   const server = createServer({allowHalfOpen:true}, client => {
     if (!connected) { client.destroy(); return; }
@@ -99,6 +100,19 @@ export async function relay() {
       socket.on("error", () => socket.destroy());
       socket.on("close", () => sockets.delete(socket));
     }
+    // This loopback benchmark uses HTTP/1.1. Count only request lines in
+    // the save interval. Playwright page listeners miss SharedWorker reads.
+    // Carry one partial line per socket in case a write splits the path.
+    let tail = "";
+    client.on("data",(chunk:Buffer)=>{
+      if (!reads) return;
+      const text=tail+chunk.toString("latin1");
+      for (const match of text.matchAll(/POST \/v1\/spaces\/[a-f0-9]{32}\/chunks\/read(-batch)? HTTP\/1\.1\r\n/g)) {
+        if (match[1]) reads.groupedReads++;
+        else reads.singleReads++;
+      }
+      tail=text.slice(Math.max(text.lastIndexOf("\n")+1,text.length-96));
+    });
     up.attach(client,host);
     down.attach(host,client);
   });
@@ -107,6 +121,10 @@ export async function relay() {
   const origin = "http://127.0.0.1:" + proxy;
   return {
     origin, up, down,
+    countReads() {
+      reads = {singleReads:0,groupedReads:0};
+      return reads;
+    },
     backend: "http://127.0.0.1:" + backend,
     web: "http://127.0.0.1:" + web,
     profile(name:Profile) {
