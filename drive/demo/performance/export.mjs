@@ -8,8 +8,8 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 const args = process.argv.slice(2);
 const sections = args.filter((arg) => arg.startsWith("--"));
-if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting", "--spaces"].includes(arg)))
-  throw new Error("Choose one of --drive, --sdk, --spaces or --hosting, or omit for all sections");
+if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting", "--spaces", "--albums"].includes(arg)))
+  throw new Error("Choose one of --drive, --sdk, --spaces, --albums or --hosting, or omit for all sections");
 const show = (section) => !sections.length || sections.includes("--" + section);
 const input = resolve(
   args.find((arg) => !arg.startsWith("--")) ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
@@ -113,6 +113,19 @@ try {
       await capture("Drive · " + name);
     }
   }
+  if (show("albums")) {
+    await go("albums");
+    for (const study of ["Reader", "Publisher"]) {
+      await click(study);
+      const operation = page.getByLabel("Album operation");
+      for (const value of await operation.locator("option").evaluateAll(options => options.map(o => o.value))) {
+        await operation.selectOption(value);
+        await capture("Albums · " + study);
+      }
+    }
+    await click("Large index");
+    await capture("Albums · Large index");
+  }
   if (show("spaces")) {
     await go("spaces");
     for (const link of ["local", "fiber", "remote", "home", "mobile"]) {
@@ -120,6 +133,16 @@ try {
       for (const size of ["1 MB", "10 MB", "100 MB", "1 GB", "24 files"]) {
         await click(size);
         await capture("Spaces · " + size + " · " + link);
+      }
+    }
+    for (const [study, metrics] of [
+      ["Local pairs", ["To peer", "Cold save", "Publication"]],
+      ["ZIP saves", ["Save time", "Read requests"]],
+    ]) {
+      await click(study);
+      for (const metric of metrics) {
+        await click(metric);
+        await capture(study + " · " + metric);
       }
     }
   }

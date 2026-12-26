@@ -55,7 +55,7 @@ try {
   // Each edition starts on its own tab and includes all other views and data.
   const landing = await page.locator("html").getAttribute("data-report");
   if (landing !== "drive") {
-    const title = { spaces: "Space transfers", clients: "Sync clients", hosting: "Native library transfers" }[landing];
+    const title = { albums: "One photo, many albums", spaces: "Space transfers", clients: "Sync clients", hosting: "Native library transfers" }[landing];
     assert.ok(title);
     await page.getByRole("heading", { name: title }).waitFor();
     await enter("drive");
@@ -178,6 +178,54 @@ try {
   await click("Release upgrade");
   assert.equal(await network.inputValue(), "remote");
   assert.equal(await page.locator(".rate").count(), 8);
+  await enter("albums");
+  const albumTrials = rawRuns(await samples("references"));
+  const earlierAlbums = rawRuns(await samples("reference-baseline", 'a[download="sync-reference-baseline.csv"]'));
+  const albumAction = page.getByLabel("Album operation");
+  const requests = n => n.toLocaleString("en-US");
+  const msLabel = ms => ms < 1 ? requests(Math.round(ms * 1000)) + " µs"
+    : ms < 100 ? ms.toLocaleString("en-US", { maximumFractionDigits: 1 }) + " ms" : format(ms);
+  const bytesLabel = n => {
+    if (n < 1000) return requests(n) + " B";
+    const unit = n >= 1e6 ? 1e6 : 1e3;
+    return (n / unit).toLocaleString("en-US", { maximumSignificantDigits: 3 }) + (unit === 1e6 ? " MB" : " kB");
+  };
+  for (const [group, count] of [["Reader", 6], ["Publisher", 7]]) {
+    await click(group);
+    const phases = await albumAction.locator("option").evaluateAll(options => options.map(o => o.value));
+    assert.equal(phases.length, count);
+    for (const phase of phases) {
+      await albumAction.selectOption(phase);
+      for (const [button, field, formatValue] of [
+        ["Time", "elapsedMs", msLabel], ["Requests", "requests", requests], ["Body bytes", "total", bytesLabel]
+      ]) {
+        await click(button);
+        const pick = (source, n) => source.filter(r =>
+          r.phase === phase && +r.albums === n && r.mode === "shared"
+        ).map(r => ({...r, total: +r.sent + +r.received}));
+        const expected = [1,10,100,1000].map(n => [earlierAlbums, albumTrials].map(data =>
+          formatValue(median(pick(data, n), field))).join(" "));
+        const actual = await page.locator(".row .values").allTextContents();
+        assert.deepEqual(actual.map(s => s.replaceAll(" ", "")), expected.map(s => s.replaceAll(" ", "")), phase + " " + field);
+        const small = phase === "import" || phase === "edit";
+        await page.locator(".rows .row").nth(small ? 0 : 3).click();
+        const value = formatValue(median(pick(albumTrials, small ? 1 : 1000), field));
+        assert.ok((await page.locator(".number").innerText()).startsWith(value + " "));
+      }
+      assert.equal(await page.locator(".table-panel tbody tr").count(),
+        ["import", "edit", "trash"].includes(phase) ? 3 : 0);
+    }
+  }
+  await click("Large index");
+  const large = rawRuns(await samples("reference-index"));
+  assert.equal(await page.locator(".rates div").count(), large.filter(r => r.phase === "progress" && r.table === "links").length);
+  const scans = page.locator(".table-panel tbody tr");
+  assert.equal(await scans.count(), 5);
+  const count = large.find(row => row.phase === "countAlbum");
+  assert.equal(+count.n, 50_000);
+  assert.equal(+count.pages, 25);
+  assert.deepEqual((await scans.last().locator("td").allTextContents()).slice(1, 3), ["50,000", "25"]);
+  assert.match(await page.locator(".number").first().innerText(), /2,100,000/);
   await enter("spaces");
   const spaceTrials = rawRuns(await samples("space-transfers"));
   await samples("space-baseline", 'a[download="sync-space-baseline.csv"]');
@@ -204,6 +252,44 @@ try {
         rows[0].layout === "native" ? format(median(rows, "publishedMs")) : "—",
       ]);
       assert.deepEqual(await page.locator(".details-panel dl > div:nth-child(-n+3) dd").allInnerTexts(), cells);
+    }
+  }
+
+  for (const [tab, source, measures] of [
+    ["Local pairs", "space-paired", [["To peer", "uploadMs"], ["Cold save", "downloadMs"], ["Publication", "publishedMs"]]],
+    ["ZIP saves", "space-zip", [["Save time", "downloadMs"], ["Read requests", "reads"]]],
+  ]) {
+    await click(tab);
+    const rows = rawRuns(await samples(source));
+    const earlier = rawRuns(await samples(source + "-before", 'a[download="sync-' + source + '-before.csv"]'));
+    const key = r => [r.network, r.layout, r.confidentiality, r.trial, r.bytes].join("/");
+    const old = new Map(earlier.map(r => [key(r), r]));
+    const zip = source === "space-zip";
+    const cases = zip ? ["local", "fiber", "home", "remote", "mobile"] : [1e6, 10e6, 100e6, 1000e6, 24 * 64000];
+    for (const [name, metric] of measures) {
+      await click(name);
+      const read = r => metric === "reads" ? +r.singleReads + +r.groupedReads : +r[metric];
+      const label = metric === "reads" ? requests : format;
+      const storage = page.getByLabel("Storage mode");
+      for (const mode of ["all", "managed-e2ee", "managed-plaintext", "native-e2ee", "native-plaintext"]) {
+        if (metric === "publishedMs" && mode.startsWith("managed")) continue;
+        await storage.selectOption(mode);
+        const expected = cases.map(id => {
+          const matches = rows.filter(r => (zip ? r.network === id : +r.bytes === id) &&
+            (metric !== "publishedMs" || r.layout === "native") &&
+            (mode === "all" || r.layout + "-" + r.confidentiality === mode));
+          const values = matches.map(r => ({ old: read(old.get(key(r))), next: read(r) }));
+          const gains = values.map(r => ({ percent: 100 * (r.next / r.old - 1) }));
+          const n = median(gains, "percent");
+          const pct = Math.abs(n) < 0.05 ? "0%" : (n < 0 ? "−" : "+") +
+            Math.abs(n).toLocaleString("en-US", {maximumFractionDigits: 1}) + "%";
+          const wins = values.filter(r => r.next < r.old).length;
+          return [label(median(values, "old")), label(median(values, "next")), pct, wins + " / " + values.length];
+        });
+        const actual = await page.locator(".observation").evaluateAll(list => list.map(el =>
+          [...el.querySelectorAll(".prior, .after, .delta, .wins")].map(cell => cell.innerText)));
+        assert.deepEqual(actual, expected, name + " · " + mode);
+      }
     }
   }
 
@@ -551,6 +637,7 @@ try {
   await page.waitForURL(/#hosting\/reconnects$/);
   for (const [path, csv] of [
     ["drive/earlier", "streaming"], ["drive/upgrade", "split-transfers"],
+    ["albums/reader", "references"], ["albums/index", "reference-index"],
     ["clients/exports", "exports"], ["hosting/reconnects", "reconnects"],
   ]) {
     await page.goto(pathToFileURL(input).href + "#" + path);
@@ -574,9 +661,15 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "earlier", "spaces", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
+    for (const tab of ["drive", "earlier", "spaces", "paired", "zip", "albums", "publisher", "index", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
       const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", reconnects: "Reconnects", recovery: "Recovery" }[tab];
-      await enter(tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      const space = { spaces: "Overview", paired: "Local pairs", zip: "ZIP saves" }[tab];
+      const album = { albums: "Reader", publisher: "Publisher", index: "Large index" }[tab];
+      await enter(space ? "spaces" : album ? "albums" : tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      if (space) await click(space);
+      if (album) await click(album);
+      if (tab === "publisher") await albumAction.selectOption("import");
+      if (tab === "albums") await albumAction.selectOption("reconnect");
       if (hosting) await click(hosting);
       if (tab === "drive") await click("Release upgrade");
       if (tab === "earlier") await click("Earlier clients");
@@ -590,7 +683,7 @@ try {
       await page.locator("details").evaluate((details) => (details.open = true));
       const overflow = await page.evaluate(() => {
         const sizes = document.querySelectorAll(
-          "body,.top,nav,main,.panel,.legend,.choices,.choices button,.bar-row,table,.method",
+          "body,.top,nav,main,.panel,.observation,.legend,.choices,.choices button,.bar-row,table,.method",
         );
         return Array.from(sizes)
           .filter((el) => el.scrollWidth > el.clientWidth + 2)
@@ -609,7 +702,7 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     engine.name(),
-    "verified SDK, Drive, space, link, storage, API, hosting and capacity charts, CSV data and widths",
+    "verified SDK, Drive, space, album, link, storage, API, hosting and capacity charts, CSV data and widths",
   );
 } finally {
   await browser.close();

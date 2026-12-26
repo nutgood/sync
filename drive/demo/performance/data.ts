@@ -26,10 +26,24 @@ import destinations from "../../../docs/impl/benchmarks/destinations.csv?raw";
 import exportsTable from "../../../docs/impl/benchmarks/exports.csv?raw";
 import servers from "../../../docs/impl/benchmarks/servers.csv?raw";
 
+import spacePaired from "../../../docs/impl/benchmarks/space-paired.csv?raw";
+import spacePairedBefore from "../../../docs/impl/benchmarks/space-paired-before.csv?raw";
+import spaceZip from "../../../docs/impl/benchmarks/space-zip.csv?raw";
+import spaceZipBefore from "../../../docs/impl/benchmarks/space-zip-before.csv?raw";
 import spaceTransfers from "../../../docs/impl/benchmarks/space-transfers.csv?raw";
+import references from "../../../docs/impl/benchmarks/references.csv?raw";
+import referenceBaseline from "../../../docs/impl/benchmarks/reference-baseline.csv?raw";
+import referenceIndex from "../../../docs/impl/benchmarks/reference-index.csv?raw";
 import spaceBaseline from "../../../docs/impl/benchmarks/space-baseline.csv?raw";
 
 export const sources = {
+  references,
+  "reference-baseline": referenceBaseline,
+  "reference-index": referenceIndex,
+  "space-paired": spacePaired,
+  "space-paired-before": spacePairedBefore,
+  "space-zip": spaceZip,
+  "space-zip-before": spaceZipBefore,
   "space-transfers": spaceTransfers,
   "space-baseline": spaceBaseline,
   clients,

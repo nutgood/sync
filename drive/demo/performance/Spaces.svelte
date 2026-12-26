@@ -3,8 +3,10 @@
   import Choice from "./Choice.svelte";
   import { sources } from "./data";
   import { clock, difference, size } from "./format";
-  import { bandwidth, networks, payloads, spaceReport } from "./spaces";
+  import SpacePairs from "./SpacePairs.svelte";
+  import { bandwidth, networks, payloads, spaceReport, spaceStudies } from "./spaces";
 
+  let { study, select }: { study: string; select: (key: string) => void } = $props();
   let network = $state("home");
   let payload = $state("100");
   let metric = $state("time");
@@ -18,11 +20,13 @@
     <h1>Space transfers</h1>
     <p>One Drive upload, two devices. Compare privacy and storage choices on the same link.</p>
   </div>
+  <Choice label="Space study" options={spaceStudies} value={study} {select} />
+</header>
+{#if study === "matrix"}
+<div class="controls">
   <Choice label="Transfer measure" value={metric}
     options={[{ key: "time", label: "Time" }, { key: "rate", label: "Throughput" }]}
     select={(value) => (metric = value)} />
-</header>
-<div class="controls">
   <Choice label="Space selection" options={payloads} value={payload} select={key => (payload = key)} />
   <div class="select">
     <select bind:value={network} aria-label="Space network">
@@ -111,6 +115,11 @@
     Storage counts Sync object and native file bytes, excluding database and filesystem overhead.</p>
   <a href={before} download="sync-space-baseline.csv"><Download size={16} />Earlier measurements · CSV</a>
 </details>
+{:else}
+  {#key study}
+    <SpacePairs zip={study === "zip"} />
+  {/key}
+{/if}
 <style>
   .chart-heading, .pair, .stat h3, dl div, .explanation a {
     display: flex;

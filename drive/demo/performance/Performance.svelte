@@ -2,6 +2,7 @@
   import {
     ArrowLeftRight,
     Layers,
+    Images,
     Braces,
     HardDrive,
     Server,
@@ -19,6 +20,9 @@
   import Choice from "./Choice.svelte";
   import Transfers from "./Transfers.svelte";
   import Spaces from "./Spaces.svelte";
+  import { spaceStudies } from "./spaces";
+  import Albums from "./Albums.svelte";
+  import { studies as albumStudies } from "./albums";
   import Clients from "./Clients.svelte";
   import Destinations from "./Destinations.svelte";
   import Documents from "./Documents.svelte";
@@ -34,6 +38,7 @@
   const tabs = [
     { name: "Drive", icon: ArrowLeftRight, key: "drive" },
     { name: "Spaces", icon: Layers, key: "spaces" },
+    { name: "Albums", icon: Images, key: "albums" },
     { name: "SDK", icon: Braces, key: "clients" },
     { name: "Storage", icon: HardDrive, key: "transfers" },
     { name: "Office", icon: FileText, key: "office" },
@@ -46,6 +51,8 @@
   let hosting = $state("libraries");
   const active = $derived(studies.find((view) => view.key === hosting)!);
   let study = $state("browser");
+  let albumStudy = $state("reader");
+  let spaceStudy = $state("matrix");
   let dark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   let objects = $state(false);
   let upgrade = $state(true);
@@ -53,6 +60,8 @@
   let nextWrite = 0;
 
   function showStudy(key: string) {
+    if (selection === "spaces" && spaceStudies.some(s => s.key === key)) spaceStudy = key;
+    if (selection === "albums" && albumStudies.some(s => s.key === key)) albumStudy = key;
     if (selection === "hosting" && studies.some(s => s.key === key)) hosting = key;
     if (selection === "clients" && suites.some(s => s.key === key)) study = key;
     if (selection === "drive" && ["upgrade", "earlier"].includes(key)) upgrade = key === "upgrade";
@@ -87,8 +96,10 @@
   let throughput = $state(false);
   let file: Source = $derived.by(() => {
     switch (selection) {
+      case "albums":
+        return albumStudy === "index" ? "reference-index" : "references";
       case "spaces":
-        return "space-transfers";
+        return spaceStudy === "matrix" ? "space-transfers" : spaceStudy === "zip" ? "space-zip" : "space-paired";
       case "clients":
         return study === "destinations" || study === "exports" || study === "servers" ? study : "clients";
       case "drive":
@@ -158,7 +169,9 @@
         bind:mb={selectionSize}
       />
     {:else if selection === "spaces"}
-      <Spaces />
+      <Spaces study={spaceStudy} select={chooseStudy} />
+    {:else if selection === "albums"}
+      <Albums study={albumStudy} select={chooseStudy} />
     {:else if selection === "clients"}
       <header class="intro">
         <div>

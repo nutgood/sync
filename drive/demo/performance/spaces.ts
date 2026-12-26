@@ -89,3 +89,56 @@ export function spaceReport(link: string, key: string, rate: boolean) {
   });
   return { groups, charts, trials };
 }
+
+export const spaceStudies = [
+  { key: "matrix", label: "Overview" },
+  { key: "paired", label: "Local pairs" },
+  { key: "zip", label: "ZIP saves" },
+];
+
+const pairCount = 6;
+const local = { base: rows("space-paired-before", 120), test: rows("space-paired", 120) };
+const zipRuns = { base: rows("space-zip-before", 120), test: rows("space-zip", 120) };
+
+function matchTrials(link: string, key: string, mode: Mode, zip: boolean) {
+  const { base, test } = zip ? zipRuns : local;
+  const old = samples(base, link, key, mode, pairCount);
+  const recent = samples(test, link, key, mode, pairCount);
+  const protocol = current.find(r => r.network === link)!;
+  return old.map(first => {
+    const next = recent.find(r => r.trial === first.trial);
+    if (!next || !Number.isInteger(+first.trial) || +first.trial < 1 || +first.trial > pairCount ||
+      [first, next].some(r => ["up", "down", "rtt"].some(k => r[k] !== protocol[k])))
+      throw new Error("Unmatched Drive transfer trials");
+    return { first, next };
+  });
+}
+
+const time = (r: Row, metric: string) => metric === "reads" ? +r.singleReads + +r.groupedReads : +r[metric];
+
+export function pairReport(zip: boolean, metric: string, modeKey: string) {
+  const active = modes.filter(m => (modeKey === "all" || modeKey === m.layout + "-" + m.privacy) &&
+    (metric !== "publishedMs" || m.layout === "native"));
+  const options = zip ? networks.map(key => ({ key, label: profiles[key] })) : payloads;
+  const groups = options.map(({ key, label }) => {
+    const trials = active.flatMap(mode => matchTrials(zip ? key : "local", zip ? "batch" : key, mode, zip));
+    const values = trials.map(({ first, next }) => {
+      const a = time(first, metric), b = time(next, metric);
+      if (!(a > 0 && b > 0)) throw new Error("Incomplete Drive comparison");
+      return (b / a - 1) * 100;
+    });
+    const first = median(trials.map(p => time(p.first, metric)));
+    const next = median(trials.map(p => time(p.next, metric)));
+    const change = median(values);
+    return {
+      label, key, first, next, change, values, wins: values.filter(v => v < 0).length,
+      link: zip ? bandwidth(key).split(" · ").slice(1).join(" · ") : "",
+    };
+  });
+  const all = groups.flatMap(g => g.values);
+  return {
+    groups, count: all.length, wins: all.filter(v => v < 0).length,
+    median: median(all), max: Math.max(...groups.flatMap(g => [g.first, g.next])),
+    span: Math.max(10, Math.ceil(Math.max(...all.map(Math.abs)) / 10) * 10),
+  };
+}
