@@ -96,7 +96,7 @@ impl Request<'_> {
         let album = live_album(tx, self.id, &k.collection)?;
         let auth = self.auth(tx, album.audience, need)?;
         if let Action::Annotate(a) = action {
-            if space_epoch(&auth)? != a.audience {
+            if self.space_epoch(tx, &auth)? != a.audience {
                 return Err(changed());
             }
             if self.account()? != lib.owner {

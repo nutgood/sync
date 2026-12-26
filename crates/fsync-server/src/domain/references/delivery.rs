@@ -82,7 +82,7 @@ pub fn deliver(
         let (_, row, object, space) = active_path(tx, id, &e.path)?;
         if e.sealed.0.len() != KEM_WRAP_LEN
             || space != e.audience.space
-            || space_epoch(&req.auth(tx, space, Need::Owner)?)? != e.audience
+            || req.owner_epoch(tx, space)? != e.audience
             || req.certificate(tx, &e.audience)?.statement.digest() != e.certificate
         {
             return Err(changed());
@@ -198,7 +198,7 @@ impl Request<'_> {
                 return Err(ApiError::not_found());
             }
             let auth = self.auth(tx, audience, Need::Read)?;
-            Some((row, space_epoch(&auth)?))
+            Some((row, self.space_epoch(tx, &auth)?))
         } else {
             self.owner(tx, lib)?;
             None

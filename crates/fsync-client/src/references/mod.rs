@@ -327,21 +327,11 @@ impl Library {
         {
             return Err(Error::KeyUnavailable);
         }
-        Ok(Epoch {
-            space,
-            length: v.state.len(),
-            hash: Hash32(v.state.head_hash().0),
-            epoch: v.state.current_epoch().ok_or(Error::KeyUnavailable)?,
-        })
+        Epoch::at(&v.state, v.state.len()).ok_or(Error::KeyUnavailable)
     }
-
     fn check_epoch(&self, epoch: &Epoch) -> Result<(), Error> {
         let v = self.view(epoch.space)?;
-        if epoch.length == 0
-            || epoch.length > v.state.len()
-            || v.state.hash_at(epoch.length - 1).0 != epoch.hash.0
-            || v.state.epoch_at(epoch.length).map(|x| x.0) != Some(epoch.epoch)
-        {
+        if Epoch::at(&v.state, epoch.length).as_ref() != Some(epoch) {
             return Err(invalid());
         }
         Ok(())

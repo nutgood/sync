@@ -955,3 +955,60 @@ fn enrollment_and_duplicate_survive_lost_replies() {
         assert!(lib.pending().await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn space_checkpoints_do_not_change_access_or_invalidate_staged_edits() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = owner.sync.space("Family").await.unwrap();
+        let source = owner.sync.space("Private library").await.unwrap();
+        put(&family, "/check", b"Family").await;
+        put(&source, "/note", b"Private").await;
+        owner.flush().await;
+        let space = invite_and_join(&owner, &family, "/", &bob, Role::Reader, "/check").await;
+        let mut lib = create(&owner).await;
+        let reader = bob.sync.reference_library(lib.scope()).unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(space, b"Family").await.unwrap();
+        let photo = lib.create(b"Snow").await.unwrap();
+        let link = lib
+            .link(policy, &album, &photo, b"Caption", vec![])
+            .await
+            .unwrap();
+        let path = Path {
+            kind: Recipient::Link,
+            id: link.id,
+        };
+        let first = lib.revision(&photo).unwrap();
+        let head = lib.refresh().await.unwrap();
+        let edit = lib.prepare_update(&photo, b"First snow").unwrap();
+        for s in [&family, &source] {
+            put(s, "/checkpoint", b"Independent").await;
+            owner.flush().await;
+            s.checkpoint_now().await.unwrap();
+            assert_eq!(lib.refresh().await.unwrap(), head);
+            assert_eq!(
+                title(reader.read(&photo, first, Some(&path)).await.unwrap()),
+                b"Snow"
+            );
+        }
+        let updated = lib.submit(edit).await.unwrap();
+        assert_eq!(head, updated.policy);
+        assert_eq!(
+            title(
+                reader
+                    .read(&photo, updated.record, Some(&path))
+                    .await
+                    .unwrap()
+            ),
+            b"First snow"
+        );
+        lib.checkpoint().await.unwrap();
+    });
+}

@@ -22,6 +22,30 @@ impl Policy {
 }
 
 impl Epoch {
+    /// Canonical access head at a verified prefix. Invitations do not admit
+    /// a member until a signed admission. A content checkpoint never changes
+    /// membership, key material or the minimum accepted engine.
+    pub fn at(view: &crate::keyring::state::KeyringState, length: u32) -> Option<Self> {
+        use crate::keyring::KeyringKind::*;
+        if length > view.len() {
+            return None;
+        }
+        for n in (0..length).rev() {
+            match view.kind_at(n)? {
+                Checkpoint | Invite => continue,
+                Genesis | Member | Epoch | AccountKey | Policy => {
+                    return Some(Self {
+                        space: view.space_id(),
+                        length: n + 1,
+                        hash: Hash32(view.hash_at(n).0),
+                        epoch: view.epoch_at(n + 1)?.0,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     fn valid(&self) -> bool {
         !self.space.is_zero() && self.length > 0 && !self.hash.is_zero()
     }

@@ -34,22 +34,6 @@ fn conflict() -> ApiError {
     ApiError::new(ErrorCode::RevisionConflict)
 }
 
-fn head(space: SpaceId, h: &tables::HeadRow) -> Epoch {
-    Epoch {
-        space,
-        length: h.keyring_len,
-        hash: Hash32(h.keyring_hash),
-        epoch: h.epoch,
-    }
-}
-
-fn space_epoch(s: &SpaceAuth) -> ApiResult<Epoch> {
-    Ok(head(
-        SpaceId(s.space_id),
-        s.head.as_ref().ok_or_else(changed)?,
-    ))
-}
-
 /// Called even when a serving process temporarily disables new shared requests.
 /// A membership write can never bypass the control log for an enrolled audience.
 pub(crate) fn keyring_changed(
@@ -69,8 +53,16 @@ pub(crate) fn keyring_changed(
         h.and_then(|(_, state)| audience_deadline(state, state.len())),
     )?;
     let (change, hash) = match h {
-        Some((row, _)) => {
-            let epoch = head(space, row);
+        Some((row, state)) => {
+            let epoch = Epoch::at(state, row.keyring_len).ok_or_else(bad)?;
+            let previous = cbor::<Epoch>(tx, audience_key(id, space))?.ok_or_else(bad)?;
+            if previous == epoch {
+                return Ok(());
+            }
+            if previous.space != space || epoch.space != space || previous.length >= epoch.length {
+                return Err(bad());
+            }
+            put_cbor(tx, audience_key(id, space), &epoch)?;
             let digest = epoch.digest();
             (Change::Keyring(epoch), digest)
         }
@@ -113,6 +105,20 @@ impl Request<'_> {
         )
     }
 
+    fn space_epoch(&self, tx: &mut (impl ReadTx + ?Sized), auth: &SpaceAuth) -> ApiResult<Epoch> {
+        let view = self
+            .state
+            .keyrings
+            .load(tx, &auth.space_id)?
+            .ok_or_else(changed)?;
+        Epoch::at(&view, view.len()).ok_or_else(changed)
+    }
+
+    fn owner_epoch(&self, tx: &mut (impl ReadTx + ?Sized), space: SpaceId) -> ApiResult<Epoch> {
+        let auth = self.auth(tx, space, Need::Owner)?;
+        self.space_epoch(tx, &auth)
+    }
+
     fn library(&self, tx: &mut (impl ReadTx + ?Sized)) -> ApiResult<Library> {
         let lib: Library = load(tx, key(LIBRARY, self.id))?.ok_or_else(ApiError::not_found)?;
         let row = tables::space::T
@@ -147,17 +153,13 @@ impl Request<'_> {
             || plan.namespace != source.space.namespace
             || plan.readable
                 != (source.space.confidentiality == fsync_proto::Confidentiality::Plaintext)
-            || plan.source != space_epoch(&source)?
+            || plan.source != self.space_epoch(tx, &source)?
         {
             return Err(changed());
         }
         self.first_deadline(tx, plan.source.space)?;
         put_cbor(tx, origin(plan.source.space), &self.id)?;
-        put_cbor(
-            tx,
-            audience_key(self.id, plan.source.space),
-            &plan.source.space,
-        )?;
+        put_cbor(tx, audience_key(self.id, plan.source.space), &plan.source)?;
         Ok(Library {
             owner: self.account()?,
             source: plan.source.space,
@@ -189,7 +191,7 @@ impl Request<'_> {
             || auth.space.namespace != lib.namespace
             || (auth.space.confidentiality == fsync_proto::Confidentiality::Plaintext)
                 != lib.readable
-            || space_epoch(&auth)? != *expected
+            || self.space_epoch(tx, &auth)? != *expected
         {
             return Err(changed());
         }
@@ -197,7 +199,7 @@ impl Request<'_> {
             None => {
                 self.first_deadline(tx, expected.space)?;
                 put_cbor(tx, origin(expected.space), &self.id)?;
-                put_cbor(tx, audience_key(self.id, expected.space), &expected.space)?;
+                put_cbor(tx, audience_key(self.id, expected.space), expected)?;
             }
             Some(id) if id != self.id => return Err(conflict()),
             _ => (),

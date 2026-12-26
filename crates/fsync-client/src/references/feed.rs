@@ -845,7 +845,7 @@ impl Subscription {
             .space;
         let epoch = &self.audience.get(&space).ok_or_else(invalid)?.0;
         let view = lib.view(space)?;
-        if view.state.len() != epoch.length {
+        if Epoch::at(&view.state, view.state.len()).as_ref() != Some(epoch) {
             return Err(changed());
         }
         let me = lib.inner.ready_identity()?;

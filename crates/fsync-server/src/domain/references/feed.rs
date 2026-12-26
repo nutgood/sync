@@ -70,7 +70,7 @@ pub fn attest(
     for scope in &q.scopes {
         let space = scope.audience.space;
         if cbor::<LibraryId>(tx, origin(space))? != Some(id)
-            || space_epoch(&req.auth(tx, space, Need::Owner)?)? != scope.audience
+            || req.owner_epoch(tx, space)? != scope.audience
             || scope.sets.count != scope.heads.count
             || scope.sets.index != scope.heads.index
             || scope.sets.index >= scope.sets.count
@@ -307,7 +307,7 @@ impl Scan<'_> {
         if let Some(expiry) = auth.member.as_ref().and_then(|m| m.expiry_ms) {
             self.expires = self.expires.min(expiry);
         }
-        let epoch = space_epoch(&auth)?;
+        let epoch = self.req.space_epoch(tx, &auth)?;
         self.epochs.insert(space, Some(epoch.clone()));
         Ok(epoch)
     }
@@ -322,7 +322,7 @@ impl Scan<'_> {
         let id = c.library;
         Ok(Some(match c.stage {
             0 => {
-                let space = decode::<SpaceId>(v)?;
+                let space = decode::<Epoch>(v)?.space;
                 if let Some(album) = c.filter
                     && !load::<Album>(tx, alias(ALBUM, id, album))?
                         .is_some_and(|a| !a.closed && a.audience == space)
