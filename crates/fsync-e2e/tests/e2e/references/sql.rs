@@ -2104,3 +2104,69 @@ fn cancellation_after_expiry_suspends_offline_access_before_refetch() {
 fn cancellation_during_replacement_suspends_offline_access_before_verification() {
     run_local(dropped_follow_during_invalidation(false))
 }
+
+#[test]
+fn deletion_holds_repair_of_an_album_link_created_on_another_owner_device() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        change(&mut db, "DELETE FROM album_assets");
+        db.flush(&mut lib, 4).await.unwrap();
+        consume(&mut view, &reader).await;
+        // Commit an add to Vacation but drop its receipt. The local owner
+        // remains unaware of both accepted links.
+        change(
+            &mut db,
+            "INSERT INTO album_assets VALUES(x'02',x'10',1,'Trip')",
+        );
+        let lost = owner
+            .net
+            .on_http(Matcher::any("/v1/references/commit"), |_, _| Action::Drop);
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        owner.net.remove(lost);
+        let second = env
+            .second_device(
+                &owner,
+                "Other",
+                DeviceOpts::default(),
+                fsync_client::KeyChoice::Primary,
+            )
+            .await;
+        let mut other = second.sync.reference_library(lib.scope()).unwrap();
+        other.refresh().await.unwrap();
+        let mut replica = Binding::replica(blank(), &other, policy, Tables::default()).unwrap();
+        change(
+            &mut replica,
+            "INSERT INTO album_assets SELECT albums.id,assets.id,1,'Family' FROM albums,assets
+            WHERE albums.name='Family' AND assets.title='Morning'",
+        );
+        interrupt_before(&second, "/v1/references/deliver");
+        assert!(replica.flush(&mut other, 1).await.is_err());
+        assert_eq!(replica.status().unwrap().deliveries, 1);
+        change(&mut db, "DELETE FROM albums WHERE id=x'01'");
+        // The stale receipt triggers repair from the owner journal, which
+        // knows about Family even though it has never reached the SQL view.
+        let result = db.flush(&mut lib, 1).await.unwrap();
+        assert_eq!((result.accepted, result.pending), (1, 1));
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(&view, &format!("{ALBUM_ROWS} WHERE {FAMILY}")),
+            V::Integer(0)
+        );
+        let result = db.flush(&mut lib, 4).await.unwrap();
+        assert_eq!(
+            (result.deliveries, result.pending, result.conflicts),
+            (0, 0, 0)
+        );
+        consume(&mut view, &reader).await;
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(1));
+        assert_eq!(
+            scalar(&view, "SELECT name FROM albums"),
+            V::Text("Vacation".into())
+        );
+    })
+}

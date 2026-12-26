@@ -552,16 +552,49 @@ impl Library {
     /// A caller with a durable outbox can advance the application mapping
     /// now and retain just the delivery job until the next successful retry.
     pub async fn publish_retained(&mut self, p: &Pending) -> Result<Publication, Error> {
+        self.publish_retained_except(p, &BTreeSet::new()).await
+    }
+
+    /// Hold delivery to collections queued for removal, including links
+    /// created by another device that have not reached the local projection.
+    /// Each pair identifies the exact collection alias and incarnation.
+    /// Admission still returns a receipt. Retry delivery after the removal.
+    pub async fn publish_retained_except(
+        &mut self,
+        p: &Pending,
+        held: &BTreeSet<(RefId, u64)>,
+    ) -> Result<Publication, Error> {
         match self.admit(p).await? {
             Admission::Rejected(error) => Ok(Publication::Rejected(error)),
             Admission::Accepted(receipt) => {
-                let delivery = self.finish_publication(p, &receipt).await;
+                let delivery = self.finish_publication(p, &receipt, held).await;
                 Ok(Publication::Committed { receipt, delivery })
             }
         }
     }
 
-    async fn finish_publication(&mut self, p: &Pending, receipt: &Receipt) -> Result<(), Error> {
+    fn check_delivery(&self, path: &Path, held: &BTreeSet<(RefId, u64)>) -> Result<(), Error> {
+        if !held.is_empty() && path.kind == Recipient::Link {
+            let link = &self.graph.links.get(&path.id).ok_or_else(changed)?.1;
+            let collection = &link.key.collection;
+            if held.contains(&(collection.id, collection.incarnation)) {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_publication(
+        &mut self,
+        p: &Pending,
+        receipt: &Receipt,
+        held: &BTreeSet<(RefId, u64)>,
+    ) -> Result<(), Error> {
+        if !held.is_empty() && self.graph.policy() == receipt.policy && receipt.existing.is_none() {
+            for item in &p.0.openings {
+                self.check_delivery(&item.envelope.path, held)?;
+            }
+        }
         if let Err(e) = self.release(p, receipt).await {
             // Only an operation proven committed above can be repaired. Never
             // rebase or silently re-submit a rejected edit. Re-derive current
@@ -582,7 +615,14 @@ impl Library {
             };
             if self.graph.revision(object).is_ok() {
                 let mut blocked = false;
-                for (path, epoch) in self.graph.grants(object)? {
+                let grants = self.graph.grants(object)?;
+                // A policy change may have added a missing path since this
+                // operation was admitted. Recheck the refreshed graph before
+                // publishing any of the replacement envelopes.
+                for (path, _) in &grants {
+                    self.check_delivery(path, held)?;
+                }
+                for (path, epoch) in grants {
                     if self.inspect(&epoch, std::slice::from_ref(&path)).await?[0] {
                         continue;
                     }

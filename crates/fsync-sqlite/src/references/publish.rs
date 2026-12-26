@@ -3,6 +3,7 @@
 use super::*;
 use fsync_client::references::{Admission, NewRow, Publication, Receipt};
 use fsync_proto::ErrorCode;
+use std::collections::BTreeSet;
 
 /// One logical command. A source deletion includes its implicit link removals.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -643,6 +644,21 @@ impl Binding {
         }
     }
 
+    // Include pending collection deletions even when no associated links
+    // have reached the projection on this particular owner device.
+    fn held_collections(&self) -> Result<BTreeSet<(RefId, u64)>> {
+        Ok(self
+            .engine
+            .conn
+            .prepare_cached(
+                "SELECT m.alias,m.incarnation FROM __fsync_ref_queue q
+            JOIN __fsync_ref_map m ON m.kind=2 AND m.local=q.album AND m.active=1
+            WHERE q.kind=2 AND q.action=3",
+            )?
+            .query_map([], |r| Ok((RefId(r.get(0)?), r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     // These jobs have receipts. Never re-prepare or supersede them as
     // ordinary local edits. Try each at most once per pass, oldest first.
     async fn retry_deliveries(&self, lib: &mut Library, limit: usize) -> Result<()> {
@@ -651,6 +667,10 @@ impl Binding {
         let jobs=db.prepare_cached("SELECT operation,record FROM __fsync_ref_delivery ORDER BY attempts,rowid LIMIT ?1")?
             .query_map([limit.min(64)],|r|Ok((RefId(r.get(0)?),Hash32(r.get(1)?))))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let held = self.held_collections()?;
         for (id, record) in jobs {
             self.check(lib)?;
             let p = lib.staged(id).await?.ok_or(Error::MissingDependency)?;
@@ -678,7 +698,8 @@ impl Binding {
             let delivery = if withdrawn {
                 Ok(())
             } else {
-                let Publication::Committed { delivery, .. } = lib.publish_retained(&p).await?
+                let Publication::Committed { delivery, .. } =
+                    lib.publish_retained_except(&p, &held).await?
                 else {
                     return Err(Error::InvalidChange);
                 };
@@ -881,9 +902,12 @@ impl Binding {
             [],
             |r| r.get::<_, bool>(0),
         )?;
-        if !defer_deliveries {
+        let held = if defer_deliveries {
+            self.held_collections()?
+        } else {
             self.retry_deliveries(lib, limit).await?;
-        }
+            BTreeSet::new()
+        };
         let mut accepted = 0;
         let mut attempted = 0;
         let mut cursor = 0;
@@ -1012,7 +1036,7 @@ impl Binding {
                             }
                         }
                     } else {
-                        lib.publish_retained(&p).await?
+                        lib.publish_retained_except(&p, &held).await?
                     };
                 match publication {
                     Publication::Rejected(e) => {
