@@ -392,7 +392,8 @@ impl Binding {
                 let (ep, head) = album()?;
                 // Delete targets a specific incarnation regardless of label
                 // revisions, including those produced by key rotation.
-                if d.kind == Rename && lib.collection_revision(&ep)? != head {
+                if d.kind == Rename && !lib.unchanged_metadata(head, lib.collection_revision(&ep)?)
+                {
                     return Err(Error::Stale);
                 }
                 if d.kind == Rename {
@@ -417,7 +418,7 @@ impl Binding {
                 if d.target.is_some_and(|target| target != id)
                     || (d.kind == Annotate
                         && (d.expected.is_some_and(|expected| expected != head)
-                            || lib.link_revision(&key)? != head))
+                            || !lib.unchanged_metadata(head, lib.link_revision(&key)?)))
                 {
                     return Err(Error::Stale);
                 }
@@ -561,13 +562,21 @@ impl Binding {
             Action::Annotate(a) => {
                 // A reader can lose access after sending a caption. Only
                 // advance the original mapping, never recreate a deleted path.
+                let base = if self.publisher
+                    && let Some(original) = d.expected
+                    && lib.unchanged_metadata(original, a.previous)
+                {
+                    original
+                } else {
+                    a.previous
+                };
                 db.execute(
                     "UPDATE __fsync_ref_links SET head=?1,position=?4,caption=?5 WHERE token=?2 AND head=?3",
-                    params![head.as_ref(), a.key.id.as_ref(), a.previous.as_ref(),
+                    params![head.as_ref(), a.key.id.as_ref(), base.as_ref(),
                         d.position.filter(|_|!self.publisher),d.caption.as_deref().filter(|_|!self.publisher)],
                 )?;
                 db.execute("UPDATE __fsync_ref_queue SET expected=?1 WHERE target=?2 AND expected=?3 AND seq>?4",
-                    params![head.as_ref(),a.key.id.as_ref(),a.previous.as_ref(),d.sequence])?;
+                    params![head.as_ref(),a.key.id.as_ref(),base.as_ref(),d.sequence])?;
             }
             Action::Unlink(_) | Action::Trash(_) | Action::DeleteCollection(_) => {
                 finish_removal(db, d)?;
@@ -731,7 +740,9 @@ impl Binding {
     fn waiting_for_prior(&self, d: &Draft) -> Result<bool> {
         // A parent depends on earlier changes to its incident links. A link
         // depends on both parents and on earlier changes to this exact pair.
-        // Separate captions on the same photo remain independent.
+        // Separate captions on the same photo remain independent. An
+        // existing link's caption also has its own revision, independent
+        // of a conflicting rename of its collection.
         Ok(self
             .engine
             .conn
@@ -740,7 +751,7 @@ impl Binding {
                 (kind=3 AND (?2 IS NULL OR album=?2) AND (?3 IS NULL OR asset=?3)
                     AND NOT (?4 AND action=3 AND sent=0))
                 OR (kind=1 AND asset=?3 AND NOT (?5 AND action=2))
-                OR (kind=2 AND album=?2 AND NOT (?5 AND action=2))))",
+                OR (kind=2 AND album=?2 AND NOT (?6 AND action=2))))",
             )?
             .query_row(
                 params![
@@ -748,7 +759,8 @@ impl Binding {
                     d.album,
                     d.asset,
                     matches!(d.kind, Operation::Trash | Operation::DeleteCollection),
-                    d.kind == Operation::Unlink
+                    d.kind == Operation::Unlink,
+                    matches!(d.kind, Operation::Unlink | Operation::Annotate)
                 ],
                 |r| r.get(0),
             )?)
@@ -1065,6 +1077,9 @@ impl Binding {
                         }
                         let retry = !retried
                             && (reason == Conflict::Policy
+                                || (self.publisher
+                                    && e.code() == Some(&ErrorCode::RevisionConflict)
+                                    && matches!(d.kind, Operation::Rename | Operation::Annotate))
                                 || (e.code() == Some(&ErrorCode::Gone)
                                     && matches!(
                                         d.kind,

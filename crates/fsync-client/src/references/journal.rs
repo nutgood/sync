@@ -33,6 +33,9 @@ pub(super) struct Graph {
     pub objects: OrdMap<RefId, Statement>,
     pub links: OrdMap<RefId, (Hash32, Link)>,
     pub attributes: OrdMap<RefId, Hash32>,
+    // Only verified, content-preserving key renewals need this extra
+    // predecessor. Ordinary edits and initial imports add no entries.
+    renewals: OrdMap<Hash32, Hash32>,
     // Ordered exactly like Path::order. No scan of unrelated objects when
     // rotating a popular object or checking a replacement distribution.
     by_object: OrdMap<RefId, OrdSet<(u8, RefId)>>,
@@ -464,6 +467,68 @@ impl Library {
         Ok(())
     }
 
+    /// Whether two signed revisions are equal or connected exclusively by
+    /// owner re-encryption of the same album label or link attributes.
+    /// A reader with no complete owner history can only match exact bases.
+    pub fn unchanged_metadata(&self, original: Hash32, mut latest: Hash32) -> bool {
+        for _ in 0..=self.graph.renewals.len() {
+            if original == latest {
+                return true;
+            }
+            let Some(previous) = self.graph.renewals.get(&latest) else {
+                return false;
+            };
+            latest = *previous;
+        }
+        false
+    }
+
+    // The signature and epoch have been checked. The caller must still
+    // validate the predecessor, incarnation and policy in Graph::apply.
+    // Missing either key is insufficient evidence to advance a draft.
+    fn renewal(&self, s: &Statement) -> Option<(Hash32, Hash32)> {
+        if self.readable() || s.author.account != self.scope.owner {
+            return None;
+        }
+        let (previous, old, new) = match &s.action {
+            Action::Collect(c) => {
+                let previous = c.previous?;
+                let old = &self.graph.albums.get(&c.endpoint.id)?.1;
+                if old.audience == c.audience {
+                    return None;
+                }
+                let decode = |a: &Collection| {
+                    self.project(
+                        &a.audience,
+                        &self.album_ad(&a.endpoint, &a.audience),
+                        &a.metadata,
+                    )
+                    .ok()
+                    .flatten()
+                };
+                (previous, decode(old)?, decode(c)?)
+            }
+            Action::Annotate(a) => {
+                let old = &self.graph.links.get(&a.key.id)?.1;
+                if old.audience == a.audience || old.attributes.public != a.attributes.public {
+                    return None;
+                }
+                let decode = |epoch: &Epoch, body: &Bytes| {
+                    self.project(epoch, &self.attribute_ad(&a.key, epoch), body)
+                        .ok()
+                        .flatten()
+                };
+                (
+                    a.previous,
+                    decode(&old.audience, &old.attributes.body)?,
+                    decode(&a.audience, &a.attributes.body)?,
+                )
+            }
+            _ => return None,
+        };
+        (old == new).then(|| (s.digest(), previous))
+    }
+
     async fn replay(&mut self, event: Change, local: bool) -> Result<(), Error> {
         match event {
             Change::Operation(raw) => {
@@ -536,7 +601,11 @@ impl Library {
                         return Err(invalid());
                     }
                 }
+                let renewal = self.renewal(s);
                 self.graph.apply(op.statement)?;
+                if let Some((revision, previous)) = renewal {
+                    self.graph.renewals.insert(revision, previous);
+                }
             }
             Change::Keyring(e) => {
                 self.verify_epoch(&e, local).await?;

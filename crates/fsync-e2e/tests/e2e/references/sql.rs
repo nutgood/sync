@@ -2206,3 +2206,95 @@ fn deletion_holds_repair_of_an_album_link_created_on_another_owner_device() {
         );
     })
 }
+
+#[test]
+fn only_verified_reencryption_preserves_owner_caption_and_label_drafts() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], blank()).await;
+        let family = owner.sync.space("Family").await.unwrap();
+        let collection = db.collection(&[1]).unwrap();
+        let key = lib
+            .association(policy, &collection, &db.object(&[16]).unwrap())
+            .unwrap()
+            .clone();
+        let before = (
+            lib.collection_revision(&collection).unwrap(),
+            lib.link_revision(&key).unwrap(),
+        );
+        let draft = |db: &mut Binding, label: &str, caption: &str| {
+            db.transaction(|t| {
+                t.execute("UPDATE albums SET name=?1 WHERE id=x'01'", [label])?;
+                t.execute(
+                    "UPDATE album_assets SET caption=?1 WHERE album_id=x'01' AND asset_id=x'10'",
+                    [caption],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        draft(&mut db, "Trips", "Mine");
+        // A failed dispatch must also pass through the verified base check
+        // before it can retry under a different membership.
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
+        let work = lib.provision(family.id(), 32).await.unwrap();
+        assert_eq!(work.collections, 1);
+        let mut lib = owner.sync.reference_library(lib.scope()).unwrap();
+        lib.refresh().await.unwrap();
+        let after = (
+            lib.collection_revision(&collection).unwrap(),
+            lib.link_revision(&key).unwrap(),
+        );
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert!(lib.unchanged_metadata(before.0, after.0));
+        assert!(lib.unchanged_metadata(before.1, after.1));
+        assert!(!lib.unchanged_metadata(before.0, after.1));
+        let accepted = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!(
+            (accepted.accepted, accepted.conflicts, accepted.pending),
+            (2, 0, 0)
+        );
+        draft(&mut db, "Trips again", "Saved");
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(
+                &view,
+                "SELECT count(*) FROM album_assets JOIN albums ON albums.id=album_id WHERE name='Trips again' AND caption='Saved'"
+            ),
+            V::Integer(1)
+        );
+
+        // A genuine edit in the intervening chain is a conflict even if
+        // the final visible values happen to match the original text.
+        let mut replica = Binding::replica(blank(), &lib, policy, Tables::default()).unwrap();
+        draft(&mut db, "New name", "Keep this");
+        for (name, caption) in [("Other", "Other caption"), ("Trips again", "Saved")] {
+            replica.transaction(|t|{
+                t.execute("UPDATE albums SET name=?1 WHERE name!='Vacation'",[name])?;
+                t.execute("UPDATE album_assets SET caption=?1 WHERE album_id IN (SELECT id FROM albums WHERE name!='Vacation') AND asset_id IN (SELECT id FROM assets WHERE title='Morning')",[caption])?;
+                Ok(())
+            }).unwrap();
+            assert_eq!(replica.flush(&mut lib, 2).await.unwrap().accepted, 2);
+        }
+        let blocked = db.flush(&mut lib, 2).await.unwrap();
+        assert_eq!(
+            (blocked.pending, blocked.conflicts, blocked.accepted),
+            (2, 2, 0)
+        );
+        assert!(
+            db.drafts(0, 2)
+                .unwrap()
+                .iter()
+                .all(|d| d.conflict == Some(fsync_sqlite::references::Conflict::Changed))
+        );
+    })
+}
