@@ -6,6 +6,8 @@ mod db;
 mod delivery;
 mod feed;
 mod mutate;
+#[cfg(test)]
+mod workload;
 pub use archive::archive;
 pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;

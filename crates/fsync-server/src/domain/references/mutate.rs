@@ -260,28 +260,7 @@ impl Request<'_> {
             self.bind(tx, lib, &l.audience)?;
             check_version(&live_object(tx, id, &k.object)?, l.revision)?;
         }
-        if let Some(original) = cbor::<RefId>(tx, by_album(id, k))? {
-            if cbor::<RefId>(tx, by_object(id, k))? != Some(original) {
-                return Err(bad().into());
-            }
-            return Ok(Some(original));
-        }
-        fresh(tx, alias(LINK, id, k.id))?;
-        put(tx, alias(LINK, id, k.id), &association(event, hash))?;
-        if rel.grants {
-            put_cbor(
-                tx,
-                path_key(id, k.object.id, Recipient::Link, k.id),
-                &Path {
-                    kind: Recipient::Link,
-                    id: k.id,
-                },
-            )?;
-        }
-        for index in [by_object(id, k), by_album(id, k), by_policy(id, k)] {
-            put_cbor(tx, index, &k.id)?;
-        }
-        Ok(None)
+        insert_association(tx, id, k, event, hash, rel.grants)
     }
 
     fn edit_link(
@@ -402,13 +381,7 @@ impl Request<'_> {
                 self.publish(tx, lib, rev, Some(&obj), event, hash)?;
             }
             Action::Trash(t) => {
-                let mut obj = live_object(tx, id, &t.object)?;
-                check_version(&obj, t.revision)?;
-                delivery::retire(tx, id, event, &obj, 0)?;
-                obj.trashed = Some((self.now, hash));
-                put(tx, alias(OBJECT, id, t.object.id), &obj)?;
-                cleanup::schedule(tx, id, event, endpoint(BY_OBJECT, id, &t.object))?;
-                cleanup::schedule(tx, id, event, endpoint(DIRECT_OBJECT, id, &t.object))?;
+                trash(tx, id, t, event, hash, self.now)?;
             }
             Action::Restore(r) => {
                 let ep = &r.revision.object;
@@ -530,6 +503,57 @@ impl Request<'_> {
         }
         Ok(None)
     }
+}
+
+// Called only after checking both endpoint lifetimes and the signed grant.
+pub(super) fn insert_association(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    k: &LinkKey,
+    event: u64,
+    hash: Hash32,
+    grants: bool,
+) -> ApiResult<Option<RefId>> {
+    if let Some(original) = cbor::<RefId>(tx, by_album(id, k))? {
+        if cbor::<RefId>(tx, by_object(id, k))? != Some(original) {
+            return Err(bad().into());
+        }
+        return Ok(Some(original));
+    }
+    fresh(tx, alias(LINK, id, k.id))?;
+    put(tx, alias(LINK, id, k.id), &association(event, hash))?;
+    if grants {
+        put_cbor(
+            tx,
+            path_key(id, k.object.id, Recipient::Link, k.id),
+            &Path {
+                kind: Recipient::Link,
+                id: k.id,
+            },
+        )?;
+    }
+    for index in [by_object(id, k), by_album(id, k), by_policy(id, k)] {
+        put_cbor(tx, index, &k.id)?;
+    }
+    Ok(None)
+}
+
+pub(super) fn trash(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    t: &Lifecycle,
+    event: u64,
+    hash: Hash32,
+    now: Ms,
+) -> ApiResult<()> {
+    let mut obj = live_object(tx, id, &t.object)?;
+    check_version(&obj, t.revision)?;
+    delivery::retire(tx, id, event, &obj, 0)?;
+    obj.trashed = Some((now, hash));
+    put(tx, alias(OBJECT, id, t.object.id), &obj)?;
+    cleanup::schedule(tx, id, event, endpoint(BY_OBJECT, id, &t.object))?;
+    cleanup::schedule(tx, id, event, endpoint(DIRECT_OBJECT, id, &t.object))?;
+    Ok(())
 }
 
 // Resolve the signed add and both live endpoints. A delayed reverse-index
