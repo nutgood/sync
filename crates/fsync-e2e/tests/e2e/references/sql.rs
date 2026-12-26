@@ -455,3 +455,55 @@ fn undoing_an_offline_share_sends_no_grant_or_content() {
         );
     })
 }
+
+fn interrupt_before(device: &TestDevice, path: &'static str) {
+    device.net.on_request(Matcher::any(path), |_| {
+        Some(fsync_e2e::Pre::Fail(
+            fsync_client::TransportError::Unavailable("paused before send".into()),
+        ))
+    });
+}
+
+#[test]
+fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
+    use fsync_sqlite::references::PreparingKind;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, reader, mut view) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        db.transaction(|t| {
+            t.batch(
+                "
+           INSERT INTO assets VALUES(x'30','Evening',x'01');
+           INSERT INTO album_assets VALUES(x'02',x'30',3,'Vacation only');
+        ",
+            )
+        })
+        .unwrap();
+        db.flush(&mut lib, 1).await.unwrap();
+        let third = db.object(&[0x30]).unwrap();
+        interrupt_before(&owner, "/v1/references/deliver");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        consume(&mut view, &reader).await;
+        let status = view.status().unwrap();
+        assert!(status.ready && !status.verified);
+        assert_eq!(status.preparing, 2);
+        let pending = view.preparing(0, 1).unwrap()[0];
+        assert_eq!(pending.kind, PreparingKind::Object);
+        assert_eq!(pending.alias, third.id);
+        assert_eq!(
+            view.preparing(pending.sequence, 1).unwrap()[0].kind,
+            PreparingKind::Link
+        );
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(2));
+        // Crash-retry releases the same committed approval.
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().pending, 0);
+        consume(&mut view, &reader).await;
+        assert_eq!(view.status().unwrap().preparing, 0);
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(5));
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(3));
+    })
+}

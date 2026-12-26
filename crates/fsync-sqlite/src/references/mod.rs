@@ -48,6 +48,7 @@ mod publish;
 mod reader;
 
 pub use plan::{Audiences, Inventory, Plan, SCHEMA, Tables};
+pub use projection::{Preparing, PreparingKind};
 pub use publish::{Draft, Operation, Published};
 pub use rusqlite::Connection;
 
@@ -77,6 +78,8 @@ fn checked_id(id: &[u8]) -> Result<()> {
 pub struct Status {
     /// Local commands awaiting a durable receipt. Includes rejected edits.
     pub pending: usize,
+    /// Rows withheld while waiting for the publisher to deliver access.
+    pub preparing: usize,
     /// Last applied feed or publisher position.
     pub cut: u64,
     /// False while a snapshot is incomplete, suspended, or awaiting validation.
@@ -255,11 +258,12 @@ impl Binding {
     /// How far the projection has advanced and how much work remains.
     pub fn status(&self) -> Result<Status> {
         self.engine.conn.query_row(
-            "SELECT (SELECT count(*) FROM __fsync_ref_queue),position,ready,verified FROM __fsync_ref_state WHERE session=?1",
+            "SELECT (SELECT count(*) FROM __fsync_ref_queue),position,ready,verified,(SELECT count(*) FROM __fsync_ref_preparing) FROM __fsync_ref_state WHERE session=?1",
             [self.session.as_ref()],|r|{
                 let ready=self.validated && r.get(2)?;
                 let pending=r.get(0)?;
-                Ok(Status{pending,cut:r.get(1)?,ready,verified:ready&&pending==0&&r.get(3)?})
+                let preparing=if ready {r.get(4)?}else{0};
+                Ok(Status{pending,preparing,cut:r.get(1)?,ready,verified:ready&&pending==0&&preparing==0&&r.get(3)?})
             }).optional()?.ok_or(Error::Stale)
     }
 

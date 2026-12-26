@@ -61,7 +61,50 @@ pub(super) fn bind_link(
     Ok(())
 }
 
+/// Kind of row waiting for the current audience's access material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparingKind {
+    /// Shared object metadata.
+    Object = 1,
+    /// Album name.
+    Collection = 2,
+    /// Link fields or a missing endpoint.
+    Link = 3,
+}
+
+/// A verified alias whose local row cannot be populated yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Preparing {
+    /// Position in this projection. Start at zero after each new cut.
+    pub sequence: u64,
+    /// The application table this row will populate.
+    pub kind: PreparingKind,
+    /// Public identifier, independent of the application primary key.
+    pub alias: RefId,
+    /// Signed head awaiting delivery.
+    pub revision: Hash32,
+}
+
 impl Binding {
+    /// List unavailable rows without hiding unrelated, ready albums.
+    pub fn preparing(&self, after: u64, limit: u32) -> Result<Vec<Preparing>> {
+        let tx = self.engine.conn.unchecked_transaction()?;
+        self.ready()?;
+        let result=tx.prepare_cached(
+            "SELECT seq,kind,alias,revision FROM __fsync_ref_preparing WHERE seq>?1 ORDER BY seq LIMIT ?2"
+        )?.query_map(params![after,limit],|row|{
+            let kind=match row.get::<_,u8>(1)?{
+                1=>PreparingKind::Object,
+                2=>PreparingKind::Collection,
+                3=>PreparingKind::Link,
+                _=>return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(Preparing{sequence:row.get(0)?,kind,alias:RefId(row.get(2)?),revision:Hash32(row.get(3)?)})
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     // A refresh can run between local edits or while sending several of
     // them. Reapply only drafts for the exact link and base in this view.
     // Never resurrect a removed link or apply a caption to its replacement.
@@ -97,8 +140,8 @@ impl Binding {
     }
 
     // Apply only a completely validated replacement or a complete publisher
-    // journal. Roll back the projection alone if an envelope is still pending.
-    // The enclosing transaction can still durably advance the transport cursor.
+    // journal. Withhold just the rows that lack current access and any joins
+    // that depend on them. Do not retain the previous revision of those rows.
     pub(super) fn project<'a>(
         &self,
         lib: &Library,
@@ -107,7 +150,7 @@ impl Binding {
         let db = &self.engine.conn;
         let [assets, albums, links] = self.tables.names();
         db.execute_batch(
-            "SAVEPOINT stage_rows;
+            "DELETE FROM __fsync_ref_preparing;
             UPDATE __fsync_ref_state SET applying=1;
             UPDATE __fsync_ref_map SET active=2 WHERE active=1;
             UPDATE __fsync_ref_links SET active=2;",
@@ -126,6 +169,10 @@ impl Binding {
         ))?;
         let mut edit_link=db.prepare_cached(&format!("UPDATE OR ABORT main.{links} SET position=?3,caption=?4 WHERE album_id=?1 AND asset_id=?2"))?;
         let mut add_link=db.prepare_cached(&format!("INSERT OR ABORT INTO main.{links}(album_id,asset_id,position,caption) VALUES(?1,?2,?3,?4)"))?;
+        let mut waiting = db.prepare_cached(
+            "INSERT INTO __fsync_ref_preparing(kind,alias,revision) VALUES(?1,?2,?3)",
+        )?;
+        let mut withheld = std::collections::BTreeSet::new();
         for entry in rows {
             match entry? {
                 Row::Object {
@@ -158,12 +205,19 @@ impl Binding {
                 Row::Link {
                     key,
                     revision,
-                    attributes: Some(data),
+                    attributes,
                     public,
                 } => {
                     if !public.is_empty() || key.policy != self.policy {
                         return Err(Error::InvalidChange);
                     }
+                    let Some(data) = attributes.filter(|_| {
+                        !withheld.contains(&(1, key.object.id))
+                            && !withheld.contains(&(2, key.collection.id))
+                    }) else {
+                        waiting.execute(params![3, key.id.as_ref(), revision.as_ref()])?;
+                        continue;
+                    };
                     let album = local_id(db, 2, &key.collection, false)?;
                     let asset = local_id(db, 1, &key.object, false)?;
                     let (position, caption) = payload::read_link(&data)?;
@@ -173,9 +227,22 @@ impl Binding {
                     }
                     bind_link(db, &album, &asset, key.id, revision)?;
                 }
-                _ => {
-                    db.execute_batch("ROLLBACK TO stage_rows; RELEASE stage_rows")?;
-                    return Ok(false);
+                Row::Object {
+                    object,
+                    revision,
+                    metadata: None,
+                } => {
+                    waiting.execute(params![1, object.id.as_ref(), revision.as_ref()])?;
+                    withheld.insert((1, object.id));
+                }
+                Row::Collection {
+                    collection,
+                    revision,
+                    metadata: None,
+                    ..
+                } => {
+                    waiting.execute(params![2, collection.id.as_ref(), revision.as_ref()])?;
+                    withheld.insert((2, collection.id));
                 }
             }
         }
@@ -189,8 +256,7 @@ impl Binding {
             DELETE FROM main.{assets} WHERE id IN (SELECT local FROM __fsync_ref_map WHERE kind=1 AND active=2);
             DELETE FROM main.{albums} WHERE id IN (SELECT local FROM __fsync_ref_map WHERE kind=2 AND active=2);
             UPDATE __fsync_ref_map SET active=0,editable=0,removable=0 WHERE active=2;
-            UPDATE __fsync_ref_state SET applying=0;
-            RELEASE stage_rows;"))?;
+            UPDATE __fsync_ref_state SET applying=0;"))?;
         Ok(true)
     }
 
