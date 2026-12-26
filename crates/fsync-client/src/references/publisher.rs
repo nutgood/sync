@@ -41,6 +41,12 @@ impl Library {
         wrap: Option<Bytes>,
         openings: Vec<Opening>,
     ) -> Result<Pending, Error> {
+        // A failed or cancelled catch-up can end between the archived
+        // membership evidence and its closing event. That partial graph
+        // cannot authorize a new operation, even for offline use.
+        if !self.graph.historical.is_empty() {
+            return Err(changed());
+        }
         self.supported(action.needs_grants())?;
         let me = self.inner.ready_identity()?;
         let chain = self

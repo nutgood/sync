@@ -128,6 +128,7 @@ impl Library {
         policy: RefId,
     ) -> Result<impl Iterator<Item = Result<Row<'_>, Error>>, Error> {
         if !self.graph.initialized
+            || !self.graph.historical.is_empty()
             || self.policy(policy).is_none()
             || self.inner.ready_identity()?.account_id() != self.scope.owner
         {

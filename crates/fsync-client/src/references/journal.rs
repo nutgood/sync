@@ -22,7 +22,7 @@ pub(super) struct Graph {
     pub enrollment: Option<Enrollment>,
     pub epochs: BTreeMap<SpaceId, Epoch>,
     pub closed: BTreeSet<SpaceId>,
-    historical: BTreeMap<SpaceId, KeyringState>,
+    pub(super) historical: BTreeMap<SpaceId, KeyringState>,
     pub policies: BTreeMap<RefId, (Hash32, Policy)>,
     pub albums: BTreeMap<RefId, (Hash32, Collection)>,
     pub objects: BTreeMap<RefId, Statement>,
