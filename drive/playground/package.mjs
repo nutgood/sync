@@ -36,10 +36,14 @@ await writeFile(new URL("index.html", root), html);
 
 const css = get(".css").toString();
 const js = get(".js").toString().replaceAll(/<\/script/gi, "<\\/script");
+const wasm = get(".wasm");
+if (wasm.includes("/.cargo/registry/src/") || wasm.includes("\\.cargo\\registry\\src\\")) {
+  throw Error("The WebAssembly file contains local Cargo paths. Rebuild it with ./drive.sh playground.");
+}
 const page = html
   .replace(/<link rel="stylesheet"[^>]*>/, () => "<style>" + css + "</style>")
   .replace(/<script type="module"[^>]*><\/script>/, "")
-  .replace("</body>", () => packed("engine", get(".wasm")) + '<script type="module">' + js + "</script></body>");
+  .replace("</body>", () => packed("engine", wasm) + '<script type="module">' + js + "</script></body>");
 if (page.includes('src="./assets/') || !page.includes("<style>")) throw Error("Unresolved assets in standalone build.");
 await writeFile(new URL("sync-playground.html", dist), page);
 await writeFile(new URL("sync-playground.zip", dist), zipSync(entries, { level: 9, mtime: new Date(1980, 0, 1) }));

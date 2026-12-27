@@ -147,9 +147,7 @@ case "${1:-}" in
         check_rust
         ensure_wasm wasm-bindgen
         umask 022
-        cargo build --locked --target "$wasm" --profile drive-web -p fsync-playground
-        wasm-bindgen --target no-modules --out-dir drive/playground/wasm --out-name engine \
-            "$CARGO_TARGET_DIR/$wasm/drive-web/fsync_playground.wasm"
+        ./crates/fsync-web/build.sh --playground
         (cd drive && ensure_packages && npm run build:playground)
         printf 'Open dist/sync-playground.html or host the files in dist/playground/\n'
         if [[ $1 == test-playground ]]; then
