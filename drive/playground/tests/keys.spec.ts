@@ -24,3 +24,29 @@ test("follow one save from the cryptographic calls back to the matching HTTP req
   await expect(panel.locator(".call-bars button span:nth-child(2) b")).toHaveText(Array(9).fill("0"));
   await expect(panel.getByRole("button", { name: /^Open/ }).locator("b").last()).toHaveText("0");
 });
+
+test("share one draft or both and inspect the key history", async ({ page }) => {
+  await page.goto(offline + "#guide/old-drafts");
+  for (const latest of [true, false]) {
+    await button(page, latest ? "Just day two" : "Both days").click();
+    await button(page, "Prepare the drafts").click();
+    await button(page, "Save day two").click();
+    await button(page, "Give Sam the key").click();
+    await button(page, "See who got each key").click();
+    const keys = page.locator(".periods");
+    if (latest) {
+      await expect(keys.getByText("Who got the bridge key?")).toBeVisible();
+      await button(page, "Epoch 0").click();
+      await expect(keys).toContainText("This was the first space key");
+      await button(page, "Epoch 1").click();
+      await expect(keys).toContainText("Via the parent folder");
+    } else {
+      await expect(keys).toContainText("Copies for new members");
+      await expect(button(page, "Epoch 1")).toHaveCount(0);
+    }
+    await button(page, "Read the drafts").click();
+    await expect(page.locator(".proof .sample")).toHaveCount(latest ? 2 : 3);
+    await expect(page.locator(".proof .sample").last()).toContainText("Day two");
+    if (latest) await button(page, "Restart lesson").click();
+  }
+});

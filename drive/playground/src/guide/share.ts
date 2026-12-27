@@ -4,7 +4,7 @@ import {client,delta,expect,fact,keys,request,sync,table,type Lesson} from "./le
 export const share:Lesson={
   id:"sharing",group:"Sharing",short:"Share a folder",title:"Share one folder with Sam",
   lead:"You and Sam are planning a trip. You want Sam to edit the plan. You also have a private note in the same account.",
-  scene:"sharing",
+  scene:"sharing",actors:["Laptop","Sam"],
   intro:()=>({
     title:"What will Sam see?",
     text:"The folder called Team holds the plan. Your private note sits outside Team. When you share just Team, Sync gives the folder its own space with its own key.",

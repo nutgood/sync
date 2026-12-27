@@ -22,6 +22,7 @@
     "one-save":["counter","manifest","signatures","keys","file-parts"],
     sessions:["authentication","POST /v1/sessions/{session_id}/prove","authentication","GET /v1/realtime"],
     "file-keys":["key-agreement","wrapping","keys","encrypted-changes","file-parts"],
+    "old-drafts":["wrapping","POST /v1/spaces/{space_id}/invites/{invite_id}/accept","file-parts","wrapping","keys"],
     sharing:["POST /v1/keyring","POST /v1/spaces/{space_id}/invites/{invite_id}/send","POST /v1/invites/{invite_id}/accept","keys","POST /v1/keyring"],
     pairing:["keys","authentication","POST /v1/enrollments","wrapping","POST /v1/accounts/{account_id}/chain"],
     "large-files":["file-parts","POST /v1/spaces/{space_id}/manifests/edges","POST /v1/spaces/{space_id}/chunks/read","file-parts"],
@@ -60,8 +61,11 @@
     if(i===-1&&!lesson.actors)return c.inspect(table("space_head",focus!.state.home));
     if(!lesson.actors)return c.inspect(client);
     const device=lesson.actors[i===0?0:1];
+    if(i===-1)return c.inspect(table("account"));
     const e=focus?.events.find(e=>e.kind==="request"&&e.device===device);
-    return c.inspect(i===-1?table("account"):request(e));
+    if(e)return c.inspect(request(e));
+    const actor=focus?.state.devices.find(d=>d.label===device);
+    return c.inspect(actor?client:table("chain"));
   }
   async function act(){
     await c.act();

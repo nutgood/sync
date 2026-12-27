@@ -6,7 +6,7 @@ use fsync_proto::{
     chain::{ChainBody, ChainEntry, Signer, state::AccountState},
     codec::{Decoder, Encode, from_slice},
     ids::{self, HEAD_0, Head, SpaceId},
-    keyring::{History, KeyringBody, KeyringEntry},
+    keyring::KeyringEntry,
     log::{self, Batch, BatchError},
 };
 use fsync_server::store::{MetaStore, StoreError, Table, tables};
@@ -93,16 +93,34 @@ pub fn summarize(table: Table, value: &[u8], row: &mut Value) {
                         fields["key_id"] = json!(hex::encode(b.key_id.0));
                         fields["recoverable"] = json!(b.recoverable);
                         fields["holders"] = json!(b.grants.len());
+                        fields["copies"] = crate::access::holders(&b.grants);
                     }
                     ChainBody::RotateKey(b) => {
                         fields["key_id"] = json!(hex::encode(b.key_id.0));
                         fields["generation"] = json!(b.generation);
                         fields["holders"] = json!(b.grants.len());
+                        fields["copies"] = crate::access::holders(&b.grants);
                     }
                     ChainBody::RemoveDevice(b) => {
                         fields["device_id"] = json!(hex::encode(b.device_id.0))
                     }
-                    _ => {}
+                    ChainBody::GrantKey(b) => {
+                        fields["device_id"] = json!(hex::encode(b.device_id.0));
+                        fields["key_id"] = json!(hex::encode(b.key_id.0));
+                        fields["generation"] = json!(b.generation);
+                        fields["wrapped_bytes"] = json!(b.wrapped_private.len());
+                    }
+                    ChainBody::RegisterMachine(b) => {
+                        fields["machine_id"] = json!(hex::encode(b.account_id.0));
+                    }
+                    ChainBody::RevokeMachine(b) => {
+                        fields["machine_id"] = json!(hex::encode(b.account_id.0));
+                    }
+                    ChainBody::MasterKey(b) => {
+                        fields["signing_public_bytes"] = json!(b.master_public.len());
+                        fields["kem_public_bytes"] =
+                            json!(b.master_kem_public.map(|key| key.len()));
+                    }
                 }
                 row["fields"] = fields;
             }
@@ -120,21 +138,7 @@ pub fn summarize(table: Table, value: &[u8], row: &mut Value) {
                 fields["previous"] = json!(hex::encode(k.prev.0));
                 fields["log_seq"] = json!(k.log_seq);
                 fields["log_head"] = json!(hex::encode(k.log_head.0));
-                if let KeyringBody::Epoch(epoch) = k.body {
-                    fields["epoch"] = json!(epoch.epoch);
-                    fields["history"] = json!(match epoch.history {
-                        None => "first",
-                        Some(History::Wrap { .. }) => "wrap",
-                        Some(History::Bridge { .. }) => "bridge",
-                    });
-                    fields["parent_wrap"] = json!(epoch.parent_wrap.is_some());
-                    fields["wrap_count"] = json!(epoch.wraps.len());
-                    fields["wraps"] =
-                        json!(epoch.wraps.iter().take(16).map(|w|json!({
-                    "member":hex::encode(w.member.0),"key_id":hex::encode(w.key_id.0),
-                    "generation":w.key_gen,"wrapped_bytes":w.wrapped.len()
-                })).collect::<Vec<_>>());
-                }
+                crate::access::decision(&k.body, fields);
             }
         }
         Table::Log => {

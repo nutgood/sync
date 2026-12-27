@@ -18,9 +18,16 @@ export function signedBatches(s:Snapshot,id:string){
   }));
 }
 export type Wrap={member:string;key_id:string;generation:number;wrapped_bytes:number};
+export type ParentCopy={key_id:string;wrapped_bytes:number};
 export type AccessRow=Row&{fields:{
   n:number;kind:string;epoch?:number;history?:string;hash:string;previous:string;wrap_count?:number;
-  wraps?:Wrap[];parent_wrap?:boolean;device_id:string;signature_bytes:number;log_seq:number;
+  wraps?:Wrap[];parent_wrap?:boolean;parent_copy?:ParentCopy;
+  member?:string;role?:string;member_kind?:string;action?:"add"|"remove"|"change";
+  first_epoch?:number;generation?:number;key_id?:string;
+  parent?:string;bridge_wraps?:Wrap[];bridge_count?:number;bridge_parent?:ParentCopy;
+  granted?:{type:"epoch"|"bridge";epoch:number;wrapped_bytes:number}[];granted_count?:number;
+  protected_bytes?:{mount_key:number;space_tag_key:number;reuse_key:number};
+  device_id:string;signature_bytes:number;log_seq:number;
 }};
 export function access(s:Snapshot,id:string){
   return s.tables.keyring.rows.filter(r=>r.key.startsWith(id)&&r.fields?.kind) as AccessRow[];

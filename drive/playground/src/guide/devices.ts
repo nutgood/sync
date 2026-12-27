@@ -5,7 +5,7 @@ import {delta,expect,fact,keys,request,sync,table,type Lesson} from "./lesson";
 type Member={label:string;id:string;keys:number};
 export const devices:Lesson={
   id:"pairing",short:"A new device",title:"Let a new device join",
-  scene:"devices",
+  scene:"devices",actors:["Laptop","Tablet"],
   lead:"You sign in on a tablet. Is that enough to read the private files on your laptop?",
   intro:s=>({
     title:"Your account and your devices",

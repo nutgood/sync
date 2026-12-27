@@ -3,6 +3,7 @@
 #![cfg(target_arch = "wasm32")]
 #![forbid(unsafe_code)]
 
+mod access;
 mod application;
 mod controls;
 mod documents;
@@ -157,7 +158,7 @@ impl Playground {
             sharing: Default::default(),
             identities: Default::default(),
         };
-        for (label, user) in [("Laptop", "mira"), ("Phone", "mira"), ("Guest", "sam")] {
+        for (label, user) in [("Laptop", "mira"), ("Phone", "mira"), ("Sam", "sam")] {
             let device = lab.device(label, user).await?;
             lab.devices.push(device);
         }

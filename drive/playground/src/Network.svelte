@@ -6,7 +6,7 @@
   let {lab,lesson,inspect}:{lab:Lab;lesson?:{status?:string[];run:number;actors?:[string,string];focused:boolean};inspect?:(i:number)=>void}=$props();
   let current=$derived(lab.current!);
   let state=$derived(lab.shown!);
-  let second=$derived(["sharing","references"].includes(lab.scene)&&state.devices[2]?.id?2:1);
+  let second=$derived(lesson?.actors?(lesson.actors[1]==="Sam"?2:1):(["sharing","references"].includes(lab.scene)&&state.devices[2]?.id?2:1));
   let historical=$derived(!lab.end||lab.index>0);
   let up=$derived(state.up);
   let bytesInServer=$derived(state.objects.reduce((n,r)=>n+r.bytes,0));

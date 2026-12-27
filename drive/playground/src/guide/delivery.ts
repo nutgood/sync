@@ -14,7 +14,7 @@ const follow={op:"ref-feed-sync"};
 const sign={op:"ref-checkpoint"};
 
 export const delivery:Lesson={
-  id:"delivery",short:"Check a shared list",scene:"references",actors:["Owner","Sam"],
+  id:"delivery",short:"Check a shared list",scene:"references",actors:["Laptop","Sam"],
   title:"How does Sam know the list is complete?",
   lead:"You share a photo through two albums. Then you add five field notes to Family. Sam wants a list of everything you shared.",
   intro:()=>({

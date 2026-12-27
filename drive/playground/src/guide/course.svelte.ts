@@ -10,6 +10,7 @@ import {conflicts} from "./conflicts";
 import {chunks} from "./chunks";
 import {privacy} from "./privacy";
 import {devices} from "./devices";
+import {history as drafts} from "./history";
 import {share} from "./share";
 import {save} from "./save";
 import {signatures} from "./signatures";
@@ -40,7 +41,7 @@ export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,previews,
   privacy,unlock,envelope,signatures,save,session,devices,recovery,homes,
-  share,links,machines,
+  share,drafts,links,machines,
   documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];
 

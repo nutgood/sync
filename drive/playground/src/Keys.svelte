@@ -1,6 +1,7 @@
 <script lang="ts">
-  import {ArrowRight, ArrowUpRight, CircleCheck, Database, FileKey, Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
+  import {ArrowRight, ArrowUpRight, CircleCheck, Database,  Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
   import Envelope from "./Envelope.svelte";
+  import Epochs from "./Epochs.svelte";
   import Calls from "./Calls.svelte";
   import Source from "./Source.svelte";
   import SignatureTree from "./SignatureTree.svelte";
@@ -25,7 +26,6 @@
   let author=$derived(fields?.account_id??String(chosen?.fields?.owner??""));
   let history=$derived(accountChain(snapshot,author));
   let epochs=$derived(rules.filter(k=>k.fields.kind==="Epoch"));
-  let gen=$derived(epochs.at(-1));
   let proof=$derived(lab.history.flatMap(r=>r.values).find(v=>v.space===sid&&v.seq===current?.seq&&v.head===fields?.head));
   let tree=$derived(proof?.tree as HashNode|undefined);
   let fieldIndex=$state(0);
@@ -40,7 +40,7 @@
   }
   function name(account?:unknown){
     const index=snapshot.devices.findIndex(d=>d.account&&d.account===account);
-    return index===2?"Guest":index>=0?"Your account":id(account);
+    return index===2?"Sam":index>=0?"Your account":id(account);
   }
   function inspect(table:string,row?:Row){
     lab.inspect(table,row?.key);
@@ -150,21 +150,8 @@
         </div>
       </div>
     </div>
-    {#if gen&&!readable}
-      <div class="boxed stack">
-        <div class="row"><FileKey size={16}/><h3>Who got the key for epoch {gen.fields.epoch}?</h3>
-          <button class="text-btn" onclick={()=>inspect("keyring",gen)}>Open the record <ArrowUpRight size={13}/></button>
-        </div>
-        <p class="hint">The sender encrypts a copy of the space key for each direct recipient. Sync calls this a key wrap. {#if gen.fields.history==="bridge"}Here, only earlier members can open the previous key.{:else if gen.fields.history==="wrap"}Here, the new key can also open the previous one.{:else}This was the first key for the space.{/if}</p>
-        <div class="row">
-          {#each gen.fields.wraps??[] as w}
-            <span class="wrap"><KeyRound size={14}/>{name(w.member)} · Key <code>{id(w.key_id,8)}</code> · Generation {w.generation} · {w.wrapped_bytes} bytes</span>
-          {/each}
-          {#if gen.fields.parent_wrap}<span class="wrap"><KeyRound size={14}/>Access through the parent</span>{/if}
-        </div>
-        {#if gen.fields.wrap_count&&gen.fields.wrap_count>16}<span class="hint">Showing 16 of {gen.fields.wrap_count} copies.</span>{/if}
-        <p class="hint">This record shows who got a copy when the epoch started. Later entries can give other members access.</p>
-      </div>
+    {#if epochs.length&&!readable}
+      {#key sid}<Epochs {rules} {epochs} {name} open={row=>inspect("keyring",row)}/>{/key}
     {/if}
   {:else if current&&fields}
     <div class="row">
@@ -262,7 +249,7 @@
  .key-list button,.list button,.chain button,.leaves>span{display:flex;align-items:center;justify-content:space-between;gap:4px 10px;flex-wrap:wrap;line-height:1.5;overflow-wrap:anywhere;border-block-end:1px solid var(--border);padding:9px 8px;font-size:12px;color:#48516f}
  .leaves>span{background:#fafafa;border-radius:6px;border:1px solid var(--border)}
  .leaves{gap:5px}
- .list span,.value,.wrap{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;overflow-wrap:anywhere}
+ .list span,.value{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;overflow-wrap:anywhere}
  .key-list button:hover,.list button:hover,.chain button:hover,.connections button:hover{background:#f5f3ff;color:var(--primary)}
  .key-list button[aria-pressed=true],.chain button[aria-pressed=true]{color:var(--primary);background:#eeebff;font-weight:590;border-radius:7px}
  .key-info{display:grid;gap:10px;background:#efedff;padding:19px 22px;color:#514293;border-radius:10px;line-height:1.65;min-height:130px}
@@ -274,7 +261,7 @@
  .connections strong{font-size:17px;line-height:1.15;margin-left:auto}
  .three,.receipt{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
  .three>div,.receipt>section{border:1px solid var(--border);padding:15px;border-radius:10px;gap:10px}
- .wrap,.value{color:#554a9a;background:#efedff;border-radius:7px;padding:8px 10px;font-size:12px}
+ .value{color:#554a9a;background:#efedff;border-radius:7px;padding:8px 10px;font-size:12px}
  .value code{overflow-wrap:anywhere}
  dl{margin:0;display:grid;gap:6px 8px;grid-template-columns:1fr auto;align-items:center;font-size:12px}
  dd{margin:0;color:var(--ink);font-weight:550;text-align:right}

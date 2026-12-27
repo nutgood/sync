@@ -185,8 +185,10 @@ impl Playground {
                 );
             }
             "share-complete" => {
-                put(&shared, "/plan.txt", "Day two").await?;
-                owner.flush().await?;
+                if c["keep_draft"] != true {
+                    put(&shared, "/plan.txt", "Day two").await?;
+                    owner.flush().await?;
+                }
                 shared.complete_invite_for(id, account(guest)?).await?;
                 owner.flush().await?;
                 guest.flush().await?;
@@ -239,7 +241,7 @@ impl Playground {
         let read = other
             .node("/plan.txt")
             .await?
-            .ok_or("Guest has not received the plan")?;
+            .ok_or("Sam did not receive the plan")?;
         let plan = shared.node("/plan.txt").await?.ok_or("Missing plan")?;
         let data = read.read_all().await?;
         let entries = shared.members().await?;
