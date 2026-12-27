@@ -348,10 +348,28 @@ async fn compact_cluster_charges_success_rejection_and_replay_once_each() {
     left.scbor(&s, &path, invalid)
         .await
         .expect(400, "invalid_request");
+    // No maintenance or competing requests in this fixture. With
+    // PostgreSQL the shared request debit joins the write transaction.
+    let counts = |h: &H| {
+        let db = h.srv.server().state().meta.postgres()?;
+        let activity = db.activity();
+        Some((activity.checkouts, activity.commits))
+    };
+    let check = |h: &H, before: Option<(u64, u64)>, expected: u64| {
+        if let Some((checkouts, commits)) = before {
+            assert_eq!(counts(h), Some((checkouts + expected, commits + expected)));
+        }
+    };
+    let before = counts(&right);
     let ack = right.scbor(&s, &path, valid.clone()).await.ok();
     assert_eq!(ack["account"]["reserved"], 0);
+    check(&right, before, 2);
+    let before = counts(&left);
     let second = left.scbor(&s, &path, metadata).await.ok();
+    check(&left, before, 1);
+    let before = counts(&right);
     let replay = right.scbor(&s, &path, valid.clone()).await.ok();
+    check(&right, before, 1);
     assert_eq!(replay["seq"], ack["seq"]);
     assert_eq!(replay["account"], second["account"]);
     // A rollback that lost its debit would allow another request. A

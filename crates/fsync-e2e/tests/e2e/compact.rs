@@ -394,3 +394,81 @@ fn lost_group_covered_by_a_checkpoint_confirms_both_files() {
 fn lost_group_with_an_ambiguous_checkpoint_remains_exportable() {
     run_local(lost_group_across_checkpoint(true));
 }
+
+#[test]
+fn a_long_selection_splits_at_the_advertised_file_count() {
+    use fsync_proto::api::EDGE_BATCH;
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let d = env
+            .account(&env.person("selection@example.org"), "Desktop", manual())
+            .await;
+        let space = d.sync.space("selection").await.unwrap();
+        d.flush().await;
+        let limit = usize::from(EDGE_BATCH);
+        let files = (0..limit + 3)
+            .map(|n| format!("/item-{n}"))
+            .collect::<Vec<_>>();
+        for path in &files {
+            put(&space, path, path.as_bytes()).await;
+        }
+        let requests = capture(&d.net, Matcher::call(calls::COMMIT));
+        d.net.clear_calls();
+        space.flush().await.unwrap();
+        assert_eq!(d.calls().len(), 2);
+        let counts = requests
+            .borrow()
+            .iter()
+            .map(|r| {
+                assert!(r.body.len() <= fsync_proto::api::COMMIT_BYTES as usize);
+                fsync_proto::from_slice::<CommitRequest>(&r.body)
+                    .unwrap()
+                    .files
+                    .len()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(counts, vec![limit, 3]);
+        assert!(space.pending().await.unwrap().is_empty());
+        for path in files {
+            assert_eq!(read(&space, &path).await.unwrap(), path.as_bytes());
+        }
+    });
+}
+
+#[test]
+fn a_lower_advertised_limit_keeps_large_files_on_the_staged_route() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let d = env
+            .account(&env.person("bounds@example.org"), "Desktop", manual())
+            .await;
+        let space = d.sync.space("smaller").await.unwrap();
+        d.flush().await;
+        let requests = capture(&d.net, Matcher::call(calls::COMMIT));
+        // Expire cached discovery and let the server lower the limit.
+        d.net
+            .on_http(Matcher::call(calls::DISCOVERY), |_, response| {
+                let mut info: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                info["limits"]["commit_bytes"] = 8_192.into();
+                response.body = serde_json::to_vec(&info).unwrap();
+                Action::Keep
+            });
+        let id = space.id();
+        drop(space);
+        d.net.clear_calls();
+        env.advance(std::time::Duration::from_secs(25 * 3600));
+        let d = d.restart(&env).await;
+        assert!(d.net.count(calls::DISCOVERY) > 0);
+        let space = d.sync.space_by_id(id).await.unwrap();
+        let large = data("greater than the negotiated limit", 48_000);
+        d.net.clear_calls();
+        put(&space, "/small", b"small").await;
+        put(&space, "/larger", &large).await;
+        space.flush().await.unwrap();
+        assert_eq!(d.net.count(calls::LOG_APPEND), 1);
+        assert_eq!(d.net.count(calls::COMMIT), 1);
+        assert!(requests.borrow().last().unwrap().body.len() <= 8_192);
+        assert!(space.pending().await.unwrap().is_empty());
+        assert_eq!(read(&space, "/larger").await.unwrap(), large);
+    });
+}
