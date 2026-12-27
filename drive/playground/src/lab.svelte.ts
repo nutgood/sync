@@ -4,6 +4,35 @@ import runtime from "./worker.js?raw";
 import type {Primitive} from "./model";
 import { empty, steps, replay, objectsAt, space, type Command, type Snapshot, type Update, type Run, type Entry, type Grid, type Output } from "./model";
 
+// A compiled module contains code only. Every lesson, tour and workspace
+// instantiates it in its own worker with fresh memory and a fresh database.
+// Share the promise even when the reader changes tabs during the first load.
+let engine:Promise<WebAssembly.Module>|undefined;
+async function compileEngine() {
+  const packed=document.getElementById("engine");
+  if(packed?.textContent){
+    const binary=atob(packed.textContent);
+    const bytes=new Uint8Array(binary.length);
+    for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+    const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const module=await WebAssembly.compile(await new Response(stream).arrayBuffer());
+    packed.remove();
+    return module;
+  }
+  const response=await fetch(engineUrl);
+  if(!response.ok)throw Error("The WebAssembly file is missing. Check that the assets folder is next to index.html.");
+  if(response.headers.get("Content-Type")==="application/wasm"&&WebAssembly.compileStreaming){
+    return WebAssembly.compileStreaming(response);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+function loadEngine() {
+  return engine??=compileEngine().catch(error=>{
+    engine=undefined;
+    throw error;
+  });
+}
+
 declare const __APP_CALLS__:[string,string][];
 declare const __REFERENCE_CALLS__:[string,string][];
 declare const __EXTENSION_CALLS__:[string,string,string][];
@@ -37,11 +66,6 @@ export class Lab {
   covered=$derived(this.referenceSet.filter(c=>this.counts[c.call]).length);
   finished=$state(false);
   ready=$state(false);
-  fork(){
-    const lab=new Lab();
-    lab.bootBytes=this.bootBytes;
-    return lab;
-  }
   busy=$state("");
   failure=$state("");
   error=$state("");
@@ -123,7 +147,6 @@ export class Lab {
   private id=0;
   private pending=new Map<number,Resolver>();
   private timer=0;
-  private bootBytes?:ArrayBuffer;
   private abort?:AbortController;
 
   async start(readableLogin=false){
@@ -156,20 +179,10 @@ export class Lab {
         this.pending.delete(data.id);
         resolve(data);
       };
-      if(!this.bootBytes){
-        const packed=document.getElementById("engine")?.textContent;
-        if(packed){
-          const bytes=Uint8Array.from(atob(packed),c=>c.charCodeAt(0));
-          this.bootBytes=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-        }else{
-          const response=await fetch(engineUrl,{signal:flag.signal});
-          if(!response.ok)throw Error("The WebAssembly file is missing");
-          this.bootBytes=await response.arrayBuffer();
-        }
-      }
+      const module=await loadEngine();
       if(flag.signal.aborted)return;
       this.busy="Pairing your two client devices";
-      const result=await this.send([{op:"seed",readableLogin}],this.bootBytes);
+      const result=await this.send([{op:"seed",readableLogin}],module);
       if(!result||flag.signal.aborted)return;
       if(result.error)throw Error(result.error);
       this.record(result,"Start and pair devices",false);
@@ -200,7 +213,7 @@ export class Lab {
       this.worker?.postMessage({id,query:JSON.stringify({sql,tables:this.shown!.tables,events})});
     });
   }
-  private send(commands:Command[],wasm?:ArrayBuffer):Promise<Update|undefined>{
+  private send(commands:Command[],wasm?:WebAssembly.Module):Promise<Update|undefined>{
     const id=++this.id;
     return new Promise(resolve=>{
       this.pending.set(id,resolve);

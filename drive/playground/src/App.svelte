@@ -55,7 +55,7 @@
     if(starting||primary.busy)return;
     starting=true;
     primary.pause();
-    const run=primary.fork();
+    const run=new Lab();
     await run.start(set==="apps");
     starting=false;
     if(!run.ready){primary.error=run.failure;return}

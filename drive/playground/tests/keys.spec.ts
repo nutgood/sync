@@ -13,7 +13,10 @@ test("follow one save from the cryptographic calls back to the matching HTTP req
   await button(page, "Read the shopping list").click();
   await bars.getByRole("button", { name: /^Make a key/ }).click();
   const panel = page.locator(".measurements");
-  await expect(panel.getByText("fsync manifest key v1")).toBeVisible();
+  await expect(panel.locator(".events").getByText("fsync manifest key v1")).toBeVisible();
+  await panel.getByText("How did Sync make these keys?").click();
+  await expect(panel.locator(".derive")).toContainText("fsync manifest key v1");
+  await panel.getByText("How did Sync make these keys?").click();
   await panel.getByRole("button", { name: "Key derivation" }).click();
   await expect(page.getByRole("dialog").getByRole("heading", { name: "Key derivation" })).toBeVisible();
   await page.keyboard.press("Escape");
