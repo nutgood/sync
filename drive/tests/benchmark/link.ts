@@ -90,6 +90,7 @@ export async function relay() {
   const sockets = new Set<Socket>();
   const up = new Lane(), down = new Lane();
   let reads: {singleReads:number;groupedReads:number}|undefined;
+  let calls: string[] | undefined;
   let connected = true;
   const server = createServer({allowHalfOpen:true}, client => {
     if (!connected) { client.destroy(); return; }
@@ -105,13 +106,20 @@ export async function relay() {
     // Carry one partial line per socket in case a write splits the path.
     let tail = "";
     client.on("data",(chunk:Buffer)=>{
-      if (!reads) return;
+      if (!reads && !calls) return;
       const text=tail+chunk.toString("latin1");
-      for (const match of text.matchAll(/POST \/v1\/spaces\/[a-f0-9]{32}\/chunks\/read(-batch)? HTTP\/1\.1\r\n/g)) {
+      // The browser does not pipeline HTTP/1.1. Count complete request
+      // lines only and discard query strings, identifiers and bodies.
+      if (calls) {
+        for (const m of text.matchAll(/(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) (\/v1\/[^?\s]*)(?:\?[^\s]*)? HTTP\/1\.1\r\n/g)) {
+          calls.push(m[1]+" "+m[2].replace(/[a-f0-9]{32,}/g, ":id"));
+        }
+      }
+      if (reads) for (const match of text.matchAll(/POST \/v1\/spaces\/[a-f0-9]{32}\/chunks\/read(-batch)? HTTP\/1\.1\r\n/g)) {
         if (match[1]) reads.groupedReads++;
         else reads.singleReads++;
       }
-      tail=text.slice(Math.max(text.lastIndexOf("\n")+1,text.length-96));
+      tail=text.slice(Math.max(text.lastIndexOf("\n")+1,text.length-1024));
     });
     up.attach(client,host);
     down.attach(host,client);
@@ -121,6 +129,10 @@ export async function relay() {
   const origin = "http://127.0.0.1:" + proxy;
   return {
     origin, up, down,
+    countRequests() {
+      calls = [];
+      return calls;
+    },
     countReads() {
       reads = {singleReads:0,groupedReads:0};
       return reads;
